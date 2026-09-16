@@ -1,0 +1,129 @@
+package main
+
+// Renderers for the `query` binding. Two paths:
+//
+//   - renderJSON serializes the shared coretype.Envelope slice DIRECTLY
+//     — no field renaming, no wrapper object. SR-5.5's "single
+//     serialization source" is the tag set on the envelope struct;
+//     rewriting it in the binding would defeat the point.
+//   - renderTable emits a human-friendly table. Deliberately terse: the
+//     JSON path is the machine contract, so the table is free to elide
+//     fields (score/mode are degenerate in browse) and truncate long
+//     text.
+//
+// An empty envelope slice renders as `[]` (JSON) or as the header-only
+// table (text). Both exit 0; the caller returns nil.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// textPreviewLimit caps the per-row text width in the table. 80 chars
+// balances "enough to recognize the item" against terminal-width
+// realities; JSON callers see the full text.
+const textPreviewLimit = 80
+
+// renderJSON writes the envelopes as a JSON array. json.Encoder emits
+// `[]` (not `null`) for a non-nil empty slice — Query guarantees a
+// non-nil slice so this contract holds even on empty results.
+func renderJSON(w io.Writer, envs []coretype.Envelope) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(envs); err != nil {
+		return fmt.Errorf("render json: %w", err)
+	}
+	return nil
+}
+
+// renderTable writes a tab-aligned human table. Columns:
+//
+//   TIMESTAMP | SCOPE | AUTHOR | TEXT | ITEM
+//
+// Chosen columns are the ones an operator scans by eye; source and
+// score/mode are deliberately omitted (source repeats within a filter,
+// score/mode are degenerate for browse).
+func renderTable(w io.Writer, envs []coretype.Envelope) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "TIMESTAMP\tSCOPE\tAUTHOR\tTEXT\tITEM"); err != nil {
+		return err
+	}
+	for _, e := range envs {
+		itemRef := formatItemRef(e)
+		_, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			e.Timestamp.UTC().Format(time.RFC3339),
+			nonEmpty(e.Scope),
+			nonEmpty(authorFrom(e)),
+			truncate(oneLine(e.Text), textPreviewLimit),
+			itemRef,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// authorFrom returns the envelope's Author field. Kept as a named
+// function (rather than inlined) so any future reshaping of the
+// author seam — e.g. carrying multiple constituents' authors — has
+// one site to change.
+func authorFrom(e coretype.Envelope) string { return e.Author }
+
+// formatItemRef builds a compact "itemID[@sourceRef]" reference for the
+// first constituent — sufficient for humans to locate the item, and
+// stable across browse (Constituents always has ≥1 entry in browse).
+func formatItemRef(e coretype.Envelope) string {
+	if len(e.Constituents) == 0 {
+		return "-"
+	}
+	c := e.Constituents[0]
+	id := strconv.FormatInt(c.ItemID, 10)
+	if c.SourceRef == "" {
+		return id
+	}
+	return id + "@" + c.SourceRef
+}
+
+func nonEmpty(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// oneLine flattens embedded newlines/tabs so a multi-line item doesn't
+// destroy the table layout. Whitespace is collapsed to single spaces.
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	// Collapse runs of spaces.
+	for strings.Contains(s, "  ") {
+		s = strings.ReplaceAll(s, "  ", " ")
+	}
+	return strings.TrimSpace(s)
+}
+
+// truncate caps s at n runes, appending "…" when truncated. Rune-aware
+// so multi-byte characters don't split at a boundary.
+func truncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos] + "…"
+		}
+		i++
+	}
+	return s
+}

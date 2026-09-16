@@ -78,20 +78,16 @@ func TestExecute_QueryUsesResolvedStateDir_Plumbing(t *testing.T) {
 	// Verify the resolved state-dir path is what the query command actually
 	// receives at its strongest available seam: query resolves via
 	// internal/config, so a valid flag path must materialize on disk and
-	// config.DBPath(resolved) must point inside it. Since query is a stub
-	// that errors after resolution, seeing the state dir exist proves the
-	// resolver ran with the flag value.
+	// config.DBPath(resolved) must point inside it. Query now runs
+	// end-to-end (empty result on an empty store), so success plus a
+	// materialized state dir proves the resolver ran with the flag value.
 	isolate(t)
 
 	stateDir := filepath.Join(t.TempDir(), "explicit-state")
-	code, _, stderr := run(t, "--state-dir", stateDir, "query", "hello")
+	code, _, stderr := run(t, "--state-dir", stateDir, "query")
 
-	// The stub returns "not implemented yet" -> exit 1, message on stderr.
-	if code == 0 {
-		t.Fatalf("query stub should error, got exit 0")
-	}
-	if !strings.Contains(stderr, "not implemented") {
-		t.Fatalf("expected stub error on stderr, got %q", stderr)
+	if code != 0 {
+		t.Fatalf("query should exit 0 on empty store, got %d. stderr=%q", code, stderr)
 	}
 
 	info, err := os.Stat(stateDir)
@@ -102,8 +98,8 @@ func TestExecute_QueryUsesResolvedStateDir_Plumbing(t *testing.T) {
 		t.Fatalf("resolved state dir %q not a directory", stateDir)
 	}
 
-	// The store layer, when it lands, will call config.DBPath on the
-	// resolved dir. Assert that contract holds for the path query resolved.
+	// The store opened by query calls config.DBPath on the resolved
+	// dir. Assert that contract holds for the path query resolved.
 	absState, _ := filepath.Abs(stateDir)
 	db := config.DBPath(absState)
 	if filepath.Dir(db) != absState {
@@ -120,8 +116,8 @@ func TestExecute_QueryUsesEnvStateDir(t *testing.T) {
 	t.Setenv(config.StateDirEnvVar, envDir)
 
 	code, _, stderr := run(t, "query")
-	if code == 0 {
-		t.Fatalf("query stub should error, got 0. stderr=%q", stderr)
+	if code != 0 {
+		t.Fatalf("query should exit 0 on empty store, got %d. stderr=%q", code, stderr)
 	}
 	if _, err := os.Stat(envDir); err != nil {
 		t.Fatalf("env-provided state dir was not created: %v", err)
@@ -147,22 +143,21 @@ func TestExecute_QuerySurfacesStateDirError(t *testing.T) {
 	}
 }
 
-func TestExecute_QueryAcceptsRepeatableTagAndSet(t *testing.T) {
-	// Guards the flag surface promised by the ticket: --tag and --set are
-	// repeatable. If a future refactor drops StringArray, parsing fails and
-	// this test catches it before feature work piles on.
+func TestExecute_QueryAcceptsRepeatableFilter(t *testing.T) {
+	// Guards the flag surface promised by t3.o7w.ad.pz.q9: --filter
+	// key=value is repeatable. If a future refactor drops StringArray,
+	// parsing fails and this test catches it before feature work piles on.
+	// Uses synthetic (non-corpus) keys/values to stay clear of SR-10.1.
 	isolate(t)
 	stateDir := filepath.Join(t.TempDir(), "s")
 
 	code, _, stderr := run(t,
 		"--state-dir", stateDir,
 		"query",
-		"--tag", "a", "--tag", "b",
-		"--set", "x", "--set", "y",
-		"term",
+		"--filter", "k1=v1",
+		"--filter", "k2=v2",
 	)
-	// Stub still errors "not implemented", but parsing must succeed first.
-	if !strings.Contains(stderr, "not implemented") {
-		t.Fatalf("expected stub error (post-parse), got %q (code=%d)", stderr, code)
+	if code != 0 {
+		t.Fatalf("query with repeated --filter should exit 0, got %d. stderr=%q", code, stderr)
 	}
 }

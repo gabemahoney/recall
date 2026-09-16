@@ -1,0 +1,322 @@
+package main
+
+// End-to-end CLI tests for `recall query` (t3.o7w.ad.pz.up). Drives
+// Execute in-process against a testkit-loaded state directory, asserts
+// the Epic-acceptance flow, empty-list contracts, --k honored, and
+// table/JSON parity on identity+order.
+//
+// No corpus literals — item identity and ordering come from testkit
+// Handle data at runtime (SR-10.1).
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// expectedBrowseIDsB computes the newest-first, ID-DESC-tiebreak ordered
+// external-ID slice for the given scope after applying an optional
+// timestamp lower bound. Duplicates the query's ordering discipline in
+// pure Go so the test can assert the CLI's output against it without
+// re-reading the store.
+func expectedBrowseIDsB(h *testkit.Handle, scope string, after time.Time, k int) []string {
+	type row struct {
+		extID string
+		it    coretype.Item
+	}
+	rows := make([]row, 0)
+	for id, it := range h.Items {
+		if scope != "" && it.Scope != scope {
+			continue
+		}
+		if !after.IsZero() && it.Timestamp.Before(after) {
+			continue
+		}
+		rows = append(rows, row{extID: id, it: it})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if !rows[i].it.Timestamp.Equal(rows[j].it.Timestamp) {
+			return rows[i].it.Timestamp.After(rows[j].it.Timestamp)
+		}
+		return rows[i].it.ID > rows[j].it.ID
+	})
+	if k > 0 && len(rows) > k {
+		rows = rows[:k]
+	}
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.extID
+	}
+	return out
+}
+
+// idsFromEnvsB returns the ordered internal item IDs from a decoded
+// JSON envelope list.
+func idsFromEnvsB(envs []map[string]any) []int64 {
+	out := make([]int64, 0, len(envs))
+	for _, e := range envs {
+		out = append(out, itemIDFromEnvelopeB(e))
+	}
+	return out
+}
+
+// extIDToInternalB projects a []extID slice into []internalID via handle.
+func extIDToInternalB(h *testkit.Handle, extIDs []string) []int64 {
+	out := make([]int64, len(extIDs))
+	for i, x := range extIDs {
+		out[i] = h.Item(x).ID
+	}
+	return out
+}
+
+// TestEpicAcceptance_BrowseScopeAfterJSON_B is the executable form of
+// the Epic acceptance: temp state dir + corpus load +
+// `--scope <chan> --after <t> --json` → matching items newest-first,
+// item identity and order match the testkit-derived expectation, capped
+// at k.
+func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	scope := testkit.ChannelEngInfraEmberwatch
+	after, err := time.Parse(time.RFC3339, testkit.TimestampBeforeAll)
+	if err != nil {
+		t.Fatalf("parse after: %v", err)
+	}
+
+	// Default --k (8). eng-infra has 10 items — cap is observable.
+	wantExtIDs := expectedBrowseIDsB(h, scope, after, 8)
+	if len(wantExtIDs) != 8 {
+		t.Fatalf("test-setup: expected 8 items in scope %q after %s, got %d",
+			scope, testkit.TimestampBeforeAll, len(wantExtIDs))
+	}
+	wantIDs := extIDToInternalB(h, wantExtIDs)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", scope,
+		"--after", testkit.TimestampBeforeAll,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("epic acceptance: exit %d. stderr=%q", code, stderr)
+	}
+
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("stdout must be JSON array: %v (%q)", err, stdout)
+	}
+	if len(envs) != 8 {
+		t.Fatalf("--k default should cap at 8, got %d", len(envs))
+	}
+
+	gotIDs := idsFromEnvsB(envs)
+	for i := range wantIDs {
+		if gotIDs[i] != wantIDs[i] {
+			t.Fatalf("order mismatch at position %d: got %d, want %d\nfull got=%v\nfull want=%v",
+				i, gotIDs[i], wantIDs[i], gotIDs, wantIDs)
+		}
+	}
+}
+
+// TestQuery_TableAgreesWithJSON_B pins that the human table default and
+// --json emit the same items in the same order (SR-5.5: one shared
+// result struct across both surfaces). Asserted on structure (IDs
+// appear in the same order) rather than exact whitespace.
+func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+	scope := testkit.ChannelEngInfraEmberwatch
+
+	wantExtIDs := expectedBrowseIDsB(h, scope, time.Time{}, 8)
+	if len(wantExtIDs) == 0 {
+		t.Fatalf("test-setup: no items in scope %q", scope)
+	}
+	wantIDs := extIDToInternalB(h, wantExtIDs)
+
+	// Default (table) output.
+	codeT, tableOut, tableErr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", scope,
+	)
+	if codeT != 0 {
+		t.Fatalf("table run: exit %d. stderr=%q", codeT, tableErr)
+	}
+
+	// JSON output.
+	codeJ, jsonOut, jsonErr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", scope,
+		"--json",
+	)
+	if codeJ != 0 {
+		t.Fatalf("json run: exit %d. stderr=%q", codeJ, jsonErr)
+	}
+
+	// JSON: parse and compare IDs.
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	gotJSONIDs := idsFromEnvsB(envs)
+	if len(gotJSONIDs) != len(wantIDs) {
+		t.Fatalf("json len=%d want=%d", len(gotJSONIDs), len(wantIDs))
+	}
+	for i := range wantIDs {
+		if gotJSONIDs[i] != wantIDs[i] {
+			t.Fatalf("json order mismatch at %d: got %d want %d", i, gotJSONIDs[i], wantIDs[i])
+		}
+	}
+
+	// Table: assert each ID appears; positions monotonically increase.
+	lastPos := -1
+	for i, wantID := range wantIDs {
+		needle := itemIDNeedleB(wantID)
+		pos := strings.Index(tableOut, needle)
+		if pos < 0 {
+			t.Fatalf("table missing item id %d (position %d in want)\noutput:\n%s", wantID, i, tableOut)
+		}
+		if pos <= lastPos {
+			t.Fatalf("table order violation at pos %d for id %d (index %d ≤ prev %d)\noutput:\n%s",
+				i, wantID, pos, lastPos, tableOut)
+		}
+		lastPos = pos
+	}
+}
+
+// itemIDNeedleB returns a string the table renderer emits for a given
+// internal item id. render.go formats constituent references as
+// "<id>@<sourceref>" (all corpus rows carry a source_ref), so the
+// "<id>@" pattern uniquely locates each row in the tabwriter output
+// even after alignment collapses tabs into spaces.
+func itemIDNeedleB(id int64) string {
+	return " " + int64ToDecimalB(id) + "@"
+}
+
+// int64ToDecimalB avoids strconv import churn in the needle helper.
+func int64ToDecimalB(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// TestQuery_JSONEmptyList_B pins that a filter matching nothing emits
+// `[]` (not `null`, not an error object) and exits 0.
+func TestQuery_JSONEmptyList_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--after", testkit.TimestampAfterAll, // past the whole corpus
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("empty-match json: exit %d. stderr=%q", code, stderr)
+	}
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed != "[]" {
+		t.Fatalf("empty-match json must be exactly `[]`, got %q", trimmed)
+	}
+}
+
+// TestQuery_NonexistentPropertyFilter_B: a filter naming a property no
+// item carries yields an empty result, exit 0 — never an error.
+func TestQuery_NonexistentPropertyFilter_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--filter", "definitely-not-a-corpus-key-xyz=whatever",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("nonexistent-property filter must exit 0, got %d. stderr=%q", code, stderr)
+	}
+	if strings.TrimSpace(stdout) != "[]" {
+		t.Fatalf("nonexistent-property json must be `[]`, got %q", stdout)
+	}
+}
+
+// TestQuery_KHonoredEndToEnd_B: --k caps the returned envelope count
+// end-to-end across both surfaces.
+func TestQuery_KHonoredEndToEnd_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+	scope := testkit.ChannelEngInfraEmberwatch
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", scope,
+		"--k", "3",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("--k 3 exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	if len(envs) != 3 {
+		t.Fatalf("--k 3 must return 3 envelopes, got %d", len(envs))
+	}
+
+	// Compare to expected top-3.
+	wantExtIDs := expectedBrowseIDsB(h, scope, time.Time{}, 3)
+	wantIDs := extIDToInternalB(h, wantExtIDs)
+	gotIDs := idsFromEnvsB(envs)
+	for i := range wantIDs {
+		if gotIDs[i] != wantIDs[i] {
+			t.Fatalf("--k 3 order mismatch at %d: got %d want %d", i, gotIDs[i], wantIDs[i])
+		}
+	}
+}
+
+// TestQuery_InvalidFlagsNonZero_B is a spot-check that invalid flag
+// values produce a non-zero exit (breadth is in query_flags_test.go).
+func TestQuery_InvalidFlagsNonZero_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, _, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--after", "not-a-timestamp",
+	)
+	if code == 0 {
+		t.Fatalf("invalid --after must exit non-zero")
+	}
+	if !strings.Contains(stderr, "--after") {
+		t.Fatalf("stderr should name --after, got %q", stderr)
+	}
+}

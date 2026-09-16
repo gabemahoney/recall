@@ -1,0 +1,216 @@
+package main
+
+// JSON envelope key/shape pinning (t3.o7w.ad.pz.up). Locks the SR-5.5
+// envelope contract so a future refactor that renames / drops / adds a
+// field breaks a test rather than silently drifts.
+//
+// Confirmed against internal/coretype/envelope.go:
+//   Envelope: source, scope(omitempty), author(omitempty), text,
+//             constituents, timestamp, score, mode, matched_constituents
+//   Constituent: item_id, source_ref(omitempty)
+//   Browse degeneracies: score==0, mode=="browse",
+//                        matched_constituents == constituents.
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// fullEnvelopeKeysB is the exact set of top-level JSON keys expected on
+// a browse envelope whose scope AND author are both non-empty (i.e. no
+// omitempty elisions apply). Update this AND the source in lockstep.
+var fullEnvelopeKeysB = []string{
+	"source",
+	"scope",
+	"author",
+	"text",
+	"constituents",
+	"timestamp",
+	"score",
+	"mode",
+	"matched_constituents",
+}
+
+// TestJSONShape_FullEnvelopeKeys_B pins the top-level envelope key set
+// for the case where every optional field is populated. All corpus
+// items carry both scope and author, so any browse row satisfies the
+// preconditions.
+func TestJSONShape_FullEnvelopeKeys_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--k", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("shape query: exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	if len(envs) != 1 {
+		t.Fatalf("expected 1 envelope, got %d", len(envs))
+	}
+	env := envs[0]
+
+	assertKeySetB(t, "envelope", env, fullEnvelopeKeysB)
+
+	// Non-emptiness of the fields we deliberately picked to be present.
+	if env["scope"] == "" {
+		t.Fatalf("envelope.scope must be non-empty for full-shape assertion")
+	}
+	if env["author"] == "" {
+		t.Fatalf("envelope.author must be non-empty for full-shape assertion")
+	}
+}
+
+// TestJSONShape_ConstituentKeys_B pins the constituent element key set
+// for a row that carries a source_ref (all corpus rows do). Also pins
+// the browse degenerate: constituents has exactly one element.
+func TestJSONShape_ConstituentKeys_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, _ := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--k", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("shape query exit=%d", code)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	if len(envs) != 1 {
+		t.Fatalf("want 1 env")
+	}
+
+	cs, ok := envs[0]["constituents"].([]any)
+	if !ok {
+		t.Fatalf("constituents must be a JSON array")
+	}
+	if len(cs) != 1 {
+		t.Fatalf("browse degenerate: exactly 1 constituent, got %d", len(cs))
+	}
+	c0, ok := cs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("constituent[0] must be a JSON object")
+	}
+	assertKeySetB(t, "constituent[0]", c0, []string{"item_id", "source_ref"})
+}
+
+// TestJSONShape_BrowseDegenerateValues_B pins the SR-5.5 degeneracies:
+// score is 0, mode is "browse", matched_constituents == constituents.
+func TestJSONShape_BrowseDegenerateValues_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, _ := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--k", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("shape query exit=%d", code)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	env := envs[0]
+
+	if score, ok := env["score"].(float64); !ok || score != 0 {
+		t.Fatalf("browse score must be JSON number 0, got %v (%T)", env["score"], env["score"])
+	}
+	if mode, ok := env["mode"].(string); !ok || mode != "browse" {
+		t.Fatalf(`browse mode must be "browse", got %v (%T)`, env["mode"], env["mode"])
+	}
+
+	cs := env["constituents"]
+	mcs := env["matched_constituents"]
+	csJSON, _ := json.Marshal(cs)
+	mcsJSON, _ := json.Marshal(mcs)
+	if string(csJSON) != string(mcsJSON) {
+		t.Fatalf("matched_constituents must equal constituents in browse mode\n"+
+			"constituents:         %s\nmatched_constituents: %s", csJSON, mcsJSON)
+	}
+}
+
+// TestJSONShape_EmptyListNeverNull_B pins that an empty result set
+// serializes as `[]` not `null` (the shared-slice non-nil invariant on
+// the query path is what makes this true; the test is the tripwire).
+func TestJSONShape_EmptyListNeverNull_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, _ := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--filter", "no-such-key-for-shape-test=x",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("shape empty query exit=%d", code)
+	}
+	if strings.TrimSpace(stdout) != "[]" {
+		t.Fatalf("empty list must serialize as `[]`, got %q", stdout)
+	}
+	// Sanity: `null` (or `{"error":...}`) must never appear.
+	if strings.Contains(stdout, "null") {
+		t.Fatalf("empty envelope list must NOT contain `null`: %q", stdout)
+	}
+}
+
+// assertKeySetB asserts that obj's key set is exactly want, with no
+// missing and no extra keys. Sorted diff for stable failure output.
+func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string) {
+	t.Helper()
+	gotKeys := make([]string, 0, len(obj))
+	for k := range obj {
+		gotKeys = append(gotKeys, k)
+	}
+	sort.Strings(gotKeys)
+
+	wantSorted := append([]string(nil), want...)
+	sort.Strings(wantSorted)
+
+	wantSet := map[string]struct{}{}
+	for _, k := range wantSorted {
+		wantSet[k] = struct{}{}
+	}
+	gotSet := map[string]struct{}{}
+	for _, k := range gotKeys {
+		gotSet[k] = struct{}{}
+	}
+
+	var missing, extra []string
+	for _, k := range wantSorted {
+		if _, ok := gotSet[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	for _, k := range gotKeys {
+		if _, ok := wantSet[k]; !ok {
+			extra = append(extra, k)
+		}
+	}
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("%s key set mismatch\nwant: %v\ngot:  %v\nmissing: %v\nextra:   %v",
+			label, wantSorted, gotKeys, missing, extra)
+	}
+}

@@ -1,0 +1,176 @@
+package core
+
+// Filter is the one conjunctive filter model shared across every query
+// surface (SR-5.2). Later query modes (E2–E4 text, E6 recency, ...)
+// receive the SAME Filter; extending it means adding a field here, not
+// inventing a parallel type per mode.
+//
+// # Semantics (per t3.o7w.ad.pz.9t / SR-1.6)
+//
+//   - First-class dimensions (source, scope, after, before, author)
+//     push down to the store's filtered listing.
+//   - Key/value pairs (K, V) match when EITHER the item's metadata
+//     blob carries key K with value V OR any of the item's annotations
+//     carries (Key=K, Value=V) — through ONE shared evaluation
+//     function (matchesPair). SR-1.6's "by construction" is satisfied
+//     because there is exactly one code path, evaluated in Go over the
+//     store's ListItems(WithAnnotations:true) result.
+//   - AND-composition across all dimensions.
+//   - An unknown key (or a key/value pair no item carries) yields an
+//     empty result, never an error.
+//
+// # Validation
+//
+//   - Malformed timestamps are rejected by callers before construction
+//     (the CLI's --after / --before parse RFC3339 so the offending flag
+//     can be named); NewFilter accepts already-parsed time.Time.
+//   - An empty pair key is rejected at construction.
+//   - After > Before is NOT an error — the deliberate documented choice
+//     is "valid filter, trivially empty result" (least-committal;
+//     lets callers safely combine ranges without special-casing).
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// KV is one key/value pair in the metadata∪annotations predicate set.
+type KV struct {
+	Key   string
+	Value string
+}
+
+// FilterSpec is the raw input the CLI (and any other binding) feeds
+// into NewFilter. Timestamps are already parsed to time.Time so the
+// binding can name the offending flag in its error message.
+type FilterSpec struct {
+	Source string
+	Scope  string
+	Author string
+	After  time.Time
+	Before time.Time
+	Pairs  []KV
+}
+
+// Filter is a validated filter. Its zero value matches nothing useful;
+// construct via NewFilter. Fields are unexported so the validation
+// invariants (no empty pair keys; the trivial-empty flag) can't be
+// bypassed by a caller assembling a Filter literal.
+type Filter struct {
+	source, scope, author string
+	after, before         time.Time
+	pairs                 []KV
+
+	// trivialEmpty is set when After > Before. Query short-circuits to
+	// an empty result without opening any transaction.
+	trivialEmpty bool
+}
+
+// NewFilter validates spec and returns a Filter. See package comment
+// for the validation rules.
+func NewFilter(spec FilterSpec) (Filter, error) {
+	f := Filter{
+		source: spec.Source,
+		scope:  spec.Scope,
+		author: spec.Author,
+		after:  spec.After,
+		before: spec.Before,
+	}
+
+	for _, p := range spec.Pairs {
+		if p.Key == "" {
+			return Filter{}, fmt.Errorf("filter: empty pair key")
+		}
+		f.pairs = append(f.pairs, p)
+	}
+
+	if !spec.After.IsZero() && !spec.Before.IsZero() && spec.After.After(spec.Before) {
+		// Documented choice: valid filter with a trivially-empty result.
+		// Callers relying on "compose two range narrows" get intuitive
+		// behavior; the alternative (an error) would force every caller
+		// to pre-check ordering.
+		f.trivialEmpty = true
+	}
+
+	return f, nil
+}
+
+// TrivialEmpty reports whether this filter's construction implied an
+// empty result set without querying (After > Before).
+func (f Filter) TrivialEmpty() bool { return f.trivialEmpty }
+
+// HasPairs reports whether the filter carries any key/value predicates.
+// Used by Query to decide whether the annotation-join is needed.
+func (f Filter) HasPairs() bool { return len(f.pairs) > 0 }
+
+// matchesItem is the single evaluation path for the pair predicates.
+// SR-1.6: metadata-attached and annotation-attached pairs share this
+// function; there is no second evaluation site.
+func (f Filter) matchesItem(it coretype.Item) bool {
+	if len(f.pairs) == 0 {
+		return true
+	}
+	// Parse metadata JSON once per item. A malformed blob is treated
+	// as "no metadata pairs" — unknown key semantics extend to
+	// corrupt metadata: no error, just no match through that side.
+	var meta map[string]any
+	if it.MetadataJSON != "" {
+		_ = json.Unmarshal([]byte(it.MetadataJSON), &meta)
+	}
+	for _, p := range f.pairs {
+		if !matchesPair(meta, it.Annotations, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesPair evaluates ONE (key,value) predicate against BOTH the
+// parsed metadata and the annotation slice through one code path.
+// Extending the predicate grammar (later Epics) means adding a case
+// here — no fan-out across surfaces.
+func matchesPair(meta map[string]any, anns []coretype.Annotation, p KV) bool {
+	if meta != nil {
+		if raw, ok := meta[p.Key]; ok {
+			if metaValueEquals(raw, p.Value) {
+				return true
+			}
+		}
+	}
+	for _, a := range anns {
+		if a.Key != p.Key {
+			continue
+		}
+		if a.Value == p.Value {
+			return true
+		}
+	}
+	return false
+}
+
+// metaValueEquals coerces JSON scalar values to the string form the
+// filter expresses. Booleans and numbers are matched by their canonical
+// textual form so a metadata blob {"public": true} matches
+// --filter public=true without forcing callers to know the JSON type.
+func metaValueEquals(raw any, want string) bool {
+	switch v := raw.(type) {
+	case string:
+		return v == want
+	case bool:
+		if v {
+			return want == "true"
+		}
+		return want == "false"
+	case float64:
+		// json.Unmarshal decodes numbers into float64. Compare via
+		// %v so integer-valued numbers round-trip as "42" not "42.000000".
+		return fmt.Sprintf("%v", v) == want
+	case nil:
+		return want == ""
+	default:
+		return fmt.Sprintf("%v", v) == want
+	}
+}

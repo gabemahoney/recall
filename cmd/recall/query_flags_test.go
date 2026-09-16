@@ -1,0 +1,299 @@
+package main
+
+// Flag-surface parse & validation tests for `recall query`
+// (t3.o7w.ad.pz.9r). Drives Execute in-process, asserts each dimension
+// of the flag surface maps into the grammar / is rejected with an
+// operator-actionable error naming the flag.
+//
+// Synthetic (non-corpus) keys and values only for pure parse checks.
+// The accumulate-AND observability check uses testkit-derived metadata
+// pulled from an item's parsed MetadataJSON at runtime (no literals).
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// runFlagsB is a thin wrapper around the package-local run helper so a
+// suffix keeps helper names distinct from Test Writer A's work in the
+// core package (unique per-file suffix per task-lead coordination).
+func runFlagsB(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	return run(t, args...)
+}
+
+// TestQueryFlags_ValidTimestampParse_B verifies --after / --before accept
+// RFC3339 and the invocation reaches core (exit 0 on empty store).
+func TestQueryFlags_ValidTimestampParse_B(t *testing.T) {
+	isolate(t)
+	stateDir := filepath.Join(t.TempDir(), "s")
+
+	code, _, stderr := runFlagsB(t,
+		"--state-dir", stateDir,
+		"query",
+		"--after", testkit.TimestampBeforeAll,
+		"--before", testkit.TimestampAfterAll,
+	)
+	if code != 0 {
+		t.Fatalf("valid --after/--before should exit 0, got %d. stderr=%q", code, stderr)
+	}
+}
+
+// TestQueryFlags_InvalidTimestampsRejected_B covers the SR-5.2/SR-7.2
+// contract: garbage timestamps produce a non-zero exit with a message
+// naming the offending flag.
+func TestQueryFlags_InvalidTimestampsRejected_B(t *testing.T) {
+	cases := []struct {
+		name string
+		flag string
+		bad  string
+	}{
+		{"--after garbage", "--after", "not-a-date"},
+		{"--before garbage", "--before", "2027/01/01"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", tc.flag, tc.bad)
+			if code == 0 {
+				t.Fatalf("bad %s must exit non-zero", tc.flag)
+			}
+			if !strings.Contains(stderr, tc.flag) {
+				t.Fatalf("stderr must name %s, got %q", tc.flag, stderr)
+			}
+		})
+	}
+}
+
+// TestQueryFlags_KBoundaries_B pins the --k default/reject envelope
+// (default 8; k must be in [1, 50]).
+func TestQueryFlags_KBoundaries_B(t *testing.T) {
+	cases := []struct {
+		name       string
+		k          string
+		wantReject bool
+	}{
+		{"k=1 valid boundary", "1", false},
+		{"k=50 valid boundary", "50", false},
+		{"k=51 rejected as > max", "51", true},
+		{"k=-1 rejected as < 1", "-1", true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--k", tc.k)
+			if tc.wantReject {
+				if code == 0 {
+					t.Fatalf("--k %s must exit non-zero", tc.k)
+				}
+				if !strings.Contains(stderr, "--k") {
+					t.Fatalf("stderr must name --k, got %q", stderr)
+				}
+				return
+			}
+			if code != 0 {
+				t.Fatalf("--k %s must exit 0 on empty store, got %d. stderr=%q", tc.k, code, stderr)
+			}
+		})
+	}
+}
+
+// TestQueryFlags_FilterGrammar_B covers the two --filter surface errors
+// (missing '=', empty key) and the "no flags at all → valid" case.
+func TestQueryFlags_FilterGrammar_B(t *testing.T) {
+	t.Run("missing = rejected", func(t *testing.T) {
+		isolate(t)
+		stateDir := filepath.Join(t.TempDir(), "s")
+		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--filter", "no-equals-here")
+		if code == 0 {
+			t.Fatalf("--filter without = must exit non-zero")
+		}
+		if !strings.Contains(stderr, "--filter") {
+			t.Fatalf("stderr must name --filter, got %q", stderr)
+		}
+	})
+
+	t.Run("empty key rejected", func(t *testing.T) {
+		isolate(t)
+		stateDir := filepath.Join(t.TempDir(), "s")
+		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--filter", "=some-value")
+		if code == 0 {
+			t.Fatalf("--filter with empty key must exit non-zero")
+		}
+		if !strings.Contains(stderr, "--filter") {
+			t.Fatalf("stderr must name --filter, got %q", stderr)
+		}
+	})
+
+	t.Run("no flags at all is valid", func(t *testing.T) {
+		isolate(t)
+		stateDir := filepath.Join(t.TempDir(), "s")
+		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query")
+		if code != 0 {
+			t.Fatalf("no flags: expected exit 0, got %d. stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("value may contain = (split on first)", func(t *testing.T) {
+		isolate(t)
+		stateDir := filepath.Join(t.TempDir(), "s")
+		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--filter", "kx=a=b=c")
+		if code != 0 {
+			t.Fatalf("split-on-first '=': expected exit 0, got %d. stderr=%q", code, stderr)
+		}
+	})
+}
+
+// TestQueryFlags_AllFlagsCompose_B covers "combining all filter
+// dimensions in one invocation yields a valid grammar" — the CLI must
+// parse every flag together without error.
+func TestQueryFlags_AllFlagsCompose_B(t *testing.T) {
+	isolate(t)
+	stateDir := filepath.Join(t.TempDir(), "s")
+	code, _, stderr := runFlagsB(t,
+		"--state-dir", stateDir,
+		"query",
+		"--source", string(testkit.SourceSlackfake),
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--author", testkit.AuthorMiraOkafor,
+		"--after", testkit.TimestampBeforeAll,
+		"--before", testkit.TimestampAfterAll,
+		"--filter", "k1=v1",
+		"--filter", "k2=v2",
+		"--k", "5",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("all-flags compose: expected exit 0, got %d. stderr=%q", code, stderr)
+	}
+}
+
+// TestQueryFlags_RepeatedFilterAccumulatesAsAND_B is the observability
+// check: repeated --filter must AND-conjunct across the metadata∪
+// annotations evaluation path. Achieved by taking TWO metadata keys off
+// an item that carries them, running against the loaded corpus, and
+// asserting the result is exactly that one item.
+func TestQueryFlags_RepeatedFilterAccumulatesAsAND_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// Pick an item known to carry ≥2 metadata pairs. Runbook-merge has
+	// two string-valued keys; using string values avoids any JSON-number
+	// formatting concerns in this AND observability test.
+	targetID := testkit.ItemInfraRunbookMerge
+	it := h.Item(targetID)
+
+	pairs, err := extractStringPairsB(it.MetadataJSON, 2)
+	if err != nil {
+		t.Fatalf("extract metadata pairs from %q: %v", targetID, err)
+	}
+
+	args := []string{
+		"--state-dir", h.StateDir,
+		"query",
+		"--json",
+	}
+	for _, kv := range pairs {
+		args = append(args, "--filter", fmt.Sprintf("%s=%s", kv[0], kv[1]))
+	}
+
+	code, stdout, stderr := runFlagsB(t, args...)
+	if code != 0 {
+		t.Fatalf("query with 2 accumulated --filter: exit %d. stderr=%q", code, stderr)
+	}
+
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("stdout must be JSON array: %v (%q)", err, stdout)
+	}
+	if len(envs) != 1 {
+		t.Fatalf("expected exactly 1 item to satisfy both --filter pairs, got %d", len(envs))
+	}
+	if got := itemIDFromEnvelopeB(envs[0]); got != it.ID {
+		t.Fatalf("accumulated filter returned item_id=%d, want %d", got, it.ID)
+	}
+}
+
+// TestQueryFlags_KDefaultVsExplicit_B pins that --k with no value falls
+// back to the DefaultK=8 cap (observable end-to-end via the corpus).
+func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// eng-infra has 10 items — more than default k=8.
+	code, stdout, stderr := runFlagsB(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("default k query: exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("stdout must be JSON: %v", err)
+	}
+	if len(envs) != 8 {
+		t.Fatalf("default --k should cap at 8, got %d", len(envs))
+	}
+}
+
+// extractStringPairsB unmarshals metadataJSON and returns up to want
+// string-valued (key,value) pairs in a deterministic (sorted) order.
+// Returns an error if fewer than want string-valued keys exist.
+func extractStringPairsB(metadataJSON string, want int) ([][2]string, error) {
+	if metadataJSON == "" {
+		return nil, fmt.Errorf("empty metadata_json")
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(metadataJSON), &m); err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(m))
+	for k, v := range m {
+		if _, ok := v.(string); ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) < want {
+		return nil, fmt.Errorf("only %d string-valued keys, need %d", len(keys), want)
+	}
+	out := make([][2]string, 0, want)
+	for _, k := range keys[:want] {
+		out = append(out, [2]string{k, m[k].(string)})
+	}
+	return out, nil
+}
+
+// itemIDFromEnvelopeB extracts the item_id of the first constituent
+// from a parsed JSON envelope. Panics with a helpful message on the
+// shapes that would indicate an envelope-schema drift.
+func itemIDFromEnvelopeB(env map[string]any) int64 {
+	cs, ok := env["constituents"].([]any)
+	if !ok || len(cs) == 0 {
+		return -1
+	}
+	c0, ok := cs[0].(map[string]any)
+	if !ok {
+		return -1
+	}
+	switch v := c0["item_id"].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	}
+	return -1
+}
