@@ -23,6 +23,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
@@ -129,6 +130,50 @@ func oneLine(s string) string {
 		s = strings.ReplaceAll(s, "  ", " ")
 	}
 	return strings.TrimSpace(s)
+}
+
+// renderAnnotateJSON serialises the AnnotateResult verbatim. E10's
+// structured annotate binding is required to produce the same shape, so
+// SR-5.5's single-serialization-source rule applies: the JSON tags on
+// core.AnnotateResult are the contract, not a wrapper defined here.
+func renderAnnotateJSON(w io.Writer, res core.AnnotateResult) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(res); err != nil {
+		return fmt.Errorf("render annotate json: %w", err)
+	}
+	return nil
+}
+
+// renderAnnotateText writes a human-readable confirmation of the
+// AnnotateResult. Idempotent no-ops are called out explicitly so an
+// operator re-running an annotate sees "already attached" instead of
+// wondering whether the second call had any effect.
+func renderAnnotateText(w io.Writer, res core.AnnotateResult) error {
+	if _, err := fmt.Fprintf(w, "annotated item %d\n", res.ItemID); err != nil {
+		return err
+	}
+	for _, t := range res.NewTags {
+		if _, err := fmt.Fprintf(w, "  attached tag %q\n", t); err != nil {
+			return err
+		}
+	}
+	for _, t := range res.ExistingTags {
+		if _, err := fmt.Fprintf(w, "  tag %q already attached (no-op)\n", t); err != nil {
+			return err
+		}
+	}
+	for _, e := range res.NewEntries {
+		if _, err := fmt.Fprintf(w, "  attached %s=%q\n", e.Key, e.Value); err != nil {
+			return err
+		}
+	}
+	for _, e := range res.ExistingEntries {
+		if _, err := fmt.Fprintf(w, "  entry %s=%q already attached (no-op)\n", e.Key, e.Value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // truncate caps s at n runes, appending "…" when truncated. Rune-aware

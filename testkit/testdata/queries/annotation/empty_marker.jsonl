@@ -1,0 +1,6 @@
+# Empty-value key-exists marker: setup attaches the marker key with an
+# EMPTY value to one corpus item; a filter expressed as
+# {AnnotationEmptyMarkerKey, ""} must reach the marker item. Pins SR-1.6's
+# key-exists-marker reachability: the marker must be writable AND
+# reachable through the filter grammar, not writable-but-unreachable.
+{"name":"annotation-empty-value-key-exists-marker","mode":"browse","k":10,"setup_annotations":[{"item":"corp-infra-deploy-retro","entries":[{"key":"annot-fixture-marker-only","value":""}]}],"filter":{"pairs":[{"key":"annot-fixture-marker-only","value":""}]},"expected":{"ordering":"set","items":["corp-infra-deploy-retro"]}}

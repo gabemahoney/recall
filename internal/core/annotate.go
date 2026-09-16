@@ -72,8 +72,8 @@ func ItemRefByExternal(source, externalID string) ItemRef {
 // annotation. Value may be the empty string — a legitimate
 // key-exists marker per SR-1.6; E10 inherits this shape verbatim.
 type AnnotateEntry struct {
-	Key   string
-	Value string
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // AnnotateRequest is the full input shape for the operation. Zero tags
@@ -93,18 +93,18 @@ type AnnotateRequest struct {
 // backward-compatible.
 type AnnotateResult struct {
 	// ItemID is the resolved internal ID of the annotated item.
-	ItemID int64
+	ItemID int64 `json:"item_id"`
 
 	// NewTags lists the input tags that landed as new rows.
-	NewTags []string
+	NewTags []string `json:"new_tags"`
 	// ExistingTags lists the input tags that were idempotent no-ops.
-	ExistingTags []string
+	ExistingTags []string `json:"existing_tags"`
 
 	// NewEntries lists the input entries that landed as new rows.
-	NewEntries []AnnotateEntry
+	NewEntries []AnnotateEntry `json:"new_entries"`
 	// ExistingEntries lists the input entries that were idempotent
 	// no-ops (an exact (key,value) row already existed).
-	ExistingEntries []AnnotateEntry
+	ExistingEntries []AnnotateEntry `json:"existing_entries"`
 }
 
 // ErrEmptyAnnotate is the sentinel wrapped by EmptyAnnotateError. It

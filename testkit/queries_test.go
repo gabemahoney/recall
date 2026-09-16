@@ -574,6 +574,199 @@ func TestLoadQueries_DefaultModeParsesAsUnspecified(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------
+// E9 setup_annotations loader coverage.
+//
+// The loader validates each raw step (empty item, dangling item ref,
+// empty tag, empty key, zero-payload step) and resolves the (source,
+// external-id) reference against the corpus Handle at load time. The
+// tests below drive synthetic well-formed AND malformed setup blocks
+// through the fs.FS seam so no shipped fixture is mutated. They also
+// pin the backward-compat invariant: every pre-E9 entry (browse,
+// lexical, semantic) still loads unmodified — i.e. the setup field is
+// truly optional, and its absence is not silently defaulted to
+// anything user-visible.
+// -----------------------------------------------------------------------
+
+// TestLoadQueries_SetupAnnotationsRoundTrip pins the well-formed shape:
+// a browse entry with two setup steps (one tag-only, one entries-only)
+// parses into SetupAnnotation values with resolved ItemID and the
+// payload preserved verbatim.
+func TestLoadQueries_SetupAnnotationsRoundTrip(t *testing.T) {
+	h := Load(t)
+	body := fmt.Sprintf(
+		`{"name":"setup-round-trip","mode":"browse","k":5,`+
+			`"setup_annotations":[`+
+			`{"item":%q,"tags":[%q]},`+
+			`{"item":%q,"entries":[{"key":%q,"value":""}]}`+
+			`],`+
+			`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+			`"expected":{"ordering":"set","items":[%q]}}`,
+		ItemInfraCanaryFlag, AnnotationTagPositive,
+		ItemInfraDeployRetro, AnnotationEmptyMarkerKey,
+		AnnotationTagPositive, ItemInfraCanaryFlag)
+	entries, err := loadOne(t, h, "annotation/round.jsonl", body)
+	if err != nil {
+		t.Fatalf("loadQueriesFromFS: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries len = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	if len(e.SetupAnnotations) != 2 {
+		t.Fatalf("SetupAnnotations len = %d, want 2", len(e.SetupAnnotations))
+	}
+	s0 := e.SetupAnnotations[0]
+	if s0.Item != ItemInfraCanaryFlag {
+		t.Errorf("SetupAnnotations[0].Item = %q, want %q", s0.Item, ItemInfraCanaryFlag)
+	}
+	if s0.ItemID != h.Item(ItemInfraCanaryFlag).ID {
+		t.Errorf("SetupAnnotations[0].ItemID = %d, want %d (loader must resolve external → internal)",
+			s0.ItemID, h.Item(ItemInfraCanaryFlag).ID)
+	}
+	if len(s0.Tags) != 1 || s0.Tags[0] != AnnotationTagPositive {
+		t.Errorf("SetupAnnotations[0].Tags = %v", s0.Tags)
+	}
+	if len(s0.Entries) != 0 {
+		t.Errorf("SetupAnnotations[0].Entries len = %d, want 0", len(s0.Entries))
+	}
+	s1 := e.SetupAnnotations[1]
+	if s1.Item != ItemInfraDeployRetro {
+		t.Errorf("SetupAnnotations[1].Item = %q, want %q", s1.Item, ItemInfraDeployRetro)
+	}
+	if s1.ItemID != h.Item(ItemInfraDeployRetro).ID {
+		t.Errorf("SetupAnnotations[1].ItemID = %d, want %d",
+			s1.ItemID, h.Item(ItemInfraDeployRetro).ID)
+	}
+	if len(s1.Entries) != 1 ||
+		s1.Entries[0].Key != AnnotationEmptyMarkerKey ||
+		s1.Entries[0].Value != "" {
+		t.Errorf("SetupAnnotations[1].Entries = %+v", s1.Entries)
+	}
+}
+
+// TestLoadQueries_SetupAnnotationsMalformed enumerates the malformed
+// setup-block shapes the loader must reject at load time with a
+// diagnostic naming the file + offending field. The name-and-field
+// contract is exercised the same way the pre-E9 malformed cases are.
+func TestLoadQueries_SetupAnnotationsMalformed(t *testing.T) {
+	h := Load(t)
+	cases := []badCase{
+		{
+			name:    "dangling item reference in setup",
+			relPath: "annotation/bad-setup-dangling.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"setup-dangling","mode":"browse","k":5,`+
+					`"setup_annotations":[{"item":"corp-does-not-exist","tags":[%q]}],`+
+					`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+					`"expected":{"ordering":"empty","items":[]}}`,
+				AnnotationTagPositive, AnnotationTagPositive),
+			wantSubs:    []string{"setup-dangling", "setup_annotations", "item", "corp-does-not-exist"},
+			wantFileTag: true,
+		},
+		{
+			name:    "empty item field in setup",
+			relPath: "annotation/bad-setup-empty-item.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"setup-empty-item","mode":"browse","k":5,`+
+					`"setup_annotations":[{"item":"","tags":[%q]}],`+
+					`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+					`"expected":{"ordering":"empty","items":[]}}`,
+				AnnotationTagPositive, AnnotationTagPositive),
+			wantSubs:    []string{"setup-empty-item", "setup_annotations", "item"},
+			wantFileTag: true,
+		},
+		{
+			name:    "empty tag in setup",
+			relPath: "annotation/bad-setup-empty-tag.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"setup-empty-tag","mode":"browse","k":5,`+
+					`"setup_annotations":[{"item":%q,"tags":[""]}],`+
+					`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+					`"expected":{"ordering":"empty","items":[]}}`,
+				ItemInfraCanaryFlag, AnnotationTagPositive),
+			wantSubs:    []string{"setup-empty-tag", "setup_annotations", "tags"},
+			wantFileTag: true,
+		},
+		{
+			name:    "empty key in setup entries",
+			relPath: "annotation/bad-setup-empty-key.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"setup-empty-key","mode":"browse","k":5,`+
+					`"setup_annotations":[{"item":%q,"entries":[{"key":"","value":"v"}]}],`+
+					`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+					`"expected":{"ordering":"empty","items":[]}}`,
+				ItemInfraCanaryFlag, AnnotationTagPositive),
+			wantSubs:    []string{"setup-empty-key", "setup_annotations", "entries", "key"},
+			wantFileTag: true,
+		},
+		{
+			name:    "zero-payload setup step",
+			relPath: "annotation/bad-setup-zero-payload.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"setup-zero-payload","mode":"browse","k":5,`+
+					`"setup_annotations":[{"item":%q}],`+
+					`"filter":{"pairs":[{"key":%q,"value":""}]},`+
+					`"expected":{"ordering":"empty","items":[]}}`,
+				ItemInfraCanaryFlag, AnnotationTagPositive),
+			wantSubs:    []string{"setup-zero-payload", "setup_annotations"},
+			wantFileTag: true,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadOne(t, h, tc.relPath, tc.body)
+			if err == nil {
+				t.Fatalf("want load error, got nil")
+			}
+			msg := err.Error()
+			if tc.wantFileTag && !strings.Contains(msg, tc.relPath) {
+				t.Errorf("error %q does not name file %q", msg, tc.relPath)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(msg, sub) {
+					t.Errorf("error %q missing required substring %q", msg, sub)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadQueries_PreE9EntriesUnaffectedByOptionalSetup is the
+// backward-compat pin: every entry shipped under the browse / lexical /
+// semantic categories (all pre-E9) loads with SetupAnnotations left
+// nil. If a future loader change silently defaults setup_annotations to
+// a non-nil slice, this test flips red — otherwise the runner would
+// start applying phantom setup steps to entries that never asked for
+// any.
+func TestLoadQueries_PreE9EntriesUnaffectedByOptionalSetup(t *testing.T) {
+	h := Load(t)
+	all := LoadQueries(t, h)
+	if len(all) == 0 {
+		t.Fatalf("no shipped entries")
+	}
+	preE9 := map[string]struct{}{
+		"browse":   {},
+		"lexical":  {},
+		"semantic": {},
+	}
+	checked := 0
+	for _, e := range all {
+		if _, ok := preE9[e.Category]; !ok {
+			continue
+		}
+		checked++
+		if e.SetupAnnotations != nil {
+			t.Errorf("%s (%s:%d) category=%q: SetupAnnotations must be nil for pre-E9 entries, got %+v",
+				e.Name, e.File, e.Line, e.Category, e.SetupAnnotations)
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("no pre-E9 (browse/lexical/semantic) entries checked — category drift?")
+	}
+}
+
 // TestLoadQueries_SemanticSetIsDefaultAccepted proves the non-opt-in
 // happy path — a semantic entry with ordering=set is accepted without
 // any marker. Guards against a regression where the tier-portability

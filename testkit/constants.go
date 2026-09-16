@@ -353,6 +353,85 @@ var ConceptQueryStopwords = map[string]struct{}{
 	"who": {}, "which": {}, "been": {}, "s": {}, "next": {},
 }
 
+// -----------------------------------------------------------------------
+// E9 annotation-fixture surface — tag/key literals used by the
+// setup_annotations block on entries under
+// testkit/testdata/queries/annotation/*.jsonl.
+//
+// Every value here is authored to be trivially disjoint from any tag,
+// key, or value that a corpus item carries as ingest-time metadata,
+// EXCEPT AnnotationParityKey / AnnotationParityValue — those are
+// intentionally set to (severity, sev3) so the parity entry can filter
+// on a key that ALREADY exists as ingest-time metadata on one corpus
+// item (ItemInfraRedisFail) AND that setup attaches to a DIFFERENT
+// corpus item post-hoc; both matches must surface through the single
+// shared pair-evaluation path (SR-1.6 provenance-independence proof).
+//
+// Names are deliberately verbose ("annot-fixture-*") so lint hits
+// against literal typing outside testkit read unambiguously as
+// annotation-fixture violations.
+// -----------------------------------------------------------------------
+const (
+	// AnnotationTagPositive is the tag attached to a single corpus item
+	// by the tag-positive entry's setup step; the filter expressed as
+	// {key: AnnotationTagPositive, value: ""} pairs-form matches exactly
+	// that item (grammar decision — see /tmp/dobee-e9-question-1.md).
+	AnnotationTagPositive = "annot-fixture-tag-positive"
+
+	// AnnotationTagAcrossScopes is attached to two corpus items in
+	// different scopes; a scope+tag conjunction must AND-narrow to the
+	// in-scope member only, proving browse+scope composition with the
+	// annotation filter dimension.
+	AnnotationTagAcrossScopes = "annot-fixture-tag-and-scope"
+
+	// AnnotationTagSemantic is attached to one paraphrase-cluster member
+	// so a semantic query + tag filter under E3's set-membership rule
+	// narrows the returned top-k to that member (semantic ranking
+	// composes with the same annotation filter path).
+	AnnotationTagSemantic = "annot-fixture-tag-semantic"
+
+	// AnnotationTagUnmatched is a tag NO setup step attaches. A filter
+	// on it must return an empty result (negative entry — the "value
+	// no item carries" branch of the release-validation acceptance).
+	AnnotationTagUnmatched = "annot-fixture-tag-nomatch"
+
+	// AnnotationParityKey / AnnotationParityValue name a key that
+	// EXISTS as ingest-time metadata on ItemInfraRedisFail (see
+	// eng-infra-emberwatch.jsonl: metadata_json carries
+	// "severity":"sev3") AND is attached post-hoc to a DIFFERENT
+	// corpus item by the parity entry's setup step. A single filter
+	// on {AnnotationParityKey, AnnotationParityValue} must return
+	// both items — the mechanical proof of provenance-independent
+	// filtering (SR-1.6, Epic DONE).
+	AnnotationParityKey   = "severity"
+	AnnotationParityValue = "sev3"
+
+	// AnnotationEmptyMarkerKey is attached with an EMPTY value by the
+	// empty-marker entry's setup step. A filter expressed as
+	// {AnnotationEmptyMarkerKey, ""} must reach the marker item —
+	// SR-1.6's key-exists-marker reachability pin: the marker must be
+	// writable AND reachable through the filter grammar, not
+	// writable-but-unreachable.
+	AnnotationEmptyMarkerKey = "annot-fixture-marker-only"
+)
+
+// AllAnnotationTagLiterals enumerates every annotation-fixture tag/key
+// literal that a test file might type verbatim. The SR-10.1 lint's
+// deny-set includes this set so a test file outside testkit that
+// hand-typed one of these strings fails the lint with the same "use a
+// constant" guidance as the corpus-literal case.
+var AllAnnotationTagLiterals = []string{
+	AnnotationTagPositive,
+	AnnotationTagAcrossScopes,
+	AnnotationTagSemantic,
+	AnnotationTagUnmatched,
+	AnnotationEmptyMarkerKey,
+	// AnnotationParityKey/Value are intentionally excluded — the key
+	// literal "severity" collides with pre-existing ingest-time metadata
+	// (a corpus row already carries it), so denying it in test files
+	// would over-reach the "no-corpus-literals-outside-testkit" intent.
+}
+
 // itemChannel maps every ItemExternalID prefix to its owning channel.
 // Kept alongside the constants so a channel-scoped Load filter can
 // derive the expected item subset without a second source of truth.

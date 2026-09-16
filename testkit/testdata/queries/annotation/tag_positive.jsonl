@@ -1,0 +1,6 @@
+# Tag-positive: setup attaches AnnotationTagPositive to exactly one
+# corpus item, and a browse-mode filter expressed through the pairs
+# grammar as {key:<tag>,value:""} must narrow the result set to that
+# item. Proves the post-hoc annotate write path is visible to a
+# subsequent query through the single shared pair-evaluation code path.
+{"name":"annotation-tag-positive-single-item","mode":"browse","k":10,"setup_annotations":[{"item":"corp-infra-canary-flag","tags":["annot-fixture-tag-positive"]}],"filter":{"pairs":[{"key":"annot-fixture-tag-positive","value":""}]},"expected":{"ordering":"set","items":["corp-infra-canary-flag"]}}

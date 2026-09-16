@@ -55,9 +55,9 @@ type rootFlags struct {
 }
 
 // newRootCmd wires the root command, its global flags, and the subcommand
-// tree. Only the `query` stub is registered here; sibling subcommands
-// (annotate, status, serve, ingest ...) land in later Epics and slot in
-// without restructuring.
+// tree. `query` and `annotate` are registered here; sibling subcommands
+// (status, serve, ingest ...) land in later Epics and slot in without
+// restructuring.
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	flags := &rootFlags{}
 
@@ -72,6 +72,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		"path to the recall state directory (overrides "+config.StateDirEnvVar+")")
 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
+	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
 	return root
 }
 

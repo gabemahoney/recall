@@ -141,6 +141,14 @@ func buildDenySet(t *testing.T) []string {
 	for _, a := range AllAuthors {
 		set[a] = struct{}{}
 	}
+	// E9: annotation-fixture literals used by setup_annotations entries.
+	// The AllAnnotationTagLiterals surface is testkit-authored (no
+	// counterpart in the corpus) so the "derive from corpus" path can't
+	// reach these strings; extend the deny-set explicitly so a test file
+	// hand-typing "annot-fixture-*" fails the lint just like a corpus ID.
+	for _, s := range AllAnnotationTagLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

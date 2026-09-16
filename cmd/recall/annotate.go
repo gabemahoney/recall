@@ -1,0 +1,210 @@
+package main
+
+// `recall annotate` binding (SR-7.2 + SR-7.1). This file wires the flag
+// surface and hands off to core.AnnotateStateDir; there is no resolution,
+// accumulation, or store import here (the SR-7.1 grep-audit —
+// `grep -R internal/store cmd/` returns empty — depends on that
+// discipline).
+//
+// # Flag surface
+//
+//	<item-id>                positional; internal item ID (int64, > 0).
+//	                         Mutually exclusive with --source / --external-id.
+//	--source <s>             +
+//	--external-id <e>        together, the (source, external-id) reference
+//	                         form. Both required if either is set.
+//	--tag <t>                repeatable; bare tag annotation.
+//	--set <k>=<v>            repeatable; kv annotation. Split on the FIRST
+//	                         `=`, so a value may itself contain `=`. Missing
+//	                         `=` or empty key is a parse error naming the
+//	                         offending argument, and no core call is made.
+//	--json                   emit AnnotateResult as JSON (E10 pre-mirror).
+//
+// SR-1.6 pin: no --remove / --delete / --untag / --clear / --detach /
+// --unset / --drop / --purge flag is registered. The structural test in
+// internal/core/annotate_no_remove_test.go walks this package with go/ast
+// and fails if any such flag lands.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gabemahoney/recall/internal/core"
+)
+
+// newAnnotateCmd registers the `annotate` subcommand.
+//
+// The global --state-dir flag is inherited from the root command.
+func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		source     string
+		externalID string
+		rawTags    []string
+		rawSets    []string
+		asJSON     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "annotate [item-id]",
+		Short: "Attach tags and key/value entries to an item",
+		Long: "Attach tags and key/value entries to an existing item. The item is named " +
+			"either by its internal ID (positional argument) or by its (source, external-id) " +
+			"pair via --source and --external-id; the two forms are mutually exclusive.\n" +
+			"\n" +
+			"Tags (--tag) and entries (--set key=value) are repeatable and additive: " +
+			"re-attaching an identical tag or an exact (key,value) pair is an idempotent " +
+			"no-op reported as such. Attaching the same key with a different value " +
+			"accumulates a second row (multi-valued keys). No remove-flavored operation " +
+			"exists on this surface by design (SR-1.6).\n" +
+			"\n" +
+			"--set values may contain '=': the split is on the FIRST '=' only. A --set " +
+			"argument with no '=' or with an empty key is a parse error naming the value.",
+		Args:          cobra.MaximumNArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stateDir, err := resolveStateDir(flags)
+			if err != nil {
+				return err
+			}
+
+			ref, err := parseAnnotateRef(args, source, externalID)
+			if err != nil {
+				return err
+			}
+
+			entries, err := parseSetEntries(rawSets)
+			if err != nil {
+				return err
+			}
+
+			req := core.AnnotateRequest{
+				Ref:     ref,
+				Tags:    append([]string(nil), rawTags...),
+				Entries: entries,
+			}
+
+			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req)
+			if err != nil {
+				return reshapeAnnotateError(err)
+			}
+
+			if asJSON {
+				return renderAnnotateJSON(stdout, res)
+			}
+			return renderAnnotateText(stdout, res)
+		},
+	}
+
+	// Context wiring so RunE has a cancellable context to hand core.
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.StringVar(&source, "source", "",
+		"source component of the (source, external-id) reference (paired with --external-id)")
+	f.StringVar(&externalID, "external-id", "",
+		"external-id component of the (source, external-id) reference (paired with --source)")
+	f.StringArrayVar(&rawTags, "tag", nil,
+		"bare tag to attach (repeatable)")
+	f.StringArrayVar(&rawSets, "set", nil,
+		"key/value entry to attach as key=value (repeatable; split on the first '=')")
+	f.BoolVar(&asJSON, "json", false,
+		"emit the AnnotateResult as JSON instead of a human confirmation")
+	return cmd
+}
+
+// parseAnnotateRef enforces the mutually-exclusive reference form
+// contract:
+//
+//   - exactly one positional argument, OR both --source and --external-id;
+//   - mixing the two forms, supplying neither, or supplying only one of
+//     the pair, is a validation error naming the conflict (SR-5.4 style).
+//
+// The positional argument is parsed as a strictly-positive int64.
+func parseAnnotateRef(args []string, source, externalID string) (core.ItemRef, error) {
+	havePositional := len(args) == 1
+	haveSource := source != ""
+	haveExternalID := externalID != ""
+	haveExternalForm := haveSource || haveExternalID
+
+	if havePositional && haveExternalForm {
+		return core.ItemRef{}, fmt.Errorf(
+			"item reference: positional <item-id> and --source/--external-id are mutually exclusive; supply exactly one form")
+	}
+	if !havePositional && !haveExternalForm {
+		return core.ItemRef{}, fmt.Errorf(
+			"item reference: supply either a positional <item-id> or both --source and --external-id")
+	}
+	if havePositional {
+		id, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
+		if err != nil {
+			return core.ItemRef{}, fmt.Errorf(
+				"item reference: positional <item-id> %q: not a valid integer: %w", args[0], err)
+		}
+		if id <= 0 {
+			return core.ItemRef{}, fmt.Errorf(
+				"item reference: positional <item-id> %q: must be > 0", args[0])
+		}
+		return core.ItemRefByID(id), nil
+	}
+	if !haveSource || !haveExternalID {
+		return core.ItemRef{}, fmt.Errorf(
+			"item reference: --source and --external-id must be supplied together (got --source=%q, --external-id=%q)",
+			source, externalID)
+	}
+	return core.ItemRefByExternal(source, externalID), nil
+}
+
+// parseSetEntries splits each `--set key=value` occurrence on the FIRST
+// `=` so a value may itself contain `=`. An argument with no `=` or an
+// empty key is a validation error naming the offending value; the core
+// call is NOT made on any parse error.
+func parseSetEntries(raw []string) ([]core.AnnotateEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]core.AnnotateEntry, 0, len(raw))
+	for _, s := range raw {
+		idx := strings.IndexByte(s, '=')
+		if idx < 0 {
+			return nil, fmt.Errorf("--set %q: expected key=value", s)
+		}
+		key := s[:idx]
+		val := s[idx+1:]
+		if key == "" {
+			return nil, fmt.Errorf("--set %q: empty key", s)
+		}
+		out = append(out, core.AnnotateEntry{Key: key, Value: val})
+	}
+	return out, nil
+}
+
+// reshapeAnnotateError re-writes core.Annotate's typed errors into
+// operator-facing messages. The core error strings are already
+// informative; reshape only where the flag/argument name delivers a
+// better signpost than the internal wording.
+func reshapeAnnotateError(err error) error {
+	var empty *core.EmptyAnnotateError
+	if errors.As(err, &empty) {
+		return fmt.Errorf("at least one --tag or --set is required")
+	}
+	var inv *core.InvalidAnnotationInputError
+	if errors.As(err, &inv) {
+		switch inv.Field {
+		case "tag":
+			return fmt.Errorf("--tag at index %d: %s", inv.Index, inv.Reason)
+		case "key":
+			return fmt.Errorf("--set at index %d: key %s", inv.Index, inv.Reason)
+		}
+	}
+	// Not-found and invalid-ref errors already carry a clear message;
+	// surface them verbatim through the top-level "recall: <err>"
+	// wrapper. Non-zero exit is handled by the caller returning err.
+	return err
+}

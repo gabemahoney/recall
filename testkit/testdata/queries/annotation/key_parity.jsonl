@@ -1,0 +1,10 @@
+# Key/value parity: the filter key EXISTS as ingest-time metadata on
+# ItemInfraRedisFail (corpus row's metadata_json carries
+# "severity":"sev3") AND setup attaches the SAME key/value to a
+# DIFFERENT corpus item post-hoc (ItemInfraOncallBoot). One filter must
+# return both items, mechanically proving provenance-independent
+# filtering (SR-1.6 / Epic DONE). Ordering=set: the pair-match code
+# path returns items in the underlying ListItems order, which browse
+# mode surfaces newest-first; the assertion is on set membership, not
+# on the specific ordering across the two provenance branches.
+{"name":"annotation-key-parity-metadata-and-annotation","mode":"browse","k":10,"setup_annotations":[{"item":"corp-infra-oncall-boot","entries":[{"key":"severity","value":"sev3"}]}],"filter":{"pairs":[{"key":"severity","value":"sev3"}]},"expected":{"ordering":"set","items":["corp-infra-oncall-boot","corp-infra-redis-fail"]}}

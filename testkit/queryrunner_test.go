@@ -425,6 +425,173 @@ func TestRunEntry_SemanticPassesWhenDrained(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------
+// E9 setup_annotations runner coverage.
+//
+// The runner threads each setup step through core.Annotate (the same
+// entry point cmd/recall uses) BEFORE executing the query, and surfaces
+// a step failure as a RunResult failure whose message names the setup
+// step + the underlying core error. Two paths locked here:
+//
+//   1. Happy path — a browse entry whose expected result is ONLY
+//      satisfiable if the annotation actually landed via the real core
+//      op. If applySetupAnnotations were a stub or the annotation
+//      never reached the store, the browse filter would return an
+//      empty result and the entry would fail the set-membership check.
+//
+//   2. Failure injection — a synthetic entry whose setup step names an
+//      external ID absent from the corpus. The loader would have
+//      caught this at load time, but the synthetic-entry path skips
+//      the loader so the runner must fail on the core.Annotate error
+//      with a diagnostic that identifies the offending SETUP step (not
+//      a confusing result-mismatch downstream).
+// -----------------------------------------------------------------------
+
+// TestRunEntry_SetupAnnotationsAppliedThroughCoreAnnotate proves the
+// setup step's write is visible to the subsequent core.Query. The
+// annotation tag exists ONLY because applySetupAnnotations wrote it —
+// the corpus fixtures never carry AnnotationTagPositive on any item
+// (verified by the negative shipped entry). A missing annotation would
+// therefore fail the set-membership assertion, catching a runner
+// regression that skipped the setup phase.
+func TestRunEntry_SetupAnnotationsAppliedThroughCoreAnnotate(t *testing.T) {
+	h := Load(t)
+	target := ItemInfraRunbookMerge // pick an item unrelated to any shipped annotation entry
+	entry := QueryEntry{
+		File: "synthetic/setup.jsonl", Line: 1, Category: "synthetic",
+		Name: "setup-annotation-lands",
+		Mode: coretype.RetrievalModeBrowse,
+		K:    10,
+		SetupAnnotations: []SetupAnnotation{
+			{
+				Item:   target,
+				ItemID: h.Item(target).ID,
+				Tags:   []string{AnnotationTagPositive},
+			},
+		},
+		FilterSpec: core.FilterSpec{
+			Pairs: []core.KV{{Key: AnnotationTagPositive, Value: ""}},
+		},
+		Expected: ExpectedResult{
+			Ordering: OrderingSet,
+			Items:    []string{target},
+			ItemIDs:  []int64{h.Item(target).ID},
+		},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if !res.Passed {
+		t.Fatalf("setup-annotation entry must pass (setup writes the tag the filter matches): %s",
+			res.FailureMessage)
+	}
+	if len(res.Envelopes) == 0 {
+		t.Fatalf("expected at least one envelope for the annotated item, got zero — annotation did not land")
+	}
+	// Extra pin: the annotated item MUST appear in the returned set.
+	found := false
+	for _, ext := range res.GotExternalIDs {
+		if ext == target {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("annotated item %q not returned; GotExternalIDs = %v", target, res.GotExternalIDs)
+	}
+}
+
+// TestRunEntry_SetupAnnotationsFailureSurfacesAsSetupError constructs
+// a synthetic entry whose setup step names an external ID that doesn't
+// exist in the loaded corpus. core.Annotate returns a not-found error
+// that the runner must forward as a SETUP failure — naming the setup
+// step and the offending item so the operator doesn't chase a query
+// mismatch.
+func TestRunEntry_SetupAnnotationsFailureSurfacesAsSetupError(t *testing.T) {
+	h := Load(t)
+	entry := QueryEntry{
+		File: "synthetic/setup.jsonl", Line: 2, Category: "synthetic",
+		Name: "setup-annotation-fails",
+		Mode: coretype.RetrievalModeBrowse,
+		K:    5,
+		SetupAnnotations: []SetupAnnotation{
+			{
+				// External ID crafted to be absent from the corpus so
+				// core.Annotate returns ItemNotFoundByExternalIDError.
+				// The loader would have rejected this at load time,
+				// but the synthetic-entry path exercises the runner's
+				// runtime failure surface directly.
+				Item:   "corp-nonexistent-setup-target",
+				ItemID: 0,
+				Tags:   []string{AnnotationTagPositive},
+			},
+		},
+		FilterSpec: core.FilterSpec{
+			Scope: ChannelSecTriageRing,
+		},
+		Expected: ExpectedResult{Ordering: OrderingEmpty},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if res.Passed {
+		t.Fatalf("want failure, got pass — runner silently ignored a failing setup step")
+	}
+	msg := res.FailureMessage
+	// Diagnostic must NAME the setup step so the operator sees this is
+	// a setup failure and not a result mismatch.
+	if !strings.Contains(msg, "setup_annotations") {
+		t.Errorf("failure %q does not name the setup step (must say 'setup_annotations')", msg)
+	}
+	if !strings.Contains(msg, "corp-nonexistent-setup-target") {
+		t.Errorf("failure %q does not name the offending item", msg)
+	}
+	if !strings.Contains(msg, entry.Name) || !strings.Contains(msg, entry.File) {
+		t.Errorf("failure %q does not name entry+file", msg)
+	}
+	// The message MUST NOT masquerade as a query/result diff: the
+	// runner never reached core.Query, so wording that says the result
+	// was empty-or-wrong would mislead. Guard against that regression.
+	if strings.Contains(msg, "expected empty") ||
+		strings.Contains(msg, "exact-order mismatch") ||
+		strings.Contains(msg, "set-membership") {
+		t.Errorf("failure %q reads like a result mismatch — should read as a setup failure", msg)
+	}
+}
+
+// TestRunEntry_SetupAnnotationsRunBeforeQuery pins the ordering
+// invariant: applySetupAnnotations MUST run before core.Query. Framed
+// as a browse+scope conjunction over a corpus item that carries the
+// tag only after setup; a passing result proves the write landed
+// before the read.
+func TestRunEntry_SetupAnnotationsRunBeforeQuery(t *testing.T) {
+	h := Load(t)
+	target := ItemLaunchLegalOK // launchpad item with no prior fixture annotation
+	entry := QueryEntry{
+		File: "synthetic/setup.jsonl", Line: 3, Category: "synthetic",
+		Name: "setup-annotation-order",
+		Mode: coretype.RetrievalModeBrowse,
+		K:    10,
+		SetupAnnotations: []SetupAnnotation{
+			{
+				Item:    target,
+				ItemID:  h.Item(target).ID,
+				Entries: []SetupAnnotationEntry{{Key: AnnotationEmptyMarkerKey, Value: ""}},
+			},
+		},
+		FilterSpec: core.FilterSpec{
+			Scope: ChannelProductLaunchpad,
+			Pairs: []core.KV{{Key: AnnotationEmptyMarkerKey, Value: ""}},
+		},
+		Expected: ExpectedResult{
+			Ordering: OrderingSet,
+			Items:    []string{target},
+			ItemIDs:  []int64{h.Item(target).ID},
+		},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if !res.Passed {
+		t.Fatalf("setup step must apply BEFORE core.Query — got failure: %s",
+			res.FailureMessage)
+	}
+}
+
 func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 	// This is a smoke check that the convenience entry point loads the
 	// requested category and executes it end-to-end. The dynamic

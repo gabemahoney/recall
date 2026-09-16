@@ -1,0 +1,7 @@
+# Browse + scope AND-composition: setup attaches AnnotationTagAcrossScopes
+# to TWO items in different scopes (ItemInfraOncallBoot in eng-infra,
+# ItemSecAuditScope in sec-triage). A conjunctive filter combining
+# scope=eng-infra-emberwatch with the tag must AND-narrow to the
+# in-scope member only — proving the tag dimension composes with the
+# first-class scope dimension under browse.
+{"name":"annotation-browse-scope-and-composition","mode":"browse","k":10,"setup_annotations":[{"item":"corp-infra-oncall-boot","tags":["annot-fixture-tag-and-scope"]},{"item":"corp-sec-audit-scope","tags":["annot-fixture-tag-and-scope"]}],"filter":{"scope":"eng-infra-emberwatch","pairs":[{"key":"annot-fixture-tag-and-scope","value":""}]},"expected":{"ordering":"set","items":["corp-infra-oncall-boot"]}}

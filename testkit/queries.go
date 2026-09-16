@@ -33,9 +33,21 @@ package testkit
 //	    "ordering": "exact"  |  "set"  |  "empty",
 //	    "items":    ["corp-infra-canary-flag", "corp-infra-oncall-boot"]
 //	  },
-//	  "fake_tier_only": false              // optional; opts out of the
+//	  "fake_tier_only": false,             // optional; opts out of the
 //	                                       //   tier-portability rule for
 //	                                       //   semantic entries (see below).
+//	  "setup_annotations": [               // optional; E9 extension.
+//	    {
+//	      "item": "corp-...",              //   corpus external ID (any
+//	                                       //   loaded corpus item; the
+//	                                       //   runner resolves it via
+//	                                       //   (SourceSlackfake, external-id)
+//	                                       //   through the REAL core.Annotate
+//	                                       //   entry point).
+//	      "tags":    ["annot-fixture-..."],
+//	      "entries": [{"key":"...","value":"..."}]
+//	    }
+//	  ]
 //	}
 //
 // Field semantics (loud validation names entry+field for every violation):
@@ -50,6 +62,21 @@ package testkit
 //                  A negative k or k>core.MaxK fails at load, naming k.
 //   - filter     — optional; every sub-field is optional. RFC3339
 //                  timestamps parse loudly (bad string names the field).
+//   - setup_annotations — OPTIONAL (E9). List of setup steps the runner
+//                  applies BEFORE executing the query, one core.Annotate
+//                  call per step, via the (source, external-id) reference
+//                  form using SourceSlackfake as the source. Loader
+//                  validation rejects a dangling item reference (item
+//                  not present in the loaded corpus) naming entry+field;
+//                  a step with zero tags AND zero entries is rejected
+//                  the same way core.Annotate would reject it (zero-
+//                  payload). The runner threads any core.Annotate error
+//                  into the entry's failure message — a setup failure
+//                  is a hard fail for that entry, not a silently skipped
+//                  precondition. Per-entry temp-state isolation follows
+//                  the existing convention (idempotency + entry-scoped
+//                  tag/key names in constants.go make shared-harness
+//                  re-runs safe).
 //   - expected   — required. `ordering` chooses how the runner interprets
 //                  `items`:
 //                    * "exact" — the first len(items) envelopes must have
@@ -174,6 +201,12 @@ type QueryEntry struct {
 	// Expected — the acceptance predicate for this entry.
 	Expected ExpectedResult
 
+	// SetupAnnotations is the ordered list of setup steps the runner
+	// applies (through the REAL core.Annotate entry point) BEFORE
+	// executing the query. Nil / empty means "no setup" and is the
+	// pre-E9 default (existing entry files load unmodified).
+	SetupAnnotations []SetupAnnotation
+
 	// FakeTierOnly opts an entry out of the tier-portability rule that
 	// forbids strict-order (ordering=exact) expectations on semantic
 	// entries. Fake-tier-only entries are executed only against the
@@ -181,6 +214,38 @@ type QueryEntry struct {
 	// not preserve their exact rank order. Default false — a semantic
 	// entry with ordering=exact and this flag unset fails at load.
 	FakeTierOnly bool
+}
+
+// SetupAnnotation is one loaded, validated setup step. Item is the
+// corpus external ID as authored on-disk; ItemID is that external ID
+// resolved against the Handle at load time so the runner does not need
+// the Handle to build the core.Annotate reference (the runner still
+// uses the external form on the annotate call so the loader-level
+// validation matches the runtime resolution path).
+type SetupAnnotation struct {
+	// Item is the corpus external ID naming the target of the annotate
+	// step. Guaranteed to resolve against the loaded corpus at load
+	// time (dangling references fail the load).
+	Item string
+	// ItemID is the resolved coretype.Item.ID. Retained for
+	// diagnostics; the runner still calls core.Annotate through the
+	// (source, external-id) form so the write path proves the reference
+	// resolves end-to-end.
+	ItemID int64
+	// Tags is the bare-tag payload for this step.
+	Tags []string
+	// Entries is the kv-entry payload for this step. Value may be the
+	// empty string (SR-1.6 key-exists marker).
+	Entries []SetupAnnotationEntry
+}
+
+// SetupAnnotationEntry mirrors core.AnnotateEntry on the loader side;
+// separate type keeps the on-disk shape independent of the internal/core
+// import graph (loaded QueryEntry can be inspected without importing
+// internal/core from a caller that only reads entries).
+type SetupAnnotationEntry struct {
+	Key   string
+	Value string
 }
 
 // ExpectedResult carries both the file-authored expectation (Ordering,
@@ -203,13 +268,29 @@ type ExpectedResult struct {
 // ------------------------------------------------------------------
 
 type rawEntry struct {
-	Name         string      `json:"name"`
-	Mode         string      `json:"mode,omitempty"`
-	Text         string      `json:"text,omitempty"`
-	K            int         `json:"k,omitempty"`
-	Filter       *rawFilter  `json:"filter,omitempty"`
-	Expected     rawExpected `json:"expected"`
-	FakeTierOnly bool        `json:"fake_tier_only,omitempty"`
+	Name             string             `json:"name"`
+	Mode             string             `json:"mode,omitempty"`
+	Text             string             `json:"text,omitempty"`
+	K                int                `json:"k,omitempty"`
+	Filter           *rawFilter         `json:"filter,omitempty"`
+	Expected         rawExpected        `json:"expected"`
+	FakeTierOnly     bool               `json:"fake_tier_only,omitempty"`
+	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
+}
+
+// rawSetupAnnotate is the on-disk shape of one setup-annotate step.
+// External ID naming aligns with the corpus / core.Annotate boundary
+// (source is not authored — the runner supplies SourceSlackfake, the
+// only source in the seed corpus).
+type rawSetupAnnotate struct {
+	Item    string            `json:"item"`
+	Tags    []string          `json:"tags,omitempty"`
+	Entries []rawSetupKVEntry `json:"entries,omitempty"`
+}
+
+type rawSetupKVEntry struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 type rawFilter struct {
@@ -438,15 +519,74 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 			raw.Name)
 	}
 
+	setup, err := resolveSetupAnnotations(raw.Name, raw.SetupAnnotations, h)
+	if err != nil {
+		return QueryEntry{}, err
+	}
+
 	return QueryEntry{
-		Name:         raw.Name,
-		Mode:         mode,
-		Text:         raw.Text,
-		K:            raw.K,
-		FilterSpec:   spec,
-		Expected:     expected,
-		FakeTierOnly: raw.FakeTierOnly,
+		Name:             raw.Name,
+		Mode:             mode,
+		Text:             raw.Text,
+		K:                raw.K,
+		FilterSpec:       spec,
+		Expected:         expected,
+		FakeTierOnly:     raw.FakeTierOnly,
+		SetupAnnotations: setup,
 	}, nil
+}
+
+// resolveSetupAnnotations validates each raw setup-annotate step and
+// resolves its item reference against the corpus Handle. A dangling
+// item reference, an empty item field, an empty tag, an empty entry
+// key, or a zero-payload step (no tags AND no entries) is a load
+// error naming entry+field per the loader's fail-loud convention.
+func resolveSetupAnnotations(entryName string, raw []rawSetupAnnotate, h *Handle) ([]SetupAnnotation, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]SetupAnnotation, 0, len(raw))
+	for i, r := range raw {
+		if strings.TrimSpace(r.Item) == "" {
+			return nil, fmt.Errorf(
+				"entry %q: setup_annotations[%d].item: empty", entryName, i)
+		}
+		it, ok := h.Items[r.Item]
+		if !ok {
+			return nil, fmt.Errorf(
+				"entry %q: setup_annotations[%d].item: unknown external ID %q "+
+					"(not in loaded corpus)", entryName, i, r.Item)
+		}
+		for j, t := range r.Tags {
+			if strings.TrimSpace(t) == "" {
+				return nil, fmt.Errorf(
+					"entry %q: setup_annotations[%d].tags[%d]: empty or whitespace-only",
+					entryName, i, j)
+			}
+		}
+		entries := make([]SetupAnnotationEntry, 0, len(r.Entries))
+		for j, e := range r.Entries {
+			if e.Key == "" {
+				return nil, fmt.Errorf(
+					"entry %q: setup_annotations[%d].entries[%d].key: empty",
+					entryName, i, j)
+			}
+			entries = append(entries, SetupAnnotationEntry{Key: e.Key, Value: e.Value})
+		}
+		if len(r.Tags) == 0 && len(entries) == 0 {
+			return nil, fmt.Errorf(
+				"entry %q: setup_annotations[%d]: at least one tag or entry is required "+
+					"(zero-payload step would be rejected by core.Annotate at runtime)",
+				entryName, i)
+		}
+		out = append(out, SetupAnnotation{
+			Item:    r.Item,
+			ItemID:  it.ID,
+			Tags:    append([]string(nil), r.Tags...),
+			Entries: entries,
+		})
+	}
+	return out, nil
 }
 
 func buildFilterSpec(rf *rawFilter) (core.FilterSpec, error) {

@@ -125,6 +125,20 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 		}
 	}
 
+	// E9 setup-annotations: apply each step through the REAL core
+	// annotate entry point BEFORE executing the query. The (source,
+	// external-id) reference form is used so the loader-time
+	// validation matches the runtime resolution path (a dangling
+	// reference would already have been caught at load; here a store
+	// error is a runtime infrastructure fault surfaced as a failure).
+	if msg := applySetupAnnotations(ctx, h, entry); msg != "" {
+		return RunResult{
+			Entry: entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s",
+				entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+
 	req := buildRequest(entry)
 	queryOpts := make([]core.QueryOption, 0, 1)
 	if cfg.embedder != nil {
@@ -209,6 +223,33 @@ func semanticPreconditions(ctx context.Context, h *Handle, entry QueryEntry, cfg
 			"drained-queue precondition failed: %d pending + %d in_progress embed row(s) remain; "+
 				"Load with Options.Drain=&DrainOptions{Mode:DrainFull} before running semantic entries",
 			counts.Pending, counts.InProgress)
+	}
+	return ""
+}
+
+// applySetupAnnotations runs entry.SetupAnnotations through
+// core.Annotate before the query executes. Each step maps to one
+// core.Annotate call using (SourceSlackfake, step.Item) — the same
+// entry point the CLI binding uses, so a setup that would fail at the
+// CLI fails here identically. Returns "" on success or a diagnostic
+// message on the first failure (fail-loud: no step is applied after a
+// prior step reported an error).
+func applySetupAnnotations(ctx context.Context, h *Handle, entry QueryEntry) string {
+	for i, step := range entry.SetupAnnotations {
+		entries := make([]core.AnnotateEntry, len(step.Entries))
+		for j, e := range step.Entries {
+			entries[j] = core.AnnotateEntry{Key: e.Key, Value: e.Value}
+		}
+		_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
+			Ref:     core.ItemRefByExternal(SourceSlackfake, step.Item),
+			Tags:    append([]string(nil), step.Tags...),
+			Entries: entries,
+		})
+		if err != nil {
+			return fmt.Sprintf(
+				"setup_annotations[%d] (item=%q): core.Annotate: %v",
+				i, step.Item, err)
+		}
 	}
 	return ""
 }
