@@ -82,8 +82,8 @@ type Annotation struct {
 type PendingKind string
 
 const (
-	PendingChunk            PendingKind = "chunk"
-	PendingEmbed            PendingKind = "embed"
-	PendingEditPropagate    PendingKind = "edit-propagate"
-	PendingDeletePropagate  PendingKind = "delete-propagate"
+	PendingChunk           PendingKind = "chunk"
+	PendingEmbed           PendingKind = "embed"
+	PendingEditPropagate   PendingKind = "edit-propagate"
+	PendingDeletePropagate PendingKind = "delete-propagate"
 )

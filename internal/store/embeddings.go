@@ -266,17 +266,17 @@ type KNNHit struct {
 
 // KNNQuery scopes a KNN read.
 //
-//   • Vector is the query embedding (must be EmbeddingDim floats).
-//   • Kind picks the row family. It is REQUIRED — an empty value is
+//   - Vector is the query embedding (must be EmbeddingDim floats).
+//   - Kind picks the row family. It is REQUIRED — an empty value is
 //     rejected. That enforces the ticket contract that the single
 //     KNN SQL always applies a kind constraint, and it stops a
 //     caller from accidentally scoring item and chunk vectors in
 //     the same result set (their distances live in different spaces
 //     for future chunk-embedding strategies).
-//   • Source / Scope are optional partition-key filters. They are
+//   - Source / Scope are optional partition-key filters. They are
 //     added when non-empty. Leave them empty to search across a
 //     partition axis.
-//   • K is the number of nearest neighbours to request. Must be > 0.
+//   - K is the number of nearest neighbours to request. Must be > 0.
 type KNNQuery struct {
 	Vector []float32
 	Kind   EmbeddingKind
@@ -292,13 +292,13 @@ type KNNQuery struct {
 //
 // The constructed query ALWAYS applies, in order:
 //
-//   • `embedding MATCH ?` — the vec0 KNN primitive
-//   • `k = ?`             — vec0 result cap
-//   • `model_id = ?`      — the DB's active model ID (SR-1.4:
-//                            structural, not conventional)
-//   • `kind = ?`          — required; item vs chunk
-//   • `source = ?`        — optional partition filter
-//   • `scope = ?`         — optional partition filter
+//   - `embedding MATCH ?` — the vec0 KNN primitive
+//   - `k = ?`             — vec0 result cap
+//   - `model_id = ?`      — the DB's active model ID (SR-1.4:
+//     structural, not conventional)
+//   - `kind = ?`          — required; item vs chunk
+//   - `source = ?`        — optional partition filter
+//   - `scope = ?`         — optional partition filter
 //
 // If no active model ID is recorded, KNNSearch returns
 // ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the

@@ -176,21 +176,21 @@ type ExpectedResult struct {
 // ------------------------------------------------------------------
 
 type rawEntry struct {
-	Name     string       `json:"name"`
-	Mode     string       `json:"mode"`
-	Text     string       `json:"text,omitempty"`
-	K        int          `json:"k,omitempty"`
-	Filter   *rawFilter   `json:"filter,omitempty"`
-	Expected rawExpected  `json:"expected"`
+	Name     string      `json:"name"`
+	Mode     string      `json:"mode"`
+	Text     string      `json:"text,omitempty"`
+	K        int         `json:"k,omitempty"`
+	Filter   *rawFilter  `json:"filter,omitempty"`
+	Expected rawExpected `json:"expected"`
 }
 
 type rawFilter struct {
-	Source string     `json:"source,omitempty"`
-	Scope  string     `json:"scope,omitempty"`
-	Author string     `json:"author,omitempty"`
-	After  string     `json:"after,omitempty"`
-	Before string     `json:"before,omitempty"`
-	Pairs  []rawKV    `json:"pairs,omitempty"`
+	Source string  `json:"source,omitempty"`
+	Scope  string  `json:"scope,omitempty"`
+	Author string  `json:"author,omitempty"`
+	After  string  `json:"after,omitempty"`
+	Before string  `json:"before,omitempty"`
+	Pairs  []rawKV `json:"pairs,omitempty"`
 }
 
 type rawKV struct {

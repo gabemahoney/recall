@@ -15,10 +15,52 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embed/tei"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/testingester"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// EmbedderKind selects which Embedder implementation the harness
+// wires up. The unit-tier default is the deterministic fake; the
+// release tier flips to a real TEI endpoint (SR-10.2).
+type EmbedderKind int
+
+const (
+	// EmbedderFake is the deterministic concept-basis fake. Requires
+	// a non-nil EmbedderOptions.ConceptTable.
+	EmbedderFake EmbedderKind = iota
+	// EmbedderTEI is a real loopback TEI HTTP client. Requires
+	// EmbedderOptions.TEIBaseURL.
+	EmbedderTEI
+)
+
+// EmbedderOptions bundles the harness's embedder-selection knobs.
+// It hangs off Options.Embedder so callers who do not need an
+// Embedder can leave the whole struct zero. Load synthesises an
+// Embedder only when this is set — the store-only path stays
+// unchanged.
+type EmbedderOptions struct {
+	// Kind selects the backend. Zero value is EmbedderFake.
+	Kind EmbedderKind
+
+	// ConceptTable is required for EmbedderFake. testkit does NOT
+	// hardcode a concept table — the caller (or a downstream
+	// testkit helper such as testkit's paraphrase-corpus fixture)
+	// supplies it, matching t3.o7w.cc.v8.n9's "the concept table is
+	// supplied by testkit, not hardcoded" contract at the API
+	// boundary between fake and its consumers.
+	ConceptTable *fake.ConceptTable
+
+	// FakeSeed pins the fake's PRNG seed. Zero uses the fake's
+	// default seed.
+	FakeSeed uint64
+
+	// TEIBaseURL is required for EmbedderTEI. Must be a loopback
+	// URL; the TEI client constructor enforces that structurally.
+	TEIBaseURL string
+}
 
 // corpusFS embeds every *.jsonl file under testdata/corpus/ into the
 // package binary. Chosen over runtime.Caller-based lookup because
@@ -54,6 +96,12 @@ type Options struct {
 	// runs on the filtered subset — a constant belonging to an omitted
 	// channel is skipped rather than treated as missing.
 	Channels []string
+
+	// Embedder, when non-nil, tells Load to build an Embedder and
+	// expose it on Handle.Embedder. Leave nil (the default) for
+	// suites that do not need vectors — the existing store-only
+	// path is unaffected.
+	Embedder *EmbedderOptions
 }
 
 // Handle is what Load returns: an open store, the core sink that fed
@@ -80,6 +128,12 @@ type Handle struct {
 	// store, timestamps re-round-tripped through SQLite) reflects the
 	// state test code will observe when it queries the store directly.
 	Items map[string]coretype.Item
+
+	// Embedder is the Embedder that Load built when Options.Embedder
+	// was set; nil otherwise. Suites that need to embed queries or
+	// verify ranking pull vectors through this handle rather than
+	// constructing a backend themselves.
+	Embedder core.Embedder
 
 	closeOnce sync.Once
 	closeErr  error
@@ -163,11 +217,44 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		items[id] = it
 	}
 
+	var emb core.Embedder
+	if opt.Embedder != nil {
+		emb, err = buildEmbedder(opt.Embedder)
+		if err != nil {
+			tb.Fatalf("testkit.Load: build embedder: %v", err)
+		}
+	}
+
 	return &Handle{
 		Store:    s,
 		Sink:     sink,
 		StateDir: stateDir,
 		Items:    items,
+		Embedder: emb,
+	}
+}
+
+// buildEmbedder maps EmbedderOptions to a concrete Embedder. Kept
+// separate from Load so the branching stays legible; each case is
+// small and only touches one implementation package.
+func buildEmbedder(opts *EmbedderOptions) (core.Embedder, error) {
+	switch opts.Kind {
+	case EmbedderFake:
+		if opts.ConceptTable == nil {
+			return nil, fmt.Errorf("EmbedderFake requires ConceptTable")
+		}
+		var fakeOpts []fake.Option
+		if opts.FakeSeed != 0 {
+			fakeOpts = append(fakeOpts, fake.WithSeed(opts.FakeSeed))
+		}
+		return fake.New(opts.ConceptTable, fakeOpts...)
+	case EmbedderTEI:
+		if opts.TEIBaseURL == "" {
+			return nil, fmt.Errorf("EmbedderTEI requires TEIBaseURL")
+		}
+		return tei.New(tei.Options{BaseURL: opts.TEIBaseURL})
+	default:
+		return nil, fmt.Errorf("unknown EmbedderKind %d", opts.Kind)
 	}
 }
 

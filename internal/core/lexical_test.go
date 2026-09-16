@@ -370,7 +370,7 @@ func TestLexical_TokenizerIsCaseInsensitive(t *testing.T) {
 
 	cases := []string{
 		strings.ToUpper(testkit.TokenSolo),
-		strings.Title(testkit.TokenSolo),                       //nolint:staticcheck // Title is fine for ASCII fixture.
+		strings.Title(testkit.TokenSolo), //nolint:staticcheck // Title is fine for ASCII fixture.
 		strings.ToUpper(testkit.TokenSolo[:3]) + testkit.TokenSolo[3:],
 	}
 	for _, variant := range cases {

@@ -340,7 +340,7 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 		{
 			name:    "dangling item reference",
 			relPath: "lexical/bad-dangling.jsonl",
-			body: `{"name":"dangling-ref","mode":"lexical","text":"x","expected":{"ordering":"set","items":["corp-does-not-exist"]}}`,
+			body:    `{"name":"dangling-ref","mode":"lexical","text":"x","expected":{"ordering":"set","items":["corp-does-not-exist"]}}`,
 			// The dangling-ID literal is synthetic, not a real corpus ID,
 			// so SR-10.1 does not fire.
 			wantSubs:    []string{"dangling-ref", "expected.items", "corp-does-not-exist"},

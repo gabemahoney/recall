@@ -68,6 +68,14 @@ var itemsWithoutMetadata = []string{
 	ItemBetaErrorPunct,
 	ItemBetaNearMissOne,
 	ItemBetaNearMissTwo,
+
+	// E3 semantic fixtures — paraphrase clusters, similarity gradient,
+	// distractors. Their purpose is concept-basis activation, not
+	// metadata coverage; all carry empty MetadataJSON.
+	ItemInfraStorageCompact, ItemInfraOnboardingDocs,
+	ItemInfraBillingSpike, ItemInfraPostmortemDraft, ItemInfraKeyRefresh,
+	ItemLaunchBudgetShock, ItemLaunchBackendPurge, ItemLaunchRetroSync,
+	ItemSecCredPurge, ItemSecTeamRetro, ItemSecTeamLunch,
 }
 
 // isEmptyMetadata returns true for both the JSON-empty ("{}") and
@@ -177,9 +185,9 @@ func TestLoad_ChannelDistribution(t *testing.T) {
 		counts[it.Scope]++
 	}
 	want := map[string]int{
-		ChannelEngInfraEmberwatch: 10,
-		ChannelProductLaunchpad:   5,
-		ChannelSecTriageRing:      4,
+		ChannelEngInfraEmberwatch: 15, // 10 original narrative + 5 E3 semantic fixtures
+		ChannelProductLaunchpad:   8,  // 5 original + 3 E3 semantic fixtures
+		ChannelSecTriageRing:      7,  // 4 original + 3 E3 semantic fixtures
 		ChannelSearchQualityAlpha: 5,
 		ChannelSearchQualityBeta:  4,
 	}
@@ -354,9 +362,10 @@ func TestLoad_RowsLandInCanonicalTable(t *testing.T) {
 // failure (covered elsewhere).
 func TestLoad_ChannelsFilter(t *testing.T) {
 	h := Load(t, Options{Channels: []string{ChannelSecTriageRing}})
-	// sec-triage-ring has 4 items — everything else must be absent.
-	if len(h.Items) != 4 {
-		t.Fatalf("filtered Load: got %d items, want 4", len(h.Items))
+	// sec-triage-ring has 7 items (4 original + 3 E3 semantic fixtures)
+	// — everything else must be absent.
+	if len(h.Items) != 7 {
+		t.Fatalf("filtered Load: got %d items, want 7", len(h.Items))
 	}
 	for id := range h.Items {
 		if !strings.HasPrefix(id, "corp-sec-") {

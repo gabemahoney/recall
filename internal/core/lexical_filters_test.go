@@ -285,9 +285,9 @@ func TestLexicalFilters_AuthorComposition(t *testing.T) {
 func TestLexicalFilters_AfterBeforeComposition(t *testing.T) {
 	h := testkit.Load(t)
 
-	beaconOne := h.Item(testkit.ItemAlphaBeaconOne)      // earliest
-	beaconTwo := h.Item(testkit.ItemAlphaBeaconTwo)      // middle
-	beaconThree := h.Item(testkit.ItemBetaBeaconThree)   // latest
+	beaconOne := h.Item(testkit.ItemAlphaBeaconOne)    // earliest
+	beaconTwo := h.Item(testkit.ItemAlphaBeaconTwo)    // middle
+	beaconThree := h.Item(testkit.ItemBetaBeaconThree) // latest
 
 	// After = middle timestamp: excludes ItemAlphaBeaconOne, keeps two
 	// (SQL `timestamp >= after` inclusive).

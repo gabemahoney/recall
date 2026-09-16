@@ -103,6 +103,29 @@ const (
 	ItemBetaErrorPunct  = "corp-beta-error-punct"
 	ItemBetaNearMissOne = "corp-beta-near-miss-one"
 	ItemBetaNearMissTwo = "corp-beta-near-miss-two"
+
+	// E3 semantic fixtures added in eng-infra-emberwatch (+5).
+	// These sit alongside the ten original narrative-shaped items and
+	// participate in the paraphrase clusters, similarity gradient, and
+	// distractor sets exported below.
+	ItemInfraStorageCompact  = "corp-infra-storage-compact"  // PB paraphrase (DB cleanup)
+	ItemInfraOnboardingDocs  = "corp-infra-onboarding-docs"  // distractor
+	ItemInfraBillingSpike    = "corp-infra-billing-spike"    // PA paraphrase (cost surprise)
+	ItemInfraPostmortemDraft = "corp-infra-postmortem-draft" // gradient (closest to incident-review query)
+	ItemInfraKeyRefresh      = "corp-infra-key-refresh"      // PC paraphrase (credential rotation)
+
+	// E3 semantic fixtures added in product-launchpad (+3). Two of
+	// these (budget-shock, backend-purge) live in this channel so a
+	// scope-filtered semantic query can prove the nearest cluster
+	// neighbor may sit outside the requested scope.
+	ItemLaunchBudgetShock  = "corp-launch-budget-shock"  // PA paraphrase, out-of-scope member
+	ItemLaunchBackendPurge = "corp-launch-backend-purge" // PB paraphrase, out-of-scope member
+	ItemLaunchRetroSync    = "corp-launch-retro-sync"    // gradient (mid similarity)
+
+	// E3 semantic fixtures added in sec-triage-ring (+3).
+	ItemSecCredPurge = "corp-sec-cred-purge" // PC paraphrase (credential rotation)
+	ItemSecTeamRetro = "corp-sec-team-retro" // gradient (weakest similarity)
+	ItemSecTeamLunch = "corp-sec-team-lunch" // distractor
 )
 
 // AllItemExternalIDs enumerates every corpus item constant in the
@@ -114,12 +137,16 @@ var AllItemExternalIDs = []string{
 	ItemInfraPostgresVac, ItemInfraRedisFail, ItemInfraDeployRetro,
 	ItemInfraKernelCVE, ItemInfraCostAlert, ItemInfraCacheWarmup,
 	ItemInfraRunbookMerge,
+	ItemInfraStorageCompact, ItemInfraOnboardingDocs,
+	ItemInfraBillingSpike, ItemInfraPostmortemDraft, ItemInfraKeyRefresh,
 
 	ItemLaunchPRDSigned, ItemLaunchBetaInvites, ItemLaunchCopyDraft,
 	ItemLaunchMetricsPlan, ItemLaunchLegalOK,
+	ItemLaunchBudgetShock, ItemLaunchBackendPurge, ItemLaunchRetroSync,
 
 	ItemSecPhishReport, ItemSecAuditScope, ItemSecTokenRotate,
 	ItemSecVulnReport,
+	ItemSecCredPurge, ItemSecTeamRetro, ItemSecTeamLunch,
 
 	ItemAlphaBeaconOne, ItemAlphaBeaconTwo, ItemAlphaFreqTriple,
 	ItemAlphaFreqSingle, ItemAlphaSoloToken,
@@ -191,6 +218,140 @@ const (
 	TimestampBeforeAll  = "2027-01-01T00:00:00Z"
 	TimestampAfterAll   = "2027-03-01T00:00:00Z"
 )
+
+// -----------------------------------------------------------------------
+// E3 semantic fixture surface — paraphrase clusters, similarity gradient,
+// distractors, and the conceptual queries that pair with them.
+//
+// Design rules (enforced by testkit self-tests):
+//
+//   - Cluster members are natural-language rewordings of one concept
+//     authored by different people at different timestamps.
+//   - At least one cluster member lives in a different scope from the
+//     rest so a scope-filtered semantic query proves the nearest
+//     neighbor may sit outside the requested scope (SR-10.1
+//     out-of-filter proof for semantic mode).
+//   - Each cluster's paired ConceptQuery* text and every cluster
+//     member's text are token-disjoint (content tokens only, after
+//     lowercase/alphanumeric split and stopword removal) — asserted
+//     mechanically by TestConceptQueries_TokenDisjointFromCorpusMembers.
+//     This is the "genuine semantic similarity, not lexical stuffing"
+//     invariant.
+//   - Each cluster's concept keywords (see testkit/concepts.go) contain
+//     real words present in the actual corpus texts and query, so the
+//     concept-basis fake and a real embedding model rank cluster
+//     members above unrelated items for the same query.
+//
+// Timestamp positioning: PA1 (2027-01-24) + PA3 (2027-01-25) sit before
+// SemanticTimeCutoff; PA2 (2027-02-04) sits after it. Semantic + time
+// filter tests use these to prove a filter excludes a paraphrase whose
+// meaning would otherwise be closest.
+// -----------------------------------------------------------------------
+
+// ConceptQuery* strings are the canonical conceptual queries paired
+// with each paraphrase cluster / gradient. They are content-token
+// disjoint from every member of their cluster (a mechanical assertion
+// lives in testkit/corpus_test.go). Passed into semantic-mode entries
+// as `text`.
+const (
+	ConceptQueryCostSurprise   = "unexpected surge in monthly infrastructure spending numbers"
+	ConceptQueryDbCleanup      = "background purge of stale index pages during quiet hours"
+	ConceptQueryCredRotation   = "routine replacement of privileged authentication secrets"
+	ConceptQueryIncidentReview = "documenting takeaways from the recent production disruption"
+)
+
+// ClusterCostSurpriseIDs is the paraphrase cluster for
+// ConceptQueryCostSurprise. Member ItemLaunchBudgetShock lives in
+// ChannelProductLaunchpad while the other two live in
+// ChannelEngInfraEmberwatch — the out-of-scope member.
+var ClusterCostSurpriseIDs = []string{
+	ItemInfraCostAlert,
+	ItemLaunchBudgetShock,
+	ItemInfraBillingSpike,
+}
+
+// ClusterDbCleanupIDs is the paraphrase cluster for
+// ConceptQueryDbCleanup. ItemLaunchBackendPurge is the
+// different-scope member.
+var ClusterDbCleanupIDs = []string{
+	ItemInfraPostgresVac,
+	ItemInfraStorageCompact,
+	ItemLaunchBackendPurge,
+}
+
+// ClusterCredRotationIDs is the paraphrase cluster for
+// ConceptQueryCredRotation. ItemInfraKeyRefresh is the
+// different-scope member (eng-infra vs. sec-triage).
+var ClusterCredRotationIDs = []string{
+	ItemSecTokenRotate,
+	ItemInfraKeyRefresh,
+	ItemSecCredPurge,
+}
+
+// AllParaphraseClusters is the ordered enumeration of paraphrase
+// clusters. Self-tests iterate this to enforce the disjointness
+// invariant uniformly.
+var AllParaphraseClusters = []struct {
+	Name  string
+	Query string
+	IDs   []string
+}{
+	{"cost_surprise", ConceptQueryCostSurprise, ClusterCostSurpriseIDs},
+	{"db_cleanup", ConceptQueryDbCleanup, ClusterDbCleanupIDs},
+	{"cred_rotation", ConceptQueryCredRotation, ClusterCredRotationIDs},
+}
+
+// GradientIncidentOrder pins the required semantic ordering for
+// ConceptQueryIncidentReview: index 0 is the closest paraphrase, index
+// N-1 is the farthest. Runner tests assert this exact rank order.
+var GradientIncidentOrder = []string{
+	ItemInfraPostmortemDraft, // sev-2 postmortem write-up — closest
+	ItemLaunchRetroSync,      // reliability blip walkthrough — mid
+	ItemSecTeamRetro,         // sprint retrospective — weakest
+}
+
+// DistractorIDs are corpus items that share no concept with any of the
+// paraphrase clusters or the incident-review gradient. They exist for
+// margin assertions: a semantic query for any concept must rank every
+// cluster member strictly above every distractor.
+var DistractorIDs = []string{
+	ItemInfraOnboardingDocs,
+	ItemSecTeamLunch,
+}
+
+// SemanticTimeCutoff splits ClusterCostSurpriseIDs by timestamp:
+// ItemInfraCostAlert (2027-01-24) and ItemInfraBillingSpike (2027-01-25)
+// fall BEFORE; ItemLaunchBudgetShock (2027-02-04) falls AFTER. Semantic
+// + after/before tests use this constant to prove a time filter
+// excludes a paraphrase whose meaning would otherwise be closest.
+const SemanticTimeCutoff = "2027-02-01T00:00:00Z"
+
+// ClusterCostSurpriseBeforeCutoff / AfterCutoff pin the partition.
+var (
+	ClusterCostSurpriseBeforeCutoff = []string{ItemInfraCostAlert, ItemInfraBillingSpike}
+	ClusterCostSurpriseAfterCutoff  = []string{ItemLaunchBudgetShock}
+)
+
+// ConceptQueryStopwords is the deny-list of tokens excluded when the
+// self-test computes content-token disjointness between a ConceptQuery
+// and its cluster members. Kept in the exported surface so the
+// disjointness rule is inspectable in one place.
+var ConceptQueryStopwords = map[string]struct{}{
+	"a": {}, "an": {}, "the": {}, "and": {}, "or": {}, "of": {},
+	"to": {}, "for": {}, "on": {}, "in": {}, "is": {}, "at": {},
+	"by": {}, "with": {}, "from": {}, "our": {}, "we": {}, "i": {},
+	"this": {}, "that": {}, "these": {}, "those": {}, "be": {},
+	"are": {}, "was": {}, "were": {}, "will": {}, "has": {},
+	"have": {}, "had": {}, "it": {}, "its": {}, "as": {}, "but": {},
+	"if": {}, "so": {}, "up": {}, "out": {}, "into": {}, "over": {},
+	"again": {}, "once": {}, "no": {}, "not": {}, "my": {}, "me": {},
+	"us": {}, "you": {}, "your": {}, "all": {}, "every": {}, "some": {},
+	"any": {}, "other": {}, "them": {}, "they": {}, "do": {},
+	"does": {}, "did": {}, "would": {}, "should": {}, "could": {},
+	"may": {}, "might": {}, "must": {}, "than": {}, "then": {},
+	"when": {}, "where": {}, "why": {}, "how": {}, "what": {},
+	"who": {}, "which": {}, "been": {}, "s": {}, "next": {},
+}
 
 // itemChannel maps every ItemExternalID prefix to its owning channel.
 // Kept alongside the constants so a channel-scoped Load filter can

@@ -1,0 +1,459 @@
+// Package fake is the deterministic Embedder used at the unit test
+// tier (SR-10.2). It is NOT a mock — its output is a designed
+// function of the input text and a testkit-supplied concept table,
+// so ranking behaviour under the fake is predictable and matches the
+// intent of the corpus / queries that also run against real TEI at
+// the release tier.
+//
+// Design (per t3.o7w.cc.v8.n9):
+//
+//   - The concept table maps each concept keyword to a mutually
+//     orthogonal basis vector. Basis generation is seeded and
+//     deterministic — Gram-Schmidt over a seeded PRNG produces the
+//     same orthonormal basis on every run and on every fresh
+//     instance.
+//   - A text embeds to the L2-normalised sum of the basis vectors
+//     of every concept whose keyword appears in it, PLUS a
+//     deterministic low-magnitude hash component derived from the
+//     text bytes. The hash component guarantees a non-zero vector
+//     for texts with no matching concepts and adds a small,
+//     content-dependent perturbation so that identical concept
+//     overlap does not force identical vectors when the surface
+//     text differs.
+//   - Cosine similarity is therefore a designed function of
+//     concept overlap: two texts sharing more concepts have
+//     strictly higher cosine similarity than two sharing fewer
+//     (the hash component's magnitude is small enough not to
+//     invert that ordering for realistic concept-count
+//     differences).
+//
+// Nothing here does map-iteration; every ordered pass is over a
+// slice sorted at construction time.
+package fake
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"math/rand/v2"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// ModelID is the fixed identity the fake reports through Probe. It
+// is stable across builds so unit-tier tests exercise the same
+// active-model-ID plumbing (SR-1.4) as production without depending
+// on the real Qwen3 identifier.
+const ModelID = "recall-fake-embedder-v1"
+
+// Dim is the vector dimension the fake produces. Aliased from the
+// store's constant so a future change lands in one place.
+const Dim = store.EmbeddingDim
+
+// hashComponentMagnitude bounds the L2 norm of the hash-derived
+// perturbation added to every embedding. Small enough that concept
+// overlap dominates cosine similarity — for typical concept-basis
+// contributions of unit magnitude, a 1e-3 hash tail cannot flip the
+// ordering induced by "one more shared concept" — yet large enough
+// that texts with no concepts still land on a well-defined,
+// non-zero point in the space.
+const hashComponentMagnitude = 1e-3
+
+// defaultBasisSeed seeds the PRNG that generates the concept basis
+// when the caller does not supply a seed. Fixed value keeps default
+// tests reproducible; callers pass a non-zero seed via WithSeed to
+// exercise seed independence.
+const defaultBasisSeed uint64 = 0x5EED_C0DE_FA1E_B00B
+
+// ConceptTable is the testkit-owned mapping from concept name to the
+// keywords that trigger it. testkit constructs one via NewConceptTable
+// and passes it to New. The zero value is invalid.
+//
+// The type is exported so testkit and downstream test suites can
+// share a single canonical shape. All ordered iteration lives on the
+// sorted slice below; callers cannot introduce map-iteration order
+// dependencies.
+type ConceptTable struct {
+	// entries are sorted by concept name at construction time. The
+	// sort order fixes each concept's axis in the basis.
+	entries []conceptEntry
+}
+
+// conceptEntry pairs one concept with its trigger keywords. Keywords
+// are lowercased at construction so text matching is
+// case-insensitive without allocating per lookup.
+type conceptEntry struct {
+	concept  string
+	keywords []string
+}
+
+// NewConceptTable builds a ConceptTable from a concept→keywords map.
+// Concepts and keywords are validated (non-empty, deduplicated,
+// lowercased) at construction so the hot path is a linear scan of a
+// stable slice. Returns an error when the input violates the shape;
+// callers surface the error in test setup so a typo in a concept
+// table is loud, not silent.
+//
+// Map iteration order does NOT influence the resulting ConceptTable:
+// entries are sorted by concept name, and each concept's keyword
+// slice is sorted independently.
+func NewConceptTable(m map[string][]string) (*ConceptTable, error) {
+	if len(m) == 0 {
+		return nil, errors.New("fake.NewConceptTable: at least one concept required")
+	}
+	if len(m) > Dim {
+		return nil, fmt.Errorf(
+			"fake.NewConceptTable: %d concepts exceeds basis capacity %d",
+			len(m), Dim,
+		)
+	}
+	entries := make([]conceptEntry, 0, len(m))
+	seenConcept := make(map[string]struct{}, len(m))
+	for concept, kws := range m {
+		c := strings.TrimSpace(concept)
+		if c == "" {
+			return nil, errors.New("fake.NewConceptTable: empty concept name")
+		}
+		if _, dup := seenConcept[c]; dup {
+			return nil, fmt.Errorf("fake.NewConceptTable: duplicate concept %q", c)
+		}
+		seenConcept[c] = struct{}{}
+		if len(kws) == 0 {
+			return nil, fmt.Errorf("fake.NewConceptTable: concept %q has no keywords", c)
+		}
+		normed := make([]string, 0, len(kws))
+		seenKW := make(map[string]struct{}, len(kws))
+		for _, k := range kws {
+			kk := strings.ToLower(strings.TrimSpace(k))
+			if kk == "" {
+				return nil, fmt.Errorf("fake.NewConceptTable: concept %q has empty keyword", c)
+			}
+			if _, dup := seenKW[kk]; dup {
+				continue
+			}
+			seenKW[kk] = struct{}{}
+			normed = append(normed, kk)
+		}
+		sort.Strings(normed)
+		entries = append(entries, conceptEntry{concept: c, keywords: normed})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].concept < entries[j].concept })
+	return &ConceptTable{entries: entries}, nil
+}
+
+// Concepts returns the concept names in the fixed axis order the
+// basis assigns to them. Exposed so tests and testkit code can
+// introspect what the table covers without relying on
+// map-iteration order.
+func (t *ConceptTable) Concepts() []string {
+	out := make([]string, len(t.entries))
+	for i, e := range t.entries {
+		out[i] = e.concept
+	}
+	return out
+}
+
+// Option configures New. Kept small; new axes append here without
+// churning existing callers.
+type Option func(*config)
+
+type config struct {
+	seed uint64
+}
+
+// WithSeed pins the PRNG seed used to generate the concept basis.
+// Callers rarely need this — the default seed keeps the basis
+// stable across runs of the same test suite. Tests that verify
+// seed-invariant properties pass distinct seeds.
+func WithSeed(seed uint64) Option { return func(c *config) { c.seed = seed } }
+
+// Embedder is the concept-basis fake. It satisfies core.Embedder.
+type Embedder struct {
+	table *ConceptTable
+	// basis[i] is the orthonormal basis vector for
+	// table.entries[i].concept. Each row is length Dim and unit L2
+	// norm. Rows are mutually orthogonal (Gram-Schmidt over a
+	// seeded PRNG). Computed once at construction so Embed is a
+	// pure read.
+	basis [][]float32
+}
+
+// New builds a fake Embedder. Returns an error only for a nil or
+// empty table; basis generation is infallible for tables of size
+// ≤ Dim (validated in NewConceptTable).
+func New(table *ConceptTable, opts ...Option) (*Embedder, error) {
+	if table == nil {
+		return nil, errors.New("fake.New: nil concept table")
+	}
+	if len(table.entries) == 0 {
+		return nil, errors.New("fake.New: empty concept table")
+	}
+	cfg := config{seed: defaultBasisSeed}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	basis := generateBasis(len(table.entries), cfg.seed)
+	return &Embedder{table: table, basis: basis}, nil
+}
+
+// Embed applies embedOne to each input. Preserves order; no
+// deduplication.
+func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, errors.New("fake.Embedder.Embed: texts must be non-empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = e.embedOne(t)
+	}
+	return out, nil
+}
+
+// EmbedOne is the query-path shape.
+func (e *Embedder) EmbedOne(ctx context.Context, text string) ([]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return e.embedOne(text), nil
+}
+
+// Probe returns the fixed fake identity and the fake's dimension.
+// Never errors: the fake has no backend to be unreachable from.
+func (e *Embedder) Probe(ctx context.Context) (core.ProbeResult, error) {
+	return core.ProbeResult{ModelID: ModelID, Dim: Dim}, nil
+}
+
+// embedOne is the pure vector construction. It:
+//
+//  1. Tokenises text into a set of lowercase word tokens.
+//  2. Finds the concept indices whose keywords appear in that set,
+//     in the concept table's fixed axis order (NO map iteration).
+//  3. Sums the corresponding basis vectors.
+//  4. Adds a low-magnitude hash-derived vector so no text ever
+//     embeds to zero and identical concept overlap on different
+//     surface text still separates.
+//  5. L2-normalises the result.
+func (e *Embedder) embedOne(text string) []float32 {
+	tokenSet := tokenize(text)
+
+	vec := make([]float32, Dim)
+
+	// Concept contributions — iterated in the ConceptTable's sort
+	// order, so the accumulation is bit-identical across runs.
+	for i, entry := range e.table.entries {
+		if !anyKeywordPresent(entry.keywords, tokenSet) {
+			continue
+		}
+		axpy(vec, e.basis[i], 1.0)
+	}
+
+	// Hash component — deterministic per input, small magnitude so
+	// it never inverts concept-overlap ranking. Directly added to
+	// vec; L2-normalisation below folds it in.
+	addHashComponent(vec, text, hashComponentMagnitude)
+
+	l2Normalize(vec)
+	return vec
+}
+
+// tokenize returns the set of lowercase word tokens in s. Splits on
+// any non-letter, non-digit rune so punctuation does not affect
+// concept matching. Returns a map for O(1) keyword lookup — but
+// the caller iterates the concept table (a sorted slice), not this
+// map, so no map-iteration order leaks into the vector.
+func tokenize(s string) map[string]struct{} {
+	set := map[string]struct{}{}
+	current := make([]rune, 0, 16)
+	flush := func() {
+		if len(current) > 0 {
+			set[string(current)] = struct{}{}
+			current = current[:0]
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			current = append(current, r)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return set
+}
+
+// anyKeywordPresent reports whether any keyword from the concept's
+// (sorted) keyword slice appears in the token set. Multi-word
+// keywords are matched against their whitespace-split parts (all
+// parts must be present).
+func anyKeywordPresent(keywords []string, tokens map[string]struct{}) bool {
+	for _, kw := range keywords {
+		if strings.ContainsAny(kw, " \t") {
+			parts := strings.Fields(kw)
+			all := true
+			for _, p := range parts {
+				if _, ok := tokens[p]; !ok {
+					all = false
+					break
+				}
+			}
+			if all {
+				return true
+			}
+			continue
+		}
+		if _, ok := tokens[kw]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// axpy computes dst += alpha * src, in place. Standard BLAS-style
+// primitive; kept local to avoid pulling a math dep for one loop.
+func axpy(dst, src []float32, alpha float32) {
+	for i := range dst {
+		dst[i] += alpha * src[i]
+	}
+}
+
+// l2Normalize scales v to unit L2 norm. A zero-norm vector — which
+// this package never produces because the hash component is always
+// added — would be left as zero rather than dividing by zero.
+func l2Normalize(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	inv := float32(1.0 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
+}
+
+// addHashComponent adds a low-magnitude vector derived from a
+// deterministic hash of text. The construction:
+//
+//   - FNV-64a of the raw bytes → 64-bit seed.
+//   - rand/v2.ChaCha8 with (seed, 0) → deterministic stream.
+//   - Draw Dim floats in [-1, 1), rescale to L2 norm = magnitude.
+//
+// Using rand/v2 guarantees the output is stable across Go
+// releases and platforms (unlike the legacy math/rand global).
+func addHashComponent(dst []float32, text string, magnitude float32) {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(text))
+	seed := h.Sum64()
+
+	src := chachaSource(seed)
+	tmp := make([]float32, len(dst))
+	var sum float64
+	for i := range tmp {
+		// Draw a float in [-1, 1) with rand.Float64 then rescale.
+		f := src.Float64()*2 - 1
+		tmp[i] = float32(f)
+		sum += f * f
+	}
+	if sum == 0 {
+		// Practically unreachable, but keep dst untouched rather
+		// than producing NaN.
+		return
+	}
+	scale := float64(magnitude) / math.Sqrt(sum)
+	for i := range dst {
+		dst[i] += float32(float64(tmp[i]) * scale)
+	}
+}
+
+// chachaSource returns a deterministic rand.Rand seeded from seed.
+// rand/v2's ChaCha8 needs a [32]byte key; we derive it by tiling the
+// 64-bit seed. Cheap and deterministic — the only property that
+// matters here is "same seed ⇒ same sequence".
+func chachaSource(seed uint64) *rand.Rand {
+	var key [32]byte
+	for i := 0; i < 4; i++ {
+		off := i * 8
+		key[off+0] = byte(seed)
+		key[off+1] = byte(seed >> 8)
+		key[off+2] = byte(seed >> 16)
+		key[off+3] = byte(seed >> 24)
+		key[off+4] = byte(seed >> 32)
+		key[off+5] = byte(seed >> 40)
+		key[off+6] = byte(seed >> 48)
+		key[off+7] = byte(seed >> 56)
+	}
+	return rand.New(rand.NewChaCha8(key))
+}
+
+// generateBasis returns n mutually orthonormal Dim-length vectors,
+// deterministic in seed. Modified Gram-Schmidt over a seeded stream
+// of standard-normal draws; numerically stable up to n much larger
+// than any realistic concept-table size, and — critically — the
+// same seed produces the same basis on every build.
+func generateBasis(n int, seed uint64) [][]float32 {
+	src := chachaSource(seed)
+	basis := make([][]float32, n)
+	for i := 0; i < n; i++ {
+		v := make([]float32, Dim)
+		for j := range v {
+			v[j] = float32(src.NormFloat64())
+		}
+		// Subtract projection onto every previously accepted
+		// basis vector — modified Gram-Schmidt.
+		for k := 0; k < i; k++ {
+			d := dot(v, basis[k])
+			axpy(v, basis[k], -d)
+		}
+		// Renormalise. If the draw happened to land in the span
+		// of prior basis vectors (astronomically unlikely for
+		// Dim=1024, n≤Dim) redraw once more.
+		if norm := l2(v); norm > 1e-6 {
+			inv := 1.0 / norm
+			for j := range v {
+				v[j] *= inv
+			}
+		} else {
+			// Fallback: put a 1 on axis i. Still orthogonal to
+			// all earlier basis vectors because those were
+			// projected out.
+			for j := range v {
+				v[j] = 0
+			}
+			v[i] = 1
+		}
+		basis[i] = v
+	}
+	return basis
+}
+
+// dot returns the inner product of two equal-length float32 slices.
+func dot(a, b []float32) float32 {
+	var s float64
+	for i := range a {
+		s += float64(a[i]) * float64(b[i])
+	}
+	return float32(s)
+}
+
+// l2 returns the L2 norm of v as float32.
+func l2(v []float32) float32 {
+	var s float64
+	for _, x := range v {
+		s += float64(x) * float64(x)
+	}
+	return float32(math.Sqrt(s))
+}
+
+// Compile-time assertion that *Embedder satisfies core.Embedder.
+var _ core.Embedder = (*Embedder)(nil)

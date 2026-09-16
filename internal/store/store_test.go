@@ -405,4 +405,3 @@ func TestOpen_ReopenPreservesDataAndPragmas(t *testing.T) {
 		t.Fatalf("busy_timeout after reopen = %d ms, want %d ms", ms, BusyTimeout.Milliseconds())
 	}
 }
-

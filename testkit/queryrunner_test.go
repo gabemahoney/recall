@@ -83,8 +83,8 @@ func browseSecEntry(t *testing.T, h *Handle, name string, k int, ordering QueryO
 var secNewestFirst = []string{
 	ItemSecVulnReport,
 	ItemSecTokenRotate,
-	ItemSecAuditScope,
-	ItemSecPhishReport,
+	ItemSecTeamLunch,
+	ItemSecTeamRetro,
 }
 
 // -----------------------------------------------------------------------
@@ -140,7 +140,7 @@ func TestRunEntry_SetMembershipPasses(t *testing.T) {
 	// Order intentionally different from newest-first so the pass depends
 	// on set semantics, not on positional coincidence.
 	entry := browseSecEntry(t, h, "sec-set-pass", 4, OrderingSet,
-		[]string{ItemSecAuditScope, ItemSecPhishReport})
+		[]string{ItemSecTeamLunch, ItemSecTokenRotate})
 	res := RunEntry(context.Background(), h, entry)
 	if !res.Passed {
 		t.Fatalf("RunEntry(set): want pass, got failure: %s", res.FailureMessage)
@@ -184,9 +184,9 @@ func TestRunEntry_ExactWrongPositionFails(t *testing.T) {
 	// Swap positions 1 and 2 in the expected order.
 	wrong := []string{
 		ItemSecVulnReport,
-		ItemSecAuditScope,   // swapped
-		ItemSecTokenRotate,  // swapped
-		ItemSecPhishReport,
+		ItemSecTeamLunch, // swapped with ItemSecTokenRotate
+		ItemSecTokenRotate,
+		ItemSecTeamRetro,
 	}
 	entry := browseSecEntry(t, h, "sec-exact-wrong-pos", 4, OrderingExact, wrong)
 	res := RunEntry(context.Background(), h, entry)
@@ -304,7 +304,7 @@ func TestRunAll_ReportsAllEntriesInInputOrder(t *testing.T) {
 	h := Load(t)
 	pass := browseSecEntry(t, h, "runall-pass", 4, OrderingExact, secNewestFirst)
 	fail := browseSecEntry(t, h, "runall-fail", 4, OrderingExact,
-		[]string{ItemSecTokenRotate, ItemSecVulnReport, ItemSecAuditScope, ItemSecPhishReport})
+		[]string{ItemSecTokenRotate, ItemSecVulnReport, ItemSecTeamLunch, ItemSecTeamRetro})
 
 	results := RunAll(context.Background(), h, []QueryEntry{pass, fail})
 	if len(results) != 2 {
