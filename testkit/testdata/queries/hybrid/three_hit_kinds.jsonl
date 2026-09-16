@@ -1,0 +1,35 @@
+# E4 hybrid three-hit-kinds acceptance fixture (SR-10.4).
+#
+# The query text (HybridQueryText) pairs a paraphrase of
+# ConceptQueryCostSurprise with the distinctive TokenHybrid. Three
+# corpus items constitute the three hit kinds:
+#
+#   A = corp-infra-cost-alert     — conceptual match, lacks TokenHybrid
+#   B = corp-beta-hybrid-lexical  — has TokenHybrid, activates zero concepts
+#   C = corp-infra-billing-spike  — conceptual match AND has TokenHybrid
+#
+# The hybrid entry is the load-bearing SR-10.4 acceptance: hybrid top-k
+# must contain all three. The additional semantic-mode and lexical-mode
+# entries pin the differentiator (positively — the runner's
+# expected.set grammar only expresses containment, not absence):
+#
+#   * pure-semantic top-k must contain A and C (cluster members) —
+#     the runner cannot mechanically assert "and lacks B" through the
+#     entry schema, so the behavioral acceptance test asserts
+#     top-k ∌ B in Go alongside consuming this entry.
+#   * pure-lexical uses just the exact token TokenHybrid as its text
+#     (not the full HybridQueryText). Rationale: pure --mode lexical
+#     keeps E2's implicit-AND FTS5 semantics, so the multi-word
+#     conceptual-phrase-plus-token text would never match any single
+#     item under AND. The hybrid branch's lexical leg gets OR/any-token
+#     semantics instead — that's the leg that recovers B via the
+#     token half of HybridQueryText. Here the pure-lexical text is
+#     TokenHybrid alone, which pins the token distribution: the
+#     TokenHybrid-bearing items are exactly {B, C}. The "and lacks A"
+#     differentiator holds by construction — A's text does not carry
+#     TokenHybrid — and the behavioral test can assert it in Go
+#     against the same TokenHybrid text.
+
+{"name":"hybrid-three-hit-kinds-positive","mode":"hybrid","text":"unexpected surge in monthly infrastructure spending numbers HybridSentinel42","k":10,"expected":{"ordering":"set","items":["corp-infra-cost-alert","corp-beta-hybrid-lexical","corp-infra-billing-spike"]}}
+{"name":"hybrid-three-hit-kinds-semantic-baseline","mode":"semantic","text":"unexpected surge in monthly infrastructure spending numbers HybridSentinel42","k":10,"expected":{"ordering":"set","items":["corp-infra-cost-alert","corp-infra-billing-spike"]}}
+{"name":"hybrid-three-hit-kinds-lexical-baseline","mode":"lexical","text":"HybridSentinel42","k":10,"expected":{"ordering":"set","items":["corp-beta-hybrid-lexical","corp-infra-billing-spike"]}}

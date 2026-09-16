@@ -98,11 +98,12 @@ const (
 	ItemAlphaFreqSingle = "corp-alpha-freq-single"
 	ItemAlphaSoloToken  = "corp-alpha-solo-token"
 
-	// search-quality-beta (4 engineered items — lexical fixtures).
-	ItemBetaBeaconThree = "corp-beta-beacon-three"
-	ItemBetaErrorPunct  = "corp-beta-error-punct"
-	ItemBetaNearMissOne = "corp-beta-near-miss-one"
-	ItemBetaNearMissTwo = "corp-beta-near-miss-two"
+	// search-quality-beta (4 engineered items — lexical fixtures + 1 E4 hybrid fixture).
+	ItemBetaBeaconThree   = "corp-beta-beacon-three"
+	ItemBetaErrorPunct    = "corp-beta-error-punct"
+	ItemBetaNearMissOne   = "corp-beta-near-miss-one"
+	ItemBetaNearMissTwo   = "corp-beta-near-miss-two"
+	ItemBetaHybridLexical = "corp-beta-hybrid-lexical" // E4 hybrid "B": exact TokenHybrid, no concept activation
 
 	// E3 semantic fixtures added in eng-infra-emberwatch (+5).
 	// These sit alongside the ten original narrative-shaped items and
@@ -152,7 +153,7 @@ var AllItemExternalIDs = []string{
 	ItemAlphaFreqSingle, ItemAlphaSoloToken,
 
 	ItemBetaBeaconThree, ItemBetaErrorPunct, ItemBetaNearMissOne,
-	ItemBetaNearMissTwo,
+	ItemBetaNearMissTwo, ItemBetaHybridLexical,
 }
 
 // Lexical query tokens and expected result sets. Every lexical query
@@ -431,6 +432,66 @@ var AllAnnotationTagLiterals = []string{
 	// (a corpus row already carries it), so denying it in test files
 	// would over-reach the "no-corpus-literals-outside-testkit" intent.
 }
+
+// -----------------------------------------------------------------------
+// E4 hybrid three-hit-kinds fixture surface.
+//
+// The hybrid entry pairs a paraphrase of ConceptQueryCostSurprise with
+// a distinctive lexical token (TokenHybrid). Three items constitute the
+// "three hit kinds" the acceptance requires:
+//
+//   HybridTrioAConceptualOnly — cost-surprise cluster member, lacks
+//     TokenHybrid. Semantic mode surfaces it; lexical mode does not.
+//   HybridTrioBLexicalOnly    — carries TokenHybrid, activates zero
+//     concepts. Lexical mode surfaces it; semantic mode does not.
+//   HybridTrioCBoth           — cost-surprise cluster member AND
+//     carries TokenHybrid (appended to ItemInfraBillingSpike's text).
+//     Both pure modes surface it; hybrid mode surfaces it too.
+//
+// TokenHybrid appears in EXACTLY two corpus items (HybridTrioBLexicalOnly
+// and HybridTrioCBoth) — the pinned distribution is asserted by the
+// self-tests alongside TokenBeacon/TokenSolo/TokenFreq.
+// -----------------------------------------------------------------------
+
+// TokenHybrid is the distinctive exact token used by the hybrid three-
+// hit-kinds fixture. It contains no letters that any concept keyword
+// carries (concept-silent when tokenized), so an item carrying only
+// this token activates no concept.
+const TokenHybrid = "HybridSentinel42"
+
+// HybridTrioAConceptualOnly / HybridTrioBLexicalOnly / HybridTrioCBoth
+// name the three-hit-kinds items in one place so query entries,
+// behavioral assertions, and diagnostics agree on which item plays
+// which role.
+const (
+	HybridTrioAConceptualOnly = ItemInfraCostAlert
+	HybridTrioBLexicalOnly    = ItemBetaHybridLexical
+	HybridTrioCBoth           = ItemInfraBillingSpike
+)
+
+// HybridTrioExpectedIDs is the set the hybrid entry asserts inside
+// top-k. Order among the three is NOT pinned — RRF fusion has no
+// stable inter-item guarantee for items surfacing on different sides
+// (semantic vs. lexical) of the fusion.
+var HybridTrioExpectedIDs = []string{
+	HybridTrioAConceptualOnly,
+	HybridTrioBLexicalOnly,
+	HybridTrioCBoth,
+}
+
+// HybridTokenBearingIDs enumerates every corpus item whose text carries
+// TokenHybrid. Self-tests iterate this to keep the "exactly two items"
+// distribution honest.
+var HybridTokenBearingIDs = []string{
+	HybridTrioBLexicalOnly,
+	HybridTrioCBoth,
+}
+
+// HybridQueryText is the mixed conceptual-phrase + exact-token query
+// text used by the hybrid, semantic, and lexical entries in
+// testdata/queries/hybrid/. Kept as a constant so behavioral tests can
+// re-issue the same string without literal drift.
+const HybridQueryText = "unexpected surge in monthly infrastructure spending numbers HybridSentinel42"
 
 // itemChannel maps every ItemExternalID prefix to its owning channel.
 // Kept alongside the constants so a channel-scoped Load filter can

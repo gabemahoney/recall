@@ -26,6 +26,32 @@ import (
 // resolved mode is RetrievalModeLexical; expects req.hasText() to be
 // true (Query.resolveMode enforces this).
 func queryLexical(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
+	return queryLexicalImpl(ctx, s, req, false)
+}
+
+// queryLexicalAny is the OR-token variant of queryLexical used SOLELY
+// by hybrid's lexical leg (see query_hybrid.go). Behavior differs from
+// queryLexical in exactly one dimension: the store call is
+// LexicalSearchAny (FTS5 tokens joined with OR) instead of
+// LexicalSearch (implicit AND). Everything else — filter shape, pair
+// predicate rejection in Go, k-cap discipline, envelope mode label —
+// is byte-identical.
+//
+// Why the hybrid leg needs OR: RRF (SR-5.1) expects each leg to
+// produce a ranked recall population that BM25 can order by
+// token-overlap density. Pure lexical mode remains AND (E2 exact-token
+// contract). Decision recorded on t2.o7w.id.ot.
+func queryLexicalAny(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
+	return queryLexicalImpl(ctx, s, req, true)
+}
+
+// queryLexicalImpl is the shared body of queryLexical and
+// queryLexicalAny. anyToken=false is the pure lexical AND path (E2
+// exact-token contract) and MUST stay byte-identical to the pre-E4
+// behavior; anyToken=true routes to LexicalSearchAny for hybrid's
+// lexical leg. The Mode label on emitted envelopes is
+// RetrievalModeLexical in both cases — hybrid re-labels via fusion.
+func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, anyToken bool) ([]coretype.Envelope, error) {
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err
@@ -60,7 +86,12 @@ func queryLexical(ctx context.Context, s *store.Store, req QueryRequest) ([]core
 		limit = 0
 	}
 
-	hits, err := s.LexicalSearch(ctx, req.Text, lf, limit)
+	var hits []store.LexicalHit
+	if anyToken {
+		hits, err = s.LexicalSearchAny(ctx, req.Text, lf, limit)
+	} else {
+		hits, err = s.LexicalSearch(ctx, req.Text, lf, limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("core.queryLexical: lexical search: %w", err)
 	}

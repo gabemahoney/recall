@@ -94,7 +94,17 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	if err != nil {
 		return nil, fmt.Errorf("core.queryHybrid: semantic leg: %w", err)
 	}
-	lexHits, err := queryLexical(ctx, s, req)
+	// Hybrid's lexical leg uses OR-token semantics (queryLexicalAny)
+	// rather than the AND semantics of pure `--mode lexical`
+	// (queryLexical). Rationale: RRF (SR-5.1) expects each leg to
+	// produce a broad, BM25-ranked recall population — an all-tokens-
+	// must-appear leg zeroes out on typical multi-word natural-language
+	// hybrid queries (PRD mixed-query criterion), which degenerates
+	// fusion to semantic-only. E2's exact-token AND contract is
+	// preserved for pure lexical mode, which continues to dispatch
+	// through queryLexical unchanged. Decision recorded on
+	// t2.o7w.id.ot.
+	lexHits, err := queryLexicalAny(ctx, s, req)
 	if err != nil {
 		return nil, fmt.Errorf("core.queryHybrid: lexical leg: %w", err)
 	}

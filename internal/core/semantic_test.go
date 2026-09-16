@@ -350,7 +350,21 @@ func TestSemantic_KCapsRankedList(t *testing.T) {
 func TestSemantic_KAboveCandidatesNoPadding(t *testing.T) {
 	h := loadSemanticSM(t)
 
-	// ChannelSearchQualityBeta has 4 items — well below MaxK (50).
+	// Derive the in-scope population size from the loaded corpus rather
+	// than pinning a literal count — future corpus additions to
+	// ChannelSearchQualityBeta (e.g. E4's ItemBetaHybridLexical) then
+	// don't silently invalidate the pin. The population stays well below
+	// MaxK (50) by the corpus contract.
+	inScope := 0
+	for _, it := range h.Items {
+		if it.Scope == testkit.ChannelSearchQualityBeta {
+			inScope++
+		}
+	}
+	if inScope == 0 {
+		t.Fatalf("test-setup: ChannelSearchQualityBeta population is 0 — corpus regressed")
+	}
+
 	spec := core.FilterSpec{Scope: testkit.ChannelSearchQualityBeta}
 	envs := runSemanticSM(t, h, spec, testkit.ConceptQueryCostSurprise, core.MaxK)
 
@@ -362,8 +376,9 @@ func TestSemantic_KAboveCandidatesNoPadding(t *testing.T) {
 		}
 	}
 	// The upper bound is the size of the in-scope population.
-	if len(envs) > 4 {
-		t.Errorf("no-padding: got %d envelopes, in-scope population is 4", len(envs))
+	if len(envs) > inScope {
+		t.Errorf("no-padding: got %d envelopes, in-scope population is %d",
+			len(envs), inScope)
 	}
 }
 

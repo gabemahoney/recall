@@ -189,12 +189,15 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 // Handle.Embedder onto cfg.embedder when the caller did not pin one, so
 // downstream cfg.embedder is authoritative for the core.Query dispatch.
 func semanticPreconditions(ctx context.Context, h *Handle, entry QueryEntry, cfg *runConfig) string {
-	// Effective mode: an explicit semantic entry, OR default-mode with
-	// non-empty text (core.Query.resolveMode maps that to semantic).
+	// Effective mode: an explicit semantic entry, an explicit hybrid
+	// entry (whose semantic leg needs the same embedder + drained-queue
+	// posture), OR default-mode with non-empty text (core.Query.resolveMode
+	// maps that to semantic).
 	textPresent := strings.TrimSpace(entry.Text) != ""
-	semantic := entry.Mode == coretype.RetrievalModeSemantic ||
+	needsEmbedder := entry.Mode == coretype.RetrievalModeSemantic ||
+		entry.Mode == coretype.RetrievalModeHybrid ||
 		(entry.Mode == coretype.RetrievalModeUnspecified && textPresent)
-	if !semantic {
+	if !needsEmbedder {
 		return ""
 	}
 

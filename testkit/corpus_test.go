@@ -68,6 +68,7 @@ var itemsWithoutMetadata = []string{
 	ItemBetaErrorPunct,
 	ItemBetaNearMissOne,
 	ItemBetaNearMissTwo,
+	ItemBetaHybridLexical,
 
 	// E3 semantic fixtures — paraphrase clusters, similarity gradient,
 	// distractors. Their purpose is concept-basis activation, not
@@ -189,7 +190,7 @@ func TestLoad_ChannelDistribution(t *testing.T) {
 		ChannelProductLaunchpad:   8,  // 5 original + 3 E3 semantic fixtures
 		ChannelSecTriageRing:      7,  // 4 original + 3 E3 semantic fixtures
 		ChannelSearchQualityAlpha: 5,
-		ChannelSearchQualityBeta:  4,
+		ChannelSearchQualityBeta:  5, // 4 lexical fixtures + 1 E4 hybrid three-hit-kinds "B"
 	}
 	for ch, n := range want {
 		if counts[ch] != n {

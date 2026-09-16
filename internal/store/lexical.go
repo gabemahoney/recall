@@ -68,7 +68,44 @@ type LexicalHit struct {
 // unknown-property filter (or a MATCH with no hits) returns an empty
 // slice, not an error.
 func (s *Store) LexicalSearch(ctx context.Context, text string, f ListFilter, limit int) ([]LexicalHit, error) {
-	matchExpr, ok := buildFTSMatchExpr(text)
+	return s.lexicalSearchImpl(ctx, text, f, limit, false)
+}
+
+// LexicalSearchAny is the OR-semantics sibling of LexicalSearch: the
+// FTS5 MATCH expression joins tokens with `OR` rather than implicit
+// AND, so an item counts as a hit if it contains ANY of the query
+// tokens. BM25 still ranks items with more overlapping tokens higher.
+//
+// This variant exists SOLELY for E4 hybrid's lexical leg. Rationale:
+// RRF (SR-5.1 hybrid) expects each leg to return a ranked candidate
+// population where recall-heavy retrieval is preferred and ranking
+// discriminates within it — an all-token-AND leg zeroes-out on any
+// multi-word natural-language query (e.g. corp-scale mixed queries per
+// the PRD's mixed-query criterion) and degenerates RRF to
+// semantic-only. Pure `--mode lexical` retains the exact-token AND
+// contract (E2) via LexicalSearch and MUST route through that function
+// unchanged; this sibling is not a general replacement. See decision
+// note t2.o7w.id.ot for the escalation record and SR-5.1 for the
+// hybrid contract this satisfies.
+//
+// Quoting/escaping discipline is byte-identical to LexicalSearch: each
+// whitespace token is wrapped as an FTS5 double-quoted literal with
+// internal `"` doubled, so no user input can inject operators. Only
+// the joiner between tokens differs.
+func (s *Store) LexicalSearchAny(ctx context.Context, text string, f ListFilter, limit int) ([]LexicalHit, error) {
+	return s.lexicalSearchImpl(ctx, text, f, limit, true)
+}
+
+// lexicalSearchImpl is the shared body of LexicalSearch and
+// LexicalSearchAny. anyToken selects the FTS5 token joiner: false is
+// implicit-AND (E2 exact-token contract, pure lexical mode); true is
+// explicit-OR (hybrid's lexical leg, per t2.o7w.id.ot). Everything
+// downstream of the match expression — filter application, BM25
+// negation, tiebreak, annotation attach — is identical between the two
+// callers, so keeping this in one place preserves LexicalSearch's
+// pre-existing behavior byte-for-byte.
+func (s *Store) lexicalSearchImpl(ctx context.Context, text string, f ListFilter, limit int, anyToken bool) ([]LexicalHit, error) {
+	matchExpr, ok := buildFTSMatchExprWith(text, anyToken)
 	if !ok {
 		return []LexicalHit{}, nil
 	}
@@ -179,6 +216,23 @@ func (s *Store) LexicalSearch(ctx context.Context, text string, f ListFilter, li
 // the caller returns an empty result rather than issuing a match-nothing
 // query.
 func buildFTSMatchExpr(text string) (string, bool) {
+	return buildFTSMatchExprWith(text, false)
+}
+
+// buildFTSMatchExprWith is the joiner-parameterized form of
+// buildFTSMatchExpr. anyToken=false yields implicit-AND (same string
+// as buildFTSMatchExpr — pure lexical / E2); anyToken=true joins with
+// ` OR ` between the quoted phrases (hybrid's lexical leg, per
+// decision t2.o7w.id.ot; SR-5.1 hybrid contract).
+//
+// The per-token quoting/escaping is IDENTICAL in both modes: each
+// token becomes a double-quoted FTS5 phrase with internal `"` doubled.
+// Only the joiner between phrases changes. Because the quoted phrases
+// are literal strings to FTS5, the `OR` keyword between them is a
+// top-level FTS5 boolean operator and cannot be shadowed by a token
+// value (a query token spelled `OR` would render as the phrase `"OR"`,
+// not the operator).
+func buildFTSMatchExprWith(text string, anyToken bool) (string, bool) {
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return "", false
@@ -187,5 +241,9 @@ func buildFTSMatchExpr(text string) (string, bool) {
 	for _, f := range fields {
 		quoted = append(quoted, `"`+strings.ReplaceAll(f, `"`, `""`)+`"`)
 	}
-	return strings.Join(quoted, " "), true
+	sep := " "
+	if anyToken {
+		sep = " OR "
+	}
+	return strings.Join(quoted, sep), true
 }
