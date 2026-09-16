@@ -346,7 +346,7 @@ func TestLexicalFilters_MetadataPairComposition(t *testing.T) {
 
 	// Positive: pair narrows the beacon set to exactly the seeded item.
 	envs := runLexicalFilterF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value, ValueSet: true}}},
 		testkit.TokenBeacon, core.MaxK)
 	got := envIDsF(envs)
 	if !setEqF(got, []int64{target.ID}) {
@@ -355,7 +355,7 @@ func TestLexicalFilters_MetadataPairComposition(t *testing.T) {
 
 	// Negative: same key with a wrong value → empty.
 	envs = runLexicalFilterF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value + "-not-real"}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value + "-not-real", ValueSet: true}}},
 		testkit.TokenBeacon, core.MaxK)
 	if len(envs) != 0 {
 		t.Errorf("metadata negative: got %d envelopes, want 0", len(envs))
@@ -378,7 +378,7 @@ func TestLexicalFilters_AnnotationPairComposition(t *testing.T) {
 	// Positive: annotation pair narrows the beacon set to exactly the
 	// seeded item.
 	envs := runLexicalFilterF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value, ValueSet: true}}},
 		testkit.TokenBeacon, core.MaxK)
 	got := envIDsF(envs)
 	if !setEqF(got, []int64{target.ID}) {
@@ -387,7 +387,7 @@ func TestLexicalFilters_AnnotationPairComposition(t *testing.T) {
 
 	// Negative: an annotation key no item carries → empty.
 	envs = runLexicalFilterF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: "nobody-carries-this-key-f", Value: "x"}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: "nobody-carries-this-key-f", Value: "x", ValueSet: true}}},
 		testkit.TokenBeacon, core.MaxK)
 	if len(envs) != 0 {
 		t.Errorf("annotation negative: got %d envelopes, want 0", len(envs))

@@ -266,7 +266,7 @@ func TestBrowseFilters_MetadataPairNarrows(t *testing.T) {
 	k, v := firstMetadataPairKa(t, target)
 
 	envs := runBrowseKa(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v, ValueSet: true}}},
 		core.MaxK,
 	)
 	if !containsIDKa(itemIDsKa(envs), target.ID) {
@@ -275,7 +275,7 @@ func TestBrowseFilters_MetadataPairNarrows(t *testing.T) {
 	}
 	// Negative: same key with a definitely-wrong value → empty.
 	envs = runBrowseKa(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v + "-not-a-real-value"}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v + "-not-a-real-value", ValueSet: true}}},
 		core.MaxK,
 	)
 	if len(envs) != 0 {
@@ -307,7 +307,7 @@ func TestBrowseFilters_MetadataAnnotationUnionSharesEvaluationPath(t *testing.T)
 	insertAnnotationKa(t, h, annItem.ID, k, v)
 
 	envs := runBrowseKa(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v, ValueSet: true}}},
 		core.MaxK,
 	)
 	ids := itemIDsKa(envs)
@@ -384,7 +384,7 @@ func TestBrowseFilters_NoMatchReturnsEmptyNilError(t *testing.T) {
 func TestBrowseFilters_UnknownPairKeyReturnsEmptyNilError(t *testing.T) {
 	h := testkit.Load(t)
 	f, err := core.NewFilter(core.FilterSpec{
-		Pairs: []core.KV{{Key: "nobody-carries-this-key-ka", Value: "irrelevant"}},
+		Pairs: []core.KV{{Key: "nobody-carries-this-key-ka", Value: "irrelevant", ValueSet: true}},
 	})
 	if err != nil {
 		t.Fatalf("NewFilter: %v", err)

@@ -6,16 +6,17 @@ package main
 // the seed corpus, so ItemRef by internal ID and by (source, external-id)
 // have live rows to attach against.
 //
-// Filter-grammar pin. The Epic DONE flow requires "annotate a tag, then
-// filter for that tag and find the item." Under the E1 filter grammar
-// (t3.o7w.ad.pz.q9) `recall query` has exactly one predicate flag —
-// `--filter key=value` — and no `--tag` sibling was ever added. Tags are
-// therefore filterable through the pair form as `--filter <tag>=` (a
-// key with an empty value), matching the (kind=tag,key=<t>,value="")
-// annotation row through core.Filter.matchesPair's kind-agnostic path.
-// See /tmp/dobee-e9-question-1.md for the E9 orchestrator decision that
-// pinned this expression (Option A: reuse the existing pair grammar
-// rather than extend it with a first-class Tags dimension).
+// Filter-grammar pin (C1, /tmp/tag-filter-consult.md — SUPERSEDES the
+// /tmp/dobee-e9-question-1.md option-A pin). The Epic DONE flow
+// requires "annotate a tag, then filter for that tag and find the
+// item." Under the amended E1 grammar (t3.o7w.ad.pz.q9) `recall query`
+// still has exactly one predicate flag — `--filter <key>[=<value>]` —
+// and no `--tag` sibling (that decision stands). Tags are filterable
+// through the BARE key-exists form `--filter <tag>` (no `=`), which
+// matches the (kind=tag,key=<t>,value="") annotation row through
+// core.Filter.matchesPair's kind-agnostic path regardless of value.
+// `--filter <tag>=` remains a distinct, narrower strict-empty-equality
+// predicate.
 //
 // SR-10.1 discipline: no corpus literals — every item name, source,
 // scope, or timestamp comes through testkit constants or Handle lookups.
@@ -34,9 +35,9 @@ import (
 )
 
 // tagFilterX renders the pinned "tag T" expression as the --filter
-// argument (T=""). Centralised so a future grammar change touches one
-// line and every dependent test moves with it.
-func tagFilterX(tag string) string { return tag + "=" }
+// argument: the BARE key-exists token (C1). Centralised so a future
+// grammar change touches one line and every dependent test moves with it.
+func tagFilterX(tag string) string { return tag }
 
 // kvFilterX renders a --filter key=value pair.
 func kvFilterX(key, val string) string { return key + "=" + val }
@@ -49,7 +50,7 @@ func runAnnotateX(t *testing.T, args ...string) (int, string, string) {
 	return run(t, args...)
 }
 
-// queryTagJSONX runs `recall query --filter <tag>= --json` against
+// queryTagJSONX runs `recall query --filter <tag> --json` against
 // stateDir and returns the decoded envelope list plus exit/stderr.
 // Every filterability assertion in this file goes through this helper
 // so the pinned tag→pair grammar has exactly one call site.
@@ -104,7 +105,7 @@ func envelopeIDsX(envs []map[string]any) map[int64]struct{} {
 
 // TestAnnotateE2E_ByInternalID_FilterFinds pins the by-internal-ID
 // reference form: annotate one corpus item with a fresh tag, then the
-// separate `recall query --filter <tag>= --json` invocation against the
+// separate `recall query --filter <tag> --json` invocation against the
 // same state dir returns that item's envelope.
 func TestAnnotateE2E_ByInternalID_FilterFinds(t *testing.T) {
 	isolate(t)
@@ -196,7 +197,7 @@ func TestAnnotateE2E_RepeatableTagsAndSets_AllLand(t *testing.T) {
 	for _, tg := range tags {
 		qCode, envs, qErr := queryTagJSONX(t, h.StateDir, tg)
 		if qCode != 0 {
-			t.Fatalf("query --filter %s= exit %d. stderr=%q", tg, qCode, qErr)
+			t.Fatalf("query --filter %s exit %d. stderr=%q", tg, qCode, qErr)
 		}
 		ids := envelopeIDsX(envs)
 		if _, ok := ids[target.ID]; !ok {
@@ -586,7 +587,7 @@ func TestAnnotateE2E_JSONEnvelopeShape(t *testing.T) {
 // TestAnnotateE2E_EpicAcceptanceAcrossInvocations is the Epic DONE
 // criterion as a single test: load corpus into a temp state dir, run
 // `recall annotate <ref> --tag <T>`, then a SEPARATE `recall query
-// --json` invocation with `--filter <T>=` against the same state dir
+// --json` invocation with `--filter <T>` against the same state dir
 // returns exactly the annotated item — cross-invocation durability of
 // the synchronous write. This mirrors the parent Task B's Success
 // Criteria bullet 1 and t2.o7w.hu.j3's Epic DONE flow verbatim.
@@ -614,7 +615,7 @@ func TestAnnotateE2E_EpicAcceptanceAcrossInvocations(t *testing.T) {
 		t.Fatalf("query exit %d. stderr=%q", qCode, qErr)
 	}
 	if len(envs) == 0 {
-		t.Fatalf("epic-done: query for --filter %s= returned no envelopes; write did not survive the process boundary",
+		t.Fatalf("epic-done: query for --filter %s returned no envelopes; write did not survive the process boundary",
 			tag)
 	}
 	ids := envelopeIDsX(envs)

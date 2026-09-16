@@ -302,9 +302,12 @@ type rawFilter struct {
 	Pairs  []rawKV `json:"pairs,omitempty"`
 }
 
+// rawKV mirrors the C1 wire shape {key, value?}: an ABSENT value means
+// any-value key-exists (core.KV{ValueSet:false}); a present value —
+// including the empty string — means strict equality.
 type rawKV struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key   string  `json:"key"`
+	Value *string `json:"value,omitempty"`
 }
 
 type rawExpected struct {
@@ -616,7 +619,12 @@ func buildFilterSpec(rf *rawFilter) (core.FilterSpec, error) {
 		if p.Key == "" {
 			return core.FilterSpec{}, fmt.Errorf("pairs[%d].key: empty", i)
 		}
-		spec.Pairs = append(spec.Pairs, core.KV{Key: p.Key, Value: p.Value})
+		kv := core.KV{Key: p.Key}
+		if p.Value != nil {
+			kv.Value = *p.Value
+			kv.ValueSet = true
+		}
+		spec.Pairs = append(spec.Pairs, kv)
 	}
 	return spec, nil
 }

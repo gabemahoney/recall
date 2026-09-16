@@ -160,7 +160,7 @@ func TestRunEntry_EmptyPassesOnEmptyResult(t *testing.T) {
 		FilterSpec: core.FilterSpec{
 			Source: SourceSlackfake,
 			Scope:  ChannelSecTriageRing,
-			Pairs:  []core.KV{{Key: "no-such-key", Value: "no-such-value"}},
+			Pairs:  []core.KV{{Key: "no-such-key", Value: "no-such-value", ValueSet: true}},
 		},
 		Expected: ExpectedResult{Ordering: OrderingEmpty},
 	}
@@ -470,7 +470,7 @@ func TestRunEntry_SetupAnnotationsAppliedThroughCoreAnnotate(t *testing.T) {
 			},
 		},
 		FilterSpec: core.FilterSpec{
-			Pairs: []core.KV{{Key: AnnotationTagPositive, Value: ""}},
+			Pairs: []core.KV{{Key: AnnotationTagPositive}},
 		},
 		Expected: ExpectedResult{
 			Ordering: OrderingSet,
@@ -577,7 +577,10 @@ func TestRunEntry_SetupAnnotationsRunBeforeQuery(t *testing.T) {
 		},
 		FilterSpec: core.FilterSpec{
 			Scope: ChannelProductLaunchpad,
-			Pairs: []core.KV{{Key: AnnotationEmptyMarkerKey, Value: ""}},
+			// Strict empty-string equality (`k=`) — deliberately NOT the
+			// bare shape, so the runner path pins that the narrow C1
+			// predicate still reaches an empty-value marker row.
+			Pairs: []core.KV{{Key: AnnotationEmptyMarkerKey, Value: "", ValueSet: true}},
 		},
 		Expected: ExpectedResult{
 			Ordering: OrderingSet,

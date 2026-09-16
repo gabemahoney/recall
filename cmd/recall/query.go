@@ -50,9 +50,12 @@ var validModeSurface = []string{
 //	--after           RFC3339 timestamp, lower bound (inclusive)
 //	--before          RFC3339 timestamp, upper bound (inclusive)
 //	--author          single string, author predicate
-//	--filter key=value  repeatable metadata-or-annotation predicate.
-//	                    The spelling is the architectural decision from
-//	                    t3.o7w.ad.pz.q9; do not add --tag / --set.
+//	--filter <key>[=<value>]  repeatable metadata-or-annotation
+//	                    predicate. Value optional (C1, t3.o7w.ad.pz.q9
+//	                    as amended): a bare key is any-value key-exists,
+//	                    `key=value` is strict equality, `key=` is strict
+//	                    empty-string equality. One flag only — do not
+//	                    add --tag / --set (that decision stands).
 //	--k               result cap (default 8, max 50)
 //	--json            emit JSON instead of the human table
 //
@@ -82,9 +85,12 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
 			"The --mode flag accepts 'browse', 'lexical', 'semantic', and 'hybrid'.\n" +
 			"\n" +
-			"The `--filter key=value` flag is repeatable; each pair matches an item " +
+			"The `--filter <key>[=<value>]` flag is repeatable. With a value, the pair matches an item " +
 			"when the key/value appears in EITHER the item's ingest-time metadata OR " +
 			"any of its annotations, evaluated through one shared code path. " +
+			"A bare key (no `=`) matches any item on which the key is present at all — " +
+			"any value, either provenance — so tags are filtered as `--filter <tagname>`. " +
+			"`key=` matches only an exact empty-string value. " +
 			"Results are capped at --k.",
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
@@ -192,7 +198,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&before, "before", "", "restrict to items at or before this RFC3339 timestamp")
 	f.StringVar(&author, "author", "", "restrict to items from this author")
 	f.StringArrayVar(&rawPairs, "filter", nil,
-		"metadata-or-annotation predicate as key=value (repeatable)")
+		"metadata-or-annotation predicate as <key>[=<value>] (repeatable; bare key means key-exists)")
 	f.IntVar(&k, "k", 0, "maximum results to return (default 8, max 50)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")
@@ -248,9 +254,12 @@ func parseTimeFlag(name, raw string) (time.Time, error) {
 	return t, nil
 }
 
-// parseFilterPairs splits each `--filter key=value` occurrence on the
-// FIRST `=` so a value may itself contain `=`. Empty keys and missing
-// `=` are surfaced as validation errors naming the flag.
+// parseFilterPairs parses each `--filter <key>[=<value>]` occurrence.
+// A token without `=` is the bare-key any-value key-exists predicate
+// (C1); with `=` it splits on the FIRST `=` so a value may itself
+// contain `=`, yielding strict equality (`key=` is strict empty-string
+// equality — distinct from the bare form). Only an empty key is a
+// validation error, surfaced naming the flag.
 func parseFilterPairs(raw []string) ([]core.KV, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -259,14 +268,18 @@ func parseFilterPairs(raw []string) ([]core.KV, error) {
 	for _, s := range raw {
 		idx := strings.IndexByte(s, '=')
 		if idx < 0 {
-			return nil, fmt.Errorf("--filter %q: expected key=value", s)
+			if s == "" {
+				return nil, fmt.Errorf("--filter %q: empty key", s)
+			}
+			out = append(out, core.KV{Key: s})
+			continue
 		}
 		key := s[:idx]
 		val := s[idx+1:]
 		if key == "" {
 			return nil, fmt.Errorf("--filter %q: empty key", s)
 		}
-		out = append(out, core.KV{Key: key, Value: val})
+		out = append(out, core.KV{Key: key, Value: val, ValueSet: true})
 	}
 	return out, nil
 }

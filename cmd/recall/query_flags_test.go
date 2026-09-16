@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -108,18 +109,27 @@ func TestQueryFlags_KBoundaries_B(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_FilterGrammar_B covers the two --filter surface errors
-// (missing '=', empty key) and the "no flags at all → valid" case.
+// TestQueryFlags_FilterGrammar_B covers the --filter surface grammar
+// (C1, t3.o7w.ad.pz.9r as amended): a bare key parses as the key-exists
+// predicate, `key=` as strict empty-equality, only an empty key is
+// rejected; plus the "no flags at all → valid" case.
 func TestQueryFlags_FilterGrammar_B(t *testing.T) {
-	t.Run("missing = rejected", func(t *testing.T) {
+	t.Run("bare key accepted as key-exists (C1)", func(t *testing.T) {
 		isolate(t)
 		stateDir := filepath.Join(t.TempDir(), "s")
 		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--filter", "no-equals-here")
-		if code == 0 {
-			t.Fatalf("--filter without = must exit non-zero")
+		if code != 0 {
+			t.Fatalf("--filter without = is the bare key-exists form; expected exit 0, got %d. stderr=%q",
+				code, stderr)
 		}
-		if !strings.Contains(stderr, "--filter") {
-			t.Fatalf("stderr must name --filter, got %q", stderr)
+	})
+
+	t.Run("key= accepted as strict empty-equality", func(t *testing.T) {
+		isolate(t)
+		stateDir := filepath.Join(t.TempDir(), "s")
+		code, _, stderr := runFlagsB(t, "--state-dir", stateDir, "query", "--filter", "some-key=")
+		if code != 0 {
+			t.Fatalf("--filter key= must be valid, got exit %d. stderr=%q", code, stderr)
 		}
 	})
 
@@ -152,6 +162,40 @@ func TestQueryFlags_FilterGrammar_B(t *testing.T) {
 			t.Fatalf("split-on-first '=': expected exit 0, got %d. stderr=%q", code, stderr)
 		}
 	})
+}
+
+// TestParseFilterPairs_ThreeShapes_B pins at the parse level that the
+// three C1 grammar shapes yield THREE DISTINCT predicates:
+//
+//	bare `k`  → core.KV{Key:"k"}                          (key-exists)
+//	`k=`      → core.KV{Key:"k", Value:"", ValueSet:true} (strict empty)
+//	`k=v`     → core.KV{Key:"k", Value:"v", ValueSet:true} (strict equal)
+//
+// and that empty-key inputs ("" and "=v") are the only rejections.
+func TestParseFilterPairs_ThreeShapes_B(t *testing.T) {
+	got, err := parseFilterPairs([]string{"k", "k=", "k=v"})
+	if err != nil {
+		t.Fatalf("parseFilterPairs: %v", err)
+	}
+	want := []core.KV{
+		{Key: "k"},
+		{Key: "k", Value: "", ValueSet: true},
+		{Key: "k", Value: "v", ValueSet: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parseFilterPairs len = %d, want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("pair[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	for _, bad := range []string{"", "=v", "="} {
+		if _, err := parseFilterPairs([]string{bad}); err == nil {
+			t.Errorf("parseFilterPairs(%q): want empty-key error, got nil", bad)
+		}
+	}
 }
 
 // TestQueryFlags_AllFlagsCompose_B covers "combining all filter

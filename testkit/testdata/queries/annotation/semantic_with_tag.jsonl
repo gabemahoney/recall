@@ -6,4 +6,4 @@
 # on semantic entries). Proves annotation filtering composes with
 # semantic ranking through the same shared pair-evaluation path used
 # by browse and lexical.
-{"name":"annotation-semantic-tag-narrows-to-cluster-member","mode":"semantic","text":"routine replacement of privileged authentication secrets","k":10,"setup_annotations":[{"item":"corp-infra-key-refresh","tags":["annot-fixture-tag-semantic"]}],"filter":{"pairs":[{"key":"annot-fixture-tag-semantic","value":""}]},"expected":{"ordering":"set","items":["corp-infra-key-refresh"]}}
+{"name":"annotation-semantic-tag-narrows-to-cluster-member","mode":"semantic","text":"routine replacement of privileged authentication secrets","k":10,"setup_annotations":[{"item":"corp-infra-key-refresh","tags":["annot-fixture-tag-semantic"]}],"filter":{"pairs":[{"key":"annot-fixture-tag-semantic"}]},"expected":{"ordering":"set","items":["corp-infra-key-refresh"]}}

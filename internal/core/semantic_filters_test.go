@@ -393,7 +393,7 @@ func TestSemanticFilters_MultiDimensionAND(t *testing.T) {
 	envs := runSemanticFilterSF(t, h, core.FilterSpec{
 		Scope:  target.Scope,
 		Author: target.Author,
-		Pairs:  []core.KV{{Key: key, Value: value}},
+		Pairs:  []core.KV{{Key: key, Value: value, ValueSet: true}},
 	}, testkit.ConceptQueryCostSurprise, core.MaxK)
 
 	got := envIDsSF(envs)
@@ -414,7 +414,7 @@ func TestSemanticFilters_MetadataPairComposition(t *testing.T) {
 	setMetadataSF(t, h, target.ID, map[string]any{key: value})
 
 	envs := runSemanticFilterSF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value, ValueSet: true}}},
 		testkit.ConceptQueryCostSurprise, core.MaxK)
 	got := envIDsSF(envs)
 	if !setEqSF(got, []int64{target.ID}) {
@@ -422,7 +422,7 @@ func TestSemanticFilters_MetadataPairComposition(t *testing.T) {
 	}
 
 	envs = runSemanticFilterSF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value + "-not-real"}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value + "-not-real", ValueSet: true}}},
 		testkit.ConceptQueryCostSurprise, core.MaxK)
 	if len(envs) != 0 {
 		t.Errorf("metadata negative: got %d envelopes, want 0", len(envs))
@@ -442,7 +442,7 @@ func TestSemanticFilters_AnnotationPairComposition(t *testing.T) {
 	insertAnnotationSF(t, h, target.ID, key, value)
 
 	envs := runSemanticFilterSF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value, ValueSet: true}}},
 		testkit.ConceptQueryDbCleanup, core.MaxK)
 	got := envIDsSF(envs)
 	if !setEqSF(got, []int64{target.ID}) {
@@ -450,7 +450,7 @@ func TestSemanticFilters_AnnotationPairComposition(t *testing.T) {
 	}
 
 	envs = runSemanticFilterSF(t, h,
-		core.FilterSpec{Pairs: []core.KV{{Key: "nobody-carries-this-key-sf", Value: "x"}}},
+		core.FilterSpec{Pairs: []core.KV{{Key: "nobody-carries-this-key-sf", Value: "x", ValueSet: true}}},
 		testkit.ConceptQueryDbCleanup, core.MaxK)
 	if len(envs) != 0 {
 		t.Errorf("annotation negative: got %d envelopes, want 0", len(envs))

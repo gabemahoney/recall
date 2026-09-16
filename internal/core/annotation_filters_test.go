@@ -17,22 +17,24 @@ package core_test
 //     (property attached post-hoc via core.Annotate) in one query;
 //   - multi-valued-key semantics: attaching key=v1 and key=v2 to one
 //     item makes filter key=v1 AND filter key=v2 each match;
-//   - empty-value key-exists marker: an entry with an empty value is
-//     reachable through the pair-grammar expression core.KV{Key:k,
-//     Value:""} — the pinned grammar (see /tmp/dobee-e9-question-1.md,
-//     option A, the default);
+//   - key-exists marker: an entry with an empty value is reachable
+//     through BOTH the bare key-exists expression core.KV{Key:k}
+//     (ValueSet=false — the recommended form under C1) and the strict
+//     empty-equality expression core.KV{Key:k, Value:"", ValueSet:true};
 //   - SR-9 interplay: annotating an ingested-but-unembedded item
 //     (worker paused) makes browse/lexical see it immediately; semantic
 //     still excludes it until drain; after drain, the pre-embedding
 //     annotation filter finds it in semantic mode too.
 //
-// Grammar note (pinned by /tmp/dobee-e9-question-1.md, option A):
-// a bare tag T is not a distinct filter dimension — it is expressed
-// as the pair core.KV{Key:T, Value:""}, which matchesPair evaluates
-// against annotations by matching (a.Key==T && a.Value=="") and
-// tag rows are read back with Value="" from the store's NULL column.
-// This file's tag-side tests use that expression verbatim so a future
-// grammar drift breaks the tests loud.
+// Grammar note (C1, /tmp/tag-filter-consult.md — SUPERSEDES the
+// /tmp/dobee-e9-question-1.md option-A pin): a bare tag T is not a
+// distinct filter dimension — it is expressed as the bare key-exists
+// predicate core.KV{Key:T} (ValueSet=false; CLI `--filter T`), which
+// matchesPair evaluates against metadata∪annotations by key presence
+// alone, any value, any kind. `--filter T=` (core.KV{Key:T, Value:"",
+// ValueSet:true}) remains a DISTINCT, narrower strict-empty-equality
+// predicate. This file's tag-side tests use the bare expression
+// verbatim so a future grammar drift breaks the tests loud.
 //
 // Helpers use the EI suffix to keep clear of Ka / B / M / L / F / SM /
 // SF / IS / RC helpers already living in package core_test.
@@ -226,8 +228,8 @@ func firstMetadataPairEI(t *testing.T, it coretype.Item) (string, string) {
 // that item. The paraphrase query is used verbatim to satisfy the
 // ticket's "paraphrase query + tag filter" phrasing.
 //
-// Grammar pin: filter expression for a bare tag T is core.KV{Key:T,
-// Value:""} — see file header note (/tmp/dobee-e9-question-1.md).
+// Grammar pin (C1): filter expression for a bare tag T is the bare
+// key-exists predicate core.KV{Key:T} — see file header note.
 func TestAnnotationFilters_SynchronousTagAcrossModes(t *testing.T) {
 	h := loadSemanticSM(t)
 
@@ -246,8 +248,8 @@ func TestAnnotationFilters_SynchronousTagAcrossModes(t *testing.T) {
 		t.Fatalf("Annotate.NewTags = %v, want [%q]", res.NewTags, tag)
 	}
 
-	// Grammar pin: bare-tag filter is the pair (Key:tag, Value:"").
-	tagFilter := core.FilterSpec{Pairs: []core.KV{{Key: tag, Value: ""}}}
+	// Grammar pin (C1): bare-tag filter is the bare key-exists predicate.
+	tagFilter := core.FilterSpec{Pairs: []core.KV{{Key: tag}}}
 
 	// Browse: annotation-side match through the shared matchesPair path.
 	if got := envIDsEI(runBrowseEI(t, h, tagFilter)); !containsEI(got, target.ID) {
@@ -292,7 +294,7 @@ func TestAnnotationFilters_SynchronousKVAcrossModes(t *testing.T) {
 		t.Fatalf("Annotate.NewEntries = %+v, want [{%q %q}]", res.NewEntries, key, value)
 	}
 
-	kvFilter := core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value}}}
+	kvFilter := core.FilterSpec{Pairs: []core.KV{{Key: key, Value: value, ValueSet: true}}}
 
 	if got := envIDsEI(runBrowseEI(t, h, kvFilter)); !setEqEI(got, []int64{target.ID}) {
 		t.Errorf("browse: kv filter got %v, want [%d]", got, target.ID)
@@ -340,7 +342,7 @@ func TestAnnotationFilters_IngestVsPostHocParity(t *testing.T) {
 	})
 
 	// ONE filter, one query — must return BOTH items.
-	spec := core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v}}}
+	spec := core.FilterSpec{Pairs: []core.KV{{Key: k, Value: v, ValueSet: true}}}
 	got := envIDsEI(runBrowseEI(t, h, spec))
 	if !containsEI(got, metaItem.ID) {
 		t.Errorf("parity: metadata-side item %d missing from %v", metaItem.ID, got)
@@ -385,7 +387,7 @@ func TestAnnotationFilters_MultiValuedKeyBothValuesMatch(t *testing.T) {
 	// Both filter values must independently match the same item.
 	for _, val := range []string{v1, v2} {
 		got := envIDsEI(runBrowseEI(t, h,
-			core.FilterSpec{Pairs: []core.KV{{Key: key, Value: val}}}))
+			core.FilterSpec{Pairs: []core.KV{{Key: key, Value: val, ValueSet: true}}}))
 		if !containsEI(got, target.ID) {
 			t.Errorf("multi-val: filter (%q,%q) missed target %d; got %v",
 				key, val, target.ID, got)
@@ -399,12 +401,14 @@ func TestAnnotationFilters_MultiValuedKeyBothValuesMatch(t *testing.T) {
 
 // TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable: attach a
 // kv entry whose Value is the empty string (a legitimate "key-exists"
-// marker under SR-1.6 and the CLI --set K= form). The marker must be
-// reachable through the pinned grammar expression: core.KV{Key:k,
-// Value:""} — see /tmp/dobee-e9-question-1.md (option A, the default
-// taken by E9). If the store were to reject empty values or the filter
-// grammar were to interpret Value:"" as "any value", this test would
-// fail — pinning the "must not be writable-but-unreachable" contract.
+// marker under SR-1.6 and the CLI --set K= form). Under C1 the marker
+// must be reachable through BOTH grammar shapes: the recommended bare
+// key-exists predicate core.KV{Key:k} (CLI `--filter k`) and the
+// distinct, narrower strict-empty-equality predicate core.KV{Key:k,
+// Value:"", ValueSet:true} (CLI `--filter k=`). If the store were to
+// reject empty values or either predicate stopped matching an
+// empty-value row, this test would fail — pinning the "must not be
+// writable-but-unreachable" contract.
 func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 	h := loadSemanticSM(t)
 
@@ -419,14 +423,117 @@ func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 		t.Fatalf("empty-value: NewEntries = %+v, want one entry with empty value", res.NewEntries)
 	}
 
-	// Grammar expression pinned by /tmp/dobee-e9-question-1.md option A:
-	// the key-exists marker `--set k=` is filterable as `--filter k=`,
-	// i.e. core.KV{Key:k, Value:""}. Same shape as a bare-tag filter.
-	spec := core.FilterSpec{Pairs: []core.KV{{Key: key, Value: ""}}}
-	got := envIDsEI(runBrowseEI(t, h, spec))
-	if !containsEI(got, target.ID) {
-		t.Errorf("empty-value marker: target %d not reachable via KV{Key:%q, Value:\"\"}; got %v",
+	// Bare key-exists (`--filter k`) — the C1-recommended expression.
+	bare := core.FilterSpec{Pairs: []core.KV{{Key: key}}}
+	if got := envIDsEI(runBrowseEI(t, h, bare)); !containsEI(got, target.ID) {
+		t.Errorf("marker: target %d not reachable via bare KV{Key:%q}; got %v",
 			target.ID, key, got)
+	}
+
+	// Strict empty-string equality (`--filter k=`) — distinct predicate,
+	// still matches the empty-value row.
+	strict := core.FilterSpec{Pairs: []core.KV{{Key: key, Value: "", ValueSet: true}}}
+	if got := envIDsEI(runBrowseEI(t, h, strict)); !containsEI(got, target.ID) {
+		t.Errorf("marker: target %d not reachable via KV{Key:%q, Value:\"\", ValueSet:true}; got %v",
+			target.ID, key, got)
+	}
+}
+
+// ---------------------------------------------------------------------
+// C1 predicate-shape disambiguation — bare k vs k= vs k=v
+// ---------------------------------------------------------------------
+
+// TestAnnotationFilters_C1PredicateShapesDisambiguated pins that the
+// three grammar shapes are THREE DISTINCT predicates (C1 /
+// t3.o7w.ad.pz.9r as amended):
+//
+//   - bare `k` (KV{Key:k})                      → any-value key-exists
+//   - `k=`     (KV{Key:k, Value:"", ValueSet})  → strict empty equality
+//   - `k=v`    (KV{Key:k, Value:v, ValueSet})   → strict equality
+//
+// Item A carries k=<value>; item B carries k=<empty>. Bare matches
+// both; `k=` matches only B; `k=<value>` matches only A.
+func TestAnnotationFilters_C1PredicateShapesDisambiguated(t *testing.T) {
+	h := loadSemanticSM(t)
+
+	itemA := h.Item(testkit.ItemAlphaBeaconOne)
+	itemB := h.Item(testkit.ItemInfraOncallBoot)
+	const key = "c1-shapes-ei-key"
+	const val = "c1-shapes-ei-value"
+
+	annotateEI(t, h, core.AnnotateRequest{
+		Ref:     core.ItemRefByID(itemA.ID),
+		Entries: []core.AnnotateEntry{{Key: key, Value: val}},
+	})
+	annotateEI(t, h, core.AnnotateRequest{
+		Ref:     core.ItemRefByID(itemB.ID),
+		Entries: []core.AnnotateEntry{{Key: key, Value: ""}},
+	})
+
+	// Bare key-exists: both items, any value.
+	bare := envIDsEI(runBrowseEI(t, h, core.FilterSpec{Pairs: []core.KV{{Key: key}}}))
+	if !containsEI(bare, itemA.ID) || !containsEI(bare, itemB.ID) {
+		t.Errorf("bare %q: want both %d and %d, got %v", key, itemA.ID, itemB.ID, bare)
+	}
+
+	// Strict empty equality: item B only.
+	strictEmpty := envIDsEI(runBrowseEI(t, h,
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: "", ValueSet: true}}}))
+	if containsEI(strictEmpty, itemA.ID) {
+		t.Errorf("%q=: must NOT match item %d carrying %q=%q; got %v",
+			key, itemA.ID, key, val, strictEmpty)
+	}
+	if !containsEI(strictEmpty, itemB.ID) {
+		t.Errorf("%q=: must match empty-value item %d; got %v", key, itemB.ID, strictEmpty)
+	}
+
+	// Strict equality: item A only.
+	strictVal := envIDsEI(runBrowseEI(t, h,
+		core.FilterSpec{Pairs: []core.KV{{Key: key, Value: val, ValueSet: true}}}))
+	if !containsEI(strictVal, itemA.ID) {
+		t.Errorf("%q=%q: must match item %d; got %v", key, val, itemA.ID, strictVal)
+	}
+	if containsEI(strictVal, itemB.ID) {
+		t.Errorf("%q=%q: must NOT match empty-value item %d; got %v",
+			key, val, itemB.ID, strictVal)
+	}
+}
+
+// TestAnnotationFilters_BareKeySupersetAcrossProvenance pins the
+// accepted C1 consequence: a bare-key filter matches on EITHER
+// provenance — an item TAGGED with name K (annotation row, empty
+// value) AND a separate item whose ingest-time METADATA carries key K
+// with some arbitrary value. One bare filter, one query, both items.
+func TestAnnotationFilters_BareKeySupersetAcrossProvenance(t *testing.T) {
+	h := loadSemanticSM(t)
+
+	metaItem := h.Item(testkit.ItemInfraTerraDrift) // metadata carrier
+	tagItem := h.Item(testkit.ItemInfraOncallBoot)  // empty metadata
+
+	// The "tag name" is a real metadata key of metaItem, so the bare
+	// filter exercises both provenances with one key.
+	k, _ := firstMetadataPairEI(t, metaItem)
+
+	// Sanity: tagItem must not already carry the key through metadata.
+	if tagItem.MetadataJSON != "" && tagItem.MetadataJSON != "{}" {
+		var m map[string]any
+		_ = json.Unmarshal([]byte(tagItem.MetadataJSON), &m)
+		if _, present := m[k]; present {
+			t.Fatalf("test setup: tag target already carries metadata key %q", k)
+		}
+	}
+
+	annotateEI(t, h, core.AnnotateRequest{
+		Ref:  core.ItemRefByID(tagItem.ID),
+		Tags: []string{k},
+	})
+
+	got := envIDsEI(runBrowseEI(t, h, core.FilterSpec{Pairs: []core.KV{{Key: k}}}))
+	if !containsEI(got, tagItem.ID) {
+		t.Errorf("superset: tagged item %d missing under bare %q; got %v", tagItem.ID, k, got)
+	}
+	if !containsEI(got, metaItem.ID) {
+		t.Errorf("superset: metadata item %d missing under bare %q; got %v", metaItem.ID, k, got)
 	}
 }
 
@@ -438,13 +545,13 @@ func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 // item carries → empty list, nil error, across every mode. The filter
 // grammar treats an unknown pair as "no match", never an error — this
 // is the Epic-verbatim "filter on a property no item carries → empty
-// list, not error" contract, exercised through the pinned tag=""
+// list, not error" contract, exercised through the C1 bare key-exists
 // pair grammar.
 func TestAnnotationFilters_NegativeTagAcrossModes(t *testing.T) {
 	h := loadSemanticSM(t)
 
 	spec := core.FilterSpec{Pairs: []core.KV{
-		{Key: "nobody-carries-this-tag-ei", Value: ""},
+		{Key: "nobody-carries-this-tag-ei"},
 	}}
 
 	// Browse.
@@ -494,7 +601,7 @@ func TestAnnotationFilters_TagAndScopeANDComposition(t *testing.T) {
 
 	spec := core.FilterSpec{
 		Scope: inScope.Scope,
-		Pairs: []core.KV{{Key: tag, Value: ""}},
+		Pairs: []core.KV{{Key: tag}},
 	}
 	got := envIDsEI(runBrowseEI(t, h, spec))
 	if !containsEI(got, inScope.ID) {
@@ -553,7 +660,7 @@ func TestAnnotationFilters_SR9PausedWorkerInterplay(t *testing.T) {
 		Tags: []string{tag},
 	})
 
-	tagFilter := core.FilterSpec{Pairs: []core.KV{{Key: tag, Value: ""}}}
+	tagFilter := core.FilterSpec{Pairs: []core.KV{{Key: tag}}}
 
 	// (4) Browse + lexical: immediate visibility, no drain.
 	browseGot := envIDsEI(runBrowseEI(t, h, tagFilter))

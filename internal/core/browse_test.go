@@ -283,7 +283,7 @@ func TestBrowse_QueryNeverTouchesPendingWork(t *testing.T) {
 	// TrivialEmpty short-circuit.
 	runBrowseKa(t, h, core.FilterSpec{}, 0)
 	runBrowseKa(t, h, core.FilterSpec{}, 2)
-	runBrowseKa(t, h, core.FilterSpec{Pairs: []core.KV{{Key: "nonexistent-key-ka", Value: "x"}}}, 0)
+	runBrowseKa(t, h, core.FilterSpec{Pairs: []core.KV{{Key: "nonexistent-key-ka", Value: "x", ValueSet: true}}}, 0)
 	// After > Before → trivially empty; must also not touch the queue.
 	runBrowseKa(t, h, core.FilterSpec{
 		After:  time.Date(2099, 1, 2, 0, 0, 0, 0, time.UTC),

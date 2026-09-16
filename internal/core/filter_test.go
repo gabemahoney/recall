@@ -64,15 +64,29 @@ func TestNewFilter_TableB(t *testing.T) {
 		},
 		{
 			name:         "single pair spec is valid and reports HasPairs",
-			spec:         FilterSpec{Pairs: []KV{{Key: "k1", Value: "v1"}}},
+			spec:         FilterSpec{Pairs: []KV{{Key: "k1", Value: "v1", ValueSet: true}}},
 			wantHasPairs: true,
 		},
 		{
 			name: "multi-pair spec accumulates all pairs",
 			spec: FilterSpec{Pairs: []KV{
-				{Key: "k1", Value: "v1"},
-				{Key: "k2", Value: "v2"},
-				{Key: "k3", Value: ""},
+				{Key: "k1", Value: "v1", ValueSet: true},
+				{Key: "k2", Value: "v2", ValueSet: true},
+				{Key: "k3", Value: "", ValueSet: true},
+			}},
+			wantHasPairs: true,
+		},
+		{
+			name:         "bare key-exists pair spec is valid (C1: ValueSet=false)",
+			spec:         FilterSpec{Pairs: []KV{{Key: "k1"}}},
+			wantHasPairs: true,
+		},
+		{
+			name: "bare and equality shapes mix in one spec",
+			spec: FilterSpec{Pairs: []KV{
+				{Key: "k1"},
+				{Key: "k2", Value: "v2", ValueSet: true},
+				{Key: "k3", Value: "", ValueSet: true},
 			}},
 			wantHasPairs: true,
 		},
@@ -84,7 +98,7 @@ func TestNewFilter_TableB(t *testing.T) {
 				Author: "author-b",
 				After:  early,
 				Before: late,
-				Pairs:  []KV{{Key: "k1", Value: "v1"}},
+				Pairs:  []KV{{Key: "k1", Value: "v1", ValueSet: true}},
 			},
 			wantHasPairs: true,
 		},
@@ -95,15 +109,21 @@ func TestNewFilter_TableB(t *testing.T) {
 		},
 		{
 			name:      "empty pair key rejected at construction",
-			spec:      FilterSpec{Pairs: []KV{{Key: "", Value: "v"}}},
+			spec:      FilterSpec{Pairs: []KV{{Key: "", Value: "v", ValueSet: true}}},
+			wantErr:   true,
+			errSubstr: "empty pair key",
+		},
+		{
+			name:      "empty pair key rejected in the bare shape too",
+			spec:      FilterSpec{Pairs: []KV{{Key: ""}}},
 			wantErr:   true,
 			errSubstr: "empty pair key",
 		},
 		{
 			name: "empty pair key rejected even when other pairs are valid",
 			spec: FilterSpec{Pairs: []KV{
-				{Key: "k1", Value: "v1"},
-				{Key: "", Value: "v2"},
+				{Key: "k1", Value: "v1", ValueSet: true},
+				{Key: "", Value: "v2", ValueSet: true},
 			}},
 			wantErr:   true,
 			errSubstr: "empty pair key",

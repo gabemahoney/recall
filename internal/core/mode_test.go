@@ -416,7 +416,7 @@ func TestMode_LexicalNeverTouchesPendingWork(t *testing.T) {
 		t.Fatalf("NewFilter: %v", err)
 	}
 	fPair, err := core.NewFilter(core.FilterSpec{
-		Pairs: []core.KV{{Key: "nonexistent-key-m", Value: "x"}},
+		Pairs: []core.KV{{Key: "nonexistent-key-m", Value: "x", ValueSet: true}},
 	})
 	if err != nil {
 		t.Fatalf("NewFilter(pairs): %v", err)

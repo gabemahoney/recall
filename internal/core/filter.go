@@ -9,12 +9,18 @@ package core
 //
 //   - First-class dimensions (source, scope, after, before, author)
 //     push down to the store's filtered listing.
-//   - Key/value pairs (K, V) match when EITHER the item's metadata
-//     blob carries key K with value V OR any of the item's annotations
-//     carries (Key=K, Value=V) — through ONE shared evaluation
-//     function (matchesPair). SR-1.6's "by construction" is satisfied
-//     because there is exactly one code path, evaluated in Go over the
-//     store's ListItems(WithAnnotations:true) result.
+//   - Key predicates take two shapes, discriminated by KV.ValueSet
+//     (C1 decision, /tmp/tag-filter-consult.md; SR-5.2):
+//     an equality pair (ValueSet=true) matches when EITHER the item's
+//     metadata blob carries key K with value V OR any of the item's
+//     annotations carries (Key=K, Value=V); a bare key (ValueSet=false)
+//     matches when the key is PRESENT on either side, any value, any
+//     annotation kind (any-value key-exists). The empty-value pair
+//     (K, "", ValueSet=true) is strict empty-string equality — a
+//     narrow subset of the bare form. Both shapes evaluate through ONE
+//     shared function (matchesPair); SR-1.6's "by construction" is
+//     satisfied because there is exactly one code path, evaluated in
+//     Go over the store's ListItems(WithAnnotations:true) result.
 //   - AND-composition across all dimensions.
 //   - An unknown key (or a key/value pair no item carries) yields an
 //     empty result, never an error.
@@ -37,10 +43,15 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// KV is one key/value pair in the metadata∪annotations predicate set.
+// KV is one key predicate in the metadata∪annotations predicate set.
+// ValueSet discriminates the two grammar shapes (SR-5.2 / C1): when
+// true the predicate is strict equality against Value (including the
+// empty string — the CLI's `k=` form); when false the predicate is
+// any-value key-exists (the CLI's bare `k` form) and Value is ignored.
 type KV struct {
-	Key   string
-	Value string
+	Key      string
+	Value    string
+	ValueSet bool
 }
 
 // FilterSpec is the raw input the CLI (and any other binding) feeds
@@ -128,14 +139,19 @@ func (f Filter) matchesItem(it coretype.Item) bool {
 	return true
 }
 
-// matchesPair evaluates ONE (key,value) predicate against BOTH the
-// parsed metadata and the annotation slice through one code path.
-// Extending the predicate grammar (later Epics) means adding a case
-// here — no fan-out across surfaces.
+// matchesPair evaluates ONE key predicate against BOTH the parsed
+// metadata and the annotation slice through one code path. Extending
+// the predicate grammar (later Epics) means adding a case here — no
+// fan-out across surfaces.
+//
+// Two shapes (C1): ValueSet=false is any-value key-exists — key
+// present in metadata (any value) or on any annotation row (any kind,
+// any value, so a tag's empty value and a --set k=v row both match).
+// ValueSet=true is strict equality as before.
 func matchesPair(meta map[string]any, anns []coretype.Annotation, p KV) bool {
 	if meta != nil {
 		if raw, ok := meta[p.Key]; ok {
-			if metaValueEquals(raw, p.Value) {
+			if !p.ValueSet || metaValueEquals(raw, p.Value) {
 				return true
 			}
 		}
@@ -144,7 +160,7 @@ func matchesPair(meta map[string]any, anns []coretype.Annotation, p KV) bool {
 		if a.Key != p.Key {
 			continue
 		}
-		if a.Value == p.Value {
+		if !p.ValueSet || a.Value == p.Value {
 			return true
 		}
 	}
