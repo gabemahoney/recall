@@ -48,35 +48,15 @@ const (
 // framing). Mode is the retrieval-mode discriminator; the zero value
 // (RetrievalModeUnspecified) resolves to browse when Text is empty and to
 // RetrievalModeSemantic when Text is present (SR-5.1's default). Unknown
-// mode strings are a validation error; hybrid is a typed
-// "not implemented" error until E4 — never a silent lexical fallback.
-// Semantic lands in E3 (this task); its sentinel is removed and the
-// dispatch routes to querySemantic.
+// mode strings are a validation error. E4 lands hybrid: text + hybrid
+// runs both retrieval legs against the shared filtered population and
+// fuses via reciprocal-rank fusion in the core (fuseRRF).
 type QueryRequest struct {
 	Filter Filter
 	K      int
 	Text   string
 	Mode   coretype.RetrievalMode
 }
-
-// ErrModeNotImplemented is the sentinel returned when a request resolves
-// to a mode whose implementation has not yet landed (E3 ships semantic;
-// hybrid arrives in E4). It is typed so removal in later Epics is
-// mechanical and greppable, and so bindings can render a clear
-// operator-facing message without string-matching.
-var ErrModeNotImplemented = errors.New("core: query mode not implemented")
-
-// ModeNotImplementedError names which mode was requested. It wraps
-// ErrModeNotImplemented so errors.Is(err, ErrModeNotImplemented) works.
-type ModeNotImplementedError struct {
-	Mode coretype.RetrievalMode
-}
-
-func (e *ModeNotImplementedError) Error() string {
-	return fmt.Sprintf("core: query mode %q not implemented", string(e.Mode))
-}
-
-func (e *ModeNotImplementedError) Unwrap() error { return ErrModeNotImplemented }
 
 // ErrUnknownMode is the sentinel returned when Mode is a value not in
 // the RetrievalMode enum. Bindings that map user-supplied strings to the
@@ -107,8 +87,8 @@ func (req QueryRequest) hasText() bool {
 //     path is byte-identical to E1).
 //   - Text + Unspecified → semantic (SR-5.1's default). E3 landed the
 //     semantic execution path (querySemantic), so this dispatches to
-//     the real semantic mode; hybrid remains a typed
-//     ModeNotImplementedError until E4.
+//     the real semantic mode. E4 lands hybrid (fuseRRF blend of
+//     semantic + lexical).
 //   - Text + explicit mode → that mode.
 func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 	switch req.Mode {
@@ -158,7 +138,9 @@ func WithEmbedder(e Embedder) QueryOption {
 // Dispatch (SR-5.1): resolveMode picks the effective mode from
 // (req.Text, req.Mode). Browse is newest-first with a stable item-ID
 // tiebreak. Lexical dispatches to queryLexical. Semantic dispatches to
-// querySemantic; hybrid returns a typed ModeNotImplementedError until E4.
+// querySemantic. Hybrid dispatches to queryHybrid which runs BOTH
+// legs against the shared filtered population and RRF-fuses their
+// ranked outputs (SR-5.1 hybrid; fusion is core-internal per SR-7.1).
 func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
 	var cfg queryConfig
 	for _, o := range opts {
@@ -182,7 +164,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	case coretype.RetrievalModeSemantic:
 		return querySemantic(ctx, s, cfg.embedder, req)
 	case coretype.RetrievalModeHybrid:
-		return nil, &ModeNotImplementedError{Mode: mode}
+		return queryHybrid(ctx, s, cfg.embedder, req)
 	default:
 		// resolveMode already validated the enum; this is unreachable.
 		return nil, &UnknownModeError{Mode: mode}

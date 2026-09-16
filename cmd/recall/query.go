@@ -78,8 +78,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
 			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (SR-5.1 default). " +
 			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
-			"The --mode flag accepts 'browse', 'lexical', and 'semantic'; 'hybrid' is reserved for E4 " +
-			"and exits non-zero with a not-implemented message.\n" +
+			"With --mode hybrid, results are the reciprocal-rank fusion of the semantic and lexical legs " +
+			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
+			"The --mode flag accepts 'browse', 'lexical', 'semantic', and 'hybrid'.\n" +
 			"\n" +
 			"The `--filter key=value` flag is repeatable; each pair matches an item " +
 			"when the key/value appears in EITHER the item's ingest-time metadata OR " +
@@ -194,7 +195,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		"metadata-or-annotation predicate as key=value (repeatable)")
 	f.IntVar(&k, "k", 0, "maximum results to return (default 8, max 50)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
-	f.StringVar(&mode, "mode", "", "retrieval mode (lexical); ignored when no text is given")
+	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")
 	return cmd
 }
 

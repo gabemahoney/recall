@@ -13,9 +13,9 @@ package core_test
 //   2. Default-mode resolution: text with Mode=Unspecified now resolves
 //      to semantic AND executes — full result equality with an explicit
 //      Mode=Semantic call (the E2 sentinel branch is deleted).
-//   3. No silent fallback: text + explicit HYBRID still returns the
-//      typed ModeNotImplementedError sentinel naming hybrid. This pin
-//      is flagged for E4 revision; DO NOT weaken it here.
+//   3. Hybrid execution: text + explicit HYBRID executes both retrieval
+//      legs against the shared filtered population and returns fused
+//      envelopes with Mode=hybrid. (E4 revised the E3 sentinel pin.)
 //   4. Whitespace + semantic default → browse semantics with ZERO
 //      fake-embedder invocations (a regression here silently burns an
 //      embed call).
@@ -314,15 +314,15 @@ func TestMode_TextUnspecifiedEqualsExplicitSemantic(t *testing.T) {
 	}
 }
 
-// TestMode_HybridSentinelStillPinnedForE4 pins the "hybrid keeps its
-// typed not-implemented sentinel until E4 ships" contract. The E3
-// change removed the semantic sentinel; the hybrid sentinel MUST NOT
-// be collaterally removed. E4 revises THIS test — leave the flag
-// comment in place so the next revisor sees it.
-//
-// NOTE for the E4 test-writer: when hybrid ships, this test flips to
-// asserting a real envelope. Do not weaken it before then.
-func TestMode_HybridSentinelStillPinnedForE4(t *testing.T) {
+// TestMode_HybridExecutes is the E4 retargeting of the E3 sentinel pin
+// (was TestMode_HybridSentinelStillPinnedForE4). Hybrid now ships:
+// text + Mode=hybrid runs both retrieval legs against the shared
+// filtered population, RRF-fuses, and returns envelopes with
+// Mode=hybrid. The full result contract (RRF math, tiebreak, one-leg-
+// empty degeneracy) is pinned by dedicated hybrid tests owned by the
+// test writers — this file only asserts the "sentinel is gone; a real
+// envelope comes back" flip.
+func TestMode_HybridExecutes(t *testing.T) {
 	h := loadFakeM(t)
 	f, err := core.NewFilter(core.FilterSpec{})
 	if err != nil {
@@ -330,22 +330,20 @@ func TestMode_HybridSentinelStillPinnedForE4(t *testing.T) {
 	}
 	envs, err := runQueryM(t, h, core.QueryRequest{
 		Filter: f,
-		Text:   "any text payload",
+		Text:   testkit.ConceptQueryCostSurprise,
 		Mode:   coretype.RetrievalModeHybrid,
-	})
-	if envs != nil {
-		t.Fatalf("envelopes must be nil on sentinel error; got len=%d (silent fallback?)", len(envs))
+	}, core.WithEmbedder(h.Embedder))
+	if err != nil {
+		t.Fatalf("hybrid query: %v", err)
 	}
-	if !errors.Is(err, core.ErrModeNotImplemented) {
-		t.Fatalf("hybrid: want ErrModeNotImplemented, got %v", err)
+	if len(envs) == 0 {
+		t.Fatalf("hybrid query: expected >=1 envelope for a paraphrase text; got 0")
 	}
-	var mnie *core.ModeNotImplementedError
-	if !errors.As(err, &mnie) {
-		t.Fatalf("hybrid: errors.As *ModeNotImplementedError = false; got %v", err)
-	}
-	if mnie.Mode != coretype.RetrievalModeHybrid {
-		t.Fatalf("sentinel Mode = %q, want %q (must name the caller-requested mode)",
-			mnie.Mode, coretype.RetrievalModeHybrid)
+	for i, e := range envs {
+		if e.Mode != coretype.RetrievalModeHybrid {
+			t.Fatalf("envs[%d].Mode = %q, want %q",
+				i, e.Mode, coretype.RetrievalModeHybrid)
+		}
 	}
 }
 
