@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // ErrNotFound signals that a lookup returned no matching row. Callers
@@ -32,10 +32,10 @@ const searchKindItem = "item"
 // If pending is non-empty, one row per entry is enqueued in the same
 // transaction. This is how ingest declares "created this item, please
 // chunk/embed/propagate" atomically with the insert.
-func (s *Store) InsertItem(ctx context.Context, it core.Item, pending ...PendingWork) (core.Item, error) {
+func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...PendingWork) (coretype.Item, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return core.Item{}, fmt.Errorf("store.InsertItem: begin: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -52,11 +52,11 @@ func (s *Store) InsertItem(ctx context.Context, it core.Item, pending ...Pending
 		it.Text, metadata,
 	)
 	if err != nil {
-		return core.Item{}, fmt.Errorf("store.InsertItem: insert item: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: insert item: %w", err)
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return core.Item{}, fmt.Errorf("store.InsertItem: last insert id: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: last insert id: %w", err)
 	}
 	it.ID = id
 
@@ -67,17 +67,17 @@ func (s *Store) InsertItem(ctx context.Context, it core.Item, pending ...Pending
 		VALUES (?, ?, ?, ?)`,
 		id, it.Text, searchKindItem, id,
 	); err != nil {
-		return core.Item{}, fmt.Errorf("store.InsertItem: insert FTS: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: insert FTS: %w", err)
 	}
 
 	for _, p := range pending {
 		if err := enqueuePendingTx(ctx, tx, p); err != nil {
-			return core.Item{}, fmt.Errorf("store.InsertItem: enqueue pending: %w", err)
+			return coretype.Item{}, fmt.Errorf("store.InsertItem: enqueue pending: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return core.Item{}, fmt.Errorf("store.InsertItem: commit: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: commit: %w", err)
 	}
 	return it, nil
 }
@@ -85,7 +85,7 @@ func (s *Store) InsertItem(ctx context.Context, it core.Item, pending ...Pending
 // LookupItemByExternalID returns the canonical item identified by
 // (source, external ID) or ErrNotFound. Annotations are not populated —
 // use ListItems with WithAnnotations when the caller needs them.
-func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID string) (core.Item, error) {
+func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID string) (coretype.Item, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
 		FROM items
@@ -94,10 +94,10 @@ func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID s
 	)
 	it, err := scanItem(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return core.Item{}, ErrNotFound
+		return coretype.Item{}, ErrNotFound
 	}
 	if err != nil {
-		return core.Item{}, fmt.Errorf("store.LookupItemByExternalID: %w", err)
+		return coretype.Item{}, fmt.Errorf("store.LookupItemByExternalID: %w", err)
 	}
 	return it, nil
 }
@@ -126,7 +126,7 @@ type ListFilter struct {
 // ListItems returns matching items newest-first. Returns an empty slice
 // (not an error) when nothing matches — the browse query treats "no
 // results" as a normal outcome.
-func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]core.Item, error) {
+func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, error) {
 	var (
 		conds []string
 		args  []any
@@ -169,7 +169,7 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]core.Item, error
 	}
 	defer rows.Close()
 
-	items := make([]core.Item, 0)
+	items := make([]coretype.Item, 0)
 	for rows.Next() {
 		it, err := scanItem(rows)
 		if err != nil {
@@ -192,7 +192,7 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]core.Item, error
 // attachAnnotations fetches all annotations for the given item slice in
 // one query and distributes them into each item's Annotations field.
 // Chosen over a per-item query so N-item pages remain one round trip.
-func (s *Store) attachAnnotations(ctx context.Context, items []core.Item) error {
+func (s *Store) attachAnnotations(ctx context.Context, items []coretype.Item) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -218,7 +218,7 @@ func (s *Store) attachAnnotations(ctx context.Context, items []core.Item) error 
 
 	for rows.Next() {
 		var (
-			a          core.Annotation
+			a          coretype.Annotation
 			kind       string
 			value      sql.NullString
 			attachedAt int64
@@ -226,7 +226,7 @@ func (s *Store) attachAnnotations(ctx context.Context, items []core.Item) error 
 		if err := rows.Scan(&a.ID, &a.ItemID, &kind, &a.Key, &value, &attachedAt); err != nil {
 			return err
 		}
-		a.Kind = core.AnnotationKind(kind)
+		a.Kind = coretype.AnnotationKind(kind)
 		if value.Valid {
 			a.Value = value.String
 		}
@@ -245,9 +245,9 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanItem(r rowScanner) (core.Item, error) {
+func scanItem(r rowScanner) (coretype.Item, error) {
 	var (
-		it        core.Item
+		it        coretype.Item
 		scope     sql.NullString
 		author    sql.NullString
 		sourceRef sql.NullString
@@ -255,7 +255,7 @@ func scanItem(r rowScanner) (core.Item, error) {
 	)
 	if err := r.Scan(&it.ID, &it.Source, &it.ExternalID, &scope, &timestamp,
 		&author, &sourceRef, &it.Text, &it.MetadataJSON); err != nil {
-		return core.Item{}, err
+		return coretype.Item{}, err
 	}
 	if scope.Valid {
 		it.Scope = scope.String

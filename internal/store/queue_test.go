@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // TestQueue_EnqueueDurableAcrossReopen writes pending work, closes the
@@ -20,7 +20,7 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 	// One standalone enqueue.
 	standaloneEnq := time.Unix(1_700_000_001, 0).UTC()
 	if err := s1.EnqueuePending(ctx, PendingWork{
-		Kind:        core.PendingChunk,
+		Kind:        coretype.PendingChunk,
 		PayloadJSON: `{"item_id":42}`,
 		EnqueuedAt:  standaloneEnq,
 	}); err != nil {
@@ -32,7 +32,7 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 	if _, err := s1.InsertItem(ctx,
 		makeItemB("ext-q-1", "with-pending"),
 		PendingWork{
-			Kind:        core.PendingEmbed,
+			Kind:        coretype.PendingEmbed,
 			PayloadJSON: `{"model":"x"}`,
 			EnqueuedAt:  inlineEnq,
 		},
@@ -76,13 +76,13 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 		t.Fatalf("want 2 rows after reopen, got %d: %+v", len(got), got)
 	}
 
-	if got[0].kind != string(core.PendingChunk) ||
+	if got[0].kind != string(coretype.PendingChunk) ||
 		got[0].payload != `{"item_id":42}` ||
 		got[0].enqueuedAt != standaloneEnq.Unix() ||
 		got[0].status != "pending" {
 		t.Errorf("standalone row wrong: %+v", got[0])
 	}
-	if got[1].kind != string(core.PendingEmbed) ||
+	if got[1].kind != string(coretype.PendingEmbed) ||
 		got[1].payload != `{"model":"x"}` ||
 		got[1].enqueuedAt != inlineEnq.Unix() ||
 		got[1].status != "pending" {
@@ -120,17 +120,17 @@ func TestQueue_StatusCHECK(t *testing.T) {
 	}
 }
 
-// TestQueue_AllKindsAccepted asserts every core.PendingKind constant is
+// TestQueue_AllKindsAccepted asserts every coretype.PendingKind constant is
 // accepted by the CHECK constraint — pins the enumeration end to end.
 func TestQueue_AllKindsAccepted(t *testing.T) {
 	s := openStoreB(t)
 	ctx := context.Background()
 
-	for _, k := range []core.PendingKind{
-		core.PendingChunk,
-		core.PendingEmbed,
-		core.PendingEditPropagate,
-		core.PendingDeletePropagate,
+	for _, k := range []coretype.PendingKind{
+		coretype.PendingChunk,
+		coretype.PendingEmbed,
+		coretype.PendingEditPropagate,
+		coretype.PendingDeletePropagate,
 	} {
 		if err := s.EnqueuePending(ctx, PendingWork{Kind: k, PayloadJSON: `{}`}); err != nil {
 			t.Errorf("EnqueuePending(%q): %v", k, err)

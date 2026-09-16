@@ -1,9 +1,12 @@
-package core
-
-// Types defined here — most importantly Item — cross the binding/core
-// boundary (SR-7.1): cmd/recall renders them, internal/core operates on
-// them, and internal/store reads/writes them. Keeping the canonical
-// shape in one place is what makes SR-5.5's shared result struct possible.
+// Package coretype defines the canonical data shapes that cross the
+// binding / core / store boundary (SR-7.1): cmd/recall renders them,
+// internal/core operates on them, and internal/store reads/writes them.
+//
+// This package holds ONLY value types and enum constants — no
+// behaviour, no imports beyond stdlib. Living below both core and
+// store lets core import store (for dispatch) without an import
+// cycle, which is required by SR-2.1's core-owned-effects rule.
+package coretype
 
 import "time"
 

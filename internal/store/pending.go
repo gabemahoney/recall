@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // PendingWork is the untyped payload the store persists for background
@@ -14,7 +14,7 @@ import (
 // worker-facing type (which owns retry/status transitions) lives with
 // the drainer implementation in E3+.
 type PendingWork struct {
-	Kind        core.PendingKind
+	Kind        coretype.PendingKind
 	PayloadJSON string
 	// EnqueuedAt lets callers preserve an upstream timestamp (e.g. the
 	// ingest event's own timestamp). Zero means "use now".

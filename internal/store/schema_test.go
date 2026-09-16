@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // openStoreB opens a Store rooted in t.TempDir() and registers Close()
@@ -39,8 +39,8 @@ func openStoreBAt(t *testing.T, dir string) *Store {
 // makeItemB constructs a synthetic Item for tests. Distinct external_id
 // per call keeps the (source, external_id) UNIQUE constraint out of the
 // way when the caller only cares about "some item".
-func makeItemB(externalID, text string) core.Item {
-	return core.Item{
+func makeItemB(externalID, text string) coretype.Item {
+	return coretype.Item{
 		Source:       "unit-test",
 		ExternalID:   externalID,
 		Scope:        "chan-a",
@@ -147,7 +147,7 @@ func TestSchema_EmptyOptionalFieldsAccepted(t *testing.T) {
 	s := openStoreB(t)
 	ctx := context.Background()
 
-	in := core.Item{
+	in := coretype.Item{
 		Source:     "unit-test",
 		ExternalID: "ext-empty-1",
 		Timestamp:  time.Unix(1_700_000_500, 0).UTC(),
