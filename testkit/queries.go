@@ -17,6 +17,8 @@ package testkit
 //	{
 //	  "name":   "exact-token-positive",
 //	  "mode":   "lexical",                 // "browse" | "lexical" | "semantic" | "hybrid"
+//	                                       //   or OMITTED entirely (E3 default-mode: text+omitted
+//	                                       //   resolves to semantic in core.Query.resolveMode).
 //	  "text":   "topaz",                   // optional (browse omits it)
 //	  "k":      10,                        // optional; 0 or missing == core.DefaultK
 //	  "filter": {                          // all fields optional
@@ -30,7 +32,10 @@ package testkit
 //	  "expected": {
 //	    "ordering": "exact"  |  "set"  |  "empty",
 //	    "items":    ["corp-infra-canary-flag", "corp-infra-oncall-boot"]
-//	  }
+//	  },
+//	  "fake_tier_only": false              // optional; opts out of the
+//	                                       //   tier-portability rule for
+//	                                       //   semantic entries (see below).
 //	}
 //
 // Field semantics (loud validation names entry+field for every violation):
@@ -61,6 +66,17 @@ package testkit
 //                      slice. `items` is required to be empty for
 //                      "empty" so a stray ID next to ordering="empty"
 //                      fails at load rather than being silently ignored.
+//
+// # Tier-portability rule (E3, semantic mode)
+//
+// Semantic entries default to a tier-portable posture: set-membership
+// (ordering=set) or expected-empty (ordering=empty). A semantic entry
+// with ordering=exact is REJECTED at load unless it opts in by
+// setting fake_tier_only=true. The reason: the concept-basis fake
+// embedder produces a deterministic rank order that a real embedding
+// model (e.g. Qwen3 via TEI) need not preserve, and a fake-tier-only
+// exact-order expectation quietly breaks the E16 real-model gate.
+// Non-semantic modes (browse / lexical / hybrid) are unaffected.
 //
 // # Forward compatibility
 //
@@ -141,7 +157,10 @@ type QueryEntry struct {
 
 	// Name — see file-format doc-comment.
 	Name string
-	// Mode — validated against coretype.RetrievalMode.
+	// Mode — validated against coretype.RetrievalMode. A missing mode
+	// field on-disk parses as RetrievalModeUnspecified — a semantic
+	// entry can lock the sentinel-removal default-mode behavior by
+	// omitting the field entirely.
 	Mode coretype.RetrievalMode
 	// Text — optional query payload.
 	Text string
@@ -154,6 +173,14 @@ type QueryEntry struct {
 	FilterSpec core.FilterSpec
 	// Expected — the acceptance predicate for this entry.
 	Expected ExpectedResult
+
+	// FakeTierOnly opts an entry out of the tier-portability rule that
+	// forbids strict-order (ordering=exact) expectations on semantic
+	// entries. Fake-tier-only entries are executed only against the
+	// deterministic concept-basis fake embedder; a real TEI model may
+	// not preserve their exact rank order. Default false — a semantic
+	// entry with ordering=exact and this flag unset fails at load.
+	FakeTierOnly bool
 }
 
 // ExpectedResult carries both the file-authored expectation (Ordering,
@@ -176,12 +203,13 @@ type ExpectedResult struct {
 // ------------------------------------------------------------------
 
 type rawEntry struct {
-	Name     string      `json:"name"`
-	Mode     string      `json:"mode"`
-	Text     string      `json:"text,omitempty"`
-	K        int         `json:"k,omitempty"`
-	Filter   *rawFilter  `json:"filter,omitempty"`
-	Expected rawExpected `json:"expected"`
+	Name         string      `json:"name"`
+	Mode         string      `json:"mode,omitempty"`
+	Text         string      `json:"text,omitempty"`
+	K            int         `json:"k,omitempty"`
+	Filter       *rawFilter  `json:"filter,omitempty"`
+	Expected     rawExpected `json:"expected"`
+	FakeTierOnly bool        `json:"fake_tier_only,omitempty"`
 }
 
 type rawFilter struct {
@@ -340,27 +368,34 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 
 	mode := coretype.RetrievalMode(raw.Mode)
 	switch mode {
-	case coretype.RetrievalModeBrowse,
+	case coretype.RetrievalModeUnspecified,
+		coretype.RetrievalModeBrowse,
 		coretype.RetrievalModeLexical,
 		coretype.RetrievalModeSemantic,
 		coretype.RetrievalModeHybrid:
 	default:
 		return QueryEntry{}, fmt.Errorf("entry %q: mode: unknown mode %q "+
-			"(want one of browse/lexical/semantic/hybrid)", raw.Name, raw.Mode)
+			"(want one of browse/lexical/semantic/hybrid, or omit for default-mode)", raw.Name, raw.Mode)
 	}
 
 	// Text is required for every text-carrying mode and forbidden for
 	// browse — a lexical entry with no text would silently degenerate
 	// to browse inside core.Query.resolveMode, which is exactly the
 	// kind of "passing because it changed shape" failure this loader
-	// exists to prevent.
+	// exists to prevent. Unspecified (mode omitted) is the E3
+	// default-mode sentinel-removal case: core resolves text+Unspecified
+	// to semantic, so we still require text.
 	textPresent := strings.TrimSpace(raw.Text) != ""
 	if mode == coretype.RetrievalModeBrowse && textPresent {
 		return QueryEntry{}, fmt.Errorf("entry %q: text: browse mode must omit text", raw.Name)
 	}
 	if mode != coretype.RetrievalModeBrowse && !textPresent {
+		modeLabel := string(mode)
+		if modeLabel == "" {
+			modeLabel = "default (unspecified)"
+		}
 		return QueryEntry{}, fmt.Errorf("entry %q: text: %s mode requires non-empty text",
-			raw.Name, mode)
+			raw.Name, modeLabel)
 	}
 
 	if raw.K < 0 {
@@ -385,13 +420,32 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
+	// Tier-portability rule (E3): a real embedding model may not
+	// preserve the fake's exact rank order, so semantic entries default
+	// to set-membership / expected-empty. An entry that genuinely needs
+	// to pin fake-tier rank order must opt in with fake_tier_only=true
+	// — an audit knob, not a workaround. Non-semantic modes are
+	// unaffected.
+	effectiveSemantic := mode == coretype.RetrievalModeSemantic ||
+		(mode == coretype.RetrievalModeUnspecified && textPresent)
+	if effectiveSemantic && expected.Ordering == OrderingExact && !raw.FakeTierOnly {
+		return QueryEntry{}, fmt.Errorf(
+			"entry %q: expected.ordering: semantic entries reject strict-order "+
+				"expectations (tier-portability rule — a real embedding model may "+
+				"not preserve the fake's rank order); use ordering=set for "+
+				"top-k set membership, or set fake_tier_only=true to opt in to "+
+				"fake-tier-only rank-order pinning",
+			raw.Name)
+	}
+
 	return QueryEntry{
-		Name:       raw.Name,
-		Mode:       mode,
-		Text:       raw.Text,
-		K:          raw.K,
-		FilterSpec: spec,
-		Expected:   expected,
+		Name:         raw.Name,
+		Mode:         mode,
+		Text:         raw.Text,
+		K:            raw.K,
+		FilterSpec:   spec,
+		Expected:     expected,
+		FakeTierOnly: raw.FakeTierOnly,
 	}, nil
 }
 

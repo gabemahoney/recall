@@ -1,0 +1,6 @@
+# Filter positive: cred_rotation cluster has one member outside the
+# sec-triage-ring scope (ItemInfraKeyRefresh in eng-infra-emberwatch) —
+# scoping the semantic query to sec-triage-ring must pre-filter it out
+# and return only the two in-scope members. Proves the pre-filter path
+# composes with semantic ranking; ordering=set for tier-portability.
+{"name":"semantic-filter-positive-cred-rotation-scope","mode":"semantic","text":"routine replacement of privileged authentication secrets","k":10,"filter":{"scope":"sec-triage-ring"},"expected":{"ordering":"set","items":["corp-sec-token-rotate","corp-sec-cred-purge"]}}

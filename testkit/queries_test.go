@@ -400,6 +400,31 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 			wantSubs:    []string{"lex-no-text", "text"},
 			wantFileTag: true,
 		},
+		{
+			// E3 tier-portability rule: a semantic entry with
+			// ordering=exact must be rejected unless the fake_tier_only
+			// marker is set. The error message must name the rule so an
+			// operator can find the rationale without archaeology.
+			name:    "semantic exact ordering without fake-tier opt-in",
+			relPath: "semantic/bad-strict-order.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"sem-exact","mode":"semantic","text":%q,"expected":{"ordering":"exact","items":[%q,%q]}}`,
+				ConceptQueryCostSurprise, ItemInfraCostAlert, ItemInfraBillingSpike),
+			wantSubs:    []string{"sem-exact", "tier-portability", "fake_tier_only"},
+			wantFileTag: true,
+		},
+		{
+			// Default-mode variant of the same rule: mode omitted +
+			// text resolves to semantic, so ordering=exact must be
+			// rejected on the same terms.
+			name:    "default-mode exact ordering without fake-tier opt-in",
+			relPath: "semantic/bad-default-strict-order.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"def-exact","text":%q,"expected":{"ordering":"exact","items":[%q,%q]}}`,
+				ConceptQueryDbCleanup, ItemInfraPostgresVac, ItemInfraStorageCompact),
+			wantSubs:    []string{"def-exact", "tier-portability"},
+			wantFileTag: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -501,6 +526,73 @@ func TestLoadQueriesInCategory_FiltersToOneSubdir(t *testing.T) {
 		if e.Category != pickCat {
 			t.Errorf("entry %s: Category=%q, want %q", e.Name, e.Category, pickCat)
 		}
+	}
+}
+
+// TestLoadQueries_SemanticFakeTierOnlyOptIn asserts the escape hatch:
+// a semantic entry that opts in via fake_tier_only=true is allowed to
+// pin ordering=exact. Locks the loader-side acceptance of the marker
+// field alongside the rejection paths above.
+func TestLoadQueries_SemanticFakeTierOnlyOptIn(t *testing.T) {
+	h := Load(t)
+	body := fmt.Sprintf(
+		`{"name":"sem-exact-opt-in","mode":"semantic","text":%q,"fake_tier_only":true,"expected":{"ordering":"exact","items":[%q,%q]}}`,
+		ConceptQueryCostSurprise, ItemInfraCostAlert, ItemInfraBillingSpike)
+	entries, err := loadOne(t, h, "semantic/opt-in.jsonl", body)
+	if err != nil {
+		t.Fatalf("loadQueriesFromFS: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries len = %d, want 1", len(entries))
+	}
+	if !entries[0].FakeTierOnly {
+		t.Errorf("FakeTierOnly not surfaced on QueryEntry")
+	}
+	if entries[0].Expected.Ordering != OrderingExact {
+		t.Errorf("Ordering = %q, want exact", entries[0].Expected.Ordering)
+	}
+}
+
+// TestLoadQueries_DefaultModeParsesAsUnspecified asserts the E3
+// sentinel-removal behavior at the loader boundary: mode omitted +
+// text present parses into RetrievalModeUnspecified (empty string),
+// leaving mode-resolution to core.Query.resolveMode.
+func TestLoadQueries_DefaultModeParsesAsUnspecified(t *testing.T) {
+	h := Load(t)
+	body := fmt.Sprintf(
+		`{"name":"def-mode","text":%q,"expected":{"ordering":"set","items":[%q]}}`,
+		ConceptQueryCostSurprise, ItemInfraCostAlert)
+	entries, err := loadOne(t, h, "semantic/def.jsonl", body)
+	if err != nil {
+		t.Fatalf("loadQueriesFromFS: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries len = %d, want 1", len(entries))
+	}
+	if entries[0].Mode != coretype.RetrievalModeUnspecified {
+		t.Errorf("Mode = %q, want RetrievalModeUnspecified (empty)", entries[0].Mode)
+	}
+}
+
+// TestLoadQueries_SemanticSetIsDefaultAccepted proves the non-opt-in
+// happy path — a semantic entry with ordering=set is accepted without
+// any marker. Guards against a regression where the tier-portability
+// gate over-tightens and rejects the tier-portable posture too.
+func TestLoadQueries_SemanticSetIsDefaultAccepted(t *testing.T) {
+	h := Load(t)
+	body := fmt.Sprintf(
+		`{"name":"sem-set-ok","mode":"semantic","text":%q,"expected":{"ordering":"set","items":[%q,%q]}}`,
+		ConceptQueryCostSurprise, ItemInfraCostAlert, ItemInfraBillingSpike)
+	entries, err := loadOne(t, h, "semantic/set-ok.jsonl", body)
+	if err != nil {
+		t.Fatalf("loadQueriesFromFS: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries len = %d, want 1", len(entries))
+	}
+	if entries[0].Expected.Ordering != OrderingSet || entries[0].FakeTierOnly {
+		t.Errorf("expected ordering=set / FakeTierOnly=false, got %q / %v",
+			entries[0].Expected.Ordering, entries[0].FakeTierOnly)
 	}
 }
 

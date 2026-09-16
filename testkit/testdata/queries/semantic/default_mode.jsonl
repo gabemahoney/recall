@@ -1,0 +1,7 @@
+# Default-mode sentinel-removal: `mode` is OMITTED entirely and the
+# query carries text — core.Query.resolveMode is contracted (E3 default
+# flip) to resolve text+Unspecified to semantic. This entry locks that
+# behavior mechanically: if the sentinel ever comes back or the default
+# flips to something else, the runner's semantic-mode assertions here
+# fail loudly. Expected set is the db_cleanup paraphrase cluster.
+{"name":"semantic-default-mode-db-cleanup","text":"background purge of stale index pages during quiet hours","k":10,"expected":{"ordering":"set","items":["corp-infra-postgres-vac","corp-infra-storage-compact","corp-launch-backend-purge"]}}

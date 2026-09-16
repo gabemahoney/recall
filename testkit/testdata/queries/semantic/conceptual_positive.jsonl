@@ -1,0 +1,7 @@
+# Conceptual positive: query text is a paraphrase (content-token
+# disjoint per testkit/corpus_test.go's disjointness invariant) of the
+# cost-surprise concept. All three ClusterCostSurpriseIDs members must
+# appear inside the returned top-k as an UNORDERED set — a real
+# embedding model may permute their relative rank without violating the
+# semantic contract (tier-portability rule).
+{"name":"semantic-conceptual-positive-cost-surprise","mode":"semantic","text":"unexpected surge in monthly infrastructure spending numbers","k":10,"expected":{"ordering":"set","items":["corp-infra-cost-alert","corp-launch-budget-shock","corp-infra-billing-spike"]}}

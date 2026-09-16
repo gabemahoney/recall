@@ -322,6 +322,109 @@ func TestRunAll_ReportsAllEntriesInInputOrder(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------
+// Semantic runner preconditions (E3).
+// -----------------------------------------------------------------------
+
+// TestRunEntry_SemanticNoEmbedderFailsClearly asserts the runner
+// surfaces "missing embedder" as a RunResult failure that names the
+// entry, its file, and the WithRunEmbedder / EmbedderOptions escape
+// hatches — not as a panic or a mysterious core error.
+func TestRunEntry_SemanticNoEmbedderFailsClearly(t *testing.T) {
+	h := Load(t) // no Embedder configured
+	entry := QueryEntry{
+		File: "synthetic/mechanics.jsonl", Line: 1, Category: "synthetic",
+		Name: "sem-no-embedder",
+		Mode: coretype.RetrievalModeSemantic,
+		Text: ConceptQueryCostSurprise,
+		K:    5,
+		Expected: ExpectedResult{
+			Ordering: OrderingSet,
+			Items:    []string{ItemInfraCostAlert},
+			ItemIDs:  []int64{h.Item(ItemInfraCostAlert).ID},
+		},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if res.Passed {
+		t.Fatalf("want failure for semantic entry without embedder")
+	}
+	msg := res.FailureMessage
+	if !strings.Contains(msg, "Embedder") {
+		t.Errorf("failure %q does not mention Embedder", msg)
+	}
+	if !strings.Contains(msg, entry.Name) || !strings.Contains(msg, entry.File) {
+		t.Errorf("failure %q does not name entry+file", msg)
+	}
+}
+
+// TestRunEntry_SemanticUndrainedQueueFailsClearly asserts the drained-
+// queue precondition: a semantic entry against a Load whose embed queue
+// still has pending rows must fail with a message that says so
+// (naming the counts) rather than silently returning a wrong ranking.
+func TestRunEntry_SemanticUndrainedQueueFailsClearly(t *testing.T) {
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	// Embedder configured, but Drain intentionally omitted — the queue
+	// carries every embed row still pending.
+	h := Load(t, Options{
+		Embedder: &EmbedderOptions{Kind: EmbedderFake, ConceptTable: ct},
+	})
+	entry := QueryEntry{
+		File: "synthetic/mechanics.jsonl", Line: 1, Category: "synthetic",
+		Name: "sem-undrained",
+		Mode: coretype.RetrievalModeSemantic,
+		Text: ConceptQueryCostSurprise,
+		K:    5,
+		Expected: ExpectedResult{
+			Ordering: OrderingSet,
+			Items:    []string{ItemInfraCostAlert},
+			ItemIDs:  []int64{h.Item(ItemInfraCostAlert).ID},
+		},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if res.Passed {
+		t.Fatalf("want failure for semantic entry against undrained queue")
+	}
+	if !strings.Contains(res.FailureMessage, "drained-queue precondition") {
+		t.Errorf("failure %q does not name drained-queue precondition", res.FailureMessage)
+	}
+}
+
+// TestRunEntry_SemanticPassesWhenDrained is the happy path: fake
+// embedder + DrainFull + a set-membership semantic entry passes.
+func TestRunEntry_SemanticPassesWhenDrained(t *testing.T) {
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	h := Load(t, Options{
+		Embedder: &EmbedderOptions{Kind: EmbedderFake, ConceptTable: ct},
+		Drain:    &DrainOptions{Mode: DrainFull},
+	})
+	ids := make([]int64, 0, len(ClusterCostSurpriseIDs))
+	for _, ext := range ClusterCostSurpriseIDs {
+		ids = append(ids, h.Item(ext).ID)
+	}
+	entry := QueryEntry{
+		File: "synthetic/mechanics.jsonl", Line: 1, Category: "synthetic",
+		Name: "sem-drained-set-pass",
+		Mode: coretype.RetrievalModeSemantic,
+		Text: ConceptQueryCostSurprise,
+		K:    10,
+		Expected: ExpectedResult{
+			Ordering: OrderingSet,
+			Items:    append([]string(nil), ClusterCostSurpriseIDs...),
+			ItemIDs:  ids,
+		},
+	}
+	res := RunEntry(context.Background(), h, entry)
+	if !res.Passed {
+		t.Fatalf("want pass, got failure: %s", res.FailureMessage)
+	}
+}
+
 func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 	// This is a smoke check that the convenience entry point loads the
 	// requested category and executes it end-to-end. The dynamic

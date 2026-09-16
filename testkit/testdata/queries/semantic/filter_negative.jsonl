@@ -1,0 +1,8 @@
+# Filter negative: valid conceptual query for cost_surprise combined
+# with a Pairs predicate whose (key,value) no corpus item carries. The
+# filter narrows the candidate population to zero BEFORE ranking, so
+# the semantic result must be an empty envelope slice — NOT an error,
+# NOT a top-k of unrelated items. The E2 runner contract already
+# accepts ordering=empty on an empty result; this locks that contract
+# for semantic mode too.
+{"name":"semantic-filter-negative-empty-pair","mode":"semantic","text":"unexpected surge in monthly infrastructure spending numbers","k":10,"filter":{"pairs":[{"key":"no-such-annotation-key","value":"no-such-value"}]},"expected":{"ordering":"empty","items":[]}}

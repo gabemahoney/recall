@@ -28,6 +28,49 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
+// RunOption tunes one runner invocation. Variadic-option shape mirrors
+// core.QueryOption so a caller that already knows core's WithEmbedder
+// pattern reads this file without surprise. The zero-option call site
+// (RunEntry(ctx, h, entry)) is byte-identical to the pre-E3 signature —
+// no existing lexical/browse call needs a churn.
+type RunOption func(*runConfig)
+
+type runConfig struct {
+	embedder core.Embedder
+}
+
+// WithRunEmbedder pins the Embedder used when the entry dispatches
+// through semantic mode. Non-semantic entries never dereference it, so
+// browse/lexical suites may omit this option.
+//
+// If unset, RunEntry falls back to Handle.Embedder — the embedder Load
+// built from Options.Embedder — so a suite that already configured its
+// embedder at Load time does not need to plumb it again through every
+// runner call.
+func WithRunEmbedder(e core.Embedder) RunOption {
+	return func(c *runConfig) { c.embedder = e }
+}
+
+// WithEmbedderOptions is the "select an embedder tier at runner call
+// time" convenience: pass the same EmbedderOptions shape Load already
+// understands (fake with concept table | real TEI endpoint) and the
+// runner builds the concrete Embedder for you. The unit tier uses this
+// to override Load's default embedder for a subset of a suite; release
+// tier callers typically leave it unset and rely on Load's already-
+// constructed Handle.Embedder.
+func WithEmbedderOptions(opts EmbedderOptions) RunOption {
+	return func(c *runConfig) {
+		emb, err := buildEmbedder(&opts)
+		if err != nil {
+			// Panic rather than swallow: an EmbedderOptions that
+			// mis-configures its own required fields is a caller bug
+			// worth surfacing loudly at construction time.
+			panic(fmt.Sprintf("testkit.WithEmbedderOptions: %v", err))
+		}
+		c.embedder = emb
+	}
+}
+
 // RunResult is what the runner returns for one entry — a structured
 // pass/fail with a diff-quality FailureMessage so a t.Run subtest can
 // call t.Errorf(res.FailureMessage) without formatting.
@@ -54,9 +97,40 @@ type RunResult struct {
 // store and returns a RunResult. It never fatals — callers surface
 // the failure via t.Errorf so a t.Run subtest per entry reports every
 // failure in one pass.
-func RunEntry(ctx context.Context, h *Handle, entry QueryEntry) RunResult {
+//
+// Semantic (or default-mode with text, which core resolves to semantic)
+// entries have two additional runner-side preconditions:
+//
+//   - An Embedder must be supplied via WithRunEmbedder /
+//     WithEmbedderOptions, or Handle.Embedder must be non-nil.
+//     Semantic dispatch without an embedder returns a typed
+//     core.ErrEmbedderNotConfigured; the runner surfaces that as a
+//     RunResult failure rather than a panic.
+//
+//   - The embed pending queue must be fully drained. A semantic query
+//     ranks against the vec0 index; running with pending embed rows
+//     would race an unfinished ingest and produce silently-wrong
+//     rankings. Load with Options.Drain=DrainFull to guarantee this.
+func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOption) RunResult {
+	var cfg runConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	if msg := semanticPreconditions(ctx, h, entry, &cfg); msg != "" {
+		return RunResult{
+			Entry: entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s",
+				entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+
 	req := buildRequest(entry)
-	envs, err := core.Query(ctx, h.Store, req)
+	queryOpts := make([]core.QueryOption, 0, 1)
+	if cfg.embedder != nil {
+		queryOpts = append(queryOpts, core.WithEmbedder(cfg.embedder))
+	}
+	envs, err := core.Query(ctx, h.Store, req, queryOpts...)
 	if err != nil {
 		return RunResult{
 			Entry: entry,
@@ -94,6 +168,49 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry) RunResult {
 			entry.Name, entry.File, entry.Line, msg)
 	}
 	return res
+}
+
+// semanticPreconditions returns "" when the entry either isn't semantic
+// or is safe to run, and a diagnostic message otherwise. It resolves
+// Handle.Embedder onto cfg.embedder when the caller did not pin one, so
+// downstream cfg.embedder is authoritative for the core.Query dispatch.
+func semanticPreconditions(ctx context.Context, h *Handle, entry QueryEntry, cfg *runConfig) string {
+	// Effective mode: an explicit semantic entry, OR default-mode with
+	// non-empty text (core.Query.resolveMode maps that to semantic).
+	textPresent := strings.TrimSpace(entry.Text) != ""
+	semantic := entry.Mode == coretype.RetrievalModeSemantic ||
+		(entry.Mode == coretype.RetrievalModeUnspecified && textPresent)
+	if !semantic {
+		return ""
+	}
+
+	// Embedder resolution: caller-supplied wins, else fall back to the
+	// Load-time Handle.Embedder. Semantic dispatch without any embedder
+	// is a caller-setup bug, not a corpus bug — say so plainly.
+	if cfg.embedder == nil {
+		cfg.embedder = h.Embedder
+	}
+	if cfg.embedder == nil {
+		return "semantic entry requires an Embedder; pass WithRunEmbedder(...) " +
+			"or Load with Options.Embedder set (see testkit.EmbedderOptions)"
+	}
+
+	// Drained-queue precondition. Semantic ranking reads the vec0 index
+	// written by the embed worker; leftover pending_work.embed rows mean
+	// some corpus items lack vectors and would silently rank below their
+	// paraphrase peers. Reject with a clear diagnostic rather than let
+	// the assertion fail as a mystery-ranking regression.
+	counts, err := h.Store.CountPending(ctx, coretype.PendingEmbed)
+	if err != nil {
+		return fmt.Sprintf("drained-queue precondition: CountPending: %v", err)
+	}
+	if counts.Pending > 0 || counts.InProgress > 0 {
+		return fmt.Sprintf(
+			"drained-queue precondition failed: %d pending + %d in_progress embed row(s) remain; "+
+				"Load with Options.Drain=&DrainOptions{Mode:DrainFull} before running semantic entries",
+			counts.Pending, counts.InProgress)
+	}
+	return ""
 }
 
 // buildRequest assembles a core.QueryRequest from the loaded entry.
@@ -193,10 +310,10 @@ func externalIDsByInternalID(h *Handle) map[int64]string {
 //
 // Callers driving a t.Run-per-entry loop should prefer RunEntry
 // directly so each entry's failure lands on its own subtest.
-func RunAll(ctx context.Context, h *Handle, entries []QueryEntry) []RunResult {
+func RunAll(ctx context.Context, h *Handle, entries []QueryEntry, opts ...RunOption) []RunResult {
 	out := make([]RunResult, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, RunEntry(ctx, h, e))
+		out = append(out, RunEntry(ctx, h, e, opts...))
 	}
 	return out
 }
@@ -205,8 +322,8 @@ func RunAll(ctx context.Context, h *Handle, entries []QueryEntry) []RunResult {
 // them" convenience the E16 gate will later wrap. It loads (via
 // LoadQueriesInCategory) and runs (via RunAll) in one call so a
 // category-scoped suite reads as one line.
-func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, category string) []RunResult {
+func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, category string, opts ...RunOption) []RunResult {
 	tb.Helper()
 	entries := LoadQueriesInCategory(tb, h, category)
-	return RunAll(ctx, h, entries)
+	return RunAll(ctx, h, entries, opts...)
 }
