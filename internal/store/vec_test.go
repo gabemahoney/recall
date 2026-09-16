@@ -1,0 +1,691 @@
+package store
+
+// Vec0 embedding schema + write-path tests (t3.o7w.cc.gg.pc).
+//
+// Scope: the shape guarantees of the E3 embedding store — vec0 rows
+// carry the source/scope/kind partition keys plus the item ID and
+// model ID; vectors are 1024-dim; embedding writes never touch the
+// canonical items table; the active-model row is a singleton; a
+// re-embed replaces rather than duplicates; DeleteEmbedding cleans the
+// vec0 row.
+//
+// Helpers here are file-local and suffixed `Vec` to avoid colliding
+// with parallel test files in the same package (schema_test.go uses
+// `B`, store_test.go uses `A6`, etc.).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// -----------------------------------------------------------------------------
+// Fixtures
+// -----------------------------------------------------------------------------
+
+const (
+	testModelVec        = "test-model/v1"
+	testModelVecAlt     = "test-model/v2"
+	testEmbeddingSource = "vec-src"
+	testEmbeddingScope  = "vec-scope"
+)
+
+// openVecStore opens a fresh store rooted at t.TempDir() with an
+// active model ID already seeded. Most tests want the "steady state"
+// where a model is active; unset-state tests open a raw store and
+// manage the row themselves.
+func openVecStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	if err := s.SetActiveModelID(ctx, testModelVec); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
+	return s, ctx
+}
+
+// seedItemVec inserts a canonical item so an embedding row has a real
+// item ID to point at. The (source, scope, ExternalID) triple is
+// distinct per caller so the UNIQUE constraint stays out of the way.
+func seedItemVec(t *testing.T, s *Store, ctx context.Context, extID, text string) coretype.Item {
+	t.Helper()
+	it, err := s.InsertItem(ctx, coretype.Item{
+		Source:     testEmbeddingSource,
+		ExternalID: extID,
+		Scope:      testEmbeddingScope,
+		Timestamp:  time.Unix(1_700_000_000, 0).UTC(),
+		Author:     "vec-author",
+		SourceRef:  "https://example.test/" + extID,
+		Text:       text,
+	})
+	if err != nil {
+		t.Fatalf("InsertItem(%q): %v", extID, err)
+	}
+	return it
+}
+
+// mkVec returns a deterministic 1024-dim vector with a scalar loaded
+// into one coordinate. Distinct scalars distinguish two embeddings for
+// the "was it actually replaced" tests. All other coordinates are
+// zero so query geometry is easy to reason about.
+func mkVec(coord int, val float32) []float32 {
+	if coord < 0 || coord >= EmbeddingDim {
+		panic("mkVec: coord out of range")
+	}
+	v := make([]float32, EmbeddingDim)
+	v[coord] = val
+	return v
+}
+
+// snapshotItemsTable returns a deterministic serialization of every
+// row in the canonical items table. Used to prove embedding writes
+// don't perturb any items column, byte-for-byte.
+func snapshotItemsTable(t *testing.T, s *Store) []byte {
+	t.Helper()
+	ctx := context.Background()
+	rows, err := s.DB().QueryContext(ctx, `
+		SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+		FROM items
+		ORDER BY id`)
+	if err != nil {
+		t.Fatalf("snapshotItemsTable query: %v", err)
+	}
+	defer rows.Close()
+
+	type row struct {
+		ID           int64   `json:"id"`
+		Source       string  `json:"source"`
+		ExternalID   string  `json:"external_id"`
+		Scope        *string `json:"scope"`
+		Timestamp    int64   `json:"timestamp"`
+		Author       *string `json:"author"`
+		SourceRef    *string `json:"source_ref"`
+		Text         string  `json:"text"`
+		MetadataJSON string  `json:"metadata_json"`
+	}
+	var out []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.ID, &r.Source, &r.ExternalID, &r.Scope,
+			&r.Timestamp, &r.Author, &r.SourceRef, &r.Text, &r.MetadataJSON); err != nil {
+			t.Fatalf("snapshotItemsTable scan: %v", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("snapshotItemsTable rows: %v", err)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("snapshotItemsTable marshal: %v", err)
+	}
+	return b
+}
+
+// countEmbeddings returns the total row count in the vec0 table.
+func countEmbeddings(t *testing.T, s *Store) int {
+	t.Helper()
+	var n int
+	if err := s.DB().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM embeddings`).Scan(&n); err != nil {
+		t.Fatalf("count embeddings: %v", err)
+	}
+	return n
+}
+
+// readVecEmbedding decodes the vec0 embedding column via vec_to_json
+// so tests can verify the actual float length landed by WriteEmbedding.
+// Uses vec_to_json rather than vec_length so a test failure prints the
+// full vector prefix at the failure site.
+func readVecEmbedding(t *testing.T, s *Store, rowKey string) []float32 {
+	t.Helper()
+	var raw string
+	if err := s.DB().QueryRowContext(context.Background(),
+		`SELECT vec_to_json(embedding) FROM embeddings WHERE row_key = ?`, rowKey,
+	).Scan(&raw); err != nil {
+		t.Fatalf("read embedding blob for %q: %v", rowKey, err)
+	}
+	var out []float32
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("decode embedding json for %q: %v (raw len=%d)", rowKey, err, len(raw))
+	}
+	return out
+}
+
+// -----------------------------------------------------------------------------
+// Constants / dim
+// -----------------------------------------------------------------------------
+
+// TestEmbeddingDimIs1024 pins SR-4.1's 1024-dim constant so any silent
+// bump to the Go const (or the vec0 column declaration) fails a test
+// rather than diverging from the migration.
+func TestEmbeddingDimIs1024(t *testing.T) {
+	if EmbeddingDim != 1024 {
+		t.Fatalf("EmbeddingDim = %d, want 1024 (SR-4.1)", EmbeddingDim)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Row shape: partitions, kind, model_id, dim
+// -----------------------------------------------------------------------------
+
+// TestWriteEmbedding_RowShape verifies every column landed by
+// WriteEmbedding on the vec0 table: row_key ("<kind>:<id>"),
+// source/scope/kind partition keys, model_id metadata, and a 1024-dim
+// vector body.
+func TestWriteEmbedding_RowShape(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "row-shape-1", "row-shape body")
+
+	vec := mkVec(7, 0.75)
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID:      it.ID,
+		Kind:    EmbeddingKindItem,
+		Source:  testEmbeddingSource,
+		Scope:   testEmbeddingScope,
+		ModelID: testModelVec,
+		Vector:  vec,
+	}); err != nil {
+		t.Fatalf("WriteEmbedding: %v", err)
+	}
+
+	// Metadata columns via a partition-scoped read.
+	var (
+		rowKey  string
+		source  string
+		scope   string
+		kind    string
+		modelID string
+	)
+	err := s.DB().QueryRowContext(ctx, `
+		SELECT row_key, source, scope, kind, model_id
+		FROM embeddings
+		WHERE source = ? AND scope = ? AND kind = ? AND row_key = ?`,
+		testEmbeddingSource, testEmbeddingScope, string(EmbeddingKindItem),
+		embeddingRowKey(EmbeddingKindItem, it.ID),
+	).Scan(&rowKey, &source, &scope, &kind, &modelID)
+	if err != nil {
+		t.Fatalf("read row shape: %v", err)
+	}
+
+	wantRowKey := embeddingRowKey(EmbeddingKindItem, it.ID)
+	if rowKey != wantRowKey {
+		t.Errorf("row_key = %q, want %q", rowKey, wantRowKey)
+	}
+	if source != testEmbeddingSource {
+		t.Errorf("source = %q, want %q", source, testEmbeddingSource)
+	}
+	if scope != testEmbeddingScope {
+		t.Errorf("scope = %q, want %q", scope, testEmbeddingScope)
+	}
+	if kind != string(EmbeddingKindItem) {
+		t.Errorf("kind = %q, want %q", kind, EmbeddingKindItem)
+	}
+	if modelID != testModelVec {
+		t.Errorf("model_id = %q, want %q", modelID, testModelVec)
+	}
+
+	// Vector body: exactly 1024 floats, and the loaded coordinate
+	// round-trips (proves the DB actually stored what we passed).
+	got := readVecEmbedding(t, s, rowKey)
+	if len(got) != EmbeddingDim {
+		t.Fatalf("stored embedding length = %d, want %d", len(got), EmbeddingDim)
+	}
+	if got[7] != 0.75 {
+		t.Errorf("stored embedding[7] = %v, want 0.75", got[7])
+	}
+	// Sanity: coordinates we didn't touch stayed zero.
+	for i, f := range got {
+		if i == 7 {
+			continue
+		}
+		if f != 0 {
+			t.Errorf("stored embedding[%d] = %v, want 0 (only coord 7 was set)", i, f)
+			break
+		}
+	}
+}
+
+// TestWriteEmbedding_ScopeEmptyStringPersistsAsPartition covers the
+// contract that an item without a scope embeds under partition key
+// scope="" — vec0 partition-key equality treats the empty string as a
+// first-class value, so downstream KNN with Scope="" is a legitimate
+// "no scope" filter rather than a wildcard.
+func TestWriteEmbedding_ScopeEmptyStringPersistsAsPartition(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "empty-scope-1", "no scope")
+
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID:      it.ID,
+		Kind:    EmbeddingKindItem,
+		Source:  testEmbeddingSource,
+		Scope:   "", // deliberately empty
+		ModelID: testModelVec,
+		Vector:  mkVec(3, 0.5),
+	}); err != nil {
+		t.Fatalf("WriteEmbedding: %v", err)
+	}
+
+	// The row is retrievable via scope="" equality.
+	var scope string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT scope FROM embeddings WHERE row_key = ? AND scope = ?`,
+		embeddingRowKey(EmbeddingKindItem, it.ID), "",
+	).Scan(&scope); err != nil {
+		t.Fatalf("select empty-scope embedding: %v", err)
+	}
+	if scope != "" {
+		t.Errorf("scope = %q, want empty string", scope)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Canonical-row isolation (SR-1.2 separation)
+// -----------------------------------------------------------------------------
+
+// TestWriteEmbedding_LeavesItemsBytewiseIdentical proves an embedding
+// write does not read, write, or otherwise perturb any column of the
+// canonical items table. Byte-identical serialization of the items
+// snapshot before and after two WriteEmbedding calls (one insert, one
+// replace) is the acceptance-criterion form of "embedding is data
+// ABOUT an item, never state OF it".
+func TestWriteEmbedding_LeavesItemsBytewiseIdentical(t *testing.T) {
+	s, ctx := openVecStore(t)
+
+	// Populate a few items so the snapshot has real content to
+	// compare against, not just an empty table.
+	itA := seedItemVec(t, s, ctx, "iso-a", "isolation A")
+	itB := seedItemVec(t, s, ctx, "iso-b", "isolation B")
+	itC := seedItemVec(t, s, ctx, "iso-c", "isolation C")
+
+	before := snapshotItemsTable(t, s)
+
+	for i, it := range []coretype.Item{itA, itB, itC} {
+		if err := s.WriteEmbedding(ctx, Embedding{
+			ID:      it.ID,
+			Kind:    EmbeddingKindItem,
+			Source:  testEmbeddingSource,
+			Scope:   testEmbeddingScope,
+			ModelID: testModelVec,
+			Vector:  mkVec(i, 1.0),
+		}); err != nil {
+			t.Fatalf("WriteEmbedding %d: %v", i, err)
+		}
+	}
+	// Re-embed one item; the replace-not-duplicate path must also
+	// leave items untouched.
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID:      itB.ID,
+		Kind:    EmbeddingKindItem,
+		Source:  testEmbeddingSource,
+		Scope:   testEmbeddingScope,
+		ModelID: testModelVec,
+		Vector:  mkVec(9, 0.9),
+	}); err != nil {
+		t.Fatalf("WriteEmbedding replace: %v", err)
+	}
+
+	after := snapshotItemsTable(t, s)
+	if string(before) != string(after) {
+		t.Fatalf("items table mutated by embedding writes\n before: %s\n after:  %s", before, after)
+	}
+}
+
+// TestDeleteEmbedding_LeavesItemsBytewiseIdentical is the symmetric
+// guarantee on the delete path: removing an embedding row does not
+// cascade into the canonical items table.
+func TestDeleteEmbedding_LeavesItemsBytewiseIdentical(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "del-iso-1", "delete isolation")
+
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID:      it.ID,
+		Kind:    EmbeddingKindItem,
+		Source:  testEmbeddingSource,
+		Scope:   testEmbeddingScope,
+		ModelID: testModelVec,
+		Vector:  mkVec(0, 1.0),
+	}); err != nil {
+		t.Fatalf("WriteEmbedding: %v", err)
+	}
+
+	before := snapshotItemsTable(t, s)
+	if err := s.DeleteEmbedding(ctx, EmbeddingKindItem, it.ID); err != nil {
+		t.Fatalf("DeleteEmbedding: %v", err)
+	}
+	after := snapshotItemsTable(t, s)
+	if string(before) != string(after) {
+		t.Fatalf("items table mutated by DeleteEmbedding\n before: %s\n after:  %s", before, after)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Singleton active-model row
+// -----------------------------------------------------------------------------
+
+// TestActiveModelID_IsSingleton pins that SetActiveModelID cannot
+// produce a second active_embedding_model_id row — SR-1.4's "one
+// active model" invariant lives in the DB, not in convention.
+func TestActiveModelID_IsSingleton(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+
+	// Fresh DB: the seed row is present (from 002_embeddings) with
+	// value NULL; count is already 1.
+	assertActiveKeyRowCount(t, s, 1)
+	if _, ok, err := s.GetActiveModelID(ctx); err != nil || ok {
+		t.Fatalf("fresh GetActiveModelID = (_, %v, %v), want (_, false, nil)", ok, err)
+	}
+
+	// Set once — still one row.
+	if err := s.SetActiveModelID(ctx, testModelVec); err != nil {
+		t.Fatalf("SetActiveModelID first: %v", err)
+	}
+	assertActiveKeyRowCount(t, s, 1)
+	if id, ok, err := s.GetActiveModelID(ctx); err != nil || !ok || id != testModelVec {
+		t.Fatalf("GetActiveModelID after first set = (%q, %v, %v), want (%q, true, nil)", id, ok, err, testModelVec)
+	}
+
+	// Overwrite with a different ID — still one row, new value.
+	if err := s.SetActiveModelID(ctx, testModelVecAlt); err != nil {
+		t.Fatalf("SetActiveModelID second: %v", err)
+	}
+	assertActiveKeyRowCount(t, s, 1)
+	if id, ok, err := s.GetActiveModelID(ctx); err != nil || !ok || id != testModelVecAlt {
+		t.Fatalf("GetActiveModelID after overwrite = (%q, %v, %v), want (%q, true, nil)", id, ok, err, testModelVecAlt)
+	}
+
+	// Clear — still one row (NULL value), Get reports unset.
+	if err := s.SetActiveModelID(ctx, ""); err != nil {
+		t.Fatalf("SetActiveModelID clear: %v", err)
+	}
+	assertActiveKeyRowCount(t, s, 1)
+	if id, ok, err := s.GetActiveModelID(ctx); err != nil || ok || id != "" {
+		t.Fatalf("GetActiveModelID after clear = (%q, %v, %v), want (\"\", false, nil)", id, ok, err)
+	}
+}
+
+func assertActiveKeyRowCount(t *testing.T, s *Store, want int) {
+	t.Helper()
+	var n int
+	if err := s.DB().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM service_metadata WHERE key = ?`, activeModelKey,
+	).Scan(&n); err != nil {
+		t.Fatalf("count active_model_key rows: %v", err)
+	}
+	if n != want {
+		t.Fatalf("active_model_key row count = %d, want %d", n, want)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Replace-not-duplicate
+// -----------------------------------------------------------------------------
+
+// TestWriteEmbedding_ReEmbedReplaces asserts that re-embedding the
+// same (kind, id) leaves exactly ONE vec0 row whose vector is the
+// most recent write, not two rows (E11 delete-propagation would leak
+// vectors otherwise).
+func TestWriteEmbedding_ReEmbedReplaces(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "replace-1", "replace body")
+
+	// Initial write.
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(0, 0.25),
+	}); err != nil {
+		t.Fatalf("first WriteEmbedding: %v", err)
+	}
+	if n := countEmbeddings(t, s); n != 1 {
+		t.Fatalf("post-first-write count = %d, want 1", n)
+	}
+
+	// Re-embed with a different vector — still exactly one row,
+	// and the stored vector matches the SECOND write.
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(5, 0.99),
+	}); err != nil {
+		t.Fatalf("second WriteEmbedding: %v", err)
+	}
+	if n := countEmbeddings(t, s); n != 1 {
+		t.Fatalf("post-second-write count = %d, want 1 (replace, not duplicate)", n)
+	}
+
+	got := readVecEmbedding(t, s, embeddingRowKey(EmbeddingKindItem, it.ID))
+	if got[5] != 0.99 {
+		t.Errorf("post-replace embedding[5] = %v, want 0.99", got[5])
+	}
+	if got[0] != 0 {
+		t.Errorf("post-replace embedding[0] = %v, want 0 (first write's coord must not survive)", got[0])
+	}
+}
+
+// TestWriteEmbedding_ReEmbedAcrossMovedScope covers the doc-comment
+// promise that a re-embed can change partition-key columns
+// (source/scope) — plain vec0 UPDATE cannot rewrite partition keys, so
+// the store implements replace as DELETE+INSERT. The invariant: still
+// one row, new partition values, no orphan under the old ones.
+func TestWriteEmbedding_ReEmbedAcrossMovedScope(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "moved-scope-1", "scope move")
+
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: "old-scope",
+		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+	}); err != nil {
+		t.Fatalf("initial write: %v", err)
+	}
+
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: "new-scope",
+		ModelID: testModelVec, Vector: mkVec(1, 1.0),
+	}); err != nil {
+		t.Fatalf("moved-scope write: %v", err)
+	}
+
+	if n := countEmbeddings(t, s); n != 1 {
+		t.Fatalf("post-move count = %d, want 1 (no orphan under old scope)", n)
+	}
+	var scope string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT scope FROM embeddings WHERE row_key = ? AND scope = ?`,
+		embeddingRowKey(EmbeddingKindItem, it.ID), "new-scope",
+	).Scan(&scope); err != nil {
+		t.Fatalf("read moved row: %v", err)
+	}
+	if scope != "new-scope" {
+		t.Errorf("scope after move = %q, want new-scope", scope)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Delete
+// -----------------------------------------------------------------------------
+
+// TestDeleteEmbedding_RemovesRow: DeleteEmbedding on an existing row
+// leaves HasEmbedding=false and COUNT(*)=0 for the target vec0 rows.
+// A second delete on the same key must succeed (idempotent) per the
+// doc-comment contract.
+func TestDeleteEmbedding_RemovesRow(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "del-1", "delete body")
+
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+	}); err != nil {
+		t.Fatalf("WriteEmbedding: %v", err)
+	}
+	has, err := s.HasEmbedding(ctx, EmbeddingKindItem, it.ID)
+	if err != nil || !has {
+		t.Fatalf("pre-delete HasEmbedding = (%v, %v), want (true, nil)", has, err)
+	}
+
+	if err := s.DeleteEmbedding(ctx, EmbeddingKindItem, it.ID); err != nil {
+		t.Fatalf("DeleteEmbedding: %v", err)
+	}
+	has, err = s.HasEmbedding(ctx, EmbeddingKindItem, it.ID)
+	if err != nil || has {
+		t.Fatalf("post-delete HasEmbedding = (%v, %v), want (false, nil)", has, err)
+	}
+	if n := countEmbeddings(t, s); n != 0 {
+		t.Fatalf("post-delete count = %d, want 0", n)
+	}
+
+	// Idempotent: a redundant delete is a no-op, not an error.
+	if err := s.DeleteEmbedding(ctx, EmbeddingKindItem, it.ID); err != nil {
+		t.Fatalf("second DeleteEmbedding: %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Write-path validation guards (engineer coverage sweep)
+// -----------------------------------------------------------------------------
+
+// TestWriteEmbedding_RejectsInvalidInputs exercises every field-level
+// guard on the write path so a regression that drops one surfaces here
+// rather than at a runtime that only kicks in for edge cases.
+func TestWriteEmbedding_RejectsInvalidInputs(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "guard-1", "guard body")
+
+	good := Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+	}
+
+	// Sanity: baseline is accepted.
+	if err := s.WriteEmbedding(ctx, good); err != nil {
+		t.Fatalf("baseline WriteEmbedding: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mut  func(*Embedding)
+	}{
+		{"empty kind", func(e *Embedding) { e.Kind = "" }},
+		{"unknown kind", func(e *Embedding) { e.Kind = "bogus" }},
+		{"zero id", func(e *Embedding) { e.ID = 0 }},
+		{"negative id", func(e *Embedding) { e.ID = -1 }},
+		{"empty model id", func(e *Embedding) { e.ModelID = "" }},
+		{"empty source", func(e *Embedding) { e.Source = "" }},
+		{"short vector", func(e *Embedding) { e.Vector = make([]float32, EmbeddingDim-1) }},
+		{"long vector", func(e *Embedding) { e.Vector = make([]float32, EmbeddingDim+1) }},
+		{"nil vector", func(e *Embedding) { e.Vector = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := good
+			// Copy Vector so mut can safely swap it without aliasing.
+			e.Vector = append([]float32(nil), good.Vector...)
+			tc.mut(&e)
+			if err := s.WriteEmbedding(ctx, e); err == nil {
+				t.Fatalf("WriteEmbedding accepted invalid %s", tc.name)
+			}
+		})
+	}
+}
+
+// TestWriteEmbedding_RefusesWhenActiveModelUnset pins the deliberate
+// no-auto-bootstrap contract: a fresh DB (or one whose active row was
+// cleared) rejects WriteEmbedding with ErrActiveModelUnset, so the
+// embed worker's "probe then SetActiveModelID" step cannot be silently
+// bypassed inside a write.
+func TestWriteEmbedding_RefusesWhenActiveModelUnset(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+
+	it := seedItemVec(t, s, ctx, "unset-1", "unset body")
+
+	err = s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+	})
+	if !errors.Is(err, ErrActiveModelUnset) {
+		t.Fatalf("WriteEmbedding on unset-active DB err = %v, want ErrActiveModelUnset", err)
+	}
+	if n := countEmbeddings(t, s); n != 0 {
+		t.Fatalf("post-refusal count = %d, want 0 (no silent bootstrap)", n)
+	}
+}
+
+// TestWriteEmbedding_RefusesWrongModelID: the write model ID must
+// equal the DB's active ID. A mismatch returns ErrModelInactive (the
+// store-layer sentinel that core.ProbeMismatchError wraps).
+func TestWriteEmbedding_RefusesWrongModelID(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "wrong-mid-1", "wrong model body")
+
+	err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVecAlt, // active is testModelVec
+		Vector:  mkVec(0, 1.0),
+	})
+	if !errors.Is(err, ErrModelInactive) {
+		t.Fatalf("WriteEmbedding with wrong model ID err = %v, want ErrModelInactive", err)
+	}
+	if n := countEmbeddings(t, s); n != 0 {
+		t.Fatalf("post-refusal count = %d, want 0", n)
+	}
+}
+
+// TestHasEmbedding_IgnoresActiveModel documents the deliberate quirk
+// that HasEmbedding does NOT filter by the active model ID — E11's
+// delete-propagation uses it to detect rows written under a
+// since-deactivated model. This is different from the KNN read path,
+// which does enforce active-model refusal (see modelid_test.go).
+func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
+	s, ctx := openVecStore(t)
+	it := seedItemVec(t, s, ctx, "has-stale-1", "has stale body")
+
+	// Write under active model testModelVec.
+	if err := s.WriteEmbedding(ctx, Embedding{
+		ID: it.ID, Kind: EmbeddingKindItem,
+		Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		ModelID: testModelVec, Vector: mkVec(0, 1.0),
+	}); err != nil {
+		t.Fatalf("WriteEmbedding: %v", err)
+	}
+	// Flip active model — the row is now written under a stale ID.
+	if err := s.SetActiveModelID(ctx, testModelVecAlt); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
+	// HasEmbedding must still report true — the propagation queue
+	// depends on being able to see stale rows.
+	has, err := s.HasEmbedding(ctx, EmbeddingKindItem, it.ID)
+	if err != nil {
+		t.Fatalf("HasEmbedding: %v", err)
+	}
+	if !has {
+		t.Fatalf("HasEmbedding on stale row = false, want true (HasEmbedding must not filter by active model)")
+	}
+}

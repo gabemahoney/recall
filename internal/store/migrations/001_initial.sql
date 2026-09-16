@@ -5,9 +5,9 @@
 -- see the Epic map. This migration only lays down the tables plus the
 -- FTS5 index that Task 5 browse queries against.
 --
--- DEFERRED TO E3 (SR-1.4): vec0 embedding virtual tables and the
--- "active embedding model ID" singleton. Nothing in E1 opens vec0 —
--- callers must not depend on it being present.
+-- Vec0 embedding virtual tables and the "active embedding model ID"
+-- singleton (SR-1.4) land in 002_embeddings.sql (E3 t3.o7w.cc.gg.3h).
+-- Nothing in E1 opens vec0.
 
 ------------------------------------------------------------------------
 -- Canonical items (SR-1.2)

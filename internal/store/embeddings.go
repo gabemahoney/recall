@@ -1,0 +1,408 @@
+package store
+
+// Embedding write/read primitives (SR-1.4). This file owns:
+//
+//   • WriteEmbedding — replace-not-duplicate upsert into the vec0
+//     table. Rejects any write whose model ID is not the DB's
+//     recorded active model ID; if no active ID is recorded, the
+//     write is refused rather than silently bootstrapping (the embed
+//     worker must call SetActiveModelID explicitly after its probe,
+//     so the bootstrap decision is never buried inside a write path).
+//
+//   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
+//     NOT touch canonical rows (SR-1.2 separation): an embedding is
+//     data ABOUT an item, never state OF it.
+//
+//   • Get/SetActiveModelID — the singleton service_metadata row that
+//     gates every read and write.
+//
+//   • KNNSearch — the SINGLE construction site for the vec0 KNN SQL
+//     (grep-audit target). Structural, not conventional, active-model
+//     enforcement: the query builder ALWAYS adds `model_id = <active>`
+//     and ALWAYS applies a kind constraint (the ticket's requirement).
+//     No other file in this repo issues a KNN SELECT — future scoring
+//     paths route through here or violate SR-1.4.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+)
+
+// EmbeddingDim is the vector length that recall's SR-4.1 embedding
+// model produces. The 002_embeddings migration hardcodes the same
+// number in its `embedding float[1024]` column declaration; keep in
+// lockstep — a mismatch would surface as vec0 "wrong dimension" at
+// first write. A future model with a different dimension is an E15
+// startup refusal, not a runtime rebuild.
+const EmbeddingDim = 1024
+
+// EmbeddingKind discriminates the two things that get embedded: raw
+// items today (E3) and chunk aggregates when E7 lands. The vec0
+// schema carries the column now so chunks slot in without a rebuild.
+type EmbeddingKind string
+
+const (
+	EmbeddingKindItem  EmbeddingKind = "item"
+	EmbeddingKindChunk EmbeddingKind = "chunk"
+)
+
+// activeModelKey is the service_metadata row that stores the single
+// active embedding model ID. Not exported: the store API is the only
+// caller that should ever address this row.
+const activeModelKey = "active_embedding_model_id"
+
+// ErrModelInactive is returned by WriteEmbedding when its ModelID is
+// not the DB's recorded active model ID. The embed worker's bootstrap
+// path wraps this into core.ProbeMismatchError for typed detection at
+// the core layer; the store returns the coarser sentinel here to
+// keep the store→core dependency direction clean (SR-7.1).
+var ErrModelInactive = errors.New("store: embedding model ID is not the active model")
+
+// ErrActiveModelUnset is returned when a write or read is attempted
+// against a DB that has no active model ID recorded. Fresh DBs start
+// here; the embed worker's contract is "probe, SetActiveModelID once,
+// then write". E15 owns the un-set path (upgrade mode).
+var ErrActiveModelUnset = errors.New("store: active embedding model ID is unset")
+
+// Embedding is one row of the embeddings vec0 table. Scope may be
+// empty when the item has no scope — vec0 partition-key equality
+// treats "" as a first-class partition value.
+type Embedding struct {
+	ID      int64
+	Kind    EmbeddingKind
+	Source  string
+	Scope   string
+	ModelID string
+	Vector  []float32
+}
+
+// GetActiveModelID returns the recorded active embedding model ID and
+// a bool indicating whether it is set. A fresh DB returns ("", false,
+// nil). The seed row is inserted with a NULL value by 002_embeddings,
+// so the row itself is always present.
+func (s *Store) GetActiveModelID(ctx context.Context) (string, bool, error) {
+	var v sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM service_metadata WHERE key = ?`, activeModelKey,
+	).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store.GetActiveModelID: %w", err)
+	}
+	if !v.Valid || v.String == "" {
+		return "", false, nil
+	}
+	return v.String, true, nil
+}
+
+// SetActiveModelID records id as the active embedding model ID. An
+// empty id clears the record — E15's upgrade-mode entry point uses
+// this to force a re-bootstrap. The store never sets this row
+// implicitly during a WriteEmbedding; the embed worker must decide
+// explicitly, so the bootstrap decision is grep-visible at the call
+// site.
+//
+// The write is idempotent on repeat and safe from a concurrent
+// WriteEmbedding because SQLite serializes writers (BusyTimeout).
+func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
+	var value any
+	if id == "" {
+		value = nil
+	} else {
+		value = id
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO service_metadata(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		activeModelKey, value,
+	); err != nil {
+		return fmt.Errorf("store.SetActiveModelID: %w", err)
+	}
+	return nil
+}
+
+// WriteEmbedding upserts one embedding row. Idempotent on the vec0
+// primary key: a rewrite REPLACES rather than duplicating. Rejects
+// any ModelID that is not the current active model ID (SR-1.4) —
+// the embed worker converts that rejection into core.ProbeMismatchError
+// when it also observes a probe/active divergence.
+//
+// SR-1.2 separation is preserved: no row in items/chunks/annotations
+// is read or written here. An embedding is data ABOUT an item, not
+// state OF it.
+//
+// vec0 UPDATE cannot change partition-key columns, so the
+// replace-not-duplicate contract is implemented as DELETE + INSERT
+// inside one transaction. That also correctly handles the case where
+// the same (kind, id) is re-embedded with a moved scope (e.g. a Slack
+// message re-parented to a new thread by an edit) — a plain UPDATE
+// would have failed the partition-key rewrite.
+func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
+	if e.Kind != EmbeddingKindItem && e.Kind != EmbeddingKindChunk {
+		return fmt.Errorf("store.WriteEmbedding: invalid kind %q", e.Kind)
+	}
+	if e.ID <= 0 {
+		return fmt.Errorf("store.WriteEmbedding: non-positive id %d", e.ID)
+	}
+	if e.ModelID == "" {
+		return fmt.Errorf("store.WriteEmbedding: empty model ID")
+	}
+	if e.Source == "" {
+		return fmt.Errorf("store.WriteEmbedding: empty source")
+	}
+	if len(e.Vector) != EmbeddingDim {
+		return fmt.Errorf("store.WriteEmbedding: vector has %d dims, want %d", len(e.Vector), EmbeddingDim)
+	}
+
+	blob, err := sqlitevec.SerializeFloat32(e.Vector)
+	if err != nil {
+		return fmt.Errorf("store.WriteEmbedding: serialize vector: %w", err)
+	}
+	rowKey := embeddingRowKey(e.Kind, e.ID)
+
+	// SR-1.4 write-side atomicity: the active-model ID read must
+	// share the write's transaction so a concurrent SetActiveModelID
+	// cannot slip between guard and insert. The store DSN opens
+	// writers with `_txlock=immediate`, so BeginTx acquires the
+	// SQLite write lock up front — the SELECT below sees the
+	// serialized value that no other writer can mutate until we
+	// commit or roll back.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store.WriteEmbedding: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var activeNS sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`SELECT value FROM service_metadata WHERE key = ?`, activeModelKey,
+	).Scan(&activeNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrActiveModelUnset
+		}
+		return fmt.Errorf("store.WriteEmbedding: read active model: %w", err)
+	}
+	if !activeNS.Valid || activeNS.String == "" {
+		return ErrActiveModelUnset
+	}
+	if activeNS.String != e.ModelID {
+		return ErrModelInactive
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM embeddings WHERE row_key = ?`, rowKey,
+	); err != nil {
+		return fmt.Errorf("store.WriteEmbedding: delete prior: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO embeddings(row_key, source, scope, kind, model_id, embedding)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		rowKey, e.Source, e.Scope, string(e.Kind), e.ModelID, blob,
+	); err != nil {
+		return fmt.Errorf("store.WriteEmbedding: insert: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store.WriteEmbedding: commit: %w", err)
+	}
+	return nil
+}
+
+// DeleteEmbedding removes the embedding row for (kind, id) if present.
+// A missing row is not an error: E11's delete-propagation queue calls
+// this speculatively and prefers an idempotent no-op over a
+// ErrNotFound branch. Only the vec0 table is touched (SR-1.2).
+func (s *Store) DeleteEmbedding(ctx context.Context, kind EmbeddingKind, id int64) error {
+	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
+		return fmt.Errorf("store.DeleteEmbedding: invalid kind %q", kind)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM embeddings WHERE row_key = ?`, embeddingRowKey(kind, id),
+	); err != nil {
+		return fmt.Errorf("store.DeleteEmbedding: %w", err)
+	}
+	return nil
+}
+
+// HasEmbedding reports whether an embedding row exists for (kind,
+// id). It intentionally does NOT constrain on the active model ID —
+// E11's propagation flow uses this to detect stale rows written
+// under a since-deactivated model. Read paths that need the
+// active-model guarantee use KNNSearch (which enforces it
+// structurally).
+func (s *Store) HasEmbedding(ctx context.Context, kind EmbeddingKind, id int64) (bool, error) {
+	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
+		return false, fmt.Errorf("store.HasEmbedding: invalid kind %q", kind)
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM embeddings WHERE row_key = ?`, embeddingRowKey(kind, id),
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store.HasEmbedding: %w", err)
+	}
+	return true, nil
+}
+
+// KNNHit is one result of a vec0 KNN. Distance is vec0's L2 output —
+// lower-is-better. Score normalisation (higher-is-better, fusion
+// with lexical) is downstream in E4 RRF; this layer emits the raw
+// distance so no signal is lost.
+type KNNHit struct {
+	Kind     EmbeddingKind
+	ID       int64
+	Distance float64
+}
+
+// KNNQuery scopes a KNN read.
+//
+//   • Vector is the query embedding (must be EmbeddingDim floats).
+//   • Kind picks the row family. It is REQUIRED — an empty value is
+//     rejected. That enforces the ticket contract that the single
+//     KNN SQL always applies a kind constraint, and it stops a
+//     caller from accidentally scoring item and chunk vectors in
+//     the same result set (their distances live in different spaces
+//     for future chunk-embedding strategies).
+//   • Source / Scope are optional partition-key filters. They are
+//     added when non-empty. Leave them empty to search across a
+//     partition axis.
+//   • K is the number of nearest neighbours to request. Must be > 0.
+type KNNQuery struct {
+	Vector []float32
+	Kind   EmbeddingKind
+	Source string
+	Scope  string
+	K      int
+}
+
+// KNNSearch is the SINGLE construction site for the vec0 KNN SQL.
+// Grep-audit target for SR-1.4: `grep -n "embedding MATCH"
+// internal/store/*.go` must return exactly this file, no other. Every
+// future retrieval path that scores embeddings routes through here.
+//
+// The constructed query ALWAYS applies, in order:
+//
+//   • `embedding MATCH ?` — the vec0 KNN primitive
+//   • `k = ?`             — vec0 result cap
+//   • `model_id = ?`      — the DB's active model ID (SR-1.4:
+//                            structural, not conventional)
+//   • `kind = ?`          — required; item vs chunk
+//   • `source = ?`        — optional partition filter
+//   • `scope = ?`         — optional partition filter
+//
+// If no active model ID is recorded, KNNSearch returns
+// ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
+// wrong dimension, it errors rather than issuing a silent no-op.
+func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
+	if q.K <= 0 {
+		return nil, fmt.Errorf("store.KNNSearch: k must be > 0, got %d", q.K)
+	}
+	if q.Kind != EmbeddingKindItem && q.Kind != EmbeddingKindChunk {
+		return nil, fmt.Errorf("store.KNNSearch: kind must be item or chunk, got %q", q.Kind)
+	}
+	if len(q.Vector) != EmbeddingDim {
+		return nil, fmt.Errorf("store.KNNSearch: vector has %d dims, want %d", len(q.Vector), EmbeddingDim)
+	}
+
+	active, ok, err := s.GetActiveModelID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrActiveModelUnset
+	}
+
+	blob, err := sqlitevec.SerializeFloat32(q.Vector)
+	if err != nil {
+		return nil, fmt.Errorf("store.KNNSearch: serialize vector: %w", err)
+	}
+
+	// The two invariant constraints — model_id and kind — are baked
+	// into the base predicate list, never conditional. Partition
+	// filters append only when non-empty; a missing source/scope
+	// legitimately means "across all values of that partition axis".
+	conds := []string{
+		"embedding MATCH ?",
+		"k = ?",
+		"model_id = ?",
+		"kind = ?",
+	}
+	args := []any{blob, q.K, active, string(q.Kind)}
+	if q.Source != "" {
+		conds = append(conds, "source = ?")
+		args = append(args, q.Source)
+	}
+	if q.Scope != "" {
+		conds = append(conds, "scope = ?")
+		args = append(args, q.Scope)
+	}
+
+	query := `SELECT row_key, distance
+	          FROM embeddings
+	          WHERE ` + strings.Join(conds, " AND ") + `
+	          ORDER BY distance`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.KNNSearch: query: %w", err)
+	}
+	defer rows.Close()
+
+	hits := make([]KNNHit, 0, q.K)
+	for rows.Next() {
+		var (
+			rowKey string
+			dist   float64
+		)
+		if err := rows.Scan(&rowKey, &dist); err != nil {
+			return nil, fmt.Errorf("store.KNNSearch: scan: %w", err)
+		}
+		kind, id, err := parseEmbeddingRowKey(rowKey)
+		if err != nil {
+			return nil, fmt.Errorf("store.KNNSearch: %w", err)
+		}
+		hits = append(hits, KNNHit{Kind: kind, ID: id, Distance: dist})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.KNNSearch: rows: %w", err)
+	}
+	return hits, nil
+}
+
+// embeddingRowKey encodes (kind, id) into the single-column vec0
+// primary key. vec0 permits exactly one primary-key column, so a
+// natural (kind, id) composite must be flattened. The delimiter is
+// ':' because neither kind constant ("item"/"chunk") contains one
+// and the id is a decimal integer — the split is unambiguous.
+func embeddingRowKey(kind EmbeddingKind, id int64) string {
+	return string(kind) + ":" + strconv.FormatInt(id, 10)
+}
+
+// parseEmbeddingRowKey reverses embeddingRowKey. Returns an error on
+// a malformed key so a corrupt vec0 row surfaces rather than being
+// silently attributed to an item that does not exist.
+func parseEmbeddingRowKey(rowKey string) (EmbeddingKind, int64, error) {
+	i := strings.IndexByte(rowKey, ':')
+	if i <= 0 || i == len(rowKey)-1 {
+		return "", 0, fmt.Errorf("malformed embedding row_key %q", rowKey)
+	}
+	kind := EmbeddingKind(rowKey[:i])
+	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
+		return "", 0, fmt.Errorf("malformed embedding row_key %q: unknown kind", rowKey)
+	}
+	id, err := strconv.ParseInt(rowKey[i+1:], 10, 64)
+	if err != nil {
+		return "", 0, fmt.Errorf("malformed embedding row_key %q: %w", rowKey, err)
+	}
+	return kind, id, nil
+}
