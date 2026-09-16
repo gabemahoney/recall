@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -66,4 +68,192 @@ func enqueuePendingTx(ctx context.Context, tx *sql.Tx, p PendingWork) error {
 		return fmt.Errorf("insert pending_work: %w", err)
 	}
 	return nil
+}
+
+// ErrNoPendingWork is returned by ClaimPending sentinel-style when the
+// caller prefers a sentinel over the (row, ok, err) triple. The
+// primary ClaimPending returns ok=false in that case; this sentinel
+// is kept for callers that want to layer errors.Is checks.
+var ErrNoPendingWork = errors.New("store: no claimable pending work")
+
+// PendingRow is a claimed pending-work row. The embed worker (and
+// future drainers for other kinds) consumes this shape after
+// transitioning the row into the in_progress state.
+type PendingRow struct {
+	ID          int64
+	Kind        coretype.PendingKind
+	PayloadJSON string
+	EnqueuedAt  time.Time
+}
+
+// ClaimPending atomically transitions the oldest pending row of the
+// given kind from 'pending' to 'in_progress' and returns it. If no
+// such row exists (or every candidate is in exclude), ok is false.
+//
+// The claim is a single write transaction — SQLite's write lock plus
+// BusyTimeout serialize concurrent claimers so no two workers observe
+// the same row as pending (SR-1.7). The transition is deliberately
+// simple: pending → in_progress → done|failed|(back to pending on
+// retry). No distributed-lock ambition; the pod is single-process.
+//
+// The `exclude` slice is a small allowlist of row IDs the caller
+// wants to skip (used to honour in-memory retry backoff). Callers
+// with no backoff set pass a nil slice.
+func (s *Store) ClaimPending(ctx context.Context, kind coretype.PendingKind, exclude []int64) (PendingRow, bool, error) {
+	if kind == "" {
+		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: empty kind")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := `SELECT id, kind, payload_json, enqueued_at
+	      FROM pending_work
+	      WHERE status = 'pending' AND kind = ?`
+	args := []any{string(kind)}
+	if len(exclude) > 0 {
+		ph := make([]string, len(exclude))
+		for i, id := range exclude {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		q += " AND id NOT IN (" + strings.Join(ph, ",") + ")"
+	}
+	q += " ORDER BY enqueued_at ASC, id ASC LIMIT 1"
+
+	var (
+		row     PendingRow
+		kindStr string
+		ts      int64
+	)
+	err = tx.QueryRowContext(ctx, q, args...).Scan(&row.ID, &kindStr, &row.PayloadJSON, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PendingRow{}, false, nil
+	}
+	if err != nil {
+		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: select: %w", err)
+	}
+	row.Kind = coretype.PendingKind(kindStr)
+	row.EnqueuedAt = time.Unix(ts, 0).UTC()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE pending_work SET status = 'in_progress' WHERE id = ? AND status = 'pending'`,
+		row.ID,
+	); err != nil {
+		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: mark in_progress: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: commit: %w", err)
+	}
+	return row, true, nil
+}
+
+// CompletePending marks a claimed row 'done'. Called only after the
+// worker's real side-effect (e.g. vector write) has committed, so a
+// crash between the side-effect and this call re-processes the row —
+// which is safe because the vector write is replace-not-duplicate.
+func (s *Store) CompletePending(ctx context.Context, id int64) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE pending_work SET status = 'done' WHERE id = ? AND status = 'in_progress'`,
+		id,
+	); err != nil {
+		return fmt.Errorf("store.CompletePending: %w", err)
+	}
+	return nil
+}
+
+// RetryPending returns a claimed row from 'in_progress' back to
+// 'pending' so a subsequent claim can retry it. Used both for
+// transient embedder failures and for graceful worker Stop's requeue
+// of an in-flight row. Idempotent on 'pending' rows.
+func (s *Store) RetryPending(ctx context.Context, id int64) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE pending_work SET status = 'pending' WHERE id = ? AND status = 'in_progress'`,
+		id,
+	); err != nil {
+		return fmt.Errorf("store.RetryPending: %w", err)
+	}
+	return nil
+}
+
+// FailPending marks a claimed row 'failed' — a terminal state
+// reserved for classes of error the worker knows will never succeed
+// on retry (e.g. malformed payload). Recall v1's embed worker does
+// not currently drive this path (typed-unreachable and
+// deleted-item are the only observed failure modes, and both have
+// non-terminal handling); it exists so future kinds have a
+// grep-visible terminal transition.
+func (s *Store) FailPending(ctx context.Context, id int64) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE pending_work SET status = 'failed' WHERE id = ? AND status IN ('in_progress','pending')`,
+		id,
+	); err != nil {
+		return fmt.Errorf("store.FailPending: %w", err)
+	}
+	return nil
+}
+
+// PendingCounts is a small snapshot of pending_work grouped by status
+// for a given kind. testkit uses it to assert pre/post-drain states.
+type PendingCounts struct {
+	Pending    int
+	InProgress int
+	Done       int
+	Failed     int
+}
+
+// CountPending returns the (status → count) snapshot for the given
+// pending-work kind. Read-only; safe under concurrent writers.
+func (s *Store) CountPending(ctx context.Context, kind coretype.PendingKind) (PendingCounts, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT status, COUNT(*) FROM pending_work WHERE kind = ? GROUP BY status`,
+		string(kind),
+	)
+	if err != nil {
+		return PendingCounts{}, fmt.Errorf("store.CountPending: %w", err)
+	}
+	defer rows.Close()
+	var out PendingCounts
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return PendingCounts{}, fmt.Errorf("store.CountPending: scan: %w", err)
+		}
+		switch status {
+		case "pending":
+			out.Pending = n
+		case "in_progress":
+			out.InProgress = n
+		case "done":
+			out.Done = n
+		case "failed":
+			out.Failed = n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return PendingCounts{}, fmt.Errorf("store.CountPending: rows: %w", err)
+	}
+	return out, nil
+}
+
+// RequeueInProgress moves every 'in_progress' row of `kind` back to
+// 'pending'. Used on Worker.Start to recover from a prior crash that
+// left rows claimed forever, and by Worker.Stop as a defensive belt
+// (individual Stop already requeues its own in-flight row inline).
+func (s *Store) RequeueInProgress(ctx context.Context, kind coretype.PendingKind) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE pending_work SET status = 'pending' WHERE status = 'in_progress' AND kind = ?`,
+		string(kind),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("store.RequeueInProgress: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store.RequeueInProgress: rows affected: %w", err)
+	}
+	return int(n), nil
 }

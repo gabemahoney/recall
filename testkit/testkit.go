@@ -20,7 +20,46 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/testingester"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
+
+// DrainMode selects how much of the embed queue Load should drain
+// before returning the Handle. The SR-9 race-tier tests need the
+// partially-drained state on purpose, hence the explicit enumeration
+// rather than a bool.
+type DrainMode int
+
+const (
+	// DrainNone leaves the embed queue exactly as ingest wrote it —
+	// every embed pending row still 'pending', no embeddings written.
+	// The pre-drain fixture; the default when DrainOptions is unset.
+	DrainNone DrainMode = iota
+
+	// DrainPartial drains exactly DrainOptions.N embed rows and
+	// leaves the remainder pending. Used by tests that assert the
+	// mid-flight state (a crash between embed and complete, an
+	// operator interrupting a drain).
+	DrainPartial
+
+	// DrainFull drains until no claimable embed row remains.
+	// Terminates cleanly on non-embed kinds — the corpus enqueues
+	// both chunk and embed rows per new item, so the full-drain
+	// state still has the chunk rows pending.
+	DrainFull
+)
+
+// DrainOptions carries the Load-side drain knobs. Zero value plus
+// DrainMode=DrainNone is a no-op; the field is safe to leave unset
+// when the suite does not need an embedder-driven state.
+type DrainOptions struct {
+	// Mode selects the target state (see DrainMode).
+	Mode DrainMode
+
+	// N is the row count for DrainPartial. Ignored for other modes.
+	// Zero with DrainPartial is a Fatalf on the tb (a silent no-op
+	// would masquerade as DrainNone and mislead the caller).
+	N int
+}
 
 // EmbedderKind selects which Embedder implementation the harness
 // wires up. The unit-tier default is the deterministic fake; the
@@ -102,6 +141,13 @@ type Options struct {
 	// suites that do not need vectors — the existing store-only
 	// path is unaffected.
 	Embedder *EmbedderOptions
+
+	// Drain, when non-nil AND Embedder is also non-nil, tells Load
+	// to construct an embed worker and drain some or all of the
+	// embed pending queue before returning. See DrainMode. When
+	// Drain is set but Embedder is nil, Load Fatalf's — a drain
+	// without an embedder is a caller bug.
+	Drain *DrainOptions
 }
 
 // Handle is what Load returns: an open store, the core sink that fed
@@ -134,6 +180,17 @@ type Handle struct {
 	// verify ranking pull vectors through this handle rather than
 	// constructing a backend themselves.
 	Embedder core.Embedder
+
+	// Worker is the embed worker Load built when Options.Drain was
+	// set; nil otherwise. Exposed so tests can drive additional
+	// ProcessOne / DrainN steps after Load returns (e.g. simulate
+	// recovery from a partial drain).
+	Worker *worker.Worker
+
+	// DrainStats is the (Processed, Failed) counts reported by the
+	// pre-return drain. Zero-valued when Options.Drain is nil or
+	// DrainMode is DrainNone.
+	DrainStats worker.Stats
 
 	closeOnce sync.Once
 	closeErr  error
@@ -225,12 +282,47 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		}
 	}
 
+	var (
+		wrk   *worker.Worker
+		stats worker.Stats
+	)
+	if opt.Drain != nil {
+		if emb == nil {
+			tb.Fatalf("testkit.Load: Drain requires Embedder (a drain without an embedder is a caller bug)")
+		}
+		wrk, err = worker.New(worker.Options{Store: s, Embedder: emb})
+		if err != nil {
+			tb.Fatalf("testkit.Load: build worker: %v", err)
+		}
+		switch opt.Drain.Mode {
+		case DrainNone:
+			// no-op — worker built but not driven
+		case DrainPartial:
+			if opt.Drain.N <= 0 {
+				tb.Fatalf("testkit.Load: DrainPartial requires DrainOptions.N > 0")
+			}
+			stats, err = wrk.DrainN(ctx, opt.Drain.N)
+			if err != nil {
+				tb.Fatalf("testkit.Load: partial drain: %v", err)
+			}
+		case DrainFull:
+			stats, err = wrk.Drain(ctx)
+			if err != nil {
+				tb.Fatalf("testkit.Load: full drain: %v", err)
+			}
+		default:
+			tb.Fatalf("testkit.Load: unknown DrainMode %d", opt.Drain.Mode)
+		}
+	}
+
 	return &Handle{
-		Store:    s,
-		Sink:     sink,
-		StateDir: stateDir,
-		Items:    items,
-		Embedder: emb,
+		Store:      s,
+		Sink:       sink,
+		StateDir:   stateDir,
+		Items:      items,
+		Embedder:   emb,
+		Worker:     wrk,
+		DrainStats: stats,
 	}
 }
 

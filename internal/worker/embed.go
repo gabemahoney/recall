@@ -1,0 +1,638 @@
+// Package worker owns the background drainers for pending_work rows
+// (SR-1.7, SR-9). The embed worker in this file is the only member
+// of the package today; chunk (E7) and edit/delete-propagate (E11)
+// workers will land next to it under the same library-lifecycle
+// contract.
+//
+// # Contract with the ingest side
+//
+// Ingest is durably complete at enqueue: core.IngestSink writes the
+// canonical row + the embed pending row inside one transaction, and
+// returns. The embed worker drains those rows asynchronously; its
+// slowness or failure can never block or fail a query (SR-9). The
+// only observable coupling with ingest is the pending_work row shape,
+// which is defined in coretype/store and NOT re-invented here.
+//
+// # Crash safety
+//
+// Completion is recorded ONLY after the vector write commits. A crash
+// between the embed call and the write leaves the row in_progress; a
+// crash between the write and CompletePending leaves it in_progress
+// too. On restart, Worker.Start calls RequeueInProgress to move both
+// back to 'pending', and the next drain re-processes them. Because
+// WriteEmbedding is replace-not-duplicate at the vec0 primary key,
+// re-processing produces no duplicate rows and no corrupt state
+// (SR-1.4).
+//
+// # Active-model bootstrap
+//
+// The store write path deliberately does NOT auto-bootstrap the
+// active model ID (see internal/store/embeddings.go's DESIGN NOTE).
+// That bootstrap lives HERE: on the first drain call, Probe the
+// embedder, and
+//
+//   - if the DB has no active model ID → SetActiveModelID(probed);
+//   - if the DB has one and it disagrees with the probed ID → return
+//     core.ProbeMismatchError, a typed sentinel E15's upgrade flow
+//     removes.
+//
+// Keeping the bootstrap in the worker keeps the decision grep-visible
+// in one place. WriteEmbedding's ErrActiveModelUnset / ErrModelInactive
+// remain the store's structural gate.
+//
+// # Concurrency
+//
+// A small configurable pool of goroutines calls ProcessOne in a loop.
+// Claiming is a single write transaction (see store.ClaimPending) so
+// SQLite's write lock serializes pool members. Correctness does not
+// depend on pool size: with pool=1 the queue drains sequentially,
+// with pool=N it drains in parallel, and either way each row runs
+// exactly once per successful attempt.
+//
+// # Retry & backoff (in-memory)
+//
+// Typed embedder-unreachable errors are retried, not failed: the row
+// is returned to 'pending' via RetryPending, and the worker parks a
+// small in-memory not-before timestamp keyed by row ID. Subsequent
+// claims skip that row until the clock passes the not-before. The
+// backoff state is intentionally not persisted — a restart forgets
+// it, which is fine because Start's RequeueInProgress already resets
+// the queue to a clean state and the next probe re-establishes
+// reachability. See TestClock below for the test seam.
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// DefaultBatchSize is the number of texts the worker sends to the
+// embedder per Embed call. Tuned small because SR-4.1's TEI server
+// batches internally; a fat outer batch would only serialise our
+// error handling. Overridable via Options.BatchSize.
+const DefaultBatchSize = 8
+
+// DefaultPoolSize is the number of goroutines Start spawns. One is
+// the safe default because the single-writer sqlite serialization
+// means additional goroutines contend on the write lock anyway; the
+// pool exists so an operator can raise it if the embedder becomes
+// the bottleneck.
+const DefaultPoolSize = 1
+
+// DefaultBaseBackoff / DefaultMaxBackoff cap the exponential in-memory
+// retry backoff. The base is small so a transient blip clears fast,
+// the cap keeps a wedged embedder from starving other rows forever
+// (the cap is reached in a handful of attempts).
+const (
+	DefaultBaseBackoff = 100 * time.Millisecond
+	DefaultMaxBackoff  = 5 * time.Second
+)
+
+// DefaultPollInterval is the delay a background pool goroutine waits
+// between empty polls. Deterministic tests never observe this — they
+// drive the worker through Drain / ProcessOne, which do NOT sleep.
+const DefaultPollInterval = 250 * time.Millisecond
+
+// Clock is the test seam. RealClock uses wall time; testkit-side
+// helpers supply a fake that advances only on demand so drain tests
+// remain deterministic (no wall-clock sleeps allowed).
+type Clock interface {
+	Now() time.Time
+	// Sleep blocks for d or until ctx is done, whichever comes first.
+	// Test clocks may treat this as a no-op — Drain / ProcessOne never
+	// call Sleep, so a test that only exercises those methods observes
+	// the clock as a pure Now() source.
+	Sleep(ctx context.Context, d time.Duration)
+}
+
+// RealClock is the wall-clock implementation used in production.
+type RealClock struct{}
+
+// Now returns time.Now().
+func (RealClock) Now() time.Time { return time.Now() }
+
+// Sleep blocks for d, cancellable via ctx.
+func (RealClock) Sleep(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+// Options configures New. Zero values fall back to the Default*
+// constants above; only Store and Embedder are required.
+type Options struct {
+	Store    *store.Store
+	Embedder core.Embedder
+
+	BatchSize    int
+	PoolSize     int
+	BaseBackoff  time.Duration
+	MaxBackoff   time.Duration
+	PollInterval time.Duration
+
+	// Clock is the wall-time abstraction (see Clock). Zero uses
+	// RealClock; tests inject a controllable one.
+	Clock Clock
+}
+
+// Stats is the drain result reported by Drain / DrainN.
+type Stats struct {
+	// Processed counts rows that reached CompletePending on this
+	// call — the vector write committed and the row moved to 'done'.
+	// The no-op path for a since-deleted item counts as Processed
+	// too: the row moved to 'done' and there is no work left for it.
+	Processed int
+	// Failed counts attempts that ended with a typed-unreachable
+	// error (or another retryable error) and were returned to
+	// 'pending'. A single row can contribute multiple Failed
+	// increments across successive drains if the embedder stays
+	// unreachable — Failed is per-attempt, not per-row.
+	Failed int
+}
+
+// Worker is the embed worker's lifecycle handle. Construct via New;
+// the zero value is not usable.
+type Worker struct {
+	store *store.Store
+	emb   core.Embedder
+
+	batchSize    int
+	poolSize     int
+	baseBackoff  time.Duration
+	maxBackoff   time.Duration
+	pollInterval time.Duration
+	clock        Clock
+
+	// bootstrapMu guards the first-drain probe. Once bootstrapped
+	// successfully, activeModelID is set and subsequent drains skip
+	// the probe.
+	bootstrapMu   sync.Mutex
+	bootstrapped  bool
+	activeModelID string
+
+	// backoffMu guards the row-id → next-attempt-time map used to
+	// implement retry backoff without touching the schema.
+	backoffMu sync.Mutex
+	backoff   map[int64]backoffEntry
+
+	// Lifecycle state for Start/Stop.
+	lifeMu   sync.Mutex
+	started  bool
+	stopping chan struct{}
+	stopped  chan struct{}
+	inFlight map[int64]struct{} // claimed row IDs Stop must not orphan
+}
+
+type backoffEntry struct {
+	notBefore time.Time
+	attempts  int
+}
+
+// New constructs a Worker. The Store and Embedder are required; a
+// nil for either returns an error. Zero-valued knobs pick the
+// Default* constants above.
+func New(opts Options) (*Worker, error) {
+	if opts.Store == nil {
+		return nil, errors.New("worker.New: Store is required")
+	}
+	if opts.Embedder == nil {
+		return nil, errors.New("worker.New: Embedder is required")
+	}
+	w := &Worker{
+		store:        opts.Store,
+		emb:          opts.Embedder,
+		batchSize:    opts.BatchSize,
+		poolSize:     opts.PoolSize,
+		baseBackoff:  opts.BaseBackoff,
+		maxBackoff:   opts.MaxBackoff,
+		pollInterval: opts.PollInterval,
+		clock:        opts.Clock,
+		backoff:      map[int64]backoffEntry{},
+		inFlight:     map[int64]struct{}{},
+	}
+	if w.batchSize <= 0 {
+		w.batchSize = DefaultBatchSize
+	}
+	if w.poolSize <= 0 {
+		w.poolSize = DefaultPoolSize
+	}
+	if w.baseBackoff <= 0 {
+		w.baseBackoff = DefaultBaseBackoff
+	}
+	if w.maxBackoff <= 0 {
+		w.maxBackoff = DefaultMaxBackoff
+	}
+	if w.pollInterval <= 0 {
+		w.pollInterval = DefaultPollInterval
+	}
+	if w.clock == nil {
+		w.clock = RealClock{}
+	}
+	return w, nil
+}
+
+// Start spawns the background pool. Any 'in_progress' embed rows
+// from a prior process are requeued first so a crashed predecessor
+// does not leave rows claimed forever.
+//
+// Start returns immediately once the goroutines are launched. Use
+// Stop to halt them; the pool respects both Stop and the ctx passed
+// to Start.
+func (w *Worker) Start(ctx context.Context) error {
+	w.lifeMu.Lock()
+	defer w.lifeMu.Unlock()
+	if w.started {
+		return errors.New("worker.Start: already started")
+	}
+	if _, err := w.store.RequeueInProgress(ctx, coretype.PendingEmbed); err != nil {
+		return fmt.Errorf("worker.Start: requeue prior in-progress: %w", err)
+	}
+	w.stopping = make(chan struct{})
+	w.stopped = make(chan struct{})
+	w.started = true
+
+	var wg sync.WaitGroup
+	for i := 0; i < w.poolSize; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runLoop(ctx)
+		}()
+	}
+	go func() {
+		wg.Wait()
+		// Belt: if any row is still in_progress when the pool
+		// unwinds (e.g. hard ctx cancel between claim and complete),
+		// requeue so no row is orphaned. The inline ProcessOne
+		// retry path already covers ordinary failures; this is the
+		// defensive backstop for cancelled contexts.
+		requeueCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = w.store.RequeueInProgress(requeueCtx, coretype.PendingEmbed)
+		close(w.stopped)
+	}()
+	return nil
+}
+
+// Stop signals the pool to halt and waits for it to unwind. The
+// contract is "finish or safely re-queue the in-flight row" — the
+// pool goroutines check the stopping channel between claims, so an
+// in-flight ProcessOne runs to completion before the goroutine
+// notices the stop. If ProcessOne is mid-work when a ctx is
+// cancelled, the row is requeued by the Start-side backstop above.
+//
+// Stop is idempotent on a stopped worker.
+func (w *Worker) Stop(ctx context.Context) error {
+	w.lifeMu.Lock()
+	if !w.started {
+		w.lifeMu.Unlock()
+		return nil
+	}
+	select {
+	case <-w.stopping:
+		// already stopping
+	default:
+		close(w.stopping)
+	}
+	stopped := w.stopped
+	w.lifeMu.Unlock()
+
+	select {
+	case <-stopped:
+		w.lifeMu.Lock()
+		w.started = false
+		w.lifeMu.Unlock()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runLoop is one pool goroutine's body. It repeatedly calls
+// ProcessOne; when the queue is empty it sleeps for pollInterval or
+// until Stop / ctx cancellation. Typed-unreachable errors from
+// ProcessOne are absorbed as retries; only genuinely fatal errors
+// (context cancelled, ProbeMismatchError) unwind the loop, and even
+// those never crash the process — the goroutine returns and its
+// sibling goroutines continue.
+func (w *Worker) runLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.stopping:
+			return
+		default:
+		}
+		worked, err := w.ProcessOne(ctx)
+		if err != nil {
+			// ProbeMismatchError is the only path that reaches
+			// here today (Drain-style callers get errors; the
+			// background loop swallows them and idles until Stop).
+			// Sleep before the next attempt so a wedged bootstrap
+			// does not busy-loop.
+			w.clock.Sleep(ctx, w.pollInterval)
+			continue
+		}
+		if worked {
+			continue
+		}
+		// Queue empty (or only backed-off rows remain). Idle.
+		w.clock.Sleep(ctx, w.pollInterval)
+	}
+}
+
+// Drain synchronously processes embed rows until no claimable embed
+// row remains and returns the (processed, failed) counts. Terminates
+// (no spin) when only non-embed kinds remain in pending_work —
+// ClaimPending filters by kind, so a queue of chunk / propagate rows
+// looks empty here. Backed-off rows also count as "not claimable"
+// until the injected Clock advances past their not-before.
+//
+// Drain does not sleep. Retryable failures are absorbed as Failed
+// counts and returned rows are left pending for the next Drain.
+func (w *Worker) Drain(ctx context.Context) (Stats, error) {
+	var stats Stats
+	for {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		s, worked, err := w.processOne(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if !worked {
+			return stats, nil
+		}
+		stats.Processed += s.Processed
+		stats.Failed += s.Failed
+	}
+}
+
+// DrainN processes at most n embed rows and returns the counts. Used
+// by testkit to produce a partially-drained state deterministically.
+// n <= 0 returns zeroed stats without touching the queue.
+func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
+	var stats Stats
+	for i := 0; i < n; i++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		s, worked, err := w.processOne(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if !worked {
+			return stats, nil
+		}
+		stats.Processed += s.Processed
+		stats.Failed += s.Failed
+	}
+	return stats, nil
+}
+
+// ProcessOne claims and processes at most one embed row. Returns
+// (worked=true) when a row was claimed and its attempt finished
+// (whether the attempt completed or was retried). Returns
+// (worked=false) when no claimable row remained. Errors returned
+// here are fatal-to-the-caller conditions (bootstrap ProbeMismatch,
+// store IO failure); typed-unreachable embedder errors are absorbed
+// as retries and do not surface.
+func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
+	_, worked, err := w.processOne(ctx)
+	return worked, err
+}
+
+// processOne is the shared implementation. It returns a per-call
+// Stats delta (0/1 in each field) so Drain / DrainN can accumulate
+// without re-implementing the branching.
+func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
+	if err := w.ensureBootstrap(ctx); err != nil {
+		return Stats{}, false, err
+	}
+	exclude := w.backoffExclusions()
+	row, ok, err := w.store.ClaimPending(ctx, coretype.PendingEmbed, exclude)
+	if err != nil {
+		return Stats{}, false, err
+	}
+	if !ok {
+		return Stats{}, false, nil
+	}
+	w.markInFlight(row.ID, true)
+	defer w.markInFlight(row.ID, false)
+
+	attemptErr := w.processRow(ctx, row)
+	if errors.Is(attemptErr, errMalformedPayload) {
+		// Dead-letter: malformed payload cannot succeed on retry.
+		// Terminal 'failed' status keeps it grep-visibly distinct
+		// from the deleted-item / empty-text no-op path (which
+		// completes as 'done' because those outcomes are
+		// semantically correct — nothing to embed, no error).
+		w.clearBackoff(row.ID)
+		if err := w.store.FailPending(ctx, row.ID); err != nil {
+			return Stats{Failed: 1}, true, err
+		}
+		return Stats{Failed: 1}, true, nil
+	}
+	if attemptErr == nil {
+		w.clearBackoff(row.ID)
+		if err := w.store.CompletePending(ctx, row.ID); err != nil {
+			// Failed to mark done AFTER the vector write committed.
+			// The row stays in_progress; a restart's
+			// RequeueInProgress will move it back and the
+			// replace-not-duplicate write re-runs safely. Return
+			// the error so a synchronous Drain surfaces it, but
+			// count the row as processed — the observable state
+			// (embedding written) matches.
+			return Stats{Processed: 1}, true, err
+		}
+		return Stats{Processed: 1}, true, nil
+	}
+
+	// Retry path. RetryPending returns the row to 'pending'; we
+	// bump the in-memory backoff. Typed-unreachable errors are the
+	// primary retry driver; other retryable errors follow the same
+	// path.
+	w.bumpBackoff(row.ID)
+	if err := w.store.RetryPending(ctx, row.ID); err != nil {
+		return Stats{Failed: 1}, true, err
+	}
+	return Stats{Failed: 1}, true, nil
+}
+
+// errMalformedPayload is the sentinel processRow returns for a
+// row whose payload cannot be decoded or is missing required
+// fields. processOne translates it into the terminal 'failed'
+// transition via FailPending (dead-letter — semantically distinct
+// from the deleted-item / empty-text no-op that lands in 'done').
+var errMalformedPayload = errors.New("worker: malformed embed payload")
+
+// processRow is the pure per-row work: resolve the item, embed its
+// text, write the vector, mark done. The deleted-item no-op path is
+// handled here — a missing item is not an error, it is a completed
+// row with no side effect. Retryable errors (typed-unreachable) are
+// returned so processOne can drive the retry transition;
+// errMalformedPayload signals the terminal-failure transition.
+func (w *Worker) processRow(ctx context.Context, row store.PendingRow) error {
+	var payload struct {
+		Source     string `json:"source"`
+		ExternalID string `json:"external_id"`
+	}
+	if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
+		return errMalformedPayload
+	}
+	if payload.Source == "" || payload.ExternalID == "" {
+		return errMalformedPayload
+	}
+
+	it, err := w.store.LookupItemByExternalID(ctx, payload.Source, payload.ExternalID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Deleted-item no-op: nothing to embed, and E11's
+			// delete-propagate path already handles vector
+			// cleanup. Complete the row.
+			return nil
+		}
+		return err
+	}
+	if it.Text == "" {
+		// Empty text: nothing to embed. Complete the row so the
+		// queue drains.
+		return nil
+	}
+
+	// Batching: the embed pending row is one item, so a single
+	// call is one text. BatchSize matters for E7 chunk batching
+	// later; keeping the Embed call shape here means the batch
+	// path is exercised even in the item-only world of E3.
+	vectors, err := w.emb.Embed(ctx, []string{it.Text})
+	if err != nil {
+		// Typed-unreachable → retry. Rejected-input on the
+		// item's own text is a permanent problem (unlikely, but
+		// possible if the model has a hard input-length ceiling
+		// beyond our chunking). Treat rejected as a retry too
+		// for now; E14 will refine to a terminal transition
+		// once the availability surface exists.
+		return err
+	}
+	if len(vectors) != 1 {
+		return fmt.Errorf("worker: embedder returned %d vectors, expected 1", len(vectors))
+	}
+
+	if err := w.store.WriteEmbedding(ctx, store.Embedding{
+		ID:      it.ID,
+		Kind:    store.EmbeddingKindItem,
+		Source:  it.Source,
+		Scope:   it.Scope,
+		ModelID: w.activeModelID,
+		Vector:  vectors[0],
+	}); err != nil {
+		// All write errors — including a late ErrActiveModelUnset
+		// / ErrModelInactive from an operator racing us clearing
+		// the row — are treated as retryable. The row stays
+		// pending; the next bootstrap re-establishes.
+		return err
+	}
+	return nil
+}
+
+// ensureBootstrap is idempotent. First success caches the probed
+// model ID on the Worker; subsequent calls are a lock-check-return.
+// Typed-unreachable propagates so the caller (Drain) surfaces it —
+// the background runLoop swallows and retries via clock.Sleep.
+func (w *Worker) ensureBootstrap(ctx context.Context) error {
+	w.bootstrapMu.Lock()
+	defer w.bootstrapMu.Unlock()
+	if w.bootstrapped {
+		return nil
+	}
+	probe, err := w.emb.Probe(ctx)
+	if err != nil {
+		return err
+	}
+	active, ok, err := w.store.GetActiveModelID(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if err := w.store.SetActiveModelID(ctx, probe.ModelID); err != nil {
+			return err
+		}
+		w.activeModelID = probe.ModelID
+		w.bootstrapped = true
+		return nil
+	}
+	if active != probe.ModelID {
+		return &core.ProbeMismatchError{
+			ActiveModelID: active,
+			ProbedModelID: probe.ModelID,
+		}
+	}
+	w.activeModelID = active
+	w.bootstrapped = true
+	return nil
+}
+
+// backoffExclusions returns the IDs whose backoff has not yet
+// elapsed, per the injected clock. Called on every processOne so
+// the exclusion set is fresh w.r.t. the clock.
+func (w *Worker) backoffExclusions() []int64 {
+	w.backoffMu.Lock()
+	defer w.backoffMu.Unlock()
+	if len(w.backoff) == 0 {
+		return nil
+	}
+	now := w.clock.Now()
+	var out []int64
+	for id, e := range w.backoff {
+		if now.Before(e.notBefore) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (w *Worker) clearBackoff(id int64) {
+	w.backoffMu.Lock()
+	delete(w.backoff, id)
+	w.backoffMu.Unlock()
+}
+
+// bumpBackoff advances the exponential backoff for a row. The delay
+// doubles with each attempt, capped at maxBackoff.
+func (w *Worker) bumpBackoff(id int64) {
+	w.backoffMu.Lock()
+	defer w.backoffMu.Unlock()
+	e := w.backoff[id]
+	e.attempts++
+	d := w.baseBackoff * (1 << uint(min(e.attempts-1, 30)))
+	if d <= 0 || d > w.maxBackoff {
+		d = w.maxBackoff
+	}
+	e.notBefore = w.clock.Now().Add(d)
+	w.backoff[id] = e
+}
+
+func (w *Worker) markInFlight(id int64, on bool) {
+	w.lifeMu.Lock()
+	if on {
+		w.inFlight[id] = struct{}{}
+	} else {
+		delete(w.inFlight, id)
+	}
+	w.lifeMu.Unlock()
+}
