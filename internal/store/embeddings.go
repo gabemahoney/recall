@@ -276,13 +276,23 @@ type KNNHit struct {
 //   - Source / Scope are optional partition-key filters. They are
 //     added when non-empty. Leave them empty to search across a
 //     partition axis.
+//   - CandidateIDs is the SR-5.2 filter-first pushdown: when non-empty
+//     the KNN is constrained to row_key IN (candidate row-keys), so
+//     the vec0 result set is the top-K of the caller-supplied
+//     population rather than the top-K of the world post-filtered.
+//     Callers pass item IDs (not row_keys); the constructor materialises
+//     `<kind>:<id>` per Kind so the semantic dispatch stays the only
+//     site that knows the encoding. An empty slice means "no
+//     candidate-set constraint" — callers who want zero candidates
+//     must short-circuit BEFORE calling KNNSearch (semantic.go does).
 //   - K is the number of nearest neighbours to request. Must be > 0.
 type KNNQuery struct {
-	Vector []float32
-	Kind   EmbeddingKind
-	Source string
-	Scope  string
-	K      int
+	Vector       []float32
+	Kind         EmbeddingKind
+	Source       string
+	Scope        string
+	CandidateIDs []int64
+	K            int
 }
 
 // KNNSearch is the SINGLE construction site for the vec0 KNN SQL.
@@ -299,6 +309,11 @@ type KNNQuery struct {
 //   - `kind = ?`          — required; item vs chunk
 //   - `source = ?`        — optional partition filter
 //   - `scope = ?`         — optional partition filter
+//   - `row_key IN (...)`  — SR-5.2 filter-first pushdown; added
+//     when q.CandidateIDs is non-empty. The IN-set is composed of
+//     `<kind>:<id>` row keys built from q.Kind + q.CandidateIDs so
+//     the vec0 layer never sees raw item IDs — the encoding stays
+//     inside this file per SR-1.4.
 //
 // If no active model ID is recorded, KNNSearch returns
 // ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
@@ -345,6 +360,19 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	if q.Scope != "" {
 		conds = append(conds, "scope = ?")
 		args = append(args, q.Scope)
+	}
+	if len(q.CandidateIDs) > 0 {
+		// SR-5.2 pushdown: constrain vec0 to the caller-supplied
+		// candidate row-key set. Building the placeholders inside the
+		// single KNN constructor keeps the row_key encoding (see
+		// embeddingRowKey) grep-audited to this file; core never
+		// constructs raw row_keys.
+		ph := make([]string, len(q.CandidateIDs))
+		for i, id := range q.CandidateIDs {
+			ph[i] = "?"
+			args = append(args, embeddingRowKey(q.Kind, id))
+		}
+		conds = append(conds, "row_key IN ("+strings.Join(ph, ",")+")")
 	}
 
 	query := `SELECT row_key, distance

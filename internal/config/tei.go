@@ -15,6 +15,40 @@ import (
 // remote host because SR-7.1 forbids off-box embedding traffic.
 const TEIEndpointEnvVar = "RECALL_TEI_ENDPOINT"
 
+// EmbedderEnvVar selects which embedding backend the CLI wires into
+// core query construction (SR-5.1 semantic dispatch). Values:
+//
+//   - "tei"  (default; also selected by unset/empty) — loopback TEI
+//     client from TEIEndpointEnvVar. Production path.
+//   - "fake" — deterministic concept-basis fake from
+//     internal/embed/fake, loaded with the concept table at
+//     FakeConceptTablePathEnvVar. Unit-tier CLI seam (SR-10.2); a
+//     production operator selecting this without also supplying a
+//     concept-table path gets a loud construction error, not a
+//     silent fall-through.
+//
+// Kept next to TEIEndpointEnvVar so the two knobs stay documented
+// together — the operator surface for semantic backend selection is
+// this file.
+const EmbedderEnvVar = "RECALL_EMBEDDER"
+
+// FakeConceptTablePathEnvVar is the path to a JSON keyword-map file
+// consumed by the fake embedder when EmbedderEnvVar=fake.
+//
+// File shape: `{"concept-a": ["kw1", "kw2"], "concept-b": [...]}` —
+// the same map fake.NewConceptTable takes. testkit's
+// WriteFakeConceptTableJSON writes its canonical concept table to a
+// temp file in that shape so CLI e2e tests (t3.o7w.cc.6t.k5) drive
+// the fake without cmd/recall ever importing testkit.
+const FakeConceptTablePathEnvVar = "RECALL_FAKE_CONCEPT_TABLE"
+
+// Embedder tier names accepted by EmbedderEnvVar. Kept as constants so
+// the CLI and any future selector code agree on the spelling.
+const (
+	EmbedderTierTEI  = "tei"
+	EmbedderTierFake = "fake"
+)
+
 // DefaultTEIEndpoint is the assumed loopback URL when neither flag
 // nor env var is set. TEI's upstream default port is 8080; the
 // operator overrides via flag or env var when their instance uses a

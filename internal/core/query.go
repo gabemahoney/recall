@@ -48,8 +48,10 @@ const (
 // framing). Mode is the retrieval-mode discriminator; the zero value
 // (RetrievalModeUnspecified) resolves to browse when Text is empty and to
 // RetrievalModeSemantic when Text is present (SR-5.1's default). Unknown
-// mode strings are a validation error; semantic/hybrid are typed
-// "not implemented" errors until E3/E4 — never a silent lexical fallback.
+// mode strings are a validation error; hybrid is a typed
+// "not implemented" error until E4 — never a silent lexical fallback.
+// Semantic lands in E3 (this task); its sentinel is removed and the
+// dispatch routes to querySemantic.
 type QueryRequest struct {
 	Filter Filter
 	K      int
@@ -58,10 +60,10 @@ type QueryRequest struct {
 }
 
 // ErrModeNotImplemented is the sentinel returned when a request resolves
-// to a mode whose implementation has not yet landed (E2 ships lexical
-// only; semantic/hybrid arrive in E3/E4). It is typed so removal in
-// later Epics is mechanical and greppable, and so bindings can render a
-// clear operator-facing message without string-matching.
+// to a mode whose implementation has not yet landed (E3 ships semantic;
+// hybrid arrives in E4). It is typed so removal in later Epics is
+// mechanical and greppable, and so bindings can render a clear
+// operator-facing message without string-matching.
 var ErrModeNotImplemented = errors.New("core: query mode not implemented")
 
 // ModeNotImplementedError names which mode was requested. It wraps
@@ -103,8 +105,10 @@ func (req QueryRequest) hasText() bool {
 //   - Unknown mode string → UnknownModeError.
 //   - No text → browse (any user-supplied mode is ignored; the browse
 //     path is byte-identical to E1).
-//   - Text + Unspecified → semantic (SR-5.1's default), which currently
-//     returns ModeNotImplementedError.
+//   - Text + Unspecified → semantic (SR-5.1's default). E3 landed the
+//     semantic execution path (querySemantic), so this dispatches to
+//     the real semantic mode; hybrid remains a typed
+//     ModeNotImplementedError until E4.
 //   - Text + explicit mode → that mode.
 func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 	switch req.Mode {
@@ -125,15 +129,41 @@ func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 	return req.Mode, nil
 }
 
+// QueryOption tunes one Query invocation. Variadic-option shape so
+// non-semantic callers (browse, lexical, existing E1/E2 tests) can keep
+// the two-argument call site while E3 semantic wires an embedder through
+// WithEmbedder without a signature churn.
+type QueryOption func(*queryConfig)
+
+type queryConfig struct {
+	embedder Embedder
+}
+
+// WithEmbedder injects the Embedder used by semantic dispatch. Non-
+// semantic modes never dereference it, so browse/lexical callers may
+// omit this option. Semantic dispatch without an embedder returns a
+// typed error rather than dialing a default (see querySemantic).
+//
+// This is the "constructor option" seam the E3 unit tier uses to
+// inject the deterministic fake embedder; the CLI wires the TEI client
+// through the same option in QueryStateDir.
+func WithEmbedder(e Embedder) QueryOption {
+	return func(c *queryConfig) { c.embedder = e }
+}
+
 // Query executes a request against the given open store and returns up
 // to K envelopes. It never returns nil — an empty result is a
 // zero-length slice so JSON serializes as `[]`, not `null`.
 //
 // Dispatch (SR-5.1): resolveMode picks the effective mode from
 // (req.Text, req.Mode). Browse is newest-first with a stable item-ID
-// tiebreak. Lexical dispatches to queryLexical. Semantic/hybrid return
-// a typed ModeNotImplementedError until E3/E4.
-func Query(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
+// tiebreak. Lexical dispatches to queryLexical. Semantic dispatches to
+// querySemantic; hybrid returns a typed ModeNotImplementedError until E4.
+func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
+	var cfg queryConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	mode, err := req.resolveMode()
 	if err != nil {
 		return nil, err
@@ -149,7 +179,9 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.En
 		return browseQuery(ctx, s, req)
 	case coretype.RetrievalModeLexical:
 		return queryLexical(ctx, s, req)
-	case coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid:
+	case coretype.RetrievalModeSemantic:
+		return querySemantic(ctx, s, cfg.embedder, req)
+	case coretype.RetrievalModeHybrid:
 		return nil, &ModeNotImplementedError{Mode: mode}
 	default:
 		// resolveMode already validated the enum; this is unreachable.
@@ -212,13 +244,15 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest) ([]coret
 // QueryStateDir opens the store for stateDir, runs Query, and closes.
 // This is the seam CLI binding uses so cmd/recall imports core rather
 // than store (SR-7.1: cmd/ has zero store imports; grep-audited).
-func QueryStateDir(ctx context.Context, stateDir string, req QueryRequest) ([]coretype.Envelope, error) {
+// Options forward verbatim to Query so the CLI can inject the TEI
+// embedder without QueryStateDir knowing anything about backends.
+func QueryStateDir(ctx context.Context, stateDir string, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = s.Close() }()
-	return Query(ctx, s, req)
+	return Query(ctx, s, req, opts...)
 }
 
 // validateK applies the k default + upper bound. Returned errors carry

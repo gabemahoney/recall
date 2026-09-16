@@ -13,6 +13,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -243,6 +244,82 @@ func TestJSONShape_LexicalTextQueryKeysAndValues_B(t *testing.T) {
 	}
 	if len(mcs) != 1 {
 		t.Fatalf("lexical envelope: matched_constituents len = %d, want 1", len(mcs))
+	}
+}
+
+// TestJSONShape_SemanticTextQueryKeysAndValues_M extends the E1/E2
+// envelope shape pinning with the E3 semantic mode value
+// (t3.o7w.cc.6t.k5). Runs a conceptual paraphrase query through the
+// CLI in semantic mode and asserts the same top-level key set as the
+// browse / lexical envelope (SR-5.5: one serialization source), with
+// mode=="semantic" (JSON string) and a finite JSON-number score.
+// Constituent key set is re-checked so a future split of the semantic
+// envelope into a distinct shape trips this test rather than silently
+// drifts. matched_constituents remains a JSON array (singleton until
+// E7 introduces multi-constituent envelopes).
+func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
+	isolate(t)
+	primeFakeEmbedderEnvM(t)
+	h := loadFakeDrainedForCLI(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query", testkit.ConceptQueryCostSurprise,
+		"--mode", "semantic",
+		"--k", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("semantic shape query: exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	if len(envs) != 1 {
+		t.Fatalf("semantic shape: got %d envelopes, want 1 (--k 1)", len(envs))
+	}
+	env := envs[0]
+
+	assertKeySetB(t, "semantic envelope", env, fullEnvelopeKeysB)
+
+	mode, ok := env["mode"].(string)
+	if !ok || mode != "semantic" {
+		t.Fatalf(`semantic mode must be JSON string "semantic", got %v (%T)`, env["mode"], env["mode"])
+	}
+	score, ok := env["score"].(float64)
+	if !ok {
+		t.Fatalf("semantic score must be a JSON number, got %v (%T)", env["score"], env["score"])
+	}
+	// Semantic scores are higher-is-better after the centralized
+	// distance→similarity transform. The shape contract is finite
+	// (no NaN/Inf); the strict positivity of top-k matches on a real
+	// paraphrase query is pinned in the ranking suite
+	// (query_semantic_e2e_test.go) rather than here, so this envelope
+	// shape test doesn't false-positive on a marginal --k 1 pick.
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		t.Fatalf("semantic score must be finite (no NaN/Inf), got %v", score)
+	}
+
+	cs, ok := env["constituents"].([]any)
+	if !ok {
+		t.Fatalf("constituents must be a JSON array")
+	}
+	if len(cs) != 1 {
+		t.Fatalf("semantic envelope: constituents len = %d, want 1 (item-shaped until E7)", len(cs))
+	}
+	c0, ok := cs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("constituent[0] must be a JSON object")
+	}
+	assertKeySetB(t, "semantic constituent[0]", c0, []string{"item_id", "source_ref"})
+
+	mcs, ok := env["matched_constituents"].([]any)
+	if !ok {
+		t.Fatalf("matched_constituents must be a JSON array")
+	}
+	if len(mcs) != 1 {
+		t.Fatalf("semantic envelope: matched_constituents len = %d, want 1", len(mcs))
 	}
 }
 

@@ -294,6 +294,47 @@ func TestQueryFlags_ModeIgnoredWithoutText_M(t *testing.T) {
 	}
 }
 
+// TestQueryFlags_DefaultModeIsSemantic_M pins the SR-5.1 E3 default at
+// the CLI flag surface: `recall query <text>` with no --mode produces
+// JSON envelopes whose mode field is "semantic". Full e2e (paraphrase
+// recall, table/JSON agreement, filter composition) lives in
+// query_semantic_e2e_test.go — this test's single job is the flag-level
+// mapping "no --mode + text → mode=semantic in envelope".
+//
+// The corpus is loaded through testkit with the fake embedder seam
+// active so the CLI reaches a green backend without touching TEI.
+// The paraphrase constant guarantees a non-empty semantic result.
+func TestQueryFlags_DefaultModeIsSemantic_M(t *testing.T) {
+	isolate(t)
+	primeFakeEmbedderEnvM(t)
+	h := loadFakeDrainedForCLI(t)
+
+	code, stdout, stderr := runFlagsB(t,
+		"--state-dir", h.StateDir,
+		"query", testkit.ConceptQueryCostSurprise,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("no-mode text query: exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("stdout must be JSON: %v (%q)", err, stdout)
+	}
+	if len(envs) == 0 {
+		t.Fatalf("default-mode paraphrase query returned 0 envelopes; expected >=1")
+	}
+	for i, e := range envs {
+		mode, ok := e["mode"].(string)
+		if !ok {
+			t.Fatalf("envelope[%d].mode not a JSON string: %v (%T)", i, e["mode"], e["mode"])
+		}
+		if mode != "semantic" {
+			t.Fatalf("envelope[%d].mode = %q, want \"semantic\" (SR-5.1 default flip)", i, mode)
+		}
+	}
+}
+
 // TestQueryFlags_KDefaultVsExplicit_B pins that --k with no value falls
 // back to the DefaultK=8 cap (observable end-to-end via the corpus).
 func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {

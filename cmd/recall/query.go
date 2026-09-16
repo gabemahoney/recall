@@ -11,13 +11,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embed/tei"
 )
 
 // validModeSurface is the operator-facing list of --mode values.
@@ -72,9 +76,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Long: "Browse or search items in the recall index with a conjunctive filter.\n" +
 			"\n" +
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
-			"With text and --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
-			"The --mode flag currently accepts 'lexical'; 'semantic' and 'hybrid' are reserved for later Epics " +
-			"and exit non-zero with a not-implemented message.\n" +
+			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (SR-5.1 default). " +
+			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
+			"The --mode flag accepts 'browse', 'lexical', and 'semantic'; 'hybrid' is reserved for E4 " +
+			"and exits non-zero with a not-implemented message.\n" +
 			"\n" +
 			"The `--filter key=value` flag is repeatable; each pair matches an item " +
 			"when the key/value appears in EITHER the item's ingest-time metadata OR " +
@@ -121,12 +126,42 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				text = args[0]
 			}
 
+			// Semantic embedder resolution. Two tiers, selected by
+			// RECALL_EMBEDDER (see internal/config/tei.go where both
+			// this and RECALL_TEI_ENDPOINT are documented):
+			//
+			//   - "fake" — deterministic concept-basis embedder from
+			//     internal/embed/fake. The concept table is loaded
+			//     from the JSON file at RECALL_FAKE_CONCEPT_TABLE
+			//     (path env var). This is the SR-10.2 unit-tier CLI
+			//     seam — testkit's WriteFakeConceptTableJSON writes
+			//     its canonical table to a temp file so k5's CLI
+			//     e2e tests drive the fake without cmd/recall ever
+			//     importing testkit, and a config pointing at an
+			//     unreachable TEI stays green because this branch
+			//     never dials.
+			//   - "tei" / unset / empty — loopback TEI client from
+			//     RECALL_TEI_ENDPOINT (default). tei.New parses and
+			//     validates the URL but does NOT dial, so non-semantic
+			//     query paths (browse, lexical) never touch the
+			//     network.
+			//
+			// No new CLI flags — env vars only per E3 scope. The
+			// resolved Embedder is passed to core via WithEmbedder,
+			// which takes the core.Embedder interface — tests can
+			// wrap it (counters, gates, error injectors) around
+			// either tier through the same seam.
+			embedder, err := resolveEmbedder()
+			if err != nil {
+				return err
+			}
+
 			envelopes, err := core.QueryStateDir(cmd.Context(), stateDir, core.QueryRequest{
 				Filter: filter,
 				K:      k,
 				Text:   text,
 				Mode:   coretype.RetrievalMode(mode),
-			})
+			}, core.WithEmbedder(embedder))
 			if err != nil {
 				// Reshape the core-level "unknown mode" sentinel so the
 				// operator sees the flag name and the valid enumerants
@@ -161,6 +196,42 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (lexical); ignored when no text is given")
 	return cmd
+}
+
+// resolveEmbedder picks the semantic embedder from the process
+// environment (RECALL_EMBEDDER + tier-specific knobs). See the block
+// comment inside newQueryCmd for the tier semantics; this helper
+// exists so the RunE closure stays legible and so future tiers
+// (release-tier TEI variants, remote fake mirror, etc.) slot in with
+// one switch-case addition.
+//
+// Errors from this helper name the responsible env var so operators
+// don't have to grep the code to learn which spelling failed.
+func resolveEmbedder() (core.Embedder, error) {
+	tier := strings.ToLower(strings.TrimSpace(os.Getenv(config.EmbedderEnvVar)))
+	switch tier {
+	case "", config.EmbedderTierTEI:
+		teiURL, err := config.ResolveTEIEndpoint("")
+		if err != nil {
+			return nil, err
+		}
+		return tei.New(tei.Options{BaseURL: teiURL})
+	case config.EmbedderTierFake:
+		path := os.Getenv(config.FakeConceptTablePathEnvVar)
+		if path == "" {
+			return nil, fmt.Errorf("%s=fake requires %s to point at a JSON concept-table file",
+				config.EmbedderEnvVar, config.FakeConceptTablePathEnvVar)
+		}
+		tbl, err := fake.LoadConceptTable(path)
+		if err != nil {
+			return nil, err
+		}
+		return fake.New(tbl)
+	default:
+		return nil, fmt.Errorf("%s=%q: unknown tier (want %q or %q)",
+			config.EmbedderEnvVar, tier,
+			config.EmbedderTierTEI, config.EmbedderTierFake)
+	}
 }
 
 // parseTimeFlag parses an RFC3339 timestamp, naming the offending flag
