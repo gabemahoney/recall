@@ -224,6 +224,76 @@ func TestQueryFlags_RepeatedFilterAccumulatesAsAND_B(t *testing.T) {
 	}
 }
 
+// TestQueryFlags_InvalidModeRejected_M pins the E2 --mode surface: an
+// unknown mode string must fail parse with a non-zero exit and a
+// stderr message that names the flag and the valid mode set so an
+// operator can self-correct without reading the source. Case-sensitive
+// (matches core's enum contract) — mixed-case is rejected too.
+func TestQueryFlags_InvalidModeRejected_M(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{"garbage", "not-a-mode"},
+		{"uppercase LEXICAL rejected (case-sensitive)", "LEXICAL"},
+		{"titlecase Lexical rejected (case-sensitive)", "Lexical"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			code, _, stderr := runFlagsB(t,
+				"--state-dir", stateDir,
+				"query",
+				"some text",
+				"--mode", tc.mode,
+			)
+			if code == 0 {
+				t.Fatalf("--mode %q must exit non-zero", tc.mode)
+			}
+			if !strings.Contains(stderr, "--mode") {
+				t.Fatalf("stderr must name --mode; got %q", stderr)
+			}
+			if !strings.Contains(stderr, tc.mode) {
+				t.Fatalf("stderr must echo the offending value %q; got %q", tc.mode, stderr)
+			}
+			// Every valid mode must appear in the enumerated list so
+			// the operator can pick a correct value without guessing.
+			for _, want := range []string{"browse", "lexical", "semantic", "hybrid"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr must list valid mode %q; got %q", want, stderr)
+				}
+			}
+		})
+	}
+}
+
+// TestQueryFlags_ModeIgnoredWithoutText_M pins the SR-5.1 degenerate
+// framing at the CLI surface: with no positional text, --mode lexical
+// (or any other mode value, including semantic/hybrid) must not error
+// — the request short-circuits to browse in core. This prevents a
+// future --mode default change from silently rejecting no-text
+// invocations that were previously valid.
+func TestQueryFlags_ModeIgnoredWithoutText_M(t *testing.T) {
+	for _, mode := range []string{"browse", "lexical", "semantic", "hybrid"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			code, _, stderr := runFlagsB(t,
+				"--state-dir", stateDir,
+				"query",
+				"--mode", mode,
+			)
+			if code != 0 {
+				t.Fatalf("no-text + --mode %s: expected exit 0 (degenerate browse), got %d. stderr=%q",
+					mode, code, stderr)
+			}
+		})
+	}
+}
+
 // TestQueryFlags_KDefaultVsExplicit_B pins that --k with no value falls
 // back to the DefaultK=8 cap (observable end-to-end via the corpus).
 func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {

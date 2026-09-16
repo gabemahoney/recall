@@ -8,9 +8,29 @@ import "time"
 type RetrievalMode string
 
 const (
+	// RetrievalModeUnspecified is the zero value. It means the caller
+	// did not name a mode; core resolves it against the request's text
+	// payload (no text → browse; text → semantic per SR-5.1's default).
+	RetrievalModeUnspecified RetrievalMode = ""
+
 	// RetrievalModeBrowse is SR-5.1: no-text query returning singleton
 	// items in document-timestamp order. Score is a degenerate 0.
 	RetrievalModeBrowse RetrievalMode = "browse"
+
+	// RetrievalModeLexical is SR-5.1 lexical: FTS5/BM25 ranking over
+	// the filtered candidate population. Envelope carries a real,
+	// higher-is-better score.
+	RetrievalModeLexical RetrievalMode = "lexical"
+
+	// RetrievalModeSemantic is SR-5.1 semantic: dense-vector ranking.
+	// Reserved here so E3 slots in without reshaping the enum; E2
+	// dispatch returns ErrModeNotImplemented for this value.
+	RetrievalModeSemantic RetrievalMode = "semantic"
+
+	// RetrievalModeHybrid is SR-5.1 hybrid: RRF-blended lexical +
+	// semantic. Reserved for E4; E2 dispatch returns
+	// ErrModeNotImplemented for this value.
+	RetrievalModeHybrid RetrievalMode = "hybrid"
 )
 
 // Constituent is one item reference inside an envelope. E1's browse

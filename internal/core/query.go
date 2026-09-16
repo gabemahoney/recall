@@ -24,7 +24,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
@@ -39,16 +41,126 @@ const (
 
 // QueryRequest is the (Filter, k) shape every later mode extends. K==0
 // means "use DefaultK"; explicit K must be in (0, MaxK].
+//
+// Text and Mode are the E2 additions. Text is the optional query payload
+// — empty or whitespace-only text is normalized to "no text payload" and
+// the request takes the browse path regardless of Mode (SR-5.1 degenerate
+// framing). Mode is the retrieval-mode discriminator; the zero value
+// (RetrievalModeUnspecified) resolves to browse when Text is empty and to
+// RetrievalModeSemantic when Text is present (SR-5.1's default). Unknown
+// mode strings are a validation error; semantic/hybrid are typed
+// "not implemented" errors until E3/E4 — never a silent lexical fallback.
 type QueryRequest struct {
 	Filter Filter
 	K      int
+	Text   string
+	Mode   coretype.RetrievalMode
 }
 
-// Query executes a browse request against the given open store and
-// returns up to K envelopes, newest-first with stable item-ID tiebreak.
-// It never returns nil — an empty result is a zero-length slice so
-// JSON serializes as `[]`, not `null`.
+// ErrModeNotImplemented is the sentinel returned when a request resolves
+// to a mode whose implementation has not yet landed (E2 ships lexical
+// only; semantic/hybrid arrive in E3/E4). It is typed so removal in
+// later Epics is mechanical and greppable, and so bindings can render a
+// clear operator-facing message without string-matching.
+var ErrModeNotImplemented = errors.New("core: query mode not implemented")
+
+// ModeNotImplementedError names which mode was requested. It wraps
+// ErrModeNotImplemented so errors.Is(err, ErrModeNotImplemented) works.
+type ModeNotImplementedError struct {
+	Mode coretype.RetrievalMode
+}
+
+func (e *ModeNotImplementedError) Error() string {
+	return fmt.Sprintf("core: query mode %q not implemented", string(e.Mode))
+}
+
+func (e *ModeNotImplementedError) Unwrap() error { return ErrModeNotImplemented }
+
+// ErrUnknownMode is the sentinel returned when Mode is a value not in
+// the RetrievalMode enum. Bindings that map user-supplied strings to the
+// enum should surface this with the offending value.
+var ErrUnknownMode = errors.New("core: unknown query mode")
+
+// UnknownModeError names the offending mode string.
+type UnknownModeError struct {
+	Mode coretype.RetrievalMode
+}
+
+func (e *UnknownModeError) Error() string {
+	return fmt.Sprintf("core: unknown query mode %q", string(e.Mode))
+}
+
+func (e *UnknownModeError) Unwrap() error { return ErrUnknownMode }
+
+// hasText reports whether req.Text carries a non-whitespace payload.
+// Empty or whitespace-only text normalizes to "no text" (browse), per
+// the PRD's degenerate-use framing pinned by test.
+func (req QueryRequest) hasText() bool {
+	return strings.TrimSpace(req.Text) != ""
+}
+
+// resolveMode validates Mode and picks the effective dispatch mode.
+//   - Unknown mode string → UnknownModeError.
+//   - No text → browse (any user-supplied mode is ignored; the browse
+//     path is byte-identical to E1).
+//   - Text + Unspecified → semantic (SR-5.1's default), which currently
+//     returns ModeNotImplementedError.
+//   - Text + explicit mode → that mode.
+func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
+	switch req.Mode {
+	case coretype.RetrievalModeUnspecified,
+		coretype.RetrievalModeBrowse,
+		coretype.RetrievalModeLexical,
+		coretype.RetrievalModeSemantic,
+		coretype.RetrievalModeHybrid:
+	default:
+		return "", &UnknownModeError{Mode: req.Mode}
+	}
+	if !req.hasText() {
+		return coretype.RetrievalModeBrowse, nil
+	}
+	if req.Mode == coretype.RetrievalModeUnspecified {
+		return coretype.RetrievalModeSemantic, nil
+	}
+	return req.Mode, nil
+}
+
+// Query executes a request against the given open store and returns up
+// to K envelopes. It never returns nil — an empty result is a
+// zero-length slice so JSON serializes as `[]`, not `null`.
+//
+// Dispatch (SR-5.1): resolveMode picks the effective mode from
+// (req.Text, req.Mode). Browse is newest-first with a stable item-ID
+// tiebreak. Lexical dispatches to queryLexical. Semantic/hybrid return
+// a typed ModeNotImplementedError until E3/E4.
 func Query(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
+	mode, err := req.resolveMode()
+	if err != nil {
+		return nil, err
+	}
+	switch mode {
+	case coretype.RetrievalModeBrowse:
+		// Two ways to land here: (a) no-text request (text absent or
+		// whitespace-only) with any Mode value — mode is intentionally
+		// ignored so browse's E1 presentation stays byte-identical; or
+		// (b) explicit Mode=browse with text present — accepted as a
+		// valid enum value; the text payload is ignored rather than
+		// treated as an error, matching the no-text-with-mode symmetry.
+		return browseQuery(ctx, s, req)
+	case coretype.RetrievalModeLexical:
+		return queryLexical(ctx, s, req)
+	case coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid:
+		return nil, &ModeNotImplementedError{Mode: mode}
+	default:
+		// resolveMode already validated the enum; this is unreachable.
+		return nil, &UnknownModeError{Mode: mode}
+	}
+}
+
+// browseQuery is the E1 browse path — newest-first, filter-only, no
+// text payload. It is byte-identical to the pre-E2 Query behavior and
+// pinned by the E1 tests.
+func browseQuery(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err

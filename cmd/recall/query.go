@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -16,46 +17,70 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
+
+// validModeSurface is the operator-facing list of --mode values.
+// Kept adjacent to the flag registration so a new mode landing (E3
+// semantic, E4 hybrid) adds one entry here and one enum value in
+// coretype/envelope.go — no third source of truth.
+var validModeSurface = []string{
+	string(coretype.RetrievalModeBrowse),
+	string(coretype.RetrievalModeLexical),
+	string(coretype.RetrievalModeSemantic),
+	string(coretype.RetrievalModeHybrid),
+}
 
 // newQueryCmd registers the `query` subcommand.
 //
-// Flag surface (t3.o7w.ad.pz.q9):
+// Flag surface (t3.o7w.ad.pz.q9 + E2):
 //
-//   --source          single string, source predicate
-//   --scope           single string, scope predicate
-//   --after           RFC3339 timestamp, lower bound (inclusive)
-//   --before          RFC3339 timestamp, upper bound (inclusive)
-//   --author          single string, author predicate
-//   --filter key=value  repeatable metadata-or-annotation predicate.
-//                       The spelling is the architectural decision from
-//                       t3.o7w.ad.pz.q9; do not add --tag / --set.
-//   --k               result cap (default 8, max 50)
-//   --json            emit JSON instead of the human table
+//	[text]            optional positional query payload. Empty or
+//	                  whitespace-only text is browse; text + --mode
+//	                  dispatches to the named retrieval mode.
+//	--mode            retrieval mode: lexical (E2). Unknown or
+//	                  unimplemented modes exit non-zero with a message
+//	                  naming the value. Ignored when no text is given.
+//	--source          single string, source predicate
+//	--scope           single string, scope predicate
+//	--after           RFC3339 timestamp, lower bound (inclusive)
+//	--before          RFC3339 timestamp, upper bound (inclusive)
+//	--author          single string, author predicate
+//	--filter key=value  repeatable metadata-or-annotation predicate.
+//	                    The spelling is the architectural decision from
+//	                    t3.o7w.ad.pz.q9; do not add --tag / --set.
+//	--k               result cap (default 8, max 50)
+//	--json            emit JSON instead of the human table
 //
 // The global --state-dir flag is inherited from the root command.
 func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
-		source    string
-		scope     string
-		after     string
-		before    string
-		author    string
-		rawPairs  []string
-		k         int
-		asJSON    bool
+		source   string
+		scope    string
+		after    string
+		before   string
+		author   string
+		rawPairs []string
+		k        int
+		asJSON   bool
+		mode     string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "query",
-		Short: "Browse items in the recall index",
-		Long: "Browse items in the recall index with a conjunctive filter.\n" +
+		Use:   "query [text]",
+		Short: "Browse or search items in the recall index",
+		Long: "Browse or search items in the recall index with a conjunctive filter.\n" +
+			"\n" +
+			"With no text and no --mode, results are the filtered items newest-first (browse). " +
+			"With text and --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
+			"The --mode flag currently accepts 'lexical'; 'semantic' and 'hybrid' are reserved for later Epics " +
+			"and exit non-zero with a not-implemented message.\n" +
 			"\n" +
 			"The `--filter key=value` flag is repeatable; each pair matches an item " +
 			"when the key/value appears in EITHER the item's ingest-time metadata OR " +
 			"any of its annotations, evaluated through one shared code path. " +
-			"Results are returned newest-first, capped at --k.",
-		Args:          cobra.NoArgs,
+			"Results are capped at --k.",
+		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -91,18 +116,33 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			var text string
+			if len(args) == 1 {
+				text = args[0]
+			}
+
 			envelopes, err := core.QueryStateDir(cmd.Context(), stateDir, core.QueryRequest{
 				Filter: filter,
 				K:      k,
+				Text:   text,
+				Mode:   coretype.RetrievalMode(mode),
 			})
 			if err != nil {
+				// Reshape the core-level "unknown mode" sentinel so the
+				// operator sees the flag name and the valid enumerants
+				// rather than the raw internal error string.
+				var ume *core.UnknownModeError
+				if errors.As(err, &ume) {
+					return fmt.Errorf("--mode %q: not a valid retrieval mode (want one of: %s)",
+						string(ume.Mode), strings.Join(validModeSurface, ", "))
+				}
 				return err
 			}
 
 			if asJSON {
 				return renderJSON(stdout, envelopes)
 			}
-			return renderTable(stdout, envelopes)
+			return renderTable(stdout, envelopes, text != "")
 		},
 	}
 
@@ -119,6 +159,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		"metadata-or-annotation predicate as key=value (repeatable)")
 	f.IntVar(&k, "k", 0, "maximum results to return (default 8, max 50)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
+	f.StringVar(&mode, "mode", "", "retrieval mode (lexical); ignored when no text is given")
 	return cmd
 }
 

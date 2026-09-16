@@ -45,26 +45,45 @@ func renderJSON(w io.Writer, envs []coretype.Envelope) error {
 
 // renderTable writes a tab-aligned human table. Columns:
 //
-//   TIMESTAMP | SCOPE | AUTHOR | TEXT | ITEM
+//	Browse (no text):        TIMESTAMP | SCOPE | AUTHOR | TEXT | ITEM
+//	Text query (any mode):   SCORE | TIMESTAMP | SCOPE | AUTHOR | TEXT | ITEM
 //
-// Chosen columns are the ones an operator scans by eye; source and
-// score/mode are deliberately omitted (source repeats within a filter,
-// score/mode are degenerate for browse).
-func renderTable(w io.Writer, envs []coretype.Envelope) error {
+// The score column is added only for text queries so browse rows keep
+// the E1 presentation byte-identical (score would be a degenerate 0
+// column and the JSON path is the machine contract anyway).
+func renderTable(w io.Writer, envs []coretype.Envelope, withScore bool) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "TIMESTAMP\tSCOPE\tAUTHOR\tTEXT\tITEM"); err != nil {
-		return err
+	if withScore {
+		if _, err := fmt.Fprintln(tw, "SCORE\tTIMESTAMP\tSCOPE\tAUTHOR\tTEXT\tITEM"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(tw, "TIMESTAMP\tSCOPE\tAUTHOR\tTEXT\tITEM"); err != nil {
+			return err
+		}
 	}
 	for _, e := range envs {
 		itemRef := formatItemRef(e)
-		_, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+		if withScore {
+			if _, err := fmt.Fprintf(tw, "%.4f\t%s\t%s\t%s\t%s\t%s\n",
+				e.Score,
+				e.Timestamp.UTC().Format(time.RFC3339),
+				nonEmpty(e.Scope),
+				nonEmpty(authorFrom(e)),
+				truncate(oneLine(e.Text), textPreviewLimit),
+				itemRef,
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
 			e.Timestamp.UTC().Format(time.RFC3339),
 			nonEmpty(e.Scope),
 			nonEmpty(authorFrom(e)),
 			truncate(oneLine(e.Text), textPreviewLimit),
 			itemRef,
-		)
-		if err != nil {
+		); err != nil {
 			return err
 		}
 	}
