@@ -1,0 +1,6 @@
+# Frequency-variant ranking: TokenFreq appears exactly twice — three
+# times in ItemAlphaFreqTriple, once in ItemAlphaFreqSingle. BM25 must
+# rank the triple-occurrence item strictly above the single-occurrence
+# item; the ordering=exact expectation on a two-element list locks that
+# relative order.
+{"name":"lexical-freq-ranking","mode":"lexical","text":"photonleap","k":5,"expected":{"ordering":"exact","items":["corp-alpha-freq-triple","corp-alpha-freq-single"]}}

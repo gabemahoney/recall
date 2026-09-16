@@ -1,0 +1,5 @@
+# Browse round-trip proof: no-text query, filter-only, exact-order top-k
+# newest-first. Locks the E1 browse contract; also demonstrates that the
+# entry format handles a browse (no-text) entry without requiring
+# text/mode-specific shape changes.
+{"name":"browse-sec-newest-first","mode":"browse","k":4,"filter":{"source":"slackfake","scope":"sec-triage-ring"},"expected":{"ordering":"exact","items":["corp-sec-vuln-report","corp-sec-token-rotate","corp-sec-audit-scope","corp-sec-phish-report"]}}

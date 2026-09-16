@@ -176,6 +176,76 @@ func TestJSONShape_EmptyListNeverNull_B(t *testing.T) {
 	}
 }
 
+// TestJSONShape_LexicalTextQueryKeysAndValues_B extends the E1 envelope
+// shape pinning for the text-query case (t3.o7w.co.d4.kq). Runs an
+// exact-token lexical query and asserts the same top-level key set as
+// the browse envelope (SR-5.5: one serialization source), with the
+// text-query values populated: mode=="lexical" (as a JSON string) and
+// score is a finite JSON number > 0. matched_constituents remains a
+// JSON array of the same shape as browse. Constituent key set is
+// re-checked so a future refactor that split lexical envelopes into a
+// separate shape trips this test rather than silently drifts.
+func TestJSONShape_LexicalTextQueryKeysAndValues_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query", testkit.TokenSolo,
+		"--mode", "lexical",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("lexical shape query: exit %d. stderr=%q", code, stderr)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
+		t.Fatalf("json parse: %v", err)
+	}
+	if len(envs) != 1 {
+		t.Fatalf("lexical shape: got %d envelopes, want 1 (TokenSolo)", len(envs))
+	}
+	env := envs[0]
+
+	assertKeySetB(t, "lexical envelope", env, fullEnvelopeKeysB)
+
+	mode, ok := env["mode"].(string)
+	if !ok || mode != "lexical" {
+		t.Fatalf(`lexical mode must be JSON string "lexical", got %v (%T)`, env["mode"], env["mode"])
+	}
+	score, ok := env["score"].(float64)
+	if !ok {
+		t.Fatalf("lexical score must be a JSON number, got %v (%T)", env["score"], env["score"])
+	}
+	if score <= 0 {
+		t.Fatalf("lexical score must be > 0 (higher-is-better, non-degenerate), got %v", score)
+	}
+
+	// Constituent shape reaffirmed for text queries: same keys as browse.
+	cs, ok := env["constituents"].([]any)
+	if !ok {
+		t.Fatalf("constituents must be a JSON array")
+	}
+	if len(cs) != 1 {
+		t.Fatalf("lexical envelope: constituents len = %d, want 1 (item-shaped)", len(cs))
+	}
+	c0, ok := cs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("constituent[0] must be a JSON object")
+	}
+	assertKeySetB(t, "lexical constituent[0]", c0, []string{"item_id", "source_ref"})
+
+	// matched_constituents remains a JSON array (SR-5.5; browse and
+	// lexical both carry a single-element list at E2).
+	mcs, ok := env["matched_constituents"].([]any)
+	if !ok {
+		t.Fatalf("matched_constituents must be a JSON array")
+	}
+	if len(mcs) != 1 {
+		t.Fatalf("lexical envelope: matched_constituents len = %d, want 1", len(mcs))
+	}
+}
+
 // assertKeySetB asserts that obj's key set is exactly want, with no
 // missing and no extra keys. Sorted diff for stable failure output.
 func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string) {

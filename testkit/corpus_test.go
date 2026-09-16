@@ -56,6 +56,18 @@ var itemsWithoutMetadata = []string{
 	ItemLaunchMetricsPlan,
 	ItemSecAuditScope,
 	ItemSecVulnReport,
+
+	// Engineered lexical-fixture items carry no source-defined metadata:
+	// their purpose is token distribution, not annotation-shape coverage.
+	ItemAlphaBeaconOne,
+	ItemAlphaBeaconTwo,
+	ItemAlphaFreqTriple,
+	ItemAlphaFreqSingle,
+	ItemAlphaSoloToken,
+	ItemBetaBeaconThree,
+	ItemBetaErrorPunct,
+	ItemBetaNearMissOne,
+	ItemBetaNearMissTwo,
 }
 
 // isEmptyMetadata returns true for both the JSON-empty ("{}") and
@@ -168,6 +180,8 @@ func TestLoad_ChannelDistribution(t *testing.T) {
 		ChannelEngInfraEmberwatch: 10,
 		ChannelProductLaunchpad:   5,
 		ChannelSecTriageRing:      4,
+		ChannelSearchQualityAlpha: 5,
+		ChannelSearchQualityBeta:  4,
 	}
 	for ch, n := range want {
 		if counts[ch] != n {
@@ -371,6 +385,8 @@ func TestVerifyChannels_DriftBothDirections(t *testing.T) {
 		ChannelEngInfraEmberwatch: {},
 		ChannelProductLaunchpad:   {},
 		// ChannelSecTriageRing intentionally omitted.
+		ChannelSearchQualityAlpha: {},
+		ChannelSearchQualityBeta:  {},
 	}
 	err := verifyChannels(seen, nil)
 	if err == nil {
@@ -385,6 +401,8 @@ func TestVerifyChannels_DriftBothDirections(t *testing.T) {
 		ChannelEngInfraEmberwatch: {},
 		ChannelProductLaunchpad:   {},
 		ChannelSecTriageRing:      {},
+		ChannelSearchQualityAlpha: {},
+		ChannelSearchQualityBeta:  {},
 		"corp-orphan-channel":     {},
 	}
 	err2 := verifyChannels(seen2, nil)

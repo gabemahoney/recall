@@ -14,10 +14,20 @@ const SourceSlackfake = "slackfake"
 
 // Channel constants. Each must be backed by a testdata/corpus/<name>.jsonl
 // file whose new-item events all carry Scope == the constant value.
+//
+// The three original E1 channels carry the narrative "browse-shaped"
+// content; the two search-quality-* channels carry engineered items
+// with pinned token distributions used by the lexical (E2) and later
+// hybrid/semantic (E4/E3) query entries. Keeping engineered content in
+// its own channels means an E1 browse assertion pinned to
+// eng-infra/launchpad/sec content stays byte-identical when engineered
+// items are added or edited.
 const (
 	ChannelEngInfraEmberwatch = "eng-infra-emberwatch"
 	ChannelProductLaunchpad   = "product-launchpad"
 	ChannelSecTriageRing      = "sec-triage-ring"
+	ChannelSearchQualityAlpha = "search-quality-alpha"
+	ChannelSearchQualityBeta  = "search-quality-beta"
 )
 
 // AllChannels enumerates every channel constant in a stable order.
@@ -27,6 +37,8 @@ var AllChannels = []string{
 	ChannelEngInfraEmberwatch,
 	ChannelProductLaunchpad,
 	ChannelSecTriageRing,
+	ChannelSearchQualityAlpha,
+	ChannelSearchQualityBeta,
 }
 
 // Author constants. Every corpus row's Author matches one of these.
@@ -78,6 +90,19 @@ const (
 	ItemSecAuditScope  = "corp-sec-audit-scope"
 	ItemSecTokenRotate = "corp-sec-token-rotate"
 	ItemSecVulnReport  = "corp-sec-vuln-report"
+
+	// search-quality-alpha (5 engineered items — lexical fixtures).
+	ItemAlphaBeaconOne  = "corp-alpha-beacon-one"
+	ItemAlphaBeaconTwo  = "corp-alpha-beacon-two"
+	ItemAlphaFreqTriple = "corp-alpha-freq-triple"
+	ItemAlphaFreqSingle = "corp-alpha-freq-single"
+	ItemAlphaSoloToken  = "corp-alpha-solo-token"
+
+	// search-quality-beta (4 engineered items — lexical fixtures).
+	ItemBetaBeaconThree = "corp-beta-beacon-three"
+	ItemBetaErrorPunct  = "corp-beta-error-punct"
+	ItemBetaNearMissOne = "corp-beta-near-miss-one"
+	ItemBetaNearMissTwo = "corp-beta-near-miss-two"
 )
 
 // AllItemExternalIDs enumerates every corpus item constant in the
@@ -95,6 +120,65 @@ var AllItemExternalIDs = []string{
 
 	ItemSecPhishReport, ItemSecAuditScope, ItemSecTokenRotate,
 	ItemSecVulnReport,
+
+	ItemAlphaBeaconOne, ItemAlphaBeaconTwo, ItemAlphaFreqTriple,
+	ItemAlphaFreqSingle, ItemAlphaSoloToken,
+
+	ItemBetaBeaconThree, ItemBetaErrorPunct, ItemBetaNearMissOne,
+	ItemBetaNearMissTwo,
+}
+
+// Lexical query tokens and expected result sets. Every lexical query
+// entry that names one of these values as its `text` refers to it via
+// the constant surface — SR-10.1 forbids test files outside testkit
+// from typing the literal.
+//
+// # Token distributions (pinned by corpus edit)
+//
+//   - TokenBeacon appears in exactly three items across two channels:
+//     ItemAlphaBeaconOne, ItemAlphaBeaconTwo (search-quality-alpha) and
+//     ItemBetaBeaconThree (search-quality-beta). This is the SR-10.1
+//     "distinctive identifier in exactly-known item set spanning ≥2
+//     scopes" fixture, driving the pre-filter proof.
+//   - TokenSolo appears in exactly one item (ItemAlphaSoloToken).
+//   - TokenFreq appears in exactly two items with a 3× vs 1× frequency
+//     variance driving a predictable relative BM25 order
+//     (ItemAlphaFreqTriple ranked above ItemAlphaFreqSingle).
+//   - TokenAbsent appears in NO corpus item; it's the "token absent
+//     from corpus" empty-result probe.
+//
+// QueryPunctError is the punctuated multi-word error string (SR-10.1
+// "distinctive multi-word error string with punctuation" — exercises
+// the store's FTS5 sanitization on `:`, quoted-word, and hyphen).
+const (
+	TokenBeacon     = "Nimbus7Beacon"
+	TokenSolo       = "xenolithprobe"
+	TokenFreq       = "photonleap"
+	TokenAbsent     = "quixotropemachine"
+	QueryPunctError = "Segfault: cannot resolve host 'orbital-cache-9'"
+)
+
+// BeaconExpectedIDs is the ordered set of items that carry TokenBeacon.
+// Relative order among the three items is NOT pinned (BM25 across items
+// of comparable length with one occurrence each has no ordering
+// guarantee); tests using this constant assert set membership within
+// top-k, not exact order.
+var BeaconExpectedIDs = []string{
+	ItemAlphaBeaconOne, ItemAlphaBeaconTwo, ItemBetaBeaconThree,
+}
+
+// BeaconExpectedInAlpha is the subset of BeaconExpectedIDs that lives
+// in ChannelSearchQualityAlpha — used by the pre-filter query entry to
+// prove that scope filtering runs BEFORE the k-cap.
+var BeaconExpectedInAlpha = []string{
+	ItemAlphaBeaconOne, ItemAlphaBeaconTwo,
+}
+
+// FreqRelativeOrder pins the required relative BM25 ranking for the
+// two TokenFreq-bearing items. The triple-occurrence item MUST rank
+// strictly above the single-occurrence item.
+var FreqRelativeOrder = []string{
+	ItemAlphaFreqTriple, ItemAlphaFreqSingle,
 }
 
 // Timestamp range covered by the corpus (fixed RFC 3339 literals).
@@ -118,4 +202,6 @@ var itemChannelPrefix = []struct {
 	{"corp-infra-", ChannelEngInfraEmberwatch},
 	{"corp-launch-", ChannelProductLaunchpad},
 	{"corp-sec-", ChannelSecTriageRing},
+	{"corp-alpha-", ChannelSearchQualityAlpha},
+	{"corp-beta-", ChannelSearchQualityBeta},
 }

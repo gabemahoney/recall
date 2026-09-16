@@ -1,0 +1,5 @@
+# Punctuated multi-word error string. Exercises the store's FTS5
+# sanitization end-to-end: colons, single-quoted words, and hyphenated
+# hostnames pass through without triggering an FTS syntax error and
+# surface the ItemBetaErrorPunct row uniquely.
+{"name":"lexical-multiword-punctuated","mode":"lexical","text":"Segfault: cannot resolve host 'orbital-cache-9'","k":5,"expected":{"ordering":"set","items":["corp-beta-error-punct"]}}

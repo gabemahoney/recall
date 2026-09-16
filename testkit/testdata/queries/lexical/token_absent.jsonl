@@ -1,0 +1,3 @@
+# Token absent from corpus (TokenAbsent): the query text is a
+# distinctive token that no corpus item carries. Empty result, no error.
+{"name":"lexical-token-absent","mode":"lexical","text":"quixotropemachine","expected":{"ordering":"empty","items":[]}}

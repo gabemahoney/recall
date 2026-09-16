@@ -1,0 +1,5 @@
+# Negative filter: TokenBeacon is well-defined in the corpus, but no
+# item in ChannelEngInfraEmberwatch carries it. The lexical result must
+# be an empty envelope slice — NOT an error, NOT a fallback to unrelated
+# rows.
+{"name":"lexical-token-negative-filter","mode":"lexical","text":"Nimbus7Beacon","k":10,"filter":{"scope":"eng-infra-emberwatch"},"expected":{"ordering":"empty","items":[]}}

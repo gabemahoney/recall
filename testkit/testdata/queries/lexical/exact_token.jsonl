@@ -1,0 +1,5 @@
+# Exact-token positive: the distinctive TokenBeacon appears in exactly
+# three engineered items spanning two scopes; a lexical query for the
+# token must surface all three within top-k. Relative order among the
+# three is NOT pinned — see constants.go docstring for the reasoning.
+{"name":"lexical-exact-token-positive","mode":"lexical","text":"Nimbus7Beacon","k":10,"expected":{"ordering":"set","items":["corp-alpha-beacon-one","corp-alpha-beacon-two","corp-beta-beacon-three"]}}

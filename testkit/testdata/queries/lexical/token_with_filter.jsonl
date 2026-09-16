@@ -1,0 +1,6 @@
+# Token + scope filter (pre-filter proof): the filter narrows the
+# candidate population to search-quality-alpha BEFORE the k-cap is
+# applied. The three-item TokenBeacon set collapses to exactly the
+# two-item alpha subset — the ItemBetaBeaconThree row must NOT surface
+# even at k >> subset size, proving pre-filter semantics.
+{"name":"lexical-token-with-scope-filter","mode":"lexical","text":"Nimbus7Beacon","k":10,"filter":{"scope":"search-quality-alpha"},"expected":{"ordering":"set","items":["corp-alpha-beacon-one","corp-alpha-beacon-two"]}}

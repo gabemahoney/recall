@@ -1,0 +1,467 @@
+package testkit
+
+// Query-entry file format and loader (SR-10.1, SR-10.2).
+//
+// The seed query set lives at testkit/testdata/queries/<category>/*.jsonl,
+// embedded into the package binary via //go:embed. Each *.jsonl file
+// contains one entry per non-blank, non-comment line — the same on-disk
+// shape as the corpus files so a reader familiar with one is immediately
+// at home in the other. Comments (lines whose first non-whitespace rune
+// is '#') and blank lines are ignored so entry files can carry
+// authoring notes without a separate documentation file.
+//
+// # Entry shape
+//
+// One entry, written on one JSONL line, looks like this:
+//
+//	{
+//	  "name":   "exact-token-positive",
+//	  "mode":   "lexical",                 // "browse" | "lexical" | "semantic" | "hybrid"
+//	  "text":   "topaz",                   // optional (browse omits it)
+//	  "k":      10,                        // optional; 0 or missing == core.DefaultK
+//	  "filter": {                          // all fields optional
+//	    "source": "slackfake",
+//	    "scope":  "eng-infra-emberwatch",
+//	    "author": "mira.okafor",
+//	    "after":  "2027-01-01T00:00:00Z",  // RFC3339
+//	    "before": "2027-03-01T00:00:00Z",
+//	    "pairs":  [{"key":"severity","value":"sev3"}]
+//	  },
+//	  "expected": {
+//	    "ordering": "exact"  |  "set"  |  "empty",
+//	    "items":    ["corp-infra-canary-flag", "corp-infra-oncall-boot"]
+//	  }
+//	}
+//
+// Field semantics (loud validation names entry+field for every violation):
+//
+//   - name       — required, unique per file. Used verbatim in runner
+//                  failure messages and t.Run subtest names.
+//   - mode       — required. Enforced against the coretype.RetrievalMode
+//                  enum here at load time so a typo can never reach core.
+//   - text       — optional. Browse entries omit it; text modes require
+//                  it (missing text on a lexical entry is a load error).
+//   - k          — optional. Zero (or omitted) means "use core.DefaultK".
+//                  A negative k or k>core.MaxK fails at load, naming k.
+//   - filter     — optional; every sub-field is optional. RFC3339
+//                  timestamps parse loudly (bad string names the field).
+//   - expected   — required. `ordering` chooses how the runner interprets
+//                  `items`:
+//                    * "exact" — the first len(items) envelopes must have
+//                      exactly these external IDs, in this order. Extra
+//                      trailing envelopes are permitted (a lexical query
+//                      may return additional less-relevant matches below
+//                      the pinned prefix); asserting the full result set
+//                      belongs on a per-test opt-in, not the default.
+//                    * "set"   — every listed external ID must appear
+//                      somewhere in the returned top-k. Order among them
+//                      is unconstrained. This is the PRD's "required IDs
+//                      within top-k, order unconstrained" flavor.
+//                    * "empty" — the result must be an empty envelope
+//                      slice. `items` is required to be empty for
+//                      "empty" so a stray ID next to ordering="empty"
+//                      fails at load rather than being silently ignored.
+//
+// # Forward compatibility
+//
+// Fields are additive: E3–E6 (semantic, hybrid, recency, ...) grow the
+// entry by adding fields to this struct; renaming or removing a field
+// is a breaking change to every entry file. The Unmarshal path uses
+// json.Decoder with DisallowUnknownFields so a typo in an entry file
+// fails at load with a clear "unknown field" error rather than a
+// mysteriously-passing empty expectation.
+//
+// # Reference resolution
+//
+// Every expected external ID is resolved against the corpus Handle at
+// load time — a dangling reference (external ID not present in the
+// loaded corpus) fails the load naming the entry and the offending ID.
+// The resolved coretype.Item.ID is stored on the loaded entry so the
+// runner does not touch the Handle again while comparing.
+
+import (
+	"bufio"
+	"bytes"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// queriesFS embeds every *.jsonl entry file under testdata/queries/
+// (recursive, so each category subdirectory is picked up automatically).
+// The choice mirrors corpusFS: //go:embed resolves at compile time and
+// leaves LoadQueries callable from any working directory.
+//
+//go:embed testdata/queries
+var queriesFS embed.FS
+
+// queriesDir is the embed sub-path where entry files live. Kept
+// alongside corpusDir as the single edit point if the layout ever moves.
+const queriesDir = "testdata/queries"
+
+// QueryOrdering pins how the runner compares expected item IDs against
+// the returned envelopes. See the file-format doc-comment above for
+// exact semantics.
+type QueryOrdering string
+
+const (
+	// OrderingExact — the first N envelopes (N = len(expected.items))
+	// must have exactly the expected IDs in this order.
+	OrderingExact QueryOrdering = "exact"
+
+	// OrderingSet — every expected ID must appear somewhere in the
+	// returned top-k; relative order is unconstrained.
+	OrderingSet QueryOrdering = "set"
+
+	// OrderingEmpty — the query must return no envelopes.
+	OrderingEmpty QueryOrdering = "empty"
+)
+
+// QueryEntry is one loaded, validated entry. External IDs on
+// Expected.Items have been resolved to internal store IDs at load time
+// (Expected.ItemIDs) so the runner does not need the Handle to compare.
+type QueryEntry struct {
+	// File is the embedded path this entry was loaded from (relative
+	// to queriesDir), included in every runner diagnostic so a failure
+	// points back at the offending line.
+	File string
+	// Line is the 1-based line number within File.
+	Line int
+	// Category is File's first path segment (subdirectory name). Empty
+	// when the entry file sits directly under queriesDir.
+	Category string
+
+	// Name — see file-format doc-comment.
+	Name string
+	// Mode — validated against coretype.RetrievalMode.
+	Mode coretype.RetrievalMode
+	// Text — optional query payload.
+	Text string
+	// K — 0 means "use core.DefaultK".
+	K int
+	// FilterSpec — assembled into a core.Filter by the runner via
+	// core.NewFilter (which owns the last-mile validation). We keep the
+	// spec form so a future entry field maps into FilterSpec without a
+	// second construction site.
+	FilterSpec core.FilterSpec
+	// Expected — the acceptance predicate for this entry.
+	Expected ExpectedResult
+}
+
+// ExpectedResult carries both the file-authored expectation (Ordering,
+// Items as external IDs — good for logs) AND the resolved internal
+// item IDs the runner compares against.
+type ExpectedResult struct {
+	Ordering QueryOrdering
+	// Items is the ordered list of external IDs as written in the file.
+	// The runner uses it only for human-readable diagnostics; ID
+	// comparison uses ItemIDs.
+	Items []string
+	// ItemIDs is Items resolved to internal coretype.Item.ID values via
+	// the corpus Handle at load time. Positionally aligned with Items.
+	ItemIDs []int64
+}
+
+// ------------------------------------------------------------------
+// On-disk shapes. Separate from QueryEntry because entry files carry
+// external IDs while the loaded entry carries resolved internal IDs.
+// ------------------------------------------------------------------
+
+type rawEntry struct {
+	Name     string       `json:"name"`
+	Mode     string       `json:"mode"`
+	Text     string       `json:"text,omitempty"`
+	K        int          `json:"k,omitempty"`
+	Filter   *rawFilter   `json:"filter,omitempty"`
+	Expected rawExpected  `json:"expected"`
+}
+
+type rawFilter struct {
+	Source string     `json:"source,omitempty"`
+	Scope  string     `json:"scope,omitempty"`
+	Author string     `json:"author,omitempty"`
+	After  string     `json:"after,omitempty"`
+	Before string     `json:"before,omitempty"`
+	Pairs  []rawKV    `json:"pairs,omitempty"`
+}
+
+type rawKV struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type rawExpected struct {
+	Ordering string   `json:"ordering"`
+	Items    []string `json:"items"`
+}
+
+// LoadQueries parses every entry file under testkit/testdata/queries/
+// (all categories/subdirectories) and returns the validated entries in
+// stable file-then-line order. Every expected external ID is resolved
+// against h.Items — a dangling reference fatals via tb.
+//
+// LoadQueries fatals via tb on ANY error; a broken entry file must
+// never silently degrade a test suite into "passed because it ran
+// nothing".
+func LoadQueries(tb testing.TB, h *Handle) []QueryEntry {
+	tb.Helper()
+	return loadQueries(tb, h, "")
+}
+
+// LoadQueriesInCategory returns only entries whose category (top-level
+// subdirectory under queriesDir) matches. Callers use this to scope a
+// suite to e.g. lexical entries without importing entry names.
+func LoadQueriesInCategory(tb testing.TB, h *Handle, category string) []QueryEntry {
+	tb.Helper()
+	if category == "" {
+		tb.Fatalf("testkit.LoadQueriesInCategory: empty category")
+	}
+	return loadQueries(tb, h, category)
+}
+
+func loadQueries(tb testing.TB, h *Handle, category string) []QueryEntry {
+	tb.Helper()
+	entries, err := loadQueriesFromFS(queriesFS, queriesDir, h, category)
+	if err != nil {
+		tb.Fatalf("testkit.LoadQueries: %v", err)
+	}
+	return entries
+}
+
+// loadQueriesFromFS is the fs.FS-parameterized core of LoadQueries. It
+// exists as an unexported seam so testkit self-tests can drive the
+// loader over synthetic bad JSONL via fstest.MapFS without editing the
+// embedded fixture set.
+func loadQueriesFromFS(fsys fs.FS, dir string, h *Handle, category string) ([]QueryEntry, error) {
+	var files []string
+	if err := fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		files = append(files, p)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("walk queries dir: %w", err)
+	}
+	sort.Strings(files)
+
+	var out []QueryEntry
+	for _, f := range files {
+		rel := strings.TrimPrefix(f, dir+"/")
+		cat := ""
+		if i := strings.Index(rel, "/"); i > 0 {
+			cat = rel[:i]
+		}
+		if category != "" && cat != category {
+			continue
+		}
+
+		data, err := fs.ReadFile(fsys, f)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", rel, err)
+		}
+		es, err := parseEntryFile(rel, cat, data, h)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, es...)
+	}
+	return out, nil
+}
+
+// parseEntryFile handles line-by-line comment/blank stripping and per-
+// entry validation. It returns entries in source-order; a broken entry
+// aborts the whole file so no partially-valid subset ever slips
+// through.
+func parseEntryFile(relPath, category string, data []byte, h *Handle) ([]QueryEntry, error) {
+	var out []QueryEntry
+	seenNames := map[string]int{}
+
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := sc.Bytes()
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == '#' {
+			continue
+		}
+
+		var raw rawEntry
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("%s:%d: parse entry: %w", relPath, lineNo, err)
+		}
+		entry, err := validateAndResolve(raw, h)
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", relPath, lineNo, err)
+		}
+		if prev, dup := seenNames[entry.Name]; dup {
+			return nil, fmt.Errorf("%s:%d: duplicate entry name %q (first seen at line %d)",
+				relPath, lineNo, entry.Name, prev)
+		}
+		seenNames[entry.Name] = lineNo
+		entry.File = relPath
+		entry.Line = lineNo
+		entry.Category = category
+		out = append(out, entry)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("%s: scan: %w", relPath, err)
+	}
+	return out, nil
+}
+
+// validateAndResolve enforces every field-level rule and turns the
+// on-disk shape into a QueryEntry with resolved internal item IDs.
+func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
+	if strings.TrimSpace(raw.Name) == "" {
+		return QueryEntry{}, fmt.Errorf("entry.name: empty")
+	}
+
+	mode := coretype.RetrievalMode(raw.Mode)
+	switch mode {
+	case coretype.RetrievalModeBrowse,
+		coretype.RetrievalModeLexical,
+		coretype.RetrievalModeSemantic,
+		coretype.RetrievalModeHybrid:
+	default:
+		return QueryEntry{}, fmt.Errorf("entry %q: mode: unknown mode %q "+
+			"(want one of browse/lexical/semantic/hybrid)", raw.Name, raw.Mode)
+	}
+
+	// Text is required for every text-carrying mode and forbidden for
+	// browse — a lexical entry with no text would silently degenerate
+	// to browse inside core.Query.resolveMode, which is exactly the
+	// kind of "passing because it changed shape" failure this loader
+	// exists to prevent.
+	textPresent := strings.TrimSpace(raw.Text) != ""
+	if mode == coretype.RetrievalModeBrowse && textPresent {
+		return QueryEntry{}, fmt.Errorf("entry %q: text: browse mode must omit text", raw.Name)
+	}
+	if mode != coretype.RetrievalModeBrowse && !textPresent {
+		return QueryEntry{}, fmt.Errorf("entry %q: text: %s mode requires non-empty text",
+			raw.Name, mode)
+	}
+
+	if raw.K < 0 {
+		return QueryEntry{}, fmt.Errorf("entry %q: k: negative (%d)", raw.Name, raw.K)
+	}
+	if raw.K > core.MaxK {
+		return QueryEntry{}, fmt.Errorf("entry %q: k: %d exceeds MaxK=%d", raw.Name, raw.K, core.MaxK)
+	}
+
+	spec, err := buildFilterSpec(raw.Filter)
+	if err != nil {
+		return QueryEntry{}, fmt.Errorf("entry %q: filter: %w", raw.Name, err)
+	}
+	// Round-trip through NewFilter so the on-disk filter is subject to
+	// the same validation the CLI applies (empty pair key rejected).
+	if _, err := core.NewFilter(spec); err != nil {
+		return QueryEntry{}, fmt.Errorf("entry %q: filter: %w", raw.Name, err)
+	}
+
+	expected, err := resolveExpected(raw.Name, raw.Expected, h)
+	if err != nil {
+		return QueryEntry{}, err
+	}
+
+	return QueryEntry{
+		Name:       raw.Name,
+		Mode:       mode,
+		Text:       raw.Text,
+		K:          raw.K,
+		FilterSpec: spec,
+		Expected:   expected,
+	}, nil
+}
+
+func buildFilterSpec(rf *rawFilter) (core.FilterSpec, error) {
+	if rf == nil {
+		return core.FilterSpec{}, nil
+	}
+	spec := core.FilterSpec{
+		Source: rf.Source,
+		Scope:  rf.Scope,
+		Author: rf.Author,
+	}
+	if rf.After != "" {
+		t, err := time.Parse(time.RFC3339, rf.After)
+		if err != nil {
+			return core.FilterSpec{}, fmt.Errorf("after: %w", err)
+		}
+		spec.After = t
+	}
+	if rf.Before != "" {
+		t, err := time.Parse(time.RFC3339, rf.Before)
+		if err != nil {
+			return core.FilterSpec{}, fmt.Errorf("before: %w", err)
+		}
+		spec.Before = t
+	}
+	for i, p := range rf.Pairs {
+		if p.Key == "" {
+			return core.FilterSpec{}, fmt.Errorf("pairs[%d].key: empty", i)
+		}
+		spec.Pairs = append(spec.Pairs, core.KV{Key: p.Key, Value: p.Value})
+	}
+	return spec, nil
+}
+
+func resolveExpected(name string, raw rawExpected, h *Handle) (ExpectedResult, error) {
+	ordering := QueryOrdering(raw.Ordering)
+	switch ordering {
+	case OrderingExact, OrderingSet, OrderingEmpty:
+	default:
+		return ExpectedResult{}, fmt.Errorf("entry %q: expected.ordering: unknown %q "+
+			"(want exact | set | empty)", name, raw.Ordering)
+	}
+	if ordering == OrderingEmpty && len(raw.Items) > 0 {
+		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: must be empty when ordering=empty (got %d)",
+			name, len(raw.Items))
+	}
+	if ordering != OrderingEmpty && len(raw.Items) == 0 {
+		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: empty (use ordering=empty for a no-result assertion)",
+			name)
+	}
+
+	ids := make([]int64, 0, len(raw.Items))
+	for _, ext := range raw.Items {
+		it, ok := h.Items[ext]
+		if !ok {
+			return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: unknown external ID %q "+
+				"(not in loaded corpus)", name, ext)
+		}
+		ids = append(ids, it.ID)
+	}
+	return ExpectedResult{
+		Ordering: ordering,
+		Items:    append([]string(nil), raw.Items...),
+		ItemIDs:  ids,
+	}, nil
+}
+
+// entriesJoin exists so runner failure messages can render an []string
+// as `a, b, c` without pulling strings into that file's imports. Kept
+// here because the loader is the only current caller besides the
+// runner, and hiding it inside a printf format would obscure intent.
+func entriesJoin(ss []string) string { return strings.Join(ss, ", ") }
