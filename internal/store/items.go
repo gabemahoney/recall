@@ -1,0 +1,281 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+)
+
+// ErrNotFound signals that a lookup returned no matching row. Callers
+// distinguish "no match" (recoverable) from IO errors this way.
+var ErrNotFound = errors.New("store: not found")
+
+// searchKindItem is the value written to the FTS `kind` UNINDEXED
+// column for item-text rows. E7 will add a separate kind for chunk text.
+const searchKindItem = "item"
+
+// InsertItem inserts one canonical item, its FTS row, and optionally a
+// pending-work entry, all inside a single transaction. This is the
+// SR-1.5 guarantee in code form: a rolled-back insert leaves NO FTS
+// residue because there was never a separate commit for it.
+//
+// The passed-in Item.ID is ignored on entry; the assigned rowid is
+// written back into the returned Item. The FTS row's rowid is set to
+// the item's rowid so item text and (later) chunk text can share one
+// FTS table while remaining routable by (kind, ref_id).
+//
+// If pending is non-empty, one row per entry is enqueued in the same
+// transaction. This is how ingest declares "created this item, please
+// chunk/embed/propagate" atomically with the insert.
+func (s *Store) InsertItem(ctx context.Context, it core.Item, pending ...PendingWork) (core.Item, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return core.Item{}, fmt.Errorf("store.InsertItem: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	metadata := it.MetadataJSON
+	if metadata == "" {
+		metadata = "{}"
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO items (source, external_id, scope, timestamp, author, source_ref, text, metadata_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		it.Source, it.ExternalID, nullString(it.Scope),
+		it.Timestamp.Unix(), nullString(it.Author), nullString(it.SourceRef),
+		it.Text, metadata,
+	)
+	if err != nil {
+		return core.Item{}, fmt.Errorf("store.InsertItem: insert item: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return core.Item{}, fmt.Errorf("store.InsertItem: last insert id: %w", err)
+	}
+	it.ID = id
+
+	// FTS row shares the item rowid, tagged as an "item" row so chunks
+	// can later coexist in the same index (SR-1.5 forward-compat).
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO search_fts (rowid, text, kind, ref_id)
+		VALUES (?, ?, ?, ?)`,
+		id, it.Text, searchKindItem, id,
+	); err != nil {
+		return core.Item{}, fmt.Errorf("store.InsertItem: insert FTS: %w", err)
+	}
+
+	for _, p := range pending {
+		if err := enqueuePendingTx(ctx, tx, p); err != nil {
+			return core.Item{}, fmt.Errorf("store.InsertItem: enqueue pending: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return core.Item{}, fmt.Errorf("store.InsertItem: commit: %w", err)
+	}
+	return it, nil
+}
+
+// LookupItemByExternalID returns the canonical item identified by
+// (source, external ID) or ErrNotFound. Annotations are not populated —
+// use ListItems with WithAnnotations when the caller needs them.
+func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID string) (core.Item, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+		FROM items
+		WHERE source = ? AND external_id = ?`,
+		source, externalID,
+	)
+	it, err := scanItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Item{}, ErrNotFound
+	}
+	if err != nil {
+		return core.Item{}, fmt.Errorf("store.LookupItemByExternalID: %w", err)
+	}
+	return it, nil
+}
+
+// ListFilter captures the predicates the browse query (Task 5) needs.
+// Zero-value fields are treated as "no restriction" — Source == "" means
+// any source, After.IsZero() means no lower bound, etc.
+type ListFilter struct {
+	Source string
+	Scope  string
+	After  time.Time
+	Before time.Time
+	Author string
+
+	// Limit caps the number of returned rows. Zero means "no explicit
+	// limit"; callers that want everything must say so with a large
+	// number to make the intent visible at the call site.
+	Limit int
+
+	// WithAnnotations, when true, populates Item.Annotations for each
+	// row. It costs one extra query total (batched, not per-row) so
+	// it's cheap to ask for.
+	WithAnnotations bool
+}
+
+// ListItems returns matching items newest-first. Returns an empty slice
+// (not an error) when nothing matches — the browse query treats "no
+// results" as a normal outcome.
+func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]core.Item, error) {
+	var (
+		conds []string
+		args  []any
+	)
+	if f.Source != "" {
+		conds = append(conds, "source = ?")
+		args = append(args, f.Source)
+	}
+	if f.Scope != "" {
+		conds = append(conds, "scope = ?")
+		args = append(args, f.Scope)
+	}
+	if !f.After.IsZero() {
+		conds = append(conds, "timestamp >= ?")
+		args = append(args, f.After.Unix())
+	}
+	if !f.Before.IsZero() {
+		conds = append(conds, "timestamp <= ?")
+		args = append(args, f.Before.Unix())
+	}
+	if f.Author != "" {
+		conds = append(conds, "author = ?")
+		args = append(args, f.Author)
+	}
+
+	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+	      FROM items`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY timestamp DESC, id DESC"
+	if f.Limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, f.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.ListItems: query: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]core.Item, 0)
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store.ListItems: scan: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListItems: rows: %w", err)
+	}
+
+	if f.WithAnnotations && len(items) > 0 {
+		if err := s.attachAnnotations(ctx, items); err != nil {
+			return nil, fmt.Errorf("store.ListItems: attach annotations: %w", err)
+		}
+	}
+	return items, nil
+}
+
+// attachAnnotations fetches all annotations for the given item slice in
+// one query and distributes them into each item's Annotations field.
+// Chosen over a per-item query so N-item pages remain one round trip.
+func (s *Store) attachAnnotations(ctx context.Context, items []core.Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	idx := make(map[int64]int, len(items))
+	placeholders := make([]string, len(items))
+	args := make([]any, len(items))
+	for i, it := range items {
+		idx[it.ID] = i
+		placeholders[i] = "?"
+		args[i] = it.ID
+	}
+
+	q := `SELECT id, item_id, kind, key, value, attached_at
+	      FROM annotations
+	      WHERE item_id IN (` + strings.Join(placeholders, ",") + `)
+	      ORDER BY attached_at ASC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			a          core.Annotation
+			kind       string
+			value      sql.NullString
+			attachedAt int64
+		)
+		if err := rows.Scan(&a.ID, &a.ItemID, &kind, &a.Key, &value, &attachedAt); err != nil {
+			return err
+		}
+		a.Kind = core.AnnotationKind(kind)
+		if value.Valid {
+			a.Value = value.String
+		}
+		a.AttachedAt = time.Unix(attachedAt, 0).UTC()
+		i, ok := idx[a.ItemID]
+		if !ok {
+			continue
+		}
+		items[i].Annotations = append(items[i].Annotations, a)
+	}
+	return rows.Err()
+}
+
+// rowScanner unifies *sql.Row and *sql.Rows so scanItem serves both.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanItem(r rowScanner) (core.Item, error) {
+	var (
+		it        core.Item
+		scope     sql.NullString
+		author    sql.NullString
+		sourceRef sql.NullString
+		timestamp int64
+	)
+	if err := r.Scan(&it.ID, &it.Source, &it.ExternalID, &scope, &timestamp,
+		&author, &sourceRef, &it.Text, &it.MetadataJSON); err != nil {
+		return core.Item{}, err
+	}
+	if scope.Valid {
+		it.Scope = scope.String
+	}
+	if author.Valid {
+		it.Author = author.String
+	}
+	if sourceRef.Valid {
+		it.SourceRef = sourceRef.String
+	}
+	it.Timestamp = time.Unix(timestamp, 0).UTC()
+	return it, nil
+}
+
+// nullString maps an empty string to SQL NULL. The items schema treats
+// omitted optional fields as NULL rather than empty strings so
+// "unspecified" and "explicitly empty" remain distinguishable.
+func nullString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

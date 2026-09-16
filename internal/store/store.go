@@ -1,0 +1,176 @@
+// Package store owns the SQLite database that backs the recall service
+// (SR-1.1). Everything persistent — canonical items, chunks, annotations,
+// pending work — lives in one file inside the state directory. Callers in
+// internal/core reach persistence through the typed API in this package;
+// per SR-7.1 nothing under cmd/ may import it directly.
+//
+// # Driver choice
+//
+// We use github.com/ncruces/go-sqlite3 (pure-Go, WebAssembly-hosted
+// SQLite via wazero) paired with the /ncruces variant of
+// github.com/asg017/sqlite-vec-go-bindings. The bindings embed a
+// SQLite WASM build that already includes both the sqlite-vec extension
+// and FTS5, so extension loading is compile-time rather than a runtime
+// dlopen — an outright win on a pod that must remain buildable without
+// cgo (recall ships as a static binary and gcc-free CI is a soft goal).
+//
+// A quick spike ruled out the mattn/go-sqlite3 (+cgo sqlite-vec) combo —
+// it works but drags cgo, and it introduced no capability we needed.
+// modernc.org/sqlite has no upstream sqlite-vec binding and would require
+// a bespoke extension registration path, so it was skipped.
+//
+// # Version pinning
+//
+// ncruces exports the host-side WASM ABI; sqlite-vec ships a WASM binary
+// built against a specific host revision. Mismatched versions fail loudly
+// at Open with "signature mismatch" or "feature disabled" errors — the
+// pinned pair below (ncruces v0.20.0 + sqlite-vec-go-bindings v0.1.6)
+// was validated together; do not bump one without the other.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	// The blank import registers a database/sql driver named "sqlite3"
+	// and provides the WASM host wired to wazero.
+	_ "github.com/ncruces/go-sqlite3/driver"
+
+	// The blank import wires the sqlite-vec-enabled WASM binary into the
+	// ncruces host by setting sqlite3.Binary at init time. It MUST appear
+	// before the driver is used.
+	_ "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+
+	"github.com/gabemahoney/recall/internal/config"
+)
+
+// BusyTimeout is the SQLite `busy_timeout` applied to every connection.
+// SR-1.1 requires that writers wait on the write lock rather than fail
+// immediately when another writer holds it. Five seconds is generous for
+// interactive CLI use while still surfacing genuine deadlock quickly.
+const BusyTimeout = 5 * time.Second
+
+// DriverName is the database/sql driver name registered by the ncruces
+// import above.
+const DriverName = "sqlite3"
+
+// Store is the opened database handle plus its resolved DB path. The
+// concrete *sql.DB is safe for concurrent use; higher layers get their
+// serialization from SQLite's write lock plus BusyTimeout.
+type Store struct {
+	db     *sql.DB
+	dbPath string
+}
+
+// DB returns the underlying *sql.DB. Exposed so migrations and typed
+// helpers in this package can share one handle; not intended for use
+// outside internal/store.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// Path returns the SQLite file path this Store was opened against.
+func (s *Store) Path() string { return s.dbPath }
+
+// Close closes the underlying database handle.
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Open opens (creating if necessary) the recall database inside the given
+// resolved state directory. The DB path is derived through
+// config.DBPath — the single canonical path resolver (Task 1 contract).
+//
+// The connection is configured for the SR-1.1 concurrency model: WAL
+// journal so readers never block on writers, foreign keys on, and a
+// process-wide busy timeout so competing writers queue instead of erroring.
+// Then we verify that sqlite-vec loaded (vec_version()) and that FTS5 is
+// compiled in — either failure returns a loud operator-facing error so a
+// deploy misconfiguration cannot silently degrade recall to a plain SQL
+// store. Finally the migration runner brings the schema up to date.
+func Open(stateDir string) (*Store, error) {
+	if stateDir == "" {
+		return nil, errors.New("store.Open: empty state directory")
+	}
+	dbPath := config.DBPath(stateDir)
+
+	// PRAGMAs applied via the driver's _pragma DSN parameter run on every
+	// new connection in the pool, which matters because SQLite PRAGMA
+	// settings are per-connection (except journal_mode, which is
+	// persistent once switched on the WAL journal file).
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Set("_txlock", "immediate")
+	dsn := "file:" + dbPath + "?" + q.Encode()
+
+	db, err := sql.Open(DriverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store.Open: open %q: %w", dbPath, err)
+	}
+
+	if err := verifyExtensions(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := verifyWAL(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := Migrate(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store.Open: migrate: %w", err)
+	}
+
+	return &Store{db: db, dbPath: dbPath}, nil
+}
+
+// verifyExtensions probes for the two SQLite capabilities recall depends
+// on. Failing here is intentional: a build without sqlite-vec or FTS5
+// cannot serve recall's core queries, so the operator needs a clear error
+// at start-up rather than a mysterious runtime failure on first query.
+func verifyExtensions(db *sql.DB) error {
+	// The probes are local, single-statement, and only run at Open. A
+	// generous bound guards against a hung driver without penalising the
+	// wazero WASM host under `go test -race`, which routinely blows past
+	// a tight 5s ceiling on the first cold call.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var vecVersion string
+	if err := db.QueryRowContext(ctx, "SELECT vec_version()").Scan(&vecVersion); err != nil {
+		return fmt.Errorf("store.Open: sqlite-vec unavailable (vec_version() failed: %w). The bundled SQLite build must include sqlite-vec; see internal/store/store.go for driver requirements", err)
+	}
+
+	// A throwaway FTS5 table is the cheapest end-to-end probe: the FTS5
+	// module is only registered when SQLite was built with -DSQLITE_ENABLE_FTS5.
+	if _, err := db.ExecContext(ctx, "CREATE VIRTUAL TABLE temp._recall_fts_probe USING fts5(x)"); err != nil {
+		return fmt.Errorf("store.Open: FTS5 unavailable (%w). The bundled SQLite build must include -DSQLITE_ENABLE_FTS5", err)
+	}
+	if _, err := db.ExecContext(ctx, "DROP TABLE temp._recall_fts_probe"); err != nil {
+		return fmt.Errorf("store.Open: FTS5 probe cleanup: %w", err)
+	}
+	return nil
+}
+
+// verifyWAL confirms that journal_mode actually landed on WAL. If a
+// prior open left a non-WAL file behind we want to know at start-up.
+func verifyWAL(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return fmt.Errorf("store.Open: read journal_mode: %w", err)
+	}
+	if mode != "wal" {
+		return fmt.Errorf("store.Open: journal_mode is %q, expected \"wal\"", mode)
+	}
+	return nil
+}
