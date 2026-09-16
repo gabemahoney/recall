@@ -1,0 +1,331 @@
+package core
+
+// Annotate operation (SR-6 + SR-7.1). This file is THE single core
+// implementation of annotate; the CLI binds it today and E10's
+// recall_annotate / POST /v1/annotate bindings map onto the same
+// entry point, sharing the reference union, validation errors, and
+// result type.
+//
+// # Discipline
+//
+//   - Annotate touches the store only, through Store.AttachAnnotations.
+//     It does NOT enqueue pending work, does NOT invoke the embedder,
+//     and does NOT touch canonical items / FTS / vec0 rows. Annotation
+//     changes filterability only — the canonical row, FTS content, and
+//     embedding rows are byte-for-byte unchanged after Annotate returns.
+//   - Synchronous-visibility contract: the write is a plain SQLite
+//     transaction that commits before Annotate returns; a query
+//     filtering on the new tag/entry — issued immediately after, in the
+//     same process or a separate one — sees the annotation. There is
+//     no drain, no worker, no wait.
+//   - Concurrency: multiple concurrent callers ride E1's WAL +
+//     busy_timeout serialization; the idempotent set semantics on
+//     Store.AttachAnnotations make races benign — a duplicate second
+//     writer converges on the same row set. No new locking.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// ItemRefKind discriminates the two ways an item can be named on the
+// annotate boundary. Shaped as a small enum so E10's structured
+// bindings (MCP tool arg, REST payload) map onto it directly without a
+// second translation layer.
+type ItemRefKind string
+
+const (
+	// ItemRefInternalID names an item by its stable internal integer
+	// ID (SR-1.2).
+	ItemRefInternalID ItemRefKind = "internal_id"
+	// ItemRefExternalID names an item by (source, external_id), the
+	// upstream-system natural key. Both fields are required.
+	ItemRefExternalID ItemRefKind = "external_id"
+)
+
+// ItemRef is the union type for the annotate boundary: either an
+// internal ID or a (source, external ID) pair. Callers set Kind to
+// pick the discriminator. Constructors below enforce the shape so
+// downstream code can trust Kind matches the populated fields.
+type ItemRef struct {
+	Kind       ItemRefKind
+	ID         int64  // populated when Kind == ItemRefInternalID
+	Source     string // populated when Kind == ItemRefExternalID
+	ExternalID string // populated when Kind == ItemRefExternalID
+}
+
+// ItemRefByID builds an internal-ID reference.
+func ItemRefByID(id int64) ItemRef {
+	return ItemRef{Kind: ItemRefInternalID, ID: id}
+}
+
+// ItemRefByExternal builds a (source, external ID) reference.
+func ItemRefByExternal(source, externalID string) ItemRef {
+	return ItemRef{Kind: ItemRefExternalID, Source: source, ExternalID: externalID}
+}
+
+// AnnotateEntry is one key/value pair to attach as a kv-kind
+// annotation. Value may be the empty string — a legitimate
+// key-exists marker per SR-1.6; E10 inherits this shape verbatim.
+type AnnotateEntry struct {
+	Key   string
+	Value string
+}
+
+// AnnotateRequest is the full input shape for the operation. Zero tags
+// AND zero entries together is a validation error — a no-op annotate
+// is almost certainly a caller mistake and the error names the
+// requirement explicitly.
+type AnnotateRequest struct {
+	Ref     ItemRef
+	Tags    []string
+	Entries []AnnotateEntry
+}
+
+// AnnotateResult summarises what landed. NewTags/NewEntries carry the
+// inputs that inserted a new row; ExistingTags/ExistingEntries carry
+// the inputs that were idempotent no-ops (already-present rows). E10
+// serialises this result type verbatim, so field additions must be
+// backward-compatible.
+type AnnotateResult struct {
+	// ItemID is the resolved internal ID of the annotated item.
+	ItemID int64
+
+	// NewTags lists the input tags that landed as new rows.
+	NewTags []string
+	// ExistingTags lists the input tags that were idempotent no-ops.
+	ExistingTags []string
+
+	// NewEntries lists the input entries that landed as new rows.
+	NewEntries []AnnotateEntry
+	// ExistingEntries lists the input entries that were idempotent
+	// no-ops (an exact (key,value) row already existed).
+	ExistingEntries []AnnotateEntry
+}
+
+// ErrEmptyAnnotate is the sentinel wrapped by EmptyAnnotateError. It
+// exists so bindings that only need to know "the caller supplied no
+// annotations" can errors.Is-check without pulling in the concrete
+// type.
+var ErrEmptyAnnotate = errors.New("core.Annotate: no tags or entries")
+
+// EmptyAnnotateError is returned when a request carries zero tags AND
+// zero entries. The message names the CLI flag pair so users see the
+// same wording regardless of which surface they hit.
+type EmptyAnnotateError struct{}
+
+func (e *EmptyAnnotateError) Error() string {
+	return "core.Annotate: at least one --tag or --set is required"
+}
+
+func (e *EmptyAnnotateError) Unwrap() error { return ErrEmptyAnnotate }
+
+// ErrInvalidAnnotationInput is the sentinel wrapped by
+// InvalidAnnotationInputError.
+var ErrInvalidAnnotationInput = errors.New("core.Annotate: invalid annotation input")
+
+// InvalidAnnotationInputError names the specific input (an empty /
+// whitespace-only tag, or an empty key) that failed validation. Value
+// carries the offending literal when relevant so error messages can
+// echo it back to the user.
+type InvalidAnnotationInputError struct {
+	// Field is either "tag" or "key" — the input kind that failed.
+	Field string
+	// Index is the offset into the input slice, so callers can point
+	// the user at the specific bad input in a batch.
+	Index int
+	// Reason is a short human-readable explanation.
+	Reason string
+}
+
+func (e *InvalidAnnotationInputError) Error() string {
+	return fmt.Sprintf("core.Annotate: invalid %s at index %d: %s", e.Field, e.Index, e.Reason)
+}
+
+func (e *InvalidAnnotationInputError) Unwrap() error { return ErrInvalidAnnotationInput }
+
+// ErrItemNotFound is the shared sentinel both not-found variants wrap.
+// Callers that don't care which reference form was used can
+// errors.Is-check against this one value.
+var ErrItemNotFound = errors.New("core.Annotate: item not found")
+
+// ItemNotFoundByIDError is returned when the ItemRef named an internal
+// ID and no such item exists.
+type ItemNotFoundByIDError struct {
+	ID int64
+}
+
+func (e *ItemNotFoundByIDError) Error() string {
+	return fmt.Sprintf("core.Annotate: item not found by internal id %d", e.ID)
+}
+
+func (e *ItemNotFoundByIDError) Unwrap() error { return ErrItemNotFound }
+
+// ItemNotFoundByExternalIDError is returned when the ItemRef named a
+// (source, external ID) pair and no such item exists.
+type ItemNotFoundByExternalIDError struct {
+	Source     string
+	ExternalID string
+}
+
+func (e *ItemNotFoundByExternalIDError) Error() string {
+	return fmt.Sprintf("core.Annotate: item not found by external id %s/%s", e.Source, e.ExternalID)
+}
+
+func (e *ItemNotFoundByExternalIDError) Unwrap() error { return ErrItemNotFound }
+
+// ErrInvalidItemRef is returned when the reference union is malformed
+// (unknown Kind, missing fields for the declared Kind).
+var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
+
+// Annotate attaches the requested tags and entries to the referenced
+// item and returns a summary of what landed vs. what was an idempotent
+// no-op. The write is one transaction (see Store.AttachAnnotations)
+// and commits before Annotate returns — a query filtering on any of
+// the new tags/entries issued after Annotate returns will see them
+// (synchronous-visibility contract).
+//
+// Validation errors do not touch the store: on the first invalid input
+// nothing is written and the operation returns a typed error naming
+// which input failed.
+func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest) (AnnotateResult, error) {
+	// 1) Zero-payload rejection — the ticket names this explicitly so
+	//    a caller who forgot both flags gets an unambiguous message.
+	if len(req.Tags) == 0 && len(req.Entries) == 0 {
+		return AnnotateResult{}, &EmptyAnnotateError{}
+	}
+
+	// 2) Per-input validation. Empty/whitespace tag rejected; empty
+	//    key rejected; empty VALUE explicitly allowed (key-exists
+	//    marker, SR-1.6 caller pattern).
+	for i, t := range req.Tags {
+		if strings.TrimSpace(t) == "" {
+			return AnnotateResult{}, &InvalidAnnotationInputError{
+				Field:  "tag",
+				Index:  i,
+				Reason: "empty or whitespace-only",
+			}
+		}
+	}
+	for i, e := range req.Entries {
+		if e.Key == "" {
+			return AnnotateResult{}, &InvalidAnnotationInputError{
+				Field:  "key",
+				Index:  i,
+				Reason: "empty",
+			}
+		}
+	}
+
+	// 3) Resolve the item reference. Distinct typed not-found errors
+	//    name which reference form was used; callers can switch on
+	//    either the concrete type or the shared ErrItemNotFound.
+	itemID, err := resolveItemRef(ctx, s, req.Ref)
+	if err != nil {
+		return AnnotateResult{}, err
+	}
+
+	// 4) One transaction to the store. Idempotency handled there.
+	entries := make([]store.AnnotationEntry, len(req.Entries))
+	for i, e := range req.Entries {
+		entries[i] = store.AnnotationEntry{Key: e.Key, Value: e.Value}
+	}
+	attached, err := s.AttachAnnotations(ctx, itemID, req.Tags, entries)
+	if err != nil {
+		// A missing item was already ruled out in step 3; anything
+		// coming out of the store here is an infrastructure fault.
+		return AnnotateResult{}, fmt.Errorf("core.Annotate: attach: %w", err)
+	}
+
+	// 5) Bucket the per-input outcomes into new vs. existing so
+	//    downstream surfaces can render "attached X, already had Y"
+	//    without re-inspecting outcome slices.
+	out := AnnotateResult{ItemID: itemID}
+	for i, o := range attached.TagOutcomes {
+		if o.Existed {
+			out.ExistingTags = append(out.ExistingTags, req.Tags[i])
+		} else {
+			out.NewTags = append(out.NewTags, req.Tags[i])
+		}
+	}
+	for i, o := range attached.EntryOutcomes {
+		if o.Existed {
+			out.ExistingEntries = append(out.ExistingEntries, req.Entries[i])
+		} else {
+			out.NewEntries = append(out.NewEntries, req.Entries[i])
+		}
+	}
+	return out, nil
+}
+
+// AnnotateStateDir opens the store for stateDir, runs Annotate, and
+// closes. Symmetric with QueryStateDir so cmd/recall never imports
+// internal/store directly (SR-7.1).
+func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest) (AnnotateResult, error) {
+	s, err := store.Open(stateDir)
+	if err != nil {
+		return AnnotateResult{}, err
+	}
+	defer func() { _ = s.Close() }()
+	return Annotate(ctx, s, req)
+}
+
+// resolveItemRef turns an ItemRef into an internal item ID. Malformed
+// references return ErrInvalidItemRef; a well-formed reference to a
+// missing item returns the reference-form-specific typed not-found
+// error.
+func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef) (int64, error) {
+	switch ref.Kind {
+	case ItemRefInternalID:
+		if ref.ID <= 0 {
+			return 0, fmt.Errorf("%w: internal_id must be > 0", ErrInvalidItemRef)
+		}
+		// Probe existence by asking for the item's annotations page;
+		// the store's LookupItemByExternalID has no by-ID sibling and
+		// AttachAnnotations already enforces FK — but we want the
+		// typed not-found before the write starts, so use a bounded
+		// ListItems and check membership.
+		//
+		// Cheapest correct probe: rely on Store.AttachAnnotations'
+		// pre-flight FK backstop by making a zero-payload attach —
+		// no, that would violate the zero-payload rejection above.
+		// So issue a direct existence check via the store's public
+		// filter API: ListItems with a limit of enough rows and a
+		// tight scope is wrong here. Simplest is a targeted lookup;
+		// add one on the store if missing.
+		//
+		// A dedicated existence probe on the store keeps this path
+		// read-only and returns a typed not-found before any write
+		// starts (the FK backstop inside AttachAnnotations would also
+		// catch a bad ID, but with a driver-level constraint error
+		// rather than the user-facing typed error above).
+		exists, err := s.ItemExistsByID(ctx, ref.ID)
+		if err != nil {
+			return 0, fmt.Errorf("core.Annotate: probe item by id: %w", err)
+		}
+		if !exists {
+			return 0, &ItemNotFoundByIDError{ID: ref.ID}
+		}
+		return ref.ID, nil
+
+	case ItemRefExternalID:
+		if ref.Source == "" || ref.ExternalID == "" {
+			return 0, fmt.Errorf("%w: external_id requires both source and external_id", ErrInvalidItemRef)
+		}
+		it, err := s.LookupItemByExternalID(ctx, ref.Source, ref.ExternalID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return 0, &ItemNotFoundByExternalIDError{Source: ref.Source, ExternalID: ref.ExternalID}
+			}
+			return 0, fmt.Errorf("core.Annotate: lookup by external id: %w", err)
+		}
+		return it.ID, nil
+
+	default:
+		return 0, fmt.Errorf("%w: unknown kind %q", ErrInvalidItemRef, string(ref.Kind))
+	}
+}

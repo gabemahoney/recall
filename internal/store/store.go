@@ -64,6 +64,37 @@ const DriverName = "sqlite3"
 type Store struct {
 	db     *sql.DB
 	dbPath string
+
+	// clock is the optional injectable time source for write paths that
+	// stamp rows (annotations attached-at today; SR-9's broader
+	// clock-of-record contract can extend here without churn). Nil means
+	// use time.Now UTC. See SetClock and Store.now.
+	clock Clock
+}
+
+// Clock is the time source used by write paths that need attached-at,
+// enqueued-at, and similar timestamps. Injecting a Clock is the minimal
+// convention established here — E1–E3 did not need one (see
+// internal/store/pending.go, which reaches for time.Now directly); the
+// annotation write path is the first surface that must be deterministic
+// under test. Broader adoption (routing every timestamp through this
+// clock) is deferred until a caller needs it.
+type Clock func() time.Time
+
+// SetClock installs a deterministic time source on this Store. Passing
+// nil restores the default (time.Now UTC). Callers must not swap clocks
+// concurrently with an in-flight write.
+func (s *Store) SetClock(c Clock) { s.clock = c }
+
+// now returns the current time via the injected Clock (UTC-normalised)
+// or time.Now UTC when no clock has been installed. Kept on *Store so
+// the write API stays clock-injection-aware without every method having
+// to accept a clock argument.
+func (s *Store) now() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // DB returns the underlying *sql.DB. Exposed so migrations and typed

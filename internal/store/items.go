@@ -82,6 +82,22 @@ func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...Pen
 	return it, nil
 }
 
+// ItemExistsByID reports whether an item row exists for the given
+// internal ID. Used by callers (core.Annotate) that need a typed
+// not-found before starting a write path; a plain row-count probe
+// keeps the check cheap and read-only.
+func (s *Store) ItemExistsByID(ctx context.Context, id int64) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM items WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store.ItemExistsByID: %w", err)
+	}
+	return true, nil
+}
+
 // LookupItemByExternalID returns the canonical item identified by
 // (source, external ID) or ErrNotFound. Annotations are not populated —
 // use ListItems with WithAnnotations when the caller needs them.

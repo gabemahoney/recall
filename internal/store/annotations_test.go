@@ -1,5 +1,14 @@
 package store
 
+// These tests seed the annotations table with raw INSERTs to exercise
+// the FK linkage, the CHECK on kind, and the ON DELETE CASCADE from the
+// items table — the schema-level guarantees E1 landed. The production
+// write path (SR-1.6 accumulation + idempotency semantics) lives on
+// Store.AttachAnnotations in annotations.go; behavioural tests for that
+// API belong with the core Annotate operation. Keep these as-is so a
+// regression in the raw-schema plumbing surfaces without depending on
+// the higher-level write path.
+
 import (
 	"context"
 	"testing"

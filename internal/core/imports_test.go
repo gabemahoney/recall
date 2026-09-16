@@ -42,11 +42,19 @@ var forbiddenImportsCore = []struct {
 }{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/worker",
-		Reason: "SR-9: queries must be independent of the embed worker's health/state; no worker package coupling in the query path",
+		Reason: "SR-9: queries must be independent of the embed worker's health/state; no worker package coupling in the query path. Also guards SR-6 (annotate): the annotate path must not touch the pending-work queue / worker.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/testingester",
 		Reason: "SR-9: testingester is a test-only ingester and must not leak into production sources",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/embed/tei",
+		Reason: "SR-6/SR-9: annotate must not touch the embedder; the TEI backend belongs behind cmd/ wiring, not in the core query/annotate package",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/embed/fake",
+		Reason: "SR-6/SR-9: the deterministic fake embedder is a test-only backend and must not leak into production sources",
 	},
 }
 
