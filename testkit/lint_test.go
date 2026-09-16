@@ -1,0 +1,263 @@
+package testkit
+
+// Tests: SR-10.1 no-literals-outside-testkit meta-lint (t3.o7w.ad.xg.v3).
+//
+// SR-10.1 says no test file outside `package testkit` may embed a
+// corpus channel name, author, external ID, or distinctive text
+// fragment as a literal. Written as prose, that rule silently rots
+// the moment someone types "corp-..." to save a keystroke. This test
+// enforces it mechanically:
+//
+//   - Walk every _test.go file in the module (module root discovered
+//     by scanning up from runtime.Caller for go.mod — no absolute
+//     paths).
+//   - Skip files under this package's own directory: testkit self-tests
+//     are the ONE place corpus literals are permitted.
+//   - Build a deny-set from the exported testkit constants
+//     (AllItemExternalIDs, AllChannels, AllAuthors) plus distinctive
+//     text fragments extracted from the LOADED corpus events
+//     themselves — no second hand-maintained list.
+//   - Scan each candidate file line-by-line for any deny-set substring
+//     and fail with file:line and the offending literal.
+//
+// Non-corpus content (flag names, arbitrary error substrings) is not
+// on the deny-set, so ordinary tests are unaffected.
+
+import (
+	"bufio"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// textFragmentPrefixLen is the number of leading runes taken from
+// each corpus item's Text to seed the "distinctive fragment" side of
+// the deny-set. Long enough that natural prose is unlikely to collide
+// (a false positive would force a test author to rewrite unrelated
+// text), short enough that a paraphrase-then-edit of a corpus quote
+// still trips the check.
+const textFragmentPrefixLen = 40
+
+// TestSR10_1_NoCorpusLiteralsOutsideTestkit is the enforcement point.
+// If it fails: replace the offending literal in the named test file
+// with the corresponding testkit constant (or route through
+// Handle.Item / Handle.Items).
+func TestSR10_1_NoCorpusLiteralsOutsideTestkit(t *testing.T) {
+	root := moduleRoot(t)
+	testkitDir := filepath.Join(root, "testkit")
+
+	deny := buildDenySet(t)
+	if len(deny) == 0 {
+		t.Fatalf("deny-set empty — nothing to enforce (build bug)")
+	}
+
+	var offenses []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			// Skip well-known noise dirs — .git, node_modules,
+			// vendor'd trees — and this package itself.
+			name := d.Name()
+			if name == ".git" || name == "node_modules" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			if path == testkitDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		fileOffenses, err := scanFile(path, deny)
+		if err != nil {
+			return err
+		}
+		if len(fileOffenses) > 0 {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				rel = path
+			}
+			for _, o := range fileOffenses {
+				offenses = append(offenses,
+					rel+":"+itoa(o.Line)+": literal "+quoteShort(o.Literal))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	if len(offenses) > 0 {
+		sort.Strings(offenses)
+		t.Fatalf("SR-10.1 violation: %d corpus literal(s) found outside package testkit\n  %s\n"+
+			"Fix: replace each literal with a testkit constant (see testkit/constants.go).",
+			len(offenses), strings.Join(offenses, "\n  "))
+	}
+}
+
+// moduleRoot locates the repo root by walking up from the current
+// file (found via runtime.Caller) until a go.mod is found. Uses
+// runtime.Caller rather than an absolute path so the test works from
+// any checkout location and any working directory.
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	_, self, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatalf("runtime.Caller: could not locate this file")
+	}
+	dir := filepath.Dir(self)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("walked past filesystem root without finding go.mod (started from %s)", filepath.Dir(self))
+		}
+		dir = parent
+	}
+}
+
+// buildDenySet assembles the substrings the linter will search for.
+// The deny-set is derived from testkit's own constants + the loaded
+// corpus's text — so the moment a corpus row changes, the deny-set
+// updates and no hand-maintained list can drift out of sync.
+func buildDenySet(t *testing.T) []string {
+	t.Helper()
+	set := map[string]struct{}{}
+
+	for _, id := range AllItemExternalIDs {
+		set[id] = struct{}{}
+	}
+	for _, ch := range AllChannels {
+		set[ch] = struct{}{}
+	}
+	for _, a := range AllAuthors {
+		set[a] = struct{}{}
+	}
+
+	// Text fragments are pulled from a LOADED corpus (not a
+	// separately-authored list). Load fatals via t on parse errors,
+	// so a broken corpus surfaces here instead of as a weird
+	// deny-set gap. Load registers cleanup with t so the store is
+	// closed when this test returns.
+	h := Load(t)
+	for _, it := range h.Items {
+		frag := firstRunes(it.Text, textFragmentPrefixLen)
+		frag = strings.TrimSpace(frag)
+		if frag == "" {
+			continue
+		}
+		set[frag] = struct{}{}
+	}
+
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	// Longest-first so a scan that reports the first match reports
+	// the most specific offending literal — a lint hit on a full
+	// external ID is more useful than a hit on a single-word author.
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	return out
+}
+
+// firstRunes returns the first n runes of s (or all of s if shorter).
+// Rune-aware so a multi-byte character at the boundary can't produce
+// an invalid UTF-8 fragment.
+func firstRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos]
+		}
+		i++
+	}
+	return s
+}
+
+// offense pins a lint hit to file:line:literal so the failure message
+// can point the reader at the exact source position.
+type offense struct {
+	Line    int
+	Literal string
+}
+
+// scanFile reads path and returns every line where any deny-set
+// substring appears. Line-based (not go/parser AST) because the rule
+// is "no corpus text anywhere in the source" — a corpus ID sitting in
+// a comment is still SR-10.1 rot and should trip. The substring
+// check is case-sensitive because all deny-set entries are lowercase
+// slack-style handles and IDs.
+func scanFile(path string, deny []string) ([]offense, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var hits []offense
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := sc.Text()
+		for _, needle := range deny {
+			if strings.Contains(line, needle) {
+				hits = append(hits, offense{Line: lineNo, Literal: needle})
+				// First hit per line is enough; keep scanning
+				// other lines but not other needles on THIS
+				// line so the failure output stays compact.
+				break
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
+// itoa is a stdlib-free int→string so scanFile stays dependency-free
+// on the hot path; strconv is fine, this is just fewer imports.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+// quoteShort truncates a literal for the failure message so a
+// full-text fragment doesn't blow up the terminal output.
+func quoteShort(s string) string {
+	const max = 60
+	if len(s) <= max {
+		return `"` + s + `"`
+	}
+	return `"` + s[:max] + `..."`
+}

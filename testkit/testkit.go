@@ -1,0 +1,326 @@
+package testkit
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"fmt"
+	"io/fs"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/testingester"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// corpusFS embeds every *.jsonl file under testdata/corpus/ into the
+// package binary. Chosen over runtime.Caller-based lookup because
+// //go:embed resolves at compile time and needs no relative path from
+// the caller — Load works identically from any test in the module.
+//
+//go:embed testdata/corpus/*.jsonl
+var corpusFS embed.FS
+
+// corpusDir is the embed sub-path where corpus files live. The one
+// place path knowledge lives; a future move touches this line only.
+const corpusDir = "testdata/corpus"
+
+// loadIngestTimeout bounds ingest of the seed corpus. Generous because
+// the WASM SQLite host's first Open can be slow under -race; still
+// tight enough to catch a wedged sink.
+const loadIngestTimeout = 60 * time.Second
+
+// Options controls Load. The zero value is valid and loads the full
+// corpus into a fresh testing.TB.TempDir().
+//
+// Fields are additive: expanding the shape here is safe; renaming or
+// removing is not, because later Epics (SR-10.2 harness factory) will
+// grow around this struct.
+type Options struct {
+	// StateDir, when non-empty, overrides the auto-generated temp dir.
+	// Callers use this to pin a stable DB path across a suite; leave
+	// empty (the default) to get testing.TB.TempDir cleanup semantics.
+	StateDir string
+
+	// Channels, when non-nil, filters the corpus to the named channels.
+	// nil (the default) loads every channel. Drift enforcement then
+	// runs on the filtered subset — a constant belonging to an omitted
+	// channel is skipped rather than treated as missing.
+	Channels []string
+}
+
+// Handle is what Load returns: an open store, the core sink that fed
+// it, and a lookup table from external ID to the fully-populated
+// coretype.Item. Every key in Items corresponds to an Item* constant
+// (subject to any Channels filter).
+type Handle struct {
+	// Store is the opened *store.Store. Test code queries it directly
+	// via ListItems / LookupItemByExternalID; browse-level helpers
+	// land in a later Epic.
+	Store *store.Store
+
+	// Sink is the core-side dispatch used to ingest the corpus. Exposed
+	// so tests that want to append additional events (rare — the corpus
+	// should cover most cases) can reuse it.
+	Sink *core.IngestSink
+
+	// StateDir is the resolved SQLite state directory. Useful for
+	// assertions that inspect the underlying file layout.
+	StateDir string
+
+	// Items is external-ID → item. Populated by Load from a fresh
+	// store lookup after ingest, so every field (ID assigned by the
+	// store, timestamps re-round-tripped through SQLite) reflects the
+	// state test code will observe when it queries the store directly.
+	Items map[string]coretype.Item
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Item returns the loaded item for the given external ID or panics if
+// there is no such item. Since IDs are compile-time constants the
+// panic can only mean a lookup was made with a non-corpus ID, which
+// is a programming error.
+func (h *Handle) Item(externalID string) coretype.Item {
+	it, ok := h.Items[externalID]
+	if !ok {
+		panic(fmt.Sprintf("testkit: no corpus item with external ID %q", externalID))
+	}
+	return it
+}
+
+// Close closes the store. Load already registers this with
+// testing.TB.Cleanup, so ordinary callers do not need to call it.
+// Idempotent.
+func (h *Handle) Close() error {
+	h.closeOnce.Do(func() {
+		if h.Store != nil {
+			h.closeErr = h.Store.Close()
+		}
+	})
+	return h.closeErr
+}
+
+// Load parses the embedded corpus, opens a fresh store at a per-call
+// temp state directory, ingests the corpus through core.IngestSink,
+// verifies constants match the corpus in both directions, and returns
+// a ready-to-query Handle.
+//
+// Load fatals via tb on ANY error — a broken corpus or drifted
+// constants must not silently produce partial state. Cleanup of both
+// the store handle and the temp dir is wired into tb.Cleanup, so
+// parallel subtests get isolated databases automatically.
+func Load(tb testing.TB, opts ...Options) *Handle {
+	tb.Helper()
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	events, seenChannels, seenIDs, err := loadCorpus(opt.Channels)
+	if err != nil {
+		tb.Fatalf("testkit.Load: parse corpus: %v", err)
+	}
+	if err := verifyChannels(seenChannels, opt.Channels); err != nil {
+		tb.Fatalf("testkit.Load: %v", err)
+	}
+	if err := verifyItemIDs(seenIDs, opt.Channels); err != nil {
+		tb.Fatalf("testkit.Load: %v", err)
+	}
+
+	stateDir := opt.StateDir
+	if stateDir == "" {
+		stateDir = tb.TempDir()
+	}
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.Load: open store at %q: %v", stateDir, err)
+	}
+	tb.Cleanup(func() { _ = s.Close() })
+
+	sink := core.NewIngestSink(s)
+	ig := testingester.New(events)
+	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
+	defer cancel()
+	if err := ig.Run(ctx, sink); err != nil {
+		tb.Fatalf("testkit.Load: run ingester: %v", err)
+	}
+
+	items := make(map[string]coretype.Item, len(seenIDs))
+	for id := range seenIDs {
+		it, err := s.LookupItemByExternalID(ctx, SourceSlackfake, id)
+		if err != nil {
+			tb.Fatalf("testkit.Load: lookup %q after ingest: %v", id, err)
+		}
+		items[id] = it
+	}
+
+	return &Handle{
+		Store:    s,
+		Sink:     sink,
+		StateDir: stateDir,
+		Items:    items,
+	}
+}
+
+// loadCorpus reads every embedded corpus file (or the subset selected
+// by filter) and returns the merged event slice plus the sets of
+// channels and external IDs seen. Files are consumed in filename order
+// so ingest is deterministic across runs.
+func loadCorpus(filter []string) (events []ingest.Event, seenChannels, seenIDs map[string]struct{}, err error) {
+	return loadCorpusFromFS(corpusFS, corpusDir, filter)
+}
+
+// loadCorpusFromFS is the fs.FS-parameterized core of loadCorpus. It
+// exists as an unexported seam so package-internal tests can drive the
+// loader over synthetic bad JSONL via fstest.MapFS without mutating
+// the embedded corpus. Error wrapping is stable ("parse %s: %w",
+// "read %s: %w") so callers can assert filename appearance.
+func loadCorpusFromFS(fsys fs.FS, dir string, filter []string) (events []ingest.Event, seenChannels, seenIDs map[string]struct{}, err error) {
+	seenChannels = map[string]struct{}{}
+	seenIDs = map[string]struct{}{}
+
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read corpus dir: %w", err)
+	}
+
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+
+	filterSet := map[string]struct{}{}
+	for _, c := range filter {
+		filterSet[c] = struct{}{}
+	}
+
+	for _, name := range names {
+		channel := strings.TrimSuffix(name, ".jsonl")
+		if len(filterSet) > 0 {
+			if _, ok := filterSet[channel]; !ok {
+				continue
+			}
+		}
+		data, err := fs.ReadFile(fsys, path.Join(dir, name))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("read %s: %w", name, err)
+		}
+		evs, err := testingester.ReadJSONL(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("parse %s: %w", name, err)
+		}
+		for _, ev := range evs {
+			if ev.Kind != ingest.KindNewItem || ev.NewItem == nil {
+				continue
+			}
+			if ev.NewItem.Scope != channel {
+				return nil, nil, nil, fmt.Errorf("%s: item %q has scope %q, expected %q (filename must match scope)",
+					name, ev.NewItem.ExternalID, ev.NewItem.Scope, channel)
+			}
+			if ev.NewItem.Source != SourceSlackfake {
+				return nil, nil, nil, fmt.Errorf("%s: item %q has source %q, expected %q",
+					name, ev.NewItem.ExternalID, ev.NewItem.Source, SourceSlackfake)
+			}
+			seenChannels[channel] = struct{}{}
+			if _, dup := seenIDs[ev.NewItem.ExternalID]; dup {
+				return nil, nil, nil, fmt.Errorf("%s: duplicate external ID %q", name, ev.NewItem.ExternalID)
+			}
+			seenIDs[ev.NewItem.ExternalID] = struct{}{}
+		}
+		events = append(events, evs...)
+	}
+	return events, seenChannels, seenIDs, nil
+}
+
+// verifyChannels enforces bidirectional drift between AllChannels (or
+// the caller's filter) and the set of channels seen in the corpus.
+func verifyChannels(seen map[string]struct{}, filter []string) error {
+	expected := AllChannels
+	if len(filter) > 0 {
+		expected = filter
+	}
+	expectedSet := map[string]struct{}{}
+	for _, c := range expected {
+		expectedSet[c] = struct{}{}
+	}
+	for _, c := range expected {
+		if _, ok := seen[c]; !ok {
+			return fmt.Errorf("channel constant %q has no corpus file", c)
+		}
+	}
+	for c := range seen {
+		if _, ok := expectedSet[c]; !ok {
+			return fmt.Errorf("corpus file %q.jsonl has no channel constant", c)
+		}
+	}
+	return nil
+}
+
+// verifyItemIDs enforces bidirectional drift between AllItemExternalIDs
+// (or the caller-filtered subset) and the set of external IDs seen in
+// the corpus.
+func verifyItemIDs(seen map[string]struct{}, filter []string) error {
+	var expected []string
+	if len(filter) == 0 {
+		expected = AllItemExternalIDs
+	} else {
+		keep := map[string]struct{}{}
+		for _, c := range filter {
+			keep[c] = struct{}{}
+		}
+		expected = itemIDsForChannels(keep)
+	}
+	expectedSet := map[string]struct{}{}
+	for _, id := range expected {
+		expectedSet[id] = struct{}{}
+	}
+	for _, id := range expected {
+		if _, ok := seen[id]; !ok {
+			return fmt.Errorf("item constant %q has no corpus row", id)
+		}
+	}
+	for id := range seen {
+		if _, ok := expectedSet[id]; !ok {
+			return fmt.Errorf("corpus row %q has no item constant", id)
+		}
+	}
+	return nil
+}
+
+// itemIDsForChannels returns the constants whose ID prefix maps to
+// one of the named channels. Prefix routing is safe because the
+// prefix→channel mapping is exhaustive over AllItemExternalIDs (see
+// itemChannelPrefix in constants.go); a constant whose prefix isn't in
+// the table is a programmer error and is skipped rather than silently
+// paired with the wrong channel.
+func itemIDsForChannels(channels map[string]struct{}) []string {
+	var out []string
+	for _, id := range AllItemExternalIDs {
+		for _, m := range itemChannelPrefix {
+			if !strings.HasPrefix(id, m.Prefix) {
+				continue
+			}
+			if _, ok := channels[m.Channel]; ok {
+				out = append(out, id)
+			}
+			break
+		}
+	}
+	return out
+}
