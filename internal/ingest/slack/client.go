@@ -39,6 +39,8 @@ package slack
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
@@ -103,6 +105,27 @@ type SocketFactory func() (SocketConnection, error)
 type Client struct {
 	cfg     TokenConfig
 	factory SocketFactory
+
+	// api is the Web API handle backed by the validated bot token.
+	// Exposed via API() so dispatch code (conversations.info cache,
+	// auth.test workspace-URL probe) can share ONE slack.Client rather
+	// than each caller instantiating its own from cfg.BotToken. Nil is
+	// legal — a test that injects an Options.SocketFactory but no bot
+	// token would still construct a Client, and API() returns nil so a
+	// nil-safe caller (the cached channel resolver) can be tested
+	// without a Slack Web API dependency.
+	api *slack.Client
+
+	// workspaceOnce guards a one-shot auth.test probe used by
+	// WorkspaceURL to derive the base URL for permalink construction
+	// (D1). auth.test is idempotent; caching its result forever inside
+	// the process is the least-ceremony option — permalink correctness
+	// does not depend on picking up a workspace-URL change mid-run
+	// (Slack does not rename workspaces without operator intervention,
+	// and a restart is an acceptable moment to re-probe).
+	workspaceOnce sync.Once
+	workspaceURL  string
+	workspaceErr  error
 }
 
 // Options tunes NewClient. All fields are optional — the zero value
@@ -135,11 +158,49 @@ func NewClient(cfg TokenConfig, opts Options) (*Client, error) {
 	if err := validateTokens(cfg); err != nil {
 		return nil, err
 	}
+	// The bot-token Web API handle is always constructed from the
+	// validated credentials so dispatch code (conversations.info,
+	// auth.test) has one shared handle regardless of whether tests
+	// override SocketFactory. slack.New does no I/O.
+	var api *slack.Client
+	if cfg.BotToken != "" {
+		api = slack.New(cfg.BotToken, slack.OptionAppLevelToken(cfg.AppToken))
+	}
 	factory := opts.SocketFactory
 	if factory == nil {
-		factory = defaultSocketFactory(cfg)
+		factory = defaultSocketFactoryWith(api, cfg)
 	}
-	return &Client{cfg: cfg, factory: factory}, nil
+	return &Client{cfg: cfg, factory: factory, api: api}, nil
+}
+
+// API returns the bot-token-backed slack.Client the dispatch layer uses
+// for conversations.info / auth.test. May be nil if NewClient was
+// constructed without a bot token (a test path); callers must nil-check.
+func (c *Client) API() *slack.Client { return c.api }
+
+// WorkspaceURL returns the workspace base URL (e.g. "https://acme.slack.com")
+// as reported by Slack's auth.test API. Cached for the process lifetime
+// after the first successful probe; subsequent calls are lock-free once
+// the sync.Once has completed. A probe failure is cached too — the
+// permalinker treats an empty base URL as "skip permalink", and the
+// dispatch wiring logs the underlying error so an operator can see why
+// SourceRef values are missing.
+//
+// Callers pass a context so a ctx cancellation on serve shutdown does
+// not wedge inside auth.test; slack-go's AuthTestContext honours it.
+func (c *Client) WorkspaceURL(ctx context.Context) (string, error) {
+	if c.api == nil {
+		return "", fmt.Errorf("slack: WorkspaceURL: bot token not configured")
+	}
+	c.workspaceOnce.Do(func() {
+		resp, err := c.api.AuthTestContext(ctx)
+		if err != nil {
+			c.workspaceErr = fmt.Errorf("slack: auth.test: %w", err)
+			return
+		}
+		c.workspaceURL = resp.URL
+	})
+	return c.workspaceURL, c.workspaceErr
 }
 
 // TokenConfig returns the validated credential bundle. Exposed so the
@@ -173,14 +234,20 @@ func validateTokens(cfg TokenConfig) error {
 	return nil
 }
 
-// defaultSocketFactory wires the production slack-go/slack backed
-// Socket Mode client. A fresh slack.Client + socketmode.Client pair
-// is built on each call so token rotation (a future concern) does not
-// require re-plumbing at the tail.
-func defaultSocketFactory(cfg TokenConfig) SocketFactory {
+// defaultSocketFactoryWith wires the production slack-go/slack backed
+// Socket Mode client. It prefers to reuse the *slack.Client NewClient
+// already constructed for the Web API (so auth.test / conversations.info
+// share the same underlying HTTP client and token) but falls back to a
+// fresh slack.Client when no shared handle is available. Token rotation
+// (a future concern) is still expressible: a caller wanting fresh
+// credentials on reconnect can override with Options.SocketFactory.
+func defaultSocketFactoryWith(api *slack.Client, cfg TokenConfig) SocketFactory {
 	return func() (SocketConnection, error) {
-		api := slack.New(cfg.BotToken, slack.OptionAppLevelToken(cfg.AppToken))
-		sm := socketmode.New(api)
+		effective := api
+		if effective == nil {
+			effective = slack.New(cfg.BotToken, slack.OptionAppLevelToken(cfg.AppToken))
+		}
+		sm := socketmode.New(effective)
 		return &realSocketConnection{sm: sm}, nil
 	}
 }

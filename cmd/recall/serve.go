@@ -174,7 +174,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// tail is almost always an operator mistake and silently
 			// dropping it would hide the misconfiguration until the
 			// next Slack message went missing.
-			tailStopped, tailFatal, err := startSlackTail(runCtx, stderr)
+			tailStopped, tailFatal, err := startSlackTail(runCtx, rt, stderr)
 			if err != nil {
 				return err
 			}
@@ -356,6 +356,14 @@ const SlackTokenEnvVar = "RECALL_SLACK_TOKEN"
 // Empty means "no file configured" — every listed channel is admitted.
 const SlackDisallowPathEnvVar = "RECALL_SLACK_DISALLOW"
 
+// SlackWorkspaceProbeTimeout bounds the auth.test probe used at
+// startup to derive the workspace base URL for permalink construction
+// (D1). A hung Slack Web API must never stall the tail's readiness
+// path — on timeout the tail comes up with an empty-URL permalinker
+// so ingestion proceeds without SourceRef values, and the operator
+// sees the warning line.
+const SlackWorkspaceProbeTimeout = 10 * time.Second
+
 // buildSlackBackfill returns the closure Runtime.MaybeColdStartBackfill
 // will call when the store holds zero source="slack" items. Every
 // dependency the coordinator needs is resolved inside the closure so
@@ -447,13 +455,12 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 //     invalid — startup MUST fail non-zero so the operator sees
 //     which credential is wrong.
 //
-// The tail's Events() channel is drained by a placeholder goroutine
-// until the E13 dispatch subtask replaces the consumer. Without a
-// drain the tail buffer would fill and stall the supervisor; the
-// drain is intentionally simple (discard) because dispatch semantics
-// are the next subtask's scope. Tail.Run closes the events channel
-// on return, so the drain goroutine exits cleanly.
-func startSlackTail(ctx context.Context, stderr io.Writer) (chan struct{}, <-chan error, error) {
+// The tail's Events() channel is consumed by a slack.Dispatcher wired
+// with the runtime's ingest.Sink, the operator disallow list, a cached
+// conversations.info resolver, and a lazily-initialised permalinker
+// backed by auth.test. Tail.Run closes the events channel on return so
+// the dispatch consumer goroutine exits cleanly on shutdown.
+func startSlackTail(ctx context.Context, rt *serve.Runtime, stderr io.Writer) (chan struct{}, <-chan error, error) {
 	cfg := slack.LoadTokenConfigFromEnv()
 	if !cfg.Configured() {
 		return nil, nil, nil
@@ -467,6 +474,43 @@ func startSlackTail(ctx context.Context, stderr io.Writer) (chan struct{}, <-cha
 		return nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
+	// Permalinker: probe auth.test once at startup for the workspace
+	// URL, then build a Permalinker over it. A probe failure logs a
+	// warning and installs a permalinker that returns "" — the tail
+	// still ingests, just without SourceRef values, matching the
+	// mapping layer's graceful-absence contract for optional fields.
+	// This is the least-ceremony D1 satisfier: no operator env-var,
+	// no per-message API call, one probe per process.
+	//
+	// The probe is bounded by SlackWorkspaceProbeTimeout so a hung
+	// Slack Web API (network partition, Slack outage) cannot stall
+	// tail startup indefinitely. On timeout the tail comes up with
+	// empty permalinks and the operator sees the warning.
+	probeCtx, cancelProbe := context.WithTimeout(ctx, SlackWorkspaceProbeTimeout)
+	workspaceURL, wsErr := client.WorkspaceURL(probeCtx)
+	cancelProbe()
+	if wsErr != nil {
+		fmt.Fprintf(stderr, "recall serve: slack workspace URL probe failed: %v (permalinks will be empty)\n", wsErr)
+	}
+	permalink := slack.NewPermalinker(workspaceURL)
+
+	// Disallow source: hot-reloading per-event lookup.
+	disallow := (&slack.DisallowSource{Path: os.Getenv(SlackDisallowPathEnvVar)}).DisallowFunc()
+
+	// Channel-name cache backed by the shared bot-token Web API client.
+	resolver := slack.NewCachedChannelResolver(client.API())
+
+	dispatcher, err := slack.NewDispatcher(slack.DispatcherConfig{
+		Sink:      rt.NewIngestSink(),
+		Disallow:  disallow,
+		Resolver:  resolver,
+		Permalink: permalink,
+		LogSink:   stderr,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack tail: %w", err)
+	}
+
 	done := make(chan struct{})
 	// Buffered so the tail goroutine can post its terminal error and
 	// return even if the main loop is not yet in a select — the
@@ -474,14 +518,11 @@ func startSlackTail(ctx context.Context, stderr io.Writer) (chan struct{}, <-cha
 	// Phase 1. Buffer of 1 is sufficient: the tail sends at most one
 	// fatal per Run.
 	fatal := make(chan error, 1)
-	// Placeholder events drain. The E13 dispatch subtask replaces
-	// this with a real consumer that hands events to
-	// slack.MapMessage → ingest.Sink. Until then we drain-and-discard
-	// so the supervisor's forward path never blocks. Terminates when
-	// Tail.Run closes its events channel on exit.
+	// Dispatch consumer: drains Tail.Events() into the ingest sink via
+	// classify → disallow → resolve → emit. Terminates when Tail.Run
+	// closes its events channel on exit.
 	go func() {
-		for range tail.Events() {
-		}
+		dispatcher.Run(ctx, tail.Events())
 	}()
 	go func() {
 		defer close(done)
