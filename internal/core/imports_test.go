@@ -24,6 +24,7 @@ package core_test
 
 import (
 	"go/build"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +61,41 @@ var forbiddenImportsCore = []struct {
 		Path:   "github.com/gabemahoney/recall/internal/llm",
 		Reason: "SR-9: queries must be independent of the LLM sidecar; tier-2 boundary resolution and summarisation live on the async chunker/summariser paths, never on the query path.",
 	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/propagate",
+		Reason: "SR-1.7 / E11: edit/delete propagation handlers are worker-only; the query path (and core's write-path IngestSink, whose ack is a durable enqueue not a call into propagate) must not reach the propagation package. Enqueue-as-ack lives in internal/store; the propagate package is the drainer.",
+	},
+}
+
+// propagateAllowedImporters names the ONLY production package paths
+// permitted to import internal/propagate. The propagation handlers run
+// exclusively from queue workers, so the import graph must confine
+// their callers to the worker-lifecycle assembly seam
+// (internal/serve, which owns OpenRuntime and starts the Edit/Delete
+// workers) plus the propagate package itself. Adding a new entry here
+// is a signal to review whether the new caller genuinely belongs on
+// the worker side of the SR-1.7 boundary — a query-serving package
+// (internal/core production files, internal/rest, internal/mcp,
+// cmd/recall query paths) must NEVER appear on this list.
+var propagateAllowedImporters = map[string]struct{}{
+	"github.com/gabemahoney/recall/internal/propagate": {},
+	"github.com/gabemahoney/recall/internal/serve":     {},
+}
+
+// propagateForbiddenImporters names the production packages that must
+// stay structurally separated from internal/propagate. These are the
+// query-path and binding surfaces the SR-1.7 boundary protects: no
+// synchronous call chain from a query request may reach a propagation
+// handler. internal/core is included but with a caveat — core.IngestSink
+// (internal/core/ingest.go) is the write path, not a query path, and
+// it must ALSO not import internal/propagate because ack is a durable
+// enqueue (SR-1.7), not an in-process handler call. So a blanket "core
+// must not import propagate" is the right assertion.
+var propagateForbiddenImporters = []string{
+	"github.com/gabemahoney/recall/internal/core",
+	"github.com/gabemahoney/recall/internal/rest",
+	"github.com/gabemahoney/recall/internal/mcp",
+	"github.com/gabemahoney/recall/cmd/recall",
 }
 
 // TestCore_ImportGraphExcludesWorkerAndIngest inspects the production
@@ -104,4 +140,60 @@ func TestCore_ImportGraphExcludesWorkerAndIngest(t *testing.T) {
 		}
 	}
 
+}
+
+// TestPropagate_ImportBoundary enforces the E11 SR-1.7 structural
+// promise: internal/propagate (the edit/delete propagation handlers)
+// is reachable ONLY from the worker-lifecycle assembly seam. Every
+// query-path and binding-surface production package must not import
+// internal/propagate — the acknowledgment of an edit/delete event is a
+// durable enqueue committed inside internal/store, never a synchronous
+// call into a propagation handler.
+//
+// The mechanism mirrors the forbiddenImportsCore check above but flips
+// direction: instead of asking "does core import a forbidden package?"
+// this one asks "does a query-path package reach into propagate?" The
+// allow-list documents the exceptions (propagate itself; internal/serve
+// which owns the worker start-up).
+func TestPropagate_ImportBoundary(t *testing.T) {
+	const propagatePath = "github.com/gabemahoney/recall/internal/propagate"
+
+	for _, importer := range propagateForbiddenImporters {
+		pkg, err := build.Default.Import(importer, "", 0)
+		if err != nil {
+			t.Fatalf("build.Import(%s): %v", importer, err)
+		}
+		for _, imp := range pkg.Imports {
+			if imp == propagatePath ||
+				strings.HasPrefix(imp, propagatePath+"/") {
+				t.Errorf("%s imports %q — query-path and binding-surface packages must not reach the propagation handlers (SR-1.7 / E11: ack is a durable enqueue, propagation runs only in queue workers)", importer, imp)
+			}
+		}
+	}
+
+	// Belt-and-braces: the allow-list must actually match reality —
+	// if a maintainer removes internal/serve from the wiring, the
+	// allow-list entry should not silently linger. This is a soft
+	// check because a build-tags variant could legitimately exclude
+	// serve without a boundary violation.
+	for allowed := range propagateAllowedImporters {
+		if allowed == propagatePath {
+			continue
+		}
+		pkg, err := build.Default.Import(allowed, "", 0)
+		if err != nil {
+			t.Logf("build.Import(%s) failed: %v — allow-list may need pruning", allowed, err)
+			continue
+		}
+		found := false
+		for _, imp := range pkg.Imports {
+			if imp == propagatePath {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Logf("allow-list entry %q no longer imports %q; consider pruning propagateAllowedImporters", allowed, propagatePath)
+		}
+	}
 }

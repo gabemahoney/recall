@@ -112,9 +112,23 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 		hitIDs = append(hitIDs, e.Constituents[0].ItemID)
 	}
 
-	chunkForItem, err := s.ChunksForItems(ctx, hitIDs)
+	// SR-2.3 / E11 Task 3: the chunk-for-item lookup and the constituent
+	// hydration MUST share ONE WAL read snapshot. A sequential
+	// ChunksForItems + ItemsByIDs pair opens its own snapshot per call,
+	// so a PropagateEdit / PropagateDelete tx committing between them
+	// yields a spliced view: a chunk row from the pre-commit snapshot
+	// referencing an item row that the post-commit snapshot no longer
+	// has — the "chunk N constituent M missing from hydration set"
+	// invariant violation. store.ReadChunkifySnapshot wraps both reads
+	// in one BEGIN DEFERRED read-only tx; under WAL that snapshot is
+	// stable across both reads and does not block concurrent writers
+	// (query and propagation goroutines run in parallel without lock
+	// contention). This is where the SR-2.3 "internally consistent
+	// pre- or post-change state, never a mix" guarantee is enforced on
+	// the query path.
+	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs)
 	if err != nil {
-		return nil, fmt.Errorf("core.chunkifyEnvelopes: chunk-for-item lookup: %w", err)
+		return nil, fmt.Errorf("core.chunkifyEnvelopes: snapshot read: %w", err)
 	}
 	if len(chunkForItem) == 0 {
 		// No hit belongs to a chunk — the ranked stream is already the
@@ -124,30 +138,18 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 		return envs, nil
 	}
 
-	// Batch-hydrate every distinct constituent of every touched chunk.
-	// We need the full item for source_ref and (for non-hit constituents)
-	// text/timestamp/author. Hit constituents already have this on their
-	// envelope, but pulling everything from one map keeps the assembly
-	// symmetric — the assembly never has to remember "did this
-	// constituent come from the hit stream or a hydration?".
-	toHydrate := map[int64]struct{}{}
+	// Assembly bookkeeping: touchedChunks lets the MatchedConstituents
+	// finalisation below iterate the chunk-order constituent list once
+	// per touched chunk. Every constituent ID observed here comes from
+	// the same snapshot as its item hydration, so the missing-item
+	// check in buildChunkEnvelope only fires on a genuine store
+	// invariant violation (never on a propagation-window race).
 	touchedChunks := map[int64]*coretype.Chunk{}
 	for _, c := range chunkForItem {
 		if _, seen := touchedChunks[c.ID]; seen {
 			continue
 		}
 		touchedChunks[c.ID] = c
-		for _, id := range c.ConstituentItemIDs {
-			toHydrate[id] = struct{}{}
-		}
-	}
-	hydrateIDs := make([]int64, 0, len(toHydrate))
-	for id := range toHydrate {
-		hydrateIDs = append(hydrateIDs, id)
-	}
-	items, err := s.ItemsByIDs(ctx, hydrateIDs)
-	if err != nil {
-		return nil, fmt.Errorf("core.chunkifyEnvelopes: hydrate constituents: %w", err)
 	}
 
 	// Assembly. Walk the input in order; for each envelope decide

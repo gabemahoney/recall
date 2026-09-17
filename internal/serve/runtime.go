@@ -56,6 +56,7 @@ import (
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/embed/tei"
 	"github.com/gabemahoney/recall/internal/llm"
+	"github.com/gabemahoney/recall/internal/propagate"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 )
@@ -165,6 +166,21 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	// happy. Failure here does not affect the other workers.
 	if err := rt.startSummaryWorker(ctx, logSink); err != nil {
 		warn(logSink, "summary worker disabled: %v", err)
+	}
+
+	// Edit/Delete propagation workers (E11 t3.o7w.4m.tf.hu): these
+	// drain the PendingEditPropagate / PendingDeletePropagate queues
+	// that core.IngestSink commits as enqueue-as-ack (SR-1.7). They
+	// depend only on the store — no embedder, no LLM sidecar — so
+	// they always start when the store is open. A construction/start
+	// error would be a structural bug (Options.Store is the only
+	// requirement), but we degrade rather than fail OpenRuntime so a
+	// query surface still comes up.
+	if err := rt.startEditPropagateWorker(ctx); err != nil {
+		warn(logSink, "edit-propagate worker disabled: %v", err)
+	}
+	if err := rt.startDeletePropagateWorker(ctx); err != nil {
+		warn(logSink, "delete-propagate worker disabled: %v", err)
 	}
 	return rt, nil
 }
@@ -307,6 +323,39 @@ func (rt *Runtime) startSummaryWorker(ctx context.Context, _ io.Writer) error {
 		Store:     rt.Store,
 		Generator: gen,
 	})
+	if err != nil {
+		return err
+	}
+	if err := w.Start(ctx); err != nil {
+		return err
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// startEditPropagateWorker builds and starts the edit-propagation
+// worker. It drains coretype.PendingEditPropagate rows enqueued by
+// core.IngestSink (enqueue-as-ack, SR-1.7). No embedder or LLM
+// dependency — the propagate handler goes through store.PropagateEdit
+// which reworks affected chunks by enqueueing re-chunk/re-embed jobs
+// on the same pending queue the existing chunk/embed workers drain.
+func (rt *Runtime) startEditPropagateWorker(ctx context.Context) error {
+	w, err := propagate.NewEditWorker(propagate.Options{Store: rt.Store})
+	if err != nil {
+		return err
+	}
+	if err := w.Start(ctx); err != nil {
+		return err
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// startDeletePropagateWorker builds and starts the delete-propagation
+// worker. Symmetric to startEditPropagateWorker: drains
+// coretype.PendingDeletePropagate rows via store.PropagateDelete.
+func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
+	w, err := propagate.NewDeleteWorker(propagate.Options{Store: rt.Store})
 	if err != nil {
 		return err
 	}

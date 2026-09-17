@@ -438,6 +438,16 @@ func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (
 //
 // An empty ids slice returns an empty map without touching the store.
 func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*coretype.Chunk, error) {
+	return chunksForItemsOn(ctx, s.db, ids)
+}
+
+// chunksForItemsOn is the ChunksForItems body factored to accept any
+// queryer (a *sql.DB or a *sql.Tx). Snapshot-spanning read paths (see
+// ReadChunkifySnapshot) pass a read-only *sql.Tx so both the chunk
+// lookup and the constituent hydration observe the same WAL snapshot;
+// the direct *sql.DB caller (ChunksForItems) preserves the original
+// per-call behaviour.
+func chunksForItemsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*coretype.Chunk, error) {
 	out := make(map[int64]*coretype.Chunk, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -454,14 +464,14 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 	// table is small relative to items so a full sweep is acceptable.
 	// A future optimisation (indexed json_each shadow table) can slot
 	// in here without changing the caller contract.
-	q := `SELECT c.id, c.source, c.scope, c.constituent_item_ids, c.chunk_text,
+	sqlQ := `SELECT c.id, c.source, c.scope, c.constituent_item_ids, c.chunk_text,
 	             c.topic_summary, c.ts_start, c.ts_end
 	      FROM chunks c
 	      WHERE EXISTS (
 	          SELECT 1 FROM json_each(c.constituent_item_ids) je
 	          WHERE je.value IN (` + strings.Join(ph, ",") + `)
 	      )`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := q.QueryContext(ctx, sqlQ, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store.ChunksForItems: query: %w", err)
 	}
