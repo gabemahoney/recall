@@ -156,10 +156,10 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 	// that chunk) or create the chunk envelope now. If no, pass the
 	// singleton through.
 	type chunkAcc struct {
-		outIdx     int      // index in out[] where this chunk envelope lives
-		hitIDs     []int64  // item IDs of hits that touched this chunk (dedup + matched-list)
-		maxScore   float64  // running MAX across contributing hits
-		hasScore   bool     // guards the first-hit initialisation of maxScore
+		outIdx   int     // index in out[] where this chunk envelope lives
+		hitIDs   []int64 // item IDs of hits that touched this chunk (dedup + matched-list)
+		maxScore float64 // running MAX across contributing hits
+		hasScore bool    // guards the first-hit initialisation of maxScore
 	}
 	byChunk := map[int64]*chunkAcc{}
 	out := make([]coretype.Envelope, 0, len(envs))
@@ -275,15 +275,21 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		End:   ch.TSEnd,
 	}
 	return coretype.Envelope{
-		Source:              ch.Source,
-		Scope:               ch.Scope,
-		Text:                ch.ChunkText,
-		Constituents:        constituents,
-		Timestamp:           ch.TSEnd,
-		TimestampRange:      tsRange,
+		Source:         ch.Source,
+		Scope:          ch.Scope,
+		Text:           ch.ChunkText,
+		Constituents:   constituents,
+		Timestamp:      ch.TSEnd,
+		TimestampRange: tsRange,
+		// TopicSummary is the SR-3.3 one-line summary. Empty until the
+		// E8 SummaryWorker has drained the chunk's pending_summary
+		// row; `omitempty` on Envelope keeps it off the wire in that
+		// interim state. Singletons never reach this constructor.
+		// ZERO LLM involvement here — this is a pure pass-through of
+		// the value the store read from chunks.topic_summary.
+		TopicSummary:        ch.TopicSummary,
 		Mode:                mode,
 		MatchedConstituents: nil, // filled in by caller after all hits are seen
-		// TopicSummary intentionally left empty — E8 populates.
 	}, nil
 }
 
@@ -333,4 +339,3 @@ func resortRankedEnvelopes(envs []coretype.Envelope, mode coretype.RetrievalMode
 		return ai > aj
 	})
 }
-

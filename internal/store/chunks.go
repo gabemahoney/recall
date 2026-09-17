@@ -468,12 +468,12 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			ch         coretype.Chunk
-			scopeNS    sql.NullString
-			summaryNS  sql.NullString
-			raw        string
-			tsStart    int64
-			tsEnd      int64
+			ch        coretype.Chunk
+			scopeNS   sql.NullString
+			summaryNS sql.NullString
+			raw       string
+			tsStart   int64
+			tsEnd     int64
 		)
 		if err := rows.Scan(&ch.ID, &ch.Source, &scopeNS, &raw, &ch.ChunkText,
 			&summaryNS, &tsStart, &tsEnd); err != nil {
@@ -482,9 +482,15 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 		if scopeNS.Valid {
 			ch.Scope = scopeNS.String
 		}
-		_ = summaryNS // topic_summary is defined-but-empty in E7; E8 will
-		// populate it and thread it into coretype.Chunk. Reading the column
-		// here keeps the SELECT stable across the E7→E8 transition.
+		// topic_summary is populated by the E8 SummaryWorker via
+		// UpdateChunkTopicSummary. Absent (NULL) or empty string flows
+		// through as coretype.Chunk.TopicSummary = "", which the
+		// envelope layer serialises as `omitempty` — the wire-visible
+		// distinction between "summariser has not run yet" and
+		// "singleton (no summary ever)" is the same absence.
+		if summaryNS.Valid {
+			ch.TopicSummary = summaryNS.String
+		}
 		var cids []int64
 		if err := json.Unmarshal([]byte(raw), &cids); err != nil {
 			return nil, fmt.Errorf("store.ChunksForItems: unmarshal constituents: %w", err)
@@ -506,6 +512,83 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 		return nil, fmt.Errorf("store.ChunksForItems: rows: %w", err)
 	}
 	return out, nil
+}
+
+// ErrChunkNotFound is returned by chunk-by-id readers when the row is
+// absent. Distinct from a soft-not-found on the summariser's payload
+// path so callers can complete-no-op the pending row without spinning.
+var ErrChunkNotFound = errors.New("store: chunk not found")
+
+// ChunkSummaryRead is the projection the SummaryWorker's generator
+// consumes: the chunk text to summarise plus the constituent count so
+// singleton refusal can be enforced in the generator without a second
+// round-trip. Deliberately minimal — the generator does not need
+// timestamps or the full constituent list.
+type ChunkSummaryRead struct {
+	// ID is the chunk row id (echoes the caller's input; convenient for
+	// log strings without shuttling the parameter separately).
+	ID int64
+	// ChunkText is the derived aggregate the summariser prompts on.
+	ChunkText string
+	// ConstituentCount is the number of items in the chunk's
+	// constituent_item_ids JSON array. The generator refuses to
+	// summarise anything with < 2 (SR-3.3 singleton refusal).
+	ConstituentCount int
+}
+
+// LookupChunkForSummary returns the summariser-relevant projection of
+// one chunk row by id. Returns ErrChunkNotFound when the row has been
+// deleted between the pending_summary enqueue and this drain — the
+// worker treats that as a complete-no-op (matches the embed / chunk
+// workers' deleted-item paths).
+func (s *Store) LookupChunkForSummary(ctx context.Context, chunkID int64) (ChunkSummaryRead, error) {
+	var (
+		out ChunkSummaryRead
+		raw string
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, chunk_text, constituent_item_ids FROM chunks WHERE id = ?`,
+		chunkID,
+	).Scan(&out.ID, &out.ChunkText, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ChunkSummaryRead{}, ErrChunkNotFound
+	}
+	if err != nil {
+		return ChunkSummaryRead{}, fmt.Errorf("store.LookupChunkForSummary: query: %w", err)
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return ChunkSummaryRead{}, fmt.Errorf("store.LookupChunkForSummary: malformed constituent_item_ids: %w", err)
+	}
+	out.ConstituentCount = len(ids)
+	return out, nil
+}
+
+// UpdateChunkTopicSummary writes the (regenerated) one-line topic
+// summary onto the chunk row. Plain UPDATE by primary key — a rebuild
+// yields a NEW chunk row (the tier-1 chunker never mutates an
+// existing row's constituent set), so upsert-by-id is sufficient:
+// there is exactly one row for a given chunk id across its lifetime.
+//
+// Returns ErrChunkNotFound when the row has been deleted between the
+// pending_summary enqueue and this call — the caller (SummaryWorker)
+// completes the pending row as a no-op in that case.
+func (s *Store) UpdateChunkTopicSummary(ctx context.Context, chunkID int64, summary string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE chunks SET topic_summary = ? WHERE id = ?`,
+		summary, chunkID,
+	)
+	if err != nil {
+		return fmt.Errorf("store.UpdateChunkTopicSummary: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store.UpdateChunkTopicSummary: rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrChunkNotFound
+	}
+	return nil
 }
 
 // verifyChunkConstituents runs the one-source / one-scope + existence

@@ -255,6 +255,14 @@ func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extBy
 				"expected_chunks[%d]: matched_constituents mismatch\n  want: [%s]\n   got: [%s]",
 				i, entriesJoin(ce.Matched), entriesJoin(gotExt))
 		}
+		// TopicSummary check (E8 Task 3). Empty expectation skips the
+		// comparison so pre-E8 entries pass unchanged; non-empty
+		// expectation pins the persisted summary byte-exactly.
+		if ce.TopicSummary != "" && env.TopicSummary != ce.TopicSummary {
+			return fmt.Sprintf(
+				"expected_chunks[%d]: topic_summary mismatch\n  want: %q\n   got: %q",
+				i, ce.TopicSummary, env.TopicSummary)
+		}
 		conSet := map[int64]struct{}{}
 		for _, id := range ce.ConstituentIDs {
 			conSet[id] = struct{}{}

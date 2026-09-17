@@ -314,6 +314,11 @@ type ChunkExpectation struct {
 	Matched []string
 	// MatchedIDs is Matched resolved to internal IDs.
 	MatchedIDs []int64
+	// TopicSummary optionally pins the chunk envelope's TopicSummary
+	// field (E8 Task 3). Empty (default) — no comparison. Non-empty —
+	// the runner asserts envelope.TopicSummary == TopicSummary exactly.
+	// See rawChunkExpect doc-comment for authoring guidance.
+	TopicSummary string
 }
 
 // SetupAnnotation is one loaded, validated setup step. Item is the
@@ -384,9 +389,19 @@ type rawEntry struct {
 // rawChunkExpect is the on-disk shape of one chunk-envelope pin.
 // External IDs are authored verbatim; the loader resolves them and
 // verifies matched ⊆ constituents in constituent order.
+//
+// TopicSummary (optional, E8 Task 3) pins the chunk envelope's
+// TopicSummary field byte-exactly. Empty (default / field omitted) —
+// the runner skips the summary comparison so pre-E8 entries load and
+// pass unchanged. Non-empty — the loaded envelope's TopicSummary MUST
+// equal this string exactly. The value is expected to be the
+// deterministic fake-LLM output (e.g. a canned WithSummaryFunc string);
+// the acceptance test that authored the entry is responsible for
+// wiring the fake so the persisted summary matches.
 type rawChunkExpect struct {
 	Constituents []string `json:"constituents"`
 	Matched      []string `json:"matched"`
+	TopicSummary string   `json:"topic_summary,omitempty"`
 }
 
 // rawSetupAnnotate is the on-disk shape of one setup-annotate step.
@@ -800,6 +815,7 @@ func resolveChunkExpectations(entryName string, raw []rawChunkExpect, h *Handle)
 			ConstituentIDs: conIDs,
 			Matched:        append([]string(nil), r.Matched...),
 			MatchedIDs:     matchedIDs,
+			TopicSummary:   r.TopicSummary,
 		})
 	}
 	return out, nil

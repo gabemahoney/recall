@@ -57,3 +57,42 @@ func DrainChunkQueue(tb testing.TB, h *Handle) {
 		tb.Fatalf("testkit.DrainChunkQueue: Drain: %v", err)
 	}
 }
+
+// DrainSummaryQueue drives the SummaryWorker to Drain-completion on
+// the supplied Handle. Mirrors DrainChunkQueue: constructed here (not
+// on Handle) so this stays a pure test-harness extension; synchronous,
+// no pool Start (matches DrainChunkQueue's shape).
+//
+// The Handle MUST have been loaded with Options.Chunker set — that is
+// what wires h.LLMClient (the *llmfake.Client) which backs the
+// generator. A nil LLMClient is a caller bug that Fatalf's rather than
+// silently no-op, matching DrainChunkQueue's stance on a missing
+// embedder.
+//
+// Ordering: callers should invoke DrainChunkQueue FIRST so chunk rows
+// exist to be summarised; a summary drain against an unchunked corpus
+// finds an empty PendingSummary queue and returns immediately.
+func DrainSummaryQueue(tb testing.TB, h *Handle) {
+	tb.Helper()
+	if h == nil || h.Store == nil {
+		tb.Fatalf("testkit.DrainSummaryQueue: nil handle or store")
+	}
+	if h.LLMClient == nil {
+		tb.Fatalf("testkit.DrainSummaryQueue: Handle has no LLMClient — " +
+			"Load with Options.Chunker set (the summariser needs an llm.Client)")
+	}
+	gen, err := worker.NewLLMSummaryGenerator(h.Store, h.LLMClient)
+	if err != nil {
+		tb.Fatalf("testkit.DrainSummaryQueue: NewLLMSummaryGenerator: %v", err)
+	}
+	sw, err := worker.NewSummaryWorker(worker.SummaryOptions{
+		Store:     h.Store,
+		Generator: gen,
+	})
+	if err != nil {
+		tb.Fatalf("testkit.DrainSummaryQueue: NewSummaryWorker: %v", err)
+	}
+	if _, err := sw.Drain(context.Background()); err != nil {
+		tb.Fatalf("testkit.DrainSummaryQueue: Drain: %v", err)
+	}
+}

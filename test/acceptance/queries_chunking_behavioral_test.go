@@ -69,10 +69,17 @@ func findChunkEnvelope(tb testing.TB, envs []coretype.Envelope) coretype.Envelop
 //   - Chunk: TimestampRange non-nil, Timestamp == TimestampRange.End,
 //     Constituents in constituent order, MatchedConstituents in
 //     constituent order and non-empty, Text non-empty, Score > 0,
-//     Mode == query mode, Scope == filter scope, TopicSummary == "".
+//     Mode == query mode, Scope == filter scope,
+//     TopicSummary == testkit.TopicSummaryStandupChunk (E8 Task 3
+//     flipped this from "reserved-but-empty" to the persisted canned
+//     summary — the chunking harness now drains PendingSummary via a
+//     canned fake LLM before returning).
 //   - Singleton: TimestampRange nil, Timestamp == item.Timestamp,
 //     Constituents length 1, MatchedConstituents == Constituents,
-//     TopicSummary == "".
+//     TopicSummary == "" (SR-3.3 refusal — singletons NEVER carry a
+//     summary; the summary generator errors ErrSingletonSummary and
+//     the pending row completes without an UpdateChunkTopicSummary
+//     write, so the field stays empty from the chunk row's default).
 func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
@@ -112,8 +119,9 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 	if !stringsEqual(gotMatched, wantCons) {
 		t.Errorf("chunk MatchedConstituents: got %v, want %v (every constituent carries TokenChunkable)", gotMatched, wantCons)
 	}
-	if chunk.TopicSummary != "" {
-		t.Errorf("chunk TopicSummary = %q; want empty (E7 reserves the field DEFINED-BUT-EMPTY)", chunk.TopicSummary)
+	if chunk.TopicSummary != testkit.TopicSummaryStandupChunk {
+		t.Errorf("chunk TopicSummary = %q; want %q (E8 Task 3: chunking harness now drains PendingSummary via a canned fake LLM)",
+			chunk.TopicSummary, testkit.TopicSummaryStandupChunk)
 	}
 	if chunk.Text == "" {
 		t.Errorf("chunk Text empty; want joined constituent bodies")

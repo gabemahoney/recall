@@ -107,6 +107,14 @@ type Chunk struct {
 	// earliest and latest item timestamp respectively.
 	TSStart time.Time
 	TSEnd   time.Time
+
+	// TopicSummary is the one-line topic summary produced by the E8
+	// summariser worker. Empty until the summariser has run for this
+	// chunk row (and permanently empty for singletons — the summariser
+	// refuses to write one). The store's chunk read paths populate it
+	// from chunks.topic_summary; internal/core plumbs it onto the
+	// coretype.Envelope on the query path.
+	TopicSummary string
 }
 
 // PendingKind enumerates the background-work kinds that can be enqueued.

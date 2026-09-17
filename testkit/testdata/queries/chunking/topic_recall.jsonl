@@ -1,0 +1,24 @@
+# E8 Task 3 topic-recall entry — pins the chunk envelope's TopicSummary
+# field alongside its constituent + matched-constituent contract.
+#
+# Corpus / query shape: identical to chunking-chunk-shape (see
+# chunk_shape.jsonl). A lexical query on TokenChunkable selects all six
+# recall-standup items; after chunkifyEnvelopes folds C1..C4 into their
+# chunk envelope, the returned population is exactly three envelopes
+# (chunk + SingleAlpha + SingleBeta). The distinguishing pin is
+# expected_chunks[0].topic_summary — the deterministic fake-LLM output
+# after DrainSummaryQueue.
+#
+# Determinism: the expected_topic_summary value MUST byte-match
+# testkit.TopicSummaryStandupChunk (see testkit/topic_summary_fixture.go).
+# The acceptance test wires the fake LLM with
+# testkit.StandupSummaryFakeOptions() so every generated summary
+# collapses to that string regardless of prompt bytes — this decouples
+# the fixture from the renderSummaryPrompt template and makes the
+# expected value a single-edit constant.
+#
+# The E7-legacy chunking suite (TestAcceptance_AllChunkingQueriesPass)
+# ALSO runs this entry through the chunking loader; that loader now
+# arms Chunker + DrainSummaryQueue (queries_chunking_test.go) so the
+# same envelope carries the summary in both suites.
+{"name":"topic-recall-standup-summary","mode":"lexical","text":"ChunkableSentinel99","k":10,"filter":{"source":"slackfake","scope":"recall-standup"},"expected":{"ordering":"set","items":["corp-standup-chunk-one","corp-standup-single-alpha","corp-standup-single-beta"]},"expected_chunks":[{"constituents":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"matched":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"topic_summary":"topic: recall standup cadence"}]}

@@ -29,6 +29,14 @@ import (
 // loadChunkingHandle mirrors loadSemanticHandle's shape but adds the
 // chunker drain step. Extracted so behavioral tests can reuse exactly
 // the same harness — a copy/paste would drift.
+//
+// E8 Task 3 extension: the handle now also arms a fake LLM client via
+// Options.Chunker and drains PendingSummary rows so every chunk row
+// carries its TopicSummary. The fake is pinned to
+// testkit.TopicSummaryStandupChunk via StandupSummaryFakeOptions so
+// the chunking suite's on-disk topic-recall fixture entry (see
+// testdata/queries/chunking/topic_recall.jsonl) can pin the exact
+// summary value without coupling to the summary-prompt template.
 func loadChunkingHandle(t *testing.T) *testkit.Handle {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
@@ -41,8 +49,13 @@ func loadChunkingHandle(t *testing.T) *testkit.Handle {
 			ConceptTable: ct,
 		},
 		Drain: &testkit.DrainOptions{Mode: testkit.DrainFull},
+		Chunker: &testkit.ChunkerOptions{
+			Kind:        testkit.LLMFake,
+			FakeOptions: testkit.StandupSummaryFakeOptions(),
+		},
 	})
 	testkit.DrainChunkQueue(t, h)
+	testkit.DrainSummaryQueue(t, h)
 	return h
 }
 
