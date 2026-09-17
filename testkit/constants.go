@@ -28,6 +28,11 @@ const (
 	ChannelSecTriageRing      = "sec-triage-ring"
 	ChannelSearchQualityAlpha = "search-quality-alpha"
 	ChannelSearchQualityBeta  = "search-quality-beta"
+
+	// ChannelRecallStandup is the E7 chunker fixture channel. Six items
+	// arranged so tier-1 heuristics chunk deterministically (see the
+	// testdata/corpus/recall-standup.jsonl header for the layout).
+	ChannelRecallStandup = "recall-standup"
 )
 
 // AllChannels enumerates every channel constant in a stable order.
@@ -39,6 +44,7 @@ var AllChannels = []string{
 	ChannelSecTriageRing,
 	ChannelSearchQualityAlpha,
 	ChannelSearchQualityBeta,
+	ChannelRecallStandup,
 }
 
 // Author constants. Every corpus row's Author matches one of these.
@@ -105,6 +111,17 @@ const (
 	ItemBetaNearMissTwo   = "corp-beta-near-miss-two"
 	ItemBetaHybridLexical = "corp-beta-hybrid-lexical" // E4 hybrid "B": exact TokenHybrid, no concept activation
 
+	// recall-standup — E7 chunker fixture (6 items). C1..C4 form ONE
+	// tier-1 chunk (same author Mira, sub-10m gaps, no thread marker).
+	// SingleAlpha and SingleBeta sit behind >30m boundaries and remain
+	// singletons.
+	ItemStandupChunkOne    = "corp-standup-chunk-one"
+	ItemStandupChunkTwo    = "corp-standup-chunk-two"
+	ItemStandupChunkThree  = "corp-standup-chunk-three"
+	ItemStandupChunkFour   = "corp-standup-chunk-four"
+	ItemStandupSingleAlpha = "corp-standup-single-alpha"
+	ItemStandupSingleBeta  = "corp-standup-single-beta"
+
 	// E3 semantic fixtures added in eng-infra-emberwatch (+5).
 	// These sit alongside the ten original narrative-shaped items and
 	// participate in the paraphrase clusters, similarity gradient, and
@@ -154,6 +171,9 @@ var AllItemExternalIDs = []string{
 
 	ItemBetaBeaconThree, ItemBetaErrorPunct, ItemBetaNearMissOne,
 	ItemBetaNearMissTwo, ItemBetaHybridLexical,
+
+	ItemStandupChunkOne, ItemStandupChunkTwo, ItemStandupChunkThree,
+	ItemStandupChunkFour, ItemStandupSingleAlpha, ItemStandupSingleBeta,
 }
 
 // Lexical query tokens and expected result sets. Every lexical query
@@ -487,6 +507,59 @@ var HybridTokenBearingIDs = []string{
 	HybridTrioCBoth,
 }
 
+// -----------------------------------------------------------------------
+// E7 chunker fixture surface — tokens + expected constituent order for
+// the recall-standup fixture. Every value here is authored to be
+// disjoint from every other token/text/constant so a lint hit on one
+// of these names points unambiguously at the chunking fixture.
+// -----------------------------------------------------------------------
+
+// TokenChunkable appears in EVERY recall-standup item exactly once. A
+// lexical query for it selects all six items in that scope — after
+// chunkifyEnvelopes folds C1..C4 into their chunk envelope, the
+// returned population is exactly three envelopes (chunk + SingleAlpha
+// + SingleBeta), the shape the chunk-shape entry expects.
+const TokenChunkable = "ChunkableSentinel99"
+
+// TokenChunkPeak has an asymmetric distribution: 3x in C1, 1x each in
+// C2/C3/C4, 1x in SingleAlpha, 0x in SingleBeta. The chunk envelope's
+// MAX score aggregation surfaces C1's BM25 as the chunk score,
+// beating every singleton envelope's BM25 (single occurrence).
+// Result: for a k=2 paginated lexical query on this token, page 1
+// contains the chunk envelope + one singleton, page 2 contains the
+// remaining singleton — no constituent co-occurs with the chunk.
+const TokenChunkPeak = "ChunkablePeak77"
+
+// StandupChunkConstituentsInOrder is the constituent list of the ONE
+// tier-1 chunk written by the chunker for recall-standup. Chunk write
+// order = chronological ASC (ChunkWrite is authored from the
+// chronologically-ordered span). Behavioral tests use this to assert
+// constituent ordering on the returned envelope without typing the
+// external IDs verbatim.
+var StandupChunkConstituentsInOrder = []string{
+	ItemStandupChunkOne,
+	ItemStandupChunkTwo,
+	ItemStandupChunkThree,
+	ItemStandupChunkFour,
+}
+
+// StandupSingletons are the recall-standup items that MUST remain
+// singletons (not grouped into any chunk) under tier-1 heuristics.
+var StandupSingletons = []string{
+	ItemStandupSingleAlpha,
+	ItemStandupSingleBeta,
+}
+
+// StandupAllPopulation is the full three-envelope population a
+// TokenChunkable query on scope=recall-standup returns after
+// chunkifyEnvelopes folds C1..C4. Order-agnostic — used with
+// ordering=set assertions.
+var StandupAllPopulation = []string{
+	ItemStandupChunkOne, // first constituent identifies the chunk envelope in runner GotIDs
+	ItemStandupSingleAlpha,
+	ItemStandupSingleBeta,
+}
+
 // HybridQueryText is the mixed conceptual-phrase + exact-token query
 // text used by the hybrid, semantic, and lexical entries in
 // testdata/queries/hybrid/. Kept as a constant so behavioral tests can
@@ -505,4 +578,5 @@ var itemChannelPrefix = []struct {
 	{"corp-sec-", ChannelSecTriageRing},
 	{"corp-alpha-", ChannelSearchQualityAlpha},
 	{"corp-beta-", ChannelSearchQualityBeta},
+	{"corp-standup-", ChannelRecallStandup},
 }

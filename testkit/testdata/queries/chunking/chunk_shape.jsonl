@@ -1,0 +1,15 @@
+# SR-5.5 chunk-shape entry (E7). A lexical query on TokenChunkable in
+# scope=recall-standup selects all six fixture items. After
+# chunkifyEnvelopes folds C1..C4 into their chunk envelope, the
+# returned population is:
+#
+#   - one chunk envelope wrapping C1..C4 (matched_constituents = C1..C4,
+#     since all four constituents carried the query token);
+#   - the SingleAlpha singleton;
+#   - the SingleBeta singleton.
+#
+# The chunk envelope's Constituents must appear in chronological
+# (chunker write-time) order and no constituent may co-occur with the
+# chunk in the result set — that is the SR-5.4 within-page dedup pin
+# expressed as a machine-checkable expected_chunks entry.
+{"name":"chunking-chunk-shape","mode":"lexical","text":"ChunkableSentinel99","k":10,"filter":{"source":"slackfake","scope":"recall-standup"},"expected":{"ordering":"set","items":["corp-standup-chunk-one","corp-standup-single-alpha","corp-standup-single-beta"]},"expected_chunks":[{"constituents":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"matched":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"]}]}

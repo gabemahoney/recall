@@ -197,12 +197,138 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 
 	msg := evaluate(entry, res.GotIDs, res.GotExternalIDs)
 	if msg == "" {
+		if cmsg := evaluateChunkExpectations(entry, res.Envelopes, extByID); cmsg != "" {
+			msg = cmsg
+		}
+	}
+	if msg == "" {
 		res.Passed = true
 	} else {
 		res.FailureMessage = fmt.Sprintf("%s (%s:%d): %s",
 			entry.Name, entry.File, entry.Line, msg)
 	}
 	return res
+}
+
+// evaluateChunkExpectations validates every entry.ExpectedChunks pin
+// against the envelopes returned by core.Query (or the union of pages
+// for paginated entries — caller supplies whichever collection).
+// Returns "" on pass or a diff-quality failure message describing the
+// first violation.
+//
+// Rules (SR-5.5 chunk envelope contract + SR-5.4 within-page dedup):
+//
+//   - For each ChunkExpectation, some envelope must exist whose
+//     Constituents (ItemIDs, in order) match ConstituentIDs.
+//   - That envelope's MatchedConstituents (ItemIDs, in order) must
+//     match MatchedIDs.
+//   - That envelope must carry a non-nil TimestampRange (wire signal
+//     for "this is a chunk envelope", per SR-5.5).
+//   - No constituent of a matched chunk may appear as the first
+//     constituent of ANY OTHER envelope in the collection (a
+//     constituent singleton co-occurring with its chunk would violate
+//     SR-5.4 within-page dedup).
+func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extByID map[int64]string) string {
+	if len(entry.ExpectedChunks) == 0 {
+		return ""
+	}
+	for i, ce := range entry.ExpectedChunks {
+		envIdx := findEnvelopeByConstituentIDs(envs, ce.ConstituentIDs)
+		if envIdx < 0 {
+			return fmt.Sprintf(
+				"expected_chunks[%d]: no envelope carries constituents [%s] in order\n  got envelopes: %s",
+				i, entriesJoin(ce.Constituents), summarizeEnvelopes(envs, extByID))
+		}
+		env := envs[envIdx]
+		if env.TimestampRange == nil {
+			return fmt.Sprintf(
+				"expected_chunks[%d]: envelope for [%s] has nil TimestampRange — "+
+					"SR-5.5 requires chunk envelopes to populate it",
+				i, entriesJoin(ce.Constituents))
+		}
+		if !constituentIDsEqual(env.MatchedConstituents, ce.MatchedIDs) {
+			gotExt := make([]string, 0, len(env.MatchedConstituents))
+			for _, c := range env.MatchedConstituents {
+				gotExt = append(gotExt, extByID[c.ItemID])
+			}
+			return fmt.Sprintf(
+				"expected_chunks[%d]: matched_constituents mismatch\n  want: [%s]\n   got: [%s]",
+				i, entriesJoin(ce.Matched), entriesJoin(gotExt))
+		}
+		conSet := map[int64]struct{}{}
+		for _, id := range ce.ConstituentIDs {
+			conSet[id] = struct{}{}
+		}
+		for j, other := range envs {
+			if j == envIdx {
+				continue
+			}
+			if len(other.Constituents) == 0 {
+				continue
+			}
+			if _, hit := conSet[other.Constituents[0].ItemID]; hit {
+				return fmt.Sprintf(
+					"expected_chunks[%d]: constituent %q co-occurs with its chunk envelope "+
+						"(dedup pin violated)\n  chunk: [%s]\n  offending envelope index=%d",
+					i, extByID[other.Constituents[0].ItemID],
+					entriesJoin(ce.Constituents), j)
+			}
+		}
+	}
+	return ""
+}
+
+// findEnvelopeByConstituentIDs returns the index of the first envelope
+// whose Constituents ItemID sequence equals want, in order; -1 if none.
+func findEnvelopeByConstituentIDs(envs []coretype.Envelope, want []int64) int {
+	for i, e := range envs {
+		if len(e.Constituents) != len(want) {
+			continue
+		}
+		ok := true
+		for j, c := range e.Constituents {
+			if c.ItemID != want[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i
+		}
+	}
+	return -1
+}
+
+// constituentIDsEqual is a length-and-order-sensitive compare between
+// a []Constituent and a []int64.
+func constituentIDsEqual(cs []coretype.Constituent, want []int64) bool {
+	if len(cs) != len(want) {
+		return false
+	}
+	for i, c := range cs {
+		if c.ItemID != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// summarizeEnvelopes renders a short "[first-constituent-ext]xN"
+// description of a result set for failure messages.
+func summarizeEnvelopes(envs []coretype.Envelope, extByID map[int64]string) string {
+	parts := make([]string, 0, len(envs))
+	for _, e := range envs {
+		if len(e.Constituents) == 0 {
+			parts = append(parts, "<no-constituent>")
+			continue
+		}
+		label := extByID[e.Constituents[0].ItemID]
+		if e.TimestampRange != nil {
+			label = "chunk(" + label + "..)"
+		}
+		parts = append(parts, label)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
 }
 
 // semanticPreconditions returns "" when the entry either isn't semantic
@@ -527,6 +653,18 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 			entriesJoin(missing), entriesJoin(unexpected),
 			strings.Join(p1Ext, ", "), strings.Join(p2Ext, ", "),
 			entriesJoin(entry.Expected.Items)))
+	}
+
+	// Chunk expectations (SR-5.5 / SR-5.4) evaluated across the UNION
+	// of both pages so a chunk envelope that landed on either page
+	// counts, and the constituent-co-occurrence sweep spans both pages.
+	if len(entry.ExpectedChunks) > 0 {
+		unionEnvs := make([]coretype.Envelope, 0, len(page1.Results)+len(page2.Results))
+		unionEnvs = append(unionEnvs, page1.Results...)
+		unionEnvs = append(unionEnvs, page2.Results...)
+		if cmsg := evaluateChunkExpectations(entry, unionEnvs, extByID); cmsg != "" {
+			return fail(cmsg)
+		}
 	}
 
 	// Assemble a passing RunResult mirroring the non-paginated shape:

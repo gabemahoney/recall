@@ -242,6 +242,16 @@ func TestQueryPage_QuotaExhaustedResume_ReturnsEmpty(t *testing.T) {
 	assertCursorFieldAbsent(t, page)
 }
 
+// minInt returns the smaller of two ints. Used to cap corpus-sized
+// test parameters against core.MaxK so E7's corpus growth doesn't
+// silently push a per-case k above the surface limit.
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // TestQueryPage_HasMoreLogic tabularizes the has_more contract:
 // HasMore=true iff there are BOTH more candidates AND remaining quota
 // after this page. We drive the two independent factors through real
@@ -287,7 +297,7 @@ func TestQueryPage_HasMoreLogic(t *testing.T) {
 		},
 		{
 			name:        "candidates fewer than pageSize — has_more false",
-			k:           n + 5, // page 1 delivers whole corpus
+			k:           minInt(n+5, core.MaxK), // page 1 delivers whole corpus; cap at MaxK
 			maxTotal:    n + 50,
 			wantHasMore: false,
 		},

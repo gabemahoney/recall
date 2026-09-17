@@ -1,0 +1,34 @@
+# recall-standup — E7 chunker fixture.
+#
+# Six items designed so tier-1 heuristics chunk DETERMINISTICALLY with no
+# tier-2 ambiguity. Layout:
+#
+#   C1..C4 — same author (Mira), sub-10m gaps, no thread_ts. runLen grows
+#            to 4 without an author change; every adjacent pair returns
+#            ConfidentContinuation (gap < borderline threshold, no author
+#            change, no thread mismatch). Result: one chunk row wrapping
+#            all four.
+#   >30m gap → ConfidentBoundary — closes the chunk span.
+#   S1     — singleton (Sanjay). Cannot form a chunk (single item span).
+#   >30m gap → ConfidentBoundary.
+#   S2     — singleton (Wen). Same story.
+#
+# Every item's text carries TokenChunkable so a shared lexical query
+# hits the chunk + both singletons — the interleaved page population
+# that chunk-shape and dedup-across-pages entries need.
+#
+# TokenChunkPeak appears 3x in C1, 1x in C2/C3/C4, 1x in S1, 0x in S2
+# so the chunk envelope's MAX aggregation beats singleton BM25 for the
+# TokenChunkPeak query — placing the chunk on page 1 with the
+# singletons trailing on page 2 (see dedup_cross_page.jsonl).
+#
+# Vocabulary is deliberately kept disjoint from every concept-basis
+# keyword in testkit/concepts.go so the fake embedder's "no false
+# positive activation" invariant (TestConcepts_NoFalsePositiveActivations)
+# still holds after this fixture lands.
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-chunk-one","scope":"recall-standup","timestamp":"2027-01-20T09:00:00Z","author":"mira.okafor","source_ref":"https://slackfake.example/archives/C0STAND/p1706778000010000","text":"ChunkableSentinel99 ChunkablePeak77 ChunkablePeak77 ChunkablePeak77 morning standup kickoff for the recall cadence."}}
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-chunk-two","scope":"recall-standup","timestamp":"2027-01-20T09:03:00Z","author":"mira.okafor","source_ref":"https://slackfake.example/archives/C0STAND/p1706778180020000","text":"ChunkableSentinel99 ChunkablePeak77 followup items still open from yesterday's async digest."}}
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-chunk-three","scope":"recall-standup","timestamp":"2027-01-20T09:07:00Z","author":"mira.okafor","source_ref":"https://slackfake.example/archives/C0STAND/p1706778420030000","text":"ChunkableSentinel99 ChunkablePeak77 action items already assigned to the reviewer rotation."}}
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-chunk-four","scope":"recall-standup","timestamp":"2027-01-20T09:09:00Z","author":"mira.okafor","source_ref":"https://slackfake.example/archives/C0STAND/p1706778540040000","text":"ChunkableSentinel99 ChunkablePeak77 wrap notes queued for the shared context ledger."}}
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-single-alpha","scope":"recall-standup","timestamp":"2027-01-20T11:00:00Z","author":"sanjay.nair","source_ref":"https://slackfake.example/archives/C0STAND/p1706785200050000","text":"ChunkableSentinel99 ChunkablePeak77 lone update landed on the review queue."}}
+{"kind":"new","new_item":{"source":"slackfake","external_id":"corp-standup-single-beta","scope":"recall-standup","timestamp":"2027-01-20T14:00:00Z","author":"wen.taylor","source_ref":"https://slackfake.example/archives/C0STAND/p1706796000060000","text":"ChunkableSentinel99 extra note added to the shared context ledger."}}

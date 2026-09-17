@@ -191,6 +191,7 @@ func TestLoad_ChannelDistribution(t *testing.T) {
 		ChannelSecTriageRing:      7,  // 4 original + 3 E3 semantic fixtures
 		ChannelSearchQualityAlpha: 5,
 		ChannelSearchQualityBeta:  5, // 4 lexical fixtures + 1 E4 hybrid three-hit-kinds "B"
+		ChannelRecallStandup:      6, // E7 chunker fixture: 1 tier-1 chunk (4 items) + 2 singletons
 	}
 	for ch, n := range want {
 		if counts[ch] != n {
@@ -397,6 +398,7 @@ func TestVerifyChannels_DriftBothDirections(t *testing.T) {
 		// ChannelSecTriageRing intentionally omitted.
 		ChannelSearchQualityAlpha: {},
 		ChannelSearchQualityBeta:  {},
+		ChannelRecallStandup:      {},
 	}
 	err := verifyChannels(seen, nil)
 	if err == nil {
@@ -413,6 +415,7 @@ func TestVerifyChannels_DriftBothDirections(t *testing.T) {
 		ChannelSecTriageRing:      {},
 		ChannelSearchQualityAlpha: {},
 		ChannelSearchQualityBeta:  {},
+		ChannelRecallStandup:      {},
 		"corp-orphan-channel":     {},
 	}
 	err2 := verifyChannels(seen2, nil)

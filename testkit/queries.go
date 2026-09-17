@@ -262,6 +262,23 @@ type QueryEntry struct {
 	//     be idempotent across pages.
 	Paginate bool
 
+	// ExpectedChunks pins one-or-more CHUNK envelopes in the returned
+	// result set (E7). Each entry names the constituent external IDs in
+	// their canonical (chronological) order plus the matched-constituent
+	// subset in constituent order. Populated by the loader from the
+	// on-disk `expected_chunks` optional field.
+	//
+	// Runner-side semantics (see queryrunner.go):
+	//   - Every ChunkExpectation must map to some envelope in the result
+	//     set whose Constituents ItemID sequence == ConstituentIDs AND
+	//     whose MatchedConstituents ItemID sequence == MatchedIDs.
+	//   - The matched envelope must carry a non-nil TimestampRange
+	//     (SR-5.5 chunk-vs-singleton discriminator).
+	//   - No constituent of a matched chunk may co-occur as the first
+	//     constituent of ANY OTHER envelope in the result set (SR-5.4
+	//     within-page pin).
+	ExpectedChunks []ChunkExpectation
+
 	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage when
 	// the runner dispatches through core.QueryPage (E6). 0 is the
 	// disabled sentinel — the field was omitted from the entry file and
@@ -273,6 +290,30 @@ type QueryEntry struct {
 	// `"half_life_days":0` is a load error, whereas OMISSION defaults
 	// to disabled and imposes no validation).
 	HalfLifeDays float64
+}
+
+// ChunkExpectation pins one chunk envelope's constituent order and
+// matched-constituent list. External IDs (Constituents / Matched) are
+// resolved against the corpus Handle at load time to internal
+// coretype.Item.ID values (ConstituentIDs / MatchedIDs) so the runner
+// can compare against Envelope.Constituents / MatchedConstituents
+// without a Handle round-trip.
+//
+// Matched MUST be a subset of Constituents (loader-enforced) and
+// appear in the SAME order — SR-5.2's "in constituent order" rule.
+type ChunkExpectation struct {
+	// Constituents is the ordered list of external IDs the chunk
+	// envelope is expected to carry, in chronological order (chunker
+	// write-time order).
+	Constituents []string
+	// ConstituentIDs is Constituents resolved to internal IDs.
+	ConstituentIDs []int64
+	// Matched is the subset of Constituents whose text is expected to
+	// have passed the query filter (SR-5.2's MatchedConstituents),
+	// preserved in constituent order.
+	Matched []string
+	// MatchedIDs is Matched resolved to internal IDs.
+	MatchedIDs []int64
 }
 
 // SetupAnnotation is one loaded, validated setup step. Item is the
@@ -337,6 +378,15 @@ type rawEntry struct {
 	HalfLifeDays     *float64           `json:"half_life_days,omitempty"`
 	Paginate         bool               `json:"paginate,omitempty"`
 	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
+	ExpectedChunks   []rawChunkExpect   `json:"expected_chunks,omitempty"`
+}
+
+// rawChunkExpect is the on-disk shape of one chunk-envelope pin.
+// External IDs are authored verbatim; the loader resolves them and
+// verifies matched ⊆ constituents in constituent order.
+type rawChunkExpect struct {
+	Constituents []string `json:"constituents"`
+	Matched      []string `json:"matched"`
 }
 
 // rawSetupAnnotate is the on-disk shape of one setup-annotate step.
@@ -674,6 +724,11 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 			raw.Name, OrderingRecencyNoop, len(expected.Items))
 	}
 
+	chunks, err := resolveChunkExpectations(raw.Name, raw.ExpectedChunks, h)
+	if err != nil {
+		return QueryEntry{}, err
+	}
+
 	return QueryEntry{
 		Name:             raw.Name,
 		Mode:             mode,
@@ -685,7 +740,69 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		Paginate:         raw.Paginate,
 		SetupAnnotations: setup,
 		HalfLifeDays:     halfLifeDays,
+		ExpectedChunks:   chunks,
 	}, nil
+}
+
+// resolveChunkExpectations validates the on-disk chunk-envelope pins
+// and resolves their external IDs against the corpus Handle.
+// A dangling ID, an empty constituent list, or a Matched entry not
+// present in Constituents (or out of constituent order) fails at load
+// naming entry+field.
+func resolveChunkExpectations(entryName string, raw []rawChunkExpect, h *Handle) ([]ChunkExpectation, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]ChunkExpectation, 0, len(raw))
+	for i, r := range raw {
+		if len(r.Constituents) < 2 {
+			return nil, fmt.Errorf(
+				"entry %q: expected_chunks[%d].constituents: need >=2 (got %d) — "+
+					"a chunk envelope wraps a multi-item span",
+				entryName, i, len(r.Constituents))
+		}
+		conIDs := make([]int64, 0, len(r.Constituents))
+		conSet := map[string]int{} // ext -> position in Constituents
+		for j, ext := range r.Constituents {
+			it, ok := h.Items[ext]
+			if !ok {
+				return nil, fmt.Errorf(
+					"entry %q: expected_chunks[%d].constituents[%d]: unknown external ID %q",
+					entryName, i, j, ext)
+			}
+			conIDs = append(conIDs, it.ID)
+			conSet[ext] = j
+		}
+		if len(r.Matched) == 0 {
+			return nil, fmt.Errorf(
+				"entry %q: expected_chunks[%d].matched: empty (must list ≥1 constituent that passed the filter)",
+				entryName, i)
+		}
+		matchedIDs := make([]int64, 0, len(r.Matched))
+		lastPos := -1
+		for j, ext := range r.Matched {
+			pos, in := conSet[ext]
+			if !in {
+				return nil, fmt.Errorf(
+					"entry %q: expected_chunks[%d].matched[%d]: %q is not one of the listed constituents",
+					entryName, i, j, ext)
+			}
+			if pos <= lastPos {
+				return nil, fmt.Errorf(
+					"entry %q: expected_chunks[%d].matched: entries must appear in constituent order (SR-5.2)",
+					entryName, i)
+			}
+			lastPos = pos
+			matchedIDs = append(matchedIDs, h.Items[ext].ID)
+		}
+		out = append(out, ChunkExpectation{
+			Constituents:   append([]string(nil), r.Constituents...),
+			ConstituentIDs: conIDs,
+			Matched:        append([]string(nil), r.Matched...),
+			MatchedIDs:     matchedIDs,
+		})
+	}
+	return out, nil
 }
 
 // resolveSetupAnnotations validates each raw setup-annotate step and

@@ -1,0 +1,54 @@
+package testkit
+
+// Chunk-worker drain step for the acceptance harness (E7).
+//
+// The seed corpus enqueues one pending_chunk row per ingested new_item.
+// The chunker worker rewrites those rows into `chunks` table entries
+// that internal/core's chunkifyEnvelopes then reads via
+// store.ChunksForItems. Until the drain runs, the chunks table is
+// empty and every query behaves as if no item belonged to any chunk —
+// silently defeating the chunk-envelope contract this Epic exists to
+// prove.
+//
+// Load's existing Drain option targets pending_embed only. This helper
+// runs a second drain pass over pending_chunk on a Handle that Load
+// already prepared with an embedder (the chunker requires one to embed
+// each derived chunk_text). It is the single call every chunk-aware
+// acceptance test makes right after testkit.Load returns.
+
+import (
+	"context"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/worker"
+)
+
+// DrainChunkQueue drives the ChunkWorker to Drain-completion on the
+// supplied Handle. The Handle MUST have been loaded with a non-nil
+// Embedder (Options.Embedder set); the chunker embeds each derived
+// chunk_text before writing the chunks row, so a nil embedder is a
+// caller bug that Fatalf's rather than silently no-op.
+//
+// The chunker is constructed here (not on the Handle) so this helper
+// stays a pure test-harness extension — no production plumbing lands
+// on Handle for a workflow only tests need.
+func DrainChunkQueue(tb testing.TB, h *Handle) {
+	tb.Helper()
+	if h == nil || h.Store == nil {
+		tb.Fatalf("testkit.DrainChunkQueue: nil handle or store")
+	}
+	if h.Embedder == nil {
+		tb.Fatalf("testkit.DrainChunkQueue: Handle has no Embedder — " +
+			"Load with Options.Embedder set (the chunker embeds each derived chunk_text)")
+	}
+	cw, err := worker.NewChunkWorker(worker.ChunkOptions{
+		Store:    h.Store,
+		Embedder: h.Embedder,
+	})
+	if err != nil {
+		tb.Fatalf("testkit.DrainChunkQueue: NewChunkWorker: %v", err)
+	}
+	if _, err := cw.Drain(context.Background()); err != nil {
+		tb.Fatalf("testkit.DrainChunkQueue: Drain: %v", err)
+	}
+}

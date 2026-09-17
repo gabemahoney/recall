@@ -1,0 +1,17 @@
+# SR-10.4 chunk-vs-constituent dedup across page boundaries (E7).
+#
+# TokenChunkPeak has an asymmetric distribution: 3x in C1, 1x each in
+# C2/C3/C4, 1x in SingleAlpha, 0x in SingleBeta (see
+# testdata/corpus/recall-standup.jsonl). The lexical query hits five
+# items; after chunkifyEnvelopes folds C1..C4 into their chunk
+# envelope, the ranked stream contains exactly TWO envelopes:
+#
+#   - chunk(C1..C4) — MAX aggregation surfaces C1's 3x-TF BM25 score;
+#   - SingleAlpha singleton — 1x TF, strictly lower BM25.
+#
+# k=1 splits that stream across two pages: page 1 is the chunk, page 2
+# is SingleAlpha. Absent SR-5.4 dedup a constituent of the chunk that
+# scored on its own could have landed on either page — the paginator's
+# union-membership assertion + the expected_chunks constituent-
+# co-occurrence sweep together pin that no such constituent surfaces.
+{"name":"chunking-dedup-cross-page","mode":"lexical","text":"ChunkablePeak77","k":1,"filter":{"source":"slackfake","scope":"recall-standup"},"paginate":true,"expected":{"ordering":"set","items":["corp-standup-chunk-one","corp-standup-single-alpha"]},"expected_chunks":[{"constituents":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"matched":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"]}]}
