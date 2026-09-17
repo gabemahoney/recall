@@ -7,9 +7,15 @@ package core
 //
 //   - Version byte first. The wire layout is exactly:
 //         [ 1 byte version | JSON-encoded CursorPayload ]
-//     then URL-safe unpadded base64. When E6 (or any later epic) needs
-//     to extend the payload schema, it bumps the version byte and
-//     teaches Decode to accept the new value. Fields do NOT get
+//     then URL-safe unpadded base64. The version byte is bumped ONLY
+//     for wire-INCOMPATIBLE payload changes — a rename, a type change,
+//     a removed field, a semantics change on an existing field, or any
+//     shape a v1 decoder would misread. Purely ADDITIVE fields tagged
+//     `json:",omitempty"` extend v1 without a bump: an old encoder
+//     omits the field and a new decoder reads its zero value, so both
+//     directions round-trip cleanly (E6's NormalizedQuery.HalfLifeDays
+//     is the reference case — added under v1, disabled sentinel is 0,
+//     omitempty keeps pre-E6 tokens byte-identical). Fields do NOT get
 //     reserved placeholders (PM decision).
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version

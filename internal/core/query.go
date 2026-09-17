@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
@@ -126,6 +127,19 @@ type queryConfig struct {
 	// validation is bypassed on the retrieval-limit side; the caller
 	// (QueryPage) has already validated its own PageRequest.
 	retrievalLimit int
+	// halfLifeDays > 0 arms the recency-bias decay stage (SR-5.3, E6);
+	// <= 0 is the disabled sentinel and the stage is skipped entirely.
+	// Set by the pagination orchestrator (QueryPage) from the normalized
+	// query's frozen HalfLifeDays field; single-shot callers omit this
+	// option and their scores flow through untouched (E4 byte-identical
+	// behavior preserved).
+	halfLifeDays float64
+	// referenceTime is the frozen instant the decay stage measures age
+	// against. Populated alongside halfLifeDays by the pagination
+	// orchestrator (page 1 captures time.Now once, cursor round-trips it
+	// verbatim, resumed pages read it from the cursor); the decay stage
+	// NEVER reads the wall clock itself (SR-5.3 pure function contract).
+	referenceTime time.Time
 }
 
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
@@ -149,6 +163,19 @@ func withRetrievalLimit(n int) QueryOption {
 	return func(c *queryConfig) { c.retrievalLimit = n }
 }
 
+// withRecencyDecay arms the SR-5.3 decay stage. halfLifeDays > 0 enables
+// the stage; halfLifeDays <= 0 is the disabled sentinel and the stage is
+// skipped. referenceTime is the frozen instant age is measured against
+// (page 1 captures it, resumed pages read it from the cursor). Only the
+// pagination orchestrator sets this option — single-shot callers omit it
+// so E4 behavior is byte-identical.
+func withRecencyDecay(halfLifeDays float64, referenceTime time.Time) QueryOption {
+	return func(c *queryConfig) {
+		c.halfLifeDays = halfLifeDays
+		c.referenceTime = referenceTime
+	}
+}
+
 // Query executes a request against the given open store and returns up
 // to K envelopes. It never returns nil — an empty result is a
 // zero-length slice so JSON serializes as `[]`, not `null`.
@@ -168,6 +195,10 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	if err != nil {
 		return nil, err
 	}
+	var (
+		envs   []coretype.Envelope
+		derr   error
+	)
 	switch mode {
 	case coretype.RetrievalModeBrowse:
 		// Two ways to land here: (a) no-text request (text absent or
@@ -176,17 +207,43 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// (b) explicit Mode=browse with text present — accepted as a
 		// valid enum value; the text payload is ignored rather than
 		// treated as an error, matching the no-text-with-mode symmetry.
+		// Browse never runs through the decay stage (SR-5.3 "no text"
+		// guard falls out of the dispatch shape — no score to re-weight).
 		return browseQuery(ctx, s, req, cfg.retrievalLimit)
 	case coretype.RetrievalModeLexical:
-		return queryLexicalImpl(ctx, s, req, false, cfg.retrievalLimit)
+		envs, derr = queryLexicalImpl(ctx, s, req, false, cfg.retrievalLimit)
 	case coretype.RetrievalModeSemantic:
-		return querySemantic(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, derr = querySemantic(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	case coretype.RetrievalModeHybrid:
-		return queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, derr = queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	default:
 		// resolveMode already validated the enum; this is unreachable.
 		return nil, &UnknownModeError{Mode: mode}
 	}
+	if derr != nil {
+		return nil, derr
+	}
+	// SR-5.3 decay stage: post-fusion for hybrid, post raw scoring for
+	// semantic/lexical, strictly BEFORE the pagination engine slices.
+	// Guards (SR-5.3 no-op cases):
+	//
+	//   - halfLifeDays <= 0: disabled sentinel — the caller did not pass
+	//     --half-life-days. applyRecencyDecay itself no-ops on this
+	//     value, so the check here is redundant BUT keeping it explicit
+	//     avoids the filter-hasTimeRange check when the sentinel already
+	//     disabled the stage.
+	//   - filter carries an after or before bound: an explicit time
+	//     range already constrains the time dimension; SR-5.3 mandates
+	//     the decay stage be skipped SILENTLY. The guard lives here (in
+	//     the core), not on any surface, so every future binding
+	//     inherits it.
+	//
+	// The "no text" case is handled by dispatch: no text → resolveMode
+	// returns browse → the browse branch above returns early.
+	if cfg.halfLifeDays > 0 && !req.Filter.hasTimeRange() {
+		envs = applyRecencyDecay(envs, cfg.halfLifeDays, cfg.referenceTime, mode)
+	}
+	return envs, nil
 }
 
 // browseQuery is the E1 browse path — newest-first, filter-only, no

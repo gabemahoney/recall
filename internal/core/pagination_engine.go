@@ -87,11 +87,12 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		// it. UTC so the wire format is timezone-invariant.
 		refTime = time.Now().UTC()
 		norm = NormalizedQuery{
-			Mode:     req.Mode,
-			Text:     req.Text,
-			Filter:   req.Filter.Spec(),
-			K:        k,
-			MaxTotal: maxTotal,
+			Mode:         req.Mode,
+			Text:         req.Text,
+			Filter:       req.Filter.Spec(),
+			K:            k,
+			MaxTotal:     maxTotal,
+			HalfLifeDays: req.HalfLifeDays,
 		}
 	}
 
@@ -175,6 +176,12 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	}
 	widened := append([]QueryOption(nil), opts...)
 	widened = append(widened, withRetrievalLimit(retrievalLimit))
+	// Arm the SR-5.3 decay stage from the normalized-query blob so
+	// resumed pages decay against the same half-life the fresh query
+	// captured. refTime is the frozen page-1 instant round-tripped via
+	// the cursor. HalfLifeDays == 0 is the disabled sentinel; the option
+	// still flows through and the stage no-ops inside Query.
+	widened = append(widened, withRecencyDecay(norm.HalfLifeDays, refTime))
 
 	all, err := Query(ctx, s, qreq, widened...)
 	if err != nil {

@@ -80,6 +80,16 @@ type PageRequest struct {
 	// nothing on its own — the core's cursor codec (cursor.go) owns
 	// decode + validation; the CLI only surfaces the typed error.
 	Cursor string
+
+	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage; <= 0
+	// is the disabled sentinel (E6). Surface validation (rejecting
+	// zero / negative / non-finite / non-numeric input naming the flag)
+	// is the CLI's job — see cmd/recall/query.go — so QueryPage trusts
+	// the value it receives here as already-finite and non-negative.
+	// The value flows into the outgoing cursor's NormalizedQuery blob
+	// so resumed pages decay against the same half-life the fresh
+	// query captured.
+	HalfLifeDays float64
 }
 
 // KeysetPosition is the deterministic resume anchor. SortKey is the
@@ -143,6 +153,14 @@ type NormalizedQuery struct {
 	Filter   FilterSpec
 	K        int
 	MaxTotal int
+	// HalfLifeDays is the SR-5.3 decay parameter frozen at page 1 (E6).
+	// The zero value is the disabled sentinel — omitempty keeps the
+	// cursor wire compact for pre-E6-style queries so a caller that
+	// never passes --half-life-days sees no bloat on the token. Every
+	// page in a chain reads this field from the cursor VERBATIM so
+	// resumption decays against the same half-life the fresh query
+	// captured.
+	HalfLifeDays float64 `json:",omitempty"`
 }
 
 // Page is the core's paginated response. Results is always non-nil (an

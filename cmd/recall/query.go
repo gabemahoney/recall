@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -40,8 +41,9 @@ var validModeSurface = []string{
 // (SR-5.4 "canonical field-name list") that MUST NOT combine with
 // --cursor. Positional [text] is checked separately (not a flag). The
 // design pin: --json and --state-dir are presentation/environment and
-// ARE allowed with --cursor. When E6 lands --half-life-days, it goes
-// here.
+// ARE allowed with --cursor. --half-life-days is the E6 recency-bias
+// knob and is a fresh-query parameter (round-trips through the
+// cursor's normalized query), so it belongs on this list.
 var cursorConflictFlags = []string{
 	"mode",
 	"source",
@@ -52,6 +54,7 @@ var cursorConflictFlags = []string{
 	"filter",
 	"k",
 	"max-total",
+	"half-life-days",
 }
 
 // newQueryCmd registers the `query` subcommand.
@@ -86,11 +89,12 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		before   string
 		author   string
 		rawPairs []string
-		k        int
-		maxTotal int
-		cursor   string
-		asJSON   bool
-		mode     string
+		k            int
+		maxTotal     int
+		cursor       string
+		asJSON       bool
+		mode         string
+		halfLifeDays float64
 	)
 
 	cmd := &cobra.Command{
@@ -168,6 +172,25 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("--max-total: must be >= 1 (got %d)", maxTotal)
 			}
 
+			// --half-life-days surface validation (SR-5.3). Reject at
+			// the surface — never silently coerce — for zero, negative,
+			// ±Inf, NaN. Non-numeric input is caught by cobra's Float64
+			// parser before we get here and surfaces with the flag name
+			// already attached. Rejection happens BEFORE any DB access,
+			// mirroring --k / --max-total. Fractional values are
+			// accepted (SR-5.3 pins "positive finite"); the caller can
+			// pass 0.5 for a half-day half-life.
+			if f.Changed("half-life-days") {
+				switch {
+				case math.IsNaN(halfLifeDays):
+					return fmt.Errorf("--half-life-days: must be a positive finite number (got NaN)")
+				case math.IsInf(halfLifeDays, 0):
+					return fmt.Errorf("--half-life-days: must be a positive finite number (got %v)", halfLifeDays)
+				case halfLifeDays <= 0:
+					return fmt.Errorf("--half-life-days: must be > 0 (got %v)", halfLifeDays)
+				}
+			}
+
 			afterT, err := parseTimeFlag("--after", after)
 			if err != nil {
 				return err
@@ -212,6 +235,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Mode:      coretype.RetrievalMode(mode),
 				MaxTotal:  maxTotal,
 				Cursor:    cursor,
+				// halfLifeDays is 0 when the flag was omitted — the
+				// core treats that as the disabled sentinel (SR-5.3),
+				// so no branch is needed here to translate omission.
+				HalfLifeDays: halfLifeDays,
 			}
 
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, core.WithEmbedder(embedder))
@@ -262,6 +289,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&cursor, "cursor", "", "resume token from a prior page (exclusive with fresh-query flags)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")
+	f.Float64Var(&halfLifeDays, "half-life-days", 0,
+		"recency-bias half-life in days (SR-5.3; positive finite, fractional accepted); "+
+			"absent or 0 disables the decay stage. Silently no-ops when --after/--before "+
+			"is set or the query has no text.")
 	return cmd
 }
 

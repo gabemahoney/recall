@@ -135,6 +135,15 @@ func (f Filter) Spec() FilterSpec {
 // Used by Query to decide whether the annotation-join is needed.
 func (f Filter) HasPairs() bool { return len(f.pairs) > 0 }
 
+// hasTimeRange reports whether either the After or Before bound was
+// supplied. Used by the SR-5.3 decay stage as the "explicit time range
+// already constrains the time dimension" no-op guard. Unexported —
+// consumed only from within package core (Query's decay callsite);
+// exported access to the bounds goes through Spec() where it already is.
+func (f Filter) hasTimeRange() bool {
+	return !f.after.IsZero() || !f.before.IsZero()
+}
+
 // matchesItem is the single evaluation path for the pair predicates.
 // SR-1.6: metadata-attached and annotation-attached pairs share this
 // function; there is no second evaluation site.
