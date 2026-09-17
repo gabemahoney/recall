@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,51 @@ import (
 
 	"github.com/gabemahoney/recall/internal/config"
 )
+
+// unmarshalQueryPage decodes the E5 page-shaped `recall query --json`
+// stdout and returns the results array as []map[string]any — the shape
+// every existing envelope-level assertion in this package works
+// against. Pre-E5 tests unmarshaled stdout directly as an array; the
+// new wire shape wraps it under "results" (SR-5.4 pagination). All
+// legacy call sites route through this helper so the wrapper key stays
+// centralized.
+func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
+	t.Helper()
+	var page struct {
+		Results []map[string]any `json:"results"`
+		HasMore bool             `json:"has_more"`
+		Cursor  *string          `json:"cursor,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	if page.Results == nil {
+		// Preserve the pre-E5 invariant that an empty envelope list
+		// serializes as `[]` not `null`; a nil Results after decoding
+		// means the "results" key was missing, which is a wire-shape
+		// bug worth failing loudly.
+		t.Fatalf("query --json: missing or null results key (%q)", stdout)
+	}
+	return page.Results
+}
+
+// queryPageResultsRaw returns the raw JSON bytes of the results array
+// so tests that already know how to unmarshal into a typed envelope
+// slice ([]coretype.Envelope) can pipe the bytes through their
+// existing decoder without a second decode pass.
+func queryPageResultsRaw(t testing.TB, stdout string) []byte {
+	t.Helper()
+	var page struct {
+		Results json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	if len(page.Results) == 0 {
+		t.Fatalf("query --json: missing results key (%q)", stdout)
+	}
+	return page.Results
+}
 
 // isolate scrubs environment so Execute doesn't inherit a real state dir and
 // pins HOME to a temp dir so any accidental default resolution stays hermetic.

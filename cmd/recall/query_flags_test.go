@@ -256,10 +256,7 @@ func TestQueryFlags_RepeatedFilterAccumulatesAsAND_B(t *testing.T) {
 		t.Fatalf("query with 2 accumulated --filter: exit %d. stderr=%q", code, stderr)
 	}
 
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON array: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("expected exactly 1 item to satisfy both --filter pairs, got %d", len(envs))
 	}
@@ -361,10 +358,7 @@ func TestQueryFlags_DefaultModeIsSemantic_M(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("no-mode text query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("default-mode paraphrase query returned 0 envelopes; expected >=1")
 	}
@@ -395,10 +389,7 @@ func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("default k query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 8 {
 		t.Fatalf("default --k should cap at 8, got %d", len(envs))
 	}

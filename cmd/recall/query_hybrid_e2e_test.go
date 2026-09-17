@@ -17,7 +17,6 @@ package main
 // suffixes in the same package.
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/gabemahoney/recall/testkit"
@@ -46,10 +45,7 @@ func TestQueryHybridE2E_ModeHybridJSONReachesTrio(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("hybrid CLI: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("hybrid CLI: 0 envelopes; expected trio in top-k")
 	}

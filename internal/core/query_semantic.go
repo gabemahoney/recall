@@ -70,13 +70,16 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 // the whitespace-only → browse normalization (that already happened
 // upstream — a zero-embedder-call guarantee that this file preserves
 // by not embedding until AFTER the candidate resolution).
-func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest) ([]coretype.Envelope, error) {
+func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
 	if emb == nil {
 		return nil, ErrEmbedderNotConfigured
 	}
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err
+	}
+	if retrievalLimit > 0 {
+		k = retrievalLimit
 	}
 
 	envelopes := make([]coretype.Envelope, 0)

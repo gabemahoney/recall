@@ -117,6 +117,15 @@ type QueryOption func(*queryConfig)
 
 type queryConfig struct {
 	embedder Embedder
+	// retrievalLimit, when > 0, overrides req.K for the retrieval-limit
+	// application inside each mode (browse cap, FTS LIMIT, KNN k,
+	// hybrid legs). Set by the pagination orchestrator (QueryPage) so
+	// the underlying pipeline can fetch a widened candidate slice
+	// without being bounded by page k or MaxK; unset for single-shot
+	// callers so E1-E4 behavior is byte-identical. When set, K
+	// validation is bypassed on the retrieval-limit side; the caller
+	// (QueryPage) has already validated its own PageRequest.
+	retrievalLimit int
 }
 
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
@@ -129,6 +138,15 @@ type queryConfig struct {
 // through the same option in QueryStateDir.
 func WithEmbedder(e Embedder) QueryOption {
 	return func(c *queryConfig) { c.embedder = e }
+}
+
+// withRetrievalLimit is the package-internal seam the pagination
+// orchestrator uses to widen the underlying retrieval fetch beyond
+// req.K (and beyond MaxK). Unexported: only QueryPage should set this,
+// because it upholds the corresponding delivery cap via slicing +
+// max_total quota.
+func withRetrievalLimit(n int) QueryOption {
+	return func(c *queryConfig) { c.retrievalLimit = n }
 }
 
 // Query executes a request against the given open store and returns up
@@ -158,13 +176,13 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// (b) explicit Mode=browse with text present — accepted as a
 		// valid enum value; the text payload is ignored rather than
 		// treated as an error, matching the no-text-with-mode symmetry.
-		return browseQuery(ctx, s, req)
+		return browseQuery(ctx, s, req, cfg.retrievalLimit)
 	case coretype.RetrievalModeLexical:
-		return queryLexical(ctx, s, req)
+		return queryLexicalImpl(ctx, s, req, false, cfg.retrievalLimit)
 	case coretype.RetrievalModeSemantic:
-		return querySemantic(ctx, s, cfg.embedder, req)
+		return querySemantic(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	case coretype.RetrievalModeHybrid:
-		return queryHybrid(ctx, s, cfg.embedder, req)
+		return queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	default:
 		// resolveMode already validated the enum; this is unreachable.
 		return nil, &UnknownModeError{Mode: mode}
@@ -174,10 +192,19 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 // browseQuery is the E1 browse path — newest-first, filter-only, no
 // text payload. It is byte-identical to the pre-E2 Query behavior and
 // pinned by the E1 tests.
-func browseQuery(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
+//
+// retrievalLimit, when > 0, overrides req.K for BOTH the store LIMIT
+// and the in-Go cap loop below. The pagination orchestrator sets it so
+// the underlying fetch is wide enough to serve the current page + a
+// "has-more" probe; single-shot callers pass 0 so behavior is
+// byte-identical to E1.
+func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err
+	}
+	if retrievalLimit > 0 {
+		k = retrievalLimit
 	}
 
 	envelopes := make([]coretype.Envelope, 0)

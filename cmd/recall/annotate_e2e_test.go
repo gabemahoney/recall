@@ -65,10 +65,7 @@ func queryTagJSONX(t *testing.T, stateDir, tag string) (int, []map[string]any, s
 	if code != 0 {
 		return code, nil, stderr
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("query --json parse: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	return code, envs, stderr
 }
 
@@ -85,10 +82,7 @@ func queryKVJSONX(t *testing.T, stateDir, key, val string) (int, []map[string]an
 	if code != 0 {
 		return code, nil, stderr
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("query --json parse: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	return code, envs, stderr
 }
 

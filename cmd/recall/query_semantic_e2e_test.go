@@ -22,7 +22,6 @@ package main
 // same package.
 
 import (
-	"encoding/json"
 	"math"
 	"strings"
 	"testing"
@@ -108,10 +107,7 @@ func TestQuerySemanticE2E_DefaultModeJSONReachesTarget(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("default-mode semantic query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON array: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("no envelopes returned; conceptual paraphrase must recall >=1 item")
 	}
@@ -185,13 +181,8 @@ func TestQuerySemanticE2E_ExplicitModeMatchesDefault(t *testing.T) {
 		t.Fatalf("explicit run: exit %d. stderr=%q", codeE, expErr)
 	}
 
-	var defEnvs, expEnvs []map[string]any
-	if err := json.Unmarshal([]byte(defOut), &defEnvs); err != nil {
-		t.Fatalf("default json: %v", err)
-	}
-	if err := json.Unmarshal([]byte(expOut), &expEnvs); err != nil {
-		t.Fatalf("explicit json: %v", err)
-	}
+	defEnvs := unmarshalQueryPage(t, defOut)
+	expEnvs := unmarshalQueryPage(t, expOut)
 	if len(defEnvs) != len(expEnvs) {
 		t.Fatalf("default len=%d != explicit len=%d", len(defEnvs), len(expEnvs))
 	}
@@ -224,10 +215,7 @@ func TestQuerySemanticE2E_TableAgreesWithJSON(t *testing.T) {
 	if codeJ != 0 {
 		t.Fatalf("json run exit %d. stderr=%q", codeJ, jsonErr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(jsonOut), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, jsonOut)
 	wantIDs := idsFromEnvsB(envs)
 	if len(wantIDs) == 0 {
 		t.Fatalf("json returned 0 envelopes; test setup expected paraphrase match")
@@ -281,10 +269,7 @@ func TestQuerySemanticE2E_PositiveScopeFilterComposes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("semantic + scope: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("semantic + scope: 0 envelopes; paraphrase target lives in scope")
 	}
@@ -328,8 +313,14 @@ func TestQuerySemanticE2E_NegativeFilterEmptyList(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("negative filter must exit 0, got %d. stderr=%q", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != "[]" {
-		t.Fatalf("negative filter must emit `[]`, got %q", stdout)
+	// E5: `--json` emits the page shape; empty results is
+	// {"results":[],"has_more":false} with no cursor field.
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 0 {
+		t.Fatalf("negative filter must emit empty results, got %d envelopes (%q)", len(envs), stdout)
+	}
+	if strings.Contains(stdout, "\"cursor\"") {
+		t.Fatalf("empty page must omit cursor field entirely, got %q", stdout)
 	}
 }
 
@@ -353,10 +344,7 @@ func TestQuerySemanticE2E_FakeSeamHonoredWithUnreachableTEI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("fake tier + unreachable TEI must exit 0; got %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("fake seam pin: 0 envelopes; expected semantic recall via fake backend")
 	}

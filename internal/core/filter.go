@@ -113,6 +113,24 @@ func NewFilter(spec FilterSpec) (Filter, error) {
 // empty result set without querying (After > Before).
 func (f Filter) TrivialEmpty() bool { return f.trivialEmpty }
 
+// Spec reconstructs the FilterSpec this Filter was built from. Used by
+// the pagination codec (E5) so a cursor's normalized-query blob can
+// round-trip through JSON without depending on Filter's unexported
+// fields. The reconstruction is lossless: NewFilter(f.Spec()) yields a
+// Filter equivalent to f.
+func (f Filter) Spec() FilterSpec {
+	pairs := make([]KV, 0, len(f.pairs))
+	pairs = append(pairs, f.pairs...)
+	return FilterSpec{
+		Source: f.source,
+		Scope:  f.scope,
+		Author: f.author,
+		After:  f.after,
+		Before: f.before,
+		Pairs:  pairs,
+	}
+}
+
 // HasPairs reports whether the filter carries any key/value predicates.
 // Used by Query to decide whether the annotation-join is needed.
 func (f Filter) HasPairs() bool { return len(f.pairs) > 0 }

@@ -26,7 +26,7 @@ import (
 // resolved mode is RetrievalModeLexical; expects req.hasText() to be
 // true (Query.resolveMode enforces this).
 func queryLexical(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
-	return queryLexicalImpl(ctx, s, req, false)
+	return queryLexicalImpl(ctx, s, req, false, 0)
 }
 
 // queryLexicalAny is the OR-token variant of queryLexical used SOLELY
@@ -41,8 +41,8 @@ func queryLexical(ctx context.Context, s *store.Store, req QueryRequest) ([]core
 // produce a ranked recall population that BM25 can order by
 // token-overlap density. Pure lexical mode remains AND (E2 exact-token
 // contract). Decision recorded on t2.o7w.id.ot.
-func queryLexicalAny(ctx context.Context, s *store.Store, req QueryRequest) ([]coretype.Envelope, error) {
-	return queryLexicalImpl(ctx, s, req, true)
+func queryLexicalAny(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
+	return queryLexicalImpl(ctx, s, req, true, retrievalLimit)
 }
 
 // queryLexicalImpl is the shared body of queryLexical and
@@ -51,10 +51,13 @@ func queryLexicalAny(ctx context.Context, s *store.Store, req QueryRequest) ([]c
 // behavior; anyToken=true routes to LexicalSearchAny for hybrid's
 // lexical leg. The Mode label on emitted envelopes is
 // RetrievalModeLexical in both cases — hybrid re-labels via fusion.
-func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, anyToken bool) ([]coretype.Envelope, error) {
+func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, anyToken bool, retrievalLimit int) ([]coretype.Envelope, error) {
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err
+	}
+	if retrievalLimit > 0 {
+		k = retrievalLimit
 	}
 
 	envelopes := make([]coretype.Envelope, 0)

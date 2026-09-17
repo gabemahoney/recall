@@ -9,7 +9,6 @@ package main
 // Handle data at runtime (SR-10.1).
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
@@ -108,10 +107,7 @@ func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
 		t.Fatalf("epic acceptance: exit %d. stderr=%q", code, stderr)
 	}
 
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("stdout must be JSON array: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 8 {
 		t.Fatalf("--k default should cap at 8, got %d", len(envs))
 	}
@@ -162,10 +158,7 @@ func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
 	}
 
 	// JSON: parse and compare IDs.
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(jsonOut), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, jsonOut)
 	gotJSONIDs := idsFromEnvsB(envs)
 	if len(gotJSONIDs) != len(wantIDs) {
 		t.Fatalf("json len=%d want=%d", len(gotJSONIDs), len(wantIDs))
@@ -240,9 +233,15 @@ func TestQuery_JSONEmptyList_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("empty-match json: exit %d. stderr=%q", code, stderr)
 	}
-	trimmed := strings.TrimSpace(stdout)
-	if trimmed != "[]" {
-		t.Fatalf("empty-match json must be exactly `[]`, got %q", trimmed)
+	// E5 page shape: empty results is {"results":[],"has_more":false}
+	// with no cursor field. The single-serialization-source invariant
+	// still holds — `results` is always a non-nil `[]`, never `null`.
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 0 {
+		t.Fatalf("empty-match must emit empty results, got %d envelopes (%q)", len(envs), stdout)
+	}
+	if strings.Contains(stdout, "\"cursor\"") {
+		t.Fatalf("final page must omit cursor field entirely, got %q", stdout)
 	}
 }
 
@@ -261,8 +260,9 @@ func TestQuery_NonexistentPropertyFilter_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("nonexistent-property filter must exit 0, got %d. stderr=%q", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != "[]" {
-		t.Fatalf("nonexistent-property json must be `[]`, got %q", stdout)
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 0 {
+		t.Fatalf("nonexistent-property must emit empty results, got %d envelopes (%q)", len(envs), stdout)
 	}
 }
 
@@ -283,10 +283,7 @@ func TestQuery_KHonoredEndToEnd_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("--k 3 exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 3 {
 		t.Fatalf("--k 3 must return 3 envelopes, got %d", len(envs))
 	}

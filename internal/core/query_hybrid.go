@@ -53,7 +53,7 @@ import (
 // multiplier, no separate "fusion k" — matching the plain reading
 // of SR-5.1. A future recall-tuning epic can widen the leg-side
 // candidate depth without changing the fusion contract.
-func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest) ([]coretype.Envelope, error) {
+func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
 	// Precondition: hybrid's semantic leg needs an embedder. Surface
 	// the SAME sentinel a bare semantic query would (ErrEmbedderNot-
 	// Configured) so unit tests that omit the option get a legible
@@ -68,6 +68,29 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, err
+	}
+	// Pagination signal (E5 orchestrator decision on escalation #1):
+	// retrievalLimit > 0 iff QueryPage is driving this call. On the
+	// paginated path, QueryPage pins retrievalLimit to the cursor-
+	// frozen k (never wider), so each leg runs at depth k and the
+	// hybrid fusion output is the FULL fused pool (up to ~2*k
+	// envelopes across the union of the two legs) — the pagination
+	// engine slices from that pool. Single-shot callers pass
+	// retrievalLimit==0, and the final `fused[:k]` cap below preserves
+	// E4's hybrid-k contract byte-identically.
+	//
+	// Why hybrid does NOT widen to maxTotal+1 like the other modes:
+	// RRF fused scores are leg-depth-sensitive (an item's rank in a
+	// leg contributes 1/(k+rank) to its fused score, and its rank in
+	// a leg CHANGES when the leg depth changes — items that fell out
+	// of a shallow leg get a real rank in a deeper one, diluting the
+	// E4 PRD "conceptual-only + literal-token both in top results"
+	// criterion). Keyset resume also requires a page-invariant total
+	// order (SR-5.4 no-overlap/no-omission); cursor-frozen depth
+	// delivers both properties.
+	paginated := retrievalLimit > 0
+	if paginated {
+		k = retrievalLimit
 	}
 
 	// Never nil — an empty result is a zero-length slice so the JSON
@@ -90,7 +113,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// already handle their own store call shape (ListItems + KNN for
 	// semantic; FTS5 + Go-side pair rejection for lexical) and
 	// duplicating that would violate SR-1.6.
-	semHits, err := querySemantic(ctx, s, emb, req)
+	semHits, err := querySemantic(ctx, s, emb, req, retrievalLimit)
 	if err != nil {
 		return nil, fmt.Errorf("core.queryHybrid: semantic leg: %w", err)
 	}
@@ -104,7 +127,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// preserved for pure lexical mode, which continues to dispatch
 	// through queryLexical unchanged. Decision recorded on
 	// t2.o7w.id.ot.
-	lexHits, err := queryLexicalAny(ctx, s, req)
+	lexHits, err := queryLexicalAny(ctx, s, req, retrievalLimit)
 	if err != nil {
 		return nil, fmt.Errorf("core.queryHybrid: lexical leg: %w", err)
 	}
@@ -118,7 +141,13 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// preserves the invariant that an item strongly favored by one
 	// leg can still appear in the top-k even if the other leg missed
 	// it entirely (the one-leg-only degeneration in the RRF formula).
-	if len(fused) > k {
+	//
+	// Paginated hybrid skips this final cap: the pagination engine
+	// slices the fused pool page-by-page under the cursor-frozen k
+	// (see paginated branch above). Capping here would truncate the
+	// pool to k items and starve every page past the first, defeating
+	// pagination.
+	if !paginated && len(fused) > k {
 		fused = fused[:k]
 	}
 	return fused, nil

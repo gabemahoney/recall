@@ -1,0 +1,158 @@
+package core
+
+// Pagination types and service constants for E5 (SR-5.4). One page of
+// query results is emitted by the core; the cursor is the ONLY piece of
+// state carried between pages (SR-5.4: stateless server, self-contained
+// cursor). The CLI (and any future surface) is parse/call/render only —
+// pagination arithmetic never leaves this package.
+//
+// # Wire shape
+//
+// A page carries three things: the envelopes for THIS page, a has-more
+// signal, and — on non-final pages — an opaque cursor token. The cursor
+// field is ENTIRELY ABSENT on the final page (JSON omitempty, pointer
+// semantics on the codec's payload struct). "Absent" is the design pin:
+// the final page never emits a present-but-empty cursor value.
+//
+// # Sort keys
+//
+//   - Ranked modes (lexical, semantic, hybrid): score DESC with a
+//     smallest-constituent-item-ID ASC tiebreak (matches the existing
+//     pipeline's per-mode ordering; E2/E3/E4 pin this).
+//   - Browse: timestamp DESC with a smallest-constituent-item-ID DESC
+//     tiebreak (matches the existing pinned browse order —
+//     `ORDER BY timestamp DESC, id DESC` at internal/core/query.go).
+//
+// Both sort keys are captured verbatim in the KeysetPosition; the resume
+// step drops every envelope at-or-before the stored position under the
+// mode's own compare direction.
+//
+// # E6 forward-compat
+//
+// The recency epic (E6) will EXTEND the normalized-query blob with a
+// half-life parameter — NO placeholder field lives here today. Forward
+// compatibility comes from the cursor codec's version byte (see
+// cursor.go), not from reserved fields on this struct. When E6 lands,
+// it adds a field to CursorPayload AND bumps the codec's version byte.
+
+import (
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// DefaultMaxTotal is the SR-5.4 service constant capping the total
+// results a single cursor chain will deliver. Documented on every
+// surface (CLI --max-total help, future JSON surface schema): the
+// default is 100 and the value is a hard ceiling — quota exhaustion
+// stops pagination even mid-item-set.
+//
+// Non-positive max_total is rejected at the surface (see PageRequest
+// validation); this constant is only the default applied when a caller
+// omits the value.
+const DefaultMaxTotal = 100
+
+// PageRequest is the paginated analogue of QueryRequest. It carries the
+// query shape (Filter, K, Text, Mode) plus the pagination knobs
+// (MaxTotal, Cursor) and — critically — a KHasValue flag distinguishing
+// "K was explicitly supplied" from "K is absent" so validation can
+// reject an explicit K==0 while defaulting an absent K to DefaultK.
+//
+// This is the shape the CLI hands to the core; the CLI is responsible
+// for setting KHasValue via cobra's Flags().Changed("k") lookup.
+type PageRequest struct {
+	Filter Filter
+	// K is the requested page size. When KHasValue is true, K must be
+	// in (0, MaxK] or PageRequest validation returns an error. When
+	// KHasValue is false, K is ignored and DefaultK is applied.
+	K         int
+	KHasValue bool
+	Text      string
+	Mode      coretype.RetrievalMode
+
+	// MaxTotal is the cumulative delivery cap for this cursor chain
+	// (SR-5.4). Zero means "apply DefaultMaxTotal"; negative is
+	// rejected at the surface. The value is captured in the outgoing
+	// cursor's normalized query so a mid-chain change is observable.
+	MaxTotal int
+
+	// Cursor, when non-empty, resumes a prior chain. The CLI decodes
+	// nothing on its own — the core's cursor codec (cursor.go) owns
+	// decode + validation; the CLI only surfaces the typed error.
+	Cursor string
+}
+
+// KeysetPosition is the deterministic resume anchor. SortKey is the
+// last envelope's ordering scalar (score for ranked modes, unix-nanos
+// for browse); ItemID is the smallest constituent item ID on that
+// envelope (matches the existing pipeline's tiebreak). Together they
+// name a unique point in the deterministic total order (SR-5.4).
+//
+// Browse rows carry a real timestamp on the envelope, so we store the
+// timestamp separately (Timestamp) rather than shoving it into
+// SortKey; keeping the two representations distinct means the keyset
+// compare can round-trip nanosecond precision without float loss.
+type KeysetPosition struct {
+	// SortKey is the ranked-mode ordering scalar (Envelope.Score). Zero
+	// for browse pages — browse resume compares on Timestamp.
+	SortKey float64
+	// Timestamp is the browse ordering scalar (Envelope.Timestamp).
+	// Zero for ranked pages — ranked resume compares on SortKey.
+	Timestamp time.Time
+	// ItemID is the smallest constituent item ID on the last delivered
+	// envelope. Item-shaped envelopes (E1-E4) have exactly one
+	// constituent, so this is that item's ID. E7 chunk envelopes carry
+	// multiple constituents and the smallest ID wins as tiebreak.
+	ItemID int64
+}
+
+// CursorPayload is the self-contained state the cursor carries between
+// pages. Fields:
+//
+//   - Query: the normalized query blob (mode, text, filters, k,
+//     max_total). E6 will EXTEND this blob with its half-life
+//     parameter; today no bias-related field exists and none is
+//     reserved (the codec's version byte handles forward-compat).
+//   - ReferenceTime: frozen when page 1 is served, round-tripped
+//     verbatim in every subsequent cursor. E6 consumes it; E5 only
+//     preserves it.
+//   - Position: the keyset anchor for resuming after the last
+//     delivered envelope.
+//   - Delivered: running count of envelopes delivered across all
+//     previous pages of THIS cursor chain. Used to compute the
+//     remaining max_total quota.
+type CursorPayload struct {
+	Query         NormalizedQuery
+	ReferenceTime time.Time
+	Position      KeysetPosition
+	Delivered     int
+}
+
+// NormalizedQuery is the frozen shape of the fresh-query parameters
+// captured at page 1. Every subsequent page decodes this from the
+// cursor and MUST use these values verbatim — the CLI does NOT accept
+// any query-shaping flag alongside --cursor (surface validation
+// enforces the exclusion, listing the offending flag).
+//
+// Filter is stored via its serialization-friendly FilterSpec so the
+// blob survives round-tripping through JSON without depending on
+// Filter's unexported fields.
+type NormalizedQuery struct {
+	Mode     coretype.RetrievalMode
+	Text     string
+	Filter   FilterSpec
+	K        int
+	MaxTotal int
+}
+
+// Page is the core's paginated response. Results is always non-nil (an
+// empty page emits `[]`, never `null` — same invariant as Query's
+// []Envelope contract). HasMore signals whether a subsequent page is
+// available under the current cursor chain. NextCursor is a POINTER so
+// the final page can serialize with the cursor field ENTIRELY ABSENT
+// (encoding/json + omitempty on a nil pointer omits the key).
+type Page struct {
+	Results    []coretype.Envelope `json:"results"`
+	HasMore    bool                `json:"has_more"`
+	NextCursor *string             `json:"cursor,omitempty"`
+}

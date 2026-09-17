@@ -21,7 +21,6 @@ package main
 // package.
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -43,10 +42,7 @@ func TestQueryLexicalE2E_TokenSoloJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lexical solo exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v (%q)", err, stdout)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("solo: got %d envelopes, want 1", len(envs))
 	}
@@ -82,10 +78,7 @@ func TestQueryLexicalE2E_TokenBeaconJSONSet(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lexical beacon exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != len(testkit.BeaconExpectedIDs) {
 		t.Fatalf("beacon: got %d envelopes, want %d", len(envs), len(testkit.BeaconExpectedIDs))
 	}
@@ -119,10 +112,7 @@ func TestQueryLexicalE2E_ScopeFilterComposition(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lexical + scope exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != len(testkit.BeaconExpectedInAlpha) {
 		t.Fatalf("scope compose: got %d envelopes, want %d",
 			len(envs), len(testkit.BeaconExpectedInAlpha))
@@ -159,8 +149,14 @@ func TestQueryLexicalE2E_NegativeFilterEmptyList(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("negative filter must exit 0, got %d. stderr=%q", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != "[]" {
-		t.Fatalf("negative filter must emit `[]`, got %q", stdout)
+	// E5: `--json` emits the page shape; empty results is
+	// {"results":[],"has_more":false} with no cursor field.
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 0 {
+		t.Fatalf("negative filter must emit empty results, got %d envelopes (%q)", len(envs), stdout)
+	}
+	if strings.Contains(stdout, "\"cursor\"") {
+		t.Fatalf("empty page must omit cursor field entirely, got %q", stdout)
 	}
 }
 
@@ -181,10 +177,7 @@ func TestQueryLexicalE2E_TableShowsScoreColumnAndItems(t *testing.T) {
 	if codeJ != 0 {
 		t.Fatalf("json run exit %d. stderr=%q", codeJ, jsonErr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(jsonOut), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, jsonOut)
 	wantIDs := idsFromEnvsB(envs)
 
 	// Table call, same query.
@@ -238,10 +231,7 @@ func TestQueryLexicalE2E_MetacharacterPayloadPassesArgvIntact(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("punct payload exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) == 0 {
 		t.Fatalf("punct payload: got 0 envelopes, want ≥1 with the punct-error item")
 	}

@@ -1,10 +1,11 @@
 package main
 
 // `recall query` binding (SR-7.2 + SR-7.1). This file wires the flag
-// surface only: parse, hand off to core.QueryStateDir, delegate to the
-// renderer. No filter logic, no ordering, no store import — the SR-7.1
-// discipline (grep-audit: `grep -R internal/store cmd/` returns empty)
-// depends on that being enforced here.
+// surface only: parse, hand off to core.QueryPageStateDir, delegate to
+// the renderer. No filter logic, no ordering, no pagination arithmetic,
+// no store import — the SR-7.1 discipline (grep-audit:
+// `grep -R internal/store cmd/` returns empty) depends on that being
+// enforced here.
 
 import (
 	"context"
@@ -35,9 +36,27 @@ var validModeSurface = []string{
 	string(coretype.RetrievalModeHybrid),
 }
 
+// cursorConflictFlags is the exhaustive list of fresh-query flags
+// (SR-5.4 "canonical field-name list") that MUST NOT combine with
+// --cursor. Positional [text] is checked separately (not a flag). The
+// design pin: --json and --state-dir are presentation/environment and
+// ARE allowed with --cursor. When E6 lands --half-life-days, it goes
+// here.
+var cursorConflictFlags = []string{
+	"mode",
+	"source",
+	"scope",
+	"after",
+	"before",
+	"author",
+	"filter",
+	"k",
+	"max-total",
+}
+
 // newQueryCmd registers the `query` subcommand.
 //
-// Flag surface (t3.o7w.ad.pz.q9 + E2):
+// Flag surface (t3.o7w.ad.pz.q9 + E2 + E5):
 //
 //	[text]            optional positional query payload. Empty or
 //	                  whitespace-only text is browse; text + --mode
@@ -50,13 +69,12 @@ var validModeSurface = []string{
 //	--after           RFC3339 timestamp, lower bound (inclusive)
 //	--before          RFC3339 timestamp, upper bound (inclusive)
 //	--author          single string, author predicate
-//	--filter <key>[=<value>]  repeatable metadata-or-annotation
-//	                    predicate. Value optional (C1, t3.o7w.ad.pz.q9
-//	                    as amended): a bare key is any-value key-exists,
-//	                    `key=value` is strict equality, `key=` is strict
-//	                    empty-string equality. One flag only — do not
-//	                    add --tag / --set (that decision stands).
-//	--k               result cap (default 8, max 50)
+//	--filter <key>[=<value>]  repeatable metadata-or-annotation predicate
+//	--k               page size (absent → 8; must be in 1..50)
+//	--max-total       cumulative delivery cap (default 100, must be >= 1)
+//	--cursor          resume token from a prior page; exclusive with
+//	                  every fresh-query flag above (naming the
+//	                  offender in the error message)
 //	--json            emit JSON instead of the human table
 //
 // The global --state-dir flag is inherited from the root command.
@@ -69,6 +87,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		author   string
 		rawPairs []string
 		k        int
+		maxTotal int
+		cursor   string
 		asJSON   bool
 		mode     string
 	)
@@ -91,7 +111,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"A bare key (no `=`) matches any item on which the key is present at all — " +
 			"any value, either provenance — so tags are filtered as `--filter <tagname>`. " +
 			"`key=` matches only an exact empty-string value. " +
-			"Results are capped at --k.",
+			"Results are capped at --k per page and --max-total per cursor chain (SR-5.4 service constants).",
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -99,6 +119,53 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			stateDir, err := resolveStateDir(flags)
 			if err != nil {
 				return err
+			}
+
+			f := cmd.Flags()
+			kChanged := f.Changed("k")
+			cursorSet := cursor != ""
+			text := ""
+			if len(args) == 1 {
+				text = args[0]
+			}
+
+			// --cursor exclusivity (SR-5.4). ALL fresh-query flags plus
+			// the positional [text] are forbidden alongside --cursor.
+			// Naming the offender is required so the operator can
+			// remove exactly the wrong flag rather than reconstructing
+			// the entire prior query from memory.
+			if cursorSet {
+				var offenders []string
+				if len(args) > 0 {
+					offenders = append(offenders, "[text]")
+				}
+				for _, name := range cursorConflictFlags {
+					if f.Changed(name) {
+						offenders = append(offenders, "--"+name)
+					}
+				}
+				if len(offenders) > 0 {
+					return fmt.Errorf(
+						"--cursor is exclusive with fresh-query parameters; remove: %s",
+						strings.Join(offenders, ", "))
+				}
+			}
+
+			// --k and --max-total surface validation, BEFORE any DB
+			// access. k==0 with the flag CHANGED means the operator
+			// explicitly asked for --k 0, which we reject rather than
+			// silently defaulting (design pin: no silent clamp; no
+			// silent default of an explicit value).
+			if kChanged {
+				if k <= 0 {
+					return fmt.Errorf("--k: must be >= 1 (got %d)", k)
+				}
+				if k > core.MaxK {
+					return fmt.Errorf("--k: must be <= %d (got %d)", core.MaxK, k)
+				}
+			}
+			if f.Changed("max-total") && maxTotal <= 0 {
+				return fmt.Errorf("--max-total: must be >= 1 (got %d)", maxTotal)
 			}
 
 			afterT, err := parseTimeFlag("--after", after)
@@ -128,48 +195,35 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			var text string
-			if len(args) == 1 {
-				text = args[0]
-			}
-
 			// Semantic embedder resolution. Two tiers, selected by
 			// RECALL_EMBEDDER (see internal/config/tei.go where both
-			// this and RECALL_TEI_ENDPOINT are documented):
-			//
-			//   - "fake" — deterministic concept-basis embedder from
-			//     internal/embed/fake. The concept table is loaded
-			//     from the JSON file at RECALL_FAKE_CONCEPT_TABLE
-			//     (path env var). This is the SR-10.2 unit-tier CLI
-			//     seam — testkit's WriteFakeConceptTableJSON writes
-			//     its canonical table to a temp file so k5's CLI
-			//     e2e tests drive the fake without cmd/recall ever
-			//     importing testkit, and a config pointing at an
-			//     unreachable TEI stays green because this branch
-			//     never dials.
-			//   - "tei" / unset / empty — loopback TEI client from
-			//     RECALL_TEI_ENDPOINT (default). tei.New parses and
-			//     validates the URL but does NOT dial, so non-semantic
-			//     query paths (browse, lexical) never touch the
-			//     network.
-			//
-			// No new CLI flags — env vars only per E3 scope. The
-			// resolved Embedder is passed to core via WithEmbedder,
-			// which takes the core.Embedder interface — tests can
-			// wrap it (counters, gates, error injectors) around
-			// either tier through the same seam.
+			// this and RECALL_TEI_ENDPOINT are documented). No new CLI
+			// flags — env vars only per E3 scope.
 			embedder, err := resolveEmbedder()
 			if err != nil {
 				return err
 			}
 
-			envelopes, err := core.QueryStateDir(cmd.Context(), stateDir, core.QueryRequest{
-				Filter: filter,
-				K:      k,
-				Text:   text,
-				Mode:   coretype.RetrievalMode(mode),
-			}, core.WithEmbedder(embedder))
+			pageReq := core.PageRequest{
+				Filter:    filter,
+				K:         k,
+				KHasValue: kChanged,
+				Text:      text,
+				Mode:      coretype.RetrievalMode(mode),
+				MaxTotal:  maxTotal,
+				Cursor:    cursor,
+			}
+
+			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, core.WithEmbedder(embedder))
 			if err != nil {
+				// Cursor decode failures surface the codec's re-issue
+				// guidance verbatim; the CLI's job is only to attach
+				// the flag name so the operator knows which token
+				// failed.
+				var cerr *core.CursorError
+				if errors.As(err, &cerr) {
+					return fmt.Errorf("--cursor: %s", cerr.Error())
+				}
 				// Reshape the core-level "unknown mode" sentinel so the
 				// operator sees the flag name and the valid enumerants
 				// rather than the raw internal error string.
@@ -182,9 +236,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 
 			if asJSON {
-				return renderJSON(stdout, envelopes)
+				return renderJSON(stdout, page)
 			}
-			return renderTable(stdout, envelopes, text != "")
+			return renderTable(stdout, page, text != "")
 		},
 	}
 
@@ -199,7 +253,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&author, "author", "", "restrict to items from this author")
 	f.StringArrayVar(&rawPairs, "filter", nil,
 		"metadata-or-annotation predicate as <key>[=<value>] (repeatable; bare key means key-exists)")
-	f.IntVar(&k, "k", 0, "maximum results to return (default 8, max 50)")
+	// --k default 0 is the "absent" sentinel — cobra's Flags().Changed("k")
+	// distinguishes an explicit `--k 0` (rejected) from omission
+	// (defaults to core.DefaultK inside the core).
+	f.IntVar(&k, "k", 0, fmt.Sprintf("page size (default %d, max %d)", core.DefaultK, core.MaxK))
+	f.IntVar(&maxTotal, "max-total", core.DefaultMaxTotal,
+		fmt.Sprintf("cumulative delivery cap across the cursor chain (SR-5.4 service constant; default %d)", core.DefaultMaxTotal))
+	f.StringVar(&cursor, "cursor", "", "resume token from a prior page (exclusive with fresh-query flags)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")
 	return cmd

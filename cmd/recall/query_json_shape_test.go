@@ -54,10 +54,7 @@ func TestJSONShape_FullEnvelopeKeys_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("shape query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("expected 1 envelope, got %d", len(envs))
 	}
@@ -91,10 +88,7 @@ func TestJSONShape_ConstituentKeys_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("shape query exit=%d", code)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("want 1 env")
 	}
@@ -129,10 +123,7 @@ func TestJSONShape_BrowseDegenerateValues_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("shape query exit=%d", code)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	env := envs[0]
 
 	if score, ok := env["score"].(float64); !ok || score != 0 {
@@ -168,10 +159,17 @@ func TestJSONShape_EmptyListNeverNull_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("shape empty query exit=%d", code)
 	}
-	if strings.TrimSpace(stdout) != "[]" {
-		t.Fatalf("empty list must serialize as `[]`, got %q", stdout)
+	// E5 page shape: the results ARRAY (not the whole document) must
+	// still serialize as `[]` on empty — the non-nil slice invariant
+	// carries through. The final page also omits the cursor field
+	// entirely (design pin).
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 0 {
+		t.Fatalf("empty list must have zero results, got %d (%q)", len(envs), stdout)
 	}
-	// Sanity: `null` (or `{"error":...}`) must never appear.
+	if strings.Contains(stdout, "\"cursor\"") {
+		t.Fatalf("empty envelope list must omit cursor field: %q", stdout)
+	}
 	if strings.Contains(stdout, "null") {
 		t.Fatalf("empty envelope list must NOT contain `null`: %q", stdout)
 	}
@@ -199,10 +197,7 @@ func TestJSONShape_LexicalTextQueryKeysAndValues_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lexical shape query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("lexical shape: got %d envelopes, want 1 (TokenSolo)", len(envs))
 	}
@@ -272,10 +267,7 @@ func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("semantic shape query: exit %d. stderr=%q", code, stderr)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal([]byte(stdout), &envs); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
+	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 1 {
 		t.Fatalf("semantic shape: got %d envelopes, want 1 (--k 1)", len(envs))
 	}

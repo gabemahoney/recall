@@ -32,13 +32,15 @@ import (
 // realities; JSON callers see the full text.
 const textPreviewLimit = 80
 
-// renderJSON writes the envelopes as a JSON array. json.Encoder emits
-// `[]` (not `null`) for a non-nil empty slice — Query guarantees a
-// non-nil slice so this contract holds even on empty results.
-func renderJSON(w io.Writer, envs []coretype.Envelope) error {
+// renderJSON writes the page as a JSON object with the SR-5.4 page
+// shape: `{ "results": [...], "has_more": bool, "cursor": "..." }`.
+// The cursor field is ABSENT on the final page (design pin: omitempty
+// on a nil pointer, never present-but-empty). Results is always a
+// non-nil slice so it serializes as `[]` for empty pages.
+func renderJSON(w io.Writer, page *core.Page) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(envs); err != nil {
+	if err := enc.Encode(page); err != nil {
 		return fmt.Errorf("render json: %w", err)
 	}
 	return nil
@@ -52,7 +54,7 @@ func renderJSON(w io.Writer, envs []coretype.Envelope) error {
 // The score column is added only for text queries so browse rows keep
 // the E1 presentation byte-identical (score would be a degenerate 0
 // column and the JSON path is the machine contract anyway).
-func renderTable(w io.Writer, envs []coretype.Envelope, withScore bool) error {
+func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	if withScore {
 		if _, err := fmt.Fprintln(tw, "SCORE\tTIMESTAMP\tSCOPE\tAUTHOR\tTEXT\tITEM"); err != nil {
@@ -63,7 +65,7 @@ func renderTable(w io.Writer, envs []coretype.Envelope, withScore bool) error {
 			return err
 		}
 	}
-	for _, e := range envs {
+	for _, e := range page.Results {
 		itemRef := formatItemRef(e)
 		if withScore {
 			if _, err := fmt.Fprintf(tw, "%.4f\t%s\t%s\t%s\t%s\t%s\n",
@@ -88,7 +90,26 @@ func renderTable(w io.Writer, envs []coretype.Envelope, withScore bool) error {
 			return err
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	// Pagination trailer (SR-5.4): a non-final page shows the resume
+	// cursor; the final page shows a terminal marker so an operator
+	// can distinguish "done" from "output was truncated by their pager".
+	// The cursor is entirely absent from the JSON path on a final page;
+	// this table variant is a human affordance and prints an explicit
+	// "(no more results)" instead — the JSON path is the machine
+	// contract.
+	if page.HasMore && page.NextCursor != nil {
+		if _, err := fmt.Fprintf(w, "\n--- more results available; resume with --cursor %s\n", *page.NextCursor); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(w, "\n--- (no more results)"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // authorFrom returns the envelope's Author field. Kept as a named
