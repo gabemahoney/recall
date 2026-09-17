@@ -61,6 +61,7 @@ const DefaultReadHeaderTimeout = 10 * time.Second
 // transport without either package knowing about the other.
 type Server struct {
 	port int
+	deps Deps
 
 	// mu guards the http.Server / listener assignment. Start writes
 	// them once (before closing readyCh) and Shutdown reads them.
@@ -75,11 +76,23 @@ type Server struct {
 // than at cmd/recall/serve.go's coordinator registration.
 var _ serve.Server = (*Server)(nil)
 
-// New constructs a REST Server bound to LoopbackHost:port. Port 0
-// is a legitimate "pick an ephemeral port" value that tests use;
-// the caller retrieves the resolved address via Addr after readiness.
-func New(port int) *Server {
-	return &Server{port: port}
+// New constructs a REST Server bound to LoopbackHost:port with the
+// two core closures deps carries. Port 0 is a legitimate "pick an
+// ephemeral port" value that tests use; the caller retrieves the
+// resolved address via Addr after readiness.
+//
+// deps.Query and deps.Annotate must be non-nil — the mux registration
+// panics otherwise; a wiring bug should fail loud at construction
+// rather than mid-request. The bind host stays hard-coded to
+// LoopbackHost — deps intentionally carries no address knob.
+func New(port int, deps Deps) *Server {
+	if deps.Query == nil {
+		panic("rest.New: Deps.Query is nil")
+	}
+	if deps.Annotate == nil {
+		panic("rest.New: Deps.Annotate is nil")
+	}
+	return &Server{port: port, deps: deps}
 }
 
 // Name identifies this surface in serve.Host log lines and error
@@ -96,14 +109,13 @@ func (s *Server) Addr() string {
 	return s.addr
 }
 
-// Start binds LoopbackHost:port, closes readyCh, and serves an
-// empty ServeMux until Shutdown is called or ctx is cancelled.
+// Start binds LoopbackHost:port, closes readyCh, and serves the
+// registered routes until Shutdown is called or ctx is cancelled.
 // Returns nil on graceful shutdown (http.ErrServerClosed absorbed);
 // any other error is a genuine bind or serve failure.
 //
-// Route registration lands in E10 Task 3; today the mux is empty
-// on purpose so a probe against a bound-but-unrouted port surfaces
-// a 404 rather than a hung connection.
+// Route registration (POST /v1/query, POST /v1/annotate) is applied
+// via registerRoutes; unknown paths surface as 404.
 func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	addr := net.JoinHostPort(LoopbackHost, strconv.Itoa(s.port))
 	ln, err := net.Listen("tcp", addr)
@@ -111,6 +123,7 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 		return fmt.Errorf("rest: bind %s: %w", addr, err)
 	}
 	mux := http.NewServeMux()
+	registerRoutes(mux, s.deps)
 	hs := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,

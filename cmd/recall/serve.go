@@ -152,7 +152,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				rest.New(restPort),
+				rest.New(restPort, buildRESTDeps(rt)),
 				mcp.New(stateDir, buildMCPDeps(rt)),
 			)
 
@@ -216,29 +216,60 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-// buildMCPDeps binds the store handle + resolved embedder into the
-// two closures internal/mcp expects. Keeping the closure
-// construction here — not inside internal/mcp — preserves the E10
-// binding constraint that internal/mcp imports only core + coretype
-// + config + serve + stdlib + the MCP SDK. The store handle lives
-// on the Runtime and reaches the tool handlers through the closure
-// capture; the embedder is attached via core.WithEmbedder only when
-// it resolved cleanly at startup (a nil Embedder means semantic /
-// hybrid modes will get the core's own "embedder required" error
-// at request time, which is the same degradation posture the
-// Runtime uses for the embed / chunk workers).
+// buildQueryClosure binds the Runtime's store handle + resolved
+// embedder into ONE canonical core.QueryPage closure both binding
+// surfaces (MCP and REST) reuse. The embedder is attached via
+// core.WithEmbedder only when it resolved cleanly at startup (a nil
+// Embedder means semantic / hybrid modes will get the core's own
+// "embedder required" error at request time, which is the same
+// degradation posture the Runtime uses for the embed / chunk
+// workers).
+//
+// Keeping this closure construction in cmd/recall — not inside
+// internal/mcp or internal/rest — preserves the E10 binding
+// constraint that both surface packages import only core + coretype
+// + config + serve + stdlib (+ the MCP SDK for internal/mcp). The
+// store handle lives on the Runtime and reaches the handlers through
+// closure capture.
+func buildQueryClosure(rt *serve.Runtime) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+		var opts []core.QueryOption
+		if rt.Embedder != nil {
+			opts = append(opts, core.WithEmbedder(rt.Embedder))
+		}
+		return core.QueryPage(ctx, rt.Store, req, opts...)
+	}
+}
+
+// buildAnnotateClosure binds the Runtime's store handle into the
+// core.Annotate closure both binding surfaces reuse. Same rationale
+// as buildQueryClosure: keeping construction here means the surface
+// packages don't need to import internal/store.
+func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
+	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
+		return core.Annotate(ctx, rt.Store, req)
+	}
+}
+
+// buildMCPDeps assembles the MCP surface's Deps from the shared
+// closures. The MCP and REST Deps types are structurally identical
+// but distinct (each surface owns its own function-type aliases so
+// neither depends on the other); the shared builders above keep the
+// wiring DRY without dragging a shared package into existence for two
+// functions.
 func buildMCPDeps(rt *serve.Runtime) mcp.Deps {
 	return mcp.Deps{
-		Query: func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
-			var opts []core.QueryOption
-			if rt.Embedder != nil {
-				opts = append(opts, core.WithEmbedder(rt.Embedder))
-			}
-			return core.QueryPage(ctx, rt.Store, req, opts...)
-		},
-		Annotate: func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-			return core.Annotate(ctx, rt.Store, req)
-		},
+		Query:    buildQueryClosure(rt),
+		Annotate: buildAnnotateClosure(rt),
+	}
+}
+
+// buildRESTDeps assembles the REST surface's Deps from the shared
+// closures. See buildMCPDeps for the DRY / duplication rationale.
+func buildRESTDeps(rt *serve.Runtime) rest.Deps {
+	return rest.Deps{
+		Query:    buildQueryClosure(rt),
+		Annotate: buildAnnotateClosure(rt),
 	}
 }
 
