@@ -170,6 +170,30 @@ func (m *Marks) Set(channelID string, ts time.Time) error {
 	return m.persistLocked()
 }
 
+// Clear removes the mark for channelID and rewrites the on-disk file
+// atomically. Used by the `recall ingest slack forget <channel-id>`
+// driver so that a subsequent re-add of the channel re-ingests from
+// origin rather than skipping history the operator has just pruned.
+// The PM decision (verbatim) is that HWM clear is part of the forget
+// cascade so re-add re-ingests.
+//
+// A channelID with no existing mark is not an error: the on-disk file
+// is still rewritten (a no-op rewrite) so the atomicity guarantee is
+// symmetric with Set — the caller always sees the write-through
+// persist before Clear returns.
+func (m *Marks) Clear(channelID string) error {
+	if m == nil {
+		return errors.New("backfill.Marks.Clear: nil marks")
+	}
+	if channelID == "" {
+		return errors.New("backfill.Marks.Clear: channelID is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.byCh, channelID)
+	return m.persistLocked()
+}
+
 // Snapshot returns a copy of the current mark map. Handy for operator
 // tooling and tests that want to assert against every channel at once
 // without holding the Marks mutex.

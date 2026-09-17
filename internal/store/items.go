@@ -126,6 +126,53 @@ func (s *Store) HasItemsBySource(ctx context.Context, source string) (bool, erro
 	return true, nil
 }
 
+// ItemIdentifier is the minimal identity triple for an item — the
+// internal ID plus the (source, external_id) natural key. Returned by
+// probes that need to drive follow-up per-item work (the forget
+// subcommand's delete-cascade driver) without hydrating full item bodies.
+type ItemIdentifier struct {
+	ID         int64
+	Source     string
+	ExternalID string
+}
+
+// ListItemIdentifiersBySourceScope returns identifiers for every item
+// with the given (source, scope). Ordered by id ASC for deterministic
+// iteration. Used by the `recall ingest slack forget <channel-id>`
+// driver (via internal/serve) to enumerate the items whose deletion
+// cascade must run. Kept as a lightweight identifier-only read so a
+// channel with thousands of items does not pull every text body into
+// memory when only IDs are needed.
+//
+// An empty scope is allowed for callers that legitimately query
+// unscoped items; passing "" here is NOT overloaded to mean "any
+// scope". Empty source is rejected because every caller has a source.
+func (s *Store) ListItemIdentifiersBySourceScope(ctx context.Context, source, scope string) ([]ItemIdentifier, error) {
+	if source == "" {
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: source is required")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, source, external_id FROM items
+		WHERE source = ? AND scope = ?
+		ORDER BY id ASC`, source, scope)
+	if err != nil {
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: query: %w", err)
+	}
+	defer rows.Close()
+	out := make([]ItemIdentifier, 0)
+	for rows.Next() {
+		var it ItemIdentifier
+		if err := rows.Scan(&it.ID, &it.Source, &it.ExternalID); err != nil {
+			return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: scan: %w", err)
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: rows: %w", err)
+	}
+	return out, nil
+}
+
 // LookupItemByExternalID returns the canonical item identified by
 // (source, external ID) or ErrNotFound. Annotations are not populated —
 // use ListItems with WithAnnotations when the caller needs them.

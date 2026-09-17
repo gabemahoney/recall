@@ -68,10 +68,38 @@ import (
 )
 
 // bannedSurfaceSubstrings is the source-of-truth list of substrings
-// forbidden on every runtime surface. Task 4 (forget command) will
-// append "forget" here to reuse this same suite for the analogous
-// invariant.
+// forbidden on the RUNTIME surfaces — the resident `recall serve`'s
+// MCP tool manifest and REST route table. Both "backfill" (E1 cold-
+// start; runtime-only, no operator surface) and "forget" (E12
+// operator prune; CLI-only, no runtime surface) share this pin.
+//
+// # Why the CLI has its own list
+//
+// The forget command DOES exist on the CLI — the ticket registers it
+// as `recall ingest slack forget <channel-id>` — so the CLI-tree walk
+// must NOT flag "forget" as a substring hit. Only the runtime
+// surfaces (MCP, REST) hold the "no forget anywhere" invariant. The
+// CLI's separate list therefore continues to ban "backfill" alone:
+// the E1 pin that there is no CLI subcommand named `backfill` (its
+// cold-start hook is unreachable from the operator command tree).
+//
+// Concretely: this file's TestSlackSurfaceAbsence_MCP and
+// TestSlackSurfaceAbsence_REST iterate bannedSurfaceSubstrings;
+// TestSlackSurfaceAbsence_CLI iterates bannedCLISubstrings — the
+// intentional carve-out for the forget CLI leaf.
 var bannedSurfaceSubstrings = []string{
+	"backfill",
+	"forget",
+}
+
+// bannedCLISubstrings is the SUBSET of bannedSurfaceSubstrings whose
+// pin extends to the CLI command tree. "forget" is deliberately
+// absent: the E12 ticket registers `ingest slack forget` as an
+// operator command, so a CLI-tree hit on "forget" is by design and
+// must not fail this suite. Any FUTURE additions to
+// bannedSurfaceSubstrings that ALSO must not appear on the CLI should
+// be added here; additions that are runtime-only stay off this list.
+var bannedCLISubstrings = []string{
 	"backfill",
 }
 
@@ -92,7 +120,7 @@ func TestSlackSurfaceAbsence_CLI(t *testing.T) {
 		t.Fatalf("walked CLI tree is empty — parser regression?")
 	}
 
-	for _, banned := range bannedSurfaceSubstrings {
+	for _, banned := range bannedCLISubstrings {
 		banned := banned
 		t.Run("no_command_named/"+banned, func(t *testing.T) {
 			for _, cmd := range tree {
@@ -279,11 +307,26 @@ func TestSlackSurfaceAbsence_REST(t *testing.T) {
 	}
 }
 
-// Compile-time sanity so an accidental removal of bannedSurfaceSubstrings
-// does not silently pass every subtest with a zero iteration count.
+// Compile-time sanity so an accidental removal of either substring
+// list does not silently pass every subtest with a zero iteration
+// count. bannedCLISubstrings must also stay a strict SUBSET of
+// bannedSurfaceSubstrings — the CLI carve-out is "some runtime-banned
+// substrings are also banned on the CLI", never the reverse.
 var _ = func() error {
 	if len(bannedSurfaceSubstrings) == 0 {
-		return errors.New("bannedSurfaceSubstrings is empty — this test file would trivially pass")
+		return errors.New("bannedSurfaceSubstrings is empty — MCP/REST checks would trivially pass")
+	}
+	if len(bannedCLISubstrings) == 0 {
+		return errors.New("bannedCLISubstrings is empty — CLI checks would trivially pass")
+	}
+	runtimeSet := map[string]struct{}{}
+	for _, s := range bannedSurfaceSubstrings {
+		runtimeSet[s] = struct{}{}
+	}
+	for _, s := range bannedCLISubstrings {
+		if _, ok := runtimeSet[s]; !ok {
+			return fmt.Errorf("bannedCLISubstrings contains %q but bannedSurfaceSubstrings does not — the CLI list must be a subset of the runtime list", s)
+		}
 	}
 	return nil
 }
