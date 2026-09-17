@@ -548,6 +548,17 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // is identical: the caller should not have to grep source to learn
 // which input to fix.
 func reshapeQueryError(err error) string {
+	// SR-8 query-refusal gate: return the bare reason string with NO
+	// "recall_query:" wrap so the tool error text carries the reason
+	// CONSTANT verbatim. The identity property is on the constant
+	// (availability.ReasonXxx / FormatUpgradeReason output), not the
+	// full surface payload — REST wraps it in JSON
+	// {"error":"<reason>"}, CLI writes it to stderr, MCP returns it
+	// bare; all three read the same constant.
+	var refusal *core.QueryRefusalError
+	if errors.As(err, &refusal) {
+		return refusal.Reason
+	}
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return "recall_query: cursor: " + cerr.Error()

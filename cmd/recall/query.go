@@ -84,12 +84,12 @@ var cursorConflictFlags = []string{
 // The global --state-dir flag is inherited from the root command.
 func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
-		source   string
-		scope    string
-		after    string
-		before   string
-		author   string
-		rawPairs []string
+		source       string
+		scope        string
+		after        string
+		before       string
+		author       string
+		rawPairs     []string
 		k            int
 		maxTotal     int
 		cursor       string
@@ -263,6 +263,18 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithAvailability(av.Provider),
 			)
 			if err != nil {
+				// SR-8 query-refusal gate: the availability aggregator
+				// closed the query path. Surface the BARE reason
+				// string so CLI stderr carries the reason CONSTANT
+				// verbatim (cobra prefixes "Error: "). The identity
+				// property is on the constant (availability.ReasonXxx
+				// / FormatUpgradeReason output) — REST wraps it in
+				// {"error":"<reason>"}, MCP returns it bare; all three
+				// read the same constant.
+				var refusal *core.QueryRefusalError
+				if errors.As(err, &refusal) {
+					return errors.New(refusal.Reason)
+				}
 				// Cursor decode failures surface the codec's re-issue
 				// guidance verbatim; the CLI's job is only to attach
 				// the flag name so the operator knows which token

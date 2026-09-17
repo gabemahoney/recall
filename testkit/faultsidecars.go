@@ -1,0 +1,386 @@
+package testkit
+
+// Fault-injectable HTTP sidecar fakes for the E14 SR-8 acceptance
+// suite (t3.o7w.kh.hh.r5).
+//
+// # Why HTTP sidecars, not in-process interface swaps
+//
+// availability.Probes.Embedder / .Chunker are availability.HealthChecker
+// values — an in-process test COULD flip a bool inside a hand-written
+// checker and be done. We stand up an httptest.Server per fake instead
+// for three reasons the acceptance suite depends on:
+//
+//   - Same URL, changing behavior. Both cross-process (subprocess serve
+//     under testkit.StartServe reads RECALL_TEI_ENDPOINT /
+//     RECALL_LLM_ENDPOINT once at boot) and in-process (a tei.Client /
+//     llm.HTTPClient constructed against the fake's URL) can flip fault
+//     state via SetHealthy / SetHang without a URL rewrite — the fault
+//     lives on the SERVER side.
+//   - Real client wiring. Hitting a real HTTP endpoint exercises the
+//     production tei.Client.Probe and llm.HTTPClient.Health code paths
+//     end-to-end, including timeout propagation through the SDK — a
+//     hand-written HealthChecker would elide the transport layer that
+//     SR-9's "hung dependency uses the 500ms budget" acceptance
+//     criterion is written against.
+//   - Non-health endpoints keep working. Hang mode blocks the health
+//     endpoint ONLY; /embed on TEI and other endpoints on llama-server
+//     stay responsive so a hang-mode test does not accidentally wedge
+//     the query/ingest paths on top of what it wanted to fault.
+//
+// # Hang semantics
+//
+// A hung dependency is DIFFERENT from an erroring one — availability's
+// per-probe 500ms deadline exists precisely so a hung backend cannot
+// stall the status surface. SetHang(true) causes the health handler to
+// block UNTIL either the request context is cancelled (the client's
+// per-probe deadline firing) OR SetHang(false) is called (whichever
+// happens first). A safety upper bound of 3× DefaultProbeTimeout
+// keeps a leaked hang from wedging the httptest.Server itself.
+//
+// # Goroutine safety
+//
+// All setters and handler reads go through a single mutex per fake
+// server. atomic booleans would suffice for the healthy/hang flags but
+// the hang-release channel needs coordinated swap-and-close under the
+// same lock — one mutex is simpler and no faster path is needed
+// (health probes fire once per Status call, well under contention).
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+)
+
+// hangSafetyMultiplier bounds a hung health handler at
+// N × DefaultProbeTimeout so a caller who leaks SetHang(true) into a
+// t.Cleanup gap does not wedge the fake server's shutdown. Chosen
+// well above the 500ms probe budget so a client-side timeout always
+// fires first in the normal path.
+const hangSafetyMultiplier = 3
+
+// fakeHealthState is the shared health/hang state under a single
+// mutex, plus the release channel that SetHang(false) closes to wake
+// any currently-blocking handler.
+type fakeHealthState struct {
+	mu      sync.Mutex
+	healthy bool
+	hang    bool
+	release chan struct{}
+}
+
+// newFakeHealthState returns a state that starts HEALTHY (matching
+// httptest.NewServer's "up unless told otherwise" convention).
+func newFakeHealthState() *fakeHealthState {
+	return &fakeHealthState{healthy: true}
+}
+
+// setHealthy atomically flips the healthy flag. Concurrent probes see
+// the new value on the NEXT request; an in-flight probe is not
+// interrupted.
+func (s *fakeHealthState) setHealthy(v bool) {
+	s.mu.Lock()
+	s.healthy = v
+	s.mu.Unlock()
+}
+
+// setHang flips the hang flag. A false→true transition allocates a
+// release channel; a true→false transition closes it so any currently
+// blocking handler unblocks and re-reads the healthy flag.
+func (s *fakeHealthState) setHang(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v == s.hang {
+		return
+	}
+	s.hang = v
+	if v {
+		s.release = make(chan struct{})
+	} else if s.release != nil {
+		close(s.release)
+		s.release = nil
+	}
+}
+
+// snapshot returns the current (healthy, hang, release) tuple under the
+// lock. The caller holds no lock during the (potentially blocking) hang
+// wait — grabbing snapshot is the atomic read against later SetHang
+// mutations.
+func (s *fakeHealthState) snapshot() (healthy, hang bool, release chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.healthy, s.hang, s.release
+}
+
+// waitHang blocks the health handler while hang mode is on. Returns when
+// any of these fire: SetHang(false) closes the release channel; the
+// request context is cancelled (client-side probe timeout); the safety
+// upper bound elapses.
+//
+// After waking on release, the caller re-reads healthy so a test that
+// flipped healthy=false WHILE hanging then flipped hang=false sees the
+// down-with-error response, not a stale "up" answer.
+func (s *fakeHealthState) waitHang(ctx context.Context, release chan struct{}) {
+	if release == nil {
+		return
+	}
+	safety := time.Duration(hangSafetyMultiplier) * availability.DefaultProbeTimeout
+	timer := time.NewTimer(safety)
+	defer timer.Stop()
+	select {
+	case <-release:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// FakeTEIServer is an httptest-backed TEI fake with SetHealthy / SetHang
+// fault controls. /info is the health endpoint availability probes
+// via tei.Client.Probe; /embed is a happy-path stub so a caller
+// wiring the fake as the actual query embedder does not crash when a
+// query runs alongside a status probe.
+type FakeTEIServer struct {
+	// URL is the loopback base URL callers pass to tei.NewClient or set
+	// as RECALL_TEI_ENDPOINT on a subprocess.
+	URL string
+
+	state *fakeHealthState
+	srv   *httptest.Server
+}
+
+// modelIDFakeTEI is the deterministic model identity /info returns on
+// the happy path. Distinct from the real Qwen3 identifier so a test
+// asserting the served-model wire matches the fake unambiguously.
+const modelIDFakeTEI = "recall-fake-tei-v1"
+
+// StartFakeTEIServer boots the fake, wires t.Cleanup to shut it down,
+// and returns the ready-to-use handle. Starts HEALTHY (SetHealthy(true))
+// and NOT hanging (SetHang(false)) — the default is the happy path.
+func StartFakeTEIServer(tb testing.TB) *FakeTEIServer {
+	tb.Helper()
+	f := &FakeTEIServer{state: newFakeHealthState()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/info", f.handleInfo)
+	mux.HandleFunc("/embed", f.handleEmbed)
+	f.srv = httptest.NewServer(mux)
+	f.URL = f.srv.URL
+	tb.Cleanup(f.Close)
+	return f
+}
+
+// SetHealthy flips the /info response. When true, /info returns 200
+// with a stable model_id JSON. When false, /info returns 503 so
+// tei.Client.Probe surfaces *core.BackendUnreachableError and the
+// availability probe reports down with ReasonEmbedderDown.
+func (f *FakeTEIServer) SetHealthy(healthy bool) { f.state.setHealthy(healthy) }
+
+// SetHang causes /info to block until the request context is cancelled
+// (typically by the client's per-probe 500ms deadline) or SetHang(false)
+// is called. /embed is NOT hung by SetHang — the fault is scoped to
+// the health endpoint per the availability suite's requirement.
+func (f *FakeTEIServer) SetHang(hang bool) { f.state.setHang(hang) }
+
+// Close shuts down the underlying httptest.Server. Registered via
+// t.Cleanup by StartFakeTEIServer, so ordinary callers never need to
+// invoke it explicitly. Idempotent.
+func (f *FakeTEIServer) Close() {
+	if f.srv != nil {
+		f.srv.Close()
+	}
+}
+
+// HealthChecker returns an availability.HealthChecker that pokes /info
+// via a fresh http.Client. Useful for in-process tests that want to
+// wire the fake into availability.Probes.Embedder without also standing
+// up a full tei.Client.
+func (f *FakeTEIServer) HealthChecker() availability.HealthChecker {
+	base := f.URL
+	return availability.HealthCheckFunc(func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/info", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("fake TEI /info: HTTP %d", resp.StatusCode)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	})
+}
+
+// handleInfo implements /info with the fault semantics documented on
+// SetHealthy / SetHang.
+func (f *FakeTEIServer) handleInfo(w http.ResponseWriter, r *http.Request) {
+	healthy, hang, release := f.state.snapshot()
+	if hang {
+		f.state.waitHang(r.Context(), release)
+		// After the hang releases we re-read state so a test that flips
+		// healthy WHILE hanging sees the freshest answer on wake.
+		healthy, _, _ = f.state.snapshot()
+	}
+	if err := r.Context().Err(); err != nil {
+		// Client already timed out; skip writing a body.
+		return
+	}
+	if !healthy {
+		http.Error(w, `{"error":"fake TEI unhealthy","error_type":"unhealthy"}`, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, fmt.Sprintf(`{"model_id":%q}`, modelIDFakeTEI))
+}
+
+// handleEmbed is a minimal /embed responder returning zero vectors of
+// the store's canonical dimension per input. Not fault-controlled — a
+// hung /info must not wedge /embed.
+func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Inputs []string `json:"inputs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	vecs := make([][]float32, len(req.Inputs))
+	for i := range vecs {
+		vecs[i] = make([]float32, 1024) // store.EmbeddingDim; not imported to keep testkit's dep set tight.
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(vecs)
+}
+
+// FakeLlamaServer is the fault-injectable llama-server chunker fake.
+// /health is the endpoint availability probes via llm.HTTPClient.Health;
+// hang/down semantics mirror FakeTEIServer.
+type FakeLlamaServer struct {
+	// URL is the loopback base URL callers pass to llm.NewHTTPClient or
+	// set as RECALL_LLM_ENDPOINT on a subprocess.
+	URL string
+
+	state *fakeHealthState
+	srv   *httptest.Server
+}
+
+// StartFakeLlamaServer boots the fake, wires t.Cleanup to shut it down,
+// and returns the ready-to-use handle.
+func StartFakeLlamaServer(tb testing.TB) *FakeLlamaServer {
+	tb.Helper()
+	f := &FakeLlamaServer{state: newFakeHealthState()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", f.handleHealth)
+	f.srv = httptest.NewServer(mux)
+	f.URL = f.srv.URL
+	tb.Cleanup(f.Close)
+	return f
+}
+
+// SetHealthy flips the /health response between {"status":"ok"} (200)
+// and {"status":"error"} (503). See FakeTEIServer.SetHealthy.
+func (f *FakeLlamaServer) SetHealthy(healthy bool) { f.state.setHealthy(healthy) }
+
+// SetHang causes /health to block per the semantics documented on
+// FakeTEIServer.SetHang.
+func (f *FakeLlamaServer) SetHang(hang bool) { f.state.setHang(hang) }
+
+// Close shuts down the underlying httptest.Server.
+func (f *FakeLlamaServer) Close() {
+	if f.srv != nil {
+		f.srv.Close()
+	}
+}
+
+// HealthChecker returns an availability.HealthChecker that pokes
+// /health via a fresh http.Client. Convenience for in-process tests.
+func (f *FakeLlamaServer) HealthChecker() availability.HealthChecker {
+	base := f.URL
+	return availability.HealthCheckFunc(func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("fake llama-server /health: HTTP %d", resp.StatusCode)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	})
+}
+
+func (f *FakeLlamaServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	healthy, hang, release := f.state.snapshot()
+	if hang {
+		f.state.waitHang(r.Context(), release)
+		healthy, _, _ = f.state.snapshot()
+	}
+	if err := r.Context().Err(); err != nil {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if !healthy {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"status":"error"}`)
+		return
+	}
+	_, _ = io.WriteString(w, `{"status":"ok"}`)
+}
+
+// FakeTail implements availability.TailSignals with atomic setters
+// suitable for concurrent flipping under a status-polling test.
+//
+// # Why atomics, not a mutex
+//
+// TailSignals is read on every Status() fan-out (once per surface
+// call) and can be flipped from arbitrary test goroutines. The two
+// signals are strictly independent booleans — no coordinated
+// swap-and-release is needed like FakeHealthState.hang — so atomic
+// loads/stores keep the probe hot path lock-free and the race
+// detector happy.
+type FakeTail struct {
+	connected atomic.Bool
+	gap       atomic.Bool
+}
+
+// NewFakeTail returns a tail whose signals start FALSE (both down).
+// Tests flip to true to model a healthy tail: SetConnected(true) then
+// SetGapRepairComplete(true) mirrors the E13 two-step recovery a
+// tail-down acceptance test walks through.
+func NewFakeTail() *FakeTail { return &FakeTail{} }
+
+// SetConnected flips the TailConnected signal.
+func (t *FakeTail) SetConnected(v bool) { t.connected.Store(v) }
+
+// SetGapRepairComplete flips the GapRepairComplete signal.
+func (t *FakeTail) SetGapRepairComplete(v bool) { t.gap.Store(v) }
+
+// TailConnected implements availability.TailSignals.
+func (t *FakeTail) TailConnected() bool { return t.connected.Load() }
+
+// GapRepairComplete implements availability.TailSignals.
+func (t *FakeTail) GapRepairComplete() bool { return t.gap.Load() }
+
+// Compile-time proof FakeTail satisfies availability.TailSignals so
+// interface drift on either side fails compilation here.
+var _ availability.TailSignals = (*FakeTail)(nil)

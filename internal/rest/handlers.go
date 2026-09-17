@@ -357,6 +357,19 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // UnknownModeError) surface as 400 with a prefix naming the offending
 // field; anything else is a 500.
 func classifyQueryError(err error) (int, string) {
+	// SR-8 query-refusal gate: the availability aggregator closed the
+	// query path. Per D2/ticket jc, REST answers 503 Service Unavailable
+	// with the operator-facing reason string as the message payload —
+	// the reason CONSTANT (availability.ReasonXxx, or a
+	// FormatUpgradeReason string) is what's byte-identical across CLI,
+	// REST, and MCP. Wrap differs per surface (REST emits it inside the
+	// JSON envelope {"error":"<reason>"}, MCP returns bare text, CLI
+	// writes it to stderr); the identity property is on the constant,
+	// not the whole payload. No "query:" prefix here.
+	var refusal *core.QueryRefusalError
+	if errors.As(err, &refusal) {
+		return http.StatusServiceUnavailable, refusal.Reason
+	}
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return http.StatusBadRequest, "query: cursor: " + cerr.Error()
