@@ -1,0 +1,331 @@
+package serve
+
+// Runtime: the process-wide resource bundle a resident `recall
+// serve` session owns — the opened *store.Store plus the started
+// background workers (E10 Task 1 subtask hk, per the ticket's
+// stale-check "serve opens the store ONCE and passes *store.Store
+// to core.QueryPage/core.Annotate"). This file DOES import
+// internal/store and internal/worker; that is allowed because the
+// serve package is the process host, not a binding surface. The
+// binding constraint the E10 charter pins is that internal/rest
+// and internal/mcp may only reach the store through the *store.Store
+// handle this Runtime exposes.
+//
+// # Why here and not cmd/recall
+//
+// cmd/recall/main.go's file-header rule reads: "No package under
+// cmd/ may import a store package directly." The clean way to
+// honor that in a resident-process world is a small assembler in
+// this package. cmd/recall/serve.go stays pure wiring (parse
+// flags, call OpenRuntime, build the host coordinator, install the
+// signal handlers) and imports zero of internal/store,
+// internal/worker, internal/embed, internal/llm.
+//
+// # Degradation posture
+//
+// The subtask ticket's stale-check pins the expected behavior when
+// a backend env is unset: "degrade/skip per how the CLI handles an
+// unset RECALL_EMBEDDER rather than refusing to start". Concretely:
+//
+//   - Store open failure is fatal — no state directory, no serve.
+//   - Embedder resolution failure (e.g. RECALL_EMBEDDER=fake without
+//     RECALL_FAKE_CONCEPT_TABLE): skip the embed and chunk workers
+//     but keep the store open and let the binding surfaces come up.
+//     Queries against a state directory whose embedder is offline
+//     still work for lexical/browse modes.
+//   - LLM sidecar unavailable (llm.New rejects a non-loopback host,
+//     etc.): chunk worker runs tier-1-only (nil Resolver, the E7
+//     drop-the-boundary semantics), summary worker is skipped.
+//
+// A missing backend at start-up is intentional operator flexibility,
+// not an error. When the operator brings up the backend later, the
+// running workers pick it up on the next drain — none of them require
+// process restart to reach the network.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/llm"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
+)
+
+// DefaultWorkerStopTimeout bounds each worker's Stop call during
+// Runtime.Close. Fifteen seconds gives an in-flight embed/chunk/
+// summary attempt time to complete cleanly (embed is typically
+// sub-second, summary can be several) without wedging an operator
+// waiting on the process to exit.
+const DefaultWorkerStopTimeout = 15 * time.Second
+
+// stoppable is the shared minimal shape of every background worker
+// this package owns. Keeping the interface package-local means
+// tests can substitute a canned Stop; production callers hold
+// *worker.Worker / *worker.ChunkWorker / *worker.SummaryWorker.
+type stoppable interface {
+	Stop(ctx context.Context) error
+}
+
+// Runtime is the resident-process backing state a serve session
+// owns. Callers get a *store.Store handle for the binding surfaces
+// to use (via core.QueryPage / core.Annotate) and Close for
+// ordered teardown.
+//
+// Runtime is single-use — construct via OpenRuntime, Close exactly
+// once. Close is safe to call more than once; subsequent calls
+// return nil.
+type Runtime struct {
+	// Store is the single opened database handle. Binding surfaces
+	// pass it to core.QueryPage / core.Annotate; workers hold it
+	// through their own Options fields.
+	Store *store.Store
+
+	// workers holds the started background workers in construction
+	// order. Close stops them in REVERSE order (summary before
+	// chunk before embed) so upstream drainers finish before their
+	// producers wind down.
+	workers []stoppable
+
+	// workerStopTimeout is the per-worker Stop budget used by
+	// Close. Defaulted from DefaultWorkerStopTimeout at
+	// construction; exposed as a field so a future operator knob
+	// (or a test) can override without threading it through Close.
+	workerStopTimeout time.Duration
+
+	closed bool
+}
+
+// OpenRuntime opens the SQLite store at stateDir, resolves the
+// embedder + optional LLM sidecar from the internal/config env
+// seams, and starts each background worker whose dependencies
+// resolved cleanly. See the degradation posture note in the file
+// header for exactly which failures are fatal vs. degraded.
+//
+// logSink receives operator-facing warning lines when a worker is
+// degraded (backend unavailable, worker constructor rejected, etc.).
+// It is only used at construction — no async logging goroutine is
+// started here. Pass io.Discard to suppress.
+func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runtime, error) {
+	if stateDir == "" {
+		return nil, errors.New("serve.OpenRuntime: state directory is required")
+	}
+	if logSink == nil {
+		logSink = io.Discard
+	}
+
+	s, err := store.Open(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("serve.OpenRuntime: %w", err)
+	}
+	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout}
+
+	// Embedder gates the embed AND chunk workers — both worker
+	// constructors reject a nil Embedder. When the resolver fails,
+	// we skip both (chunk worker is meaningless without an
+	// embedder even though the LLM Resolver is optional) and leave
+	// the summary worker on its independent gate.
+	emb, embErr := rt.resolveEmbedder()
+	switch {
+	case embErr != nil:
+		warn(logSink, "embed/chunk workers disabled: embedder resolver failed: %v", embErr)
+	case emb == nil:
+		warn(logSink, "embed/chunk workers disabled: no embedder configured")
+	default:
+		if err := rt.startEmbedWorker(ctx, emb, logSink); err != nil {
+			warn(logSink, "embed worker disabled: %v", err)
+		}
+		if err := rt.startChunkWorker(ctx, emb, logSink); err != nil {
+			warn(logSink, "chunk worker disabled: %v", err)
+		}
+	}
+
+	// Summary worker gates on the LLM sidecar independently: the
+	// llama-server client's loopback discipline may reject a
+	// mis-configured RECALL_LLM_ENDPOINT even when the embedder is
+	// happy. Failure here does not affect the other workers.
+	if err := rt.startSummaryWorker(ctx, logSink); err != nil {
+		warn(logSink, "summary worker disabled: %v", err)
+	}
+	return rt, nil
+}
+
+// Close stops the background workers (in reverse start order) and
+// closes the store. Errors from any stop or the close are folded
+// into a single returned error (first non-nil wins); subsequent
+// Close calls are no-ops.
+//
+// The workerStopTimeout is applied per worker. On a wedged worker,
+// the timeout budget elapses and Close moves on to the next — the
+// serve process exits with a bounded delay rather than blocking
+// forever.
+func (rt *Runtime) Close() error {
+	if rt == nil || rt.closed {
+		return nil
+	}
+	rt.closed = true
+
+	var firstErr error
+	// Reverse stop order: summary → chunk → embed. Matches the
+	// enqueue-order producer/consumer topology (chunker enqueues
+	// summary work; the embed worker is independent but shares the
+	// pending-work queue) — stopping downstream first minimises
+	// churn on the pending_work queue during teardown.
+	for i := len(rt.workers) - 1; i >= 0; i-- {
+		stopCtx, cancel := context.WithTimeout(context.Background(), rt.workerStopTimeout)
+		if err := rt.workers[i].Stop(stopCtx); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("serve.Runtime.Close: worker %d Stop: %w", i, err)
+		}
+		cancel()
+	}
+	rt.workers = nil
+
+	if rt.Store != nil {
+		if err := rt.Store.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("serve.Runtime.Close: store: %w", err)
+		}
+		rt.Store = nil
+	}
+	return firstErr
+}
+
+// resolveEmbedder mirrors cmd/recall/query.go's resolveEmbedder
+// tier switch (RECALL_EMBEDDER: "" or "tei" → TEI client; "fake" →
+// concept-table fake). Kept as an internal method rather than
+// shared with cmd/ because the two callers have different failure
+// tolerances: the CLI exits non-zero on any resolver failure, the
+// resident process degrades. Duplicating the eight-line switch is
+// cheaper than adding another surface package to house a shared
+// helper.
+func (rt *Runtime) resolveEmbedder() (core.Embedder, error) {
+	tier := strings.ToLower(strings.TrimSpace(os.Getenv(config.EmbedderEnvVar)))
+	switch tier {
+	case "", config.EmbedderTierTEI:
+		endpoint, err := config.ResolveTEIEndpoint("")
+		if err != nil {
+			return nil, err
+		}
+		return tei.New(tei.Options{BaseURL: endpoint})
+	case config.EmbedderTierFake:
+		path := os.Getenv(config.FakeConceptTablePathEnvVar)
+		if path == "" {
+			return nil, fmt.Errorf("%s=fake requires %s to point at a JSON concept-table file",
+				config.EmbedderEnvVar, config.FakeConceptTablePathEnvVar)
+		}
+		tbl, err := fake.LoadConceptTable(path)
+		if err != nil {
+			return nil, err
+		}
+		return fake.New(tbl)
+	default:
+		return nil, fmt.Errorf("%s=%q: unknown tier (want %q or %q)",
+			config.EmbedderEnvVar, tier,
+			config.EmbedderTierTEI, config.EmbedderTierFake)
+	}
+}
+
+// startEmbedWorker builds and starts the embed worker. A construct
+// error surfaces to the caller so OpenRuntime can log-and-skip; a
+// Start error does the same. Successful workers are appended to
+// rt.workers so Close stops them in the right order.
+func (rt *Runtime) startEmbedWorker(ctx context.Context, emb core.Embedder, _ io.Writer) error {
+	w, err := worker.New(worker.Options{Store: rt.Store, Embedder: emb})
+	if err != nil {
+		return err
+	}
+	if err := w.Start(ctx); err != nil {
+		return err
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// startChunkWorker builds and starts the chunk worker. The tier-2
+// LLM Resolver is optional — a nil Resolver preserves the E7
+// drop-the-boundary tier-1 semantics documented in
+// internal/worker/chunk.go. Reflecting that policy here means the
+// worker still runs when the llama-server sidecar is offline.
+func (rt *Runtime) startChunkWorker(ctx context.Context, emb core.Embedder, logSink io.Writer) error {
+	var resolver worker.Resolver
+	if client, err := resolveLLMClient(); err == nil {
+		r, rerr := worker.NewLLMBoundaryResolver(client)
+		if rerr != nil {
+			warn(logSink, "chunk worker tier-2 resolver disabled: %v", rerr)
+		} else {
+			resolver = r
+		}
+	} else {
+		warn(logSink, "chunk worker tier-2 resolver disabled: %v", err)
+	}
+	w, err := worker.NewChunkWorker(worker.ChunkOptions{
+		Store:    rt.Store,
+		Embedder: emb,
+		Resolver: resolver,
+	})
+	if err != nil {
+		return err
+	}
+	if err := w.Start(ctx); err != nil {
+		return err
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// startSummaryWorker builds and starts the summary worker if the
+// LLM sidecar resolves. Independent of the embedder gate — the
+// summary path never touches the embedder.
+func (rt *Runtime) startSummaryWorker(ctx context.Context, _ io.Writer) error {
+	client, err := resolveLLMClient()
+	if err != nil {
+		return err
+	}
+	gen, err := worker.NewLLMSummaryGenerator(rt.Store, client)
+	if err != nil {
+		return err
+	}
+	w, err := worker.NewSummaryWorker(worker.SummaryOptions{
+		Store:     rt.Store,
+		Generator: gen,
+	})
+	if err != nil {
+		return err
+	}
+	if err := w.Start(ctx); err != nil {
+		return err
+	}
+	rt.workers = append(rt.workers, w)
+	return nil
+}
+
+// resolveLLMClient builds a loopback llama-server client from the
+// internal/config env seam. Returns nil, err when the sidecar
+// endpoint fails validation (loopback discipline is structural
+// inside llm.New) so the caller can degrade the affected worker
+// without a nil-check dance on the client.
+func resolveLLMClient() (llm.Client, error) {
+	endpoint, err := config.ResolveLLMEndpoint("")
+	if err != nil {
+		return nil, err
+	}
+	return llm.New(llm.Options{BaseURL: endpoint})
+}
+
+// warn writes a single operator-facing warning line to the
+// caller-provided sink. Kept as a helper so the OpenRuntime body
+// stays legible and a future switch to a structured logger is a
+// one-file edit.
+func warn(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	fmt.Fprintf(w, "recall serve: "+format+"\n", args...)
+}

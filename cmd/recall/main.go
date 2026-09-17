@@ -73,6 +73,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
+	root.AddCommand(newServeCmd(flags, stdout, stderr))
 	return root
 }
 

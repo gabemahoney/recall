@@ -1,0 +1,232 @@
+package main
+
+// `recall serve` binding (SR-7.2, E10 Task 1 subtask hk). This file
+// is pure wiring: parse the two lifecycle-relevant flags, resolve
+// the state directory through the shared root-flag helper, hand off
+// to internal/serve to assemble the store + background workers,
+// register the two lifecycle-level server skeletons (REST + MCP)
+// with the surface-agnostic host coordinator, and translate
+// SIGINT/SIGTERM into ordered graceful shutdown.
+//
+// # No store or worker imports
+//
+// cmd/recall/main.go's file-header rule: "No package under cmd/
+// may import a store package directly." That rule extends in spirit
+// to the resident-process world: this file imports internal/serve
+// (the coordinator/runtime assembler), internal/rest, and
+// internal/mcp. It never mentions internal/store or internal/worker
+// — the store is opened inside serve.OpenRuntime and reaches
+// bindings only as a *store.Store field on the Runtime.
+//
+// # Flag surface
+//
+// Per the ticket's stale-check: only --rest-port and --log-level.
+// The state directory reuses the global --state-dir (main.go).
+// There is no bind-address flag anywhere: loopback is structural
+// in internal/rest.LoopbackHost, not a configurable default.
+//
+// # Signal semantics
+//
+// First SIGINT or SIGTERM: cancel the run context, let the
+// coordinator drive ordered shutdown (accept-stop → drain →
+// workers stop → store close), exit 0.
+//
+// Second SIGINT or SIGTERM, OR the bounded shutdown-grace timer:
+// abandon the drain, exit non-zero. The "second signal or bounded
+// drain timeout forces exit non-zero" pin comes from the ticket's
+// acceptance criteria.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/rest"
+	"github.com/gabemahoney/recall/internal/serve"
+)
+
+// DefaultRESTPort is the loopback TCP port the REST surface binds
+// when --rest-port is omitted. Chosen to sit outside the well-known
+// ranges TEI (8080) and llama-server (8081) already occupy in the
+// recall on-box topology; a distinct four-digit port keeps
+// operator-visible `ss -ltnp` output readable without inviting a
+// collision.
+const DefaultRESTPort = 7317
+
+// DefaultShutdownGrace bounds the graceful-shutdown phase after
+// the first signal. On expiry, the process exits non-zero even if
+// the coordinator has not returned — a wedged surface must not
+// hold the operator indefinitely.
+const DefaultShutdownGrace = 30 * time.Second
+
+// ShutdownGraceEnvVar is a TEST SEAM (not an operator knob and not
+// a documented deployment configuration). When set to a value
+// time.ParseDuration accepts, it overrides DefaultShutdownGrace
+// for the Phase 2 drain timer. The acceptance test for
+// forced-exit-on-second-signal needs the drain window compressed
+// so the second signal can race the coordinator's graceful return
+// deterministically — otherwise the coordinator's fast in-process
+// shutdown outruns the signal delivery and the test cannot observe
+// the force-exit branch without a t.Skip. Absent or unparseable
+// values fall back to DefaultShutdownGrace silently; this is
+// deliberate because a mis-set environment must never surprise a
+// real operator into a compressed drain budget.
+const ShutdownGraceEnvVar = "RECALL_SHUTDOWN_GRACE"
+
+// DefaultHostShutdownTimeout is the per-server Shutdown budget the
+// serve.Host applies. Smaller than DefaultShutdownGrace so the
+// coordinator can complete its Shutdown fan-out and still leave
+// slack for the process-level drain finalization.
+const DefaultHostShutdownTimeout = 10 * time.Second
+
+// newServeCmd registers the `serve` subcommand.
+//
+// Flag surface (t3.o7w.w7.8u.hk):
+//
+//	--rest-port   loopback TCP port for the REST surface. The bind
+//	              host is hard-coded to 127.0.0.1 inside
+//	              internal/rest, so this flag names the port ONLY —
+//	              no non-loopback bind is expressible.
+//	--log-level   operator-visible log verbosity. Accepted today
+//	              for interface stability; wired into a structured
+//	              logger in a later task.
+//
+// The global --state-dir flag is inherited from the root command.
+func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var (
+		restPort int
+		logLevel string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Run the recall service (MCP + REST) as a resident process",
+		Long: "Run the recall service as a resident process hosting the MCP unix-socket transport and the loopback REST endpoint against the state directory. " +
+			"State directory resolution reuses the global --state-dir flag (env: RECALL_STATE_DIR). " +
+			"The REST surface binds 127.0.0.1:<--rest-port> — the loopback host is structural (not a configurable default). " +
+			"The MCP surface binds a unix socket derived from the state directory. " +
+			"SIGINT/SIGTERM initiate an ordered graceful shutdown (stop accepting, drain in-flight, stop workers, close store); a second signal or a bounded drain timeout forces exit.",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_ = logLevel // accepted for interface stability; wired in a later task.
+
+			stateDir, err := resolveStateDir(flags)
+			if err != nil {
+				return err
+			}
+
+			// Signal wiring. A single channel is reused for both
+			// the first (graceful) and second (force) signal so
+			// os/signal's dispatch stays deterministic: the runtime
+			// delivers exactly one send per registered signal
+			// occurrence to this channel, and we count.
+			sigCh := make(chan os.Signal, 4)
+			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+			defer signal.Stop(sigCh)
+
+			runCtx, cancelRun := context.WithCancel(cmd.Context())
+			defer cancelRun()
+
+			// Open the store + start background workers. Warning
+			// lines about degraded backends go to stderr so an
+			// operator sees them without them being mixed into any
+			// future stdout channel we might add.
+			rt, err := serve.OpenRuntime(runCtx, stateDir, stderr)
+			if err != nil {
+				return err
+			}
+			// Close is idempotent; ensure we never leak the store
+			// even if a panic escapes the coordinator.
+			defer func() { _ = rt.Close() }()
+
+			host := serve.NewHost(
+				DefaultHostShutdownTimeout,
+				rest.New(restPort),
+				mcp.New(stateDir),
+			)
+
+			runDone := make(chan error, 1)
+			go func() {
+				runDone <- host.Run(runCtx)
+			}()
+
+			// Phase 1: wait for the first signal or an early host
+			// exit (startup failure or steady-state surface error).
+			select {
+			case err := <-runDone:
+				// Host returned on its own — surface the error (if
+				// any) after tearing down the runtime. Close is
+				// idempotent so the deferred close above is a no-op.
+				if closeErr := rt.Close(); closeErr != nil && err == nil {
+					err = closeErr
+				}
+				if err != nil && !errors.Is(err, context.Canceled) {
+					return err
+				}
+				return nil
+			case <-sigCh:
+				fmt.Fprintln(stderr, "recall serve: shutdown signal received; draining...")
+				cancelRun()
+			}
+
+			// Phase 2: graceful drain, bounded. A second signal or
+			// the drain deadline forces a non-zero exit. Any
+			// runtime.Close error surfaces after the coordinator
+			// returns so we don't race the workers' Stop with the
+			// store close.
+			grace := resolveShutdownGrace()
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case err := <-runDone:
+				if closeErr := rt.Close(); closeErr != nil && err == nil {
+					err = closeErr
+				}
+				if err != nil && !errors.Is(err, context.Canceled) {
+					return err
+				}
+				return nil
+			case <-sigCh:
+				_ = rt.Close()
+				return errors.New("second signal received; forcing exit")
+			case <-timer.C:
+				_ = rt.Close()
+				return fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
+			}
+		},
+	}
+
+	f := cmd.Flags()
+	f.IntVar(&restPort, "rest-port", DefaultRESTPort,
+		fmt.Sprintf("loopback TCP port for the REST surface (bind host hard-coded to %s; default %d)",
+			rest.LoopbackHost, DefaultRESTPort))
+	f.StringVar(&logLevel, "log-level", "info",
+		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
+	return cmd
+}
+
+// resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and
+// returns the effective Phase 2 drain budget. Any absent or
+// invalid value falls back to DefaultShutdownGrace — a mis-set
+// environment must not silently shrink an operator's drain window.
+func resolveShutdownGrace() time.Duration {
+	raw := os.Getenv(ShutdownGraceEnvVar)
+	if raw == "" {
+		return DefaultShutdownGrace
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return DefaultShutdownGrace
+	}
+	return d
+}
