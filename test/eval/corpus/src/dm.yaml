@@ -1,0 +1,64 @@
+channel: dm-alice-bob
+conversations:
+  - id: dm-party
+    start: 2026-09-01T19:15:00Z
+    messages:
+      - user: alice
+        text: "ok. surprise party for dana. her bday is saturday the 12th. you in for co-conspiring?"
+      - user: bob
+        reply_to: 0
+        text: "obviously. what's the plan"
+      - user: alice
+        reply_to: 0
+        text: "my place. saturday 6pm. tell her we're doing a low-key hang at yours so she doesn't drive to mine"
+      - user: bob
+        reply_to: 0
+        text: "cover story locked in. food?"
+      - user: alice
+        reply_to: 0
+        text: "i was going to order but you keep telling me you make better pork chops than any restaurant so. put your money where your mouth is"
+      - user: bob
+        reply_to: 0
+        text: "ha. fine. pork chops for 8. reverse sear, apple mostarda, the works. she'll cry"
+      - user: alice
+        reply_to: 0
+        text: "she will actually cry. she loves your pork chops"
+      - user: bob
+        reply_to: 0
+        text: "i'll do a veggie main too for eve. mushroom something"
+      - user: alice
+        reply_to: 0
+        text: "perfect. i'm making a playlist. dana-core: fleetwood mac, big thief, phoebe, that one weird jazz album she keeps playing"
+      - user: bob
+        reply_to: 0
+        text: "'that one weird jazz album' is a whole genre with dana"
+      - user: alice
+        reply_to: 0
+        text: "the playlist will be titled 'biscuit's mom is old now'"
+      - user: bob
+        reply_to: 0
+        text: "cruel and correct"
+      - user: alice
+        reply_to: 0
+        text: "cake — grace said she'd do it. lemon olive oil. dana's fav"
+      - user: bob
+        reply_to: 0
+        text: "grace bakes?? i've been friends with grace for four years"
+      - user: alice
+        reply_to: 0
+        text: "grace contains multitudes. also she'd do typescript in her sleep so cake is nothing to her"
+      - user: bob
+        reply_to: 0
+        text: "did you just make a typescript joke in a birthday dm. i respect it"
+      - user: alice
+        reply_to: 0
+        text: "gift — i'm doing a photo book of biscuit's first year. you got anything?"
+      - user: bob
+        reply_to: 0
+        text: "i'll do a bottle of that natural wine she liked at lardo. and i'll bring my speaker for the playlist"
+      - user: alice
+        reply_to: 0
+        text: "deal. do NOT post about any of this in general or food. she watches everything"
+      - user: bob
+        reply_to: 0
+        text: "sealed lips. see you saturday"

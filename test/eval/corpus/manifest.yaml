@@ -1,0 +1,91 @@
+# Eval corpus manifest — the "Hobby House" Slack workspace.
+#
+# A fictional hobby workspace: seven friends (and one bot) chatting
+# about food, movies, dogs, music, and the occasional debugging
+# emergency, over six weeks (2026-08-03 .. 2026-09-11).
+#
+# This file is the single source of truth for channel IDs, user IDs,
+# and voices. The generator (cmd/gencorpus) resolves the storyline
+# YAMLs in corpus/src/ against it; the harness resolves planner output
+# (channel/user names) back to IDs through it.
+
+workspace: hobbyhouse
+permalink_host: https://hobbyhouse.slack.com
+
+# Time range the storylines must stay inside.
+time_range:
+  start: 2026-08-03T00:00:00Z
+  end: 2026-09-12T00:00:00Z
+
+channels:
+  - key: general
+    id: C01GENERAL
+    name: general
+    kind: channel
+    about: announcements, logistics, weekly recall-bot digests, one pizza-ORDERING thread
+  - key: food
+    id: C02FOOD
+    name: food
+    kind: channel
+    about: Bob's grilling sagas (pork chops x2), sourdough, tacos, a pizza-DOUGH thread
+  - key: movies
+    id: C03MOVIES
+    name: movies
+    kind: channel
+    about: Alice's weekly recommendation threads, Licorice Pizza, Dune debate
+  - key: dogs
+    id: C04DOGS
+    name: dogs
+    kind: channel
+    about: Dana's training tips (crate, recall-the-dog-command), breeds, vet costs
+  - key: dev-help
+    id: C05DEVHELP
+    name: dev-help
+    kind: channel
+    about: Chris's debugging threads (TS2345 TypeScript error, the Sept deploy failure)
+  - key: music
+    id: C06MUSIC
+    name: music
+    kind: channel
+    about: Eve's Friday playlists, gig announcements, vinyl talk
+  - key: dm-alice-bob
+    id: D08DMAB
+    name: dm-alice-bob
+    kind: im
+    about: DM between Alice and Bob. NEVER ingested (slack mapper refuses im/mpim);
+      exists to prove DM content stays out of every query result.
+
+users:
+  - key: alice
+    id: U01ALICE
+    name: alice
+    persona: movie buff; posts a recommendation thread in #movies most weeks; sci-fi bent
+  - key: bob
+    id: U02BOB
+    name: bob
+    persona: grill-and-food obsessive; long multi-message pork-chops posts; owns a kamado
+  - key: chris
+    id: U03CHRIS
+    name: chris
+    persona: developer; asks debugging questions in #dev-help; TypeScript day job
+  - key: dana
+    id: U04DANA
+    name: dana
+    persona: dog owner (aussie shepherd named Biscuit); posts training tips
+  - key: eve
+    id: U05EVE
+    name: eve
+    persona: music curator; Friday playlist threads; goes to gigs
+  - key: frank
+    id: U06FRANK
+    name: frank
+    persona: lurker; rare one-liners, usually dry
+  - key: grace
+    id: U07GRACE
+    name: grace
+    persona: power user; talks to recall-bot, files tips, answers Chris's questions
+  - key: recall-bot
+    id: B08RECALL
+    name: recall-bot
+    bot: true
+    persona: the workspace bot; Monday-morning digests in #general; replies when mentioned

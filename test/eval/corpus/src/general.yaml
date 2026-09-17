@@ -1,0 +1,543 @@
+channel: general
+conversations:
+  # W1 digest — welcome/intro
+  - id: digest-w1
+    start: 2026-08-03T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          hello hobby house! recall-bot here. i'll post a weekly digest every monday morning summarizing what happened across the workspace the week before.
+          - i index public channels only. never DMs.
+          - @-mention me anywhere to ask what i know.
+          - first real digest lands next monday. see you then.
+
+  # W2 digest — covers Aug 3-7
+  - id: digest-w2
+    start: 2026-08-10T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          weekly digest — week of aug 3
+          - #food: bob's pork chop brine experiment sparked a 30-message thread; verdict was "close, but the sear was off"
+          - #movies: alice kicked off her first recs list (three '70s thrillers)
+          - #dogs: dana started crate training biscuit; mixed results, mostly loud
+          - #dev-help: chris fought a 20-min docker build and won via layer-cache reordering
+          - #music: eve dropped her friday playlist, heavy on shoegaze
+
+  # W3 digest — covers Aug 10-14
+  - id: digest-w3
+    start: 2026-08-17T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          weekly digest — week of aug 10
+          - #general: friday game night pizza order landed on Pizzeria Beddia after a spirited debate
+          - #dev-help: chris hit TS2345 in typescript; grace walked him through narrowing
+          - #movies: Licorice Pizza thread ran long, opinions divided
+          - #food: pizza dough (48hr cold ferment) discussion; two converts
+          - #music: eve compiled a "songs with weather in the title" set
+
+  # W4 digest — covers Aug 17-21
+  - id: digest-w4
+    start: 2026-08-24T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          weekly digest — week of aug 17
+          - #movies: Dune Part Two rewatch debate; frank called it "sand opera" and refused to elaborate
+          - #food: sourdough starter revival — bob's starter named "Ferrante" is back
+          - #dev-help: chris force-pushed to main and recovered via reflog with grace on rescue duty
+          - #dogs: corgi vs aussie thread, dana defended biscuit's honor
+
+  # W5 digest — covers Aug 24-28
+  - id: digest-w5
+    start: 2026-08-31T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          weekly digest — week of aug 24
+          - #food: pork chops round two, reverse sear technique, bob declared victory
+          - #general: restaurant recs thread — Lardo came up three times
+          - #dev-help: typescript generics constraints thread with chris and grace
+          - #dogs: vet cost discussion; dana ballpark $600 for the annual
+
+  # W6 digest — covers Aug 31-Sep 4
+  - id: digest-w6
+    start: 2026-09-07T09:00:00Z
+    messages:
+      - user: recall-bot
+        text: |
+          weekly digest — week of aug 31
+          - #food: bob's overnight brisket saga (17 hours, one thermometer casualty)
+          - #movies: horror-october watch list planning kicked off; 31 candidates
+          - #dogs: dog park incident with an off-leash lab; biscuit fine, dana rattled
+          - #dev-help: flaky CI test tracked to a Date.now() race in a time-dependent assertion
+
+  # pizza-order (~14) — friday game night
+  - id: pizza-order
+    start: 2026-08-14T17:30:00Z
+    messages:
+      - user: alice
+        text: "game night friday. we ordering pizza again? someone pick a place before i do it and everyone complains"
+      - user: bob
+        reply_to: 0
+        text: "Slice House. giant slabs, cheap, done"
+      - user: grace
+        reply_to: 0
+        text: "hard veto on slice house. the crust is cardboard. Pizzeria Beddia or nothing"
+      - user: chris
+        reply_to: 0
+        text: "beddia is 3x the price"
+      - user: grace
+        reply_to: 0
+        text: "and 10x the pizza"
+      - user: eve
+        reply_to: 0
+        text: "beddia. i'll die on this hill"
+      - user: dana
+        reply_to: 0
+        text: "can we get one gluten-free? my cousin's in town"
+      - user: alice
+        reply_to: 0
+        text: "beddia does a gf crust yeah. adding one"
+      - user: bob
+        reply_to: 0
+        text: "fine. Pizzeria Beddia. i concede. but for the record slice house is more pizza per dollar"
+      - user: frank
+        reply_to: 0
+        text: "more pizza per dollar is not the metric"
+      - user: alice
+        reply_to: 0
+        text: "ok — decision: Pizzeria Beddia. two regular (margherita + mushroom), one gluten-free plain cheese. i'll order at 6"
+      - user: chris
+        reply_to: 0
+        text: "adding a caesar salad on my dime"
+      - user: grace
+        reply_to: 0
+        text: "beloved"
+      - user: alice
+        reply_to: 0
+        gap: 3600
+        text: "ordered. pickup 7:15. bob you're driving"
+
+  # ts-jobpost (~6)
+  - id: ts-jobpost
+    start: 2026-08-19T13:00:00Z
+    messages:
+      - user: grace
+        text: "a friend at a fintech is hiring a senior typescript engineer, remote, pays a lot. dm me if anyone's curious"
+      - user: chris
+        reply_to: 0
+        text: "hmm. day job is already typescript but i'll bite. what's the stack"
+      - user: grace
+        reply_to: 0
+        text: "typescript + node on the backend, next.js on the front, postgres. nothing exotic"
+      - user: chris
+        reply_to: 0
+        text: "ok send me the jd"
+      - user: frank
+        reply_to: 0
+        text: "'senior typescript engineer' is such a specific animal"
+      - user: grace
+        reply_to: 0
+        text: "sent chris. anyone else, dm"
+
+  # botmention-1 (~4)
+  - id: botmention-1
+    start: 2026-08-26T11:15:00Z
+    messages:
+      - user: dana
+        text: "@recall-bot what channels do you actually index"
+      - user: recall-bot
+        reply_to: 0
+        text: "i index public channels only — currently #general, #dev-help, #food, #movies, #music, #dogs. i do not read or index DMs or private channels. ask me anything about the last six weeks."
+      - user: dana
+        reply_to: 0
+        text: "cool. good to know"
+      - user: frank
+        reply_to: 0
+        text: "polite little bot"
+
+  # welcome-newbie (~6)
+  - id: welcome-newbie
+    start: 2026-08-05T10:00:00Z
+    messages:
+      - user: alice
+        text: "quick reminder we're all still figuring out how to use this workspace. channels are: dev-help, food, movies, music, dogs, general (here). please post in the right one so recall-bot's digests make sense"
+      - user: bob
+        reply_to: 0
+        text: "and food is for cooking, not restaurant recs. restaurant recs go here"
+      - user: grace
+        reply_to: 0
+        text: "hard disagree, restaurants belong in food too"
+      - user: alice
+        reply_to: 0
+        text: "we are not litigating this again"
+      - user: eve
+        reply_to: 0
+        text: "peace"
+      - user: frank
+        reply_to: 0
+        text: "channels are a suggestion"
+
+  # fridge-saga (~8)
+  - id: fridge-saga
+    start: 2026-08-27T08:30:00Z
+    messages:
+      - user: bob
+        text: "who left the growler in the office fridge for THREE WEEKS. it has a personality now"
+      - user: chris
+        reply_to: 0
+        text: "not me. i swear"
+      - user: grace
+        reply_to: 0
+        text: "chris that is the guiltiest 'not me' i have ever read"
+      - user: chris
+        reply_to: 0
+        text: "OK it was me. i'll come deal with it at lunch"
+      - user: frank
+        reply_to: 0
+        text: "call a priest"
+      - user: alice
+        reply_to: 0
+        text: "please double-bag whatever you pour out"
+      - user: bob
+        reply_to: 0
+        gap: 7200
+        text: "the fridge has been exorcised. thank you chris. do not do this again"
+      - user: chris
+        reply_to: 0
+        text: "learned. so learned"
+
+  # hike-plan (~10)
+  - id: hike-plan
+    start: 2026-08-29T09:00:00Z
+    messages:
+      - user: dana
+        text: "hike sunday? biscuit needs the miles. thinking wildcat ridge, 8mi loop, moderate"
+      - user: alice
+        reply_to: 0
+        text: "in. dogs allowed on that trail?"
+      - user: dana
+        reply_to: 0
+        text: "yes on-leash. i checked"
+      - user: chris
+        reply_to: 0
+        text: "if we leave by 8 i'm in"
+      - user: bob
+        reply_to: 0
+        text: "8 is aggressive. 9?"
+      - user: dana
+        reply_to: 0
+        text: "8:30. compromise"
+      - user: eve
+        reply_to: 0
+        text: "i'll bring the trail mix. no raisins for biscuit"
+      - user: grace
+        reply_to: 0
+        text: "in. driving my car, can take 3"
+      - user: frank
+        reply_to: 0
+        text: "i'll be there in spirit"
+      - user: dana
+        reply_to: 0
+        text: "frank you say that every time"
+
+  # power-outage (~6)
+  - id: power-outage
+    start: 2026-09-03T14:20:00Z
+    messages:
+      - user: bob
+        text: "power just blipped in the building. anyone else? we lost lights for 4 seconds"
+      - user: grace
+        reply_to: 0
+        text: "yep same. ups screamed. my monitor came back up"
+      - user: chris
+        reply_to: 0
+        text: "my local docker VM did NOT come back up. beautiful"
+      - user: alice
+        reply_to: 0
+        text: "coned says planned maintenance. an hour late but ok"
+      - user: frank
+        reply_to: 0
+        text: "everything is fine until it briefly isn't and then it's fine again"
+      - user: bob
+        reply_to: 0
+        text: "power back stable. carry on"
+
+  # restaurant recs (~10)
+  - id: restaurant-recs
+    start: 2026-08-25T12:10:00Z
+    messages:
+      - user: alice
+        text: "in-laws in town this weekend. good dinner spot, not too loud, not too expensive?"
+      - user: grace
+        reply_to: 0
+        text: "Lardo. italian, small, quiet. book ahead"
+      - user: bob
+        reply_to: 0
+        text: "seconding Lardo. their cacio e pepe is criminal"
+      - user: eve
+        reply_to: 0
+        text: "third for Lardo. also consider Mila if you want something with more atmosphere"
+      - user: dana
+        reply_to: 0
+        text: "Lardo has a stroller-friendly back room fyi"
+      - user: alice
+        reply_to: 0
+        text: "no strollers this trip but good to know. Lardo it is"
+      - user: chris
+        reply_to: 0
+        text: "when in doubt: Lardo"
+      - user: frank
+        reply_to: 0
+        text: "Lardo Lardo Lardo"
+      - user: alice
+        reply_to: 0
+        gap: 5400
+        text: "booked. 7pm saturday. thanks all"
+      - user: grace
+        reply_to: 0
+        text: "get the tiramisu"
+
+  # coffee complaint (~4)
+  - id: coffee
+    start: 2026-08-07T08:30:00Z
+    messages:
+      - user: bob
+        text: "office coffee is bordering on hostile this week"
+      - user: alice
+        text: "someone changed the grinder setting. i put it back yesterday"
+      - user: chris
+        text: "i can taste the difference between yesterday's and today's. this is my superpower"
+      - user: frank
+        text: "the beans have not changed. the beans are innocent"
+
+  # ac broken (~5)
+  - id: ac-broken
+    start: 2026-08-13T14:00:00Z
+    messages:
+      - user: grace
+        text: "AC is out on our floor. building says maybe tomorrow"
+      - user: bob
+        text: "'maybe tomorrow' — the two most cursed words in facilities"
+      - user: alice
+        text: "wfh anyone?"
+      - user: dana
+        text: "already wfh. biscuit says hi"
+      - user: eve
+        text: "wfh with all the fans on. it's a wind tunnel in here"
+
+  # birthday reminder (~4)
+  - id: birthday-reminder
+    start: 2026-09-01T09:30:00Z
+    messages:
+      - user: alice
+        text: "psa: it's someone's birthday next week. i won't say whose. everyone knows"
+      - user: bob
+        reply_to: 0
+        text: "the codename is Biscuit's Human"
+      - user: alice
+        reply_to: 0
+        text: "bob shhhh"
+      - user: frank
+        reply_to: 0
+        text: "extremely subtle"
+
+  # flat: friday
+  - id: friday-mood
+    start: 2026-08-28T15:00:00Z
+    messages:
+      - user: chris
+        text: "friday. i am worthless after 3pm and i refuse to pretend"
+      - user: grace
+        text: "cosign"
+      - user: frank
+        text: "i've been worthless since tuesday"
+      - user: bob
+        text: "we are a productive team"
+
+  # single drops
+  - id: rain
+    start: 2026-08-20T09:15:00Z
+    messages:
+      - user: eve
+        text: "it is BUCKETING out there. bring your shoes-in-a-bag"
+
+  - id: bagels
+    start: 2026-08-06T10:00:00Z
+    messages:
+      - user: alice
+        text: "bagels in the kitchen. from the good place. fight amongst yourselves"
+      - user: bob
+        text: "on my way"
+      - user: chris
+        text: "there is exactly one everything left"
+      - user: frank
+        text: "an everything drought"
+
+  - id: standup-skip
+    start: 2026-09-09T09:45:00Z
+    messages:
+      - user: grace
+        text: "skipping standup today, dentist. slack me if urgent"
+
+  - id: parking
+    start: 2026-08-11T08:15:00Z
+    messages:
+      - user: bob
+        text: "someone in a silver corolla is parked ACROSS two spots on level 3. know thyself"
+      - user: chris
+        text: "not me for once"
+
+  - id: office-plants
+    start: 2026-08-18T11:30:00Z
+    messages:
+      - user: eve
+        text: "the ficus by the window is dying. can we save it or is this a wake"
+      - user: dana
+        text: "overwatered. move it away from the vent and stop for two weeks"
+      - user: alice
+        text: "dana is our plant grace"
+
+  - id: coffee-machine
+    start: 2026-09-10T09:00:00Z
+    messages:
+      - user: bob
+        text: "espresso machine died. mourning period 3-5 business days"
+      - user: grace
+        text: "there's a pour-over kit in the cabinet above the sink"
+      - user: bob
+        text: "grace you are a lifeline"
+
+  - id: elevator
+    start: 2026-09-04T08:30:00Z
+    messages:
+      - user: chris
+        text: "elevator 2 out again. stairs it is"
+      - user: frank
+        text: "cardio"
+
+  - id: weekend-plans
+    start: 2026-09-05T16:30:00Z
+    messages:
+      - user: alice
+        text: "any weekend plans? weather says perfect"
+      - user: dana
+        text: "dog park + a nap"
+      - user: bob
+        text: "smoking a brisket. see: #food later"
+      - user: eve
+        text: "record store day at that shop on 4th"
+      - user: chris
+        text: "avoiding my computer with all my strength"
+      - user: frank
+        text: "a controlled amount of nothing"
+
+  # lost and found (~6)
+  - id: lost-hoodie
+    start: 2026-08-24T13:00:00Z
+    messages:
+      - user: chris
+        text: "left a navy blue hoodie somewhere on friday. either the couch by the window or the kitchen. anyone see it"
+      - user: eve
+        reply_to: 0
+        text: "coat hook by the printer. it's judging me"
+      - user: chris
+        reply_to: 0
+        text: "grabbing it. thanks eve"
+      - user: bob
+        reply_to: 0
+        text: "hoodies at that hook have a lifespan of about 4 days before someone claims them"
+      - user: frank
+        reply_to: 0
+        text: "the coat hook is a probability wave"
+      - user: alice
+        reply_to: 0
+        text: "we should institute a lost-and-found bin. i'll grab one"
+
+  # office snacks (~5)
+  - id: snack-vote
+    start: 2026-08-20T14:30:00Z
+    messages:
+      - user: alice
+        text: "restocking snacks. what's the vote"
+      - user: bob
+        text: "olives. good olives. i will die on this hill"
+      - user: dana
+        text: "seaweed snacks + those chocolate almonds"
+      - user: eve
+        text: "the fancy popcorn"
+      - user: frank
+        text: "saltines and vibes"
+
+  # meeting fatigue (~4)
+  - id: meetings
+    start: 2026-09-08T10:15:00Z
+    messages:
+      - user: chris
+        text: "three meetings back to back. i have forgotten how to write code"
+      - user: grace
+        text: "block your calendar. that's the only way. an actual calendar block called 'focus'"
+      - user: bob
+        text: "i put fake meetings on my calendar. no shame"
+      - user: frank
+        text: "the fake meeting is the real meeting"
+
+  # heat wave (~5)
+  - id: heat-wave
+    start: 2026-08-21T09:00:00Z
+    messages:
+      - user: eve
+        text: "97 today. 94 tomorrow. this city was not built for this"
+      - user: bob
+        text: "the subway is going to be a swamp"
+      - user: dana
+        text: "walking biscuit at 6am to avoid the pavement"
+      - user: alice
+        text: "hydrate. i am begging"
+      - user: chris
+        text: "ac in the office is on 'lightly cool'"
+
+  # tuesday questions (~4)
+  - id: tuesday-questions
+    start: 2026-09-01T13:00:00Z
+    messages:
+      - user: alice
+        text: "tuesday question: worst airport you've ever been stuck in"
+      - user: bob
+        text: "LGA. every time"
+      - user: frank
+        text: "denver in a snowstorm. 14 hours. i saw god"
+      - user: grace
+        text: "IAD. i have opinions"
+
+  # dishwasher (~4)
+  - id: dishwasher
+    start: 2026-08-19T16:00:00Z
+    messages:
+      - user: bob
+        text: "the office dishwasher is not a suggestion. put your mug IN it"
+      - user: alice
+        text: "bob is on a mission"
+      - user: chris
+        text: "guilty"
+      - user: bob
+        text: "chris"
+
+  # random one-liners
+  - id: nap
+    start: 2026-08-12T14:20:00Z
+    messages:
+      - user: frank
+        text: "i believe in the office nap. i will not elaborate"
+
+  - id: weather-nice
+    start: 2026-09-02T11:00:00Z
+    messages:
+      - user: eve
+        text: "68 and clear. lunch outside is mandatory"
+      - user: dana
+        text: "on it. bringing biscuit"
+      - user: alice
+        text: "meet at the plaza at 12:30"

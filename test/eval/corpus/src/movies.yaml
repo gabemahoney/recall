@@ -1,0 +1,604 @@
+channel: movies
+conversations:
+  - id: alice-recs-w1
+    start: 2026-08-04T20:00:00Z
+    messages:
+      - user: alice
+        text: "weekly rec thread. this week i'm pushing Arrival (2016) and Coherence (2013). Arrival because Villeneuve's linguistics-as-time-travel setup still hits, and Coherence because it was shot in a house on a $50k budget and out-thinks movies that cost 200x that"
+      - user: alice
+        reply_to: 0
+        text: "third rec if you're feeling ambitious: Primer. take notes. seriously"
+      - user: chris
+        reply_to: 0
+        text: "Primer is the movie that made me draw a diagram on a napkin at a bar"
+      - user: bob
+        reply_to: 0
+        text: "Arrival made me weep at the heptapod scene. i am not ashamed"
+      - user: dana
+        reply_to: 0
+        text: "Coherence sounds like the kind of movie where you can't get up to pee"
+      - user: alice
+        reply_to: 0
+        text: "you cannot get up to pee. if you miss 90 seconds you're lost"
+      - user: eve
+        reply_to: 0
+        text: "queueing Arrival tonight, haven't seen it since theaters"
+      - user: frank
+        reply_to: 0
+        text: "Primer is the answer to a question you didn't ask"
+      - user: grace
+        reply_to: 0
+        text: "adding all three to the shared letterboxd list"
+      - user: alice
+        reply_to: 0
+        text: "grace you carry this workspace"
+
+  - id: alice-recs-w2
+    start: 2026-08-11T20:15:00Z
+    messages:
+      - user: alice
+        text: "this week: Blade Runner 2049 and Annihilation. both slow-burn, both about identity, both look like paintings"
+      - user: alice
+        reply_to: 0
+        text: "bonus: The Vast of Night. tiny budget 50s sci-fi, radio show framing device, i love it unreasonably"
+      - user: chris
+        reply_to: 0
+        text: "2049 is the only sequel i think is better than the original, fight me"
+      - user: bob
+        reply_to: 0
+        text: "hard disagree. Deakins cinematography is untouchable but original has more soul"
+      - user: alice
+        reply_to: 0
+        text: "the correct answer is they're different movies doing different things"
+      - user: dana
+        reply_to: 0
+        text: "Annihilation the bear scene is the most terrifying 4 minutes in modern horror"
+      - user: eve
+        reply_to: 0
+        text: "the bear scene i had to pause"
+      - user: frank
+        reply_to: 0
+        text: "the bear"
+      - user: grace
+        reply_to: 0
+        text: "added to list"
+      - user: alice
+        reply_to: 0
+        text: "Vast of Night on amazon, rec of the week"
+
+  - id: licorice-pizza
+    start: 2026-08-12T20:15:00Z
+    messages:
+      - user: eve
+        text: "just rewatched Licorice Pizza. still don't know how i feel about it but haven't stopped thinking about it for 24 hrs"
+      - user: alice
+        reply_to: 0
+        text: "PTA at his most vibes-first plot-second. the waterbed sequence is one of his best set pieces"
+      - user: chris
+        reply_to: 0
+        text: "the truck rolling down the hill in reverse. i was on the edge of my seat and nothing was really happening"
+      - user: bob
+        reply_to: 0
+        text: "cooper hoffman is his dad on screen and it's uncanny"
+      - user: eve
+        reply_to: 0
+        text: "the alana kane performance is the whole movie. she should've had every award"
+      - user: dana
+        reply_to: 0
+        text: "the age gap thing kept me at arm's length the whole runtime tho"
+      - user: alice
+        reply_to: 0
+        text: "valid, it's not a movie that resolves that tension, it just sits with it"
+      - user: grace
+        reply_to: 0
+        text: "PTA setting a movie in the 70s is like coming home for him"
+      - user: frank
+        reply_to: 0
+        text: "the sean penn scene"
+      - user: eve
+        reply_to: 0
+        text: "the sean penn scene!!"
+      - user: chris
+        reply_to: 0
+        text: "we should do a PTA marathon"
+      - user: alice
+        reply_to: 0
+        text: "boogie nights, phantom thread, licorice pizza. that's a friday"
+
+  - id: dune-debate
+    start: 2026-08-17T19:00:00Z
+    messages:
+      - user: chris
+        text: "hot take. Dune Part Two is better than the book"
+      - user: alice
+        reply_to: 0
+        text: "you're going to get exiled. explain"
+      - user: chris
+        reply_to: 0
+        text: "the book spends 200 pages on internal monologue about paul's messiah arc, the movie shows you jessica getting more menacing every scene and lets you feel the horror"
+      - user: bob
+        reply_to: 0
+        text: "counter: the book's whole point is the inner voice. removing it makes it a war movie with sandworms"
+      - user: alice
+        reply_to: 0
+        text: "the spice logistics are also nonsense in the movie. how does anyone get anywhere. the guild navigators barely exist"
+      - user: chris
+        reply_to: 0
+        text: "the guild navigators are cut for a reason, they're impossible to render without looking silly"
+      - user: eve
+        reply_to: 0
+        text: "chani being pissed at the end is such a smart adaptation choice tho. that's not in the book and it improves it"
+      - user: dana
+        reply_to: 0
+        text: "zendaya glaring is the most 2020s ending to a 1965 novel"
+      - user: frank
+        reply_to: 0
+        text: "sandworms"
+      - user: grace
+        reply_to: 0
+        text: "i'm team the book and the movie can both be great, they're doing different things"
+      - user: bob
+        reply_to: 0
+        text: "grace the peacemaker"
+      - user: alice
+        reply_to: 0
+        text: "Dune Messiah adaptation next, they said greenlit"
+      - user: chris
+        reply_to: 0
+        text: "if they get Messiah right villeneuve is a god"
+      - user: eve
+        reply_to: 0
+        text: "IF"
+
+  - id: alice-recs-w3
+    start: 2026-08-18T20:00:00Z
+    messages:
+      - user: alice
+        text: "this week: Everything Everywhere All at Once (rewatch tier) and Prospect (2018, indie sci-fi, pedro pascal before he was PEDRO PASCAL)"
+      - user: alice
+        reply_to: 0
+        text: "EEAAO because the emotional core sneaks up on you every rewatch, and Prospect because it's a westerns-in-space movie done right on a shoestring"
+      - user: bob
+        reply_to: 0
+        text: "EEAAO the everything bagel scene, i had to pause and process"
+      - user: chris
+        reply_to: 0
+        text: "Prospect is genuinely great and nobody i know has seen it"
+      - user: dana
+        reply_to: 0
+        text: "queueing Prospect tonight, thanks"
+      - user: eve
+        reply_to: 0
+        text: "the daniels are on a run and i can't wait for their next"
+      - user: frank
+        reply_to: 0
+        text: "hot dog fingers"
+      - user: alice
+        reply_to: 0
+        text: "hot dog fingers is the emotional climax and i will fight anyone who says otherwise"
+      - user: grace
+        reply_to: 0
+        text: "added, list is getting long"
+      - user: alice
+        reply_to: 0
+        text: "list is life"
+
+  - id: alice-recs-w4
+    start: 2026-08-25T20:30:00Z
+    messages:
+      - user: alice
+        text: "this week: Ex Machina and Under the Skin. both about what it means to be a person, both make you feel weird for days"
+      - user: alice
+        reply_to: 0
+        text: "Ex Machina is the tighter movie. Under the Skin is the more haunting one. pick your damage"
+      - user: chris
+        reply_to: 0
+        text: "Under the Skin i watched alone at 1am and did not sleep well"
+      - user: bob
+        reply_to: 0
+        text: "the beach scene in Under the Skin is one of the most upsetting things i have ever seen and there's no music and nothing happens except everything"
+      - user: dana
+        reply_to: 0
+        text: "adding to my never-watching-alone list"
+      - user: eve
+        reply_to: 0
+        text: "mica levi's score for Under the Skin is one of the best of the century, hot take"
+      - user: alice
+        reply_to: 0
+        text: "not a hot take eve, that's the correct opinion"
+      - user: frank
+        reply_to: 0
+        text: "mica levi supremacy"
+      - user: grace
+        reply_to: 0
+        text: "adding both"
+      - user: chris
+        reply_to: 0
+        text: "Ex Machina dance scene is still an all-timer"
+
+  - id: bob-movie-recs
+    start: 2026-08-27T19:40:00Z
+    messages:
+      - user: bob
+        text: "hijacking movies briefly. my top food movies. everyone always says Ratatouille (correct) but here are two more people sleep on: Chef and The Menu"
+      - user: bob
+        reply_to: 0
+        text: "Chef is jon favreau after iron man deciding to just make a movie about loving food and it's basically a food truck vacation you get to watch. the cubano scene alone"
+      - user: bob
+        reply_to: 0
+        text: "The Menu is a dark comedy horror thing set at a fancy tasting menu restaurant and it will make you never trust a chef again. ralph fiennes doing chef-anger is a perfect performance"
+      - user: alice
+        reply_to: 0
+        text: "The Menu the cheeseburger scene bob. THE CHEESEBURGER SCENE"
+      - user: bob
+        reply_to: 0
+        text: "the cheeseburger scene is my personal artistic statement"
+      - user: dana
+        reply_to: 0
+        text: "Chef is the movie i watch when i'm sad, it's just warm the whole way through"
+      - user: chris
+        reply_to: 0
+        text: "adding both, love that bob has a curated list"
+      - user: frank
+        reply_to: 0
+        text: "chef bob"
+
+  - id: alice-recs-w5
+    start: 2026-09-01T20:00:00Z
+    messages:
+      - user: alice
+        text: "this week: Moon (2009) and Sunshine (2007). the two peak danny boyle... wait no Moon is Duncan Jones. anyway. british sci-fi week"
+      - user: alice
+        reply_to: 0
+        text: "Moon is a one-man show sam rockwell carries entirely on his back. Sunshine is danny boyle going ham on a sun-suicide-mission story until the third act goes weird"
+      - user: bob
+        reply_to: 0
+        text: "sunshine the third act is where it loses people but the score is unreal"
+      - user: chris
+        reply_to: 0
+        text: "moon holds up so well, tiny budget, huge ideas"
+      - user: dana
+        reply_to: 0
+        text: "GERTY makes me cry every time. that little smiley face"
+      - user: eve
+        reply_to: 0
+        text: "adjacent: Ad Astra if you liked Moon and want to be sad in space"
+      - user: alice
+        reply_to: 0
+        text: "yes! Ad Astra bonus rec"
+      - user: frank
+        reply_to: 0
+        text: "sad in space"
+      - user: grace
+        reply_to: 0
+        text: "adding, list now unmanageable"
+
+  - id: horror-october
+    start: 2026-08-31T19:15:00Z
+    messages:
+      - user: dana
+        text: "starting the october horror marathon list early. we need 31 films, one per day. rules: no more than 2 franchise picks, at least 5 pre-1990, at least 5 non-american"
+      - user: alice
+        reply_to: 0
+        text: "The Thing (1982), non-negotiable"
+      - user: chris
+        reply_to: 0
+        text: "Hereditary and Midsommar for the ari aster block"
+      - user: eve
+        reply_to: 0
+        text: "Suspiria (1977, argento) for the color grade and the score alone"
+      - user: bob
+        reply_to: 0
+        text: "The Shining, obviously"
+      - user: dana
+        reply_to: 0
+        text: "Rosemary's Baby for the paranoia bloc"
+      - user: grace
+        reply_to: 0
+        text: "Kwaidan for non-american + pre-1990"
+      - user: alice
+        reply_to: 0
+        text: "Kwaidan is a great pick, it's 3 hours but it's SO worth"
+      - user: chris
+        reply_to: 0
+        text: "The Wailing (korean, 2016) as a modern non-american pick"
+      - user: eve
+        reply_to: 0
+        text: "The Witch for the folk horror slot"
+      - user: frank
+        reply_to: 0
+        text: "black phillip"
+      - user: dana
+        reply_to: 0
+        text: "keep them coming, need 21 more"
+
+  - id: pixar-ranking
+    start: 2026-09-06T14:20:00Z
+    messages:
+      - user: frank
+        text: "toy story 2 > toy story 3 > toy story 1 > toy story 4"
+      - user: alice
+        reply_to: 0
+        text: "frank you cannot just DROP that and leave"
+      - user: chris
+        reply_to: 0
+        text: "toy story 3 is #1 and i will die on that hill, the incinerator scene alone"
+      - user: bob
+        reply_to: 0
+        text: "1 is the correct answer, it invented the entire studio"
+      - user: eve
+        reply_to: 0
+        text: "if we're talking pixar overall Ratatouille and Wall-E are the ceiling and it's not close"
+      - user: dana
+        reply_to: 0
+        text: "up. the first ten minutes. thread over"
+      - user: grace
+        reply_to: 0
+        text: "the first 10 min of Up is a masterclass, but the rest of the movie is fine"
+      - user: alice
+        reply_to: 0
+        text: "inside out is deceptively the smartest one"
+      - user: frank
+        reply_to: 0
+        text: "i said what i said"
+      - user: chris
+        reply_to: 0
+        text: "frank ranking manifesto forthcoming"
+
+  - id: alice-recs-w6
+    start: 2026-09-08T20:00:00Z
+    messages:
+      - user: alice
+        text: "final week of my summer recs run. going out with Children of Men and Gattaca. two movies that predicted a version of the future that keeps looking closer"
+      - user: alice
+        reply_to: 0
+        text: "Children of Men the long-take through the refugee camp is the best-shot action sequence of the last 30 years"
+      - user: bob
+        reply_to: 0
+        text: "hard agree. Cuarón is on another level in that movie"
+      - user: chris
+        reply_to: 0
+        text: "Gattaca aged like fine wine. genetic determinism, workplace surveillance, jude law being a whole mood"
+      - user: dana
+        reply_to: 0
+        text: "the swimming brothers scene in Gattaca is peak"
+      - user: eve
+        reply_to: 0
+        text: "alice's rec threads have been a highlight of my summer, ty"
+      - user: frank
+        reply_to: 0
+        text: "alice thread hall of fame"
+      - user: grace
+        reply_to: 0
+        text: "collecting all six weeks into a summer list, will post"
+      - user: alice
+        reply_to: 0
+        text: "y'all are the best. see you next season for the winter run"
+
+  - id: theater-etiquette
+    start: 2026-08-19T22:00:00Z
+    messages:
+      - user: chris
+        text: "just watched a guy take a phone call during the third act of a movie. out loud. in dolby"
+      - user: bob
+        reply_to: 0
+        text: "capital crime"
+      - user: alice
+        reply_to: 0
+        text: "did anyone say anything"
+      - user: chris
+        reply_to: 0
+        text: "an entire row hissed at him, it was magnificent"
+      - user: frank
+        reply_to: 0
+        text: "communal hiss"
+      - user: dana
+        reply_to: 0
+        text: "the communal hiss is a lost art"
+
+  - id: nolan-take
+    start: 2026-08-23T15:00:00Z
+    messages:
+      - user: bob
+        text: "controversial: nolan's best movie is The Prestige"
+      - user: alice
+        reply_to: 0
+        text: "not controversial that's just correct"
+      - user: chris
+        reply_to: 0
+        text: "memento says hi"
+      - user: eve
+        reply_to: 0
+        text: "the prestige, memento, inception, interstellar, oppenheimer, in that order, no notes"
+      - user: dana
+        reply_to: 0
+        text: "no tenet on the list, respect"
+      - user: frank
+        reply_to: 0
+        text: "tenet was a screensaver"
+      - user: bob
+        reply_to: 0
+        text: "tenet was a screensaver with john david washington which is still worth watching but"
+
+  - id: rewatch-pile
+    start: 2026-08-29T11:30:00Z
+    messages:
+      - user: grace
+        text: "the rewatch pile is out of control. currently: Contact, LA Confidential, Ronin, Heat"
+      - user: alice
+        reply_to: 0
+        text: "Heat the coffee shop scene is the whole movie in 6 minutes"
+      - user: bob
+        reply_to: 0
+        text: "Ronin for the driving. no CGI, all steel"
+      - user: chris
+        reply_to: 0
+        text: "LA Confidential is the movie that made me a james ellroy person for life"
+      - user: eve
+        reply_to: 0
+        text: "Contact makes me cry every time. the whole 'the one thing we have going for us is each other' line"
+
+  - id: letterboxd-drama
+    start: 2026-09-02T13:00:00Z
+    messages:
+      - user: dana
+        text: "someone on letterboxd gave The Godfather 3 stars"
+      - user: alice
+        reply_to: 0
+        text: "call the police"
+      - user: chris
+        reply_to: 0
+        text: "3 stars means 'i liked it' on letterboxd, this is fine"
+      - user: bob
+        reply_to: 0
+        text: "3 stars for The Godfather is a hate crime disguised as measured criticism"
+      - user: frank
+        reply_to: 0
+        text: "letterboxd star inflation is real"
+
+  - id: trailers
+    start: 2026-09-10T20:45:00Z
+    messages:
+      - user: eve
+        text: "new PTA trailer dropped and i haven't stopped watching it. one battle after another. leo. sean penn. benicio"
+      - user: alice
+        reply_to: 0
+        text: "the shot of leo running through the field is already an image of the year"
+      - user: chris
+        reply_to: 0
+        text: "PTA + leo is a sentence i've wanted for 20 years"
+      - user: bob
+        reply_to: 0
+        text: "release date?"
+      - user: eve
+        reply_to: 0
+        text: "september 26"
+      - user: grace
+        reply_to: 0
+        text: "opening night group outing?"
+      - user: dana
+        reply_to: 0
+        text: "yes yes yes"
+
+  - id: bond-ranking
+    start: 2026-08-10T21:00:00Z
+    messages:
+      - user: chris
+        text: "casino royale, skyfall, goldeneye, from russia with love, dr no. that's my top 5, come at me"
+      - user: bob
+        reply_to: 0
+        text: "no goldfinger?? goldfinger invented the modern bond"
+      - user: alice
+        reply_to: 0
+        text: "casino royale is the correct #1 and it's not close"
+      - user: eve
+        reply_to: 0
+        text: "OHMSS deserves a slot, lazenby got a bad rap"
+      - user: frank
+        reply_to: 0
+        text: "OHMSS"
+
+  - id: mid-tier-take
+    start: 2026-09-11T18:00:00Z
+    messages:
+      - user: frank
+        text: "movies i think are perfectly fine that everyone else either loves or hates: The Grey, Warrior, Drive"
+      - user: alice
+        reply_to: 0
+        text: "Drive is perfect actually"
+      - user: chris
+        reply_to: 0
+        text: "Warrior is a top-3 sports movie of the century, frank you're wrong"
+      - user: bob
+        reply_to: 0
+        text: "the grey is peak liam neeson before he became a genre"
+      - user: dana
+        reply_to: 0
+        text: "the wolves at the end of the grey. still think about it"
+      - user: frank
+        reply_to: 0
+        text: "the wolves are the whole point"
+
+  - id: streaming-complaints
+    start: 2026-08-06T21:20:00Z
+    messages:
+      - user: grace
+        text: "max removed at least four movies from my watchlist overnight. i'm building a spreadsheet"
+      - user: alice
+        reply_to: 0
+        text: "the streaming licensing carousel is why i still buy blu-rays for the ones i care about"
+      - user: chris
+        reply_to: 0
+        text: "criterion channel is the only streaming service that respects you"
+      - user: eve
+        reply_to: 0
+        text: "criterion channel + mubi is the true cinephile stack"
+      - user: bob
+        reply_to: 0
+        text: "shoutout to the internet archive for keeping the weird stuff alive"
+      - user: frank
+        reply_to: 0
+        text: "physical media"
+
+  - id: score-of-the-year
+    start: 2026-08-21T22:00:00Z
+    messages:
+      - user: eve
+        text: "score of the year for me so far: daniel pemberton's spider-verse follow-up. that man does not miss"
+      - user: alice
+        reply_to: 0
+        text: "spider-verse across the spider-verse score is unhinged in the best way"
+      - user: chris
+        reply_to: 0
+        text: "reznor & ross for challengers still lives in my head rent-free"
+      - user: bob
+        reply_to: 0
+        text: "the challengers score is the movie. take it out and it's a different film"
+      - user: dana
+        reply_to: 0
+        text: "biscuit vibes to challengers score btw"
+      - user: frank
+        reply_to: 0
+        text: "confirmed dog-approved banger"
+
+  - id: showings
+    start: 2026-09-05T10:00:00Z
+    messages:
+      - user: grace
+        text: "hollywood theatre has a 70mm print of 2001 next weekend. who's in"
+      - user: alice
+        reply_to: 0
+        text: "IN. 2001 on 70mm is the whole reason theaters exist"
+      - user: chris
+        reply_to: 0
+        text: "in. front row for the stargate sequence"
+      - user: bob
+        reply_to: 0
+        text: "in. bringing snacks. correct movie theater snacks not popcorn"
+      - user: alice
+        reply_to: 0
+        text: "bob what is a correct snack"
+      - user: bob
+        reply_to: 0
+        text: "peanut m&ms and a black coffee. that's it, that's the answer"
+      - user: eve
+        reply_to: 0
+        text: "in"
+      - user: dana
+        reply_to: 0
+        text: "in, biscuit stays home for once"
+      - user: frank
+        reply_to: 0
+        text: "in"
+      - user: grace
+        reply_to: 0
+        text: "tickets bought, saturday 7:30"
+      - user: alice
+        reply_to: 0
+        text: "grace MVP as always"
+      - user: chris
+        reply_to: 0
+        text: "dress code: all black turtleneck"
+      - user: bob
+        reply_to: 0
+        text: "chris no"

@@ -1,0 +1,597 @@
+channel: dev-help
+conversations:
+  # Week of Aug 3 - docker cache saga (~12)
+  - id: docker-cache
+    start: 2026-08-04T10:12:00Z
+    messages:
+      - user: chris
+        text: "our docker build is taking 20 min now. like, cold every time. i'm losing my mind"
+      - user: grace
+        reply_to: 0
+        text: "share your Dockerfile? bet it's layer ordering"
+      - user: chris
+        reply_to: 0
+        text: "```\nFROM node:20\nWORKDIR /app\nCOPY . .\nRUN npm ci\nRUN npm run build\n```"
+      - user: grace
+        reply_to: 0
+        text: "yeah there it is. `COPY . .` before `npm ci` busts the cache every time you touch any file"
+      - user: grace
+        reply_to: 0
+        text: "copy package.json + package-lock.json first, run npm ci, THEN copy the rest"
+      - user: chris
+        reply_to: 0
+        text: "ohhhh. the classic. i knew this once and forgot"
+      - user: frank
+        reply_to: 0
+        text: "we've all been there"
+      - user: chris
+        reply_to: 0
+        gap: 900
+        text: "ok reordered:\n```\nCOPY package*.json ./\nRUN npm ci\nCOPY . .\nRUN npm run build\n```"
+      - user: chris
+        reply_to: 0
+        text: "rebuilding..."
+      - user: chris
+        reply_to: 0
+        gap: 300
+        text: "1m40s. from twenty minutes. i could kiss you grace"
+      - user: grace
+        reply_to: 0
+        text: "please don't"
+      - user: bob
+        reply_to: 0
+        text: "also consider a .dockerignore. node_modules getting copied in kills builds too"
+
+  # ts2345 - the big one (~14)
+  - id: ts2345
+    start: 2026-08-11T14:22:00Z
+    messages:
+      - user: chris
+        text: "anyone seen this before? typescript is yelling at me:\n```\nsrc/user.ts:42:18 - error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\n  Type 'undefined' is not assignable to type 'string'.\n```"
+      - user: chris
+        reply_to: 0
+        text: "the code is literally `sendEmail(user.email)` and email is definitely defined on the type"
+      - user: grace
+        reply_to: 0
+        text: "is email marked optional on the User type? like `email?: string`"
+      - user: chris
+        reply_to: 0
+        text: "...yes"
+      - user: grace
+        reply_to: 0
+        text: "there you go. optional means it's `string | undefined`. sendEmail wants a plain string"
+      - user: chris
+        reply_to: 0
+        text: "so i just... assert it? `sendEmail(user.email!)`?"
+      - user: grace
+        reply_to: 0
+        text: "you CAN but don't. narrow it. `if (user.email) { sendEmail(user.email) }` — inside the block ts knows it's a string"
+      - user: chris
+        reply_to: 0
+        text: "or `sendEmail(user.email ?? '')` right?"
+      - user: grace
+        reply_to: 0
+        text: "sure if empty string is a valid signal for 'no email'. usually it isn't. narrowing is cleaner"
+      - user: chris
+        reply_to: 0
+        gap: 240
+        text: "ok did the if-guard, error is gone. typescript is happy. thank u"
+      - user: grace
+        reply_to: 0
+        text: "np. rule of thumb: if the compiler tells you a value might be undefined, don't lie to it"
+      - user: frank
+        reply_to: 0
+        text: "the compiler is always right until it isn't"
+      - user: chris
+        reply_to: 0
+        text: "should i turn on strictNullChecks project-wide? or is it already on"
+      - user: grace
+        reply_to: 0
+        text: "if you're seeing TS2345 for undefined it's already on. you're in the light"
+
+  # git rebase disaster (~12)
+  - id: git-rebase
+    start: 2026-08-18T11:05:00Z
+    messages:
+      - user: chris
+        text: "i just force-pushed to main. i thought i was on my branch"
+      - user: chris
+        text: "please tell me this is recoverable"
+      - user: grace
+        reply_to: 1
+        text: "breathe. `git reflog` on your local. show me the last 10 lines"
+      - user: chris
+        reply_to: 1
+        text: "```\nabc1234 HEAD@{0}: push: origin main\nabc1234 HEAD@{1}: rebase (finish): returning to refs/heads/feat-user-search\n9f8e7d6 HEAD@{2}: rebase (start): checkout main\n...\n```"
+      - user: grace
+        reply_to: 1
+        text: "ok your rebase pointed HEAD at main and then you pushed. the SHA you clobbered on main was whatever main pointed to before. does anyone else have main checked out locally?"
+      - user: bob
+        reply_to: 1
+        text: "i pulled main this morning"
+      - user: grace
+        reply_to: 1
+        text: "perfect. bob what's `git rev-parse origin/main` say on your box"
+      - user: bob
+        reply_to: 1
+        text: "d4c3b2a1"
+      - user: grace
+        reply_to: 1
+        text: "chris: `git push origin d4c3b2a1:main --force-with-lease`"
+      - user: chris
+        reply_to: 1
+        gap: 180
+        text: "done. main is back. i owe you a beer"
+      - user: grace
+        reply_to: 1
+        text: "you owe the whole team a beer. also turn on branch protection"
+      - user: chris
+        reply_to: 1
+        text: "already opened a PR to enable it. lesson learned"
+
+  # ts-generics (~10)
+  - id: ts-generics
+    start: 2026-08-25T15:40:00Z
+    messages:
+      - user: chris
+        text: "typescript generics question. i have a fn `pick<T, K>(obj: T, keys: K[])` and i want to constrain K to keys of T. how do i say that"
+      - user: grace
+        reply_to: 0
+        text: "`K extends keyof T`. then return type is `Pick<T, K>`"
+      - user: chris
+        reply_to: 0
+        text: "```\nfunction pick<T, K extends keyof T>(obj: T, keys: K[]): Pick<T, K> {\n  ...\n}\n```\nlike that?"
+      - user: grace
+        reply_to: 0
+        text: "yep. and inside you do `keys.reduce((acc, k) => ({ ...acc, [k]: obj[k] }), {} as Pick<T, K>)`"
+      - user: chris
+        reply_to: 0
+        text: "the cast at the end is unavoidable?"
+      - user: grace
+        reply_to: 0
+        text: "for the accumulator? yeah. the empty object literal is `{}` and ts can't prove it becomes Pick<T,K> incrementally"
+      - user: chris
+        reply_to: 0
+        text: "typescript is a strange language. beautiful sometimes"
+      - user: frank
+        reply_to: 0
+        text: "beautiful the way a fractal is beautiful. also gives you a headache"
+      - user: chris
+        reply_to: 0
+        text: "ok works. thanks grace"
+      - user: grace
+        reply_to: 0
+        text: "learn `Pick`, `Omit`, `Partial`, `Required`. they cover 80% of typescript day-to-day"
+
+  # npm audit (~8)
+  - id: npm-audit
+    start: 2026-08-26T09:30:00Z
+    messages:
+      - user: chris
+        text: "npm audit says i have 47 vulnerabilities, 12 high, 3 critical. am i going to die"
+      - user: grace
+        reply_to: 0
+        text: "run `npm audit --production`. bet that number drops to like 2"
+      - user: chris
+        reply_to: 0
+        text: "0 vulnerabilities in production deps. so this is all dev tooling?"
+      - user: grace
+        reply_to: 0
+        text: "yeah. mostly transitive deps of build tools that never touch a request. npm audit is famously alarmist"
+      - user: frank
+        reply_to: 0
+        text: "npm audit is a security theater generator"
+      - user: chris
+        reply_to: 0
+        text: "so i just... ignore it?"
+      - user: grace
+        reply_to: 0
+        text: "no. read the actual advisories on the criticals. usually it's 'prototype pollution in a dep of a dep of a linter'. document that you triaged it and move on"
+      - user: chris
+        reply_to: 0
+        text: "ok. thanks. blood pressure returning to baseline"
+
+  # ci flake (~12)
+  - id: ci-flake
+    start: 2026-09-01T13:15:00Z
+    messages:
+      - user: chris
+        text: "the user-session test is flaky again. passes locally, fails in CI maybe 1 in 5 runs"
+      - user: grace
+        reply_to: 0
+        text: "post the assertion that fails"
+      - user: chris
+        reply_to: 0
+        text: "```\nexpect(session.expiresAt).toBe(now + 3600 * 1000)\n```"
+      - user: grace
+        reply_to: 0
+        text: "there. `now` is captured before you call the constructor, and inside it does its own Date.now(). if the test straddles a millisecond you're off by one"
+      - user: chris
+        reply_to: 0
+        text: "oh no"
+      - user: grace
+        reply_to: 0
+        text: "either freeze time (jest.useFakeTimers) or assert `toBeGreaterThanOrEqual` with a small window"
+      - user: chris
+        reply_to: 0
+        text: "fake timers it is"
+      - user: chris
+        reply_to: 0
+        gap: 600
+        text: "ran the suite 50x in a loop. zero flakes"
+      - user: bob
+        reply_to: 0
+        text: "time is a race condition and it's always winning"
+      - user: chris
+        reply_to: 0
+        text: "poetry"
+      - user: frank
+        reply_to: 0
+        text: "flake fixed by removing the flake source. shocking development"
+      - user: grace
+        reply_to: 0
+        text: "any assertion against Date.now() should either freeze time or use a range. that's the rule"
+
+  # deploy fail (~16) — THE deploy failure
+  - id: deploy-fail
+    start: 2026-09-08T16:45:00Z
+    messages:
+      - user: chris
+        text: "prod deploy just failed. api pods are crashlooping"
+      - user: chris
+        text: "logs:\n```\nError: connect ECONNREFUSED 127.0.0.1:5432\n    at TCPConnectWrap.afterConnect [as oncomplete] (net.js:1141:16)\n```"
+      - user: grace
+        reply_to: 1
+        text: "127.0.0.1:5432 — pod is trying to hit postgres on localhost. someone changed DATABASE_URL?"
+      - user: chris
+        reply_to: 1
+        text: "checking the config PR from this morning..."
+      - user: chris
+        reply_to: 1
+        text: "yep. the k8s configmap got `DATABASE_URL=postgres://postgres@localhost:5432/app` instead of the RDS host. reviewer approved without looking (me)"
+      - user: chris
+        reply_to: 1
+        text: "then it panicked on startup:\n```\npanic: failed to establish db connection after 3 retries\ngoroutine 1 [running]:\nmain.main()\n\t/app/cmd/api/main.go:47 +0x2a4\n```"
+      - user: grace
+        reply_to: 1
+        text: "rolling back"
+      - user: grace
+        reply_to: 1
+        gap: 240
+        text: "rollback done. pods green. we're back on the previous image"
+      - user: chris
+        reply_to: 1
+        text: "confirmed 200s on /health. sorry team"
+      - user: bob
+        reply_to: 1
+        text: "nobody died. shake it off"
+      - user: grace
+        reply_to: 1
+        gap: 1800
+        text: "postmortem notes while it's fresh:"
+      - user: grace
+        reply_to: 1
+        text: "1) DATABASE_URL was overwritten in the configmap by a values.yaml merge order bug. the localhost value was the helm chart default that shouldn't have won"
+      - user: grace
+        reply_to: 1
+        text: "2) we have no smoke test that hits /health from outside the cluster before marking the deploy done. adding one"
+      - user: grace
+        reply_to: 1
+        text: "3) config PRs should require a second reviewer. i'll open a branch protection change"
+      - user: grace
+        reply_to: 1
+        text: "4) startup should fail fast and loud, not panic in a way that only shows up in pod logs. wrap the db dial with a clearer error"
+      - user: chris
+        reply_to: 1
+        text: "i'll take 2 and 4. can you own the branch protection?"
+      - user: grace
+        reply_to: 1
+        text: "yep. writing it up in the postmortem doc now"
+
+  # jq oneliner (~6)
+  - id: jq-oneliner
+    start: 2026-08-27T16:10:00Z
+    messages:
+      - user: chris
+        text: "need to extract all email addresses from a nested json response, grouped by tenant id. jq wizards?"
+      - user: grace
+        reply_to: 0
+        text: "post a snippet of the json"
+      - user: chris
+        reply_to: 0
+        text: "```\n{\"tenants\":[{\"id\":\"t1\",\"users\":[{\"email\":\"a@x\"},{\"email\":\"b@x\"}]},{\"id\":\"t2\",\"users\":[{\"email\":\"c@y\"}]}]}\n```"
+      - user: frank
+        reply_to: 0
+        text: "`jq '.tenants | map({(.id): [.users[].email]}) | add'`"
+      - user: chris
+        reply_to: 0
+        text: "frank??? that was FAST. and it works. who are you"
+      - user: frank
+        reply_to: 0
+        text: "i lurk. sometimes i jq"
+
+  # recipe metaphor noise fixture (~4)
+  - id: recipe-metaphor
+    start: 2026-08-20T10:00:00Z
+    messages:
+      - user: chris
+        text: "honestly this module is a recipe with too many chefs. every function adds a pinch of state and nobody tastes the final dish"
+      - user: grace
+        reply_to: 0
+        text: "chris are you ok"
+      - user: chris
+        reply_to: 0
+        text: "the recipe metaphor works. the auth service is a bouillabaisse. the payment service is a soufflé — one bad request and it collapses"
+      - user: frank
+        reply_to: 0
+        text: "you've been reading the food channel too much"
+
+  # editor wars flat (~4)
+  - id: editor-wars
+    start: 2026-08-06T16:22:00Z
+    messages:
+      - user: bob
+        text: "vscode users, how do you live with the memory footprint"
+      - user: grace
+        text: "neovim. i sleep at night"
+      - user: chris
+        text: "cursor. i've made peace with the ram"
+      - user: frank
+        text: "ed. the standard editor."
+
+  # keyboard talk (~5)
+  - id: keyboards
+    start: 2026-08-13T12:00:00Z
+    messages:
+      - user: grace
+        text: "new keyboard day. HHKB studio. type type type"
+      - user: bob
+        reply_to: 0
+        text: "the one with the pointing stick? that thing rules"
+      - user: chris
+        reply_to: 0
+        text: "i just use the laptop keyboard like an animal"
+      - user: frank
+        reply_to: 0
+        text: "membrane gang rise up"
+      - user: grace
+        reply_to: 0
+        text: "frank you're not helping the cause"
+
+  # flat: env vars complaint
+  - id: dotenv-rant
+    start: 2026-08-19T09:44:00Z
+    messages:
+      - user: chris
+        text: "spent 40 minutes debugging a config issue. the answer was a stray space in .env after the = sign"
+      - user: grace
+        text: "yep. dotenv doesn't trim. surprise!"
+      - user: bob
+        text: "i keep a .env.example next to .env and diff them when things get weird"
+
+  # flat: mac update
+  - id: mac-update
+    start: 2026-08-28T09:15:00Z
+    messages:
+      - user: chris
+        text: "mac update broke my docker desktop again. beautiful monday morning"
+      - user: grace
+        text: "check if the vm needs a factory reset. that's fixed it twice for me"
+      - user: chris
+        text: "that worked. i've now spent more of my life resetting docker desktop than writing docker files"
+
+  # single drop
+  - id: type-narrowing-tip
+    start: 2026-08-31T10:05:00Z
+    messages:
+      - user: grace
+        text: "TIL: `Array.isArray` is a type guard in typescript. narrows `unknown` to `unknown[]` for free. i've been writing dumb ifs for years"
+
+  # single drop
+  - id: node-version
+    start: 2026-09-02T14:30:00Z
+    messages:
+      - user: chris
+        text: "we're pinned to node 18 in ci and node 20 locally. i can smell the incident from here"
+
+  # flat: sql slow
+  - id: sql-slow
+    start: 2026-09-04T11:20:00Z
+    messages:
+      - user: chris
+        text: "query that used to take 40ms now takes 4s. no schema changes. explain shows a seq scan on a table with 2M rows"
+      - user: grace
+        text: "index bloat? try `REINDEX` on the relevant index. or check if postgres has stopped using it — `ANALYZE` the table"
+      - user: chris
+        text: "ANALYZE brought it back to 30ms. stats were stale as hell"
+      - user: bob
+        text: "postgres: fine until it isn't"
+
+  # single drop
+  - id: brew-broke
+    start: 2026-09-03T08:50:00Z
+    messages:
+      - user: bob
+        text: "brew update ran for 12 minutes and then told me nothing to do. what a friend"
+
+  # k8s pod woes (~8)
+  - id: pod-crash
+    start: 2026-08-24T14:05:00Z
+    messages:
+      - user: chris
+        text: "pod OOMKilled every 40 minutes. memory limit is 512Mi. seems generous for a small go service"
+      - user: grace
+        reply_to: 0
+        text: "generous only if you're not leaking. `pprof` on /debug/pprof/heap?"
+      - user: chris
+        reply_to: 0
+        text: "heap is fine. 80MB. but RSS is climbing to 500MB before the kill"
+      - user: grace
+        reply_to: 0
+        text: "then it's off-heap. cgo? mmap'd file? goroutine explosion?"
+      - user: chris
+        reply_to: 0
+        text: "goroutines. `runtime.NumGoroutine()` is 12000 and climbing. context leak somewhere"
+      - user: grace
+        reply_to: 0
+        text: "there it is. find the code path that spawns without a cancel"
+      - user: chris
+        reply_to: 0
+        gap: 900
+        text: "found it. http handler was starting a goroutine on every request and never signaling done. classic"
+      - user: chris
+        reply_to: 0
+        text: "goroutine count is now flat. RSS steady at 90MB. lord"
+
+  # postgres migration (~7)
+  - id: pg-migration
+    start: 2026-09-02T10:20:00Z
+    messages:
+      - user: chris
+        text: "adding a NOT NULL column to a 15M row table. what's the least-worst way"
+      - user: grace
+        reply_to: 0
+        text: "add nullable, backfill in batches, add NOT NULL constraint at the end. three deploys. boring on purpose"
+      - user: bob
+        reply_to: 0
+        text: "hard-won knowledge"
+      - user: chris
+        reply_to: 0
+        text: "can i skip the batching and just UPDATE ... SET col = default"
+      - user: grace
+        reply_to: 0
+        text: "you can. table will be locked for the duration. on 15M rows probably 20+ minutes. don't"
+      - user: chris
+        reply_to: 0
+        text: "yeah ok. batches of 10k it is"
+      - user: grace
+        reply_to: 0
+        text: "there's a `pg_class.reltuples` trick to estimate progress. i'll dm you the script i use"
+
+  # vim escape hatch (~3)
+  - id: vim-quit
+    start: 2026-08-12T10:44:00Z
+    messages:
+      - user: bob
+        text: "how do i quit vim (i know)"
+      - user: grace
+        text: ":q!"
+      - user: frank
+        text: "you don't"
+
+  # cors nightmare (~8)
+  - id: cors
+    start: 2026-08-21T15:30:00Z
+    messages:
+      - user: chris
+        text: "getting CORS errors from the browser hitting our api. server says Access-Control-Allow-Origin: * but chrome still refuses"
+      - user: grace
+        reply_to: 0
+        text: "are you sending credentials? cookies? `*` and credentials are mutually exclusive"
+      - user: chris
+        reply_to: 0
+        text: "yes withCredentials: true"
+      - user: grace
+        reply_to: 0
+        text: "there. echo the specific Origin back instead of `*`. or drop credentials if you don't need them"
+      - user: chris
+        reply_to: 0
+        text: "we need cookies. ok echoing Origin"
+      - user: chris
+        reply_to: 0
+        gap: 300
+        text: "works. also had to add Access-Control-Allow-Credentials: true. for anyone finding this later"
+      - user: grace
+        reply_to: 0
+        text: "and Vary: Origin so caches behave"
+      - user: chris
+        reply_to: 0
+        text: "adding that too. cors is a cursed subject"
+
+  # gopls slow (~4)
+  - id: gopls
+    start: 2026-09-01T09:10:00Z
+    messages:
+      - user: grace
+        text: "gopls has been eating my ram lately. 6GB on a medium repo"
+      - user: chris
+        reply_to: 0
+        text: "we hit that too. bumped GOMEMLIMIT and it got happier. also nuking the module cache once a month helps"
+      - user: grace
+        reply_to: 0
+        text: "GOMEMLIMIT? adding it to my env now"
+      - user: chris
+        reply_to: 0
+        text: "1GiB soft limit. gopls behaves"
+
+  # frank one-liners batch
+  - id: frank-drops
+    start: 2026-08-15T17:00:00Z
+    messages:
+      - user: frank
+        text: "if it compiles, ship it"
+      - user: frank
+        text: "unit tests are for people who don't trust themselves"
+      - user: bob
+        reply_to: 1
+        text: "frank you are a menace"
+      - user: frank
+        reply_to: 1
+        text: "i said what i said"
+
+  # tls cert expiry (~6)
+  - id: tls-expired
+    start: 2026-08-17T09:20:00Z
+    messages:
+      - user: chris
+        text: "staging cert expired overnight. cert-manager didn't renew. what do i even check first"
+      - user: grace
+        reply_to: 0
+        text: "`kubectl describe certificate` in the namespace. usually the events tell you why the challenge failed"
+      - user: chris
+        reply_to: 0
+        text: "'unable to solve challenge: DNS record not found'. our dns provider rate-limited us apparently"
+      - user: grace
+        reply_to: 0
+        text: "yep. bump the renewalBefore to 30 days so you're not doing it under pressure"
+      - user: chris
+        reply_to: 0
+        text: "renewed manually, staging back up. filing a ticket to move providers"
+      - user: bob
+        reply_to: 0
+        text: "letsencrypt has never once let me down. the automation around it, on the other hand"
+
+  # go modules confusion (~5)
+  - id: go-mod
+    start: 2026-09-04T14:00:00Z
+    messages:
+      - user: bob
+        text: "`go mod tidy` keeps re-adding a dep i deleted. what am i missing"
+      - user: grace
+        reply_to: 0
+        text: "something still imports it. probably a test file or a //go:build tag you're not seeing. `go mod why <pkg>` will name the caller"
+      - user: bob
+        reply_to: 0
+        text: "a _test.go i forgot. thanks"
+      - user: grace
+        reply_to: 0
+        text: "go mod why is the underrated goat"
+      - user: frank
+        reply_to: 0
+        text: "the tool that answers why. rare thing in this business"
+
+  # yaml gotcha (~4)
+  - id: yaml-norway
+    start: 2026-08-22T16:00:00Z
+    messages:
+      - user: chris
+        text: "`country: no` in a yaml config just cost me an hour. no became false"
+      - user: grace
+        reply_to: 0
+        text: "the norway problem strikes again. quote your strings, always"
+      - user: frank
+        reply_to: 0
+        text: "yaml: 90% of the syntax, 300% of the surprise"
+      - user: chris
+        reply_to: 0
+        text: "adding to the team wiki: 'always quote scalars that look like booleans or numbers'"

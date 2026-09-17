@@ -1,0 +1,387 @@
+channel: dogs
+conversations:
+  - id: crate-training
+    start: 2026-08-04T19:05:00Z
+    messages:
+      - user: dana
+        text: "ok crate training update night 4 with biscuit — covering the crate with a thin blanket cut the whining by like 70%"
+      - user: dana
+        text: "we're feeding every meal inside the crate now, door open during the day, closed at night. she walks in on her own for kibble which feels like a win"
+      - user: grace
+        reply_to: 0
+        text: "wait what kind of blanket? i tried a heavy fleece on my last foster and he overheated"
+      - user: dana
+        reply_to: 0
+        text: "just a thin cotton muslin, drapes over three sides and i leave the front half-open so airflow is fine"
+      - user: chris
+        reply_to: 0
+        text: "how long was the whining phase before covering? asking bc our new pup is on night 2 and it's brutal"
+      - user: dana
+        reply_to: 0
+        text: "nights 1-2 were 40+ min of screaming, night 3 with the cover down to ~10 min, night 4 basically nothing. ymmv but the cover was the unlock"
+      - user: bob
+        reply_to: 0
+        text: "aussie shepherds are dramatic though lol biscuit could win an oscar"
+      - user: dana
+        reply_to: 0
+        text: "you're not wrong. she also does the sigh where she flops down like i've personally wronged her"
+      - user: alice
+        reply_to: 0
+        text: "do you leave a kong or anything in there overnight? or is that a choking risk"
+      - user: dana
+        reply_to: 0
+        text: "frozen kong with a little plain yogurt + kibble, no small parts. she's out cold within 10 min of licking it"
+      - user: grace
+        reply_to: 0
+        text: "noted. gonna try the muslin tonight, thanks dana"
+      - user: frank
+        reply_to: 0
+        text: "the crate is a lifestyle"
+
+  - id: kibble-thread
+    start: 2026-08-10T18:40:00Z
+    messages:
+      - user: chris
+        text: "anyone have a strong opinion on kibble brands? we've been on purina pro plan sensitive skin & stomach and pup is fine but bag prices went up again"
+      - user: dana
+        text: "biscuit's on farmina n&d ancestral grain lamb, kind of a splurge but her coat is nuts on it"
+      - user: bob
+        text: "we do victor hi-pro plus. it's the only bag i can find locally that isn't 90 bucks"
+      - user: grace
+        text: "i rotate open farm and stella & chewy's raw coated. mixed feed. dogs like the raw coating, i like that it's not fully raw"
+      - user: alice
+        text: "there's a pork-based kibble from earthborn i tried when the chicken one was out of stock, dog didn't mind but poops were rough for like 3 days"
+      - user: dana
+        text: "yeah protein switches you gotta ramp in over a week min, especially for a sensitive breed"
+      - user: chris
+        text: "ok gonna look at farmina and open farm, thanks. anyone use chewy autoship discounts?"
+      - user: grace
+        text: "autoship + the 20% first order code stacks, i've been doing it for a year"
+      - user: frank
+        text: "kibble is just crunchy salary"
+      - user: dana
+        text: "^ frank's newsletter would sell"
+
+  - id: recall-training
+    start: 2026-08-13T18:20:00Z
+    messages:
+      - user: dana
+        text: "ok this week's project: a bulletproof recall for biscuit. the come-when-called kind, not the internet kind"
+      - user: dana
+        text: "rule 1 that my trainer drilled into me: NEVER punish the recall. ever. if the dog comes back after ignoring you for 10 min you still throw a party"
+      - user: grace
+        reply_to: 0
+        text: "this is the one i always screw up. i get mad she took forever and then act annoyed when she gets there"
+      - user: dana
+        reply_to: 0
+        text: "yep and then the recall gets poisoned. rule 2: high-value treats only for the recall word. we use freeze-dried beef liver, nothing else gets that treat"
+      - user: chris
+        reply_to: 0
+        text: "wait do you use a specific word? like literally the word 'recall'?"
+      - user: dana
+        reply_to: 0
+        text: "no lol the recall CUE is 'biscuit, here!' — the word 'recall' is just what trainers call the behavior. any short cheerful word works as long as you protect it"
+      - user: bob
+        reply_to: 0
+        text: "long line question — what length are you running? 15ft, 30ft?"
+      - user: dana
+        reply_to: 0
+        text: "started on 15ft biothane in the yard, moved to 30ft at the park last weekend. she's not off-leash yet. the long line is the entire game — you can enforce the recall without ever saying no"
+      - user: alice
+        reply_to: 0
+        text: "how many reps per session? i feel like i overdo it and she gets bored"
+      - user: dana
+        reply_to: 0
+        text: "5-8 reps, max 3 min. always end with her wanting more. the recall is a party trick, not homework"
+      - user: frank
+        reply_to: 0
+        text: "never punish the recall. tattoo material"
+      - user: dana
+        reply_to: 0
+        text: "one more: proof it in boring places first. hallway, yard, quiet trail. the park with squirrels is a graduate exam, not a starting quiz"
+
+  - id: corgi-vs-aussie
+    start: 2026-08-17T19:15:00Z
+    messages:
+      - user: bob
+        text: "friend is picking between a corgi and an aussie, thoughts? he lives in a 2br apartment"
+      - user: dana
+        text: "aussie in an apartment without a job for it is a recipe for chewed baseboards. biscuit needs 90 min a day minimum or she reorganizes the living room"
+      - user: grace
+        text: "corgis shed like they're being paid. pembroke i mean. i vacuum every day and still find tumbleweeds"
+      - user: alice
+        text: "aussies shed too, don't let the 'medium coat' label fool you. blow their coat twice a year and it looks like a sheep exploded"
+      - user: chris
+        reply_to: 0
+        text: "how bad is the herding instinct on corgis actually? i heard nipping ankles is real"
+      - user: bob
+        reply_to: 0
+        text: "very real. my cousin's corgi herds their kids into the kitchen at dinner every night, nipping and all"
+      - user: dana
+        reply_to: 0
+        text: "aussies do a stare-and-stalk instead of nipping usually. biscuit will lock eyes on a jogger and crouch. we redirect a lot"
+      - user: grace
+        reply_to: 0
+        text: "the herding drive is why they're so trainable though. give them a job and they're the best dog on earth"
+      - user: bob
+        reply_to: 4
+        text: "the ankle nipping is basically a feature not a bug"
+      - user: frank
+        text: "get a cat"
+      - user: alice
+        text: "ok but for a 2br apartment realistically neither is great without serious daily exercise commitment"
+      - user: dana
+        text: "if he MUST pick i'd say corgi with a good long walk twice a day. aussie needs a yard and a hobby"
+      - user: grace
+        text: "cardigan corgi over pembroke btw, calmer temperament in my experience"
+      - user: bob
+        text: "ok relaying all this, thanks folks"
+
+  - id: vet-costs
+    start: 2026-08-24T20:10:00Z
+    messages:
+      - user: dana
+        text: "so. biscuit ate a sock last night. full sock. emergency vet, $1,840 later she's fine and the sock is out"
+      - user: grace
+        reply_to: 0
+        text: "OH NO. surgery or induced vomiting?"
+      - user: dana
+        reply_to: 0
+        text: "endoscopy thank god, they got it before it moved to the intestines. surgery would have been 5k+"
+      - user: chris
+        reply_to: 0
+        text: "this is why i keep saying we should get pet insurance. is $1800 covered under trupanion or is it deductibles all the way down"
+      - user: dana
+        reply_to: 0
+        text: "we're on healthy paws, 80/20 after $500 deductible. i'll get back like $1070. not nothing"
+      - user: bob
+        reply_to: 0
+        text: "healthy paws vs trupanion vs fetch — anyone actually done the math? i keep meaning to sign up and then not"
+      - user: grace
+        reply_to: 0
+        text: "trupanion pays the vet directly which was huge when we had the ACL thing. that alone sold me"
+      - user: alice
+        reply_to: 0
+        text: "i have embrace, cheaper premium but the reimbursement is slower. paid out on a $2200 bill in about 3 weeks"
+      - user: dana
+        reply_to: 0
+        text: "get it BEFORE the pre-existing conditions pile up. that's the whole trick. i signed up week 1 and it's already paid for itself twice"
+      - user: frank
+        reply_to: 0
+        text: "insurance is just a subscription to hope"
+      - user: chris
+        reply_to: 0
+        text: "ok i'm actually doing it this weekend. any code words for a discount?"
+      - user: dana
+        reply_to: 0
+        text: "chewy sometimes has a lemonade referral, otherwise just eat the sticker price. cheaper than surgery"
+
+  - id: dogpark-incident
+    start: 2026-08-31T18:45:00Z
+    messages:
+      - user: dana
+        text: "well. big test at the park today. off-leash lab charged biscuit at a full sprint, owner nowhere in sight"
+      - user: dana
+        text: "i called 'biscuit, here!' from about 40 feet away and she TURNED AND CAME. straight to me, past the lab. all the recall training paid off in one moment i almost cried"
+      - user: grace
+        reply_to: 1
+        text: "OKAY DANA this is huge. this is the exact thing the long line drills prepare for"
+      - user: chris
+        reply_to: 1
+        text: "40 feet with a distraction that intense is graduate level. what did you do after she got to you?"
+      - user: dana
+        reply_to: 1
+        text: "party. freeze-dried liver, high-pitched voice, physical affection, the works. she got the message that coming back = the best thing on earth"
+      - user: alice
+        reply_to: 1
+        text: "meanwhile the lab's owner?"
+      - user: dana
+        reply_to: 1
+        text: "eventually jogged over, no leash, no treats, just called her dog's name like 3 times louder. lab did not care. classic"
+      - user: bob
+        reply_to: 1
+        text: "this is exactly why the 'never punish the recall' rule matters. if biscuit hadn't fully trusted the cue she'd have kept running"
+      - user: dana
+        reply_to: 1
+        text: "exactly. the recall is a contract. i keep my end (party every time) and she keeps hers"
+      - user: grace
+        reply_to: 1
+        text: "framing this so hard"
+      - user: frank
+        reply_to: 1
+        text: "biscuit for president"
+      - user: dana
+        reply_to: 1
+        text: "she'd nap through the debate"
+
+  - id: chatter-1
+    start: 2026-08-06T20:30:00Z
+    messages:
+      - user: chris
+        text: "our pup just discovered the reflection of the ceiling fan on the wall. we've lost her to the void"
+      - user: grace
+        text: "our old aussie used to chase shadows for HOURS. we had to move the lamp"
+      - user: bob
+        text: "biscuit ever do that dana?"
+      - user: dana
+        text: "no thank god. she does chase her tail after a bath though. wet dog spins"
+      - user: frank
+        text: "wet dog spins would be a great band name"
+
+  - id: chatter-2
+    start: 2026-08-11T21:00:00Z
+    messages:
+      - user: alice
+        text: "why does my dog only fetch when there's an audience"
+      - user: grace
+        text: "performance dogs. they need the crowd"
+      - user: frank
+        text: "same tbh"
+
+  - id: chatter-3
+    start: 2026-08-15T13:20:00Z
+    messages:
+      - user: bob
+        text: "anyone been to that new self-serve dog wash on 4th? worth it?"
+      - user: dana
+        text: "went last week, $15, has the raised tub which is worth the price alone. biscuit hated every second in the classic aussie way"
+      - user: chris
+        text: "does it have the blow dryer or just towels"
+      - user: dana
+        text: "both. the dryer is loud tho, bring earplugs for the dog if she's noise sensitive"
+
+  - id: chatter-4
+    start: 2026-08-19T20:45:00Z
+    messages:
+      - user: grace
+        text: "unpopular opinion: retractable leashes are fine if you actually know how to use them"
+      - user: dana
+        text: "hard disagree. the thin cord is a degloving hazard and the lock button always fails at the worst moment"
+      - user: alice
+        text: "^^ this. long line > flexi every time"
+      - user: frank
+        text: "the flexi discourse is eternal"
+
+  - id: chatter-5
+    start: 2026-08-22T14:15:00Z
+    messages:
+      - user: chris
+        text: "does anyone else's dog do the zoomies at exactly 8:47pm every night"
+      - user: bob
+        text: "witching hour is real"
+      - user: dana
+        text: "biscuit's is 6am. it's like a coffee grinder with legs"
+
+  - id: chatter-6
+    start: 2026-08-27T19:50:00Z
+    messages:
+      - user: alice
+        text: "took my pup to a brewery patio for the first time, she was an angel and then peed on someone's backpack"
+      - user: grace
+        text: "the arc of dog ownership"
+      - user: frank
+        text: "you owe that person a beer"
+
+  - id: chatter-7
+    start: 2026-09-02T20:10:00Z
+    messages:
+      - user: bob
+        text: "grooming appointment took THREE hours today. she's basically a different dog"
+      - user: chris
+        text: "post pics?"
+      - user: bob
+        text: "will do when she stops sulking about it"
+      - user: dana
+        text: "the post-groom sulk is unmatched"
+
+  - id: chatter-8
+    start: 2026-09-05T15:40:00Z
+    messages:
+      - user: grace
+        text: "reminder that heartworm season isn't over just because it's september"
+      - user: alice
+        text: "we do interceptor plus year round now"
+      - user: chris
+        text: "same, our vet said don't stop until first hard frost minimum"
+      - user: frank
+        text: "the parasites are always listening"
+
+  - id: chatter-9
+    start: 2026-09-08T18:25:00Z
+    messages:
+      - user: bob
+        text: "who else is doing a pumpkin puree scoop in kibble now that it's fall"
+      - user: grace
+        text: "big pumpkin fan here, great for digestion. plain canned only, not pie filling obviously"
+      - user: alice
+        text: "obviously lol"
+      - user: dana
+        text: "biscuit gets a spoon in her breakfast, she'd murder for it"
+
+  - id: chatter-10
+    start: 2026-08-08T16:20:00Z
+    messages:
+      - user: alice
+        text: "my dog just learned to open the pantry door. we're doomed"
+      - user: bob
+        text: "child lock, immediately"
+      - user: chris
+        text: "or accept the new reality"
+      - user: frank
+        text: "the dog is now the landlord"
+
+  - id: chatter-11
+    start: 2026-08-14T21:15:00Z
+    messages:
+      - user: grace
+        text: "found a great puzzle feeder — the outward hound tornado. cheap, dishwasher safe, my dog can't solve it in under 8 min"
+      - user: chris
+        text: "ordering, thanks"
+      - user: bob
+        text: "we do the west paw toppl, similar deal but for wet food"
+
+  - id: chatter-12
+    start: 2026-08-20T19:00:00Z
+    messages:
+      - user: bob
+        text: "trail rec: the ridge loop is open again after the storm damage. dog friendly, off leash allowed after mile 1"
+      - user: dana
+        text: "oh nice, biscuit and i will hit that this weekend"
+      - user: alice
+        text: "is there water on the trail? my pup needs a bail-out creek"
+      - user: bob
+        text: "yeah two crossings, both ankle deep max"
+
+  - id: chatter-13
+    start: 2026-08-26T13:40:00Z
+    messages:
+      - user: chris
+        text: "our vet just retired and we need a new one. anyone loving their vet right now?"
+      - user: grace
+        text: "dr. patel at eastside animal, been going 4 years. she's blunt but she's right"
+      - user: dana
+        text: "same rec, patel is great. wait times are getting long tho, book out"
+      - user: alice
+        text: "we go to pinegrove, dr. kim is very gentle w/ nervous dogs"
+
+  - id: chatter-14
+    start: 2026-09-03T20:30:00Z
+    messages:
+      - user: frank
+        text: "the dog park is just linkedin for dogs"
+      - user: grace
+        text: "frank you're on fire this week"
+      - user: bob
+        text: "the schnauzers are always networking"
+
+  - id: dana-latest
+    start: 2026-09-10T20:30:00Z
+    messages:
+      - user: dana
+        text: "biscuit PASSED HER CGC TEST TODAY 🎉 canine good citizen certified. every one of the 10 items, including the supervised separation which i was 100% sure she'd bomb"
+      - user: grace
+        reply_to: 0
+        text: "DANA CONGRATS. this is the payoff for all the recall and crate work, seriously"
+      - user: chris
+        reply_to: 0
+        text: "huge. give biscuit a liver for me"

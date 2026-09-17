@@ -1,0 +1,381 @@
+channel: music
+conversations:
+  - id: eve-playlist-w1
+    start: 2026-08-07T16:00:00Z
+    messages:
+      - user: eve
+        text: "friday playlist time 🎧 this week's rotation: 'people, i've been sad' — christine and the queens; 'time' — khruangbin; 'certainty' — big thief; 'paprika' — japanese breakfast; 'peach plum pear' — joanna newsom"
+      - user: grace
+        reply_to: 0
+        text: "the christine and the queens song destroys me every single time"
+      - user: alice
+        reply_to: 0
+        text: "certainty is such a good pick, that guitar tone is unreal"
+      - user: chris
+        reply_to: 0
+        text: "khruangbin's 'time' or the whole con todo el mundo record? asking bc i keep confusing songs"
+      - user: eve
+        reply_to: 0
+        text: "'time (you and i)' from mordechai, the one with the 'it's gonna be alright' hook"
+      - user: bob
+        reply_to: 0
+        text: "paprika hits harder live btw, saw her last year and the horns were wild"
+      - user: frank
+        reply_to: 0
+        text: "playlist accepted. carry on"
+      - user: dana
+        reply_to: 0
+        text: "eve you always find the one big thief song i missed"
+      - user: eve
+        reply_to: 0
+        text: "certainty was a b-side vibe on dragon new warm mountain, criminally underplayed"
+      - user: grace
+        reply_to: 0
+        text: "adding all of these, thx"
+
+  - id: eve-playlist-w2
+    start: 2026-08-14T16:00:00Z
+    messages:
+      - user: eve
+        text: "playlist week 2 📼 'linger' — mj lenderman; 'fire escape' — waxahatchee; 'archie, marry me' — alvvays; 'seventeen' — sharon van etten; 'tiberius' — parcels"
+      - user: alice
+        reply_to: 0
+        text: "mj lenderman is having a MOMENT and it's deserved"
+      - user: chris
+        reply_to: 0
+        text: "manning fireworks is one of my albums of the year hands down"
+      - user: bob
+        reply_to: 0
+        text: "seventeen hits different if you actually grew up in NY. that song is a whole neighborhood"
+      - user: grace
+        reply_to: 0
+        text: "tiberius parcels?? deep cut, respect"
+      - user: eve
+        reply_to: 0
+        text: "day/night is such a slept-on double album, tiberius closes it perfectly"
+      - user: dana
+        reply_to: 0
+        text: "'archie, marry me' is a car window down song forever"
+      - user: frank
+        reply_to: 0
+        text: "eve's ear remains uncanny"
+      - user: alice
+        reply_to: 0
+        text: "adding lenderman to the running album leader list"
+
+  - id: vinyl-talk
+    start: 2026-08-17T20:20:00Z
+    messages:
+      - user: chris
+        text: "picked up a first press of tortoise's 'millions now living will never die' at spiral records for $28. lucky day"
+      - user: eve
+        reply_to: 0
+        text: "WHAT. that's the deal of the month"
+      - user: grace
+        reply_to: 0
+        text: "spiral has been low-key restocking their post-rock section, i grabbed a sea and cake reissue there last week"
+      - user: bob
+        reply_to: 0
+        text: "how's the pressing quality on the tortoise? some of those thrill jockey originals are noisy"
+      - user: chris
+        reply_to: 0
+        text: "mine is CLEAN, dead quiet between tracks. lucked out. cover has a corner ding but the vinyl is A+"
+      - user: alice
+        reply_to: 0
+        text: "what turntable are you spinning it on again? you upgraded right"
+      - user: chris
+        reply_to: 0
+        text: "u-turn orbit plus with the ortofon om5e cart, into a schiit mani preamp. modest setup but it sounds great"
+      - user: eve
+        reply_to: 0
+        text: "the mani is such a good preamp for the price, i still run one under my rega"
+      - user: grace
+        reply_to: 0
+        text: "eve when are you upgrading the rega? you've been threatening for a year"
+      - user: eve
+        reply_to: 0
+        text: "when i stop spending my vinyl budget on actual vinyl 🙃"
+      - user: frank
+        reply_to: 0
+        text: "the audiophile paradox"
+      - user: bob
+        reply_to: 0
+        text: "spiral over sonic boom for used stock? asking so i can plan a saturday"
+      - user: chris
+        reply_to: 0
+        text: "spiral for jazz/post-rock, sonic boom for indie and reissues. different lanes"
+
+  - id: eve-playlist-w3
+    start: 2026-08-21T16:00:00Z
+    messages:
+      - user: eve
+        text: "friday 🌀 'high beams' — men i trust; 'blue ridge mountains' — fleet foxes; 'lift me up' — sault; 'thoroughfare' — adrianne lenker; 'dijon' — dijon"
+      - user: chris
+        reply_to: 0
+        text: "adrianne lenker solo material is just criminal. bright future is my most played record of the year"
+      - user: grace
+        reply_to: 0
+        text: "sault's untitled (rise) is one of those albums that sounds better every listen"
+      - user: alice
+        reply_to: 0
+        text: "men i trust really are the platonic ideal of a friday afternoon"
+      - user: bob
+        reply_to: 0
+        text: "dijon the artist named after the song? or the song named after the artist? i'm confused"
+      - user: eve
+        reply_to: 0
+        text: "artist is dijon, song is called 'dijon' from absolutely. it's a bit"
+      - user: dana
+        reply_to: 0
+        text: "the fleet foxes pick is such a summer-ending song, feel the shift"
+      - user: frank
+        reply_to: 0
+        text: "playlist is a weather report"
+      - user: grace
+        reply_to: 0
+        text: "thoroughfare is going on every drive playlist from here on"
+
+  - id: gig-khruangbin
+    start: 2026-08-24T18:30:00Z
+    messages:
+      - user: eve
+        text: "🚨 KHRUANGBIN just announced a show at the paramount oct 12. presale is tomorrow 10am, code MORDECHAI"
+      - user: alice
+        reply_to: 0
+        text: "OH i'm in. who else"
+      - user: grace
+        reply_to: 0
+        text: "IN. i missed them last tour and i'm still mad"
+      - user: chris
+        reply_to: 0
+        text: "in. paramount is such a good venue for them, the seated part is a plus for that vibe"
+      - user: bob
+        reply_to: 0
+        text: "in but i can only do balcony 😭 the floor prices are getting silly"
+      - user: eve
+        reply_to: 0
+        text: "presale ended up being like $58 floor / $42 balcony. not bad if we hit at 10:00:00 sharp"
+      - user: dana
+        reply_to: 0
+        text: "i'll try but i've got a training session i can't move. someone grab me one if there's a spare?"
+      - user: alice
+        reply_to: 0
+        text: "on it dana, i'll add you to the count"
+      - user: frank
+        reply_to: 0
+        text: "khruangbin at the paramount is going to be like a bath"
+      - user: eve
+        reply_to: 0
+        text: "opener is hermanos gutierrez apparently which is the most on-brand pairing possible"
+      - user: grace
+        reply_to: 0
+        text: "hermanos gutierrez opening?? that's basically two headliners"
+      - user: chris
+        reply_to: 0
+        text: "presale successful, got 4 floor. dana you're covered"
+
+  - id: eve-playlist-w4
+    start: 2026-08-28T16:00:00Z
+    messages:
+      - user: eve
+        text: "week 4 🌾 'nobody' — mitski; 'motion sickness' — phoebe bridgers; 'a burning hill' — mitski (yes two mitskis, fight me); 'a pearl' — mitski (three); 'i'm not in love' — 10cc"
+      - user: alice
+        reply_to: 0
+        text: "eve broke and it's mitski week"
+      - user: eve
+        reply_to: 0
+        text: "puberty 2 anniversary got me. felt right"
+      - user: grace
+        reply_to: 0
+        text: "'a burning hill' is a whole religion to me"
+      - user: chris
+        reply_to: 0
+        text: "the 10cc pick at the end is such a swerve, love it"
+      - user: bob
+        reply_to: 0
+        text: "i'm not in love is one of those songs where the studio is doing more work than most bands do in a career"
+      - user: dana
+        reply_to: 0
+        text: "phoebe & mitski back to back should be a controlled substance"
+      - user: frank
+        reply_to: 0
+        text: "a somber friday, courtesy of eve"
+
+  - id: music-chatter-1
+    start: 2026-08-19T21:10:00Z
+    messages:
+      - user: bob
+        text: "unpopular one-hit-wonder take: 'take on me' is not actually a-ha's best song. 'the sun always shines on tv' is"
+      - user: chris
+        text: "hot take. also correct"
+      - user: grace
+        text: "the synth pad on that song is UNREAL for 1985"
+      - user: alice
+        text: "counter: a-ha aren't a one hit wonder in europe, that's a US-centric framing"
+      - user: bob
+        text: "fair fair"
+      - user: eve
+        text: "i vote 'hunting high and low' as the sleeper hit btw"
+      - user: frank
+        text: "one hit wonder discourse is the true unifier"
+      - user: dana
+        text: "the take on me video did the heavy lifting tbh"
+
+  - id: eve-playlist-w5
+    start: 2026-09-04T16:00:00Z
+    messages:
+      - user: eve
+        text: "SEPTEMBER PLAYLIST 🍂 'boygenius: not strong enough'; 'wednesday: bull believer'; 'jessica pratt: life is'; 'yaya bey: crying through my teeth'; 'nala sinephro: continuum 3'; 'this is the day' — the the"
+      - user: alice
+        reply_to: 0
+        text: "'bull believer' is 8 minutes of controlled destruction and i love it"
+      - user: chris
+        reply_to: 0
+        text: "nala sinephro is such a great inclusion, endlessness was on repeat all summer for me"
+      - user: grace
+        reply_to: 0
+        text: "'this is the day' by the the is a top 20 song of the 80s, will die on that hill"
+      - user: bob
+        reply_to: 0
+        text: "jessica pratt's voice is impossible, sounds like a 78 rpm from a dream"
+      - user: eve
+        reply_to: 0
+        text: "yaya bey is the discovery of my summer, 'ten fold' is one of the best records this year full stop"
+      - user: dana
+        reply_to: 0
+        text: "6 tracks 6 different genres, this is a proper eve playlist"
+      - user: frank
+        reply_to: 0
+        text: "boygenius: not strong enough, but this playlist is"
+      - user: grace
+        reply_to: 0
+        text: "^^"
+
+  - id: music-chatter-2
+    start: 2026-08-11T14:30:00Z
+    messages:
+      - user: chris
+        text: "the 'espresso' hook has been in my head for three straight days. send help"
+      - user: grace
+        text: "sabrina engineered that as a psychological weapon"
+      - user: bob
+        text: "the only earworm cure is a stronger earworm. try 'video killed the radio star'"
+
+  - id: music-chatter-3
+    start: 2026-08-16T19:45:00Z
+    messages:
+      - user: alice
+        text: "just discovered nilüfer yanya's 'painless' and i'm mad it took me this long"
+      - user: eve
+        text: "'stabilise' is the one, huh?"
+      - user: alice
+        text: "STABILISE. yes."
+      - user: frank
+        text: "guitar rock isn't dead, it just changed accents"
+
+  - id: music-chatter-4
+    start: 2026-08-23T22:00:00Z
+    messages:
+      - user: grace
+        text: "i've been on a huge cocteau twins kick this week. heaven or las vegas top to bottom"
+      - user: chris
+        text: "peak dream pop, nothing has topped it"
+      - user: eve
+        text: "the reverb bill on that record must have been enormous"
+      - user: bob
+        text: "elizabeth fraser is a genre unto herself"
+
+  - id: music-chatter-5
+    start: 2026-08-30T15:10:00Z
+    messages:
+      - user: bob
+        text: "who's on the fall tour radar? i've been sleeping on announcements"
+      - user: eve
+        text: "aside from khruangbin, keep an eye on wednesday's dates, and jessica pratt is doing small rooms"
+      - user: chris
+        text: "big thief has been hinting at december shows"
+      - user: alice
+        text: "adrianne lenker solo run pls pls pls"
+
+  - id: music-chatter-6
+    start: 2026-09-01T20:30:00Z
+    messages:
+      - user: frank
+        text: "unpopular: shoegaze is just fuzzy dream pop with worse posture"
+      - user: grace
+        text: "frank this is provocation"
+      - user: eve
+        text: "there's a whole loveless review buried in that sentence"
+      - user: bob
+        text: "kevin shields wrote in and he's mad"
+
+  - id: music-chatter-8
+    start: 2026-08-13T20:00:00Z
+    messages:
+      - user: grace
+        text: "found a used copy of talk talk's 'spirit of eden' in the dollar bin at spiral. someone did not know what they had"
+      - user: eve
+        text: "GRACE. that's like finding a rembrandt at a garage sale"
+      - user: chris
+        text: "spirit of eden is one of those records i pull out when i need to remember why i love music"
+      - user: bob
+        text: "post-rock's ur-text tbh"
+
+  - id: music-chatter-9
+    start: 2026-09-06T14:30:00Z
+    messages:
+      - user: alice
+        text: "concert etiquette psa: if you're 6'4 you cannot stand in row 3, i don't make the rules"
+      - user: bob
+        text: "counter psa: if the venue has raked seating you're fine anywhere"
+      - user: eve
+        text: "the paramount is raked which is why khruangbin will be perfect there btw"
+      - user: frank
+        text: "tall people rights are also human rights"
+      - user: grace
+        text: "the discourse never sleeps"
+
+  - id: eve-playlist-w6
+    start: 2026-09-11T16:00:00Z
+    messages:
+      - user: eve
+        text: "final friday of summer, playlist 🍁 'geese: cowboy nudes'; 'mj lenderman: she's leaving you'; 'waxahatchee: right back to it'; 'cindy lee: diamond jubilee'; 'the smile: bending hectic'; 'caroline polachek: bunny is a rider'"
+      - user: alice
+        reply_to: 0
+        text: "she's leaving you is one of the best songs of the decade, wild call"
+      - user: chris
+        reply_to: 0
+        text: "diamond jubilee the song, or diamond jubilee the entire 32 track album? because both are correct answers"
+      - user: eve
+        reply_to: 0
+        text: "the title track, but respect if you loop the whole thing, it's a mood"
+      - user: grace
+        reply_to: 0
+        text: "'right back to it' with lenderman on it is such a warm summer-ending song, perfect closer for this playlist"
+      - user: bob
+        reply_to: 0
+        text: "the smile 'bending hectic' live is a religious experience, so glad it made the list"
+      - user: dana
+        reply_to: 0
+        text: "geese cowboy nudes 3:15 mark is the best guitar break of the year, fight me"
+      - user: frank
+        reply_to: 0
+        text: "the last playlist of summer always hits different"
+      - user: eve
+        reply_to: 0
+        text: "gonna do a special one for equinox week too, but this closes out the friday summer run 🌇"
+      - user: alice
+        reply_to: 0
+        text: "eve's fridays >>>>"
+
+  - id: music-chatter-7
+    start: 2026-09-07T18:00:00Z
+    messages:
+      - user: chris
+        text: "hot take: the best radiohead album is 'in rainbows' and it's not close"
+      - user: bob
+        text: "kid a supremacists have entered the chat"
+      - user: grace
+        text: "amnesiac is the actual answer but nobody's ready for that conversation"
+      - user: frank
+        text: "the radiohead ranking wars, seasonal as ever"

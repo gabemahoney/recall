@@ -1,0 +1,22 @@
+{
+  "pork": ["pork", "chop", "chops", "brine", "brined"],
+  "grilling": ["grill", "grilling", "kamado", "smoker", "brisket", "bbq", "smoke", "smoked", "smoking", "meat", "sear"],
+  "baking": ["sourdough", "dough", "starter", "flour", "loaf", "ferment", "bake"],
+  "pizza": ["pizza", "pizzeria"],
+  "eating-out": ["restaurant", "restaurants", "taqueria", "taco", "tacos", "ramen", "sandwich", "lardo"],
+  "movies": ["movie", "movies", "film", "films", "watch", "watched", "recommendation", "recommendations", "cinema", "trailer"],
+  "scifi": ["sci-fi", "scifi", "dune", "arrival", "annihilation", "space"],
+  "horror": ["horror", "scary", "halloween"],
+  "dogs": ["dog", "dogs", "puppy", "biscuit", "aussie", "corgi", "breed", "kibble", "vet", "leash", "shepherd"],
+  "dog-training": ["crate", "training", "train", "treats", "obedience", "cgc", "command"],
+  "recall-word": ["recall"],
+  "typescript": ["typescript", "ts2345", "tsc", "generics", "types"],
+  "errors": ["error", "errors", "exception", "failed", "failing", "stack", "bug"],
+  "deploy": ["deploy", "deployment", "deployed", "rollback", "econnrefused", "postgres", "outage", "prod", "failure"],
+  "devtools": ["docker", "git", "rebase", "npm", "jq", "ci", "build"],
+  "music": ["playlist", "song", "songs", "album", "track", "tracklist", "band", "listen"],
+  "bands": ["khruangbin", "waxahatchee", "alvvays"],
+  "vinyl": ["vinyl", "record", "pressing", "turntable"],
+  "gigs": ["gig", "show", "tickets", "venue", "concert", "tour"],
+  "logistics": ["hike", "fridge", "potluck", "friday", "weekend", "plan"]
+}

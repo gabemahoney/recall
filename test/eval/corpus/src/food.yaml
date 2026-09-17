@@ -1,0 +1,693 @@
+channel: food
+conversations:
+  - id: pork-brine
+    start: 2026-08-05T17:12:00Z
+    messages:
+      - user: bob
+        text: "ok so tonight's the night. double-cut pork chops, 24hr brine, kamado at 375"
+      - user: bob
+        text: "1.5 inch chops from the butcher on Alberta, bone-in. 6% salt by weight, 3% sugar, black pepper, a couple smashed garlic cloves, bay leaf, cold water"
+      - user: alice
+        reply_to: 0
+        text: "how salty are we talking, i always oversalt brines and end up with jerky-chops"
+      - user: bob
+        reply_to: 0
+        text: "6% salt by weight of the WATER not the meat. that's the trick people miss. weigh it, don't eyeball it"
+      - user: chris
+        reply_to: 0
+        text: "wait 24hrs isn't too long? i thought pork chops go mushy past 12"
+      - user: bob
+        reply_to: 0
+        text: "for a 6% brine yeah you'd be right. i drop to 4% when i go 24hr. i should've said. sorry chris"
+      - user: dana
+        reply_to: 0
+        text: "biscuit is deeply interested in this conversation"
+      - user: frank
+        reply_to: 0
+        text: "biscuit knows what's up"
+      - user: bob
+        reply_to: 0
+        gap: 7200
+        text: "pulling them out of the brine now, patting dry, back in the fridge uncovered for 90 min to dry the surface. this is the step people skip and then wonder why they don't get a crust"
+      - user: alice
+        reply_to: 0
+        text: "the pellicle move. respect"
+      - user: bob
+        reply_to: 0
+        gap: 5400
+        text: "kamado holding 375 rock solid with a chunk of cherry. chops going on now. i'm shooting for 138 internal, rest to 142"
+      - user: chris
+        reply_to: 0
+        text: "138? isn't pork supposed to be like 145"
+      - user: bob
+        reply_to: 0
+        text: "usda says 145 with a 3 min rest. carryover takes 138 to 142ish and that's where pork chops actually taste like pork instead of sandpaper. trust me"
+      - user: bob
+        reply_to: 0
+        gap: 2400
+        text: "VERDICT: best pork chops i've made this year. crust was mahogany, juice ran clear-ish not bloody, cherry smoke was subtle. dana i saved you one for biscuit-approved leftovers"
+      - user: dana
+        reply_to: 0
+        text: "biscuit says thank you (biscuit did not say thank you, biscuit stole a napkin)"
+      - user: alice
+        reply_to: 0
+        text: "photo or it didn't happen bob"
+      - user: bob
+        reply_to: 0
+        text: "photo incoming once i finish eating. priorities"
+
+  - id: pizza-dough
+    start: 2026-08-10T19:20:00Z
+    messages:
+      - user: bob
+        text: "72hr cold ferment pizza dough in the fridge since friday. pulling it tonight. 65% hydration, 00 flour, 2% salt, 0.1% IDY"
+      - user: alice
+        reply_to: 0
+        text: "0.1% yeast?? that's basically homeopathic"
+      - user: bob
+        reply_to: 0
+        text: "that's the whole point of the long ferment. tiny yeast, lots of time, more flavor development. it's like sourdough's lazy cousin"
+      - user: chris
+        reply_to: 0
+        text: "what oven you using, i've been trying to make pizza in my regular oven and it's sad"
+      - user: bob
+        reply_to: 0
+        text: "broiler trick. steel on the top rack 2 inches under the broiler, preheat 45 min at 550, launch pizza, close door, don't touch it for 4 min. it's basically a poor man's ooni"
+      - user: grace
+        reply_to: 0
+        text: "adding pizza steel to my birthday list, this is the third time i've heard about the broiler trick this month"
+      - user: dana
+        reply_to: 0
+        text: "does biscuit get crust"
+      - user: bob
+        reply_to: 0
+        text: "biscuit gets crust. it is the law"
+      - user: frank
+        reply_to: 0
+        text: "crust tax"
+      - user: bob
+        reply_to: 0
+        gap: 4200
+        text: "margherita came out great. leoparded cornicione, wet-ish middle just how i like it. san marzanos hand-crushed with salt, that's it"
+      - user: alice
+        reply_to: 0
+        text: "leoparded cornicione is such a bob phrase"
+      - user: chris
+        reply_to: 0
+        text: "ok i'm buying a steel"
+
+  - id: sourdough
+    start: 2026-08-17T12:05:00Z
+    messages:
+      - user: dana
+        text: "meet Doughvid. my starter. fed him at 8am, he's bubbling like crazy"
+      - user: alice
+        reply_to: 0
+        text: "Doughvid is a name and a half"
+      - user: dana
+        reply_to: 0
+        text: "he survived a week of me forgetting him in the back of the fridge so he earned it"
+      - user: bob
+        reply_to: 0
+        text: "feeding schedule?"
+      - user: dana
+        reply_to: 0
+        text: "1:5:5 every 12 hrs, 78F ish on top of the fridge. i'm doing a country loaf tonight"
+      - user: dana
+        reply_to: 0
+        gap: 39600
+        text: "loaf #1 is a brick. i think i under-proofed and my score was too shallow, it split open on the side like an unhappy volcano"
+      - user: chris
+        reply_to: 0
+        text: "post the crumb shot"
+      - user: dana
+        reply_to: 0
+        text: "the crumb has the porosity of drywall"
+      - user: frank
+        reply_to: 0
+        text: "brutal"
+      - user: dana
+        reply_to: 0
+        gap: 172800
+        text: "loaf #2. LOOK AT IT. i let it bulk ferment til it was 75% up, cold retard overnight, way more aggressive score. holes! actual holes!"
+      - user: alice
+        reply_to: 0
+        text: "the ear on that thing! Doughvid pulled through"
+      - user: bob
+        reply_to: 0
+        text: "that crumb is legit. proud of you and Doughvid"
+
+  - id: pork-sear
+    start: 2026-08-26T18:03:00Z
+    messages:
+      - user: bob
+        text: "round two on the pork chops. reverse sear method this time. same butcher, same 1.5in cut, but no brine — just a dry rub sitting overnight uncovered"
+      - user: alice
+        reply_to: 0
+        text: "no brine after last time?? bold move bob"
+      - user: bob
+        reply_to: 0
+        text: "wanna isolate what the brine actually contributed. blind-ish taste test in my head. science pork chops"
+      - user: chris
+        reply_to: 0
+        text: "what temp on the kamado for reverse sear"
+      - user: bob
+        reply_to: 0
+        text: "225 with hickory til internal hits 125, pull, crank the kamado wide open to 600+, sear 45 sec a side. that's the play"
+      - user: dana
+        reply_to: 0
+        text: "biscuit is on standby"
+      - user: bob
+        reply_to: 0
+        gap: 4500
+        text: "sear stage. flames coming out of the vent. this is the point where the neighbors get concerned"
+      - user: frank
+        reply_to: 0
+        text: "call the fire department preemptively"
+      - user: bob
+        reply_to: 0
+        gap: 1800
+        text: "results are in. crust is BETTER than the brine batch, no question. bark is drier, more pronounced. BUT the interior is a touch less juicy than the brined pork chops"
+      - user: bob
+        reply_to: 0
+        text: "verdict: brine + reverse sear next time. combine forces. the perfect pork chops are still out there"
+      - user: alice
+        reply_to: 0
+        text: "science bob has spoken"
+      - user: chris
+        reply_to: 0
+        text: "i'm gonna try this weekend, wish me luck"
+      - user: bob
+        reply_to: 0
+        text: "125 pull, 600 sear, don't overshoot. you got this"
+
+  - id: brisket
+    start: 2026-09-01T22:15:00Z
+    messages:
+      - user: bob
+        text: "brisket goes on the smoker in 30. 14lb packer, trimmed to about a quarter inch fat cap. dalmatian rub, that's it"
+      - user: alice
+        reply_to: 0
+        text: "you're starting a brisket at 10pm on a monday"
+      - user: bob
+        reply_to: 0
+        text: "cook time is life. i'll wake up at 3am to babysit and it'll be done by lunch"
+      - user: grace
+        reply_to: 0
+        text: "godspeed. what temp"
+      - user: bob
+        reply_to: 0
+        text: "225 with post oak. going for bark then wrap in butcher paper around 165"
+      - user: bob
+        reply_to: 0
+        gap: 18000
+        text: "STALL PANIC. 3am. it's been sitting at 158 for 90 minutes. i know it's normal i KNOW it's normal but every single time i want to crank the heat"
+      - user: frank
+        reply_to: 0
+        text: "trust the stall"
+      - user: bob
+        reply_to: 0
+        text: "trust the stall. trust the stall. trust the stall"
+      - user: bob
+        reply_to: 0
+        gap: 3600
+        text: "hit 165, wrapped in butcher paper with a splash of tallow, back on. now we cruise til probe tender around 203"
+      - user: chris
+        reply_to: 0
+        text: "some day i will do this and some day is not this year"
+      - user: bob
+        reply_to: 0
+        gap: 21600
+        text: "probe went in like warm butter at 202. resting in the cooler for 2 hours. i will report back after slicing"
+      - user: dana
+        reply_to: 0
+        text: "biscuit reporting for taste-testing duty"
+      - user: bob
+        reply_to: 0
+        gap: 7200
+        text: "SLICED. clean smoke ring, pull test on the point is jiggly like jello, flat is tender not dry. best brisket i've done. tallow-wrap was the move"
+      - user: alice
+        reply_to: 0
+        text: "we need a taste. potluck? grace?"
+
+  - id: restaurant-recs
+    start: 2026-08-24T13:30:00Z
+    messages:
+      - user: grace
+        text: "friends visiting from out of town this weekend, need lunch recs in SE. under $20, ideally walkable-ish"
+      - user: bob
+        reply_to: 0
+        text: "Lardo. no notes. the pork meatball banh mi is stupid good and their fries are the best in the city. hill to die on"
+      - user: alice
+        reply_to: 0
+        text: "second Lardo. also Nong's Khao Man Gai if they like chicken and rice done right"
+      - user: chris
+        reply_to: 0
+        text: "Pip's Original for donuts + chai afterwards, not a lunch spot but a followup"
+      - user: dana
+        reply_to: 0
+        text: "Xico if they're into modern mexican, patio is dog-friendly which is my only metric"
+      - user: grace
+        reply_to: 0
+        text: "biscuit-approved i see"
+      - user: eve
+        reply_to: 0
+        text: "Bing Mi cart if they want something quick and cheap, jianbing under 10 bucks"
+      - user: frank
+        reply_to: 0
+        text: "Lardo"
+      - user: grace
+        reply_to: 0
+        text: "ok Lardo is winning by acclaim"
+      - user: bob
+        reply_to: 0
+        text: "get the double burger too if you're extra hungry, don't tell your cardiologist"
+      - user: grace
+        reply_to: 0
+        text: "adding Xico as backup, thanks all"
+      - user: alice
+        reply_to: 0
+        text: "report back on what they picked!"
+
+  - id: taco-debate
+    start: 2026-09-07T18:45:00Z
+    messages:
+      - user: chris
+        text: "controversial take: La Taqueria style burritos > any mission-style burrito. no rice. fight me"
+      - user: bob
+        reply_to: 0
+        text: "hard agree on the no-rice thing. rice is a filler crime"
+      - user: alice
+        reply_to: 0
+        text: "but Taqueria Cancún with the rice and everything is a whole meal in a foil wrap. different food group"
+      - user: chris
+        reply_to: 0
+        text: "different food group is my point, one of them is a burrito the other is a rice casserole"
+      - user: dana
+        reply_to: 0
+        text: "cancún's al pastor is worth the rice IMO"
+      - user: bob
+        reply_to: 0
+        text: "their al pastor is almost as good as my pork chops, almost"
+      - user: alice
+        reply_to: 0
+        text: "there it is"
+      - user: frank
+        reply_to: 0
+        text: "there it is"
+      - user: grace
+        reply_to: 0
+        text: "can we get both this weekend and A/B them"
+      - user: chris
+        reply_to: 0
+        text: "science tacos. yes"
+      - user: eve
+        reply_to: 0
+        text: "i'll bring a notebook. objective scoring rubric"
+      - user: alice
+        reply_to: 0
+        text: "categories: tortilla, salsa, meat, structural integrity"
+      - user: bob
+        reply_to: 0
+        text: "add: crispy edges on the al pastor. deal breaker if none"
+      - user: grace
+        reply_to: 0
+        text: "sunday 1pm, meet at La Taqueria first"
+
+  - id: ramen-night
+    start: 2026-08-20T19:00:00Z
+    messages:
+      - user: eve
+        text: "who's in for ramen at Marukin next friday? 7pm"
+      - user: alice
+        reply_to: 0
+        text: "in. tonkotsu shio for me every time"
+      - user: bob
+        reply_to: 0
+        text: "in. spicy miso, no negotiation"
+      - user: chris
+        reply_to: 0
+        text: "in if we get there before 7 to avoid the line"
+      - user: eve
+        reply_to: 0
+        text: "6:45 then"
+      - user: dana
+        reply_to: 0
+        text: "in. biscuit stays home unfortunately, no dogs indoors"
+      - user: grace
+        reply_to: 0
+        text: "in. adding to the group cal"
+      - user: frank
+        reply_to: 0
+        text: "in"
+      - user: eve
+        reply_to: 0
+        text: "7 confirmed diners, i'll call ahead"
+      - user: alice
+        reply_to: 0
+        text: "eve you are a national treasure"
+
+  - id: potluck-1
+    start: 2026-08-15T11:00:00Z
+    messages:
+      - user: grace
+        text: "starting the labor day potluck signup thread. sept 5, my place, 4pm"
+      - user: grace
+        reply_to: 0
+        text: "categories we need: 2 mains, 3 sides, 2 desserts, drinks, ice. reply with what you're bringing"
+      - user: bob
+        reply_to: 0
+        text: "main: smoked brisket. calling it now, don't step on my toes"
+      - user: alice
+        reply_to: 0
+        text: "side: heirloom tomato salad with basil and flaky salt. peak season, gotta"
+      - user: dana
+        reply_to: 0
+        text: "dessert: peach galette. also biscuit will attend"
+      - user: chris
+        reply_to: 0
+        text: "side: elote-style corn salad. cotija, lime, chili"
+      - user: eve
+        reply_to: 0
+        text: "drinks: making a big batch of hibiscus cooler, also bringing a case of topo chico"
+      - user: frank
+        reply_to: 0
+        text: "ice"
+      - user: grace
+        reply_to: 0
+        text: "frank you legend"
+
+  - id: potluck-2
+    start: 2026-08-28T14:30:00Z
+    messages:
+      - user: grace
+        text: "potluck update: 12 humans + 1 biscuit confirmed. still need one more main, one more dessert"
+      - user: bob
+        reply_to: 0
+        text: "i can add a second protein, smoked chicken thighs? crowd pleaser"
+      - user: alice
+        reply_to: 0
+        text: "yes to chicken thighs"
+      - user: eve
+        reply_to: 0
+        text: "i'll bring an olive oil cake for dessert #2"
+      - user: grace
+        reply_to: 0
+        text: "menu locked. thanks everyone"
+      - user: dana
+        reply_to: 0
+        text: "biscuit dietary requirements: crust"
+
+  - id: chris-food-note
+    start: 2026-08-13T12:40:00Z
+    messages:
+      - user: chris
+        text: "i just deglazed my lunch pan with balsamic and reduced it into a sauce for leftover chicken. i am becoming a person"
+      - user: bob
+        reply_to: 0
+        text: "welcome to the club, next stop is making your own stock"
+      - user: alice
+        reply_to: 0
+        text: "the deglaze is a gateway drug"
+      - user: chris
+        reply_to: 0
+        text: "the fond! the fond is where the flavor lives! why didn't anyone tell me"
+      - user: frank
+        reply_to: 0
+        text: "we tried"
+
+  - id: knife-chatter
+    start: 2026-08-19T20:10:00Z
+    messages:
+      - user: bob
+        text: "sharpened my gyuto tonight. shapton 1000/5000. can shave arm hair. dana pls do not let biscuit near the block"
+      - user: dana
+        reply_to: 0
+        text: "biscuit is on lockdown"
+      - user: chris
+        reply_to: 0
+        text: "gyuto = fancy chef's knife right"
+      - user: bob
+        reply_to: 0
+        text: "japanese chef's knife, thinner grind, lighter, holds an edge forever if you actually maintain it"
+      - user: alice
+        reply_to: 0
+        text: "i just use whatever's in the drawer and cry"
+
+  - id: coffee-drop
+    start: 2026-09-03T08:15:00Z
+    messages:
+      - user: eve
+        text: "new Heart roast dropped. Kenya AA Kagumoini. it's blackberry jam in a cup"
+      - user: alice
+        reply_to: 0
+        text: "on the way to grab a bag"
+      - user: frank
+        reply_to: 0
+        text: "blackberry jam in a cup"
+      - user: grace
+        reply_to: 0
+        text: "adding to grocery list"
+
+  - id: iced-tea
+    start: 2026-08-07T14:00:00Z
+    messages:
+      - user: dana
+        text: "cold-brewed iced tea in the fridge overnight is the summer move. no bitterness. just tea"
+      - user: alice
+        reply_to: 0
+        text: "which tea"
+      - user: dana
+        reply_to: 0
+        text: "smith no.55, unsweetened, a lemon wheel and go"
+      - user: bob
+        reply_to: 0
+        text: "adding to my brisket-day survival kit"
+
+  - id: mystery-fridge
+    start: 2026-08-31T09:20:00Z
+    messages:
+      - user: frank
+        text: "there is a tupperware in my fridge and i do not know what is in it or when it got there"
+      - user: alice
+        reply_to: 0
+        text: "throw it out. no notes"
+      - user: chris
+        reply_to: 0
+        text: "open it in the alley"
+      - user: bob
+        reply_to: 0
+        text: "if you don't remember making it, it's not food anymore"
+      - user: dana
+        reply_to: 0
+        text: "biscuit volunteers as tribute"
+      - user: grace
+        reply_to: 0
+        text: "please do not feed biscuit the mystery tupperware"
+
+  - id: garden-tomatoes
+    start: 2026-08-22T10:30:00Z
+    messages:
+      - user: alice
+        text: "my brandywines came in and i almost cried. one of them is the size of a softball"
+      - user: bob
+        reply_to: 0
+        text: "sliced thick, flaky salt, olive oil. do not overthink"
+      - user: grace
+        reply_to: 0
+        text: "will trade basil for tomatoes"
+      - user: alice
+        reply_to: 0
+        text: "deal"
+      - user: dana
+        reply_to: 0
+        text: "biscuit ate a tomato off the vine yesterday, tail wagging the whole time"
+
+  - id: leftover-rice
+    start: 2026-09-09T19:00:00Z
+    messages:
+      - user: chris
+        text: "day-old rice + soy sauce + sesame oil + a fried egg is a whole cuisine of its own"
+      - user: bob
+        reply_to: 0
+        text: "add a splash of oyster sauce and some scallion greens, next level"
+      - user: eve
+        reply_to: 0
+        text: "and a tiny bit of MSG. the good stuff"
+      - user: frank
+        reply_to: 0
+        text: "msg supremacy"
+
+  - id: kamado-tips
+    start: 2026-09-05T15:20:00Z
+    messages:
+      - user: chris
+        text: "bob i'm eyeing a used kamado on craigslist. what do i look for"
+      - user: bob
+        reply_to: 0
+        text: "check the felt gasket, check the firebox for cracks (hairline is fine, big is not), make sure the dome closes flush. lift the ceramic base and look for staining. that's most of it"
+      - user: bob
+        reply_to: 0
+        text: "also: ask why they're selling. 'moving' is fine. 'never really used it' means they didn't know what they were doing and it's probably fine. 'cracked it' walk away"
+      - user: chris
+        reply_to: 0
+        text: "on it"
+      - user: alice
+        reply_to: 0
+        text: "chris entering his smoke era"
+
+  - id: farmers-market
+    start: 2026-08-08T09:15:00Z
+    messages:
+      - user: grace
+        text: "at PSU market. anyone want anything before i head home"
+      - user: alice
+        reply_to: 0
+        text: "peaches if unaya has any left. the yellow ones not the white"
+      - user: dana
+        reply_to: 0
+        text: "a bunch of dill please"
+      - user: bob
+        reply_to: 0
+        text: "shishitos, and if you see the honey guy get the wildflower not the clover"
+      - user: grace
+        reply_to: 0
+        text: "on it, venmo me chumps"
+      - user: frank
+        reply_to: 0
+        text: "grape leaves if any"
+
+  - id: hot-sauce
+    start: 2026-08-27T21:10:00Z
+    messages:
+      - user: bob
+        text: "fermented a batch of hot sauce, 2 weeks in the crock. red fresnos, garlic, salt, whey. blended tonight, strained, bottled"
+      - user: eve
+        reply_to: 0
+        text: "trade you a jar for an olive oil cake slice"
+      - user: bob
+        reply_to: 0
+        text: "deal"
+      - user: chris
+        reply_to: 0
+        text: "how spicy on the burn scale"
+      - user: bob
+        reply_to: 0
+        text: "mild-medium, more flavor than heat. i'm not a chasing-scoville guy"
+      - user: alice
+        reply_to: 0
+        text: "adult hot sauce"
+      - user: frank
+        reply_to: 0
+        text: "adult hot sauce"
+
+  - id: cast-iron
+    start: 2026-08-14T18:30:00Z
+    messages:
+      - user: chris
+        text: "reseasoned my lodge tonight. flaxseed oil, 500 oven, 3 rounds. is this a cult now"
+      - user: bob
+        reply_to: 0
+        text: "welcome. next you'll be judging strangers' pans in their kitchens"
+      - user: dana
+        reply_to: 0
+        text: "chris you're one of us now"
+      - user: alice
+        reply_to: 0
+        text: "post-flaxseed his eggs will slide like teflon"
+
+  - id: bagels
+    start: 2026-08-30T10:00:00Z
+    messages:
+      - user: dana
+        text: "attempted bagels this morning. boiled in barley malt water, seeded with everything mix, baked on a stone"
+      - user: alice
+        reply_to: 0
+        text: "AT HOME?? photos"
+      - user: dana
+        reply_to: 0
+        text: "the shape is questionable but the chew is right"
+      - user: bob
+        reply_to: 0
+        text: "chew is the whole ballgame. shape you can fake"
+      - user: chris
+        reply_to: 0
+        text: "recipe pls"
+      - user: dana
+        reply_to: 0
+        text: "will dm, it's basically claire saffitz with 4% barley malt in the boil"
+      - user: frank
+        reply_to: 0
+        text: "the boil is the vibe"
+
+  - id: soup-season
+    start: 2026-09-10T17:45:00Z
+    messages:
+      - user: grace
+        text: "first cool evening of the season. soup weather. what are we making"
+      - user: bob
+        reply_to: 0
+        text: "white bean and ham hock. 6 hours low"
+      - user: alice
+        reply_to: 0
+        text: "tom kha with the coconut milk that's been in the pantry too long"
+      - user: dana
+        reply_to: 0
+        text: "chicken and rice, biscuit gets the chicken skin"
+      - user: eve
+        reply_to: 0
+        text: "french onion. i'm committing to the gruyere purchase"
+      - user: chris
+        reply_to: 0
+        text: "canned tomato with a grilled cheese, don't judge"
+      - user: frank
+        reply_to: 0
+        text: "no judgement, all soup is good soup"
+      - user: bob
+        reply_to: 0
+        text: "^^ community values right there"
+
+  - id: pasta-water
+    start: 2026-08-11T20:00:00Z
+    messages:
+      - user: alice
+        text: "reminder to save your pasta water. the starch is a sauce ingredient not a byproduct"
+      - user: chris
+        reply_to: 0
+        text: "TIL"
+      - user: bob
+        reply_to: 0
+        text: "a ladle of pasta water into a hot pan of garlic oil and grated pecorino, toss the pasta in, emulsify. that's cacio e pepe you didn't know you could make"
+      - user: grace
+        reply_to: 0
+        text: "adding pasta water reminder to my kitchen chalkboard"
+      - user: eve
+        reply_to: 0
+        text: "there is no better sound than a bubbling pot of salted water"
+      - user: frank
+        reply_to: 0
+        text: "salt like the sea"
+
+  - id: burger-night
+    start: 2026-09-04T19:30:00Z
+    messages:
+      - user: bob
+        text: "smash burgers tonight, 80/20 chuck, single onion, american cheese. no lettuce no tomato don't email me"
+      - user: alice
+        reply_to: 0
+        text: "the anti-tomato bob take is a hill i respect"
+      - user: chris
+        reply_to: 0
+        text: "single onion?"
+      - user: bob
+        reply_to: 0
+        text: "thin slice of raw onion pressed into the patty as it smashes. steams into the meat. game changer"
+      - user: frank
+        reply_to: 0
+        text: "onion in the smash > every other topping"
+      - user: dana
+        reply_to: 0
+        text: "biscuit requests one plain patty please"
+      - user: bob
+        reply_to: 0
+        text: "biscuit gets one plain patty. house rules"

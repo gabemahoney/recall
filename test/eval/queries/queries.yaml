@@ -1,0 +1,287 @@
+# Natural-language eval queries, hand-labeled against the generated
+# corpus (test/eval/corpus/corpus.jsonl).
+#
+# item_ids are literal message ts values; item_refs are the symbolic
+# storyline refs they were labeled from (a test asserts the two stay
+# consistent via corpus/index.json — see harness/labels_test.go).
+#
+# Regenerating the corpus after editing storylines can shift ts values:
+# re-resolve item_ids from item_refs (the test prints the fix).
+
+# ---- find-conversation -----------------------------------------------------
+
+- id: pork-chops
+  question: "Find the conversation about pork chops"
+  category: find-conversation
+  expected:
+    kind: item_set
+    item_ids:
+      - "1785949920.000313"
+      - "1785950250.000317"
+      - "1785963450.000325"
+      - "1785965850.000326"
+      - "1787767380.000354"
+      - "1787767541.000356"
+      - "1787774224.000362"
+      - "1787774302.000363"
+    item_refs:
+      - food/pork-brine#0
+      - food/pork-brine#4
+      - food/pork-brine#12
+      - food/pork-brine#13
+      - food/pork-sear#0
+      - food/pork-sear#2
+      - food/pork-sear#8
+      - food/pork-sear#9
+    tolerance: {exact: A, near: B, near_threshold: 3, far: C, wrong: F}
+
+- id: deploy-failure
+  question: "Where did we talk about the deploy failure last week?"
+  category: find-conversation
+  expected:
+    kind: content_check
+    must_contain: ["ECONNREFUSED", "rollback"]
+    should_contain: ["postgres", "configmap", "postmortem"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: pizza-ordering
+  question: "Where did we decide which place to order pizza from for game night?"
+  category: find-conversation
+  expected:
+    kind: content_check
+    must_contain: ["Pizzeria Beddia"]
+    should_contain: ["Slice House", "gluten-free", "game night"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: licorice-pizza
+  question: "Find the discussion of the movie Licorice Pizza"
+  category: find-conversation
+  expected:
+    kind: item_set
+    item_ids:
+      - "1786565700.000676"
+      - "1786566737.000687"
+    item_refs:
+      - movies/licorice-pizza#0
+      - movies/licorice-pizza#11
+    tolerance: {exact: A, near: B, near_threshold: 2, far: C, wrong: F}
+
+# ---- exact-token -----------------------------------------------------------
+
+- id: ts2345-error
+  question: "Find the messages that mention the error code TS2345"
+  category: exact-token
+  expected:
+    kind: item_set
+    item_ids:
+      - "1786458120.000012"
+      - "1786459454.000025"
+      - "1786957200.000517"
+    item_refs:
+      - dev-help/ts2345#0
+      - dev-help/ts2345#13
+      - general/digest-w3#0
+    tolerance: {exact: A, near: B, near_threshold: 2, far: C, wrong: F}
+
+- id: econnrefused
+  question: "Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432"
+  category: exact-token
+  expected:
+    kind: item_set
+    item_ids:
+      - "1788885962.000069"
+    item_refs:
+      - dev-help/deploy-fail#1
+    tolerance: {exact: A, near: B, near_threshold: 2, far: C, wrong: F}
+
+# ---- cross-channel-topic ---------------------------------------------------
+
+- id: typescript-mentions
+  question: "What has anyone said about typescript?"
+  category: cross-channel-topic
+  expected:
+    kind: item_set
+    item_ids:
+      - "1786458120.000012"
+      - "1786459052.000021"
+      - "1786957200.000517"
+      - "1787144400.000535"
+      - "1787144462.000536"
+      - "1787144561.000537"
+      - "1787144730.000539"
+      - "1787672400.000038"
+      - "1787672907.000044"
+      - "1787673170.000047"
+      - "1788166800.000519"
+      - "1788170700.000110"
+    item_refs:
+      - dev-help/ts2345#0
+      - dev-help/ts2345#9
+      - general/digest-w3#0
+      - general/ts-jobpost#0
+      - general/ts-jobpost#1
+      - general/ts-jobpost#2
+      - general/ts-jobpost#4
+      - dev-help/ts-generics#0
+      - dev-help/ts-generics#6
+      - dev-help/ts-generics#9
+      - general/digest-w5#0
+      - dev-help/type-narrowing-tip#0
+    tolerance: {exact: A, near: B, near_threshold: 4, far: C, wrong: F}
+
+- id: lardo-mentions
+  question: "What did people say about Lardo?"
+  category: cross-channel-topic
+  expected:
+    kind: item_set
+    item_ids:
+      - "1787578262.000382"
+      - "1787578361.000383"
+      - "1787578851.000388"
+      - "1787578892.000389"
+      - "1787659862.000576"
+      - "1787659961.000577"
+      - "1787660097.000578"
+      - "1787660130.000579"
+      - "1787660200.000580"
+      - "1787660307.000581"
+      - "1787660451.000582"
+      - "1788166800.000519"
+    item_refs:
+      - food/restaurant-recs#1
+      - food/restaurant-recs#2
+      - food/restaurant-recs#7
+      - food/restaurant-recs#8
+      - general/restaurant-recs#1
+      - general/restaurant-recs#2
+      - general/restaurant-recs#3
+      - general/restaurant-recs#4
+      - general/restaurant-recs#5
+      - general/restaurant-recs#6
+      - general/restaurant-recs#7
+      - general/digest-w5#0
+    tolerance: {exact: A, near: B, near_threshold: 4, far: C, wrong: F}
+
+# ---- recency ---------------------------------------------------------------
+
+- id: recallbot-latest
+  question: "Find the three most recent posts by recall-bot across all channels"
+  category: recency
+  expected:
+    kind: item_set
+    item_ids:
+      - "1788771600.000520"
+      - "1788166800.000519"
+      - "1787742962.000542"
+    item_refs:
+      - general/digest-w6#0
+      - general/digest-w5#0
+      - general/botmention-1#1
+    tolerance: {exact: A, near: B, near_threshold: 2, far: C, wrong: F}
+
+- id: dana-latest
+  question: "Show me Dana's most recent post"
+  category: recency
+  expected:
+    kind: item_set
+    item_ids:
+      - "1789149930.000809"
+    item_refs:
+      - movies/mid-tier-take#4
+    tolerance: {exact: A, near: B, near_threshold: 2, far: C, wrong: F}
+
+- id: biscuit-latest-dogs
+  question: "What's the most recent news about Biscuit in the dogs channel?"
+  category: recency
+  expected:
+    kind: content_check
+    must_contain: ["CGC", "biscuit"]
+    should_contain: ["canine good citizen", "dana"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+# ---- filter-by-author-and-topic --------------------------------------------
+
+- id: bob-movie-recs
+  question: "What movies did Bob recommend to watch?"
+  category: filter-by-author-and-topic
+  expected:
+    kind: content_check
+    must_contain: ["Chef", "The Menu"]
+    should_contain: ["Ratatouille", "cheeseburger"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: eve-songs-september
+  question: "What songs did Eve share this month?"
+  category: filter-by-author-and-topic
+  expected:
+    kind: content_check
+    must_contain: ["cowboy nudes", "not strong enough"]
+    should_contain: ["mj lenderman", "waxahatchee", "bull believer", "boygenius"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+# ---- describe-author -------------------------------------------------------
+
+- id: describe-alice
+  question: "Describe Alice based on her posts"
+  category: describe-author
+  expected:
+    kind: content_check
+    must_contain: ["alice", "movie"]
+    should_contain: ["sci-fi", "Arrival", "Blade Runner"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: describe-chris
+  question: "What kind of stuff does Chris ask about?"
+  category: describe-author
+  expected:
+    kind: content_check
+    must_contain: ["chris", "typescript"]
+    should_contain: ["deploy", "docker", "postgres"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+# ---- semantic-topic --------------------------------------------------------
+
+- id: crate-training
+  question: "Any advice on crate training a puppy?"
+  category: semantic-topic
+  expected:
+    kind: content_check
+    must_contain: ["crate", "biscuit"]
+    should_contain: ["blanket", "whining", "dana"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: smoking-meat
+  question: "Who has been smoking meat lately and how did it go?"
+  category: semantic-topic
+  expected:
+    kind: content_check
+    must_contain: ["brisket", "smoker"]
+    should_contain: ["bob", "hickory", "kamado"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: dog-recall-command
+  question: "How did Dana teach her dog to come when called?"
+  category: semantic-topic
+  expected:
+    kind: content_check
+    must_contain: ["recall", "biscuit"]
+    should_contain: ["long line", "treats", "dana"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: khruangbin-gig
+  question: "Is anyone going to the Khruangbin show?"
+  category: semantic-topic
+  expected:
+    kind: content_check
+    must_contain: ["khruangbin", "paramount"]
+    should_contain: ["presale", "tickets"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+- id: pizza-dough
+  question: "How do I make pizza dough at home?"
+  category: semantic-topic
+  expected:
+    kind: content_check
+    must_contain: ["dough"]
+    should_contain: ["ferment", "flour", "broiler"]
+    grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}

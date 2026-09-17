@@ -1,0 +1,2 @@
+# Run outputs are ephemeral; keep the directory, ignore the reports.
+*.json
