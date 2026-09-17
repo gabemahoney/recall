@@ -164,6 +164,26 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "recall serve: slack cold-start backfill skipped: %v\n", err)
 			}
 
+			// Slack Socket Mode tail (E13 t3.o7w.jy.qa.4a). Wiring
+			// policy: if neither Slack credential is configured the
+			// tail is silently skipped so non-Slack deployments keep
+			// working (E12 shipped backfill as CLI-only; serve must
+			// still come up without the tail). If EITHER credential
+			// is configured we treat the tail as intentional and
+			// fail fast on validation errors — a partially configured
+			// tail is almost always an operator mistake and silently
+			// dropping it would hide the misconfiguration until the
+			// next Slack message went missing.
+			tailStopped, tailFatal, err := startSlackTail(runCtx, stderr)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if tailStopped != nil {
+					<-tailStopped
+				}
+			}()
+
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				rest.New(restPort, buildRESTDeps(rt)),
@@ -175,8 +195,20 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				runDone <- host.Run(runCtx)
 			}()
 
+			// tailErr, when non-nil, is the terminal error the Slack
+			// tail returned (Slack rejected the app-level token, per
+			// slack.TerminalAuthError). It is captured here so a Phase
+			// 2 exit through the runDone / timer / second-signal paths
+			// still surfaces the tail's original cause to the operator
+			// instead of a bland "context canceled" — the tail cancels
+			// runCtx to trigger the shutdown but its error is the real
+			// reason for exit (kv AC2).
+			var tailErr error
+
 			// Phase 1: wait for the first signal or an early host
-			// exit (startup failure or steady-state surface error).
+			// exit (startup failure or steady-state surface error) or
+			// a terminal Slack-tail error (invalid_auth → operator
+			// must see which credential was rejected).
 			select {
 			case err := <-runDone:
 				// Host returned on its own — surface the error (if
@@ -189,6 +221,15 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					return err
 				}
 				return nil
+			case err := <-tailFatal:
+				// Slack tail rejected: drive the same graceful
+				// shutdown path as SIGTERM (cancel runCtx, drain
+				// host in Phase 2), then return the tail error so
+				// the process exits non-zero with the credential
+				// named in the error message.
+				fmt.Fprintf(stderr, "recall serve: slack tail terminal error: %v; shutting down\n", err)
+				tailErr = err
+				cancelRun()
 			case <-sigCh:
 				fmt.Fprintln(stderr, "recall serve: shutdown signal received; draining...")
 				cancelRun()
@@ -207,15 +248,26 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				if closeErr := rt.Close(); closeErr != nil && err == nil {
 					err = closeErr
 				}
+				// A tail-terminal error trumps a benign ctx-cancel
+				// return from the host — the tail is the cause.
+				if tailErr != nil {
+					return tailErr
+				}
 				if err != nil && !errors.Is(err, context.Canceled) {
 					return err
 				}
 				return nil
 			case <-sigCh:
 				_ = rt.Close()
+				if tailErr != nil {
+					return tailErr
+				}
 				return errors.New("second signal received; forcing exit")
 			case <-timer.C:
 				_ = rt.Close()
+				if tailErr != nil {
+					return tailErr
+				}
 				return fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
 			}
 		},
@@ -371,6 +423,85 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 		}
 		return nil
 	}
+}
+
+// startSlackTail resolves Slack Socket Mode credentials from the
+// environment and, when configured, launches the supervised tail
+// (internal/ingest/slack.Tail) as a goroutine tied to runCtx. Returns
+// a done channel that closes once the tail goroutine exits (drain it
+// before returning from RunE so the process does not leak the
+// goroutine on shutdown).
+//
+// Return value semantics:
+//
+//   - (nil, nil, nil): no Slack credentials configured; tail is
+//     disabled and the process is expected to run without it. This
+//     preserves the existing "serve up without Slack" contract E12
+//     established for backfill-only deployments.
+//   - (done, fatal, nil): tail wired and running. Wait on done at
+//     shutdown so the goroutine is joined (no leak). Read fatal in
+//     the main select loop — a receive means the tail hit a terminal
+//     handshake failure (Slack rejected the credential) and the
+//     process must shut down and exit non-zero with the tail's error.
+//   - (nil, nil, err): credentials configured but structurally
+//     invalid — startup MUST fail non-zero so the operator sees
+//     which credential is wrong.
+//
+// The tail's Events() channel is drained by a placeholder goroutine
+// until the E13 dispatch subtask replaces the consumer. Without a
+// drain the tail buffer would fill and stall the supervisor; the
+// drain is intentionally simple (discard) because dispatch semantics
+// are the next subtask's scope. Tail.Run closes the events channel
+// on return, so the drain goroutine exits cleanly.
+func startSlackTail(ctx context.Context, stderr io.Writer) (chan struct{}, <-chan error, error) {
+	cfg := slack.LoadTokenConfigFromEnv()
+	if !cfg.Configured() {
+		return nil, nil, nil
+	}
+	client, err := slack.NewClient(cfg, slack.Options{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack tail: %w", err)
+	}
+	tail, err := slack.NewTail(client.Factory(), slack.TailOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack tail: %w", err)
+	}
+
+	done := make(chan struct{})
+	// Buffered so the tail goroutine can post its terminal error and
+	// return even if the main loop is not yet in a select — the
+	// serve teardown will read the buffered value once it reaches
+	// Phase 1. Buffer of 1 is sufficient: the tail sends at most one
+	// fatal per Run.
+	fatal := make(chan error, 1)
+	// Placeholder events drain. The E13 dispatch subtask replaces
+	// this with a real consumer that hands events to
+	// slack.MapMessage → ingest.Sink. Until then we drain-and-discard
+	// so the supervisor's forward path never blocks. Terminates when
+	// Tail.Run closes its events channel on exit.
+	go func() {
+		for range tail.Events() {
+		}
+	}()
+	go func() {
+		defer close(done)
+		err := tail.Run(ctx)
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		// Non-canceled error is treated as terminal per the tail's
+		// contract (exitFatal). Post to the fatal channel so the
+		// main select drives graceful shutdown; log immediately so
+		// the operator sees the cause even if the process is torn
+		// down before the main loop returns.
+		fmt.Fprintf(stderr, "recall serve: slack tail exited: %v\n", err)
+		select {
+		case fatal <- err:
+		default:
+		}
+	}()
+	fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started")
+	return done, fatal, nil
 }
 
 // resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and
