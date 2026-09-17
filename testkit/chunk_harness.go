@@ -41,9 +41,14 @@ func DrainChunkQueue(tb testing.TB, h *Handle) {
 		tb.Fatalf("testkit.DrainChunkQueue: Handle has no Embedder — " +
 			"Load with Options.Embedder set (the chunker embeds each derived chunk_text)")
 	}
+	// A Handle loaded with Options.Chunker exposes a Resolver here;
+	// callers who leave Chunker unset get the exact pre-E8 behaviour
+	// (nil Resolver → unresolved boundaries drop-split), preserving
+	// every existing chunker test's expectations.
 	cw, err := worker.NewChunkWorker(worker.ChunkOptions{
 		Store:    h.Store,
 		Embedder: h.Embedder,
+		Resolver: h.Resolver,
 	})
 	if err != nil {
 		tb.Fatalf("testkit.DrainChunkQueue: NewChunkWorker: %v", err)

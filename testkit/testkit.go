@@ -19,6 +19,7 @@ import (
 	"github.com/gabemahoney/recall/internal/embed/tei"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/testingester"
+	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 )
@@ -148,6 +149,56 @@ type Options struct {
 	// Drain is set but Embedder is nil, Load Fatalf's — a drain
 	// without an embedder is a caller bug.
 	Drain *DrainOptions
+
+	// Chunker, when non-nil, tells Load to prepare a tier-2 seam for
+	// the chunker path — currently a worker.Resolver backed by the
+	// deterministic fake llm.Client. The Resolver is exposed on the
+	// Handle for DrainChunkQueue (and Task 3's future
+	// DrainSummaryQueue) to pick up. Leaving this nil preserves the
+	// pre-E8 behaviour: the chunker runs with no Resolver (tier-1
+	// heuristics only, unresolved boundaries drop split).
+	//
+	// The type mirrors EmbedderOptions in spirit: one struct with
+	// backend-selection knobs, extended additively.
+	Chunker *ChunkerOptions
+}
+
+// LLMKind selects which llm.Client implementation the harness wires
+// up for the chunker's tier-2 seam. The unit-tier default is the
+// deterministic fake; the release tier flips to a real llama-server
+// HTTP client (SR-10.2).
+type LLMKind int
+
+const (
+	// LLMFake is the deterministic fake in internal/llm/fake. Zero
+	// HTTP, zero GPU; canned boundary verdicts and canned summary
+	// strings from schema-shape dispatch. See llmfake.Client.
+	LLMFake LLMKind = iota
+)
+
+// ChunkerOptions bundles the harness's chunker-tier-2 selection knobs.
+// Hangs off Options.Chunker so callers who do not need a Resolver can
+// leave the whole struct zero — the tier-1 heuristics path stays
+// untouched.
+//
+// Deliberate non-symmetry with EmbedderOptions: no "real llama-server
+// HTTP" kind is exposed yet. When the release tier grows one it lands
+// here additively; unit-tier tests do not care.
+type ChunkerOptions struct {
+	// Kind selects the backend. Zero value is LLMFake — the only
+	// backend the unit tier knows.
+	Kind LLMKind
+
+	// FakeOptions are forwarded to llmfake.New. Callers pass
+	// WithBoundaryVerdicts / WithSummaryFunc / WithMalformedResponse
+	// here to shape the canned responses. The zero-value (no
+	// options) is the happy-path all-split-decider + prompt-derived
+	// summary.
+	//
+	// Kept as a slice of the fake's Option type (not a testkit-side
+	// wrapper) so a new fake option is usable from tests the day it
+	// lands, no testkit churn.
+	FakeOptions []llmfake.Option
 }
 
 // Handle is what Load returns: an open store, the core sink that fed
@@ -191,6 +242,20 @@ type Handle struct {
 	// pre-return drain. Zero-valued when Options.Drain is nil or
 	// DrainMode is DrainNone.
 	DrainStats worker.Stats
+
+	// LLMClient is the fake llm.Client the harness built when
+	// Options.Chunker was set; nil otherwise. Exposed so tests can
+	// inspect Recorded() calls and toggle failure-injection between
+	// sub-cases without re-loading the harness. This is the SAME
+	// instance backing Resolver, so a test can force an error on
+	// LLMClient and see DrainChunkQueue observe it.
+	LLMClient *llmfake.Client
+
+	// Resolver is the worker.Resolver the harness built when
+	// Options.Chunker was set; nil otherwise. DrainChunkQueue picks
+	// this up automatically so ordinary callers pass no extra
+	// argument.
+	Resolver worker.Resolver
 
 	closeOnce sync.Once
 	closeErr  error
@@ -315,6 +380,17 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		}
 	}
 
+	var (
+		llmClient *llmfake.Client
+		resolver  worker.Resolver
+	)
+	if opt.Chunker != nil {
+		llmClient, resolver, err = buildChunkerSeam(opt.Chunker)
+		if err != nil {
+			tb.Fatalf("testkit.Load: build chunker seam: %v", err)
+		}
+	}
+
 	return &Handle{
 		Store:      s,
 		Sink:       sink,
@@ -323,6 +399,25 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		Embedder:   emb,
 		Worker:     wrk,
 		DrainStats: stats,
+		LLMClient:  llmClient,
+		Resolver:   resolver,
+	}
+}
+
+// buildChunkerSeam maps ChunkerOptions to a concrete llm.Client + the
+// LLMBoundaryResolver that wraps it. Kept next to buildEmbedder so
+// the harness's backend selection lives in one region of the file.
+func buildChunkerSeam(opts *ChunkerOptions) (*llmfake.Client, worker.Resolver, error) {
+	switch opts.Kind {
+	case LLMFake:
+		c := llmfake.New(opts.FakeOptions...)
+		r, err := worker.NewLLMBoundaryResolver(c)
+		if err != nil {
+			return nil, nil, fmt.Errorf("LLMBoundaryResolver: %w", err)
+		}
+		return c, r, nil
+	default:
+		return nil, nil, fmt.Errorf("unknown LLMKind %d", opts.Kind)
 	}
 }
 
