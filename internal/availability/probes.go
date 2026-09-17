@@ -68,6 +68,34 @@ type TailSignals interface {
 	GapRepairComplete() bool
 }
 
+// TailControl is the narrow control-plane interface the E15 upgrade
+// wiring uses to pause / release the ingest tail across an upgrade
+// window (E15 Task 3 D5). The concrete *slack.Tail satisfies this
+// shape via its existing Disconnect / Reconnect methods; testkit's
+// FakeTail satisfies it too, with observable counters so an
+// acceptance test can prove the wiring actually invoked Disconnect
+// (rather than merely gated Emit).
+//
+// # Semantics
+//
+//   - Disconnect: pause the supervisor before the next connect
+//     attempt. Idempotent — a second call while already paused is a
+//     no-op. Must not block.
+//   - Reconnect: release a Disconnect. Idempotent — a call while not
+//     paused is a no-op. Must not block.
+//
+// # Nil discipline
+//
+// Wiring code that MAY hold a nil TailControl (e.g. a deployment with
+// no Slack credentials configured) is expected to check for nil at the
+// call site — this file does not provide a no-op default so a bug that
+// drops the control seam surfaces as a nil-panic in test, not a silent
+// no-op in production.
+type TailControl interface {
+	Disconnect()
+	Reconnect()
+}
+
 // Probes bundles the five signal sources with the per-probe timeout.
 // The zero value is not usable (no DB, no sidecars); the caller
 // constructs it explicitly and passes it to the aggregator's Status

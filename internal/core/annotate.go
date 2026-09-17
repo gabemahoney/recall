@@ -182,6 +182,29 @@ func (e *ItemNotFoundByExternalIDError) Unwrap() error { return ErrItemNotFound 
 // (unknown Kind, missing fields for the declared Kind).
 var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 
+// AnnotateOption tunes one Annotate invocation. Variadic-option shape
+// so pre-E15 callers (test entry points, in-process invocations) keep
+// the two-argument call site while surface bindings (CLI, REST, MCP)
+// thread the SR-8 ingest-refusal gate through WithIngestAvailability.
+type AnnotateOption func(*annotateConfig)
+
+type annotateConfig struct {
+	// ingest, when non-nil, is the SR-8 ingest-refusal gate consulted
+	// BEFORE any store touch. See core/status.go for the shape and the
+	// IngestRefusalError contract. A nil checker is a no-op so unit
+	// tests that dial Annotate directly stay green.
+	ingest IngestChecker
+}
+
+// WithIngestAvailability installs the SR-8 ingest-refusal gate on an
+// Annotate invocation (E15 D4). When set, Annotate consults the
+// checker BEFORE zero-payload / validation / store touch and, when
+// the checker returns refuse=true, returns *IngestRefusalError with
+// the verbatim reason string. Unset preserves the pre-gate behaviour.
+func WithIngestAvailability(c IngestChecker) AnnotateOption {
+	return func(cfg *annotateConfig) { cfg.ingest = c }
+}
+
 // Annotate attaches the requested tags and entries to the referenced
 // item and returns a summary of what landed vs. what was an idempotent
 // no-op. The write is one transaction (see Store.AttachAnnotations)
@@ -192,7 +215,24 @@ var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 // Validation errors do not touch the store: on the first invalid input
 // nothing is written and the operation returns a typed error naming
 // which input failed.
-func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest) (AnnotateResult, error) {
+//
+// When WithIngestAvailability is set (surface bindings always set it),
+// the SR-8 ingest-refusal gate runs BEFORE zero-payload rejection so a
+// caller that hits the gate sees the SAME reason string every other
+// ingest entry point returns — most importantly, the byte-identical
+// "upgrade in progress" text the query gate produces when an upgrade is
+// in flight (E15 D4 gate reuse).
+func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...AnnotateOption) (AnnotateResult, error) {
+	var cfg annotateConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+	// SR-8 ingest-refusal gate (E15 D4). Runs FIRST so a caller hitting
+	// the gate never sees a downstream validation error mask the real
+	// reason — an upgrade-in-progress refusal must land verbatim.
+	if err := checkIngestGate(ctx, cfg.ingest); err != nil {
+		return AnnotateResult{}, err
+	}
 	// 1) Zero-payload rejection — the ticket names this explicitly so
 	//    a caller who forgot both flags gets an unambiguous message.
 	if len(req.Tags) == 0 && len(req.Entries) == 0 {
@@ -271,14 +311,16 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest) (Annotat
 
 // AnnotateStateDir opens the store for stateDir, runs Annotate, and
 // closes. Symmetric with QueryStateDir so cmd/recall never imports
-// internal/store directly (SR-7.1).
-func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest) (AnnotateResult, error) {
+// internal/store directly (SR-7.1). The variadic opts thread through
+// verbatim — the CLI passes WithIngestAvailability to inherit the
+// SR-8 gate in a standalone `recall annotate` process.
+func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, opts ...AnnotateOption) (AnnotateResult, error) {
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
 	defer func() { _ = s.Close() }()
-	return Annotate(ctx, s, req)
+	return Annotate(ctx, s, req, opts...)
 }
 
 // notFoundForRef maps a store-level ErrNotFound (raised from inside

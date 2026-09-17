@@ -36,6 +36,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/serve"
 )
 
 // newAnnotateCmd registers the `annotate` subcommand.
@@ -90,8 +91,37 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Entries: entries,
 			}
 
-			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req)
+			// SR-8 ingest-refusal gate (E15 D4): every process that
+			// runs an annotate must consult the SR-8 provider BEFORE
+			// touching the store so a down ingest path — most
+			// importantly "upgrade in progress" — refuses the write
+			// with the SAME reason string every other surface returns.
+			// In a one-shot CLI the provider is built from the store
+			// handle + sidecar health seams; tail signals are absent
+			// by design (see serve.OpenOneshotAvailability's file
+			// header). The provider's underlying store handle is
+			// separate from the one AnnotateStateDir opens — SQLite
+			// WAL journal mode makes concurrent reads safe.
+			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
 			if err != nil {
+				return err
+			}
+			defer func() { _ = av.Close() }()
+
+			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req,
+				core.WithIngestAvailability(av.Provider),
+			)
+			if err != nil {
+				// SR-8 ingest-refusal: surface the BARE reason string
+				// so CLI stderr carries the reason CONSTANT verbatim
+				// (cobra prefixes "Error: "). Same identity property
+				// the query CLI upholds — REST wraps it in
+				// {"error":"<reason>"}, MCP returns it bare; all three
+				// read the same constant.
+				var refusal *core.IngestRefusalError
+				if errors.As(err, &refusal) {
+					return errors.New(refusal.Reason)
+				}
 				return reshapeAnnotateError(err)
 			}
 

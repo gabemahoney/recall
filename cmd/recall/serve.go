@@ -244,6 +244,46 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// E15 Task 3 (t3.o7w.zn.yg.e1) concurrent-host restructure.
+			//
+			// The pre-Task-3 shape ran upgrade.Run() synchronously
+			// BEFORE host.Run, so REST/MCP were not responsive during
+			// the upgrade window. SR-4.2 + this task's acceptance
+			// criteria require the OPPOSITE: the surfaces MUST be up
+			// during the window so a caller (operator, dashboard, MCP
+			// client) receives the SR-8 status (live done/total) and
+			// the byte-identical "upgrade in progress" refusal on
+			// every query / annotate hit.
+			//
+			// New shape:
+			//
+			//   1. Route + validate (log lines, ensure embedder is
+			//      available for upgrade paths).
+			//   2. Prepare Slack tail construction WITH startPaused =
+			//      isUpgradePath, so E13's Tail.Disconnect() fires
+			//      before Tail.Run enters the connect loop (D5 "stop
+			//      the tail after durable state"). EnterUpgradeMode is
+			//      the durable-state write; it happens INSIDE the
+			//      upgrade goroutine launched below, but the tail is
+			//      constructed paused before that goroutine starts so
+			//      it never dials Slack during the window.
+			//   3. Build availability probes, bind rt.Availability +
+			//      rt.SetSinkAvailability. This yields byte-identical
+			//      refusal reasons on all three surfaces (SR-4.2 D4)
+			//      including on the durable canonical record (live
+			//      done/total via UpgradeStateReader on every Status()).
+			//   4. Launch host.Run in a goroutine (REST + MCP up).
+			//   5. If upgrade path: launch upgrade.Run in a goroutine.
+			//      On success, call tail.Reconnect() so E13's
+			//      OnConnect gap-repair pass fires (D5 "restart tail
+			//      only after flip+deletion"). On failure, do NOT
+			//      Reconnect and drive teardown with the causal error.
+			//      Aborted upgrade → durable in-progress row persists
+			//      → next boot routes KindResumeUpgrade and inherits
+			//      the same tail-paused-until-completion invariant.
+			isUpgradePath := decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade
+			var upgradeDeps upgrade.EngineDeps
+			var upgradeParams upgrade.Params
 			switch decision.Kind {
 			case startup.KindNormalStartup:
 				fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
@@ -263,21 +303,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
 					decision.ConfigModelID)
 			case startup.KindUpgrade, startup.KindResumeUpgrade:
-				// Upgrade / resume-upgrade routing (E15 Epic Task 2):
-				// the durable upgrade-state row is written by the
-				// engine's EnterUpgradeMode (fresh entry) or preserved
-				// (resume). The engine drives Embed under the new
-				// model, publishes progress per D1-bounded batch, then
-				// atomically flips the active model ID and deletes the
-				// superseded vectors. A TEI failure at any point
-				// surfaces as a *upgrade.HaltError which we translate
-				// into a non-zero exit — SR-4.2 never-wedge posture.
-				//
-				// The embedder used is rt.Embedder — resolved by
-				// OpenRuntime against the same env-var tier the config
-				// probe used. Config already probed successfully
-				// (mcResult); rt.Embedder is bound to the incoming
-				// (config-declared) model.
+				// Validate: rt.Embedder must be bound to the incoming
+				// (config-declared) model since the engine calls
+				// through it under the new model ID. Config already
+				// probed successfully (mcResult); a nil Embedder here
+				// is a wiring gap, not an operator-recoverable state.
 				if rt.Embedder == nil {
 					return fmt.Errorf("recall serve: upgrade required but no embedder resolved (config=%q, active=%q) — cannot proceed",
 						decision.ConfigModelID, decision.PriorActiveModelID)
@@ -289,10 +319,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 						decision.PriorActiveModelID, decision.ConfigModelID)
 				} else {
 					fmt.Fprintf(stderr,
-						"recall serve: startup routing: upgrade required (old=%q, new=%q); running upgrade engine\n",
+						"recall serve: startup routing: upgrade required (old=%q, new=%q); will run upgrade engine concurrently with host\n",
 						decision.PriorActiveModelID, decision.ConfigModelID)
 				}
-				engineDeps := upgrade.EngineDeps{
+				upgradeDeps = upgrade.EngineDeps{
 					DB:          rt.Store.DB(),
 					Store:       rt.Store,
 					Embedder:    rt.Embedder,
@@ -300,34 +330,27 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					StateWriter: availability.NewUpgradeStateWriter(rt.Store.DB()),
 					Log:         stderr,
 				}
-				engineParams := upgrade.Params{
+				upgradeParams = upgrade.Params{
 					OldModelID: decision.PriorActiveModelID,
 					NewModelID: decision.ConfigModelID,
 				}
-				if err := upgrade.Run(runCtx, engineDeps, engineParams); err != nil {
-					// Classify: a HaltError is the SR-4.2 never-wedge
-					// exit path (TEI failure post-probe) — return
-					// non-zero rather than idling NotOperational.
-					// Every other error surfaces verbatim.
-					if upgrade.IsHalt(err) {
-						fmt.Fprintf(stderr, "recall serve: upgrade halted: %v\n", err)
-					}
-					return err
-				}
-				fmt.Fprintln(stderr, "recall serve: upgrade complete; proceeding to steady state")
 			default:
 				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 			}
 
-			// Cold-start Slack backfill (t3.o7w.ve.cf.2m). The
-			// zero-source-items check lives on Runtime so this
-			// file stays free of internal/store imports; we hand
-			// it the closure that builds and runs the coordinator.
-			// A wiring failure downgrades the pass but does NOT
-			// stop the serve — a broken slackdump binary must
-			// never keep the query surfaces offline.
-			if err := rt.MaybeColdStartBackfill(runCtx, slack.Source, buildSlackBackfill(stateDir, stderr)); err != nil {
-				fmt.Fprintf(stderr, "recall serve: slack cold-start backfill skipped: %v\n", err)
+			// Cold-start Slack backfill (t3.o7w.ve.cf.2m) — skipped
+			// during upgrade windows: cold-start only fires when the
+			// store holds zero source=slack items, which by definition
+			// is not the case for KindUpgrade/KindResumeUpgrade (both
+			// require a pre-existing corpus to re-embed). The
+			// MaybeColdStartBackfill probe short-circuits internally,
+			// but skipping the call entirely during upgrade paths
+			// makes the D5 tail-window boundary crisp — no ingest
+			// side-effects run during the window.
+			if !isUpgradePath {
+				if err := rt.MaybeColdStartBackfill(runCtx, slack.Source, buildSlackBackfill(stateDir, stderr)); err != nil {
+					fmt.Fprintf(stderr, "recall serve: slack cold-start backfill skipped: %v\n", err)
+				}
 			}
 
 			// Slack Socket Mode tail (E13 t3.o7w.jy.qa.4a). Wiring
@@ -340,7 +363,16 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// tail is almost always an operator mistake and silently
 			// dropping it would hide the misconfiguration until the
 			// next Slack message went missing.
-			tailStopped, tailFatal, tailHealth, err := startSlackTail(runCtx, rt, stateDir, stderr)
+			//
+			// E15 Task 3 D5: when the process boots into an upgrade
+			// window (KindUpgrade/KindResumeUpgrade), the tail is
+			// constructed with startPaused=true so slack.Tail.Disconnect()
+			// fires BEFORE the supervisor's connect loop begins. The
+			// tail never dials Slack until the upgrade goroutine below
+			// completes and calls tail.Reconnect() — E13's OnConnect
+			// then triggers gap-repair, which catches Slack up on
+			// anything posted during the window.
+			tail, tailStopped, tailFatal, tailHealth, err := startSlackTail(runCtx, rt, stateDir, stderr, isUpgradePath)
 			if err != nil {
 				return err
 			}
@@ -363,6 +395,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// inherits the pre-dispatch refusal gate.
 			rt.Availability = availProbes
 
+			// SR-8 ingest-refusal gate wiring (E15 D4): late-bind the
+			// SAME provider onto the runtime's canonical ingest sink
+			// so the tail dispatcher's Emit path (and cold-start
+			// backfill / gap repair, which pull the same cached sink)
+			// refuses ingest events during the upgrade window with
+			// the SAME reason string every query mode returns. The
+			// tail is stopped for the duration of the window by the
+			// D5 ordering below; this gate is the belt-and-braces
+			// backstop for any Emit that races the durable state.
+			rt.SetSinkAvailability(availProbes)
+
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				rest.New(restPort, buildRESTDeps(rt, availProbes)),
@@ -374,44 +417,111 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				runDone <- host.Run(runCtx)
 			}()
 
-			// tailErr, when non-nil, is the terminal error the Slack
-			// tail returned (Slack rejected the app-level token, per
-			// slack.TerminalAuthError). It is captured here so a Phase
-			// 2 exit through the runDone / timer / second-signal paths
-			// still surfaces the tail's original cause to the operator
-			// instead of a bland "context canceled" — the tail cancels
-			// runCtx to trigger the shutdown but its error is the real
-			// reason for exit (kv AC2).
-			var tailErr error
+			// Upgrade engine goroutine (E15 Task 3 concurrent path).
+			// Only launched for KindUpgrade / KindResumeUpgrade; a nil
+			// channel in the Phase-1 select below is dead-branch for
+			// non-upgrade paths so we never spuriously observe
+			// upgradeDone. The engine's first stage EnterUpgradeMode
+			// installs (fresh) or preserves (resume) the durable
+			// upgrade-state row BEFORE any re-embed batch runs, which
+			// is exactly the D5 "durable state written first" ordering
+			// — the tail was already Disconnected at construction time
+			// above, so the "then stop the tail" side of D5 is
+			// satisfied by the time this goroutine begins its work.
+			var upgradeDone chan error
+			if isUpgradePath {
+				upgradeDone = make(chan error, 1)
+				go func() {
+					upgradeDone <- upgrade.Run(runCtx, upgradeDeps, upgradeParams)
+				}()
+			}
 
-			// Phase 1: wait for the first signal or an early host
-			// exit (startup failure or steady-state surface error) or
-			// a terminal Slack-tail error (invalid_auth → operator
-			// must see which credential was rejected).
-			select {
-			case err := <-runDone:
-				// Host returned on its own — surface the error (if
-				// any) after tearing down the runtime. Close is
-				// idempotent so the deferred close above is a no-op.
-				if closeErr := rt.Close(); closeErr != nil && err == nil {
-					err = closeErr
+			// tailErr / upgradeErr capture terminal errors from the
+			// two long-running subsystems so a Phase 2 exit through
+			// the runDone / timer / second-signal paths still surfaces
+			// the causal error rather than a bland "context canceled":
+			//
+			//   - tailErr: Slack tail rejected the app-level token
+			//     (slack.TerminalAuthError). Same handling as pre-Task-3.
+			//   - upgradeErr: upgrade engine returned a HaltError (SR-4.2
+			//     never-wedge exit — TEI failure post-probe) or any
+			//     other failure. The durable in-progress row persists
+			//     so the next boot resumes via KindResumeUpgrade.
+			var tailErr error
+			var upgradeErr error
+
+			// Phase 1: wait for the first signal, an early host exit
+			// (startup failure or steady-state surface error), a
+			// terminal Slack-tail error, or (upgrade path only) the
+			// upgrade engine returning. Upgrade success is a state
+			// TRANSITION not a shutdown — we release the tail via
+			// Reconnect and re-enter the select to keep serving.
+			// Upgrade failure is a shutdown trigger analogous to
+			// tailFatal.
+			for {
+				select {
+				case err := <-runDone:
+					// Host returned on its own — surface the error (if
+					// any) after tearing down the runtime. Close is
+					// idempotent so the deferred close above is a no-op.
+					if closeErr := rt.Close(); closeErr != nil && err == nil {
+						err = closeErr
+					}
+					if err != nil && !errors.Is(err, context.Canceled) {
+						return err
+					}
+					return nil
+				case err := <-tailFatal:
+					// Slack tail rejected: drive the same graceful
+					// shutdown path as SIGTERM (cancel runCtx, drain
+					// host in Phase 2), then return the tail error so
+					// the process exits non-zero with the credential
+					// named in the error message.
+					fmt.Fprintf(stderr, "recall serve: slack tail terminal error: %v; shutting down\n", err)
+					tailErr = err
+					cancelRun()
+				case err := <-upgradeDone:
+					// Upgrade engine goroutine returned.
+					upgradeDone = nil // dead-branch subsequent iterations
+					if err == nil {
+						// Success: the flip has committed and the
+						// superseded-model vectors have been deleted.
+						// D5 "restart tail only after flip commits +
+						// deletion completes" — release the paused
+						// supervisor here; E13's OnConnect will fire
+						// the gap-repair pass on the first successful
+						// Socket Mode connect, catching Slack up on
+						// anything posted during the window.
+						fmt.Fprintln(stderr, "recall serve: upgrade complete; releasing Slack tail")
+						if tail != nil {
+							tail.Reconnect()
+						}
+						continue
+					}
+					// Upgrade failure: log, capture as the exit cause,
+					// drive graceful shutdown. HaltError gets the
+					// SR-4.2 never-wedge log line; every other error
+					// surfaces verbatim through Phase 2. The tail stays
+					// paused (we never call Reconnect on the failure
+					// branch) so an operator-visible re-boot into
+					// KindResumeUpgrade inherits the same
+					// tail-disconnected posture — D5's "aborted upgrade
+					// leaves the tail stopped across the next startup"
+					// invariant is upheld structurally: the durable
+					// in-progress row survives, DecideStartup on the
+					// next boot routes back into this same code path.
+					if upgrade.IsHalt(err) {
+						fmt.Fprintf(stderr, "recall serve: upgrade halted: %v\n", err)
+					} else {
+						fmt.Fprintf(stderr, "recall serve: upgrade failed: %v; shutting down\n", err)
+					}
+					upgradeErr = err
+					cancelRun()
+				case <-sigCh:
+					fmt.Fprintln(stderr, "recall serve: shutdown signal received; draining...")
+					cancelRun()
 				}
-				if err != nil && !errors.Is(err, context.Canceled) {
-					return err
-				}
-				return nil
-			case err := <-tailFatal:
-				// Slack tail rejected: drive the same graceful
-				// shutdown path as SIGTERM (cancel runCtx, drain
-				// host in Phase 2), then return the tail error so
-				// the process exits non-zero with the credential
-				// named in the error message.
-				fmt.Fprintf(stderr, "recall serve: slack tail terminal error: %v; shutting down\n", err)
-				tailErr = err
-				cancelRun()
-			case <-sigCh:
-				fmt.Fprintln(stderr, "recall serve: shutdown signal received; draining...")
-				cancelRun()
+				break
 			}
 
 			// Phase 2: graceful drain, bounded. A second signal or
@@ -427,8 +537,16 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				if closeErr := rt.Close(); closeErr != nil && err == nil {
 					err = closeErr
 				}
-				// A tail-terminal error trumps a benign ctx-cancel
-				// return from the host — the tail is the cause.
+				// Causality precedence for Phase 2 exit: an upgrade
+				// failure or tail-terminal error is the real reason
+				// the host is unwinding; a benign ctx-cancel return
+				// from the host itself masks that. Upgrade wins over
+				// tail (upgrade failure cancels runCtx which then
+				// cancels the tail on the way out), but both trump
+				// the host's return value.
+				if upgradeErr != nil {
+					return upgradeErr
+				}
 				if tailErr != nil {
 					return tailErr
 				}
@@ -438,12 +556,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return nil
 			case <-sigCh:
 				_ = rt.Close()
+				if upgradeErr != nil {
+					return upgradeErr
+				}
 				if tailErr != nil {
 					return tailErr
 				}
 				return errors.New("second signal received; forcing exit")
 			case <-timer.C:
 				_ = rt.Close()
+				if upgradeErr != nil {
+					return upgradeErr
+				}
 				if tailErr != nil {
 					return tailErr
 				}
@@ -496,9 +620,20 @@ func buildQueryClosure(rt *serve.Runtime) func(ctx context.Context, req core.Pag
 // core.Annotate closure both binding surfaces reuse. Same rationale
 // as buildQueryClosure: keeping construction here means the surface
 // packages don't need to import internal/store.
+//
+// The SR-8 ingest-refusal gate (E15 D4) is threaded through
+// core.WithIngestAvailability whenever the Runtime has an availability
+// provider bound — so both REST /v1/annotate and MCP recall_annotate
+// refuse with the SAME reason string the query gate returns during an
+// upgrade window (byte-identical "upgrade in progress" text). A nil
+// provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-		return core.Annotate(ctx, rt.Store, req)
+		var opts []core.AnnotateOption
+		if rt.Availability != nil {
+			opts = append(opts, core.WithIngestAvailability(rt.Availability))
+		}
+		return core.Annotate(ctx, rt.Store, req, opts...)
 	}
 }
 
@@ -657,14 +792,14 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 // conversations.info resolver, and a lazily-initialised permalinker
 // backed by auth.test. Tail.Run closes the events channel on return so
 // the dispatch consumer goroutine exits cleanly on shutdown.
-func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer) (chan struct{}, <-chan error, availability.TailSignals, error) {
+func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer, startPaused bool) (*slack.Tail, chan struct{}, <-chan error, availability.TailSignals, error) {
 	cfg := slack.LoadTokenConfigFromEnv()
 	if !cfg.Configured() {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	client, err := slack.NewClient(cfg, slack.Options{})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 	// Tail is constructed with a deferred OnConnect that fires the
 	// gap repairer's OnConnect once the repairer is wired below. A
@@ -682,7 +817,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		},
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
 	// Permalinker: probe auth.test once at startup for the workspace
@@ -719,7 +854,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:   stderr,
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
 	// Gap repair (E13 t3.o7w.jy.it.8x): on every (re)connect, catch
@@ -745,26 +880,26 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 	}
 	runner, err := backfill.NewExecRunner(execCfg)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
 	}
 	marks, err := backfill.LoadMarks(runner.StagingRoot())
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
 	}
 	lister, err := backfill.NewExecChannelLister(execCfg)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
 	}
 	storedItems := rt.NewSlackStoredItemsLister()
 	if storedItems == nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
 	}
 	fetcher, err := slack.NewGapFetcher(slack.GapFetcherConfig{
 		API:     client.API(),
 		LogSink: stderr,
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
 	}
 	reconciler, err := slack.NewReconciler(slack.ReconcilerConfig{
 		Dispatcher: dispatcher,
@@ -776,7 +911,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:   stderr,
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
 	}
 	repairer, err := slack.NewGapRepairer(slack.GapRepairerConfig{
 		Fetcher:    fetcher,
@@ -787,7 +922,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:    stderr,
 	})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
 	}
 	repairerOnConnect = repairer.OnConnect
 
@@ -807,6 +942,21 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 	// Phase 1. Buffer of 1 is sufficient: the tail sends at most one
 	// fatal per Run.
 	fatal := make(chan error, 1)
+	// E15 Task 3 D5 tail-window control (t3.o7w.zn.yg.e1): when the
+	// caller starts under an upgrade window, call Disconnect BEFORE
+	// launching Tail.Run so the supervisor's first iteration observes
+	// the paused state (see slack.Tail.awaitResumeIfPaused) and blocks
+	// on resumeCh without ever dialing Slack Socket Mode. E13's tail
+	// exposes IsPaused so tests / the availability aggregator can
+	// distinguish paused-during-upgrade from transient reconnect. A
+	// matching Reconnect from the caller after the flip + deletion
+	// completes releases the supervisor into its normal connect loop
+	// and E13's OnConnect fires the gap repairer (see repairerOnConnect
+	// above), which catches Slack up on anything posted during the
+	// window.
+	if startPaused {
+		tail.Disconnect()
+	}
 	// Dispatch consumer: GapRepairer.Run owns event routing so it can
 	// buffer live events during a repair pass (D4). Wiring is fail-fast
 	// (returned above) so `repairer` is always non-nil here — no
@@ -831,8 +981,12 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		default:
 		}
 	}()
-	fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started")
-	return done, fatal, health, nil
+	if startPaused {
+		fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started (paused for upgrade window)")
+	} else {
+		fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started")
+	}
+	return tail, done, fatal, health, nil
 }
 
 // resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and

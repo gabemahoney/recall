@@ -163,8 +163,14 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 
 	// -----------------------------------------------------------------
 	// Phase 2: restart → resume → complete. No pause, no slow.
-	// StartServe now works because the resume run will actually
-	// finish and open Host.Run within the readiness budget.
+	//
+	// E15 Task 3 concurrent-host restructure: StartServe now returns
+	// as soon as REST/MCP surfaces are ready, which may be BEFORE the
+	// upgrade goroutine finishes the flip + deletion pass. The old
+	// "StartServe return = engine done" invariant is gone by design
+	// (SR-4.2 requires host up DURING the window). A waitForUpgradeAbsent
+	// call below the StartServe barrier keeps the final-state
+	// assertions deterministic.
 	// -----------------------------------------------------------------
 	h, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:         dir,
@@ -179,6 +185,18 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartServe (phase 2 resume): %v", err)
 	}
+
+	// Barrier: wait for the resume run's upgrade to complete before
+	// asserting on terminal durable state / model flip / row counts.
+	//
+	// upgrade_state.InProgress goes to false when the flip transaction
+	// commits, but DeleteSupersededVectors runs AFTER the flip (a
+	// deferred idempotent pass — see internal/upgrade/engine.go stage
+	// 5's comment). Polling ONLY on InProgress can race the deletion
+	// under the concurrent-host restructure. Wait for both signals:
+	// the durable row absent AND zero rows tagged with the old model.
+	waitForUpgradeAbsent(t, h)
+	waitForOldModelRowsGone(t, h, oldModel)
 
 	// -----------------------------------------------------------------
 	// Assertions
@@ -366,5 +384,33 @@ func waitForDurableDone(
 		if row.InProgress && row.Done >= wantDone && row.Total == wantTotal {
 			return
 		}
+	}
+}
+
+// waitForOldModelRowsGone polls the embeddings vec0 table until zero
+// rows remain tagged with oldModel. Bridges the window between the
+// flip transaction (which clears upgrade_state.InProgress) and the
+// deferred DeleteSupersededVectors pass that removes the actual
+// row_key-tagged vectors. The concurrent-host restructure exposes
+// this window to acceptance tests — pre-restructure the whole engine
+// ran synchronously before serve readiness, so the deletion had
+// already landed by the time a test could observe DB state.
+//
+// Uses the same deadline / poll cadence as waitForUpgradeAbsent so a
+// stuck deletion surfaces with the same shape of diagnostic.
+func waitForOldModelRowsGone(t *testing.T, h *testkit.ServeHarness, oldModel string) {
+	t.Helper()
+	deadline := time.Now().Add(reembedUpgradeReadinessTimeout)
+	s := testkit.OpenStateForInspection(t, h.StateDir)
+	for {
+		counts := testkit.CountEmbeddingsByModel(t, s.DB())
+		if counts[oldModel] == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("old-model %q rows still present after %s (counts=%v)\n--- subprocess output ---\n%s",
+				oldModel, reembedUpgradeReadinessTimeout, counts, h.Output.String())
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

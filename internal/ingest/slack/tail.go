@@ -49,7 +49,15 @@ import (
 	"time"
 
 	"github.com/slack-go/slack/socketmode"
+
+	"github.com/gabemahoney/recall/internal/availability"
 )
+
+// Compile-time assertion: *Tail satisfies availability.TailControl
+// (the E15 D5 pause/release seam) via its existing Disconnect /
+// Reconnect methods. Method-set drift on either side breaks the build
+// here rather than at a distant serve wiring call site.
+var _ availability.TailControl = (*Tail)(nil)
 
 // DefaultInitialBackoff is the first sleep between a failed connect
 // attempt and the next retry. Small enough that a transient network

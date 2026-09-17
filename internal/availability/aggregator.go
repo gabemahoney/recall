@@ -95,6 +95,42 @@ func QueryRefusalReason(s Status) (reason string, refuse bool) {
 	return "", false
 }
 
+// IngestRefusalReason is the ingest-side sibling of QueryRefusalReason
+// (E15 D4). Runs on the SAME shared Status the query gate reads and
+// returns the SAME reason string every other surface renders when the
+// window is open.
+//
+// # Scope of the ingest refusal
+//
+// The SR-8 aggregator marks the ingest path not-operational whenever
+// ANY of {upgrade, DB, embedder, chunker, tail} signals down (embedder
+// and DB gate the query path too; chunker and tail are ingest-only).
+// The ingest REFUSAL gate is narrower: it fires when a write against
+// the store would be unsafe or semantically wrong, not merely when
+// downstream ingest workers can't drain. Concretely:
+//
+//   - Upgrade in progress → refuse. This is the E15 D4 target: an
+//     annotate or a tail-dispatch write during the window could race
+//     the atomic model flip and land on stale rows. The reason string
+//     is the byte-identical FormatUpgradeReason output the query gate
+//     surfaces.
+//   - Otherwise → allow. A chunker-down or tail-down state is a
+//     drain-side degradation (SR-8 still reports it via Status), but
+//     annotate touches neither seam and Emit can safely enqueue items
+//     whose downstream chunking / embedding will happen once the
+//     dependency recovers. Refusing here would regress the existing
+//     annotate-during-degradation contract.
+//
+// DB-unavailable is not gated here — the store call itself will fail
+// with the driver's error, which surfaces to the operator with more
+// specificity than the aggregator's synthetic reason.
+func IngestRefusalReason(s Status) (reason string, refuse bool) {
+	if s.Upgrade != nil && s.Upgrade.InProgress {
+		return s.Ingest.Reason, true
+	}
+	return "", false
+}
+
 // Provider is the narrow interface every binding — CLI, REST, MCP,
 // and the core query-refusal gate — depends on. Probes satisfies it
 // via Status; tests can substitute a canned status without touching
@@ -109,6 +145,15 @@ type Provider interface {
 // the refusal decision and reason string.
 type QueryGate interface {
 	QueryRefusalReason(ctx context.Context) (reason string, refuse bool)
+}
+
+// IngestGate is the ingest-side sibling of QueryGate (E15 D4). Ingest
+// entry points depend on this narrow shape rather than the full Status
+// so core stays free of the availability struct while inheriting the
+// SAME shared aggregation the query gate reads. Probes satisfies it
+// through Probes.IngestRefusalReason below.
+type IngestGate interface {
+	IngestRefusalReason(ctx context.Context) (reason string, refuse bool)
 }
 
 // Status fans the five probes out concurrently under a shared context,
@@ -145,4 +190,13 @@ func (p Probes) Status(ctx context.Context) Status {
 // core gate consumes.
 func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 	return QueryRefusalReason(p.Status(ctx))
+}
+
+// IngestRefusalReason is Probes' IngestGate implementation. Runs the
+// same fan-out as QueryRefusalReason and projects to the ingest path
+// (E15 D4 — SAME shared aggregation, different projection). Bindings
+// pass Probes to BOTH the query and ingest gates so the two decisions
+// come from a single Status snapshot per call.
+func (p Probes) IngestRefusalReason(ctx context.Context) (string, bool) {
+	return IngestRefusalReason(p.Status(ctx))
 }

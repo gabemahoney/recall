@@ -1,0 +1,282 @@
+package acceptance
+
+// E15 Task-3 subtask t3.o7w.zn.yg.x5 — acceptance: live progress
+// parity across surfaces (SR-4.2 D5 cross-surface parity).
+//
+// # Contract under test
+//
+// During a running upgrade, at any two instants T1 < T2 in the
+// window, CLI (`recall status --json`), REST (GET /v1/status), and
+// MCP (recall_status) MUST answer with field-identical
+// availability.Status structs. Concretely:
+//
+//   - Query.State, Query.Reason, Ingest.State, Ingest.Reason,
+//     Upgrade.InProgress, Upgrade.Done, Upgrade.Total agree across
+//     all three surfaces at each instant;
+//   - Upgrade.Done at T2 > Upgrade.Done at T1 (progress observably
+//     advances between the two instants);
+//   - Query.Reason and Ingest.Reason carry the upgrade wording via
+//     FormatUpgradeReason(Upgrade block) — same string every
+//     surface renders;
+//   - Status latency is bounded by context deadlines only — no
+//     sleeps in the polling loop; the test proves responsiveness by
+//     completing the whole cross-surface fan-out inside an explicit
+//     deadline at each instant.
+//
+// # SlowEmbed pacing
+//
+// RECALL_FAKE_SLOW_MS=200ms per Embed call slows the re-embed loop
+// enough that the durable Done counter advances observably between
+// the T1 and T2 fan-outs. A corpus of 10 items + 1 chunk = 11
+// entries under D1's 32-cap yields one batch (Done increments per
+// batch commit — 0 → 11), so we cannot observe two intermediate
+// Done values inside one batch. To force two intermediate commits
+// we use 40 items + 1 chunk = 41 entries (two batches → intermediate
+// Done=32 commit followed by Done=41 at the batch boundary before
+// the flip). That guarantees the two-instant progress-advance
+// property is exercisable.
+//
+// # No sleeps
+//
+// The test's "wait for progress to advance" step is a bounded poll
+// on the durable row via testkit.ReadUpgradeStateRow — the poll
+// cadence is short, and the deadline surfaces a wedge rather than
+// masking it with a sleep-and-hope.
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+const (
+	// progressParityCorpusSize = 65 forces three D1 batches (default
+	// cap = 32; 65+1 chunk = 66 entries = 32+32+2). Two intermediate
+	// SetInProgress commits (32, 66) and (64, 66) between the entry
+	// SetInProgress(0, 66) and the terminal SetInProgress(66, 66) —
+	// gives the two-instant progress-advance property enough room
+	// even when the CLI subprocess's ~500ms cold-start eats one of
+	// the intermediate windows.
+	progressParityCorpusSize = 65
+
+	// progressParitySlowMs paces each Embed call (per-batch, not
+	// per-item — see internal/embed/fake/fake.go). 2000ms × 3
+	// batches ≈ 6s of embed work; the CLI subprocess + REST + MCP
+	// fan-out has ample time to land two distinct polls.
+	progressParitySlowMs = 2000
+
+	// progressParityPoll is the durable-row poll cadence.
+	progressParityPoll = 25 * time.Millisecond
+
+	// progressParityStatusDeadline bounds each cross-surface Status
+	// fan-out — the "status responsive during window" guarantee.
+	progressParityStatusDeadline = 8 * time.Second
+
+	// progressParityRunBudget bounds the whole lifecycle.
+	progressParityRunBudget = 60 * time.Second
+)
+
+// TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces pins
+// the SR-4.2 cross-surface parity contract at two instants during a
+// SlowEmbed-paced upgrade.
+func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
+	const oldModel = testkit.UpgradeFakeModelIDAlpha
+	const newModel = testkit.UpgradeFakeModelIDBeta
+	const newSeed = testkit.UpgradeFakeSeedBeta
+
+	dir := t.TempDir()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+
+	testkit.WithActiveModelInDB(t, dir, oldModel)
+	items := buildDurableProgressCorpus(progressParityCorpusSize)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, items)
+	wantTotal := seed.EmbeddingCount
+	if wantTotal != progressParityCorpusSize+1 {
+		t.Fatalf("seed shape: got EmbeddingCount=%d; want %d (items+chunk)",
+			wantTotal, progressParityCorpusSize+1)
+	}
+
+	testkit.WithConfigModel(t, dir, newModel)
+
+	llmSrv := startFakeLlamaServer(t)
+	seedHex := fmt.Sprintf("0x%016x", newSeed)
+
+	baseEnv := []string{
+		fake.EnvFakeModelID + "=" + newModel,
+		fake.EnvFakeBasisSeed + "=" + seedHex,
+		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", progressParitySlowMs),
+		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
+	}
+
+	h, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:         dir,
+		Env:              baseEnv,
+		ReadinessTimeout: progressParityRunBudget,
+	})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+
+	rootCtx, rootCancel := context.WithTimeout(context.Background(), progressParityRunBudget)
+	defer rootCancel()
+
+	insp := testkit.OpenStateForInspection(t, dir)
+
+	// -----------------------------------------------------------------
+	// Wait for the FIRST observable in-progress snapshot. The engine's
+	// SetInProgress(0, Total) at entry is what we're waiting for —
+	// once InProgress=true, T1 can fire.
+	// -----------------------------------------------------------------
+	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
+		return r.InProgress
+	}, "InProgress=true", h.Output)
+
+	// -----------------------------------------------------------------
+	// Instant T1 — first cross-surface fan-out. Poll all three
+	// surfaces under a bounded deadline.
+	// -----------------------------------------------------------------
+	statuses1, err := runStatusUnderDeadline(rootCtx, h)
+	if err != nil {
+		t.Fatalf("T1 cross-surface Status: %v\n--- subprocess output ---\n%s", err, h.Output.String())
+	}
+	// D5 cross-surface: field-identical across all three surfaces
+	// (Status runner asserts this). Grab the CLI baseline for the
+	// content checks below.
+	t1 := statuses1[testkit.StatusSurfaceCLI]
+	assertUpgradeInProgressWithReason(t, "T1", t1)
+
+	// -----------------------------------------------------------------
+	// Wait for durable Done to advance past T1's captured value. The
+	// intermediate batch commit (Done=32 at the boundary of D1's
+	// first batch) is the deterministic advance signal — SlowEmbed's
+	// per-call pacing guarantees enough headroom to observe it.
+	// -----------------------------------------------------------------
+	t1Done := t1.Upgrade.Done
+	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
+		return r.InProgress && r.Done > t1Done
+	}, fmt.Sprintf("Done>%d", t1Done), h.Output)
+
+	// -----------------------------------------------------------------
+	// Instant T2 — second cross-surface fan-out. Same responsiveness
+	// budget; the surfaces must not stall under the upgrade window.
+	// -----------------------------------------------------------------
+	statuses2, err := runStatusUnderDeadline(rootCtx, h)
+	if err != nil {
+		t.Fatalf("T2 cross-surface Status: %v\n--- subprocess output ---\n%s", err, h.Output.String())
+	}
+	t2 := statuses2[testkit.StatusSurfaceCLI]
+	assertUpgradeInProgressWithReason(t, "T2", t2)
+
+	// -----------------------------------------------------------------
+	// Progress advances between T1 and T2.
+	// -----------------------------------------------------------------
+	if t2.Upgrade.Done <= t1.Upgrade.Done {
+		t.Errorf("progress did not advance between T1 and T2: T1.Done=%d T2.Done=%d",
+			t1.Upgrade.Done, t2.Upgrade.Done)
+	}
+	if t2.Upgrade.Total != t1.Upgrade.Total {
+		t.Errorf("Total shifted between T1 and T2: T1.Total=%d T2.Total=%d (Total must be pinned at entry)",
+			t1.Upgrade.Total, t2.Upgrade.Total)
+	}
+
+	// -----------------------------------------------------------------
+	// Post-completion: wait for row absent, then confirm parity
+	// under the "no upgrade" shape — Query operational, Upgrade
+	// cleared, all three surfaces agree.
+	// -----------------------------------------------------------------
+	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
+		return !r.InProgress
+	}, "InProgress=false (post-completion)", h.Output)
+	statuses3, err := runStatusUnderDeadline(rootCtx, h)
+	if err != nil {
+		t.Fatalf("post-completion cross-surface Status: %v\n--- subprocess output ---\n%s",
+			err, h.Output.String())
+	}
+	post := statuses3[testkit.StatusSurfaceCLI]
+	if post.Upgrade != nil && post.Upgrade.InProgress {
+		t.Errorf("post-completion CLI status: Upgrade still InProgress: %+v", post.Upgrade)
+	}
+	if post.Query.State != availability.StateOperational {
+		t.Errorf("post-completion CLI status: Query.State = %q reason=%q; want operational",
+			post.Query.State, post.Query.Reason)
+	}
+}
+
+// -----------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------
+
+// waitForRow polls the durable upgrade_state row until pred returns
+// true or ctx / the budget elapses. name is used in diagnostics so a
+// timeout points at the specific predicate that never met.
+func waitForRow(t *testing.T, ctx context.Context, db *sql.DB, pred func(availability.UpgradeStateRow) bool, name string, buf *testkit.SafeBuffer) availability.UpgradeStateRow {
+	t.Helper()
+	deadline := time.Now().Add(progressParityRunBudget)
+	tick := time.NewTicker(progressParityPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waitForRow(%s): ctx cancelled\n--- subprocess output ---\n%s", name, buf.String())
+			return availability.UpgradeStateRow{}
+		case <-tick.C:
+		}
+		row := testkit.ReadUpgradeStateRow(t, db)
+		if pred(row) {
+			return row
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waitForRow(%s): predicate not met within %s (last row=%+v)\n--- subprocess output ---\n%s",
+				name, progressParityRunBudget, row, buf.String())
+			return availability.UpgradeStateRow{}
+		}
+	}
+}
+
+// runStatusUnderDeadline runs the three-surface Status fan-out under
+// progressParityStatusDeadline. A deadline hit is a hard failure —
+// SR-4.2 pins that status stays responsive during the window.
+func runStatusUnderDeadline(ctx context.Context, h *testkit.ServeHarness) (map[string]availability.Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, progressParityStatusDeadline)
+	defer cancel()
+	return testkit.Status(ctx, h)
+}
+
+// assertUpgradeInProgressWithReason pins the mid-window shape: an
+// upgrade block with InProgress=true and both path reasons carrying
+// FormatUpgradeReason(block) — the byte-identical wording the
+// aggregator emits.
+func assertUpgradeInProgressWithReason(t *testing.T, phase string, s availability.Status) {
+	t.Helper()
+	if s.Upgrade == nil || !s.Upgrade.InProgress {
+		t.Fatalf("%s: Upgrade block absent or InProgress=false: %+v", phase, s.Upgrade)
+	}
+	want := availability.FormatUpgradeReason(*s.Upgrade)
+	if s.Query.State != availability.StateNotOperational {
+		t.Errorf("%s: Query.State = %q; want %q", phase, s.Query.State, availability.StateNotOperational)
+	}
+	if s.Query.Reason != want {
+		t.Errorf("%s: Query.Reason = %q; want %q", phase, s.Query.Reason, want)
+	}
+	if s.Ingest.State != availability.StateNotOperational {
+		t.Errorf("%s: Ingest.State = %q; want %q", phase, s.Ingest.State, availability.StateNotOperational)
+	}
+	if s.Ingest.Reason != want {
+		t.Errorf("%s: Ingest.Reason = %q; want %q", phase, s.Ingest.Reason, want)
+	}
+	if !strings.Contains(want, availability.ReasonUpgradeInProgress) {
+		t.Errorf("%s: formatted reason %q must contain %q",
+			phase, want, availability.ReasonUpgradeInProgress)
+	}
+}

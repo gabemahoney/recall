@@ -387,6 +387,15 @@ func classifyQueryError(err error) (int, string) {
 // message for a core.Annotate failure. Typed input-validation errors
 // and item-not-found variants are 400; anything else is a 500.
 func classifyAnnotateError(err error) (int, string) {
+	// SR-8 ingest-refusal gate (E15 D4): symmetric to the query-side
+	// refusal above — REST answers 503 Service Unavailable with the
+	// bare reason string as the message payload, matching the
+	// byte-identical text every other surface renders. No "annotate:"
+	// prefix so the reason CONSTANT is preserved verbatim.
+	var iref *core.IngestRefusalError
+	if errors.As(err, &iref) {
+		return http.StatusServiceUnavailable, iref.Reason
+	}
 	var empty *core.EmptyAnnotateError
 	if errors.As(err, &empty) {
 		return http.StatusBadRequest, "annotate: at least one tag or entry is required"

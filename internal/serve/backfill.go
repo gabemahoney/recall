@@ -38,11 +38,44 @@ import (
 //
 // The returned sink is safe to reuse for the lifetime of the Runtime —
 // it retains only the store pointer.
+//
+// When Runtime.Availability has been set (cmd/recall/serve.go binds it
+// after the tail composite is assembled), the sink inherits the SR-8
+// ingest-refusal gate (E15 D4) so tail dispatch, cold-start backfill,
+// and gap repair all refuse ingest events during an upgrade window
+// with byte-identical text. A nil Availability preserves the pre-E14
+// behaviour.
 func (rt *Runtime) NewIngestSink() ingest.Sink {
 	if rt == nil || rt.Store == nil {
 		return nil
 	}
-	return core.NewIngestSink(rt.Store)
+	if rt.ingestSink == nil {
+		rt.ingestSink = core.NewIngestSink(rt.Store)
+	}
+	if rt.Availability != nil {
+		rt.ingestSink.SetIngestAvailability(rt.Availability)
+	}
+	return rt.ingestSink
+}
+
+// SetSinkAvailability late-binds the SR-8 ingest-refusal gate on the
+// runtime's canonical ingest sink (E15 D4). cmd/recall/serve.go calls
+// this immediately after assigning rt.Availability so the tail
+// dispatcher's sink — constructed inside startSlackTail before the
+// availability composite was known — gains the gate for every
+// subsequent Emit. Safe to call before or after NewIngestSink; a nil
+// gate clears the previous binding.
+func (rt *Runtime) SetSinkAvailability(g core.IngestChecker) {
+	if rt == nil {
+		return
+	}
+	if rt.ingestSink == nil {
+		if rt.Store == nil {
+			return
+		}
+		rt.ingestSink = core.NewIngestSink(rt.Store)
+	}
+	rt.ingestSink.SetIngestAvailability(g)
 }
 
 // MaybeColdStartBackfill runs `backfill` exactly once on a fresh state

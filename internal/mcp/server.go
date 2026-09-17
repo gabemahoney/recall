@@ -464,6 +464,14 @@ func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFu
 		Entries: entries,
 	})
 	if aerr != nil {
+		// SR-8 ingest-refusal (E15 D4): return the bare reason string
+		// with NO "recall_annotate:" prefix so the tool error text
+		// carries the reason CONSTANT verbatim. Same identity property
+		// the query-side refusal above upholds.
+		var iref *core.IngestRefusalError
+		if errors.As(aerr, &iref) {
+			return toolError(iref.Reason), nil
+		}
 		return toolError("recall_annotate: " + reshapeAnnotateError(aerr)), nil
 	}
 	return renderAnnotate(res)

@@ -85,6 +85,13 @@ var allowedAnnotateExports = map[string]bool{
 	"Annotate":         true,
 	"AnnotateStateDir": true,
 
+	// Variadic option seam for the SR-8 ingest-refusal gate (E15 D4).
+	// Additive: the option installs a pre-store refusal check; it does
+	// not introduce a remove / mutate flavor. Callers that omit the
+	// option retain the exact pre-E15 behaviour.
+	"AnnotateOption":         true,
+	"WithIngestAvailability": true,
+
 	// Request / result value types.
 	"AnnotateRequest": true,
 	"AnnotateResult":  true,

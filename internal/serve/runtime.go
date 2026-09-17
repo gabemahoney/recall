@@ -118,6 +118,15 @@ type Runtime struct {
 	// serves those modes.
 	Embedder core.Embedder
 
+	// ingestSink is the canonical core-side ingest sink lazily built
+	// on the first NewIngestSink() call. Cached so a late
+	// SetSinkAvailability call (cmd/recall/serve.go after the tail
+	// composite lands) reaches the SAME sink instance the tail
+	// dispatcher and cold-start backfill already hold (E15 D4 — the
+	// ingest-refusal gate must apply to every ingest entry point
+	// including ones constructed before Availability is assembled).
+	ingestSink *core.IngestSink
+
 	// workers holds the started background workers in construction
 	// order. Close stops them in REVERSE order (summary before
 	// chunk before embed) so upstream drainers finish before their

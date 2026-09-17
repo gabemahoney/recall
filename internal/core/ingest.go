@@ -56,12 +56,52 @@ import (
 // Construct with NewIngestSink; the zero value is not usable.
 type IngestSink struct {
 	s *store.Store
+	// ingest is the SR-8 ingest-refusal gate consulted at the top of
+	// every Emit call (E15 D4). Nil is legal — tests and pre-E14
+	// callers that build a sink directly skip the gate. Surface wiring
+	// (serve.Runtime.NewIngestSink) sets it once availability is
+	// assembled so the tail's dispatcher, cold-start backfill, and
+	// gap-repair all inherit the SAME refusal decision.
+	ingest IngestChecker
+}
+
+// IngestSinkOption tunes NewIngestSink. Variadic-option shape so
+// pre-E15 in-process callers (unit tests, worker tests that construct
+// a sink over a fresh store) keep the one-argument constructor while
+// surface wiring threads WithSinkIngestAvailability to inherit the
+// SR-8 refusal gate.
+type IngestSinkOption func(*IngestSink)
+
+// WithSinkIngestAvailability installs the SR-8 ingest-refusal gate on
+// an IngestSink. When set, every Emit call consults the checker BEFORE
+// touching the store; on refusal Emit returns *IngestRefusalError with
+// the verbatim reason string. Unset preserves the pre-gate behaviour.
+func WithSinkIngestAvailability(c IngestChecker) IngestSinkOption {
+	return func(s *IngestSink) { s.ingest = c }
 }
 
 // NewIngestSink wraps a Store as an ingest.Sink. The sink retains the
 // Store pointer for the lifetime of any ingester it is passed to.
-func NewIngestSink(s *store.Store) *IngestSink {
-	return &IngestSink{s: s}
+func NewIngestSink(s *store.Store, opts ...IngestSinkOption) *IngestSink {
+	sink := &IngestSink{s: s}
+	for _, o := range opts {
+		o(sink)
+	}
+	return sink
+}
+
+// SetIngestAvailability late-binds the SR-8 ingest-refusal gate on a
+// sink after construction. cmd/recall/serve.go builds the runtime's
+// canonical ingest sink BEFORE the availability provider is assembled
+// (the provider needs the tail composite, which is wired later), so
+// the seam has to be a setter — not another constructor option. Safe
+// to call from serve wiring before any Emit fires; not safe under
+// concurrent Emit.
+func (c *IngestSink) SetIngestAvailability(g IngestChecker) {
+	if c == nil {
+		return
+	}
+	c.ingest = g
 }
 
 // Emit dispatches one ingest event to the store per the policy above.
@@ -71,6 +111,17 @@ func NewIngestSink(s *store.Store) *IngestSink {
 func (c *IngestSink) Emit(ctx context.Context, ev ingest.Event) error {
 	if c == nil || c.s == nil {
 		return errors.New("core.IngestSink: nil store")
+	}
+	// SR-8 ingest-refusal gate (E15 D4). The SAME reason string every
+	// other ingest entry point surfaces — "upgrade in progress" in
+	// particular — refuses the event before any store touch. On
+	// refusal the ingester's supervisor sees *IngestRefusalError; the
+	// upstream tail is expected to be stopped for the duration of the
+	// window (D5), so a hit here is the belt-and-braces path for any
+	// caller that reached Emit while the durable state says "in
+	// progress" (backfill, gap repair, tests).
+	if err := checkIngestGate(ctx, c.ingest); err != nil {
+		return err
 	}
 	switch ev.Kind {
 	case ingest.KindNewItem:

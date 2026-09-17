@@ -40,9 +40,14 @@ import (
 // on. availability.Probes satisfies it via its Status method. Kept
 // alongside AvailabilityChecker so surface code can hold ONE
 // dependency and get both the full Status object (for /status
-// rendering) and the projected refusal decision (for the gate).
+// rendering), the projected query refusal decision (for the gate),
+// AND the ingest-side sibling projection (E15 D4 — see
+// IngestChecker). All three surfaces (REST, MCP, CLI standalone)
+// hold a StatusProvider and thread the same instance into every
+// refusal gate the core exposes.
 type StatusProvider interface {
 	AvailabilityChecker
+	IngestChecker
 	Status(ctx context.Context) availability.Status
 }
 
@@ -115,6 +120,66 @@ var ErrQueryRefused = errors.New("recall: query refused by availability gate")
 
 // Unwrap so errors.Is(QueryRefusalError, ErrQueryRefused) succeeds.
 func (e *QueryRefusalError) Unwrap() error { return ErrQueryRefused }
+
+// IngestChecker is the ingest-side sibling of AvailabilityChecker
+// (E15 D4). Every ingest entry point — core.IngestSink.Emit (tail /
+// backfill dispatch) and core.Annotate (CLI, REST, MCP) — consults
+// this ONE shape before touching the store, so a down ingest path
+// refuses ALL entry points with byte-identical text. The reason
+// string is the SAME string the SR-8 aggregator produces for the
+// ingest path (see availability.IngestRefusalReason), which is the
+// SAME family of strings the query gate uses when the failure is
+// shared (upgrade-in-progress in particular is byte-identical across
+// both surfaces).
+type IngestChecker interface {
+	// IngestRefusalReason returns (reason, true) when the ingest path
+	// is down and every ingest entry point must refuse with reason as
+	// the operator-facing text; (empty, false) when the ingest path is
+	// up and the caller may proceed to the store.
+	IngestRefusalReason(ctx context.Context) (reason string, refuse bool)
+}
+
+// IngestRefusalError is the typed error every ingest entry point
+// returns when the ingest-side gate trips. Reason mirrors
+// QueryRefusalError.Reason so a downstream surface (CLI stderr, REST
+// 503 body, MCP structured error) renders identical text whether the
+// caller hit the query gate or the ingest gate. Callers unwrap this
+// via errors.As or errors.Is against ErrIngestRefused.
+type IngestRefusalError struct {
+	Reason string
+}
+
+// Error renders the operator-facing string.
+func (e *IngestRefusalError) Error() string {
+	return fmt.Sprintf("recall: ingest unavailable: %s", e.Reason)
+}
+
+// ErrIngestRefused is the sentinel bindings check with errors.Is
+// when they only need the shape, not the reason. Symmetric to
+// ErrQueryRefused.
+var ErrIngestRefused = errors.New("recall: ingest refused by availability gate")
+
+// Unwrap so errors.Is(IngestRefusalError, ErrIngestRefused) succeeds.
+func (e *IngestRefusalError) Unwrap() error { return ErrIngestRefused }
+
+// checkIngestGate is the single point of ingest-gate enforcement.
+// Symmetric to checkAvailabilityGate: a nil checker is a no-op (test
+// entry points, unit tests that construct an IngestSink or call
+// Annotate directly); a refuse=true return becomes
+// *IngestRefusalError with the verbatim reason string. Every ingest
+// entry point (IngestSink.Emit, Annotate) calls this at the top of
+// its body so the "identical reason across entry points" property
+// holds by construction.
+func checkIngestGate(ctx context.Context, c IngestChecker) error {
+	if c == nil {
+		return nil
+	}
+	reason, refuse := c.IngestRefusalReason(ctx)
+	if !refuse {
+		return nil
+	}
+	return &IngestRefusalError{Reason: reason}
+}
 
 // checkAvailabilityGate is the single point of gate enforcement. When
 // no checker is configured the gate is a no-op; otherwise it consults
