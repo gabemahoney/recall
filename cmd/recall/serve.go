@@ -174,7 +174,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// tail is almost always an operator mistake and silently
 			// dropping it would hide the misconfiguration until the
 			// next Slack message went missing.
-			tailStopped, tailFatal, err := startSlackTail(runCtx, rt, stderr)
+			tailStopped, tailFatal, err := startSlackTail(runCtx, rt, stateDir, stderr)
 			if err != nil {
 				return err
 			}
@@ -460,7 +460,7 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 // conversations.info resolver, and a lazily-initialised permalinker
 // backed by auth.test. Tail.Run closes the events channel on return so
 // the dispatch consumer goroutine exits cleanly on shutdown.
-func startSlackTail(ctx context.Context, rt *serve.Runtime, stderr io.Writer) (chan struct{}, <-chan error, error) {
+func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer) (chan struct{}, <-chan error, error) {
 	cfg := slack.LoadTokenConfigFromEnv()
 	if !cfg.Configured() {
 		return nil, nil, nil
@@ -469,7 +469,21 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stderr io.Writer) (c
 	if err != nil {
 		return nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
-	tail, err := slack.NewTail(client.Factory(), slack.TailOptions{})
+	// Tail is constructed with a deferred OnConnect that fires the
+	// gap repairer's OnConnect once the repairer is wired below. A
+	// closure over a pointer keeps the wiring linear: NewTail needs
+	// the OnConnect ahead of the repairer's construction (options
+	// are consumed at construction time), and we cannot construct
+	// the repairer without the tail's Events channel. The pointer
+	// is set once, then read on every Socket Mode connect.
+	var repairerOnConnect func(ctx context.Context)
+	tail, err := slack.NewTail(client.Factory(), slack.TailOptions{
+		OnConnect: func(ctx context.Context) {
+			if repairerOnConnect != nil {
+				repairerOnConnect(ctx)
+			}
+		},
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
@@ -511,6 +525,75 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stderr io.Writer) (c
 		return nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
+	// Gap repair (E13 t3.o7w.jy.it.8x): on every (re)connect, catch
+	// each channel up to Slack's post-downtime truth before dispatching
+	// live events. Shares the Marks store and the ExecChannelLister
+	// with the cold-start backfill wiring so an operator sees ONE
+	// slackdump binary, ONE HWM file, ONE token env — no divergent
+	// configuration surfaces.
+	//
+	// Fail-fast posture (PM must-fix): any wiring failure below returns
+	// an error and `recall serve` exits non-zero. Rationale: a serve
+	// that comes up with the tail ingesting live events but WITHOUT
+	// gap repair silently loses every message posted while the process
+	// was down — the exact failure mode this whole subtree was built
+	// to fix. Matching the token-validation posture (invalid credential
+	// → fail fast, name the problem) means the operator sees a
+	// specific missing dependency at startup instead of discovering
+	// weeks-later gaps in the store.
+	execCfg := backfill.ExecRunnerConfig{
+		BinaryPath: os.Getenv(SlackBackfillBinaryEnvVar),
+		StateDir:   stateDir,
+		Token:      os.Getenv(SlackTokenEnvVar),
+	}
+	runner, err := backfill.NewExecRunner(execCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
+	}
+	marks, err := backfill.LoadMarks(runner.StagingRoot())
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
+	}
+	lister, err := backfill.NewExecChannelLister(execCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
+	}
+	storedItems := rt.NewSlackStoredItemsLister()
+	if storedItems == nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
+	}
+	fetcher, err := slack.NewGapFetcher(slack.GapFetcherConfig{
+		API:     client.API(),
+		LogSink: stderr,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
+	}
+	reconciler, err := slack.NewReconciler(slack.ReconcilerConfig{
+		Dispatcher: dispatcher,
+		Lister:     storedItems,
+		// Share the SAME Permalinker instance the Dispatcher uses so
+		// a gap-repair-recovered ClassNew item stores a SourceRef
+		// byte-identical to a live-tail ingest of the same message.
+		Permalink: permalink,
+		LogSink:   stderr,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
+	}
+	repairer, err := slack.NewGapRepairer(slack.GapRepairerConfig{
+		Fetcher:    fetcher,
+		Reconciler: reconciler,
+		Marks:      marks,
+		Lister:     lister,
+		Dispatcher: dispatcher,
+		LogSink:    stderr,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
+	}
+	repairerOnConnect = repairer.OnConnect
+
 	done := make(chan struct{})
 	// Buffered so the tail goroutine can post its terminal error and
 	// return even if the main loop is not yet in a select — the
@@ -518,11 +601,12 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stderr io.Writer) (c
 	// Phase 1. Buffer of 1 is sufficient: the tail sends at most one
 	// fatal per Run.
 	fatal := make(chan error, 1)
-	// Dispatch consumer: drains Tail.Events() into the ingest sink via
-	// classify → disallow → resolve → emit. Terminates when Tail.Run
-	// closes its events channel on exit.
+	// Dispatch consumer: GapRepairer.Run owns event routing so it can
+	// buffer live events during a repair pass (D4). Wiring is fail-fast
+	// (returned above) so `repairer` is always non-nil here — no
+	// fallback path exists by design.
 	go func() {
-		dispatcher.Run(ctx, tail.Events())
+		repairer.Run(ctx, tail.Events())
 	}()
 	go func() {
 		defer close(done)

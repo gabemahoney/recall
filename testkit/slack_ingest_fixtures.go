@@ -103,3 +103,155 @@ const SlackIngestEditedText = "acceptance corpus message alpha edited " + SlackI
 // SlackIngestSurvivorText is the second, unrelated item's text.
 // Includes SlackIngestSurvivorToken as its lexical anchor.
 const SlackIngestSurvivorText = "acceptance corpus message beta " + SlackIngestSurvivorToken
+
+// -----------------------------------------------------------------------
+// Gap-repair acceptance fixtures (test/acceptance/gap_repair_test.go).
+//
+// This second bank of constants is disjoint from the SlackIngest* keyspace
+// above so a wire-crossing between the two acceptance suites surfaces as
+// an obvious ID mismatch. SR-10.1 posture is the same: every distinctive
+// string here is a testkit constant; the acceptance test itself contains
+// no channel / user / message literal.
+//
+// The gap-repair scenario models one Slack workspace with:
+//
+//   - SlackGapRepairChannel*      : a public channel with a stored HWM,
+//                                    holding two pre-existing items (an
+//                                    edit target and a delete target) that
+//                                    were live-ingested before downtime.
+//   - SlackGapRepairNoHWM*        : a public channel the bot joined AFTER
+//                                    cold backfill (no stored HWM). During
+//                                    downtime a message lands here; the
+//                                    amended-D3 bounded initial fetch must
+//                                    recover it on reconnect.
+//
+// All ts values sit well past the SlackIngest* fixtures above and past
+// every corpus timestamp — a debug dump keeps the buckets trivially
+// visible in ORDER BY timestamp scans.
+// -----------------------------------------------------------------------
+
+// SlackGapRepairChannelID / SlackGapRepairChannelName name the HWM
+// channel — the channel with a stored high-water mark that the
+// gap-repair pass fetches "strictly greater than HWM" from.
+const (
+	SlackGapRepairChannelID   = "C0GAPACC01"
+	SlackGapRepairChannelName = "recall-gap-hwm"
+)
+
+// SlackGapRepairNoHWMChannelID / SlackGapRepairNoHWMChannelName name the
+// bot-visible channel WITHOUT a stored HWM. Amended D3 says the repair
+// pass discovers it via EligibleChannelLister and does a bounded initial
+// fetch on it.
+const (
+	SlackGapRepairNoHWMChannelID   = "C0GAPACC02"
+	SlackGapRepairNoHWMChannelName = "recall-gap-nohwm"
+)
+
+// SlackGapRepairAuthorUserID is the Slack user ID stamped on every
+// gap-repair-scenario message. Kept distinct from SlackIngestAuthorUserID
+// so wire-crossings between the two suites are obvious.
+const SlackGapRepairAuthorUserID = "U0GAPACC001"
+
+// SlackGapRepairWorkspaceBaseURL is the workspace base URL the
+// Permalinker is built over. The `.slack.com` suffix keeps operator
+// dumps human-recognisable as Slack permalinks.
+const SlackGapRepairWorkspaceBaseURL = "https://recall-gaprepair.slack.com"
+
+// Slack ts values for the gap-repair scenario. All values sit strictly
+// AFTER SlackGapRepairHWMTs so both preseeded items fall inside the
+// repair-window ((hwm, now]) — that is the invariant the reconciler's
+// window discipline relies on for the edit/delete legs of the AC.
+const (
+	// SlackGapRepairHWMTs encodes the stored HWM for the HWM channel:
+	// the "last message the store saw live" moment. The repair pass
+	// uses it as the strictly-greater lower bound for the fetch.
+	SlackGapRepairHWMTs = "1900001000.000000"
+	// SlackGapRepairHWMSecs mirrors SlackGapRepairHWMTs as an int64
+	// second count so the acceptance test can build a time.Time without
+	// re-parsing the ts string. Kept alongside the string so any future
+	// change to the ts stays a one-line diff.
+	SlackGapRepairHWMSecs int64 = 1900001000
+
+	// SlackGapRepairEditTargetTs is the ts of the pre-existing message
+	// the reconciler will detect as edited (fetched text differs from
+	// stored text → ClassEdit).
+	SlackGapRepairEditTargetTs   = "1900002000.000100"
+	SlackGapRepairEditTargetSecs int64 = 1900002000
+	SlackGapRepairEditTargetNsec int64 = 100000 // 0.000100 seconds → 100 microseconds → 100_000 nanoseconds
+
+	// SlackGapRepairDeleteTargetTs is the ts of the pre-existing message
+	// the reconciler will detect as deleted (stored, in-window, missing
+	// from the fetched slice → ClassDelete).
+	SlackGapRepairDeleteTargetTs   = "1900002100.000100"
+	SlackGapRepairDeleteTargetSecs int64 = 1900002100
+	SlackGapRepairDeleteTargetNsec int64 = 100000
+
+	// SlackGapRepairDowntimeNewTs is the ts of a fresh message that
+	// landed in the HWM channel during downtime. Reconciler emits
+	// ClassNew for it (unknown external ID).
+	SlackGapRepairDowntimeNewTs   = "1900003000.000100"
+	SlackGapRepairDowntimeNewSecs int64 = 1900003000
+	SlackGapRepairDowntimeNewNsec int64 = 100000
+
+	// SlackGapRepairDowntimeNoHWMNewTs is the ts of a fresh message
+	// that landed in the no-HWM channel during downtime. Reconciler
+	// emits ClassNew for it via the amended-D3 bounded initial fetch.
+	SlackGapRepairDowntimeNoHWMNewTs   = "1900003500.000100"
+	SlackGapRepairDowntimeNoHWMNewSecs int64 = 1900003500
+	SlackGapRepairDowntimeNoHWMNewNsec int64 = 100000
+
+	// SlackGapRepairClockNowSecs is the pinned "now" the fake clock the
+	// acceptance test hands the fetcher / repairer returns. Chosen well
+	// past every fixture ts so the amended-D3 (now - InitialFetchWindow)
+	// lower bound still predates every fetched message.
+	SlackGapRepairClockNowSecs int64 = 1900010000
+)
+
+// Lexical sentinels for gap-repair reachability / unreachability
+// assertions. Distinct from the SlackIngest* token family so a
+// cross-suite deny-set collision cannot occur; each token is a single
+// long ASCII string unlikely to appear in natural prose.
+const (
+	// SlackGapRepairEditPreToken carries pre-edit lexical reachability
+	// for the edit target: it is in the preseeded text, and the AC says
+	// a lexical query for it must NOT surface the item after gap repair.
+	SlackGapRepairEditPreToken = "GapEditPreTokenMu77"
+	// SlackGapRepairEditPostToken carries post-edit lexical reachability:
+	// the fetched (downtime-edited) text embeds it and a lexical query
+	// for it must surface the item after gap repair completes.
+	SlackGapRepairEditPostToken = "GapEditPostTokenNu88"
+	// SlackGapRepairNewToken carries lexical reachability for the
+	// downtime NEW message in the HWM channel.
+	SlackGapRepairNewToken = "GapNewTokenXi99"
+	// SlackGapRepairNoHWMToken carries lexical reachability for the
+	// downtime NEW message in the no-HWM channel.
+	SlackGapRepairNoHWMToken = "GapNoHWMTokenOmicron00"
+	// SlackGapRepairDeleteToken carries pre-delete lexical reachability
+	// for the delete target: it is in the preseeded text, and the AC
+	// says the item and this token must be unreachable after gap repair.
+	SlackGapRepairDeleteToken = "GapDeleteTokenPi11"
+)
+
+// Message bodies. Each embeds its lexical token verbatim so the
+// acceptance test asserts reachability against a single, unambiguous
+// substring per phase.
+const (
+	// SlackGapRepairEditPreText is the ORIGINAL (pre-downtime) text of
+	// the edit target. Live-ingested before downtime; the store holds
+	// exactly this string until gap repair rewrites it.
+	SlackGapRepairEditPreText = "gap repair pre-edit body " + SlackGapRepairEditPreToken
+	// SlackGapRepairEditPostText is the NEW text the fetched history
+	// carries for the edit target. hashText(pre) != hashText(post) so
+	// the reconciler emits ClassEdit.
+	SlackGapRepairEditPostText = "gap repair post-edit body " + SlackGapRepairEditPostToken
+	// SlackGapRepairNewText is the text of the downtime NEW message in
+	// the HWM channel.
+	SlackGapRepairNewText = "gap repair new downtime body " + SlackGapRepairNewToken
+	// SlackGapRepairNoHWMText is the text of the downtime NEW message
+	// in the no-HWM channel.
+	SlackGapRepairNoHWMText = "gap repair no-HWM downtime body " + SlackGapRepairNoHWMToken
+	// SlackGapRepairDeleteText is the text of the delete target (as
+	// live-ingested before downtime). The fetched history OMITS this
+	// message so the reconciler emits ClassDelete.
+	SlackGapRepairDeleteText = "gap repair delete-target body " + SlackGapRepairDeleteToken
+)
