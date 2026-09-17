@@ -230,14 +230,21 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest) (Annotat
 	}
 
 	// 4) One transaction to the store. Idempotency handled there.
+	//    The existence probe rides INSIDE that transaction (see
+	//    Store.AttachAnnotations) so a concurrent delete between
+	//    step 3's resolution and this attach surfaces as the typed
+	//    not-found rather than an FK constraint error. Any
+	//    ErrNotFound out of AttachAnnotations is translated into
+	//    the reference-form-specific typed error below.
 	entries := make([]store.AnnotationEntry, len(req.Entries))
 	for i, e := range req.Entries {
 		entries[i] = store.AnnotationEntry{Key: e.Key, Value: e.Value}
 	}
 	attached, err := s.AttachAnnotations(ctx, itemID, req.Tags, entries)
 	if err != nil {
-		// A missing item was already ruled out in step 3; anything
-		// coming out of the store here is an infrastructure fault.
+		if errors.Is(err, store.ErrNotFound) {
+			return AnnotateResult{}, notFoundForRef(req.Ref, itemID)
+		}
 		return AnnotateResult{}, fmt.Errorf("core.Annotate: attach: %w", err)
 	}
 
@@ -274,6 +281,25 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest)
 	return Annotate(ctx, s, req)
 }
 
+// notFoundForRef maps a store-level ErrNotFound (raised from inside
+// the AttachAnnotations transaction) back into the reference-form-
+// specific typed not-found. resolvedID is the internal ID the ref
+// resolved to at step 3 — used verbatim for the by-ID variant and
+// preserved on the by-external-ID variant so callers can report which
+// row went missing.
+func notFoundForRef(ref ItemRef, resolvedID int64) error {
+	switch ref.Kind {
+	case ItemRefInternalID:
+		return &ItemNotFoundByIDError{ID: ref.ID}
+	case ItemRefExternalID:
+		return &ItemNotFoundByExternalIDError{Source: ref.Source, ExternalID: ref.ExternalID}
+	default:
+		// resolveItemRef would have already returned ErrInvalidItemRef
+		// on an unknown Kind, so this branch is unreachable in practice.
+		return &ItemNotFoundByIDError{ID: resolvedID}
+	}
+}
+
 // resolveItemRef turns an ItemRef into an internal item ID. Malformed
 // references return ErrInvalidItemRef; a well-formed reference to a
 // missing item returns the reference-form-specific typed not-found
@@ -284,32 +310,15 @@ func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef) (int64, er
 		if ref.ID <= 0 {
 			return 0, fmt.Errorf("%w: internal_id must be > 0", ErrInvalidItemRef)
 		}
-		// Probe existence by asking for the item's annotations page;
-		// the store's LookupItemByExternalID has no by-ID sibling and
-		// AttachAnnotations already enforces FK — but we want the
-		// typed not-found before the write starts, so use a bounded
-		// ListItems and check membership.
-		//
-		// Cheapest correct probe: rely on Store.AttachAnnotations'
-		// pre-flight FK backstop by making a zero-payload attach —
-		// no, that would violate the zero-payload rejection above.
-		// So issue a direct existence check via the store's public
-		// filter API: ListItems with a limit of enough rows and a
-		// tight scope is wrong here. Simplest is a targeted lookup;
-		// add one on the store if missing.
-		//
-		// A dedicated existence probe on the store keeps this path
-		// read-only and returns a typed not-found before any write
-		// starts (the FK backstop inside AttachAnnotations would also
-		// catch a bad ID, but with a driver-level constraint error
-		// rather than the user-facing typed error above).
-		exists, err := s.ItemExistsByID(ctx, ref.ID)
-		if err != nil {
-			return 0, fmt.Errorf("core.Annotate: probe item by id: %w", err)
-		}
-		if !exists {
-			return 0, &ItemNotFoundByIDError{ID: ref.ID}
-		}
+		// Existence is verified inside the AttachAnnotations
+		// transaction (SR-1.5, E11 Task 2 TOCTOU fix): a pre-flight
+		// probe outside the tx opens a race with concurrent delete
+		// propagation where the item vanishes between probe and
+		// attach, surfacing an FK-backstop infra error rather than
+		// the typed not-found. The store returns ErrNotFound from
+		// inside the tx; the caller (Annotate step 4) translates that
+		// into the reference-form-specific typed error via
+		// notFoundForRef.
 		return ref.ID, nil
 
 	case ItemRefExternalID:

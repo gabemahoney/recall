@@ -212,6 +212,252 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 	return nil
 }
 
+// DeletePropagation is the input to PropagateDelete. ItemID is the
+// canonical id of the item to remove. The (source, external_id) of a
+// surviving constituent is resolved inside the tx so it can key a
+// single re-chunk trigger; no caller-supplied natural key is required.
+type DeletePropagation struct {
+	ItemID int64
+
+	// EnqueuedAt stamps the re-chunk pending_work row (if enqueued).
+	// Zero means "use now". Matches PropagateEdit's convention.
+	EnqueuedAt time.Time
+}
+
+// PropagateDelete executes the full delete propagation transaction:
+//
+//  1. Find every chunk containing the item, collect its constituent
+//     IDs; the union of those IDs minus the deleted item is the
+//     "survivor" set (constituents whose containing chunk was
+//     dissolved by this delete).
+//  2. Delete the item's FTS row (rowid = item.id). search_fts is a
+//     regular FTS5 table — a plain DELETE drops the item's tokenised
+//     text from the shadow tables (SR-1.5, no prior version surviving).
+//  3. For every containing chunk: delete its FTS row (rowid = -cid),
+//     its chunk-kind embedding row, and the chunk row itself.
+//  4. Delete the item-kind embedding row (row_key='item:<id>').
+//  5. Delete every annotation for the item. The FK carries
+//     ON DELETE CASCADE, but the explicit DELETE keeps the write
+//     ordering deterministic (and independent of PRAGMA foreign_keys).
+//  6. Delete the item row itself. items.id is AUTOINCREMENT so
+//     sqlite_sequence guarantees the id is never reused — no
+//     application-level retirement table is needed (PM decision:
+//     allocator-internal only, not queryable).
+//  7. If any surviving constituent exists, enqueue ONE PendingChunk
+//     keyed by a survivor's (source, external_id). The chunker
+//     re-derives the source+scope neighborhood. Zero survivors ⇒
+//     no re-chunk work enqueued (nothing to re-form).
+//
+// Returns ErrNotFound if ItemID does not resolve — the caller (the
+// delete worker) treats that as a complete-no-op.
+func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error {
+	if d.ItemID <= 0 {
+		return fmt.Errorf("store.PropagateDelete: non-positive item id %d", d.ItemID)
+	}
+	enqueuedAt := d.EnqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = s.now()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store.PropagateDelete: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Resolve existence inside the tx (matches PropagateEdit's shape;
+	// the worker's pre-flight lookup is advisory, not authoritative).
+	var probe int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM items WHERE id = ?`, d.ItemID,
+	).Scan(&probe); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("store.PropagateDelete: probe item: %w", err)
+	}
+
+	// 1) Collect containing chunks and their full constituent ID sets
+	//    so we can compute the survivor set for step 7.
+	chunkRows, err := chunksContainingItemTx(ctx, tx, d.ItemID)
+	if err != nil {
+		return err
+	}
+	survivorSet := make(map[int64]struct{})
+	for _, cr := range chunkRows {
+		for _, cid := range cr.constituents {
+			if cid == d.ItemID {
+				continue
+			}
+			survivorSet[cid] = struct{}{}
+		}
+	}
+
+	// 2) Delete the item's FTS row. Shadow-table residue drops with
+	//    the plain DELETE on this regular FTS5 table.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM search_fts WHERE rowid = ?`, d.ItemID,
+	); err != nil {
+		return fmt.Errorf("store.PropagateDelete: delete item FTS: %w", err)
+	}
+
+	// 3) Dissolve every containing chunk.
+	for _, cr := range chunkRows {
+		cid := cr.id
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM search_fts WHERE rowid = ?`, -cid,
+		); err != nil {
+			return fmt.Errorf("store.PropagateDelete: delete chunk FTS %d: %w", cid, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM embeddings WHERE row_key = ?`,
+			embeddingRowKey(EmbeddingKindChunk, cid),
+		); err != nil {
+			return fmt.Errorf("store.PropagateDelete: delete chunk embedding %d: %w", cid, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM chunks WHERE id = ?`, cid,
+		); err != nil {
+			return fmt.Errorf("store.PropagateDelete: delete chunk row %d: %w", cid, err)
+		}
+	}
+
+	// 4) Delete the item-kind embedding row. Idempotent (missing row
+	//    is not an error).
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM embeddings WHERE row_key = ?`,
+		embeddingRowKey(EmbeddingKindItem, d.ItemID),
+	); err != nil {
+		return fmt.Errorf("store.PropagateDelete: delete item embedding: %w", err)
+	}
+
+	// 5) Delete every annotation for the item. ON DELETE CASCADE would
+	//    also handle this, but doing it explicitly makes the write
+	//    order deterministic and independent of foreign_keys PRAGMA.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM annotations WHERE item_id = ?`, d.ItemID,
+	); err != nil {
+		return fmt.Errorf("store.PropagateDelete: delete annotations: %w", err)
+	}
+
+	// 6) Delete the item row. AUTOINCREMENT guarantees allocator-only
+	//    non-reuse via sqlite_sequence — no retirement table is added.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM items WHERE id = ?`, d.ItemID,
+	); err != nil {
+		return fmt.Errorf("store.PropagateDelete: delete item row: %w", err)
+	}
+
+	// 7) Enqueue re-chunk for the survivors' scope neighborhood.
+	//    Zero survivors → no work enqueued. One PendingChunk trigger
+	//    keyed by a survivor's (source, external_id) suffices — the
+	//    chunker re-derives the batch via ListItemsChronological +
+	//    ChunkCoveredItemIDs.
+	if len(survivorSet) > 0 {
+		var survivorID int64
+		for sid := range survivorSet {
+			survivorID = sid
+			break
+		}
+		var (
+			survSource, survExt string
+		)
+		if err := tx.QueryRowContext(ctx,
+			`SELECT source, external_id FROM items WHERE id = ?`, survivorID,
+		).Scan(&survSource, &survExt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				// Survivor was itself concurrently deleted between
+				// chunk-lookup and this SELECT (a separate delete-
+				// propagate row will land its own re-chunk). Try the
+				// next survivor; if all are gone, skip enqueue.
+				survSource, survExt = "", ""
+				for sid := range survivorSet {
+					if sid == survivorID {
+						continue
+					}
+					err2 := tx.QueryRowContext(ctx,
+						`SELECT source, external_id FROM items WHERE id = ?`, sid,
+					).Scan(&survSource, &survExt)
+					if err2 == nil {
+						break
+					}
+					if !errors.Is(err2, sql.ErrNoRows) {
+						return fmt.Errorf("store.PropagateDelete: resolve survivor: %w", err2)
+					}
+					survSource, survExt = "", ""
+				}
+			} else {
+				return fmt.Errorf("store.PropagateDelete: resolve survivor: %w", err)
+			}
+		}
+		if survSource != "" && survExt != "" {
+			payload, err := json.Marshal(struct {
+				Source     string `json:"source"`
+				ExternalID string `json:"external_id"`
+			}{Source: survSource, ExternalID: survExt})
+			if err != nil {
+				return fmt.Errorf("store.PropagateDelete: marshal payload: %w", err)
+			}
+			if err := enqueuePendingTx(ctx, tx, PendingWork{
+				Kind:        coretype.PendingChunk,
+				PayloadJSON: string(payload),
+				EnqueuedAt:  enqueuedAt,
+			}); err != nil {
+				return fmt.Errorf("store.PropagateDelete: enqueue re-chunk: %w", err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store.PropagateDelete: commit: %w", err)
+	}
+	return nil
+}
+
+// chunkRowConstituents is one containing-chunk record: its id plus
+// its full constituent ID set (used to compute survivors).
+type chunkRowConstituents struct {
+	id           int64
+	constituents []int64
+}
+
+// chunksContainingItemTx returns the id AND constituent_item_ids of
+// every chunk row whose constituent set contains itemID. Used by
+// PropagateDelete to compute the survivor set in one pass. Executed
+// inside the caller's transaction so read/write are atomic against a
+// concurrent chunker.
+func chunksContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64) ([]chunkRowConstituents, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT c.id, c.constituent_item_ids FROM chunks c
+		WHERE EXISTS (
+		    SELECT 1 FROM json_each(c.constituent_item_ids) je
+		    WHERE je.value = ?
+		)`, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("store.PropagateDelete: find containing chunks: %w", err)
+	}
+	defer rows.Close()
+	var out []chunkRowConstituents
+	for rows.Next() {
+		var (
+			id      int64
+			consRaw string
+		)
+		if err := rows.Scan(&id, &consRaw); err != nil {
+			return nil, fmt.Errorf("store.PropagateDelete: scan chunk: %w", err)
+		}
+		var cons []int64
+		if err := json.Unmarshal([]byte(consRaw), &cons); err != nil {
+			return nil, fmt.Errorf("store.PropagateDelete: decode constituents for chunk %d: %w", id, err)
+		}
+		out = append(out, chunkRowConstituents{id: id, constituents: cons})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.PropagateDelete: iterate chunks: %w", err)
+	}
+	return out, nil
+}
+
 // chunkIDsContainingItemTx returns the ids of every chunk row whose
 // constituent_item_ids JSON array contains itemID. Uses json_each,
 // which the store already relies on for ChunksForItems. Executed
