@@ -49,6 +49,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack"
+	"github.com/gabemahoney/recall/internal/ingest/slack/backfill"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/serve"
@@ -149,6 +152,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// Close is idempotent; ensure we never leak the store
 			// even if a panic escapes the coordinator.
 			defer func() { _ = rt.Close() }()
+
+			// Cold-start Slack backfill (t3.o7w.ve.cf.2m). The
+			// zero-source-items check lives on Runtime so this
+			// file stays free of internal/store imports; we hand
+			// it the closure that builds and runs the coordinator.
+			// A wiring failure downgrades the pass but does NOT
+			// stop the serve — a broken slackdump binary must
+			// never keep the query surfaces offline.
+			if err := rt.MaybeColdStartBackfill(runCtx, slack.Source, buildSlackBackfill(stateDir, stderr)); err != nil {
+				fmt.Fprintf(stderr, "recall serve: slack cold-start backfill skipped: %v\n", err)
+			}
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
@@ -270,6 +284,92 @@ func buildRESTDeps(rt *serve.Runtime) rest.Deps {
 	return rest.Deps{
 		Query:    buildQueryClosure(rt),
 		Annotate: buildAnnotateClosure(rt),
+	}
+}
+
+// SlackBackfillBinaryEnvVar is the override for the slackdump binary
+// path. When set, ExecRunner uses the value as-is; when empty it falls
+// back to PATH lookup for "slackdump". Kept a package-level constant so
+// the env-var name lives in exactly one place (serve.go, alongside the
+// other operator knobs).
+const SlackBackfillBinaryEnvVar = "RECALL_SLACKDUMP_BIN"
+
+// SlackTokenEnvVar names the env var that carries the bot token
+// slackdump authenticates with. Injected into the child environment as
+// SLACK_TOKEN inside ExecRunner so the token never appears on the argv.
+const SlackTokenEnvVar = "RECALL_SLACK_TOKEN"
+
+// SlackDisallowPathEnvVar names the env var that points at the
+// operator disallow-list file (see internal/ingest/slack/disallow.go).
+// Empty means "no file configured" — every listed channel is admitted.
+const SlackDisallowPathEnvVar = "RECALL_SLACK_DISALLOW"
+
+// buildSlackBackfill returns the closure Runtime.MaybeColdStartBackfill
+// will call when the store holds zero source="slack" items. Every
+// dependency the coordinator needs is resolved inside the closure so
+// wiring errors surface AT COLD-START MOMENT — the operator sees them
+// only when backfill would have actually run, not on every serve start.
+//
+// A missing slackdump binary is surfaced through the returned closure's
+// error; MaybeColdStartBackfill's caller in serve's RunE logs it via
+// the standard warn path and continues to bring the query surfaces up.
+// This matches the Runtime's degradation posture: a missing backend at
+// start-up is intentional operator flexibility, not a hard failure.
+//
+// The ChannelLister is an ExecChannelLister sharing the same
+// slackdump binary path and token env the exporter uses. This keeps
+// AGPL containment (subprocess only, no library import) while giving
+// the coordinator a real per-workspace channel list on the first
+// serve — the Epic DONE criterion requires "first recall serve ingests
+// all visible non-DM channels", which an empty stub would trivially
+// violate. Tests continue to use StubChannelLister via the
+// ChannelLister interface seam.
+func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Context, sink ingest.Sink) error {
+	return func(ctx context.Context, sink ingest.Sink) error {
+		execCfg := backfill.ExecRunnerConfig{
+			BinaryPath: os.Getenv(SlackBackfillBinaryEnvVar),
+			StateDir:   stateDir,
+			Token:      os.Getenv(SlackTokenEnvVar),
+		}
+		runner, err := backfill.NewExecRunner(execCfg)
+		if err != nil {
+			return fmt.Errorf("slack backfill runner: %w", err)
+		}
+		lister, err := backfill.NewExecChannelLister(execCfg)
+		if err != nil {
+			return fmt.Errorf("slack backfill lister: %w", err)
+		}
+		marks, err := backfill.LoadMarks(runner.StagingRoot())
+		if err != nil {
+			return fmt.Errorf("slack backfill marks: %w", err)
+		}
+		disallow := &slack.DisallowSource{Path: os.Getenv(SlackDisallowPathEnvVar)}
+		coord, err := backfill.NewCoordinator(backfill.Config{
+			Runner:   runner,
+			Lister:   lister,
+			Disallow: disallow,
+			Marks:    marks,
+			Sink:     sink,
+		})
+		if err != nil {
+			return fmt.Errorf("slack backfill coordinator: %w", err)
+		}
+		res, err := coord.Run(ctx)
+		if err != nil {
+			return fmt.Errorf("slack backfill run: %w", err)
+		}
+		// Operator-facing summary. Individual per-channel errors do
+		// not abort the pass by design (see coordinator.go); a
+		// summary at the end lets a curious operator grep the log
+		// without spelunking through the internal Result shape.
+		fmt.Fprintf(stderr, "recall serve: slack cold-start backfill: listed=%d skipped=%d walked=%d\n",
+			res.ChannelsListed, res.ChannelsSkipped, res.ChannelsWalked)
+		for _, o := range res.Outcomes {
+			if o.Err != nil {
+				fmt.Fprintf(stderr, "recall serve: slack backfill channel %s: %v\n", o.ChannelID, o.Err)
+			}
+		}
+		return nil
 	}
 }
 

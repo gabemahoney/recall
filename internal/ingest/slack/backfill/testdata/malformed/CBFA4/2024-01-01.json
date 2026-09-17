@@ -1,0 +1,6 @@
+[
+  {"type":"message","user":"UBFD1","text":"backfill fixture delta good one","ts":"1704067231.000100","permalink":"https://example.invalid/CBFA4/p1"},
+  {"type":"message","user":"UBFD1","text":"backfill fixture delta bad shape","ts":42,"permalink":null},
+  42,
+  {"type":"message","user":"UBFD2","text":"backfill fixture delta good two","ts":"1704067233.000300","permalink":"https://example.invalid/CBFA4/p3"}
+]

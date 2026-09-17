@@ -1,0 +1,5 @@
+[
+  {"type":"message","user":"UBFA1","text":"backfill fixture alpha one","ts":"1704067201.000100","permalink":"https://example.invalid/CBFA1/p1"},
+  {"type":"message","user":"UBFA1","text":"backfill fixture alpha two","ts":"1704067202.000200","permalink":"https://example.invalid/CBFA1/p2"},
+  {"type":"message","user":"UBFA2","text":"backfill fixture alpha three","ts":"1704067203.000300","permalink":"https://example.invalid/CBFA1/p3"}
+]

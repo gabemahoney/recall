@@ -98,6 +98,34 @@ func (s *Store) ItemExistsByID(ctx context.Context, id int64) (bool, error) {
 	return true, nil
 }
 
+// HasItemsBySource reports whether the items table holds ANY row with
+// the given source. Used by the cold-start trigger in internal/serve to
+// decide whether a source's backfill has ever completed: a fresh state
+// directory returns false, a directory that has ingested even one row
+// of that source returns true. The predicate is intentionally
+// coarse-grained — the backfill decides its own resumption via
+// per-channel HWMs, so the store-level check only has to answer
+// "has this ever run?" rather than "is the backfill complete?".
+//
+// Kept next to ItemExistsByID because both are read-only probes used
+// by the same category of caller (a start-of-run guard that decides
+// whether to schedule work).
+func (s *Store) HasItemsBySource(ctx context.Context, source string) (bool, error) {
+	if source == "" {
+		return false, fmt.Errorf("store.HasItemsBySource: source is required")
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM items WHERE source = ? LIMIT 1`, source).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store.HasItemsBySource: %w", err)
+	}
+	return true, nil
+}
+
 // LookupItemByExternalID returns the canonical item identified by
 // (source, external ID) or ErrNotFound. Annotations are not populated —
 // use ListItems with WithAnnotations when the caller needs them.
