@@ -48,6 +48,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/serve"
@@ -152,7 +153,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				rest.New(restPort),
-				mcp.New(stateDir),
+				mcp.New(stateDir, buildMCPDeps(rt)),
 			)
 
 			runDone := make(chan error, 1)
@@ -213,6 +214,32 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&logLevel, "log-level", "info",
 		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
 	return cmd
+}
+
+// buildMCPDeps binds the store handle + resolved embedder into the
+// two closures internal/mcp expects. Keeping the closure
+// construction here — not inside internal/mcp — preserves the E10
+// binding constraint that internal/mcp imports only core + coretype
+// + config + serve + stdlib + the MCP SDK. The store handle lives
+// on the Runtime and reaches the tool handlers through the closure
+// capture; the embedder is attached via core.WithEmbedder only when
+// it resolved cleanly at startup (a nil Embedder means semantic /
+// hybrid modes will get the core's own "embedder required" error
+// at request time, which is the same degradation posture the
+// Runtime uses for the embed / chunk workers).
+func buildMCPDeps(rt *serve.Runtime) mcp.Deps {
+	return mcp.Deps{
+		Query: func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+			var opts []core.QueryOption
+			if rt.Embedder != nil {
+				opts = append(opts, core.WithEmbedder(rt.Embedder))
+			}
+			return core.QueryPage(ctx, rt.Store, req, opts...)
+		},
+		Annotate: func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
+			return core.Annotate(ctx, rt.Store, req)
+		},
+	}
 }
 
 // resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and

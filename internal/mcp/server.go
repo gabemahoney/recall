@@ -1,0 +1,546 @@
+package mcp
+
+// Tool registration and thin handlers for the MCP surface (SR-7.1,
+// SR-7.2, E10 Task 2 subtask ws). The two tools land here:
+//
+//   - recall_query    — thin wrapper around core.QueryPage; the
+//                       structured result is the same *core.Page JSON
+//                       shape (`{results, has_more, cursor}`) the CLI
+//                       emits, so an MCP-speaking agent sees byte-
+//                       identical page fields to a --json CLI caller.
+//   - recall_annotate — thin wrapper around core.Annotate; the
+//                       structured result is a verbatim
+//                       core.AnnotateResult so SR-5.5's single
+//                       serialization source (the JSON tags on the
+//                       core type) covers all bindings.
+//
+// # Binding discipline
+//
+// This file imports internal/core + internal/coretype + the
+// modelcontextprotocol/go-sdk + stdlib. It never touches
+// internal/store, internal/worker, internal/embed, or internal/llm.
+// The store handle and embedder are delivered through Deps closures
+// bound at construction by the resident-process assembler
+// (cmd/recall/serve.go), so this package can validate arguments and
+// call the core without knowing anything about how the store was
+// opened or the embedder was resolved.
+//
+// # Argument validation mirrors the CLI
+//
+// Where the CLI's cobra layer catches surface errors (unknown --mode,
+// cursor + fresh-query flag conflict, empty filter key, non-RFC3339
+// timestamp, non-positive --k / --max-total / --half-life-days),
+// this file reproduces the same rejects on the MCP boundary. Both
+// bindings feed the same core.PageRequest / core.NewFilter, so the
+// core would reject most of these too — but surfacing a named error
+// at the boundary means an agent sees "cursor is exclusive with
+// mode, k" rather than a generic decode complaint from the codec.
+//
+// # No panic path
+//
+// Validation errors return a CallToolResult with IsError=true and a
+// TextContent explaining what to fix (per SDK guidance — see
+// CallToolResult.IsError doc: tool-execution errors go into Content
+// with IsError=true, not as protocol-level errors, so the model can
+// see them and self-correct).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// QueryFunc is the core.QueryPage closure the resident-process
+// assembler binds at construction. Keeping the seam a function
+// keeps this package free of internal/store — the store handle
+// (and any query options like WithEmbedder) live inside the
+// closure the caller builds.
+type QueryFunc func(ctx context.Context, req core.PageRequest) (*core.Page, error)
+
+// AnnotateFunc is the core.Annotate closure with the same shape
+// discipline as QueryFunc: the store handle is captured inside the
+// closure the assembler builds, not passed through this package.
+type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error)
+
+// Deps is the dependency-injection bundle the assembler hands to
+// [New]. Both closures must be non-nil; New validates that so a
+// mis-wired call surfaces at construction rather than mid-request.
+type Deps struct {
+	// Query invokes core.QueryPage against the assembled store +
+	// (optional) embedder. Must not be nil.
+	Query QueryFunc
+	// Annotate invokes core.Annotate against the assembled store.
+	// Must not be nil.
+	Annotate AnnotateFunc
+}
+
+// implName + implVersion identify the MCP server in the tool
+// manifest handshake. The version is a floor rather than a build
+// stamp; a build-stamped version would leak the repo's SHA into
+// every MCP handshake without giving the caller anything to key on.
+const (
+	implName    = "recall"
+	implVersion = "0.1.0"
+)
+
+// queryToolName and annotateToolName are the wire names agents call.
+// Snake_case matches the SDK's docs conventions and the SRD's
+// tool-manifest examples.
+const (
+	queryToolName    = "recall_query"
+	annotateToolName = "recall_annotate"
+)
+
+// newSDKServer builds an *sdk.Server with the two recall tools
+// registered against deps. The caller owns the returned handle.
+// This function panics only if deps is invalid — that is a
+// programmer error (wiring bug) surfaced at construction, not a
+// runtime condition an operator can hit.
+func newSDKServer(deps Deps) *sdk.Server {
+	if deps.Query == nil {
+		panic("mcp.newSDKServer: Deps.Query is nil")
+	}
+	if deps.Annotate == nil {
+		panic("mcp.newSDKServer: Deps.Annotate is nil")
+	}
+
+	s := sdk.NewServer(&sdk.Implementation{
+		Name:    implName,
+		Version: implVersion,
+	}, nil)
+
+	s.AddTool(&sdk.Tool{
+		Name:        queryToolName,
+		Description: queryToolDescription,
+		InputSchema: json.RawMessage(queryInputSchema),
+	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return handleQuery(ctx, req, deps.Query)
+	})
+
+	s.AddTool(&sdk.Tool{
+		Name:        annotateToolName,
+		Description: annotateToolDescription,
+		InputSchema: json.RawMessage(annotateInputSchema),
+	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return handleAnnotate(ctx, req, deps.Annotate)
+	})
+
+	return s
+}
+
+// queryToolDescription is the human-facing hint shown in the tool
+// manifest. Kept short: the model reads this to decide whether to
+// call the tool at all; the field-level docs live in the JSON schema.
+const queryToolDescription = "Browse or search items in the recall index (browse / lexical / semantic / hybrid). " +
+	"With no text and no mode, returns the filtered items newest-first (browse). " +
+	"With text, dispatches to the named retrieval mode (default: semantic). " +
+	"Results are the shared paginated envelope: {results, has_more, cursor}. " +
+	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters."
+
+const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
+	"Tags and entries are additive and idempotent; re-attaching an identical tag or (key,value) pair is a no-op reported in the result. " +
+	"No remove-flavored operation exists on this surface by design."
+
+// queryInputSchema mirrors cmd/recall/query.go's flag surface.
+// Filters use the same {key, value?} grammar as --filter — absent
+// `value` is the any-value key-exists predicate (core.KV.ValueSet=
+// false); present `value` (including empty string) is strict
+// equality (core.KV.ValueSet=true). k is a JSON number; absence
+// yields core.DefaultK inside the core (KHasValue=false), presence
+// (even 0, which the handler then rejects) sets KHasValue=true.
+const queryInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "text":           {"type": "string", "description": "query payload; empty or absent is browse"},
+    "mode":           {"type": "string", "enum": ["browse", "lexical", "semantic", "hybrid"], "description": "retrieval mode; ignored when text is absent"},
+    "source":         {"type": "string", "description": "restrict to items from this source"},
+    "scope":          {"type": "string", "description": "restrict to items in this scope"},
+    "author":         {"type": "string", "description": "restrict to items from this author"},
+    "after":          {"type": "string", "description": "RFC3339 lower bound (inclusive)"},
+    "before":         {"type": "string", "description": "RFC3339 upper bound (inclusive)"},
+    "filters": {
+      "type": "array",
+      "description": "metadata-or-annotation predicates; each entry is {key, value?}. Absent value = any-value key-exists; present value (including \"\") = strict equality.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key":   {"type": "string"},
+          "value": {"type": "string"}
+        },
+        "required": ["key"]
+      }
+    },
+    "half_life_days": {"type": "number", "description": "recency-bias half-life in days (SR-5.3); positive finite. Absent or 0 disables decay."},
+    "k":              {"type": "integer", "description": "page size; absent → core default (8), max 50"},
+    "max_total":      {"type": "integer", "description": "cumulative delivery cap across the cursor chain; absent → core default"},
+    "cursor":         {"type": "string", "description": "opaque resume token from a prior page; exclusive with every fresh-query parameter"}
+  }
+}`
+
+// annotateInputSchema mirrors cmd/recall/annotate.go's flag surface.
+// The item reference is either item_id OR (source + external_id) —
+// the handler rejects "both" and "neither" the same way the CLI does.
+const annotateInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "item_id":     {"type": "integer", "description": "internal item ID (> 0); mutually exclusive with source + external_id"},
+    "source":      {"type": "string", "description": "source component of the (source, external_id) reference (paired with external_id)"},
+    "external_id": {"type": "string", "description": "external_id component of the (source, external_id) reference (paired with source)"},
+    "tags":        {"type": "array", "items": {"type": "string"}, "description": "bare tags to attach (repeatable)"},
+    "entries": {
+      "type": "array",
+      "description": "key/value entries to attach (repeatable)",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key":   {"type": "string"},
+          "value": {"type": "string"}
+        },
+        "required": ["key", "value"]
+      }
+    }
+  }
+}`
+
+// queryFilterArg is the wire shape of one filters[] entry. Value is
+// a *string so json.Unmarshal preserves the "absent vs present"
+// distinction the core needs to set KV.ValueSet correctly.
+type queryFilterArg struct {
+	Key   string  `json:"key"`
+	Value *string `json:"value,omitempty"`
+}
+
+// queryEntryArg is the wire shape of one annotate entries[] entry.
+// Value is required by the schema so a plain string suffices.
+type queryEntryArg struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// queryArgs decodes recall_query's arguments. K, MaxTotal, and
+// HalfLifeDays are pointers so the handler can mirror the CLI's
+// Changed() discipline (an explicit 0 or a negative value is a
+// validation error; absence takes the core default).
+type queryArgs struct {
+	Text         string           `json:"text,omitempty"`
+	Mode         string           `json:"mode,omitempty"`
+	Source       string           `json:"source,omitempty"`
+	Scope        string           `json:"scope,omitempty"`
+	Author       string           `json:"author,omitempty"`
+	After        string           `json:"after,omitempty"`
+	Before       string           `json:"before,omitempty"`
+	Filters      []queryFilterArg `json:"filters,omitempty"`
+	HalfLifeDays *float64         `json:"half_life_days,omitempty"`
+	K            *int             `json:"k,omitempty"`
+	MaxTotal     *int             `json:"max_total,omitempty"`
+	Cursor       string           `json:"cursor,omitempty"`
+}
+
+// annotateArgs decodes recall_annotate's arguments. ItemID is a
+// pointer so 0 (an explicit rejected value) is distinct from
+// absence (the "must use source + external_id" branch).
+type annotateArgs struct {
+	ItemID     *int64          `json:"item_id,omitempty"`
+	Source     string          `json:"source,omitempty"`
+	ExternalID string          `json:"external_id,omitempty"`
+	Tags       []string        `json:"tags,omitempty"`
+	Entries    []queryEntryArg `json:"entries,omitempty"`
+}
+
+// handleQuery decodes recall_query arguments, mirrors the CLI's
+// surface validation, and calls the injected QueryFunc. Errors from
+// argument parsing or validation surface as tool errors (IsError=
+// true); errors from the core surface the same way, with typed
+// error shapes (core.CursorError, core.UnknownModeError) reshaped
+// so the model sees the offending parameter name.
+func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*sdk.CallToolResult, error) {
+	var args queryArgs
+	if len(req.Params.Arguments) > 0 {
+		if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+			return toolError("recall_query: invalid arguments: " + err.Error()), nil
+		}
+	}
+
+	// --cursor exclusivity (SR-5.4), mirroring cmd/recall/query.go's
+	// cursorConflictFlags. Naming the offender is required so the
+	// caller can drop exactly the wrong parameter rather than
+	// reconstructing the prior fresh-query from memory.
+	cursorSet := args.Cursor != ""
+	if cursorSet {
+		var offenders []string
+		if args.Text != "" {
+			offenders = append(offenders, "text")
+		}
+		if args.Mode != "" {
+			offenders = append(offenders, "mode")
+		}
+		if args.Source != "" {
+			offenders = append(offenders, "source")
+		}
+		if args.Scope != "" {
+			offenders = append(offenders, "scope")
+		}
+		if args.Author != "" {
+			offenders = append(offenders, "author")
+		}
+		if args.After != "" {
+			offenders = append(offenders, "after")
+		}
+		if args.Before != "" {
+			offenders = append(offenders, "before")
+		}
+		if len(args.Filters) > 0 {
+			offenders = append(offenders, "filters")
+		}
+		if args.K != nil {
+			offenders = append(offenders, "k")
+		}
+		if args.MaxTotal != nil {
+			offenders = append(offenders, "max_total")
+		}
+		if args.HalfLifeDays != nil {
+			offenders = append(offenders, "half_life_days")
+		}
+		if len(offenders) > 0 {
+			return toolError(fmt.Sprintf(
+				"recall_query: cursor is exclusive with fresh-query parameters; remove: %s",
+				strings.Join(offenders, ", "))), nil
+		}
+	}
+
+	// Numeric-surface validation (SR-5.1 / SR-5.3). Mirrors the CLI
+	// rejects for --k / --max-total / --half-life-days: an explicit
+	// non-positive value is a surface error; absence delegates to
+	// the core's default.
+	kHasValue := args.K != nil
+	kVal := 0
+	if kHasValue {
+		kVal = *args.K
+		if kVal <= 0 {
+			return toolError(fmt.Sprintf("recall_query: k must be >= 1 (got %d)", kVal)), nil
+		}
+		if kVal > core.MaxK {
+			return toolError(fmt.Sprintf("recall_query: k must be <= %d (got %d)", core.MaxK, kVal)), nil
+		}
+	}
+	maxTotal := 0
+	if args.MaxTotal != nil {
+		maxTotal = *args.MaxTotal
+		if maxTotal <= 0 {
+			return toolError(fmt.Sprintf("recall_query: max_total must be >= 1 (got %d)", maxTotal)), nil
+		}
+	}
+	halfLifeDays := 0.0
+	if args.HalfLifeDays != nil {
+		halfLifeDays = *args.HalfLifeDays
+		switch {
+		case math.IsNaN(halfLifeDays):
+			return toolError("recall_query: half_life_days must be a positive finite number (got NaN)"), nil
+		case math.IsInf(halfLifeDays, 0):
+			return toolError(fmt.Sprintf("recall_query: half_life_days must be a positive finite number (got %v)", halfLifeDays)), nil
+		case halfLifeDays <= 0:
+			return toolError(fmt.Sprintf("recall_query: half_life_days must be > 0 (got %v)", halfLifeDays)), nil
+		}
+	}
+
+	afterT, err := parseRFC3339("after", args.After)
+	if err != nil {
+		return toolError("recall_query: " + err.Error()), nil
+	}
+	beforeT, err := parseRFC3339("before", args.Before)
+	if err != nil {
+		return toolError("recall_query: " + err.Error()), nil
+	}
+
+	pairs, perr := buildKVPairs(args.Filters)
+	if perr != nil {
+		return toolError("recall_query: " + perr.Error()), nil
+	}
+
+	filter, ferr := core.NewFilter(core.FilterSpec{
+		Source: args.Source,
+		Scope:  args.Scope,
+		Author: args.Author,
+		After:  afterT,
+		Before: beforeT,
+		Pairs:  pairs,
+	})
+	if ferr != nil {
+		return toolError("recall_query: " + ferr.Error()), nil
+	}
+
+	page, qerr := fn(ctx, core.PageRequest{
+		Filter:       filter,
+		K:            kVal,
+		KHasValue:    kHasValue,
+		Text:         args.Text,
+		Mode:         coretype.RetrievalMode(args.Mode),
+		MaxTotal:     maxTotal,
+		Cursor:       args.Cursor,
+		HalfLifeDays: halfLifeDays,
+	})
+	if qerr != nil {
+		return toolError(reshapeQueryError(qerr)), nil
+	}
+	return renderPage(page)
+}
+
+// handleAnnotate decodes recall_annotate arguments, validates the
+// item reference discriminator + entries, and calls the injected
+// AnnotateFunc. Core-level typed errors (empty payload, invalid
+// tag/key, item-not-found) surface as tool errors with their own
+// error strings — those messages already identify the offending
+// input; naming the MCP parameter would duplicate the reference.
+func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFunc) (*sdk.CallToolResult, error) {
+	var args annotateArgs
+	if len(req.Params.Arguments) > 0 {
+		if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+			return toolError("recall_annotate: invalid arguments: " + err.Error()), nil
+		}
+	}
+
+	ref, rerr := buildItemRef(args)
+	if rerr != nil {
+		return toolError("recall_annotate: " + rerr.Error()), nil
+	}
+
+	entries := make([]core.AnnotateEntry, 0, len(args.Entries))
+	for _, e := range args.Entries {
+		entries = append(entries, core.AnnotateEntry{Key: e.Key, Value: e.Value})
+	}
+
+	res, aerr := fn(ctx, core.AnnotateRequest{
+		Ref:     ref,
+		Tags:    append([]string(nil), args.Tags...),
+		Entries: entries,
+	})
+	if aerr != nil {
+		return toolError("recall_annotate: " + reshapeAnnotateError(aerr)), nil
+	}
+	return renderAnnotate(res)
+}
+
+// buildItemRef enforces the "exactly one form" contract that
+// cmd/recall/annotate.go's parseAnnotateRef pins: item_id XOR
+// (source + external_id); neither and both are validation errors
+// naming the conflict. A zero item_id (explicit) is rejected the
+// same way the CLI rejects a non-positive positional argument.
+func buildItemRef(args annotateArgs) (core.ItemRef, error) {
+	haveID := args.ItemID != nil
+	haveSource := args.Source != ""
+	haveExternal := args.ExternalID != ""
+	haveExternalForm := haveSource || haveExternal
+
+	if haveID && haveExternalForm {
+		return core.ItemRef{}, errors.New(
+			"item reference: item_id and source/external_id are mutually exclusive; supply exactly one form")
+	}
+	if !haveID && !haveExternalForm {
+		return core.ItemRef{}, errors.New(
+			"item reference: supply either item_id or both source and external_id")
+	}
+	if haveID {
+		id := *args.ItemID
+		if id <= 0 {
+			return core.ItemRef{}, fmt.Errorf("item reference: item_id %d: must be > 0", id)
+		}
+		return core.ItemRefByID(id), nil
+	}
+	if !haveSource || !haveExternal {
+		return core.ItemRef{}, fmt.Errorf(
+			"item reference: source and external_id must be supplied together (got source=%q, external_id=%q)",
+			args.Source, args.ExternalID)
+	}
+	return core.ItemRefByExternal(args.Source, args.ExternalID), nil
+}
+
+// buildKVPairs converts wire filter entries into core.KV. The
+// pointer-nil-ness of Value is the ValueSet discriminator: nil ⇒
+// any-value key-exists (bare `--filter <key>` on the CLI); non-nil
+// ⇒ strict equality (including the empty-string form). An empty
+// key is a validation error naming the entry position.
+func buildKVPairs(in []queryFilterArg) ([]core.KV, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]core.KV, 0, len(in))
+	for i, e := range in {
+		if e.Key == "" {
+			return nil, fmt.Errorf("filters[%d]: empty key", i)
+		}
+		kv := core.KV{Key: e.Key}
+		if e.Value != nil {
+			kv.Value = *e.Value
+			kv.ValueSet = true
+		}
+		out = append(out, kv)
+	}
+	return out, nil
+}
+
+// parseRFC3339 is the MCP equivalent of cmd/recall/query.go's
+// parseTimeFlag. The name argument becomes the offending field
+// signposted in the error message.
+func parseRFC3339(name, raw string) (time.Time, error) {
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s: not a valid RFC3339 timestamp: %w", name, err)
+	}
+	return t, nil
+}
+
+// reshapeQueryError rewrites core's typed query errors so the
+// resulting tool-error message names the offending MCP parameter.
+// Mirrors cmd/recall/query.go's flag-name reshaping — the parameter
+// naming shifts (--cursor → cursor, --mode → mode) but the intent
+// is identical: the caller should not have to grep source to learn
+// which input to fix.
+func reshapeQueryError(err error) string {
+	var cerr *core.CursorError
+	if errors.As(err, &cerr) {
+		return "recall_query: cursor: " + cerr.Error()
+	}
+	var ume *core.UnknownModeError
+	if errors.As(err, &ume) {
+		return fmt.Sprintf("recall_query: mode %q: not a valid retrieval mode (want one of: browse, lexical, semantic, hybrid)",
+			string(ume.Mode))
+	}
+	return "recall_query: " + err.Error()
+}
+
+// reshapeAnnotateError trims the core's already-clear messages onto
+// the MCP surface. Same intent as cmd/recall/annotate.go's
+// reshapeAnnotateError: name the requirement in language the
+// caller can act on.
+func reshapeAnnotateError(err error) string {
+	var empty *core.EmptyAnnotateError
+	if errors.As(err, &empty) {
+		return "at least one tag or entry is required"
+	}
+	var inv *core.InvalidAnnotationInputError
+	if errors.As(err, &inv) {
+		switch inv.Field {
+		case "tag":
+			return fmt.Sprintf("tags[%d]: %s", inv.Index, inv.Reason)
+		case "key":
+			return fmt.Sprintf("entries[%d]: key %s", inv.Index, inv.Reason)
+		}
+	}
+	return err.Error()
+}

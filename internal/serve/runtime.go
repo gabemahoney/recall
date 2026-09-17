@@ -89,6 +89,16 @@ type Runtime struct {
 	// through their own Options fields.
 	Store *store.Store
 
+	// Embedder is the resolved semantic embedder — set only when the
+	// env-var seam produced a usable backend at OpenRuntime time.
+	// Binding surfaces (the MCP recall_query tool, the REST query
+	// endpoint) forward this handle to core.QueryPage via
+	// core.WithEmbedder when non-nil so semantic / hybrid modes can
+	// reach the vector backend without a per-request resolve. Lexical
+	// and browse queries never touch it, so a nil Embedder still
+	// serves those modes.
+	Embedder core.Embedder
+
 	// workers holds the started background workers in construction
 	// order. Close stops them in REVERSE order (summary before
 	// chunk before embed) so upstream drainers finish before their
@@ -140,6 +150,7 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	case emb == nil:
 		warn(logSink, "embed/chunk workers disabled: no embedder configured")
 	default:
+		rt.Embedder = emb
 		if err := rt.startEmbedWorker(ctx, emb, logSink); err != nil {
 			warn(logSink, "embed worker disabled: %v", err)
 		}
