@@ -22,8 +22,10 @@ package testkit
 //	// then run the CLI; it will construct the fake with THIS table.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/embed/fake"
@@ -57,4 +59,57 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 		tb.Fatalf("testkit.WriteFakeConceptTableJSON: write %q: %v", path, err)
 	}
 	return path
+}
+
+// Process-wide fake concept table cache. Written once per `go test`
+// invocation into an os.MkdirTemp directory that is intentionally not
+// registered for cleanup — sync.Once means we don't know which test
+// to attach a Cleanup to. Same discipline as EnsureRecallBinary; the
+// whole tree lives under $TMPDIR and is reaped by the OS.
+var (
+	sharedFakeConceptTableOnce sync.Once
+	sharedFakeConceptTablePath string
+	sharedFakeConceptTableErr  error
+)
+
+// EnsureFakeConceptTablePath lazily materialises testkit's canonical
+// concept table to a temp file that survives for the whole `go test`
+// invocation and returns its absolute path. Errors are returned to the
+// caller (not fatalled) so it's usable from callers without a
+// testing.TB — sanitisedServeEnv() being the primary consumer.
+//
+// The default-priming purpose (E14 t2.o7w.kh.33 rework — fake-tier
+// probes need a table to load): serve subprocesses started via
+// StartServe or the acceptance test/serve_lifecycle_test.go harness
+// inherit RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE=<this
+// path>, so the tier-aware availability probe reports the embedder
+// healthy by default. A test that wants a different tier can still
+// override via ServeOptions.Env.
+func EnsureFakeConceptTablePath() (string, error) {
+	sharedFakeConceptTableOnce.Do(func() {
+		tbl, err := NewFakeConceptTable()
+		if err != nil {
+			sharedFakeConceptTableErr = fmt.Errorf("build concept table: %w", err)
+			return
+		}
+		blob, err := fake.MarshalConceptTableJSON(tbl)
+		if err != nil {
+			sharedFakeConceptTableErr = fmt.Errorf("marshal concept table: %w", err)
+			return
+		}
+		dir, err := os.MkdirTemp("", "recall-testkit-fake-tier-")
+		if err != nil {
+			sharedFakeConceptTableErr = fmt.Errorf("mkdir: %w", err)
+			return
+		}
+		sharedFakeConceptTablePath = filepath.Join(dir, FakeConceptTableFilename)
+		if err := os.WriteFile(sharedFakeConceptTablePath, blob, 0o600); err != nil {
+			sharedFakeConceptTableErr = fmt.Errorf("write %q: %w", sharedFakeConceptTablePath, err)
+			return
+		}
+	})
+	if sharedFakeConceptTableErr != nil {
+		return "", sharedFakeConceptTableErr
+	}
+	return sharedFakeConceptTablePath, nil
 }

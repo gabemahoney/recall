@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // unmarshalQueryPage decodes the E5 page-shaped `recall query --json`
@@ -58,11 +59,33 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 
 // isolate scrubs environment so Execute doesn't inherit a real state dir and
 // pins HOME to a temp dir so any accidental default resolution stays hermetic.
+//
+// After scrubbing, isolate primes the fake embedder tier — RECALL_EMBEDDER=fake
+// plus the process-wide testkit concept table path — so every in-process CLI
+// test defaults to a self-contained, network-free embedder. Rationale: E14
+// t2.o7w.kh.33 Task 1 introduced a query-refusal gate that fires when the
+// SR-8 embedder probe reports down. A one-shot CLI without a primed fake tier
+// resolves the default TEI endpoint, dials the loopback default, the probe
+// reports down (no TEI process on this VM), and every query — including
+// browse — refuses. Priming the fake tier here matches SR-10.2's unit-tier
+// CLI seam convention (see primeFakeEmbedderEnvM in query_semantic_e2e_test.go)
+// so a caller relying on `isolate` alone gets the same green-by-default
+// behaviour without every test file re-priming.
+//
+// A test that WANTS a different tier can override with t.Setenv after
+// calling isolate — later Setenv wins.
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.StateDirEnvVar, "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("HOME", t.TempDir())
+	// Prime the fake tier — see the file-header rationale.
+	path, err := testkit.EnsureFakeConceptTablePath()
+	if err != nil {
+		t.Fatalf("isolate: prime fake concept table: %v", err)
+	}
+	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
+	t.Setenv(config.FakeConceptTablePathEnvVar, path)
 }
 
 func run(t *testing.T, args ...string) (int, string, string) {

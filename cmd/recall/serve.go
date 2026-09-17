@@ -48,6 +48,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
@@ -174,7 +175,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// tail is almost always an operator mistake and silently
 			// dropping it would hide the misconfiguration until the
 			// next Slack message went missing.
-			tailStopped, tailFatal, err := startSlackTail(runCtx, rt, stateDir, stderr)
+			tailStopped, tailFatal, tailHealth, err := startSlackTail(runCtx, rt, stateDir, stderr)
 			if err != nil {
 				return err
 			}
@@ -184,10 +185,23 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				}
 			}()
 
+			// SR-8 availability provider for the resident-process
+			// surfaces. Built AFTER the tail so its live composite is
+			// available; a nil tailHealth (no Slack credentials
+			// configured) probes down with ReasonTailDown, which is
+			// the correct "ingest not running" answer.
+			availProbes := rt.BuildAvailabilityProbes(tailHealth, stderr)
+
+			// Query gate wiring (SR-4.2): the serve path's query
+			// closure passes the same provider through
+			// core.WithAvailability so every query — via REST or MCP —
+			// inherits the pre-dispatch refusal gate.
+			rt.Availability = availProbes
+
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				rest.New(restPort, buildRESTDeps(rt)),
-				mcp.New(stateDir, buildMCPDeps(rt)),
+				rest.New(restPort, buildRESTDeps(rt, availProbes)),
+				mcp.New(stateDir, buildMCPDeps(rt, availProbes)),
 			)
 
 			runDone := make(chan error, 1)
@@ -303,6 +317,12 @@ func buildQueryClosure(rt *serve.Runtime) func(ctx context.Context, req core.Pag
 		if rt.Embedder != nil {
 			opts = append(opts, core.WithEmbedder(rt.Embedder))
 		}
+		// SR-4.2 pre-dispatch refusal gate. Passed at every query
+		// call site so no mode (semantic, lexical, hybrid, browse)
+		// can bypass the gate when the query path is down.
+		if rt.Availability != nil {
+			opts = append(opts, core.WithAvailability(rt.Availability))
+		}
 		return core.QueryPage(ctx, rt.Store, req, opts...)
 	}
 }
@@ -323,19 +343,31 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // neither depends on the other); the shared builders above keep the
 // wiring DRY without dragging a shared package into existence for two
 // functions.
-func buildMCPDeps(rt *serve.Runtime) mcp.Deps {
+func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
 	return mcp.Deps{
 		Query:    buildQueryClosure(rt),
 		Annotate: buildAnnotateClosure(rt),
+		Status:   buildStatusClosure(prov),
 	}
 }
 
 // buildRESTDeps assembles the REST surface's Deps from the shared
 // closures. See buildMCPDeps for the DRY / duplication rationale.
-func buildRESTDeps(rt *serve.Runtime) rest.Deps {
+func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider) rest.Deps {
 	return rest.Deps{
 		Query:    buildQueryClosure(rt),
 		Annotate: buildAnnotateClosure(rt),
+		Status:   buildStatusClosure(prov),
+	}
+}
+
+// buildStatusClosure binds the SR-8 provider into the shared
+// core.Status closure both binding surfaces reuse. Kept alongside the
+// query / annotate closure builders so the surface Deps types stay
+// symmetric and the provider is threaded through a single seam.
+func buildStatusClosure(prov core.StatusProvider) func(ctx context.Context) availability.Status {
+	return func(ctx context.Context) availability.Status {
+		return core.Status(ctx, prov)
 	}
 }
 
@@ -460,14 +492,14 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 // conversations.info resolver, and a lazily-initialised permalinker
 // backed by auth.test. Tail.Run closes the events channel on return so
 // the dispatch consumer goroutine exits cleanly on shutdown.
-func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer) (chan struct{}, <-chan error, error) {
+func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, stderr io.Writer) (chan struct{}, <-chan error, availability.TailSignals, error) {
 	cfg := slack.LoadTokenConfigFromEnv()
 	if !cfg.Configured() {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	client, err := slack.NewClient(cfg, slack.Options{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 	// Tail is constructed with a deferred OnConnect that fires the
 	// gap repairer's OnConnect once the repairer is wired below. A
@@ -485,7 +517,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
 	// Permalinker: probe auth.test once at startup for the workspace
@@ -522,7 +554,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:   stderr,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack tail: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack tail: %w", err)
 	}
 
 	// Gap repair (E13 t3.o7w.jy.it.8x): on every (re)connect, catch
@@ -548,26 +580,26 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 	}
 	runner, err := backfill.NewExecRunner(execCfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: runner: %w", err)
 	}
 	marks, err := backfill.LoadMarks(runner.StagingRoot())
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: marks: %w", err)
 	}
 	lister, err := backfill.NewExecChannelLister(execCfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: lister: %w", err)
 	}
 	storedItems := rt.NewSlackStoredItemsLister()
 	if storedItems == nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: stored-items lister nil (runtime not initialised)")
 	}
 	fetcher, err := slack.NewGapFetcher(slack.GapFetcherConfig{
 		API:     client.API(),
 		LogSink: stderr,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: fetcher: %w", err)
 	}
 	reconciler, err := slack.NewReconciler(slack.ReconcilerConfig{
 		Dispatcher: dispatcher,
@@ -579,7 +611,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:   stderr,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: reconciler: %w", err)
 	}
 	repairer, err := slack.NewGapRepairer(slack.GapRepairerConfig{
 		Fetcher:    fetcher,
@@ -590,9 +622,18 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		LogSink:    stderr,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
+		return nil, nil, nil, fmt.Errorf("slack gap-repair: orchestrator: %w", err)
 	}
 	repairerOnConnect = repairer.OnConnect
+
+	// E14 SR-8 tail composite: TailConnected && GapRepairComplete.
+	// Passed to the availability provider so a live re-connect
+	// (TailConnected=false) or an in-progress gap repair
+	// (GapRepairComplete=false) is reported as the ingest path down
+	// with the ingest tail reason. The composite ITSELF never sees a
+	// nil source here — both `tail` and `repairer` are constructed
+	// above under the fail-fast wiring posture.
+	health := slack.NewHealth(tail, repairer)
 
 	done := make(chan struct{})
 	// Buffered so the tail goroutine can post its terminal error and
@@ -626,7 +667,7 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		}
 	}()
 	fmt.Fprintln(stderr, "recall serve: slack Socket Mode tail started")
-	return done, fatal, nil
+	return done, fatal, health, nil
 }
 
 // resolveShutdownGrace reads the ShutdownGraceEnvVar test seam and

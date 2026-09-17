@@ -44,6 +44,7 @@ package serve
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +52,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/embed/fake"
@@ -89,6 +91,16 @@ type Runtime struct {
 	// pass it to core.QueryPage / core.Annotate; workers hold it
 	// through their own Options fields.
 	Store *store.Store
+
+	// Availability is the SR-8 status provider assembled by
+	// BuildAvailabilityProbes. cmd/recall/serve.go sets this after
+	// the Slack tail has been wired so the composite carries the
+	// live tail signals. Binding surfaces read it: buildQueryClosure
+	// passes it to core.WithAvailability so every query on the
+	// resident-process path inherits the pre-dispatch refusal gate
+	// (SR-4.2); the REST /v1/status and MCP recall_status closures
+	// call its Status method (via core.Status).
+	Availability core.StatusProvider
 
 	// Embedder is the resolved semantic embedder — set only when the
 	// env-var seam produced a usable backend at OpenRuntime time.
@@ -364,6 +376,60 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 	}
 	rt.workers = append(rt.workers, w)
 	return nil
+}
+
+// BuildAvailabilityProbes assembles the SR-8 status provider for the
+// resident-process REST + MCP surfaces. The five signals come from:
+//
+//   - DB: rt.Store.DB() — always present once OpenRuntime returned.
+//   - Embedder: a TEI health seam resolved from the same env-var
+//     precedence as the embed worker; a mis-configured or unreachable
+//     TEI reports the corresponding probe down at Status() time.
+//   - Chunker: a llama-server health seam via llm.HTTPClient.Health.
+//   - Tail: the caller-supplied composite (E13's slack.Health). A nil
+//     tail is legal — the tail probe reports down with ReasonTailDown,
+//     which matches the SR-8 contract for an absent ingest tail.
+//   - Upgrade: the canonical upgrade-state reader over the store DB.
+//
+// Sidecar client constructor failures (mis-configured endpoint) log a
+// one-line warning to logSink and leave the seam nil so the probe
+// reports down with the standard reason string. logSink==nil is
+// treated as io.Discard.
+//
+// The returned *availability.Probes satisfies core.StatusProvider —
+// callers pass it to both the /v1/status body handler (via
+// core.Status) and core.WithAvailability (via the query call site).
+func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSink io.Writer) *availability.Probes {
+	if logSink == nil {
+		logSink = io.Discard
+	}
+	// Tier-aware embedder health seam. See resolveEmbedderHealth
+	// (oneshot.go) for the RECALL_EMBEDDER tier semantics — the same
+	// helper serves resident-process and one-shot CLI paths so a
+	// fake-tier deployment (unit-tier seam / acceptance harness) does
+	// not silently probe a TEI endpoint that isn't running.
+	embHealth := resolveEmbedderHealth(logSink)
+	var chunkHealth availability.HealthChecker
+	if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
+		if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
+			chunkHealth = c
+		} else {
+			warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+		}
+	} else {
+		warn(logSink, "status: llama-server health seam disabled: %v", lerr)
+	}
+	var db *sql.DB
+	if rt != nil && rt.Store != nil {
+		db = rt.Store.DB()
+	}
+	return &availability.Probes{
+		DB:       db,
+		Embedder: embHealth,
+		Chunker:  chunkHealth,
+		Tail:     tail,
+		Upgrade:  availability.NewUpgradeStateReader(db),
+	}
 }
 
 // resolveLLMClient builds a loopback llama-server client from the

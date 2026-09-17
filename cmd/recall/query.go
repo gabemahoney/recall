@@ -24,6 +24,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/serve"
 )
 
 // validModeSurface is the operator-facing list of --mode values.
@@ -241,7 +242,26 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				HalfLifeDays: halfLifeDays,
 			}
 
-			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, core.WithEmbedder(embedder))
+			// SR-4.2 availability gate: every process that runs a
+			// query must consult the SR-8 provider before mode
+			// dispatch so a down query path refuses ALL modes with
+			// byte-identical text. In a one-shot CLI the provider is
+			// built from the store handle + sidecar health seams;
+			// tail signals are absent by design (see
+			// serve.OpenOneshotAvailability's file header). The
+			// provider's underlying store handle is separate from
+			// the one QueryPageStateDir opens for the query — SQLite
+			// WAL journal mode makes concurrent reads safe.
+			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = av.Close() }()
+
+			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq,
+				core.WithEmbedder(embedder),
+				core.WithAvailability(av.Provider),
+			)
 			if err != nil {
 				// Cursor decode failures surface the codec's re-issue
 				// guidance verbatim; the CLI's job is only to attach

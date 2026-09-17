@@ -857,9 +857,37 @@ func sortStrings(s []string) {
 }
 
 // sanitisedServeEnv returns the parent process env with the recall
-// backend selectors stripped. Matches serve_lifecycle_test.go's
-// serveEnv() intent: a stray value on the developer's shell can't push
-// the subprocess into a backend it can't reach.
+// backend selectors stripped, then APPENDS a fake-tier default:
+// RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
+// process-wide testkit concept table file (EnsureFakeConceptTablePath).
+//
+// Two-part discipline:
+//
+//   - Strip: a stray RECALL_EMBEDDER / RECALL_TEI_ENDPOINT /
+//     RECALL_LLM_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE on the developer's
+//     shell can't steer the subprocess into an unreachable backend.
+//   - Prime: E14 t2.o7w.kh.33's SR-8 status wiring introduced a
+//     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
+//     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
+//     the default TEI tier, dials the loopback default, probe reports
+//     down, and the query-refusal gate refuses EVERY query — including
+//     browse — under SR-8's no-partial-degradation rule. Priming the
+//     env to the fake tier here matches SR-10.2's "unit-tier CLI seam"
+//     convention so every harness run defaults to a self-contained,
+//     network-free embedder.
+//
+// Callers that WANT a different tier append their own env vars via
+// ServeOptions.Env — later Env entries override earlier ones per the
+// os/exec KEY=VALUE last-wins rule, so a caller supplying
+// RECALL_EMBEDDER=tei + a live RECALL_TEI_ENDPOINT still gets the TEI
+// tier without a helper.
+//
+// Errors from EnsureFakeConceptTablePath propagate as a warning-only
+// signal: the priming pair is dropped so the sanitised env stays
+// forward-compatible with callers that supply their own tier. In that
+// (extremely unlikely) path the subprocess reverts to the default TEI
+// tier and callers see the pre-fix behavior — same as before this
+// rework.
 func sanitisedServeEnv() []string {
 	strip := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
@@ -868,7 +896,7 @@ func sanitisedServeEnv() []string {
 		"RECALL_FAKE_CONCEPT_TABLE": {},
 	}
 	parent := os.Environ()
-	out := make([]string, 0, len(parent))
+	out := make([]string, 0, len(parent)+2)
 	for _, kv := range parent {
 		eq := strings.IndexByte(kv, '=')
 		if eq < 0 {
@@ -879,6 +907,12 @@ func sanitisedServeEnv() []string {
 			continue
 		}
 		out = append(out, kv)
+	}
+	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
+		out = append(out,
+			"RECALL_EMBEDDER=fake",
+			"RECALL_FAKE_CONCEPT_TABLE="+path,
+		)
 	}
 	return out
 }

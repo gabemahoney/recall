@@ -1,0 +1,411 @@
+package availability_test
+
+// Shared status-struct serialization tests (t3.o7w.kh.33.k4). The three
+// binding surfaces (CLI `recall status`, REST GET /v1/status, MCP
+// recall_status) share ONE availability.Status struct; its JSON shape
+// IS the cross-surface contract. This file exercises every documented
+// state combination through the standard library json.Marshal path and
+// pins:
+//
+//   - Top-level and sub-object field NAMES (via testkit constants).
+//   - PathState values ("operational" / "not_operational").
+//   - Reason presence-iff-down semantics (omitempty on operational,
+//     required non-empty on not-operational).
+//   - Upgrade sub-object presence-iff-in-progress semantics (omitempty
+//     pointer on the outer struct; all three fields on the inner
+//     sub-object emitted unconditionally).
+//
+// No inline JSON literals appear in test bodies — every expected field
+// name, enum value, and key set is a testkit constant. If the wire
+// contract changes, the diff lives in one place (testkit/status_shapes.go)
+// rather than across three binding test files.
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// decode round-trips a Status through json.Marshal → json.Unmarshal so
+// tests inspect keys and values through the standard library exactly
+// as a binding consumer would. The intermediate raw JSON is returned so
+// individual tests can also assert absence of a specific token
+// ("reason" must NOT appear at all when the path is operational).
+func decode(t *testing.T, s availability.Status) (raw string, out map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal(Status): %v", err)
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("json.Unmarshal(Status): %v (raw=%s)", err, b)
+	}
+	return string(b), out
+}
+
+// assertKeySet fails when the actual key set of m is not exactly want
+// (order-insensitive). Named helper because every state combination
+// asserts a key set at least once.
+func assertKeySet(t *testing.T, label string, m map[string]any, want []string) {
+	t.Helper()
+	got := make([]string, 0, len(m))
+	for k := range m {
+		got = append(got, k)
+	}
+	sort.Strings(got)
+	wantSorted := append([]string(nil), want...)
+	sort.Strings(wantSorted)
+	if strings.Join(got, ",") != strings.Join(wantSorted, ",") {
+		t.Fatalf("%s: JSON key set = %v, want %v", label, got, wantSorted)
+	}
+}
+
+// mustPath fetches a nested map at m[key] or fails.
+func mustPath(t *testing.T, label string, m map[string]any, key string) map[string]any {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("%s: missing key %q", label, key)
+	}
+	child, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("%s.%s: want JSON object, got %T", label, key, v)
+	}
+	return child
+}
+
+// mustString fetches a string at m[key] or fails.
+func mustString(t *testing.T, label string, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("%s: missing key %q", label, key)
+	}
+	s, ok := v.(string)
+	if !ok {
+		t.Fatalf("%s.%s: want JSON string, got %T", label, key, v)
+	}
+	return s
+}
+
+// assertPathOperational pins the shape of a PathStatus that is
+// operational: state=="operational" AND the reason field is absent
+// entirely (omitempty). The raw JSON is passed in so the "reason field
+// nowhere in this sub-object" check can look for the substring without
+// re-marshaling.
+func assertPathOperational(t *testing.T, label string, m map[string]any, rawParent string) {
+	t.Helper()
+	assertKeySet(t, label, m, testkit.PathStatusKeysOperational)
+	if state := mustString(t, label, m, testkit.StatusFieldState); state != testkit.StatusStateOperational {
+		t.Fatalf("%s.%s: want %q, got %q", label, testkit.StatusFieldState, testkit.StatusStateOperational, state)
+	}
+	// Sanity: rawParent should not include a reason under this path;
+	// the key-set assertion above proves it, this reads as a tripwire.
+	_ = rawParent
+}
+
+// assertPathDown pins the shape of a PathStatus that is not-operational:
+// keys are {state, reason}, state=="not_operational", reason is a
+// non-empty string equal to wantReason.
+func assertPathDown(t *testing.T, label string, m map[string]any, wantReason string) {
+	t.Helper()
+	assertKeySet(t, label, m, testkit.PathStatusKeysDown)
+	if state := mustString(t, label, m, testkit.StatusFieldState); state != testkit.StatusStateNotOperational {
+		t.Fatalf("%s.%s: want %q, got %q", label, testkit.StatusFieldState, testkit.StatusStateNotOperational, state)
+	}
+	got := mustString(t, label, m, testkit.StatusFieldReason)
+	if got == "" {
+		t.Fatalf("%s.%s: must be non-empty when state=%q", label, testkit.StatusFieldReason, testkit.StatusStateNotOperational)
+	}
+	if got != wantReason {
+		t.Fatalf("%s.%s: got %q, want %q", label, testkit.StatusFieldReason, got, wantReason)
+	}
+}
+
+// TestStatusJSON_BothOperational pins the no-upgrade, both-paths-up
+// shape: top-level {query, ingest} only (upgrade elided), each path is
+// PathStatusKeysOperational.
+func TestStatusJSON_BothOperational(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+	}
+	raw, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathOperational(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), raw)
+	assertPathOperational(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), raw)
+	// No reason token anywhere when both paths are up (both are
+	// omitempty-elided).
+	if strings.Contains(raw, `"`+testkit.StatusFieldReason+`"`) {
+		t.Fatalf("both-operational Status must not emit a %q key anywhere: raw=%s", testkit.StatusFieldReason, raw)
+	}
+	if strings.Contains(raw, `"`+testkit.StatusFieldUpgrade+`"`) {
+		t.Fatalf("both-operational Status must not emit an %q key: raw=%s", testkit.StatusFieldUpgrade, raw)
+	}
+}
+
+// TestStatusJSON_QueryDown_DatabaseReason pins the query-only-down
+// shape with the database reason: query is a keyed-both PathStatus,
+// ingest remains operational-only.
+func TestStatusJSON_QueryDown_DatabaseReason(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+	}
+	raw, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathDown(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), availability.ReasonDatabaseUnavailable)
+	assertPathOperational(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), raw)
+	if strings.Contains(raw, `"`+testkit.StatusFieldUpgrade+`"`) {
+		t.Fatalf("no-upgrade Status must not emit an %q key: raw=%s", testkit.StatusFieldUpgrade, raw)
+	}
+}
+
+// TestStatusJSON_IngestDown_ChunkerReason pins the ingest-only-down
+// shape with the chunker reason (D5: chunker/tail gate ingest only).
+func TestStatusJSON_IngestDown_ChunkerReason(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown},
+	}
+	raw, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathOperational(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), raw)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonChunkerDown)
+}
+
+// TestStatusJSON_IngestDown_TailReason exercises the second ingest-only
+// reason branch so the (chunker vs tail) alternative surfaces under
+// the same shape assertion.
+func TestStatusJSON_IngestDown_TailReason(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+	}
+	_, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonTailDown)
+}
+
+// TestStatusJSON_BothDown_DatabaseReason pins the both-paths-down shape
+// where a shared dependency (DB) collapsed both. Reason strings must be
+// present on both paths.
+func TestStatusJSON_BothDown_DatabaseReason(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+	}
+	raw, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathDown(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), availability.ReasonDatabaseUnavailable)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonDatabaseUnavailable)
+	if strings.Contains(raw, `"`+testkit.StatusFieldUpgrade+`"`) {
+		t.Fatalf("no-upgrade Status must not emit an %q key: raw=%s", testkit.StatusFieldUpgrade, raw)
+	}
+}
+
+// TestStatusJSON_BothDown_EmbedderQueryChunkerIngest exercises the D5
+// independent-reason case: query is down for one dependency (embedder),
+// ingest is down for a different dependency (chunker). Each path
+// carries its OWN reason string — the wire format keeps them separate.
+func TestStatusJSON_BothDown_EmbedderQueryChunkerIngest(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown},
+	}
+	_, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	assertPathDown(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), availability.ReasonEmbedderDown)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), availability.ReasonChunkerDown)
+}
+
+// TestStatusJSON_UpgradeInProgress_WithCounts pins the upgrade shape
+// with a Total>0 (E15 has counted the work). The upgrade sub-object
+// carries all three keys, in_progress==true, done/total match the
+// input, and the reason string on each path is exactly
+// FormatUpgradeReason of the same UpgradeProgress. D5 precedence: an
+// in-progress upgrade collapses BOTH paths to not-operational with the
+// same reason.
+func TestStatusJSON_UpgradeInProgress_WithCounts(t *testing.T) {
+	prog := availability.UpgradeProgress{InProgress: true, Done: 3, Total: 10}
+	reason := availability.FormatUpgradeReason(prog)
+	if reason == "" {
+		t.Fatalf("FormatUpgradeReason returned empty for in-progress input")
+	}
+	s := availability.Status{
+		Query:   availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Upgrade: &prog,
+	}
+	_, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysWithUpgrade)
+	assertPathDown(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), reason)
+	assertPathDown(t, "Status."+testkit.StatusFieldIngest, mustPath(t, "Status", m, testkit.StatusFieldIngest), reason)
+
+	up := mustPath(t, "Status", m, testkit.StatusFieldUpgrade)
+	assertKeySet(t, "Status."+testkit.StatusFieldUpgrade, up, testkit.UpgradeProgressKeys)
+
+	inProg, ok := up[testkit.StatusFieldInProgress].(bool)
+	if !ok || !inProg {
+		t.Fatalf("upgrade.%s: want bool true, got %v (%T)", testkit.StatusFieldInProgress, up[testkit.StatusFieldInProgress], up[testkit.StatusFieldInProgress])
+	}
+	// json numbers decode to float64.
+	done, ok := up[testkit.StatusFieldDone].(float64)
+	if !ok || int(done) != prog.Done {
+		t.Fatalf("upgrade.%s: want %d, got %v (%T)", testkit.StatusFieldDone, prog.Done, up[testkit.StatusFieldDone], up[testkit.StatusFieldDone])
+	}
+	total, ok := up[testkit.StatusFieldTotal].(float64)
+	if !ok || int(total) != prog.Total {
+		t.Fatalf("upgrade.%s: want %d, got %v (%T)", testkit.StatusFieldTotal, prog.Total, up[testkit.StatusFieldTotal], up[testkit.StatusFieldTotal])
+	}
+}
+
+// TestStatusJSON_UpgradeInProgress_TotalZero exercises the E15 "not yet
+// counted" branch: Total==0 still emits the upgrade sub-object with all
+// three keys, and the reason string reduces to the bare
+// ReasonUpgradeInProgress constant (no " re-embedded X of Y" suffix).
+func TestStatusJSON_UpgradeInProgress_TotalZero(t *testing.T) {
+	prog := availability.UpgradeProgress{InProgress: true, Done: 0, Total: 0}
+	reason := availability.FormatUpgradeReason(prog)
+	if reason != availability.ReasonUpgradeInProgress {
+		t.Fatalf("FormatUpgradeReason(Total=0): got %q, want %q", reason, availability.ReasonUpgradeInProgress)
+	}
+	s := availability.Status{
+		Query:   availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Upgrade: &prog,
+	}
+	_, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysWithUpgrade)
+	up := mustPath(t, "Status", m, testkit.StatusFieldUpgrade)
+	assertKeySet(t, "Status."+testkit.StatusFieldUpgrade, up, testkit.UpgradeProgressKeys)
+
+	total, _ := up[testkit.StatusFieldTotal].(float64)
+	if int(total) != 0 {
+		t.Fatalf("upgrade.%s: want 0, got %v", testkit.StatusFieldTotal, total)
+	}
+	done, _ := up[testkit.StatusFieldDone].(float64)
+	if int(done) != 0 {
+		t.Fatalf("upgrade.%s: want 0, got %v", testkit.StatusFieldDone, done)
+	}
+}
+
+// TestStatusJSON_UpgradeAbsent_WhenPointerNil pins the omitempty
+// contract on Status.Upgrade: a nil pointer elides the entire sub-object
+// from the wire form. This is the invariant every binding depends on to
+// know "no upgrade" reads as "no upgrade key" rather than "upgrade: null".
+func TestStatusJSON_UpgradeAbsent_WhenPointerNil(t *testing.T) {
+	s := availability.Status{
+		Query:   availability.PathStatus{State: availability.StateOperational},
+		Ingest:  availability.PathStatus{State: availability.StateOperational},
+		Upgrade: nil,
+	}
+	raw, m := decode(t, s)
+	if _, present := m[testkit.StatusFieldUpgrade]; present {
+		t.Fatalf("nil Status.Upgrade must elide the %q key entirely: raw=%s", testkit.StatusFieldUpgrade, raw)
+	}
+	if strings.Contains(raw, `"`+testkit.StatusFieldUpgrade+`"`) {
+		t.Fatalf("nil Status.Upgrade must not emit the %q key literal anywhere: raw=%s", testkit.StatusFieldUpgrade, raw)
+	}
+	// null must not appear anywhere in a fully-operational status doc.
+	if strings.Contains(raw, "null") {
+		t.Fatalf("both-operational Status must not contain null anywhere: raw=%s", raw)
+	}
+}
+
+// TestStatusJSON_ReasonAbsentIffOperational is the property assertion
+// pairing state and reason across every combination the aggregator can
+// produce. It's the identity property: for each of the four (query,
+// ingest) x (operational, not_operational) combinations, reason MUST
+// be absent iff state is operational.
+func TestStatusJSON_ReasonAbsentIffOperational(t *testing.T) {
+	cases := []struct {
+		name  string
+		query availability.PathStatus
+		inges availability.PathStatus
+	}{
+		{
+			"both_operational",
+			availability.PathStatus{State: availability.StateOperational},
+			availability.PathStatus{State: availability.StateOperational},
+		},
+		{
+			"query_down_only",
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+			availability.PathStatus{State: availability.StateOperational},
+		},
+		{
+			"ingest_down_only",
+			availability.PathStatus{State: availability.StateOperational},
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		},
+		{
+			"both_down",
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := availability.Status{Query: tc.query, Ingest: tc.inges}
+			_, m := decode(t, s)
+			for _, side := range []struct {
+				name string
+				want availability.PathStatus
+			}{
+				{testkit.StatusFieldQuery, tc.query},
+				{testkit.StatusFieldIngest, tc.inges},
+			} {
+				child := mustPath(t, "Status", m, side.name)
+				_, reasonPresent := child[testkit.StatusFieldReason]
+				operational := side.want.State == availability.StateOperational
+				if operational && reasonPresent {
+					t.Fatalf("%s: operational path must elide %q (got %v)", side.name, testkit.StatusFieldReason, child[testkit.StatusFieldReason])
+				}
+				if !operational && !reasonPresent {
+					t.Fatalf("%s: not-operational path must include a non-empty %q", side.name, testkit.StatusFieldReason)
+				}
+				if !operational {
+					if got := mustString(t, side.name, child, testkit.StatusFieldReason); got == "" {
+						t.Fatalf("%s: %q must be non-empty when not operational", side.name, testkit.StatusFieldReason)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestStatusJSON_UpgradePresentIffInProgress pairs the outer-pointer
+// omitempty with the FormatUpgradeReason semantics: passing an
+// UpgradeProgress with InProgress=false via a non-nil pointer would
+// still serialize as an object with in_progress=false. The contract we
+// pin: bindings signal "not upgrading" by passing Upgrade=nil; a
+// non-nil pointer means "upgrade sub-object present" regardless of the
+// bool.
+func TestStatusJSON_UpgradePresentIffInProgress(t *testing.T) {
+	// Non-nil, InProgress=true → upgrade key present.
+	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 2}
+	s := availability.Status{
+		Query:   availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)},
+		Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)},
+		Upgrade: &prog,
+	}
+	_, m := decode(t, s)
+	if _, present := m[testkit.StatusFieldUpgrade]; !present {
+		t.Fatalf("non-nil in-progress Upgrade must emit %q key", testkit.StatusFieldUpgrade)
+	}
+
+	// Nil pointer → upgrade key absent.
+	s2 := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+	}
+	_, m2 := decode(t, s2)
+	if _, present := m2[testkit.StatusFieldUpgrade]; present {
+		t.Fatalf("nil Upgrade must elide %q key", testkit.StatusFieldUpgrade)
+	}
+}

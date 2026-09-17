@@ -29,6 +29,7 @@ package rest
 import (
 	"context"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
 
@@ -44,7 +45,16 @@ type QueryFunc func(ctx context.Context, req core.PageRequest) (*core.Page, erro
 // closure the assembler builds, not passed through this package.
 type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error)
 
-// Deps is the dependency-injection bundle New receives. Both closures
+// StatusFunc is the core.Status closure the resident-process
+// assembler binds at construction. It fans out through the wired
+// availability.Probes and returns the shared status struct. Kept as
+// a function rather than a *availability.Probes reference so this
+// package holds only ONE dependency shape (a closure) across all
+// three routes — the assembler owns provider construction; the
+// binding renders.
+type StatusFunc func(ctx context.Context) availability.Status
+
+// Deps is the dependency-injection bundle New receives. Every closure
 // must be non-nil; New validates that so a mis-wired call surfaces at
 // construction rather than mid-request.
 type Deps struct {
@@ -54,6 +64,11 @@ type Deps struct {
 	// Annotate invokes core.Annotate against the assembled store.
 	// Must not be nil.
 	Annotate AnnotateFunc
+	// Status invokes core.Status against the assembled availability
+	// provider. Must not be nil — a mis-wired serve that returned a
+	// nil status closure would emit HTTP 200 with a defaulted "both
+	// paths down" body and never surface the wiring bug.
+	Status StatusFunc
 }
 
 // queryFilterReq is one entry of the request's filters[] array. Value

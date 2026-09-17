@@ -41,13 +41,18 @@ import (
 const (
 	QueryPath    = "/v1/query"
 	AnnotatePath = "/v1/annotate"
+	StatusPath   = "/v1/status"
 )
 
-// registerRoutes attaches the query and annotate handlers to mux under
-// the POST-only guard. Called exactly once per Server, at Start.
+// registerRoutes attaches the query, annotate, and status handlers to
+// mux. The two data-touching routes sit behind the POST-only guard;
+// GET /v1/status uses methodGET so a stray POST (or a browser probe)
+// gets the same 405-with-JSON body as the other routes see on a wrong
+// verb. Called exactly once per Server, at Start.
 func registerRoutes(mux *http.ServeMux, deps Deps) {
 	mux.Handle(QueryPath, methodPOST(newQueryHandler(deps.Query)))
 	mux.Handle(AnnotatePath, methodPOST(newAnnotateHandler(deps.Annotate)))
+	mux.Handle(StatusPath, methodGET(newStatusHandler(deps.Status)))
 }
 
 // methodPOST wraps h so that any non-POST request returns 405 with a
@@ -60,6 +65,22 @@ func methodPOST(h http.Handler) http.Handler {
 			w.Header().Set("Allow", http.MethodPost)
 			writeJSONError(w, http.StatusMethodNotAllowed,
 				"method not allowed; use POST")
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// methodGET is the read-only sibling of methodPOST for /v1/status. A
+// non-GET verb gets 405 with Allow: GET so a stray POST from a probe
+// or a curl-with-wrong-verb shows the operator the correct method
+// without having to consult docs.
+func methodGET(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed,
+				"method not allowed; use GET")
 			return
 		}
 		h.ServeHTTP(w, r)

@@ -24,6 +24,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 )
 
@@ -63,6 +64,25 @@ func renderAnnotate(res core.AnnotateResult) (*sdk.CallToolResult, error) {
 			&sdk.TextContent{Text: string(buf)},
 		},
 		StructuredContent: res,
+	}, nil
+}
+
+// renderStatus builds a CallToolResult whose StructuredContent is the
+// shared availability.Status and whose Content is a single TextContent
+// carrying the same JSON bytes. Same MarshalIndent + dual-attach
+// discipline as renderPage / renderAnnotate — a client reading the
+// text content sees byte-identical output to a client reading the
+// structured content.
+func renderStatus(s availability.Status) (*sdk.CallToolResult, error) {
+	buf, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return toolError(fmt.Sprintf("recall_status: encode result: %v", err)), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: s,
 	}, nil
 }
 

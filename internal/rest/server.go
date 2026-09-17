@@ -92,6 +92,9 @@ func New(port int, deps Deps) *Server {
 	if deps.Annotate == nil {
 		panic("rest.New: Deps.Annotate is nil")
 	}
+	if deps.Status == nil {
+		panic("rest.New: Deps.Status is nil")
+	}
 	return &Server{port: port, deps: deps}
 }
 

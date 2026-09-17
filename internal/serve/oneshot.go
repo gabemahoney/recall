@@ -1,0 +1,213 @@
+package serve
+
+// One-shot availability wiring for a non-resident CLI process (E14
+// t2.o7w.kh.33 Task 1). Two callers today:
+//
+//   - `recall status` (cmd/recall/status.go) — renders the SR-8 status
+//     shared struct on all three surfaces; the one-shot CLI variant
+//     builds its provider here, then calls core.Status through it.
+//   - `recall query`  (cmd/recall/query.go)  — the pre-dispatch
+//     query-refusal gate (SR-4.2) must hold in every process that
+//     runs a query, including a one-shot CLI. The provider built here
+//     is passed to core.QueryPageStateDir via core.WithAvailability.
+//
+// # Why here, not cmd/recall
+//
+// Bindings under cmd/ may not import internal/store (SR-7.1 grep
+// audit). The availability probes need a *sql.DB for ProbeDB and
+// UpgradeStateReader — that means opening the store. So the store
+// open + probe wiring live inside internal/serve (this file), which
+// is the process host, and cmd/recall reaches the provider through a
+// small handle exposing only core.StatusProvider + Close().
+//
+// # Why not Runtime
+//
+// serve.OpenRuntime starts background workers (embed / chunk /
+// summary / propagate). A `recall status` invocation must NOT start
+// those — the CLI is expected to fan out its probes, print, and exit.
+// A separate OpenOneshotAvailability keeps the two lifecycles cleanly
+// distinct: worker start-up only happens for `recall serve`.
+//
+// # Tail signals in a one-shot process
+//
+// A one-shot CLI has no Slack tail — Probes.Tail is nil, which makes
+// ProbeTail report down with ReasonTailDown. That is the correct
+// SR-8 answer for a CLI-only inspection: the ingest tail is not
+// running in this process. It never triggers query refusal (D5 splits
+// query vs ingest; tail-down is an ingest signal). If a resident
+// `recall serve` is running against the same state directory, its
+// SR-8 status is the one an operator queries via GET /v1/status or
+// the MCP tool — and that surface DOES see the live tail signals via
+// the resident-process wiring in cmd/recall/serve.go.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/llm"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// OneshotAvailability is the handle a one-shot CLI holds while
+// serving its single status render (or its single query). Close
+// closes the underlying store handle; the provider must not be used
+// after Close returns.
+type OneshotAvailability struct {
+	// Provider is the SR-8 fan-out provider. Satisfies
+	// core.StatusProvider (Status + QueryRefusalReason) so a caller
+	// can pass it to either core.Status or core.WithAvailability
+	// without repeating the interface dance.
+	Provider core.StatusProvider
+
+	store *store.Store
+}
+
+// OpenOneshotAvailability opens the store at stateDir and assembles
+// an availability.Probes over the four one-shot-relevant signals: DB
+// (via *store.Store.DB()), TEI embedder health (via tei.Client.Probe),
+// llama-server chunker health (via llm.HTTPClient.Health), and the
+// canonical upgrade-state reader. A sidecar whose client constructor
+// rejects the configured endpoint (mis-configured RECALL_TEI_ENDPOINT
+// / RECALL_LLM_ENDPOINT) surfaces as an operator-facing warning on
+// logSink and a nil health seam — the corresponding probe then reports
+// down with ReasonEmbedderDown / ReasonChunkerDown, matching the SR-8
+// contract for an absent dependency.
+//
+// logSink is used only at construction for one-line warnings; pass
+// io.Discard to suppress. A nil logSink is treated as io.Discard.
+func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvailability, error) {
+	if stateDir == "" {
+		return nil, errors.New("serve.OpenOneshotAvailability: state directory is required")
+	}
+	if logSink == nil {
+		logSink = io.Discard
+	}
+	s, err := store.Open(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("serve.OpenOneshotAvailability: %w", err)
+	}
+
+	// Embedder health seam — tier-aware. See resolveEmbedderHealth
+	// for the rationale: the fake tier serves embeds in-process, so
+	// the availability probe must NOT dial a TEI endpoint that isn't
+	// running under a fake-tier deployment.
+	embHealth := resolveEmbedderHealth(logSink)
+
+	// llama-server (chunker) health seam. llm.HTTPClient satisfies
+	// availability.HealthChecker directly via its Health method.
+	var chunkHealth availability.HealthChecker
+	if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
+		if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
+			chunkHealth = c
+		} else {
+			warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+		}
+	} else {
+		warn(logSink, "status: llama-server health seam disabled: %v", lerr)
+	}
+
+	probes := &availability.Probes{
+		DB:       s.DB(),
+		Embedder: embHealth,
+		Chunker:  chunkHealth,
+		// Tail deliberately nil — see the file-header comment.
+		Tail:    nil,
+		Upgrade: availability.NewUpgradeStateReader(s.DB()),
+	}
+	return &OneshotAvailability{Provider: probes, store: s}, nil
+}
+
+// Close releases the underlying store handle. Idempotent — a second
+// call is a no-op.
+func (o *OneshotAvailability) Close() error {
+	if o == nil || o.store == nil {
+		return nil
+	}
+	err := o.store.Close()
+	o.store = nil
+	return err
+}
+
+// resolveEmbedderHealth returns an availability.HealthChecker for the
+// embedder path that mirrors the SAME tier resolution the query and
+// ingest workers use (RECALL_EMBEDDER). The tier switch here MUST
+// match cmd/recall/query.go's resolveEmbedder and Runtime's
+// resolveEmbedder, because the probe's decision — "is the embedder
+// usable?" — is the SR-8 answer to the same question those two ask.
+// A drift here re-introduces the pre-fix bug: a fake-tier deployment
+// (unit-tier CLI seam / test harness) whose TEI endpoint is
+// unreachable would see its probe report the embedder down and every
+// query — semantic, lexical, hybrid, browse — would refuse under
+// SR-8's no-partial-degradation rule (browse and lexical don't touch
+// the embedder, but SR-8 collapses embedder-down onto the whole query
+// path).
+//
+// Tier semantics:
+//
+//   - Empty or "tei": resolve the TEI endpoint through the standard
+//     config precedence and use tei.Client.Probe as the health seam
+//     (the pre-fix behaviour).
+//   - "fake":         the fake concept-basis embedder serves embeds
+//     in-process — no network dependency to be down. When the concept
+//     table loads successfully (matches what the CLI's resolveEmbedder
+//     requires), health is a no-op function that always returns nil.
+//     A missing / malformed table logs a warning and leaves the seam
+//     nil so the probe reports down with ReasonEmbedderDown, matching
+//     the operator's actual state (the fake tier can't serve embeds
+//     without a loaded table).
+//   - Anything else:  unknown tier — leave the seam nil so the probe
+//     reports down; the resolver at the query call site will surface
+//     the same "unknown tier" error to the operator.
+//
+// logSink==nil is treated as io.Discard.
+func resolveEmbedderHealth(logSink io.Writer) availability.HealthChecker {
+	if logSink == nil {
+		logSink = io.Discard
+	}
+	tier := strings.ToLower(strings.TrimSpace(os.Getenv(config.EmbedderEnvVar)))
+	switch tier {
+	case config.EmbedderTierFake:
+		path := os.Getenv(config.FakeConceptTablePathEnvVar)
+		if path == "" {
+			warn(logSink, "status: fake embedder health seam disabled: %s is empty",
+				config.FakeConceptTablePathEnvVar)
+			return nil
+		}
+		if _, err := fake.LoadConceptTable(path); err != nil {
+			warn(logSink, "status: fake embedder health seam disabled: %v", err)
+			return nil
+		}
+		// In-process, no network — always healthy. Wrapping in
+		// HealthCheckFunc keeps the seam a HealthChecker so
+		// availability.Probes treats it identically to a TEI client.
+		return availability.HealthCheckFunc(func(ctx context.Context) error { return nil })
+	case "", config.EmbedderTierTEI:
+		endpoint, err := config.ResolveTEIEndpoint("")
+		if err != nil {
+			warn(logSink, "status: TEI health seam disabled: %v", err)
+			return nil
+		}
+		c, cerr := tei.New(tei.Options{BaseURL: endpoint})
+		if cerr != nil {
+			warn(logSink, "status: TEI health seam disabled: %v", cerr)
+			return nil
+		}
+		return availability.HealthCheckFunc(func(ctx context.Context) error {
+			_, perr := c.Probe(ctx)
+			return perr
+		})
+	default:
+		warn(logSink, "status: embedder health seam disabled: unknown %s=%q",
+			config.EmbedderEnvVar, tier)
+		return nil
+	}
+}

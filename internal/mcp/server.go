@@ -55,6 +55,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 )
@@ -71,8 +72,14 @@ type QueryFunc func(ctx context.Context, req core.PageRequest) (*core.Page, erro
 // closure the assembler builds, not passed through this package.
 type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error)
 
+// StatusFunc is the core.Status closure the assembler binds. Kept as
+// a closure rather than a *availability.Probes reference so this
+// package holds one dependency shape across every tool — the
+// assembler owns provider construction; the tool renders.
+type StatusFunc func(ctx context.Context) availability.Status
+
 // Deps is the dependency-injection bundle the assembler hands to
-// [New]. Both closures must be non-nil; New validates that so a
+// [New]. Every closure must be non-nil; New validates that so a
 // mis-wired call surfaces at construction rather than mid-request.
 type Deps struct {
 	// Query invokes core.QueryPage against the assembled store +
@@ -81,6 +88,9 @@ type Deps struct {
 	// Annotate invokes core.Annotate against the assembled store.
 	// Must not be nil.
 	Annotate AnnotateFunc
+	// Status invokes core.Status against the assembled availability
+	// provider. Must not be nil.
+	Status StatusFunc
 }
 
 // implName + implVersion identify the MCP server in the tool
@@ -98,6 +108,7 @@ const (
 const (
 	queryToolName    = "recall_query"
 	annotateToolName = "recall_annotate"
+	statusToolName   = "recall_status"
 )
 
 // newSDKServer builds an *sdk.Server with the two recall tools
@@ -111,6 +122,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	}
 	if deps.Annotate == nil {
 		panic("mcp.newSDKServer: Deps.Annotate is nil")
+	}
+	if deps.Status == nil {
+		panic("mcp.newSDKServer: Deps.Status is nil")
 	}
 
 	s := sdk.NewServer(&sdk.Implementation{
@@ -134,6 +148,14 @@ func newSDKServer(deps Deps) *sdk.Server {
 		return handleAnnotate(ctx, req, deps.Annotate)
 	})
 
+	s.AddTool(&sdk.Tool{
+		Name:        statusToolName,
+		Description: statusToolDescription,
+		InputSchema: json.RawMessage(statusInputSchema),
+	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return handleStatus(ctx, req, deps.Status)
+	})
+
 	return s
 }
 
@@ -149,6 +171,20 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
 	"Tags and entries are additive and idempotent; re-attaching an identical tag or (key,value) pair is a no-op reported in the result. " +
 	"No remove-flavored operation exists on this surface by design."
+
+const statusToolDescription = "Report the SR-8 availability of the query and ingest paths as observed from the recall service. " +
+	"Two independent binary path states plus an optional in-progress upgrade progress fragment; " +
+	"the result is the shared availability.Status struct. Takes no arguments. " +
+	"Always succeeds regardless of path state — a down path is data, not an error (design decision D2)."
+
+// statusInputSchema has no properties: recall_status is a nullary tool.
+// additionalProperties=false so a caller that passes a stray argument
+// sees a schema rejection at the SDK boundary rather than silent drop.
+const statusInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}`
 
 // queryInputSchema mirrors cmd/recall/query.go's flag surface.
 // Filters use the same {key, value?} grammar as --filter — absent
@@ -522,6 +558,31 @@ func reshapeQueryError(err error) string {
 			string(ume.Mode))
 	}
 	return "recall_query: " + err.Error()
+}
+
+// handleStatus fans out to the injected StatusFunc and renders the
+// shared availability.Status. Per design decision D2 the status tool
+// ALWAYS returns a success result — a down path is data, not an error.
+// The tool takes no arguments; a stray argument is rejected by the
+// JSON schema (additionalProperties=false) before we get here, so a
+// non-empty Arguments payload is a caller bug we surface as a tool
+// error rather than silently discard.
+func handleStatus(ctx context.Context, req *sdk.CallToolRequest, fn StatusFunc) (*sdk.CallToolResult, error) {
+	if len(req.Params.Arguments) > 0 {
+		// The schema already forbids properties; an argument body that
+		// is not "{}" would fail schema validation upstream. Defense in
+		// depth: if the caller sent something other than the empty
+		// object (a client that skips schema validation), name the
+		// constraint rather than pretend to render.
+		var probe map[string]any
+		if err := json.Unmarshal(req.Params.Arguments, &probe); err != nil {
+			return toolError("recall_status: invalid arguments: " + err.Error()), nil
+		}
+		if len(probe) > 0 {
+			return toolError("recall_status: takes no arguments"), nil
+		}
+	}
+	return renderStatus(fn(ctx))
 }
 
 // reshapeAnnotateError trims the core's already-clear messages onto

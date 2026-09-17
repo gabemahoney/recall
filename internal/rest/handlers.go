@@ -206,6 +206,19 @@ func newQueryHandler(fn QueryFunc) http.Handler {
 	})
 }
 
+// newStatusHandler binds fn behind GET /v1/status. Per design decision
+// D2 the status endpoint ALWAYS answers HTTP 200 with the shared
+// availability.Status struct as the body — a down path is DATA, not an
+// HTTP error. That's the whole point of the SR-8 status surface: an
+// operator (or a monitoring probe) must be able to read the current
+// path states even when both are down. The query-refusal shape (503 +
+// reason string) lives on /v1/query; here we only render.
+func newStatusHandler(fn StatusFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, fn(r.Context()))
+	})
+}
+
 // newAnnotateHandler binds fn behind POST /v1/annotate. Same
 // method-guard assumption as newQueryHandler.
 func newAnnotateHandler(fn AnnotateFunc) http.Handler {

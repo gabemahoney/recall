@@ -134,11 +134,22 @@ func prepareStateDir(t *testing.T) string {
 }
 
 // serveEnv returns a sanitised env for the subprocess: parent env
-// with the recall-specific backend selectors stripped so a stray
-// value on the developer's shell can't push the subprocess into a
-// backend it can't reach. Empty means "resolver returns error and
-// OpenRuntime degrades cleanly" — which is exactly what the
-// lifecycle tests need.
+// with the recall-specific backend selectors stripped, then a
+// fake-tier default appended (RECALL_EMBEDDER=fake +
+// RECALL_FAKE_CONCEPT_TABLE=<process-wide testkit path>).
+//
+// Stripping keeps a stray value on the developer's shell from
+// steering the subprocess into an unreachable backend. Priming the
+// fake tier by default satisfies the SR-8 status wiring (E14
+// t2.o7w.kh.33 Task 1): the tier-aware embedder health probe now
+// requires SOMETHING resolvable, and every acceptance harness that
+// used to be happy with the "resolver returns error" degradation
+// now runs the query-refusal gate that turns embedder-down into a
+// full-query refusal. Priming to the self-contained fake tier keeps
+// the fleet of MCP / REST / cursor equivalence tests network-free
+// and green. A caller that WANTS a different tier appends its own
+// RECALL_EMBEDDER=... via extraEnv on startServe — the child
+// process's KEY=VALUE last-wins rule applies.
 func serveEnv() []string {
 	filtered := os.Environ()[:0:0]
 	strip := map[string]struct{}{
@@ -155,6 +166,12 @@ func serveEnv() []string {
 		}
 		filtered = append(filtered, kv)
 	skip:
+	}
+	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
+		filtered = append(filtered,
+			"RECALL_EMBEDDER=fake",
+			"RECALL_FAKE_CONCEPT_TABLE="+path,
+		)
 	}
 	return filtered
 }
