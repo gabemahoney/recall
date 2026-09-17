@@ -19,13 +19,21 @@ package core
 //
 // # Sort keys
 //
-// The pipeline yields envelopes in deterministic order:
-//   - Ranked (lexical, semantic, hybrid): score DESC, item-ID ASC.
-//   - Browse: timestamp DESC, item-ID DESC.
+// The pipeline yields envelopes in deterministic order, and the tie
+// direction differs by mode. Each mode's keyset compare must mirror
+// that mode's actual pinned total order — otherwise a resume slice
+// either re-delivers the anchor or skips past the item right after it
+// (equal-score-cluster walks are the failure mode: they stall on the
+// anchor or omit siblings).
+//
+//   - Lexical  (internal/store/lexical.go):  score DESC,      item-ID DESC on tie.
+//   - Semantic (internal/store/semantic.go): similarity DESC, item-ID DESC on tie.
+//   - Hybrid   (internal/core/fusion.go):    fused score DESC, item-ID ASC on tie
+//     (E4-pinned "ascending per this ticket").
+//   - Browse:  timestamp DESC, item-ID DESC on tie.
 //
 // The "at-or-before position" predicate implemented here compares
-// against the exact same ordering. The tests writer team pins these
-// invariants in the follow-up task.
+// against the exact same per-mode ordering.
 
 import (
 	"context"
@@ -257,10 +265,10 @@ func validatePageRequest(req PageRequest) (int, int, error) {
 // envelope is after the (non-existent) prior anchor, so envs returns
 // unchanged.
 //
-// Ranked (lexical, semantic, hybrid) uses score DESC, item-ID ASC.
-// Browse uses timestamp DESC, item-ID DESC. The predicate mirrors the
-// pipeline's ordering exactly; anything else would let a "next" page
-// re-deliver the anchor row or skip the row immediately after it.
+// The tie direction is mode-specific and must mirror each pipeline's
+// pinned total order exactly (see atOrBefore doc). If the tie direction
+// disagrees with the pipeline, a resume walk over an equal-key cluster
+// either stalls on the anchor (never advances) or skips a sibling.
 func dropAtOrBefore(envs []coretype.Envelope, mode coretype.RetrievalMode, pos *KeysetPosition) []coretype.Envelope {
 	if pos == nil {
 		return envs
@@ -276,12 +284,25 @@ func dropAtOrBefore(envs []coretype.Envelope, mode coretype.RetrievalMode, pos *
 // atOrBefore reports whether env's ordering position is <= pos under
 // the mode's total order. "<= pos" means "already delivered or the
 // anchor itself"; the resume slice drops these.
+//
+// Per-mode tie directions (must mirror the pinned pipeline order):
+//
+//   - Browse (timestamp DESC, item-ID DESC): equal-timestamp-and-
+//     ID>=pos.ItemID is at-or-before.
+//   - Lexical (BM25 DESC, item-ID DESC — internal/store/lexical.go)
+//     and Semantic (similarity DESC, item-ID DESC —
+//     internal/store/semantic.go): equal-score-and-ID>=pos.ItemID is
+//     at-or-before.
+//   - Hybrid (fused score DESC, item-ID ASC — internal/core/fusion.go,
+//     E4-pinned "ascending per this ticket"): equal-score-and-
+//     ID<=pos.ItemID is at-or-before.
+//
+// A prior implementation used ID ASC ties for ALL ranked modes; that
+// stalled lexical/semantic walks over equal-scored clusters because
+// the compare disagreed with the pipeline's ID-DESC tie direction.
 func atOrBefore(env coretype.Envelope, mode coretype.RetrievalMode, pos KeysetPosition) bool {
 	envID := smallestConstituentID(env)
 	if mode == coretype.RetrievalModeBrowse {
-		// timestamp DESC, item-ID DESC — larger timestamps come first;
-		// on ties, larger IDs come first. env is at-or-before pos iff
-		// its timestamp is strictly greater, OR equal-and-ID>=pos.ID.
 		if env.Timestamp.After(pos.Timestamp) {
 			return true
 		}
@@ -290,15 +311,19 @@ func atOrBefore(env coretype.Envelope, mode coretype.RetrievalMode, pos KeysetPo
 		}
 		return envID >= pos.ItemID
 	}
-	// Ranked: score DESC, item-ID ASC. env is at-or-before pos iff its
-	// score is strictly greater, OR equal-and-ID<=pos.ID.
+	// Ranked: score DESC. Tie direction mode-split (see doc above).
 	if env.Score > pos.SortKey {
 		return true
 	}
 	if env.Score < pos.SortKey {
 		return false
 	}
-	return envID <= pos.ItemID
+	if mode == coretype.RetrievalModeHybrid {
+		// fused: item-ID ASC on tie.
+		return envID <= pos.ItemID
+	}
+	// lexical / semantic: item-ID DESC on tie.
+	return envID >= pos.ItemID
 }
 
 // positionFrom builds the KeysetPosition anchoring the last delivered

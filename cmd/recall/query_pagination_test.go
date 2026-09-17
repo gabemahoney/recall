@@ -1,0 +1,453 @@
+package main
+
+// CLI-surface pagination validation tests (t3.o7w.4z.p1.np). Drives
+// `recall query` in-process via Execute, asserting:
+//
+//   - SR-5.4 --cursor exclusivity: every fresh-query parameter that
+//     exists today (positional text, --mode, --source, --scope,
+//     --after, --before, --author, --filter, --k, --max-total)
+//     combined with --cursor must yield a non-zero exit whose stderr
+//     names the offending parameter. No combination silently succeeds.
+//   - --max-total <=0 and explicit --k 0 / --k 51 rejected BEFORE any
+//     DB access (a bogus state-dir path is used so a "reached the
+//     store" bug would surface as a state-dir error, not a k/max-total
+//     error).
+//   - Malformed cursor → re-issue error, non-zero exit.
+//   - k absent → default 8 observable in page size.
+//   - Golden-path pagination: multi-page fresh query emits
+//     has_more:true + cursor; resume yields the next page with no
+//     overlap; the final page omits the cursor key ENTIRELY (assert
+//     ABSENCE in the JSON, not empty string).
+//
+// Suffix P keeps helpers distinct from the existing B / L / M / S
+// suffixes in this package.
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// runP drives Execute in-process. Wrapper exists only to keep the
+// helper names in this file suffixed P per package convention.
+func runP(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	return run(t, args...)
+}
+
+// mintCursorP produces a valid cursor by running a fresh multi-page
+// query and extracting the page-1 cursor. Every --cursor exclusivity
+// case reuses this to distinguish "rejected because of the conflict"
+// from "rejected because the cursor itself was malformed" — a shared
+// bad-cursor value would confound the two failure modes.
+func mintCursorP(t *testing.T, stateDir string) string {
+	t.Helper()
+	code, stdout, stderr := runP(t,
+		"--state-dir", stateDir,
+		"query",
+		"--source", string(testkit.SourceSlackfake),
+		"--scope", testkit.ChannelSecTriageRing,
+		"--k", "4",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("mintCursorP: exit %d. stderr=%q", code, stderr)
+	}
+	var page struct {
+		Results []map[string]any `json:"results"`
+		HasMore bool             `json:"has_more"`
+		Cursor  *string          `json:"cursor,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+		t.Fatalf("mintCursorP: parse: %v (%q)", err, stdout)
+	}
+	if !page.HasMore || page.Cursor == nil {
+		t.Fatalf("mintCursorP: page 1 must have has_more:true + cursor; got has_more=%v cursor=%v",
+			page.HasMore, page.Cursor)
+	}
+	return *page.Cursor
+}
+
+// TestQueryPagination_CursorExclusivity_P pins SR-5.4 --cursor
+// exclusivity for every fresh-query parameter that exists TODAY. Every
+// case must exit non-zero AND stderr must name the offending
+// parameter. The positive-cursor value is minted at test time so a
+// codec change (new version byte, new payload field) doesn't invalidate
+// a hardcoded token here.
+func TestQueryPagination_CursorExclusivity_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+	validCursor := mintCursorP(t, h.StateDir)
+
+	cases := []struct {
+		name       string
+		extraArgs  []string
+		wantInErr  string // substring the CLI must name in stderr
+	}{
+		{
+			name:      "positional text",
+			extraArgs: []string{"some query text"},
+			wantInErr: "[text]",
+		},
+		{
+			name:      "--mode",
+			extraArgs: []string{"--mode", "lexical"},
+			wantInErr: "--mode",
+		},
+		{
+			name:      "--source",
+			extraArgs: []string{"--source", string(testkit.SourceSlackfake)},
+			wantInErr: "--source",
+		},
+		{
+			name:      "--scope",
+			extraArgs: []string{"--scope", testkit.ChannelSecTriageRing},
+			wantInErr: "--scope",
+		},
+		{
+			name:      "--after",
+			extraArgs: []string{"--after", testkit.TimestampBeforeAll},
+			wantInErr: "--after",
+		},
+		{
+			name:      "--before",
+			extraArgs: []string{"--before", testkit.TimestampAfterAll},
+			wantInErr: "--before",
+		},
+		{
+			name:      "--author",
+			extraArgs: []string{"--author", testkit.AuthorMiraOkafor},
+			wantInErr: "--author",
+		},
+		{
+			name:      "--filter",
+			extraArgs: []string{"--filter", "k1=v1"},
+			wantInErr: "--filter",
+		},
+		{
+			name:      "--k",
+			extraArgs: []string{"--k", "5"},
+			wantInErr: "--k",
+		},
+		{
+			name:      "--max-total",
+			extraArgs: []string{"--max-total", "50"},
+			wantInErr: "--max-total",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--state-dir", h.StateDir, "query", "--cursor", validCursor}
+			args = append(args, tc.extraArgs...)
+			code, _, stderr := runP(t, args...)
+			if code == 0 {
+				t.Fatalf("--cursor + %s must exit non-zero (silent success would ship a mixed request)",
+					tc.name)
+			}
+			if !strings.Contains(stderr, tc.wantInErr) {
+				t.Fatalf("stderr must name %q; got %q", tc.wantInErr, stderr)
+			}
+			if !strings.Contains(stderr, "--cursor") {
+				t.Fatalf("stderr must name --cursor as the exclusivity source; got %q", stderr)
+			}
+		})
+	}
+}
+
+// TestQueryPagination_MaxTotalRejected_P pins that --max-total 0 and
+// negative values are rejected BEFORE the store is opened. A bogus
+// state-dir path is passed so a "reached the store" bug would surface
+// as a state-dir error rather than a max-total error — the assertion
+// on --max-total in stderr wouldn't fire.
+func TestQueryPagination_MaxTotalRejected_P(t *testing.T) {
+	isolate(t)
+	for _, val := range []string{"0", "-1", "-100"} {
+		val := val
+		t.Run("--max-total="+val, func(t *testing.T) {
+			bogus := filepath.Join(t.TempDir(), "nonexistent")
+			code, _, stderr := runP(t,
+				"--state-dir", bogus,
+				"query",
+				"--max-total", val,
+			)
+			if code == 0 {
+				t.Fatalf("--max-total %s must exit non-zero", val)
+			}
+			if !strings.Contains(stderr, "--max-total") {
+				t.Fatalf("stderr must name --max-total; got %q", stderr)
+			}
+		})
+	}
+}
+
+// TestQueryPagination_ExplicitKZeroRejected_P pins that --k 0
+// (KHasValue=true, K=0) is rejected. Distinct from the "k absent"
+// case which defaults to DefaultK — the explicit zero must NOT
+// silently default; the operator asked for 0 and the CLI refuses.
+func TestQueryPagination_ExplicitKZeroRejected_P(t *testing.T) {
+	isolate(t)
+	bogus := filepath.Join(t.TempDir(), "nonexistent")
+	code, _, stderr := runP(t,
+		"--state-dir", bogus,
+		"query",
+		"--k", "0",
+	)
+	if code == 0 {
+		t.Fatalf("--k 0 must exit non-zero (explicit zero must not silently default)")
+	}
+	if !strings.Contains(stderr, "--k") {
+		t.Fatalf("stderr must name --k; got %q", stderr)
+	}
+}
+
+// TestQueryPagination_KOverMaxRejected_P pins that --k above core.MaxK
+// (=50) is rejected before any DB access. Complements the k=51 case
+// in query_flags_test.go by verifying the bogus-state-dir preflight
+// path (i.e., the store is never touched).
+func TestQueryPagination_KOverMaxRejected_P(t *testing.T) {
+	isolate(t)
+	bogus := filepath.Join(t.TempDir(), "nonexistent")
+	code, _, stderr := runP(t,
+		"--state-dir", bogus,
+		"query",
+		"--k", "51",
+	)
+	if code == 0 {
+		t.Fatalf("--k 51 must exit non-zero")
+	}
+	if !strings.Contains(stderr, "--k") {
+		t.Fatalf("stderr must name --k; got %q", stderr)
+	}
+}
+
+// TestQueryPagination_MalformedCursorRejected_P pins that a malformed
+// resume token surfaces as a non-zero exit AND that stderr names
+// --cursor so an operator knows which flag to fix. Two shapes:
+//
+//   - Garbage string (not base64-URL): reject in the codec's decode
+//     step.
+//   - Empty string: currently would be treated as "no cursor" — but
+//     an operator passing --cursor='' explicitly asked to resume;
+//     surface validation should distinguish. If not enforced today,
+//     this subtest documents the behavior expected AT MINIMUM: the
+//     garbage case must fail.
+func TestQueryPagination_MalformedCursorRejected_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, _, stderr := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--cursor", "not-a-valid-base64url-cursor-token!!!",
+	)
+	if code == 0 {
+		t.Fatalf("malformed --cursor must exit non-zero")
+	}
+	if !strings.Contains(stderr, "--cursor") {
+		t.Fatalf("stderr must name --cursor for a codec re-issue error; got %q", stderr)
+	}
+}
+
+// TestQueryPagination_KAbsentDefaultsToEight_P is the observable form
+// of "k defaults to 8": a fresh query with no --k against a scope
+// containing > 8 items must return exactly 8 results (and has_more:
+// true since more remain under the DefaultMaxTotal quota).
+func TestQueryPagination_KAbsentDefaultsToEight_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// ChannelEngInfraEmberwatch carries 15 items; the default k=8
+	// caps page 1 there. Using --scope keeps the observation
+	// contained to a single channel without depending on the total
+	// corpus size.
+	code, stdout, stderr := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("default-k query: exit %d. stderr=%q", code, stderr)
+	}
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) != 8 {
+		t.Fatalf("default --k page size = %d, want 8 (DefaultK)", len(envs))
+	}
+}
+
+// TestQueryPagination_GoldenPathTwoPageWalk_P is the SR-5.4 end-to-end
+// pin at the CLI surface. Same corpus/query as the testkit
+// pagination entry (scope=target scope, k=4, 7 items), driven
+// through the CLI JSON path:
+//
+//   1. Page 1 has 4 results, has_more:true, a cursor key present in
+//      the JSON.
+//   2. Resume via that cursor returns 3 results, has_more:false, and
+//      the JSON output MUST omit the "cursor" key entirely (assert
+//      key ABSENCE via a raw-map inspection, not the decoded pointer
+//      — a present-but-empty string would decode to a non-nil pointer
+//      but fail this stronger check).
+//   3. Union of page 1 ∪ page 2 = 7 unique item IDs, no overlap.
+func TestQueryPagination_GoldenPathTwoPageWalk_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// Page 1.
+	code1, out1, err1 := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--source", string(testkit.SourceSlackfake),
+		"--scope", testkit.ChannelSecTriageRing,
+		"--k", "4",
+		"--json",
+	)
+	if code1 != 0 {
+		t.Fatalf("page 1: exit %d. stderr=%q", code1, err1)
+	}
+	var page1 struct {
+		Results []map[string]any `json:"results"`
+		HasMore bool             `json:"has_more"`
+		Cursor  *string          `json:"cursor,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(out1), &page1); err != nil {
+		t.Fatalf("page 1 parse: %v (%q)", err, out1)
+	}
+	if len(page1.Results) != 4 {
+		t.Fatalf("page 1 result count = %d, want 4", len(page1.Results))
+	}
+	if !page1.HasMore {
+		t.Fatalf("page 1 has_more = false, want true (7 items > k=4)")
+	}
+	if page1.Cursor == nil {
+		t.Fatalf("page 1 cursor missing; a non-final page must issue a resume token")
+	}
+	// Raw-key check: on a non-final page, the JSON MUST contain the
+	// "cursor" key. Complements the typed decode above.
+	if !strings.Contains(out1, `"cursor"`) {
+		t.Fatalf("page 1 JSON must contain \"cursor\" key; got %q", out1)
+	}
+
+	// Page 2 (resume).
+	code2, out2, err2 := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--cursor", *page1.Cursor,
+		"--json",
+	)
+	if code2 != 0 {
+		t.Fatalf("page 2: exit %d. stderr=%q", code2, err2)
+	}
+	var page2 struct {
+		Results []map[string]any `json:"results"`
+		HasMore bool             `json:"has_more"`
+		Cursor  *string          `json:"cursor,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(out2), &page2); err != nil {
+		t.Fatalf("page 2 parse: %v (%q)", err, out2)
+	}
+	if len(page2.Results) != 3 {
+		t.Fatalf("page 2 result count = %d, want 3 (7 - 4)", len(page2.Results))
+	}
+	if page2.HasMore {
+		t.Fatalf("page 2 has_more = true, want false (final page)")
+	}
+	if page2.Cursor != nil {
+		t.Fatalf("page 2 cursor = %q, want nil (final page must omit cursor)", *page2.Cursor)
+	}
+
+	// KEY ABSENCE (not empty string) — the design pin. Round-trip
+	// the JSON through a generic map so we can inspect the top-level
+	// keys directly; a present-but-null or present-but-empty cursor
+	// key would decode to a nil pointer above but fail this check.
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(out2), &raw); err != nil {
+		t.Fatalf("page 2 raw parse: %v", err)
+	}
+	if _, present := raw["cursor"]; present {
+		t.Fatalf("page 2 JSON must OMIT the \"cursor\" key entirely (design pin: cursor field ABSENT on final page); got %q", out2)
+	}
+
+	// No overlap + union set equals the target-scope channel corpus.
+	extractIDs := func(envs []map[string]any) map[int64]bool {
+		out := make(map[int64]bool, len(envs))
+		for _, e := range envs {
+			out[itemIDFromEnvelopeP(e)] = true
+		}
+		return out
+	}
+	p1IDs := extractIDs(page1.Results)
+	p2IDs := extractIDs(page2.Results)
+	if len(p1IDs) != len(page1.Results) {
+		t.Fatalf("page 1 has intra-page duplicate item IDs (%d unique of %d)", len(p1IDs), len(page1.Results))
+	}
+	if len(p2IDs) != len(page2.Results) {
+		t.Fatalf("page 2 has intra-page duplicate item IDs (%d unique of %d)", len(p2IDs), len(page2.Results))
+	}
+	var overlaps []int64
+	for id := range p2IDs {
+		if p1IDs[id] {
+			overlaps = append(overlaps, id)
+		}
+	}
+	if len(overlaps) > 0 {
+		t.Fatalf("pages overlap on item IDs %v; SR-5.4 forbids double-delivery", overlaps)
+	}
+
+	// Expected union = every target-scope item. Resolved through
+	// the handle so a corpus edit updates this test automatically.
+	wantIDs := map[int64]string{}
+	for _, extID := range []string{
+		testkit.ItemSecPhishReport, testkit.ItemSecAuditScope,
+		testkit.ItemSecTokenRotate, testkit.ItemSecVulnReport,
+		testkit.ItemSecCredPurge, testkit.ItemSecTeamRetro,
+		testkit.ItemSecTeamLunch,
+	} {
+		wantIDs[h.Item(extID).ID] = extID
+	}
+	for id, ext := range wantIDs {
+		if !p1IDs[id] && !p2IDs[id] {
+			t.Errorf("union missing item %q (id=%d)", ext, id)
+		}
+	}
+	for id := range p1IDs {
+		if _, want := wantIDs[id]; !want {
+			t.Errorf("union unexpected page 1 item id=%d (outside target scope)", id)
+		}
+	}
+	for id := range p2IDs {
+		if _, want := wantIDs[id]; !want {
+			t.Errorf("union unexpected page 2 item id=%d (outside target scope)", id)
+		}
+	}
+}
+
+// itemIDFromEnvelopeP mirrors itemIDFromEnvelopeB (query_flags_test.go)
+// with a P suffix so the helpers stay per-file. Extracts the first
+// constituent's item_id from a decoded envelope map.
+func itemIDFromEnvelopeP(env map[string]any) int64 {
+	cs, ok := env["constituents"].([]any)
+	if !ok || len(cs) == 0 {
+		return -1
+	}
+	c0, ok := cs[0].(map[string]any)
+	if !ok {
+		return -1
+	}
+	switch v := c0["item_id"].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	}
+	return -1
+}
+
+// _ shuts up "imported but unused" if a future refactor drops the
+// fmt import — kept because RunResult failure messages already
+// import fmt indirectly and a churn here would be noise.
+var _ = fmt.Sprintf

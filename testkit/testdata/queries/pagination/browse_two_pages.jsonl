@@ -1,0 +1,11 @@
+# Pagination two-page walk (SR-10.4). A browse over sec-triage-ring
+# (7 items) at k=4 must deliver exactly two pages: page 1 with
+# has_more=true and a resume cursor, page 2 (resumed via that cursor)
+# with has_more=false and cursor ABSENT. The union of the two pages
+# equals the seven expected sec-triage-ring items exactly, with no
+# overlap and no omission.
+#
+# Schema extension (see testkit/queries.go): the top-level "paginate"
+# field flips the runner into two-page-walk mode. Non-paginated entries
+# omit the field and load unchanged.
+{"name":"pagination-browse-sec-two-pages","mode":"browse","k":4,"filter":{"source":"slackfake","scope":"sec-triage-ring"},"paginate":true,"expected":{"ordering":"set","items":["corp-sec-vuln-report","corp-sec-token-rotate","corp-sec-team-lunch","corp-sec-team-retro","corp-sec-cred-purge","corp-sec-audit-scope","corp-sec-phish-report"]}}

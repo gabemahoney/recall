@@ -214,6 +214,33 @@ type QueryEntry struct {
 	// not preserve their exact rank order. Default false — a semantic
 	// entry with ordering=exact and this flag unset fails at load.
 	FakeTierOnly bool
+
+	// Paginate flips the runner into two-page-walk mode (SR-10.4). A
+	// paginated entry asserts:
+	//   * page 1 returns HasMore=true with a non-nil cursor;
+	//   * page 2 (resumed via that cursor) returns HasMore=false with
+	//     NextCursor==nil (the design pin "cursor field ABSENT on the
+	//     final page");
+	//   * the concatenation of the two pages has no overlapping item
+	//     IDs (SR-5.4 no-double-delivery);
+	//   * the union of the two pages equals Expected.ItemIDs EXACTLY —
+	//     no omission and no extra rows — so a store regression that
+	//     silently loses a row or a codec regression that walks past
+	//     the requested filter both surface here.
+	//
+	// Loader constraints (fail loud at load):
+	//   * K must be > 0 so the page-size arithmetic is deterministic —
+	//     a paginated entry cannot rely on the DefaultK sentinel.
+	//   * Ordering must be "set" — pagination's contract is union
+	//     membership; per-page order is exercised by the pipeline's
+	//     own ordering tests and this entry deliberately does not
+	//     re-pin it.
+	//   * SetupAnnotations must be empty — pagination entries are a
+	//     pure browse/rank walk over the seed corpus today; a future
+	//     paginated-with-annotations entry can lift this by extending
+	//     both the loader validation and the runner's setup step to
+	//     be idempotent across pages.
+	Paginate bool
 }
 
 // SetupAnnotation is one loaded, validated setup step. Item is the
@@ -275,6 +302,7 @@ type rawEntry struct {
 	Filter           *rawFilter         `json:"filter,omitempty"`
 	Expected         rawExpected        `json:"expected"`
 	FakeTierOnly     bool               `json:"fake_tier_only,omitempty"`
+	Paginate         bool               `json:"paginate,omitempty"`
 	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
 }
 
@@ -527,6 +555,35 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
+	// Paginated-entry constraints (SR-10.4). Each is a loader-time
+	// invariant, not a runtime assertion — a paginated entry that
+	// slipped through with k=0 would silently take DefaultK inside
+	// core.QueryPage, hiding schema drift under a "works today" alibi.
+	if raw.Paginate {
+		if raw.K <= 0 {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: paginate: k must be > 0 on a paginated entry "+
+					"(got %d) — the page-size must be pinned so the "+
+					"two-page-walk assertion is deterministic",
+				raw.Name, raw.K)
+		}
+		if expected.Ordering != OrderingSet {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: paginate: expected.ordering must be %q on a "+
+					"paginated entry (got %q) — pagination's contract is "+
+					"union membership across pages, not per-page order",
+				raw.Name, OrderingSet, expected.Ordering)
+		}
+		if len(setup) > 0 {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: paginate: setup_annotations must be empty on a "+
+					"paginated entry (got %d step(s)) — no shipped "+
+					"paginated entry uses setup today; lift this when the "+
+					"runner learns idempotent-across-pages setup",
+				raw.Name, len(setup))
+		}
+	}
+
 	return QueryEntry{
 		Name:             raw.Name,
 		Mode:             mode,
@@ -535,6 +592,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		FilterSpec:       spec,
 		Expected:         expected,
 		FakeTierOnly:     raw.FakeTierOnly,
+		Paginate:         raw.Paginate,
 		SetupAnnotations: setup,
 	}, nil
 }

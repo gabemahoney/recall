@@ -139,11 +139,21 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 		}
 	}
 
-	req := buildRequest(entry)
 	queryOpts := make([]core.QueryOption, 0, 1)
 	if cfg.embedder != nil {
 		queryOpts = append(queryOpts, core.WithEmbedder(cfg.embedder))
 	}
+
+	// Paginated entries branch here into a two-page walk driven through
+	// core.QueryPage. Kept adjacent to the single-shot dispatch so a
+	// reader sees both entry points in one place; the pagination path
+	// evaluates its OWN acceptance predicate (union set + no overlap
+	// + final-page cursor absence) rather than reusing evaluate().
+	if entry.Paginate {
+		return runPaginatedEntry(ctx, h, entry, queryOpts)
+	}
+
+	req := buildRequest(entry)
 	envs, err := core.Query(ctx, h.Store, req, queryOpts...)
 	if err != nil {
 		return RunResult{
@@ -360,6 +370,166 @@ func RunAll(ctx context.Context, h *Handle, entries []QueryEntry, opts ...RunOpt
 		out = append(out, RunEntry(ctx, h, e, opts...))
 	}
 	return out
+}
+
+// runPaginatedEntry drives the SR-10.4 two-page walk for entries whose
+// on-disk shape sets paginate:true. Assertions:
+//
+//   - Page 1 (fresh) must return HasMore=true with a non-nil
+//     NextCursor: the entry authored a query whose result set exceeds
+//     one page, so a false has_more here means either the corpus
+//     regressed (fewer rows than the entry expects) or the pagination
+//     engine truncated silently.
+//   - Page 2 (resumed via page 1's cursor) must return HasMore=false
+//     with NextCursor==nil. Design pin: cursor is ABSENT on the final
+//     page, never present-but-empty (the JSON codec's omitempty on a
+//     nil pointer holds this — this test enforces the invariant at the
+//     core.Page value, one layer under the JSON boundary).
+//   - No item ID appears on both pages (SR-5.4 no-double-delivery).
+//   - The union of page 1 ∪ page 2 equals Expected.ItemIDs as a set —
+//     no omission (a row silently dropped from the paginated walk) and
+//     no extra (a row the filter should have excluded reaching a
+//     page).
+//
+// The failure message names the offending sub-invariant so a
+// pagination regression points at exactly one of has_more, cursor
+// presence, overlap, or set membership rather than a generic "walk
+// failed".
+func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
+	filter, err := core.NewFilter(entry.FilterSpec)
+	if err != nil {
+		// Loader guaranteed this can't fail; a regression here should
+		// crash loudly during dev, not degrade a test suite.
+		panic(fmt.Sprintf("testkit.runPaginatedEntry: core.NewFilter for pre-validated spec: %v", err))
+	}
+	baseReq := core.PageRequest{
+		Filter:    filter,
+		K:         entry.K,
+		KHasValue: true, // paginated entries pin K > 0 at load time.
+		Text:      entry.Text,
+		Mode:      entry.Mode,
+	}
+	fail := func(msg string) RunResult {
+		return RunResult{
+			Entry:          entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s", entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+
+	page1, err := core.QueryPage(ctx, h.Store, baseReq, queryOpts...)
+	if err != nil {
+		return fail(fmt.Sprintf("core.QueryPage(page 1) returned error: %v", err))
+	}
+	if !page1.HasMore {
+		return fail(fmt.Sprintf(
+			"page 1 has_more=false; the entry authored a query whose result set must span >1 page. "+
+				"Page 1 delivered %d envelope(s); expected set size = %d",
+			len(page1.Results), len(entry.Expected.ItemIDs)))
+	}
+	if page1.NextCursor == nil {
+		return fail("page 1 has_more=true but NextCursor is nil; the pagination engine must issue a resume token")
+	}
+
+	page2Req := baseReq
+	page2Req.Cursor = *page1.NextCursor
+	// Cursor-resume replays the codec-carried k/max_total; belt-and-
+	// braces we drop the shaping fields the CLI would have to omit.
+	page2, err := core.QueryPage(ctx, h.Store, page2Req, queryOpts...)
+	if err != nil {
+		return fail(fmt.Sprintf("core.QueryPage(page 2, resumed) returned error: %v", err))
+	}
+	if page2.HasMore {
+		return fail(fmt.Sprintf(
+			"page 2 has_more=true; expected has_more=false on the final page (page 2 delivered %d envelope(s))",
+			len(page2.Results)))
+	}
+	if page2.NextCursor != nil {
+		return fail(fmt.Sprintf(
+			"page 2 NextCursor=%q; final page must omit the cursor field entirely (nil pointer)",
+			*page2.NextCursor))
+	}
+
+	extByID := externalIDsByInternalID(h)
+	collect := func(envs []coretype.Envelope) ([]int64, []string) {
+		ids := make([]int64, 0, len(envs))
+		ext := make([]string, 0, len(envs))
+		for _, e := range envs {
+			if len(e.Constituents) == 0 {
+				ids = append(ids, 0)
+				ext = append(ext, "<no-constituent>")
+				continue
+			}
+			id := e.Constituents[0].ItemID
+			ids = append(ids, id)
+			ext = append(ext, extByID[id])
+		}
+		return ids, ext
+	}
+	p1IDs, p1Ext := collect(page1.Results)
+	p2IDs, p2Ext := collect(page2.Results)
+
+	// Overlap check. Building a map keeps this O(n+m).
+	seen := make(map[int64]struct{}, len(p1IDs))
+	for _, id := range p1IDs {
+		seen[id] = struct{}{}
+	}
+	var overlap []string
+	for i, id := range p2IDs {
+		if _, dup := seen[id]; dup {
+			overlap = append(overlap, p2Ext[i])
+		}
+	}
+	if len(overlap) > 0 {
+		return fail(fmt.Sprintf(
+			"pages overlap: page 2 re-delivered %d item(s) already on page 1\n  overlap: [%s]\n  page 1: [%s]\n  page 2: [%s]",
+			len(overlap), entriesJoin(overlap),
+			strings.Join(p1Ext, ", "), strings.Join(p2Ext, ", ")))
+	}
+
+	// Union == Expected as a set. Builds two sets and diffs both
+	// directions so missing AND unexpected surface in the same message.
+	wantSet := make(map[int64]string, len(entry.Expected.ItemIDs))
+	for i, id := range entry.Expected.ItemIDs {
+		wantSet[id] = entry.Expected.Items[i]
+	}
+	unionSet := make(map[int64]string, len(p1IDs)+len(p2IDs))
+	for i, id := range p1IDs {
+		unionSet[id] = p1Ext[i]
+	}
+	for i, id := range p2IDs {
+		unionSet[id] = p2Ext[i]
+	}
+	var missing, unexpected []string
+	for id, ext := range wantSet {
+		if _, ok := unionSet[id]; !ok {
+			missing = append(missing, ext)
+		}
+	}
+	for id, ext := range unionSet {
+		if _, ok := wantSet[id]; !ok {
+			unexpected = append(unexpected, ext)
+		}
+	}
+	if len(missing) > 0 || len(unexpected) > 0 {
+		return fail(fmt.Sprintf(
+			"page union != expected set\n  missing: [%s]\n  unexpected: [%s]\n  page 1: [%s]\n  page 2: [%s]\n  expected: [%s]",
+			entriesJoin(missing), entriesJoin(unexpected),
+			strings.Join(p1Ext, ", "), strings.Join(p2Ext, ", "),
+			entriesJoin(entry.Expected.Items)))
+	}
+
+	// Assemble a passing RunResult mirroring the non-paginated shape:
+	// Envelopes / GotIDs / GotExternalIDs are the concatenation of the
+	// two pages in delivery order, so a caller inspecting the raw
+	// output sees the walk sequence rather than one page in isolation.
+	res := RunResult{Entry: entry, Passed: true}
+	res.Envelopes = append(res.Envelopes, page1.Results...)
+	res.Envelopes = append(res.Envelopes, page2.Results...)
+	res.GotIDs = append(res.GotIDs, p1IDs...)
+	res.GotIDs = append(res.GotIDs, p2IDs...)
+	res.GotExternalIDs = append(res.GotExternalIDs, p1Ext...)
+	res.GotExternalIDs = append(res.GotExternalIDs, p2Ext...)
+	return res
 }
 
 // RunEntriesInCategory is the "load all entries in a category and run
