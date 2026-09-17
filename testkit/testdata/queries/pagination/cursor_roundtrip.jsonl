@@ -1,0 +1,19 @@
+# SR-10.4 cursor round-trip across surfaces (t3.o7w.yr.sc.bw).
+#
+# Two entries name the CLI→REST and REST→CLI round-trip legs
+# EXPLICITLY on-disk via issuing_surface / resuming_surface. At the
+# unit tier both legs execute through core.QueryPage (the shared code
+# path all surfaces call); the acceptance-tier
+# test/acceptance/cross_surface_cursor_test.go pins that the codec
+# yields byte-identical tokens across surfaces, so a round-trip
+# authored HERE with issuing_surface=cli and resuming_surface=rest
+# proves the semantic invariant end-to-end when both suites are green.
+#
+# k=13 over the 15-item eng-infra-emberwatch scope guarantees a
+# deterministic non-empty page 2 (13 items on page 1, 2 items on
+# page 2). The runner's paginated branch asserts:
+#   - page 1 HasMore=true + cursor present,
+#   - page 2 HasMore=false + cursor absent,
+#   - union == expected set with no overlap.
+{"name":"cursor-roundtrip-cli-to-rest","mode":"browse","k":13,"filter":{"source":"slackfake","scope":"eng-infra-emberwatch"},"paginate":true,"issuing_surface":"cli","resuming_surface":"rest","expected":{"ordering":"set","items":["corp-infra-oncall-boot","corp-infra-tf-drift","corp-infra-canary-flag","corp-infra-postgres-vac","corp-infra-storage-compact","corp-infra-redis-fail","corp-infra-deploy-retro","corp-infra-onboarding-docs","corp-infra-kernel-cve","corp-infra-cost-alert","corp-infra-billing-spike","corp-infra-cache-warmup","corp-infra-postmortem-draft","corp-infra-key-refresh","corp-infra-runbook-merge"]}}
+{"name":"cursor-roundtrip-rest-to-cli","mode":"browse","k":13,"filter":{"source":"slackfake","scope":"eng-infra-emberwatch"},"paginate":true,"issuing_surface":"rest","resuming_surface":"cli","expected":{"ordering":"set","items":["corp-infra-oncall-boot","corp-infra-tf-drift","corp-infra-canary-flag","corp-infra-postgres-vac","corp-infra-storage-compact","corp-infra-redis-fail","corp-infra-deploy-retro","corp-infra-onboarding-docs","corp-infra-kernel-cve","corp-infra-cost-alert","corp-infra-billing-spike","corp-infra-cache-warmup","corp-infra-postmortem-draft","corp-infra-key-refresh","corp-infra-runbook-merge"]}}

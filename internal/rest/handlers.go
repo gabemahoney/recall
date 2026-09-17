@@ -52,6 +52,20 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
+// InProcessQueryHandler returns the same http.Handler wired behind
+// POST /v1/query, exposed for in-process invocation by testkit's
+// SR-10.4 error_case runner (queryrunner.go). The runner dispatches
+// hand-crafted JSON bodies against httptest.NewRecorder + this
+// handler to prove the REST-tier runtime rejection contract
+// (half_life_days, k, max_total) fires without spinning up a real
+// listener. All validation semantics — including the CLI-parity
+// wording of the error message — are inherited from newQueryHandler.
+//
+// Not for production; the only in-tree caller is testkit.
+func InProcessQueryHandler(fn QueryFunc) http.Handler {
+	return newQueryHandler(fn)
+}
+
 // newQueryHandler binds fn behind POST /v1/query. The handler assumes
 // the method has already been checked by methodPOST().
 func newQueryHandler(fn QueryFunc) http.Handler {

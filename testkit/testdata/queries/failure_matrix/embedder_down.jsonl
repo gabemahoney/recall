@@ -1,0 +1,7 @@
+# SR-8 failure-matrix row: embedding backend down (t3.o7w.yr.sc.wu).
+# The TEI probe fails end-to-end; SR-8 collapses embedder loss into
+# "query path down" so EVERY query mode refuses with
+# availability.ReasonEmbedderDown ("embedding backend unavailable"),
+# and the ingest path is likewise down (embedding cannot proceed).
+# Status.Upgrade is nil (no upgrade running).
+{"name":"failure-matrix-embedder-down","fault":"embedder_down","mode":"browse","expected_status":{"query":{"state":"not_operational","reason":"embedding backend unavailable"},"ingest":{"state":"not_operational","reason":"embedding backend unavailable"}},"expected_query_error":"embedding backend unavailable","expected":{"ordering":"empty","items":[]}}

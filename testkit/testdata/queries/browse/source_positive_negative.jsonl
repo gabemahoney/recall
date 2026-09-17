@@ -1,0 +1,7 @@
+# SR-10.4 filter-dimension source coverage (t3.o7w.yr.sc.bw / audit
+# routing). Positive proves the source dimension routes narrower than
+# no-filter (scope-narrowed for a stable ID set). Negative proves an
+# unknown source string returns an empty envelope slice, matching the
+# PRD's "value no item carries -> empty" branch.
+{"name":"browse-source-positive-slackfake","mode":"browse","k":10,"filter":{"source":"slackfake","scope":"sec-triage-ring"},"expected":{"ordering":"set","items":["corp-sec-vuln-report","corp-sec-token-rotate","corp-sec-phish-report"]}}
+{"name":"browse-source-negative-unknown","mode":"browse","k":10,"filter":{"source":"no-such-source-slackfake"},"expected":{"ordering":"empty","items":[]}}

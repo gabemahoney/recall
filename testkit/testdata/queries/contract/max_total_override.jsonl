@@ -1,0 +1,15 @@
+# SR-5.4 per-request max_total override contract (t3.o7w.yr.sc.bw).
+#
+# Sets max_total=37 (MaxTotalOverride) on-disk. The runner threads it
+# through core.PageRequest.MaxTotal on every page in the walk; the
+# codec carries it into the cursor so page-2 resume sees the same cap.
+# expected_total=37 asserts the override applies BOTH above and below
+# DefaultMaxTotal — a store regression that ignored max_total would
+# deliver 110 (candidate pool) or 100 (default cap) instead of 37.
+#
+# REQUIRES IncludeOptionalChannels = [ChannelBulkNoiseFanout] — see
+# max_total_default_cap.jsonl.
+#
+# k=10 makes the walk 4 pages (10/10/10/7=37) with a clean quota-
+# exhausted final page.
+{"name":"max-total-override-bulk-noise","mode":"browse","k":10,"max_total":37,"filter":{"source":"slackfake","scope":"bulk-noise-fanout"},"expected":{"ordering":"max_total_cap","items":[]},"expected_total":37}

@@ -1,4 +1,4 @@
-# SR-10.4 chunk-vs-constituent dedup across page boundaries (E7).
+# SR-10.4 chunk-vs-constituent dedup across page boundaries (E7 + E16 t3.o7w.yr.sc.fb).
 #
 # TokenChunkPeak has an asymmetric distribution: 3x in C1, 1x each in
 # C2/C3/C4, 1x in SingleAlpha, 0x in SingleBeta (see
@@ -6,12 +6,35 @@
 # items; after chunkifyEnvelopes folds C1..C4 into their chunk
 # envelope, the ranked stream contains exactly TWO envelopes:
 #
-#   - chunk(C1..C4) — MAX aggregation surfaces C1's 3x-TF BM25 score;
+#   - chunk(C1..C4) — MAX aggregation surfaces C1's 3x-TF BM25 score
+#     (SR-5.4 tiebreak: chunk envelope wins over any single constituent).
 #   - SingleAlpha singleton — 1x TF, strictly lower BM25.
 #
 # k=1 splits that stream across two pages: page 1 is the chunk, page 2
-# is SingleAlpha. Absent SR-5.4 dedup a constituent of the chunk that
-# scored on its own could have landed on either page — the paginator's
-# union-membership assertion + the expected_chunks constituent-
-# co-occurrence sweep together pin that no such constituent surfaces.
-{"name":"chunking-dedup-cross-page","mode":"lexical","text":"ChunkablePeak77","k":1,"filter":{"source":"slackfake","scope":"recall-standup"},"paginate":true,"expected":{"ordering":"set","items":["corp-standup-chunk-one","corp-standup-single-alpha"]},"expected_chunks":[{"constituents":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"matched":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"]}]}
+# is SingleAlpha. The strengthened `expected_pages` pin (E16
+# t3.o7w.yr.sc.fb) records this per-page identity exactly — page 1's
+# lone envelope must be the chunk (identified in gotIDs by its FIRST
+# constituent, ItemStandupChunkOne, per queryrunner.go's `collect`
+# convention); page 2's lone envelope must be SingleAlpha. That
+# strictly stronger form catches an SR-5.4 regression that swapped
+# which envelope landed on which page even though the union pin still
+# matched.
+#
+# The `expected_chunks` pin records the chunk envelope's full
+# constituent list (C1..C4 in chunker write-time / chronological order)
+# and the matched-constituent subset (all four, since every constituent
+# carries the query token). The runner's constituent-co-occurrence
+# sweep (see queryrunner.go evaluateChunkExpectations) then asserts
+# that NO constituent (chunk-two/three/four) appears as the first
+# constituent of any OTHER envelope in the union — i.e. no page in the
+# two-page sequence contains both the chunk envelope and any of its
+# constituents. Combined with the union pin (chunk-one + single-alpha
+# only) and the no-overlap pin (page 1 ∩ page 2 = ∅), the sequence
+# rigidly proves SR-5.4's dedup guarantee holds across page boundaries.
+#
+# Tier portability: `mode:lexical` is unaffected by the SR-10.4
+# tier-portability rule (which bars exact-order pins on semantic
+# entries only). Chunk MAX aggregation over a 3x-TF anchor beats a 1x
+# singleton BM25 under any well-conditioned tokenizer, so the pinned
+# order is stable under the real embedder as well.
+{"name":"chunking-dedup-cross-page","mode":"lexical","text":"ChunkablePeak77","k":1,"filter":{"source":"slackfake","scope":"recall-standup"},"paginate":true,"expected":{"ordering":"set","items":["corp-standup-chunk-one","corp-standup-single-alpha"]},"expected_pages":[["corp-standup-chunk-one"],["corp-standup-single-alpha"]],"expected_chunks":[{"constituents":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"],"matched":["corp-standup-chunk-one","corp-standup-chunk-two","corp-standup-chunk-three","corp-standup-chunk-four"]}]}

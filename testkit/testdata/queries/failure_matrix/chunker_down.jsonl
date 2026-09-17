@@ -1,0 +1,9 @@
+# SR-8 failure-matrix row: chunking backend down (t3.o7w.yr.sc.wu).
+# The llama-server /health probe fails; SR-8 D5 gates ingest only —
+# query path stays operational. Ingest reports
+# availability.ReasonChunkerDown ("chunking backend unavailable").
+# A lexical query issued during the outage MUST succeed: TokenSolo
+# is a distinctive corpus token carried by exactly one item
+# (ItemAlphaSoloToken, "corp-alpha-solo-token"), so ordering=set with
+# that item pins query-path success without leaning on rank order.
+{"name":"failure-matrix-chunker-down","fault":"chunker_down","mode":"lexical","text":"xenolithprobe","expected_status":{"query":{"state":"operational"},"ingest":{"state":"not_operational","reason":"chunking backend unavailable"}},"expected":{"ordering":"set","items":["corp-alpha-solo-token"]}}

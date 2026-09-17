@@ -1,5 +1,7 @@
 package testkit
 
+import "fmt"
+
 // This file is the exported constant surface for the seed corpus. Every
 // channel, every author, every external ID, and both ends of the
 // timestamp range have a name here — SR-10.1 forbids test files
@@ -579,4 +581,140 @@ var itemChannelPrefix = []struct {
 	{"corp-alpha-", ChannelSearchQualityAlpha},
 	{"corp-beta-", ChannelSearchQualityBeta},
 	{"corp-standup-", ChannelRecallStandup},
+	{"corp-bulk-noise-", ChannelBulkNoiseFanout},
 }
+
+// -----------------------------------------------------------------------
+// Optional corpus surface (SR-10.4 default-max-total-cap fixture).
+//
+// The bulk-noise-fanout channel lives at testkit/testdata/corpus_optional/
+// and is loaded ONLY when the caller opts in via
+// Options.IncludeOptionalChannels. It carries 110 homogeneous items in
+// one scope authored by AuthorOrionMatsuda so a paginated walk under
+// the default max_total cap of 100 proves the cap fires (SR-5.4).
+//
+// Kept separate from the default corpus so the pre-E16 suite of unit
+// tests that implicitly assume a sub-MaxK corpus stays untouched: a
+// test that does not opt in sees the pre-E16 corpus population, and a
+// test that DOES opt in (the SR-10.4 contract acceptance) is by
+// definition designed to reason about a >MaxK candidate pool.
+// -----------------------------------------------------------------------
+
+// ChannelBulkNoiseFanout is the opt-in bulk channel. Not in AllChannels
+// — the drift check for AllChannels covers the default corpus only;
+// AllOptionalChannels covers the opt-in set.
+const ChannelBulkNoiseFanout = "bulk-noise-fanout"
+
+// AuthorOrionMatsuda authors every ChannelBulkNoiseFanout item. Not in
+// AllAuthors — AllAuthors mirrors AllChannels and covers only the
+// default corpus.
+const AuthorOrionMatsuda = "orion.matsuda"
+
+// TokenBulkNoiseSentinel55 appears in every ChannelBulkNoiseFanout item
+// exactly once. Used by lexical/browse queries that need a filter
+// selecting the full 110-item population.
+const TokenBulkNoiseSentinel55 = "BulkNoiseSentinel55"
+
+// AllOptionalChannels enumerates every opt-in channel. Load's drift
+// enforcement iterates this set only when the caller opts in.
+var AllOptionalChannels = []string{
+	ChannelBulkNoiseFanout,
+}
+
+// BulkNoiseItemCount is the exact population of ChannelBulkNoiseFanout.
+// Used by SR-5.4 contract entries as the pre-cap candidate pool size.
+const BulkNoiseItemCount = 110
+
+// bulkNoiseExternalID renders the i-th bulk item's external ID (1-based).
+// Kept as a helper so the drift check and any consumer that wants to
+// name a specific bulk item share one derivation.
+func bulkNoiseExternalID(i int) string {
+	return fmt.Sprintf("corp-bulk-noise-%03d", i)
+}
+
+// AllOptionalItemExternalIDs enumerates every opt-in item constant. Load
+// compares this set exactly against the set of external IDs parsed from
+// the opt-in corpus when opted in.
+var AllOptionalItemExternalIDs = func() []string {
+	out := make([]string, 0, BulkNoiseItemCount)
+	for i := 1; i <= BulkNoiseItemCount; i++ {
+		out = append(out, bulkNoiseExternalID(i))
+	}
+	return out
+}()
+
+// -----------------------------------------------------------------------
+// SR-10.4 contract-entry constant surface: expected error strings,
+// filter-dimension negatives, cursor-rejection kind labels, and the
+// per-request max_total override target.
+// -----------------------------------------------------------------------
+
+// SourceUnknown is the source string used by the SR-10.4 source-negative
+// filter entry. No corpus item carries it — a filter on it must return
+// an empty envelope slice.
+const SourceUnknown = "no-such-source-slackfake"
+
+// AuthorUnknown is the author string used by the SR-10.4 author-negative
+// filter entry. No corpus item is authored by it.
+const AuthorUnknown = "no.such.author"
+
+// MetadataUnknownKey is the metadata key used by the SR-10.4
+// metadata-negative filter entry. No corpus item's MetadataJSON carries
+// it and no setup step attaches it — a filter must return empty.
+const MetadataUnknownKey = "annot-fixture-metadata-no-such-key"
+
+// SR-10.4 cursor-rejection kind labels. These are the on-disk strings
+// entries author in `expected.expected_cursor_error_kind`; the runner
+// maps them to core.CursorErrorKind and asserts via errors.As on the
+// returned *core.CursorError.
+const (
+	CursorErrorKindEmpty     = "empty"
+	CursorErrorKindMalformed = "malformed"
+	CursorErrorKindVersion   = "version"
+)
+
+// InvalidCursorVersionMismatch is a hand-crafted base64 token that
+// decodes cleanly but carries version 0x00 (the runtime rejects any
+// version != 0x01 at DecodeCursor). Produced verbatim by the acceptance
+// suite; pinned here so an entry file references it by name rather than
+// by an opaque literal.
+//
+// Value: base64-raw-URL encoding of [0x00, '{', '}'].
+const InvalidCursorVersionMismatch = "AHt9"
+
+// InvalidCursorMalformed is a non-base64 string; DecodeCursor rejects
+// it at the base64 stage with CursorErrMalformed.
+const InvalidCursorMalformed = "not*valid*base64!"
+
+// InvalidCursorEmpty is the empty string — DecodeCursor rejects with
+// CursorErrEmpty. Kept as a name so entry files author "empty" without
+// a semantically hidden empty JSON string.
+const InvalidCursorEmpty = ""
+
+// HalfLifeErrorSubstring names the substring the SR-10.4 error_case
+// runner asserts is present in the REST-tier rejection body when
+// raw_half_life_days carries an invalid value. Both the REST handler
+// (internal/rest/handlers.go) and the MCP handler (internal/mcp/server.go)
+// use the same "half_life_days must be" wording; asserting the
+// substring keeps the entry surface-agnostic.
+const HalfLifeErrorSubstring = "half_life_days must be"
+
+// SR-10.4 per-request max_total override target. Chosen well under the
+// bulk fixture's 110-item pool AND under the DefaultMaxTotal=100 so the
+// override entry proves the override applies without ambiguity.
+const MaxTotalOverride = 37
+
+// SR-10.4 surface-name labels for cursor round-trip entries. The
+// queries loader validates against this set; the runner treats them as
+// metadata (execution goes through core.QueryPage at the unit tier —
+// the acceptance-tier cross-surface parity is asserted by
+// cross_surface_cursor_test.go).
+const (
+	SurfaceCLI  = "cli"
+	SurfaceREST = "rest"
+	SurfaceMCP  = "mcp"
+)
+
+// AllSurfaceLabels enumerates every valid issuing/resuming surface
+// label. Loader validation uses it.
+var AllSurfaceLabels = []string{SurfaceCLI, SurfaceREST, SurfaceMCP}

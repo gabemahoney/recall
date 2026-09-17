@@ -19,13 +19,19 @@ package testkit
 // runner failure therefore points at core, not at the harness.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/rest"
 )
 
 // RunOption tunes one runner invocation. Variadic-option shape mirrors
@@ -162,6 +168,16 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 	// for recency_noop — rather than the ordinal evaluate() switch.
 	if entry.Expected.Ordering == OrderingRecencyDelta || entry.Expected.Ordering == OrderingRecencyNoop {
 		return runRecencyEntry(ctx, h, entry, queryOpts)
+	}
+	// SR-10.4 contract entries (t3.o7w.yr.sc.bw). Each ordering owns
+	// its own dispatch branch and acceptance predicate.
+	switch entry.Expected.Ordering {
+	case OrderingMaxTotalCap:
+		return runMaxTotalCapEntry(ctx, h, entry, queryOpts)
+	case OrderingCursorRejection:
+		return runCursorRejectionEntry(ctx, h, entry, queryOpts)
+	case OrderingErrorCase:
+		return runErrorCaseEntry(ctx, h, entry, queryOpts)
 	}
 
 	req := buildRequest(entry)
@@ -663,6 +679,43 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 			entriesJoin(entry.Expected.Items)))
 	}
 
+	// Per-page exact-order pin (E16 t3.o7w.yr.sc.fb). When authored,
+	// each page's returned envelopes must match the expected external-ID
+	// sequence position-by-position — stronger than the union check
+	// above, which would still pass under an SR-5.4 regression that
+	// shuffled which envelope landed on which page.
+	if len(entry.ExpectedPageIDs) == 2 {
+		checkPage := func(pageIdx int, gotIDs []int64, gotExt []string) *RunResult {
+			wantIDs := entry.ExpectedPageIDs[pageIdx]
+			wantExt := entry.ExpectedPages[pageIdx]
+			if len(gotIDs) != len(wantIDs) {
+				r := fail(fmt.Sprintf(
+					"page %d envelope count = %d, want %d (expected_pages pin)\n  page %d got: [%s]\n  page %d want: [%s]",
+					pageIdx+1, len(gotIDs), len(wantIDs),
+					pageIdx+1, strings.Join(gotExt, ", "),
+					pageIdx+1, entriesJoin(wantExt)))
+				return &r
+			}
+			for i, got := range gotIDs {
+				if got != wantIDs[i] {
+					r := fail(fmt.Sprintf(
+						"page %d position %d: got %s, want %s (expected_pages pin)\n  page %d got: [%s]\n  page %d want: [%s]",
+						pageIdx+1, i, gotExt[i], wantExt[i],
+						pageIdx+1, strings.Join(gotExt, ", "),
+						pageIdx+1, entriesJoin(wantExt)))
+					return &r
+				}
+			}
+			return nil
+		}
+		if r := checkPage(0, p1IDs, p1Ext); r != nil {
+			return *r
+		}
+		if r := checkPage(1, p2IDs, p2Ext); r != nil {
+			return *r
+		}
+	}
+
 	// Chunk expectations (SR-5.5 / SR-5.4) evaluated across the UNION
 	// of both pages so a chunk envelope that landed on either page
 	// counts, and the constituent-co-occurrence sweep spans both pages.
@@ -825,8 +878,243 @@ func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts
 					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
 			}
 		}
+		// Per-leg exact-order pin (E16 t3.o7w.yr.sc.g1). When authored,
+		// both legs must match their expected envelope-ID sequences
+		// position-by-position — the "both ranked lists recorded"
+		// stronger form of the SR-10.4 delta requirement.
+		if len(entry.ExpectedUnbiasedOrderIDs) > 0 {
+			checkLeg := func(legName string, gotIDs []int64, gotExt []string, wantIDs []int64, wantExt []string) *RunResult {
+				if len(gotIDs) != len(wantIDs) {
+					r := fail(fmt.Sprintf(
+						"recency_delta: %s envelope count = %d, want %d (expected_%s_order pin)\n  %s got: [%s]\n  %s want: [%s]",
+						legName, len(gotIDs), len(wantIDs), legName,
+						legName, strings.Join(gotExt, ", "),
+						legName, entriesJoin(wantExt)))
+					return &r
+				}
+				for i, got := range gotIDs {
+					if got != wantIDs[i] {
+						r := fail(fmt.Sprintf(
+							"recency_delta: %s position %d: got %s, want %s (expected_%s_order pin)\n  %s got: [%s]\n  %s want: [%s]",
+							legName, i, gotExt[i], wantExt[i], legName,
+							legName, strings.Join(gotExt, ", "),
+							legName, entriesJoin(wantExt)))
+						return &r
+					}
+				}
+				return nil
+			}
+			if r := checkLeg("unbiased", unbiasedIDs, unbiasedExt,
+				entry.ExpectedUnbiasedOrderIDs, entry.ExpectedUnbiasedOrder); r != nil {
+				return *r
+			}
+			if r := checkLeg("biased", biasedIDs, biasedExt,
+				entry.ExpectedBiasedOrderIDs, entry.ExpectedBiasedOrder); r != nil {
+				return *r
+			}
+		}
 		res.Passed = true
 		return res
 	}
 	return fail(fmt.Sprintf("internal: runRecencyEntry called with ordering %q", entry.Expected.Ordering))
+}
+
+// runMaxTotalCapEntry drives the SR-5.4 cap contract: walk pages until
+// HasMore=false, count delivered envelopes, assert equal to
+// entry.ExpectedTotal, assert final-page HasMore=false + cursor absent.
+//
+// entry.MaxTotal (when > 0) flows into core.PageRequest.MaxTotal on the
+// first page — the codec carries it through subsequent resume calls,
+// but we thread it every request for belt-and-braces. When MaxTotal is
+// zero, core applies its DefaultMaxTotal=100.
+//
+// Safety bound: the walk gives up after (ExpectedTotal/k + 2) pages so
+// a paginator regression that never sets HasMore=false surfaces as a
+// bounded failure rather than an infinite loop.
+func runMaxTotalCapEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
+	fail := func(msg string) RunResult {
+		return RunResult{
+			Entry:          entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s", entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+	filter, err := core.NewFilter(entry.FilterSpec)
+	if err != nil {
+		panic(fmt.Sprintf("testkit.runMaxTotalCapEntry: core.NewFilter for pre-validated spec: %v", err))
+	}
+	baseReq := core.PageRequest{
+		Filter:    filter,
+		K:         entry.K,
+		KHasValue: true,
+		Text:      entry.Text,
+		Mode:      entry.Mode,
+		MaxTotal:  entry.MaxTotal,
+	}
+
+	maxPages := (entry.ExpectedTotal/entry.K + 2) + 2
+	total := 0
+	req := baseReq
+	for i := 0; i < maxPages; i++ {
+		page, err := core.QueryPage(ctx, h.Store, req, queryOpts...)
+		if err != nil {
+			return fail(fmt.Sprintf("core.QueryPage(page %d) returned error: %v", i+1, err))
+		}
+		total += len(page.Results)
+		if !page.HasMore {
+			if page.NextCursor != nil {
+				return fail(fmt.Sprintf(
+					"final page: HasMore=false but NextCursor=%q; final page must "+
+						"omit the cursor field entirely (nil pointer)",
+					*page.NextCursor))
+			}
+			if total != entry.ExpectedTotal {
+				return fail(fmt.Sprintf(
+					"max_total_cap: total delivered %d != expected_total %d "+
+						"(pages walked=%d)", total, entry.ExpectedTotal, i+1))
+			}
+			return RunResult{Entry: entry, Passed: true}
+		}
+		if page.NextCursor == nil {
+			return fail(fmt.Sprintf(
+				"page %d HasMore=true but NextCursor is nil; the pagination "+
+					"engine must issue a resume token", i+1))
+		}
+		req = baseReq
+		req.Cursor = *page.NextCursor
+	}
+	return fail(fmt.Sprintf(
+		"max_total_cap: walk did not terminate within %d pages (safety bound); "+
+			"total delivered so far=%d, expected=%d — the SR-5.4 cap is not firing",
+		maxPages, total, entry.ExpectedTotal))
+}
+
+// runCursorRejectionEntry dispatches core.QueryPage with a hand-crafted
+// cursor token from entry.InvalidCursor and asserts the returned error
+// is a *core.CursorError whose Kind matches ExpectedCursorErrorKind.
+func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
+	fail := func(msg string) RunResult {
+		return RunResult{
+			Entry:          entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s", entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+	req := core.PageRequest{Cursor: entry.InvalidCursor}
+	_, err := core.QueryPage(ctx, h.Store, req, queryOpts...)
+	if err == nil {
+		return fail(fmt.Sprintf(
+			"cursor_rejection: core.QueryPage returned nil error on invalid_cursor=%q; "+
+				"want *core.CursorError kind=%s",
+			entry.InvalidCursor, entry.ExpectedCursorErrorKind))
+	}
+	var cerr *core.CursorError
+	if !errors.As(err, &cerr) {
+		return fail(fmt.Sprintf(
+			"cursor_rejection: err type = %T (%v); want *core.CursorError kind=%s",
+			err, err, entry.ExpectedCursorErrorKind))
+	}
+	wantKind, wantLabel := entry.ExpectedCursorErrorKind, ""
+	var got core.CursorErrorKind
+	switch wantKind {
+	case CursorErrorKindEmpty:
+		got = core.CursorErrEmpty
+		wantLabel = "CursorErrEmpty"
+	case CursorErrorKindMalformed:
+		got = core.CursorErrMalformed
+		wantLabel = "CursorErrMalformed"
+	case CursorErrorKindVersion:
+		got = core.CursorErrVersion
+		wantLabel = "CursorErrVersion"
+	}
+	if cerr.Kind != got {
+		return fail(fmt.Sprintf(
+			"cursor_rejection: Kind=%d, want %s (=%d); err=%v",
+			cerr.Kind, wantLabel, got, err))
+	}
+	return RunResult{Entry: entry, Passed: true}
+}
+
+// runErrorCaseEntry proves the surface-tier runtime rejection contract
+// for an invalid raw_half_life_days by dispatching the entry through
+// an IN-PROCESS REST /v1/query handler. Core.QueryPage itself does not
+// validate half_life_days at runtime (silently no-ops on <=0); the
+// validation lives at surface layer (rest / mcp / cli). Routing
+// through the REST handler here is the closest queries-tier proof
+// that the runtime rejection actually fires end-to-end without
+// spinning up a subprocess.
+//
+// The handler receives:
+//   - text / mode / k / max_total copied from the entry;
+//   - half_life_days = entry.RawHalfLifeDays (the unsanitised value the
+//     loader deliberately preserved);
+//   - filter fields from entry.FilterSpec.
+//
+// Success predicate: response status != 200 AND the response body
+// contains entry.ExpectedErrorSubstring (substring match — the exact
+// wording is surface-owned).
+func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
+	fail := func(msg string) RunResult {
+		return RunResult{
+			Entry:          entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s", entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+
+	// Assemble the REST body from the entry. The filter/spec fields are
+	// forwarded verbatim; the REST handler applies its own validation
+	// so a mis-authored filter surfaces there rather than at load time.
+	body := map[string]any{
+		"half_life_days": *entry.RawHalfLifeDays,
+	}
+	if entry.Text != "" {
+		body["text"] = entry.Text
+	}
+	if entry.Mode != "" {
+		body["mode"] = string(entry.Mode)
+	}
+	if entry.K != 0 {
+		body["k"] = entry.K
+	}
+	if entry.MaxTotal != 0 {
+		body["max_total"] = entry.MaxTotal
+	}
+	if s := entry.FilterSpec.Source; s != "" {
+		body["source"] = s
+	}
+	if s := entry.FilterSpec.Scope; s != "" {
+		body["scope"] = s
+	}
+	if s := entry.FilterSpec.Author; s != "" {
+		body["author"] = s
+	}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return fail(fmt.Sprintf("error_case: marshal REST body: %v", err))
+	}
+
+	// The QueryFunc closure below re-dispatches to core.QueryPage so a
+	// hypothetical FUTURE core-tier runtime rejection also fires from
+	// this call site (belt-and-braces).
+	handler := rest.InProcessQueryHandler(func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
+		return core.QueryPage(qctx, h.Store, req, queryOpts...)
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rest.QueryPath, bytes.NewReader(buf))
+	if err != nil {
+		return fail(fmt.Sprintf("error_case: build request: %v", err))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK {
+		return fail(fmt.Sprintf(
+			"error_case: REST handler returned 200 on raw_half_life_days=%v; "+
+				"want non-2xx status with body containing %q\n  body: %s",
+			*entry.RawHalfLifeDays, entry.ExpectedErrorSubstring, rec.Body.String()))
+	}
+	if !strings.Contains(rec.Body.String(), entry.ExpectedErrorSubstring) {
+		return fail(fmt.Sprintf(
+			"error_case: response body %q does not contain expected substring %q "+
+				"(status=%d)",
+			rec.Body.String(), entry.ExpectedErrorSubstring, rec.Code))
+	}
+	return RunResult{Entry: entry, Passed: true}
 }

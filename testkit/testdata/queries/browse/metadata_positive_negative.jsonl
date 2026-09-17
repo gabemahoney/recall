@@ -1,0 +1,10 @@
+# SR-10.4 filter-dimension ingest-attached-metadata coverage
+# (t3.o7w.yr.sc.bw / audit routing). Positive uses (severity, sev3) —
+# ItemInfraRedisFail carries this key/value in its ingest MetadataJSON
+# (see testkit/testdata/corpus/eng-infra-emberwatch.jsonl); the filter
+# proves the metadata dimension routes through the same pair-evaluation
+# path as post-hoc annotations. Negative uses MetadataUnknownKey (no
+# corpus row and no annotation carries it) so a filter must return an
+# empty envelope slice.
+{"name":"browse-metadata-positive-severity-sev3","mode":"browse","k":10,"filter":{"pairs":[{"key":"severity","value":"sev3"}]},"expected":{"ordering":"set","items":["corp-infra-redis-fail"]}}
+{"name":"browse-metadata-negative-unknown-key","mode":"browse","k":10,"filter":{"pairs":[{"key":"annot-fixture-metadata-no-such-key","value":"nope"}]},"expected":{"ordering":"empty","items":[]}}

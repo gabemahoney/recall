@@ -1,0 +1,19 @@
+# SR-5.4 default max_total cap contract (t3.o7w.yr.sc.bw).
+#
+# Filters to ChannelBulkNoiseFanout (110 homogeneous items authored by
+# AuthorOrionMatsuda in the opt-in corpus_optional/ fixture). Omits
+# max_total on-disk so core.QueryPage applies DefaultMaxTotal=100. The
+# runner walks pages until HasMore=false and asserts the total delivered
+# equals expected_total=100 — i.e. the cap fired exactly 10 short of the
+# candidate pool.
+#
+# REQUIRES the caller to Load with
+# Options{IncludeOptionalChannels: []string{ChannelBulkNoiseFanout}}.
+# A default Load leaves the bulk items out; the entry then fails at
+# runtime with total=0 rather than silently passing.
+#
+# k=25 is chosen so the walk completes in 4 pages (25/25/25/25=100)
+# with a clean HasMore=false boundary — deterministic and small
+# enough that a walker regression surfaces within a bounded number of
+# core.QueryPage calls.
+{"name":"max-total-default-cap-bulk-noise","mode":"browse","k":25,"filter":{"source":"slackfake","scope":"bulk-noise-fanout"},"expected":{"ordering":"max_total_cap","items":[]},"expected_total":100}

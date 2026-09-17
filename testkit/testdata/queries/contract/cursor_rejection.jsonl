@@ -1,0 +1,16 @@
+# SR-10.4 cursor-rejection contract (t3.o7w.yr.sc.bw). Two entries
+# name the CursorErrorKind values core.QueryPage IS reachable for on a
+# hand-crafted invalid token: Malformed (base64 decode fails) and
+# Version (byte-0 != 0x01 after decode).
+#
+# The "empty cursor" case (CursorErrEmpty) is testable only at
+# DecodeCursor directly (unit tier: internal/core/cursor_test.go) —
+# core.QueryPage treats an empty Cursor as a fresh query and never
+# calls DecodeCursor on it. Documented exception here rather than an
+# entry that would fail at the runner.
+#
+# expected_cursor_error_kind is asserted via errors.As on the returned
+# *core.CursorError; the runner does not touch the token bytes beyond
+# passing them through to core.PageRequest.Cursor.
+{"name":"cursor-rejection-malformed-base64","mode":"browse","expected":{"ordering":"cursor_rejection","items":[]},"invalid_cursor":"not*valid*base64!","expected_cursor_error_kind":"malformed"}
+{"name":"cursor-rejection-version-mismatched-v0","mode":"browse","expected":{"ordering":"cursor_rejection","items":[]},"invalid_cursor":"AHt9","expected_cursor_error_kind":"version"}

@@ -186,6 +186,28 @@ const (
 	// stray ID next to recency_noop fails at load rather than being
 	// silently ignored.
 	OrderingRecencyNoop QueryOrdering = "recency_noop"
+
+	// OrderingMaxTotalCap — the runner walks core.QueryPage pages until
+	// HasMore=false and asserts total delivered envelopes ==
+	// ExpectedTotal (last page must have HasMore=false and NextCursor
+	// nil). Used for the SR-5.4 default cap (ExpectedTotal=100 against
+	// the opt-in ChannelBulkNoiseFanout 110-item pool) and per-request
+	// max_total override (entry sets MaxTotal, smaller ExpectedTotal).
+	// expected.items MUST be empty — the assertion is a count and a
+	// stray ID would be silently ignored. Requires k>0 at load time.
+	OrderingMaxTotalCap QueryOrdering = "max_total_cap"
+
+	// OrderingCursorRejection — the runner dispatches core.QueryPage
+	// with a hand-crafted cursor token from entry.InvalidCursor and
+	// asserts the returned error is a *core.CursorError whose Kind
+	// matches ExpectedCursorErrorKind. expected.items MUST be empty.
+	OrderingCursorRejection QueryOrdering = "cursor_rejection"
+
+	// OrderingErrorCase — the runner builds a core.PageRequest that
+	// forwards entry.RawHalfLifeDays verbatim (bypassing the loader's
+	// half-life sanitiser) and asserts core.QueryPage returns a
+	// non-nil error whose message contains ExpectedErrorSubstring.
+	OrderingErrorCase QueryOrdering = "error_case"
 )
 
 // QueryEntry is one loaded, validated entry. External IDs on
@@ -279,6 +301,37 @@ type QueryEntry struct {
 	//     within-page pin).
 	ExpectedChunks []ChunkExpectation
 
+	// ExpectedPages / ExpectedPageIDs (E16 t3.o7w.yr.sc.fb) pin the
+	// per-page external-ID sequence for a paginated entry beyond the
+	// baseline union pin. Length == 2 when set (two-page walk);
+	// length == 0 preserves the pre-fb runner behaviour (union +
+	// no-overlap only).
+	ExpectedPages   [][]string
+	ExpectedPageIDs [][]int64
+
+	// ExpectedUnbiasedOrder / ExpectedBiasedOrder (E16 t3.o7w.yr.sc.g1)
+	// pin the full per-leg envelope-ID rank order on a recency_delta
+	// entry. Non-nil (and length-equal) on strengthened entries; nil
+	// on baseline entries (runner keeps the pre-g1 ordinal-rank riser
+	// check).
+	ExpectedUnbiasedOrder    []string
+	ExpectedBiasedOrder      []string
+	ExpectedUnbiasedOrderIDs []int64
+	ExpectedBiasedOrderIDs   []int64
+
+	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). Fault names the
+	// fault mode the runner injects (via a testkit FaultMode constant);
+	// ExpectedStatus pins the SR-8 status triple asserted across CLI,
+	// MCP, and REST after injection; ExpectedQueryError is the reason
+	// substring the runner must find in a refused-query error (empty
+	// when the query path stays operational, in which case the entry's
+	// Expected block describes a successful query). All three are the
+	// zero value on non-failure-matrix entries — see
+	// queries_failure_matrix.go for the full contract.
+	Fault              FaultMode
+	ExpectedStatus     *ExpectedStatusTriple
+	ExpectedQueryError string
+
 	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage when
 	// the runner dispatches through core.QueryPage (E6). 0 is the
 	// disabled sentinel — the field was omitted from the entry file and
@@ -290,6 +343,49 @@ type QueryEntry struct {
 	// `"half_life_days":0` is a load error, whereas OMISSION defaults
 	// to disabled and imposes no validation).
 	HalfLifeDays float64
+
+	// MaxTotal, when > 0, flows into core.PageRequest.MaxTotal on both
+	// pagination and max-total-cap walks. Zero means the entry omitted
+	// the field; the runner then leaves the field zero and core
+	// applies its DefaultMaxTotal. Used by SR-5.4 override entries.
+	MaxTotal int
+
+	// ExpectedTotal is the delivery count OrderingMaxTotalCap asserts.
+	// Required (>0) for max_total_cap; forbidden otherwise. Loader-
+	// enforced.
+	ExpectedTotal int
+
+	// InvalidCursor is the hand-crafted cursor token an
+	// OrderingCursorRejection entry submits to core.QueryPage. Loader
+	// preserves it verbatim (empty string is a valid value — it maps
+	// to CursorErrorKindEmpty).
+	InvalidCursor string
+
+	// ExpectedCursorErrorKind is the CursorErrorKind* label the runner
+	// asserts on the returned *core.CursorError. Required for
+	// OrderingCursorRejection; forbidden otherwise.
+	ExpectedCursorErrorKind string
+
+	// RawHalfLifeDays carries an on-disk half_life_days value that the
+	// loader deliberately does NOT sanitise, so an OrderingErrorCase
+	// entry can drive core.QueryPage down its runtime rejection path.
+	// Pointer preserves absent-vs-explicit-zero: nil means the entry
+	// omitted the field; *v is used verbatim.
+	RawHalfLifeDays *float64
+
+	// ExpectedErrorSubstring is the substring the runner requires the
+	// returned error's Error() string to contain. Required for
+	// OrderingErrorCase.
+	ExpectedErrorSubstring string
+
+	// IssuingSurface / ResumingSurface annotate paginated round-trip
+	// entries with the surface names cross-surface acceptance tests
+	// resume through (SR-10.4 CLI→REST and REST→CLI). At the unit tier
+	// both legs execute via core.QueryPage — the acceptance-tier
+	// cross_surface_cursor_test.go pins byte-parity across surfaces
+	// independently. Loader validates against AllSurfaceLabels.
+	IssuingSurface  string
+	ResumingSurface string
 }
 
 // ChunkExpectation pins one chunk envelope's constituent order and
@@ -384,6 +480,79 @@ type rawEntry struct {
 	Paginate         bool               `json:"paginate,omitempty"`
 	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
 	ExpectedChunks   []rawChunkExpect   `json:"expected_chunks,omitempty"`
+
+	// ExpectedPages (optional, E16 t3.o7w.yr.sc.fb) pins the per-page
+	// external-ID sequences on a paginated entry beyond the loader's
+	// baseline union-membership check. When present, must be exactly
+	// two sub-arrays (the two-page walk that Paginate authors); each
+	// sub-array is the exact expected external-ID sequence for that
+	// page's envelopes (order preserved, one entry per envelope). The
+	// runner asserts page 1's returned IDs == ExpectedPages[0] and page
+	// 2's returned IDs == ExpectedPages[1] in exact order — stronger
+	// than the union pin, so an SR-5.4 regression that shuffled which
+	// envelope landed on which page is caught here even though the
+	// union still matches.
+	//
+	// Loader validation (fail loud):
+	//   - Only valid when Paginate is true.
+	//   - Exactly 2 sub-arrays.
+	//   - Every ID resolves against the corpus (dangling → load error).
+	//   - Union of the two sub-arrays must equal expected.items as a
+	//     set — belt-and-braces against a stale per-page pin drifting
+	//     out of sync with the union pin.
+	//   - No duplicate IDs across the two pages (SR-5.4 no-overlap
+	//     invariant at the schema layer).
+	ExpectedPages [][]string `json:"expected_pages,omitempty"`
+
+	// ExpectedUnbiasedOrder / ExpectedBiasedOrder (optional, E16
+	// t3.o7w.yr.sc.g1) strengthen a recency_delta entry from the
+	// baseline "expected riser moves up in ordinal rank" into a full
+	// per-leg exact-order pin. When present, the runner asserts:
+	//   - unbiased envelope-ID sequence == ExpectedUnbiasedOrder exactly
+	//   - biased envelope-ID sequence == ExpectedBiasedOrder exactly
+	// so both ranked lists are recorded and mechanically checked
+	// (SR-10.4: "recency on/off with recorded ranking delta").
+	//
+	// Loader validation (fail loud):
+	//   - Only valid on recency_delta entries. recency_noop is byte-
+	//     identity biased vs unbiased; per-leg exact pins would be
+	//     redundant there.
+	//   - Both fields must be either both empty (baseline behavior —
+	//     just the ordinal-rank riser check) or both non-empty; a
+	//     one-sided pin would leave the counterparty unchecked.
+	//   - Every ID resolves against the corpus.
+	//   - The two lists must have the same length (comparing two rank
+	//     orders of different depth is meaningless).
+	//   - Every expected.items riser (the "moves up" set) must appear
+	//     in BOTH lists; belt-and-braces so a stale expected.items
+	//     drift is caught at load rather than at run time.
+	//   - The lists must actually DIFFER in position of at least one
+	//     ID — a delta entry pinning identical orders on both legs
+	//     is authoring nonsense that the loader must reject.
+	ExpectedUnbiasedOrder []string `json:"expected_unbiased_order,omitempty"`
+	ExpectedBiasedOrder   []string `json:"expected_biased_order,omitempty"`
+
+	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). All three fields
+	// are optional and pre-existing entry files continue to load
+	// unchanged. Validation semantics live in
+	// queries_failure_matrix.go::validateFailureMatrixFields, which is
+	// invoked from validateAndResolve only when Fault is non-empty.
+	Fault              string             `json:"fault,omitempty"`
+	ExpectedStatus     *rawExpectedStatus `json:"expected_status,omitempty"`
+	ExpectedQueryError string             `json:"expected_query_error,omitempty"`
+
+	// SR-10.4 contract-entry extensions (t3.o7w.yr.sc.bw). Each field
+	// is optional; loader validation pairs them with the ordering
+	// that requires them and rejects them on orderings that would
+	// silently ignore them. See QueryEntry doc-comments for semantics.
+	MaxTotal                int      `json:"max_total,omitempty"`
+	RawHalfLifeDays         *float64 `json:"raw_half_life_days,omitempty"`
+	InvalidCursor           *string  `json:"invalid_cursor,omitempty"`
+	IssuingSurface          string   `json:"issuing_surface,omitempty"`
+	ResumingSurface         string   `json:"resuming_surface,omitempty"`
+	ExpectedTotal           int      `json:"expected_total,omitempty"`
+	ExpectedCursorErrorKind string   `json:"expected_cursor_error_kind,omitempty"`
+	ExpectedErrorSubstring  string   `json:"expected_error_substring,omitempty"`
 }
 
 // rawChunkExpect is the on-disk shape of one chunk-envelope pin.
@@ -744,19 +913,451 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
+	expectedPages, expectedPageIDs, err := resolveExpectedPages(raw.Name, raw.Paginate, raw.ExpectedPages, expected, h)
+	if err != nil {
+		return QueryEntry{}, err
+	}
+
+	unbiasedOrder, unbiasedOrderIDs, biasedOrder, biasedOrderIDs, err := resolveRecencyOrders(
+		raw.Name, expected, raw.ExpectedUnbiasedOrder, raw.ExpectedBiasedOrder, h)
+	if err != nil {
+		return QueryEntry{}, err
+	}
+
+	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). Fault-bearing
+	// entries carry the schema-side pins for the row (fault mode +
+	// per-surface status triple + query-behavior contract). Non-fault
+	// entries skip the validator so every pre-existing entry loads
+	// unaffected.
+	var (
+		faultMode          FaultMode
+		expectedStatus     *ExpectedStatusTriple
+		expectedQueryError string
+	)
+	if strings.TrimSpace(raw.Fault) != "" {
+		faultMode, expectedStatus, expectedQueryError, err = validateFailureMatrixFields(raw.Name, raw, expected)
+		if err != nil {
+			return QueryEntry{}, err
+		}
+	} else {
+		// A stray expected_status or expected_query_error without a
+		// fault field is authoring nonsense — the runner would have no
+		// injection to wrap around. Fail loud so a typo (missing
+		// "fault") does not silently degrade a matrix entry into a
+		// pre-existing query entry.
+		if raw.ExpectedStatus != nil {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: expected_status: present without a fault field "+
+					"(failure-matrix entries require both)", raw.Name)
+		}
+		if strings.TrimSpace(raw.ExpectedQueryError) != "" {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: expected_query_error: present without a fault field "+
+					"(only failure-matrix entries drive query refusal by reason)",
+				raw.Name)
+		}
+	}
+
+	// SR-10.4 contract-entry field validation (t3.o7w.yr.sc.bw).
+	// Each block validates the ordering/field pairing exhaustively so
+	// a mistyped entry surfaces at load rather than as a misleading
+	// runner failure.
+	if err := validateContractFields(raw, expected); err != nil {
+		return QueryEntry{}, err
+	}
+	invalidCursor := ""
+	if raw.InvalidCursor != nil {
+		invalidCursor = *raw.InvalidCursor
+	}
+
 	return QueryEntry{
-		Name:             raw.Name,
-		Mode:             mode,
-		Text:             raw.Text,
-		K:                raw.K,
-		FilterSpec:       spec,
-		Expected:         expected,
-		FakeTierOnly:     raw.FakeTierOnly,
-		Paginate:         raw.Paginate,
-		SetupAnnotations: setup,
-		HalfLifeDays:     halfLifeDays,
-		ExpectedChunks:   chunks,
+		Name:                     raw.Name,
+		Mode:                     mode,
+		Text:                     raw.Text,
+		K:                        raw.K,
+		FilterSpec:               spec,
+		Expected:                 expected,
+		FakeTierOnly:             raw.FakeTierOnly,
+		Paginate:                 raw.Paginate,
+		SetupAnnotations:         setup,
+		HalfLifeDays:             halfLifeDays,
+		ExpectedChunks:           chunks,
+		ExpectedPages:            expectedPages,
+		ExpectedPageIDs:          expectedPageIDs,
+		ExpectedUnbiasedOrder:    unbiasedOrder,
+		ExpectedUnbiasedOrderIDs: unbiasedOrderIDs,
+		ExpectedBiasedOrder:      biasedOrder,
+		ExpectedBiasedOrderIDs:   biasedOrderIDs,
+		Fault:                    faultMode,
+		ExpectedStatus:           expectedStatus,
+		ExpectedQueryError:       expectedQueryError,
+
+		MaxTotal:                raw.MaxTotal,
+		ExpectedTotal:           raw.ExpectedTotal,
+		InvalidCursor:           invalidCursor,
+		ExpectedCursorErrorKind: raw.ExpectedCursorErrorKind,
+		RawHalfLifeDays:         raw.RawHalfLifeDays,
+		ExpectedErrorSubstring:  raw.ExpectedErrorSubstring,
+		IssuingSurface:          raw.IssuingSurface,
+		ResumingSurface:         raw.ResumingSurface,
 	}, nil
+}
+
+// validateContractFields enforces the SR-10.4 contract-entry rules:
+// each new ordering (max_total_cap / cursor_rejection / error_case)
+// requires and forbids a specific set of on-disk fields, and each new
+// field is only meaningful in the paired ordering. Loader rejects any
+// combination that would leave a runtime assertion silently unchecked.
+func validateContractFields(raw rawEntry, expected ExpectedResult) error {
+	name := raw.Name
+	ord := expected.Ordering
+
+	// max_total: only meaningful on paginated / max-total-cap entries.
+	if raw.MaxTotal < 0 {
+		return fmt.Errorf("entry %q: max_total: negative (%d)", name, raw.MaxTotal)
+	}
+	if raw.MaxTotal > 0 && ord != OrderingMaxTotalCap && !raw.Paginate {
+		return fmt.Errorf(
+			"entry %q: max_total: only meaningful on max_total_cap ordering or "+
+				"paginated entries (got ordering=%s, paginate=%v)",
+			name, ord, raw.Paginate)
+	}
+
+	// max_total_cap ordering-specific rules.
+	if ord == OrderingMaxTotalCap {
+		if raw.K <= 0 {
+			return fmt.Errorf(
+				"entry %q: max_total_cap: k must be > 0 (got %d) — the walk's "+
+					"page size must be pinned so the cap arithmetic is deterministic",
+				name, raw.K)
+		}
+		if raw.ExpectedTotal <= 0 {
+			return fmt.Errorf(
+				"entry %q: expected_total: must be > 0 on max_total_cap ordering (got %d)",
+				name, raw.ExpectedTotal)
+		}
+		if len(expected.Items) > 0 {
+			return fmt.Errorf(
+				"entry %q: expected.items: must be empty on max_total_cap ordering "+
+					"(the assertion is a count, not a membership check)", name)
+		}
+	} else if raw.ExpectedTotal != 0 {
+		return fmt.Errorf(
+			"entry %q: expected_total: only meaningful on max_total_cap ordering "+
+				"(got ordering=%s)", name, ord)
+	}
+
+	// cursor_rejection rules.
+	if ord == OrderingCursorRejection {
+		if raw.InvalidCursor == nil {
+			return fmt.Errorf(
+				"entry %q: invalid_cursor: required on cursor_rejection ordering "+
+					"(field is a *string so the empty-cursor case is authored as "+
+					`"invalid_cursor":""`+")", name)
+		}
+		switch raw.ExpectedCursorErrorKind {
+		case CursorErrorKindEmpty, CursorErrorKindMalformed, CursorErrorKindVersion:
+		case "":
+			return fmt.Errorf(
+				"entry %q: expected_cursor_error_kind: required on cursor_rejection "+
+					"ordering (want one of %s/%s/%s)", name,
+				CursorErrorKindEmpty, CursorErrorKindMalformed, CursorErrorKindVersion)
+		default:
+			return fmt.Errorf(
+				"entry %q: expected_cursor_error_kind: unknown %q (want one of %s/%s/%s)",
+				name, raw.ExpectedCursorErrorKind,
+				CursorErrorKindEmpty, CursorErrorKindMalformed, CursorErrorKindVersion)
+		}
+		if len(expected.Items) > 0 {
+			return fmt.Errorf(
+				"entry %q: expected.items: must be empty on cursor_rejection ordering",
+				name)
+		}
+		if raw.Paginate {
+			return fmt.Errorf(
+				"entry %q: cursor_rejection: paginate:true is incompatible "+
+					"(the runner does not walk a rejected cursor)", name)
+		}
+	} else {
+		if raw.InvalidCursor != nil {
+			return fmt.Errorf(
+				"entry %q: invalid_cursor: only meaningful on cursor_rejection ordering "+
+					"(got ordering=%s)", name, ord)
+		}
+		if raw.ExpectedCursorErrorKind != "" {
+			return fmt.Errorf(
+				"entry %q: expected_cursor_error_kind: only meaningful on cursor_rejection "+
+					"ordering (got ordering=%s)", name, ord)
+		}
+	}
+
+	// error_case rules — runtime rejection of an invalid raw_half_life_days.
+	if ord == OrderingErrorCase {
+		if raw.RawHalfLifeDays == nil {
+			return fmt.Errorf(
+				"entry %q: raw_half_life_days: required on error_case ordering "+
+					"(the field is what steers core.QueryPage into its runtime "+
+					"rejection path — the loader deliberately does not sanitise it)",
+				name)
+		}
+		if strings.TrimSpace(raw.ExpectedErrorSubstring) == "" {
+			return fmt.Errorf(
+				"entry %q: expected_error_substring: required on error_case ordering "+
+					"(the runner asserts this substring appears in the returned error)",
+				name)
+		}
+		if len(expected.Items) > 0 {
+			return fmt.Errorf(
+				"entry %q: expected.items: must be empty on error_case ordering", name)
+		}
+	} else {
+		if raw.RawHalfLifeDays != nil {
+			return fmt.Errorf(
+				"entry %q: raw_half_life_days: only meaningful on error_case ordering "+
+					"(got ordering=%s) — use the sanitised half_life_days field on "+
+					"other orderings", name, ord)
+		}
+		if raw.ExpectedErrorSubstring != "" {
+			return fmt.Errorf(
+				"entry %q: expected_error_substring: only meaningful on error_case "+
+					"ordering (got ordering=%s)", name, ord)
+		}
+	}
+
+	// Issuing / resuming surface labels: valid only on paginated
+	// entries. Documentation-tier field — the unit-tier runner executes
+	// both legs via core.QueryPage; cross-surface parity is asserted by
+	// test/acceptance/cross_surface_cursor_test.go independently.
+	validateSurface := func(field, val string) error {
+		if val == "" {
+			return nil
+		}
+		for _, s := range AllSurfaceLabels {
+			if val == s {
+				return nil
+			}
+		}
+		return fmt.Errorf("entry %q: %s: unknown surface %q (want one of %s)",
+			name, field, val, strings.Join(AllSurfaceLabels, "/"))
+	}
+	if err := validateSurface("issuing_surface", raw.IssuingSurface); err != nil {
+		return err
+	}
+	if err := validateSurface("resuming_surface", raw.ResumingSurface); err != nil {
+		return err
+	}
+	if (raw.IssuingSurface != "" || raw.ResumingSurface != "") && !raw.Paginate {
+		return fmt.Errorf(
+			"entry %q: issuing_surface/resuming_surface: only meaningful on "+
+				"paginated entries (paginate:true)", name)
+	}
+	if raw.IssuingSurface != "" && raw.IssuingSurface == raw.ResumingSurface {
+		return fmt.Errorf(
+			"entry %q: issuing_surface == resuming_surface (%q); the SR-10.4 "+
+				"cross-surface round-trip requires DIFFERENT surfaces",
+			name, raw.IssuingSurface)
+	}
+	if (raw.IssuingSurface != "") != (raw.ResumingSurface != "") {
+		return fmt.Errorf(
+			"entry %q: issuing_surface/resuming_surface: one set without the other",
+			name)
+	}
+	return nil
+}
+
+// resolveExpectedPages validates and resolves the optional
+// `expected_pages` per-page pin against the corpus (SR-10.4
+// t3.o7w.yr.sc.fb). Enforced invariants (fail-loud at load):
+//
+//   - Only permitted on paginated entries — a per-page pin on a
+//     non-paginated entry is a schema misuse.
+//   - Exactly two sub-arrays (the paginated runner walks two pages).
+//   - Each external ID resolves against the loaded corpus.
+//   - Union of the two sub-arrays == expected.items as a set, so a
+//     stale per-page pin cannot silently drift from the baseline
+//     union pin the runner already asserts.
+//   - No item ID appears in both sub-arrays (SR-5.4 no-overlap at
+//     the schema layer, mirroring the runner's own no-overlap check).
+func resolveExpectedPages(entryName string, paginate bool, raw [][]string, expected ExpectedResult, h *Handle) ([][]string, [][]int64, error) {
+	if len(raw) == 0 {
+		return nil, nil, nil
+	}
+	if !paginate {
+		return nil, nil, fmt.Errorf(
+			"entry %q: expected_pages: only valid on paginated entries "+
+				"(set paginate:true if you meant to author a two-page walk)",
+			entryName)
+	}
+	if len(raw) != 2 {
+		return nil, nil, fmt.Errorf(
+			"entry %q: expected_pages: must be exactly 2 sub-arrays "+
+				"(the paginated runner walks 2 pages; got %d)",
+			entryName, len(raw))
+	}
+
+	pages := make([][]string, 2)
+	pageIDs := make([][]int64, 2)
+	unionSet := map[string]struct{}{}
+	seen := map[string]int{} // ext -> page index it first appeared on
+	for pIdx, page := range raw {
+		if len(page) == 0 {
+			return nil, nil, fmt.Errorf(
+				"entry %q: expected_pages[%d]: empty page — a paginated entry's "+
+					"per-page pin must list at least one envelope ID per page",
+				entryName, pIdx)
+		}
+		pages[pIdx] = append([]string(nil), page...)
+		pageIDs[pIdx] = make([]int64, 0, len(page))
+		for jIdx, ext := range page {
+			it, ok := h.Items[ext]
+			if !ok {
+				return nil, nil, fmt.Errorf(
+					"entry %q: expected_pages[%d][%d]: unknown external ID %q "+
+						"(not in loaded corpus)",
+					entryName, pIdx, jIdx, ext)
+			}
+			if prevPage, dup := seen[ext]; dup {
+				return nil, nil, fmt.Errorf(
+					"entry %q: expected_pages: item %q appears on both pages "+
+						"(first seen on page %d, again on page %d) — SR-5.4 "+
+						"forbids the paginated engine from re-delivering an item, "+
+						"so the schema enforces no-overlap at load time",
+					entryName, ext, prevPage, pIdx)
+			}
+			seen[ext] = pIdx
+			pageIDs[pIdx] = append(pageIDs[pIdx], it.ID)
+			unionSet[ext] = struct{}{}
+		}
+	}
+
+	// Union == expected.items (set).
+	wantSet := map[string]struct{}{}
+	for _, ext := range expected.Items {
+		wantSet[ext] = struct{}{}
+	}
+	var missing, extra []string
+	for ext := range wantSet {
+		if _, ok := unionSet[ext]; !ok {
+			missing = append(missing, ext)
+		}
+	}
+	for ext := range unionSet {
+		if _, ok := wantSet[ext]; !ok {
+			extra = append(extra, ext)
+		}
+	}
+	if len(missing) > 0 || len(extra) > 0 {
+		return nil, nil, fmt.Errorf(
+			"entry %q: expected_pages: union of the two pages must equal "+
+				"expected.items as a set (missing from expected_pages: [%s]; "+
+				"extra in expected_pages: [%s]) — the per-page pin and the "+
+				"baseline union pin must agree",
+			entryName, entriesJoin(missing), entriesJoin(extra))
+	}
+	return pages, pageIDs, nil
+}
+
+// resolveRecencyOrders validates and resolves the optional
+// `expected_unbiased_order` / `expected_biased_order` per-leg exact-
+// order pins for a recency_delta entry (SR-10.4 t3.o7w.yr.sc.g1).
+// Both fields must be either both empty (baseline riser-rank check
+// only) or both non-empty; a one-sided pin is a schema misuse. The
+// two lists must have equal length, each expected.items riser must
+// appear on BOTH lists (belt-and-braces against expected.items drift),
+// and the two lists must actually differ in at least one position
+// (a delta entry pinning identical orders is authoring nonsense).
+func resolveRecencyOrders(entryName string, expected ExpectedResult, rawUnbiased, rawBiased []string, h *Handle) ([]string, []int64, []string, []int64, error) {
+	if len(rawUnbiased) == 0 && len(rawBiased) == 0 {
+		return nil, nil, nil, nil, nil
+	}
+	if expected.Ordering != OrderingRecencyDelta {
+		return nil, nil, nil, nil, fmt.Errorf(
+			"entry %q: expected_(un)biased_order: only valid on recency_delta "+
+				"entries (got ordering=%q) — the per-leg exact-order pin has "+
+				"no meaning outside the biased-vs-unbiased comparison",
+			entryName, expected.Ordering)
+	}
+	if len(rawUnbiased) == 0 || len(rawBiased) == 0 {
+		return nil, nil, nil, nil, fmt.Errorf(
+			"entry %q: expected_unbiased_order + expected_biased_order: both "+
+				"must be present (or both omitted) — a one-sided pin leaves "+
+				"the counterparty leg unchecked",
+			entryName)
+	}
+	if len(rawUnbiased) != len(rawBiased) {
+		return nil, nil, nil, nil, fmt.Errorf(
+			"entry %q: expected_unbiased_order (len=%d) and expected_biased_order "+
+				"(len=%d) must have equal length — comparing two rank orders of "+
+				"different depth is undefined",
+			entryName, len(rawUnbiased), len(rawBiased))
+	}
+	resolve := func(field string, list []string) ([]int64, error) {
+		ids := make([]int64, 0, len(list))
+		for i, ext := range list {
+			it, ok := h.Items[ext]
+			if !ok {
+				return nil, fmt.Errorf(
+					"entry %q: %s[%d]: unknown external ID %q (not in loaded corpus)",
+					entryName, field, i, ext)
+			}
+			ids = append(ids, it.ID)
+		}
+		return ids, nil
+	}
+	unbiasedIDs, err := resolve("expected_unbiased_order", rawUnbiased)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	biasedIDs, err := resolve("expected_biased_order", rawBiased)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	// Every riser (expected.items) must appear on both legs.
+	inList := func(want string, list []string) bool {
+		for _, s := range list {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, riser := range expected.Items {
+		if !inList(riser, rawUnbiased) {
+			return nil, nil, nil, nil, fmt.Errorf(
+				"entry %q: expected_unbiased_order: does not contain declared "+
+					"riser %q — every expected.items entry must appear on both "+
+					"per-leg lists so the ordinal-rank check has something to "+
+					"compare against",
+				entryName, riser)
+		}
+		if !inList(riser, rawBiased) {
+			return nil, nil, nil, nil, fmt.Errorf(
+				"entry %q: expected_biased_order: does not contain declared "+
+					"riser %q — every expected.items entry must appear on both "+
+					"per-leg lists so the ordinal-rank check has something to "+
+					"compare against",
+				entryName, riser)
+		}
+	}
+	// The two lists must differ at at least one position — otherwise
+	// there's no delta to record.
+	differs := false
+	for i := range rawUnbiased {
+		if rawUnbiased[i] != rawBiased[i] {
+			differs = true
+			break
+		}
+	}
+	if !differs {
+		return nil, nil, nil, nil, fmt.Errorf(
+			"entry %q: expected_unbiased_order and expected_biased_order are "+
+				"byte-identical — a recency_delta entry must record a delta "+
+				"(at least one position must differ); use ordering=recency_noop "+
+				"for a true no-op assertion",
+			entryName)
+	}
+	return append([]string(nil), rawUnbiased...), unbiasedIDs,
+		append([]string(nil), rawBiased...), biasedIDs, nil
 }
 
 // resolveChunkExpectations validates the on-disk chunk-envelope pins
@@ -915,19 +1516,25 @@ func resolveExpected(name string, raw rawExpected, h *Handle) (ExpectedResult, e
 	ordering := QueryOrdering(raw.Ordering)
 	switch ordering {
 	case OrderingExact, OrderingSet, OrderingEmpty,
-		OrderingRecencyDelta, OrderingRecencyNoop:
+		OrderingRecencyDelta, OrderingRecencyNoop,
+		OrderingMaxTotalCap, OrderingCursorRejection, OrderingErrorCase:
 	default:
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.ordering: unknown %q "+
-			"(want exact | set | empty | recency_delta | recency_noop)", name, raw.Ordering)
+			"(want exact | set | empty | recency_delta | recency_noop | "+
+			"max_total_cap | cursor_rejection | error_case)", name, raw.Ordering)
 	}
 	if ordering == OrderingEmpty && len(raw.Items) > 0 {
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: must be empty when ordering=empty (got %d)",
 			name, len(raw.Items))
 	}
 	// Non-empty orderings: exact | set | recency_delta each require at
-	// least one expected item. recency_noop's items-must-be-empty rule
-	// is enforced in validateAndResolve so this branch never sees it.
-	if ordering != OrderingEmpty && ordering != OrderingRecencyNoop && len(raw.Items) == 0 {
+	// least one expected item. recency_noop / max_total_cap /
+	// cursor_rejection / error_case are count/identity/error-shape
+	// assertions with items empty; validateContractFields enforces that.
+	itemsUnused := ordering == OrderingEmpty || ordering == OrderingRecencyNoop ||
+		ordering == OrderingMaxTotalCap || ordering == OrderingCursorRejection ||
+		ordering == OrderingErrorCase
+	if !itemsUnused && len(raw.Items) == 0 {
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: empty (use ordering=empty for a no-result assertion)",
 			name)
 	}

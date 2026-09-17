@@ -114,6 +114,20 @@ var corpusFS embed.FS
 // place path knowledge lives; a future move touches this line only.
 const corpusDir = "testdata/corpus"
 
+// corpusOptionalFS embeds the opt-in bulk fixture files. Kept in a
+// dedicated FS (not just a subdirectory of corpusFS) so the default
+// Load path never touches them — a caller who does not opt in via
+// Options.IncludeOptionalChannels sees the pre-E16 corpus population
+// byte-identically. See COVERAGE.md's "Deferred corpus fill" section
+// and the ChannelBulkNoiseFanout doc-comment in constants.go for the
+// rationale.
+//
+//go:embed testdata/corpus_optional/*.jsonl
+var corpusOptionalFS embed.FS
+
+// corpusOptionalDir is corpusOptionalFS's sub-path.
+const corpusOptionalDir = "testdata/corpus_optional"
+
 // loadIngestTimeout bounds ingest of the seed corpus. Generous because
 // the WASM SQLite host's first Open can be slow under -race; still
 // tight enough to catch a wedged sink.
@@ -161,6 +175,19 @@ type Options struct {
 	// The type mirrors EmbedderOptions in spirit: one struct with
 	// backend-selection knobs, extended additively.
 	Chunker *ChunkerOptions
+
+	// IncludeOptionalChannels, when non-nil, opts the caller into one
+	// or more channels stored under testkit/testdata/corpus_optional/.
+	// Each entry must be a member of AllOptionalChannels — an unknown
+	// name Fatalf's at load time. The default (nil) leaves the
+	// pre-E16 corpus untouched.
+	//
+	// Callers who want to exercise SR-5.4's default-max-total-cap
+	// contract opt into ChannelBulkNoiseFanout. The bulk items land
+	// alongside the default corpus in the same store; drift enforcement
+	// extends AllChannels/AllItemExternalIDs with the opt-in set so a
+	// missing constant OR a missing corpus row still Fatalf's.
+	IncludeOptionalChannels []string
 }
 
 // LLMKind selects which llm.Client implementation the harness wires
@@ -301,6 +328,12 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		opt = opts[0]
 	}
 
+	// Validate the opt-in list up front so a misspelled channel name
+	// fails loudly rather than silently loading nothing.
+	if err := validateOptionalChannels(opt.IncludeOptionalChannels); err != nil {
+		tb.Fatalf("testkit.Load: %v", err)
+	}
+
 	events, seenChannels, seenIDs, err := loadCorpus(opt.Channels)
 	if err != nil {
 		tb.Fatalf("testkit.Load: parse corpus: %v", err)
@@ -310,6 +343,29 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	}
 	if err := verifyItemIDs(seenIDs, opt.Channels); err != nil {
 		tb.Fatalf("testkit.Load: %v", err)
+	}
+	// Append opt-in corpus events. The optional corpus is validated
+	// against AllOptionalChannels / AllOptionalItemExternalIDs on the
+	// SAME bidirectional-drift principle as the default corpus — a
+	// missing constant or a missing row is a hard fail.
+	if len(opt.IncludeOptionalChannels) > 0 {
+		optEvents, optChannels, optIDs, oerr := loadOptionalCorpus(opt.IncludeOptionalChannels)
+		if oerr != nil {
+			tb.Fatalf("testkit.Load: parse optional corpus: %v", oerr)
+		}
+		if oerr := verifyOptionalChannels(optChannels, opt.IncludeOptionalChannels); oerr != nil {
+			tb.Fatalf("testkit.Load: %v", oerr)
+		}
+		if oerr := verifyOptionalItemIDs(optIDs, opt.IncludeOptionalChannels); oerr != nil {
+			tb.Fatalf("testkit.Load: %v", oerr)
+		}
+		events = append(events, optEvents...)
+		for c := range optChannels {
+			seenChannels[c] = struct{}{}
+		}
+		for id := range optIDs {
+			seenIDs[id] = struct{}{}
+		}
 	}
 
 	stateDir := opt.StateDir
@@ -603,6 +659,90 @@ func verifyItemIDs(seen map[string]struct{}, filter []string) error {
 	for id := range seen {
 		if _, ok := expectedSet[id]; !ok {
 			return fmt.Errorf("corpus row %q has no item constant", id)
+		}
+	}
+	return nil
+}
+
+// validateOptionalChannels rejects any opt-in name not in
+// AllOptionalChannels. Callers get a clear error on typos rather than a
+// silent "no rows loaded" surprise.
+func validateOptionalChannels(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	known := map[string]struct{}{}
+	for _, c := range AllOptionalChannels {
+		known[c] = struct{}{}
+	}
+	for _, n := range names {
+		if _, ok := known[n]; !ok {
+			return fmt.Errorf("IncludeOptionalChannels: %q is not in AllOptionalChannels", n)
+		}
+	}
+	return nil
+}
+
+// loadOptionalCorpus mirrors loadCorpus for corpus_optional/. Same
+// filename == scope invariant, same source-check, same duplicate-ID
+// guard.
+func loadOptionalCorpus(filter []string) ([]ingest.Event, map[string]struct{}, map[string]struct{}, error) {
+	return loadCorpusFromFS(corpusOptionalFS, corpusOptionalDir, filter)
+}
+
+// verifyOptionalChannels enforces bidirectional drift for the opt-in
+// set the caller requested.
+func verifyOptionalChannels(seen map[string]struct{}, filter []string) error {
+	expectedSet := map[string]struct{}{}
+	for _, c := range filter {
+		expectedSet[c] = struct{}{}
+	}
+	for _, c := range filter {
+		if _, ok := seen[c]; !ok {
+			return fmt.Errorf("optional channel constant %q has no corpus_optional file", c)
+		}
+	}
+	for c := range seen {
+		if _, ok := expectedSet[c]; !ok {
+			return fmt.Errorf("corpus_optional file %q.jsonl has no channel constant in filter", c)
+		}
+	}
+	return nil
+}
+
+// verifyOptionalItemIDs enforces bidirectional drift between the opt-in
+// AllOptionalItemExternalIDs subset (filtered by the caller's opt-in
+// channel list) and the seen IDs.
+func verifyOptionalItemIDs(seen map[string]struct{}, filter []string) error {
+	keep := map[string]struct{}{}
+	for _, c := range filter {
+		keep[c] = struct{}{}
+	}
+	// Route each optional ID through the itemChannelPrefix table.
+	var expected []string
+	for _, id := range AllOptionalItemExternalIDs {
+		for _, m := range itemChannelPrefix {
+			if !strings.HasPrefix(id, m.Prefix) {
+				continue
+			}
+			if _, ok := keep[m.Channel]; ok {
+				expected = append(expected, id)
+			}
+			break
+		}
+	}
+	expectedSet := map[string]struct{}{}
+	for _, id := range expected {
+		expectedSet[id] = struct{}{}
+	}
+	for _, id := range expected {
+		if _, ok := seen[id]; !ok {
+			return fmt.Errorf("optional item constant %q has no corpus_optional row", id)
+		}
+	}
+	for id := range seen {
+		if _, ok := expectedSet[id]; !ok {
+			return fmt.Errorf("corpus_optional row %q has no item constant in opt-in set", id)
 		}
 	}
 	return nil

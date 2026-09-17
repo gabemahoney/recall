@@ -1,0 +1,20 @@
+# SR-5.3 half-life validation rejection (t3.o7w.yr.sc.bw).
+#
+# The queries-schema loader rejects zero / negative / non-finite
+# half_life_days at load time (queries.go:validateAndResolve — a
+# mis-authored entry never reaches the runner). These entries prove
+# the SURFACE-tier runtime rejection also fires: the runner dispatches
+# each entry through an in-process REST /v1/query handler (via
+# rest.InProcessQueryHandler) with raw_half_life_days threaded verbatim
+# from disk, bypassing the loader's sanitiser. The handler must return
+# a non-2xx status whose body contains "half_life_days must be" — the
+# byte-identical substring both the REST and MCP handlers emit.
+#
+# JSON literals can express zero and negative but NOT NaN or ±Inf
+# (RFC 8259 §6). The NaN and Inf cases are covered at the CLI parse
+# layer (cmd/recall/query_recency_flags_test.go) and the loader layer
+# (testkit/queries_test.go) — the "must be" substring here matches the
+# same fixed phrasing all three surfaces share, so a future NaN entry
+# would land here structurally if JSONL learned Number.NaN.
+{"name":"half-life-zero-rest-reject","mode":"lexical","text":"topaz","k":5,"raw_half_life_days":0,"expected":{"ordering":"error_case","items":[]},"expected_error_substring":"half_life_days must be"}
+{"name":"half-life-negative-rest-reject","mode":"lexical","text":"topaz","k":5,"raw_half_life_days":-1.5,"expected":{"ordering":"error_case","items":[]},"expected_error_substring":"half_life_days must be"}

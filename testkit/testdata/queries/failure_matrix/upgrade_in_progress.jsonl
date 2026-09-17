@@ -1,0 +1,13 @@
+# SR-8 failure-matrix row: upgrade in progress (t3.o7w.yr.sc.wu).
+# A durable upgrade_state row is seeded; SR-8 D5 gives the upgrade
+# signal precedence over every other probe. Both paths report
+# not_operational with the FormatUpgradeReason output, and
+# Status.Upgrade is present (upgrade_present: true). Every query
+# mode refuses with the upgrade reason.
+#
+# The pinned reason string is the availability.ReasonUpgradeInProgress
+# PREFIX ("upgrade in progress"). The runner substring-matches so
+# FormatUpgradeReason's "upgrade in progress: re-embedded X of Y"
+# also satisfies the pin — the entry does not couple to whether the
+# task-2 runner seeds Total==0 or Total>0.
+{"name":"failure-matrix-upgrade-in-progress","fault":"upgrade_in_progress","mode":"browse","expected_status":{"query":{"state":"not_operational","reason":"upgrade in progress"},"ingest":{"state":"not_operational","reason":"upgrade in progress"},"upgrade_present":true},"expected_query_error":"upgrade in progress","expected":{"ordering":"empty","items":[]}}

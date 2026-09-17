@@ -1,25 +1,51 @@
-# SR-10.4 recency-bias on/off delta entry (t3.o7w.8b.og.ep).
+# SR-10.4 recency-bias on/off delta entry (t3.o7w.8b.og.ep + E16 t3.o7w.yr.sc.g1).
 #
-# Query: TokenFreq (lexical). The two items carrying TokenFreq have
-# a pinned relative BM25 order (FreqRelativeOrder in constants.go):
-#   [0] ItemAlphaFreqTriple  (2027-01-13, TF=3)  ← higher BM25
-#   [1] ItemAlphaFreqSingle  (2027-01-14, TF=1)  ← lower BM25 but 1 day newer
+# Query: TokenFreq (lexical). Exactly two corpus items carry it, and
+# their (timestamp, TF) shape is engineered so the biased vs unbiased
+# rank ORDERS are manually derivable from the SR-5.3 formula
+# score × 2^(−age_days / half_life_days). See
+# FreqRelativeOrder in testkit/constants.go for the constant surface.
 #
-# The TF ratio drives the unbiased BM25 gap to roughly 1.5× (fake
-# BM25 with saturation). Under a 1-day half-life, the newer item's
-# recency factor is 2× the older item's, which is more than enough
-# to overcome the 1.5× BM25 gap and flip their order — so
-# AlphaFreqSingle (originally rank 1) rises to rank 0.
+#   ItemAlphaFreqTriple  2027-01-13T…  TF = 3   ← higher unbiased BM25
+#   ItemAlphaFreqSingle  2027-01-14T…  TF = 1   ← lower  unbiased BM25
+#                                                 but 1 day newer
+#
+# Unbiased leg (no decay): the TF=3 vs TF=1 gap drives fake-BM25 to
+# ~1.5× (saturating), so the ranked order is
+#   [ItemAlphaFreqTriple, ItemAlphaFreqSingle]
+#
+# Biased leg (half_life_days = 1): the two items sit one day apart, so
+# the newer item's decay factor is 2× the older item's. That's larger
+# than the ~1.5× BM25 gap, so the multiplicative decay flips their
+# order to
+#   [ItemAlphaFreqSingle, ItemAlphaFreqTriple]
+# — a clean two-item swap that a reviewer can derive with pen and
+# paper from the (timestamp, TF) pair and the SR-5.3 formula. The
+# swapping pair is (ItemAlphaFreqSingle, ItemAlphaFreqTriple);
+# expected.items records the RISER (ItemAlphaFreqSingle), so the
+# baseline ordinal-rank check "biased rank < unbiased rank" fires on
+# the single riser and the strengthened per-leg pins (added E16
+# t3.o7w.yr.sc.g1) fire on the exact orders.
 #
 # Lexical mode is chosen deliberately: BM25 scores are strictly
 # positive, so the multiplicative decay direction is unambiguous.
 # Semantic-mode scores can be negative on this corpus (the
 # distance→similarity transform in internal/store/semantic.go can
-# yield <0 for unrelated items), and multiplying a negative score
-# by a huge positive factor flips the sort direction, which would
-# make the on/off delta assertion depend on embedder score signs.
+# yield <0 for unrelated items), and multiplying a negative score by
+# a huge positive factor flips the sort direction, which would make
+# the on/off delta assertion depend on embedder score signs. Per SR-
+# 10.4 tier-portability rule: `mode:lexical` is unaffected by the
+# fake-tier semantic-only bar on exact-order pins, so the two per-leg
+# lists below can be pinned exactly today. Per design decision D2,
+# the recorded orders are static; the final E16 gate corrects them
+# empirically if the real embedder or a re-calibrated fake BM25
+# shifts the swap.
 #
 # The corpus contains exactly two TokenFreq-bearing items (pinned by
-# testkit self-tests), so decay is applied to that two-item set —
-# no cross-scope noise, no widened-retrieval interference.
-{"name":"freq_recent_moves_up","mode":"lexical","text":"photonleap","k":5,"half_life_days":1,"expected":{"ordering":"recency_delta","items":["corp-alpha-freq-single"]}}
+# testkit self-tests), so the decay is applied to that two-item set —
+# no cross-scope noise, no widened-retrieval interference. Both
+# per-leg lists have length 2, and the two lists differ at every
+# position (loader-enforced via resolveRecencyOrders); expected.items
+# records only the riser because the ordinal-rank baseline check is
+# per-item and does not need the whole slate.
+{"name":"freq_recent_moves_up","mode":"lexical","text":"photonleap","k":5,"half_life_days":1,"expected":{"ordering":"recency_delta","items":["corp-alpha-freq-single"]},"expected_unbiased_order":["corp-alpha-freq-triple","corp-alpha-freq-single"],"expected_biased_order":["corp-alpha-freq-single","corp-alpha-freq-triple"]}

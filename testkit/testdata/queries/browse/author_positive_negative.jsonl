@@ -1,0 +1,7 @@
+# SR-10.4 filter-dimension author coverage (t3.o7w.yr.sc.bw / audit
+# routing). Positive uses AuthorSanjayNair — three or more items across
+# two scopes today, exercising the "author matches spanning scope
+# boundaries" invariant. Negative uses AuthorUnknown — no corpus item
+# is authored by it.
+{"name":"browse-author-positive-sanjay","mode":"browse","k":10,"filter":{"author":"sanjay.nair"},"expected":{"ordering":"set","items":["corp-infra-tf-drift","corp-launch-metrics-plan","corp-sec-vuln-report"]}}
+{"name":"browse-author-negative-unknown","mode":"browse","k":10,"filter":{"author":"no.such.author"},"expected":{"ordering":"empty","items":[]}}
