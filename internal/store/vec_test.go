@@ -179,9 +179,10 @@ func TestEmbeddingDimIs1024(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // TestWriteEmbedding_RowShape verifies every column landed by
-// WriteEmbedding on the vec0 table: row_key ("<kind>:<id>"),
-// source/scope/kind partition keys, model_id metadata, and a 1024-dim
-// vector body.
+// WriteEmbedding on the vec0 table: row_key ("<kind>:<id>:<model_id>"
+// — the model_id tail lets old and new model rows coexist during an
+// E15 upgrade), source/scope/kind partition keys, model_id metadata,
+// and a 1024-dim vector body.
 func TestWriteEmbedding_RowShape(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "row-shape-1", "row-shape body")
@@ -211,13 +212,13 @@ func TestWriteEmbedding_RowShape(t *testing.T) {
 		FROM embeddings
 		WHERE source = ? AND scope = ? AND kind = ? AND row_key = ?`,
 		testEmbeddingSource, testEmbeddingScope, string(EmbeddingKindItem),
-		embeddingRowKey(EmbeddingKindItem, it.ID),
+		embeddingRowKey(EmbeddingKindItem, it.ID, testModelVec),
 	).Scan(&rowKey, &source, &scope, &kind, &modelID)
 	if err != nil {
 		t.Fatalf("read row shape: %v", err)
 	}
 
-	wantRowKey := embeddingRowKey(EmbeddingKindItem, it.ID)
+	wantRowKey := embeddingRowKey(EmbeddingKindItem, it.ID, testModelVec)
 	if rowKey != wantRowKey {
 		t.Errorf("row_key = %q, want %q", rowKey, wantRowKey)
 	}
@@ -279,7 +280,7 @@ func TestWriteEmbedding_ScopeEmptyStringPersistsAsPartition(t *testing.T) {
 	var scope string
 	if err := s.DB().QueryRowContext(ctx,
 		`SELECT scope FROM embeddings WHERE row_key = ? AND scope = ?`,
-		embeddingRowKey(EmbeddingKindItem, it.ID), "",
+		embeddingRowKey(EmbeddingKindItem, it.ID, testModelVec), "",
 	).Scan(&scope); err != nil {
 		t.Fatalf("select empty-scope embedding: %v", err)
 	}
@@ -469,7 +470,7 @@ func TestWriteEmbedding_ReEmbedReplaces(t *testing.T) {
 		t.Fatalf("post-second-write count = %d, want 1 (replace, not duplicate)", n)
 	}
 
-	got := readVecEmbedding(t, s, embeddingRowKey(EmbeddingKindItem, it.ID))
+	got := readVecEmbedding(t, s, embeddingRowKey(EmbeddingKindItem, it.ID, testModelVec))
 	if got[5] != 0.99 {
 		t.Errorf("post-replace embedding[5] = %v, want 0.99", got[5])
 	}
@@ -509,7 +510,7 @@ func TestWriteEmbedding_ReEmbedAcrossMovedScope(t *testing.T) {
 	var scope string
 	if err := s.DB().QueryRowContext(ctx,
 		`SELECT scope FROM embeddings WHERE row_key = ? AND scope = ?`,
-		embeddingRowKey(EmbeddingKindItem, it.ID), "new-scope",
+		embeddingRowKey(EmbeddingKindItem, it.ID, testModelVec), "new-scope",
 	).Scan(&scope); err != nil {
 		t.Fatalf("read moved row: %v", err)
 	}

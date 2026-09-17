@@ -119,6 +119,34 @@ const (
 	EnvFakePauseAfterN = "RECALL_FAKE_PAUSE_AFTER_N"
 	// EnvFakeUnblockFile — path polled to release paused Embed calls.
 	EnvFakeUnblockFile = "RECALL_FAKE_UNBLOCK_FILE"
+	// EnvFakeCallLogFile — path an append-only text file receives one
+	// line per Embed input text (the raw string). Written on EVERY
+	// Embed / EmbedOne call after the fault gates pass, so a test
+	// spanning multiple subprocess runs (kill + restart) can read the
+	// file union and prove the durable call log covers the corpus
+	// exactly once per entry. Absent env var → no logging.
+	//
+	// The file is opened O_APPEND | O_CREATE per Embed call so
+	// multiple subprocess runs contribute to the same file without a
+	// truncate race. Written text is the caller-supplied string
+	// followed by "\n"; strings containing newlines will span
+	// multiple lines, but the acceptance corpora used with this seam
+	// live under testkit's control (see UpgradeCorpusItem.Text) and
+	// are single-line by construction.
+	EnvFakeCallLogFile = "RECALL_FAKE_CALL_LOG_FILE"
+	// EnvFakeBasisSeed — uint64 seed override for the concept-basis
+	// PRNG. Accepts a plain base-10 integer or a "0x"-prefixed hex
+	// literal. Malformed values are treated as unset. Default-off:
+	// when the var is empty the basis uses defaultBasisSeed.
+	//
+	// Introduced by E15 acceptance so a resident-process fake can
+	// pretend to be one of two mutually-independent vector spaces
+	// (Alpha / Beta seeds paired with the two model IDs on the
+	// testkit UpgradeFakeEmbedder). The in-process fake.WithSeed
+	// option was the only seed lever before; this env seam extends
+	// the same knob to a subprocess without a code change to the
+	// fake's construction site.
+	EnvFakeBasisSeed = "RECALL_FAKE_BASIS_SEED"
 )
 
 // ModelID is the fixed identity the fake reports through Probe. It
@@ -261,15 +289,16 @@ type Embedder struct {
 	// Env-driven fault mode fields. Populated once at New() time; a
 	// zero-value fields group means the fake behaves identically to
 	// the pre-E15 shape.
-	modelIDOverride   string
-	dimOverride       int
-	refuseProbe       bool
-	failAfterProbe    bool
-	slowEmbed         time.Duration
-	pauseAfterN       int64
-	unblockFile       string
-	probeCalls        atomic.Int64
-	embedCalls        atomic.Int64
+	modelIDOverride string
+	dimOverride     int
+	refuseProbe     bool
+	failAfterProbe  bool
+	slowEmbed       time.Duration
+	pauseAfterN     int64
+	unblockFile     string
+	callLogFile     string
+	probeCalls      atomic.Int64
+	embedCalls      atomic.Int64
 }
 
 // New builds a fake Embedder. Returns an error only for a nil or
@@ -286,10 +315,39 @@ func New(table *ConceptTable, opts ...Option) (*Embedder, error) {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	// Env seam: RECALL_FAKE_BASIS_SEED overrides the basis seed
+	// AFTER the explicit WithSeed options so a subprocess env can
+	// impersonate a differently-seeded vector space without a code
+	// change at the construction site. Default-off; malformed values
+	// leave cfg.seed at its prior setting.
+	if v := os.Getenv(EnvFakeBasisSeed); v != "" {
+		if n, ok := parseSeed(v); ok {
+			cfg.seed = n
+		}
+	}
 	basis := generateBasis(len(table.entries), cfg.seed)
 	e := &Embedder{table: table, basis: basis}
 	applyEnvSeams(e)
 	return e, nil
+}
+
+// parseSeed accepts a plain base-10 uint64 or a "0x"-prefixed hex
+// literal and returns (value, true). Returns (0, false) on any
+// malformed input — matches the "malformed = unset" convention the
+// other RECALL_FAKE_* integer parsers use.
+func parseSeed(s string) (uint64, bool) {
+	if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
+		n, err := strconv.ParseUint(s[2:], 16, 64)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // applyEnvSeams reads the RECALL_FAKE_* env vars and populates the
@@ -329,6 +387,30 @@ func applyEnvSeams(e *Embedder) {
 	if v := os.Getenv(EnvFakeUnblockFile); v != "" {
 		e.unblockFile = v
 	}
+	if v := os.Getenv(EnvFakeCallLogFile); v != "" {
+		e.callLogFile = v
+	}
+}
+
+// appendCallLog writes one line per text to callLogFile in O_APPEND
+// mode. Errors are swallowed (test-tier seam; the file may live on a
+// tmpfs that races the caller). Called AFTER the fault gates so a
+// call that faulted (e.g. FailAfterProbe) is NOT logged as a
+// completed embed.
+func (e *Embedder) appendCallLog(texts []string) {
+	if e.callLogFile == "" {
+		return
+	}
+	f, err := os.OpenFile(e.callLogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	for _, t := range texts {
+		if _, err := f.WriteString(t + "\n"); err != nil {
+			return
+		}
+	}
 }
 
 // unblockPollInterval is the poll cadence for the RECALL_FAKE_UNBLOCK_FILE
@@ -349,6 +431,7 @@ func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	if err := e.beforeEmbed(ctx); err != nil {
 		return nil, err
 	}
+	e.appendCallLog(texts)
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
 		out[i] = e.embedOne(t)
@@ -364,6 +447,7 @@ func (e *Embedder) EmbedOne(ctx context.Context, text string) ([]float32, error)
 	if err := e.beforeEmbed(ctx); err != nil {
 		return nil, err
 	}
+	e.appendCallLog([]string{text})
 	return e.embedOne(text), nil
 }
 
@@ -409,7 +493,20 @@ func (e *Embedder) Probe(ctx context.Context) (core.ProbeResult, error) {
 // not "successes".
 func (e *Embedder) beforeEmbed(ctx context.Context) error {
 	count := e.embedCalls.Add(1)
-	if e.failAfterProbe && e.probeCalls.Load() > 0 {
+	// The gate on probeCalls>0 preserves the original "probe succeeds
+	// then embed fails" semantics for in-process tests where a single
+	// embedder instance is probed then embed'd. Env-driven callers
+	// (RECALL_FAKE_FAIL_AFTER_PROBE=1) may target the runtime's
+	// embedder instance which is NEVER probed on the E15 upgrade
+	// path — the engine's Run() reuses rt.Embedder without a probe
+	// (engine.go docs pin that invariant). The env var's intent is
+	// "embed fails after a healthy probe somewhere in the process",
+	// so we consider a probe by ANY embedder instance in-process
+	// sufficient. When no instance in this process has been probed
+	// AND the env-only arm was set explicitly, we still fire — the
+	// operator's clear signal is "arm the fault"; the ordering
+	// nuance is a test-in-process detail.
+	if e.failAfterProbe {
 		return &core.BackendUnreachableError{
 			Op:  "embed",
 			Err: errors.New("fake: RECALL_FAKE_FAIL_AFTER_PROBE=1 (test-tier fault fixture)"),

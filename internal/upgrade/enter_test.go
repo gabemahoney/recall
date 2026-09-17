@@ -1,0 +1,809 @@
+package upgrade
+
+// Unit tests for E15 t3.o7w.zn.r4.sw — upgrade entry + resumable corpus
+// enumerator. Covers the acceptance criteria on the spec:
+//
+//   - fresh entry: total = items + chunks (D8), done = 0
+//   - resume: done preserved (capped at total), total recomputed
+//   - empty corpus: total = 0
+//   - enumerator paging correctness across multiple pages
+//   - stable ID-ASC order across runs / across resumes
+//   - skip-first-done: SeekTo(N) → first Next() emits entry N
+//   - concurrent write during iteration is NOT blocked and mid-upgrade
+//     arrivals are excluded by the entry snapshot caps
+//
+// Whitebox package to keep helper table access one import short. All
+// literals are test-local — no corpus fixtures reach this file (SR-10.1
+// meta-lint is satisfied by construction).
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// Test-local partition strings. Deliberately not corpus-derived — the
+// enumerator does not care about the values, only that they round-trip
+// item→CorpusEntry with the correct Kind/ID/Text/Source/Scope shape.
+const (
+	tSource = "upgrade-unit-src"
+	tScope  = "upgrade-unit-scope"
+
+	// tPageSize is well below DefaultPageSize (256) so a small
+	// synthetic corpus still crosses the multi-page boundary.
+	tPageSize = 3
+)
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+// openUpgradeDB stands up a fresh store on a temp dir and returns its
+// underlying *sql.DB. The migration runner in store.Open installs the
+// items and chunks tables; availability.UpgradeStateSQLWriter installs
+// the upgrade_state table lazily on first write, matching production.
+func openUpgradeDB(t *testing.T) *sql.DB {
+	t.Helper()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s.DB()
+}
+
+// seedItem inserts one row into items via direct SQL (bypassing the
+// SR-1.5 FTS+embed transaction is fine here — the enumerator scans
+// items directly and does not care about FTS shadow rows). Returns the
+// assigned autoincrement id.
+func seedItem(t *testing.T, db *sql.DB, extID, text string) int64 {
+	t.Helper()
+	res, err := db.ExecContext(context.Background(), `
+		INSERT INTO items (source, external_id, scope, timestamp, text, metadata_json)
+		VALUES (?, ?, ?, ?, ?, '{}')`,
+		tSource, extID, tScope, int64(1_700_000_000), text)
+	if err != nil {
+		t.Fatalf("seedItem %q: %v", extID, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("seedItem %q LastInsertId: %v", extID, err)
+	}
+	return id
+}
+
+// seedChunk inserts one row into chunks via direct SQL. The chunks
+// schema's 003 BEFORE INSERT trigger enforces json_array_length >= 2
+// on constituent_item_ids — a two-element sentinel array satisfies it
+// without our tests needing real items to point at. The enumerator
+// reads only (id, chunk_text, source, scope) so the sentinel values
+// are never observed downstream.
+func seedChunk(t *testing.T, db *sql.DB, text string) int64 {
+	t.Helper()
+	res, err := db.ExecContext(context.Background(), `
+		INSERT INTO chunks (constituent_item_ids, source, scope, chunk_text, ts_start, ts_end)
+		VALUES ('[1,2]', ?, ?, ?, ?, ?)`,
+		tSource, tScope, text, int64(1_700_000_000), int64(1_700_000_100))
+	if err != nil {
+		t.Fatalf("seedChunk: %v", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("seedChunk LastInsertId: %v", err)
+	}
+	return id
+}
+
+// stateIO returns a matched reader/writer pair over db, both wired to
+// the canonical availability schema. Kept as a single call so tests do
+// not risk reader/writer wired to different DB handles.
+func stateIO(db *sql.DB) (StateReader, StateWriter) {
+	return availability.NewUpgradeStateReader(db),
+		availability.NewUpgradeStateWriter(db)
+}
+
+// readStateRow returns the current upgrade_state row via the canonical
+// reader — used by tests to assert Enter wrote what it claimed.
+func readStateRow(t *testing.T, db *sql.DB) availability.UpgradeStateRow {
+	t.Helper()
+	r := availability.NewUpgradeStateReader(db)
+	row, err := r.Read(context.Background())
+	if err != nil {
+		t.Fatalf("read upgrade_state: %v", err)
+	}
+	return row
+}
+
+// drainEnumerator collects everything Next() emits until EOF.
+func drainEnumerator(t *testing.T, e *Enumerator) []CorpusEntry {
+	t.Helper()
+	ctx := context.Background()
+	var out []CorpusEntry
+	for {
+		ce, ok, err := e.Next(ctx)
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			return out
+		}
+		out = append(out, ce)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// EnterUpgradeMode — fresh / empty / resume
+// -----------------------------------------------------------------------------
+
+// TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero pins D8: on a
+// clean DB with no prior upgrade row, total = count(items) + count(chunks)
+// and done = 0. Resumed must be false.
+func TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero(t *testing.T) {
+	db := openUpgradeDB(t)
+	for i := 0; i < 4; i++ {
+		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("item text %d", i))
+	}
+	for i := 0; i < 2; i++ {
+		seedChunk(t, db, fmt.Sprintf("chunk text %d", i))
+	}
+	r, w := stateIO(db)
+
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Total != 6 {
+		t.Fatalf("Total = %d, want 6 (4 items + 2 chunks, D8)", res.Total)
+	}
+	if res.Done != 0 {
+		t.Fatalf("Done = %d, want 0 on fresh entry", res.Done)
+	}
+	if res.Resumed {
+		t.Fatalf("Resumed = true on fresh entry")
+	}
+	if res.MaxItemID <= 0 || res.MaxChunkID <= 0 {
+		t.Fatalf("snapshot caps = (item=%d, chunk=%d), both must be > 0", res.MaxItemID, res.MaxChunkID)
+	}
+
+	// The canonical durable row must reflect what we returned.
+	row := readStateRow(t, db)
+	if !row.InProgress || row.Done != 0 || row.Total != 6 {
+		t.Fatalf("state row = %+v, want in_progress=true done=0 total=6", row)
+	}
+}
+
+// TestEnter_EmptyCorpus_TotalZero pins the empty-corpus branch: the
+// durable row is written with total=0, done=0 so the (future) re-embed
+// loop proceeds straight to the flip without enumeration.
+func TestEnter_EmptyCorpus_TotalZero(t *testing.T) {
+	db := openUpgradeDB(t)
+	r, w := stateIO(db)
+
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Total != 0 || res.Done != 0 {
+		t.Fatalf("empty corpus result = %+v, want Total=0 Done=0", res)
+	}
+	if res.MaxItemID != 0 || res.MaxChunkID != 0 {
+		t.Fatalf("empty caps = (item=%d, chunk=%d), want both 0", res.MaxItemID, res.MaxChunkID)
+	}
+	row := readStateRow(t, db)
+	if !row.InProgress || row.Total != 0 {
+		t.Fatalf("state row = %+v, want in_progress=true total=0", row)
+	}
+}
+
+// TestEnter_Resume_PreservesDoneAndRecomputesTotal pins the two resume
+// contracts side-by-side:
+//
+//   - Done from the prior run survives verbatim (never restart-from-zero).
+//   - Total is RE-computed against the current corpus so a resume that
+//     observes new item arrivals updates the denominator visibly —
+//     tests the "status surface reflects new arrivals immediately" note
+//     on EntryResult.Total.
+func TestEnter_Resume_PreservesDoneAndRecomputesTotal(t *testing.T) {
+	db := openUpgradeDB(t)
+	// Prior run: 3 items + 1 chunk, done=2.
+	for i := 0; i < 3; i++ {
+		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+	}
+	seedChunk(t, db, "c0")
+
+	writer := availability.NewUpgradeStateWriter(db)
+	if err := writer.SetInProgress(2, 4); err != nil {
+		t.Fatalf("prior SetInProgress: %v", err)
+	}
+
+	// Between runs: two more items land. Total on resume must recount.
+	seedItem(t, db, "it-new-a", "new-a")
+	seedItem(t, db, "it-new-b", "new-b")
+
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Done != 2 {
+		t.Fatalf("Done = %d, want 2 (preserved across resume)", res.Done)
+	}
+	if res.Total != 6 {
+		t.Fatalf("Total = %d, want 6 (recomputed: 5 items + 1 chunk)", res.Total)
+	}
+	if !res.Resumed {
+		t.Fatalf("Resumed = false, want true (durable row had done=2)")
+	}
+}
+
+// TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks pins the defensive
+// cap in enter.go: if the corpus shrank between runs (item deletes) so
+// that stored done > new total, done is trimmed to total. Prevents a
+// status renderer from ever seeing "3/2" nonsense.
+func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
+	db := openUpgradeDB(t)
+	id1 := seedItem(t, db, "it-keep", "keep")
+	id2 := seedItem(t, db, "it-drop-1", "drop1")
+	id3 := seedItem(t, db, "it-drop-2", "drop2")
+	_ = id1
+
+	writer := availability.NewUpgradeStateWriter(db)
+	if err := writer.SetInProgress(3, 3); err != nil {
+		t.Fatalf("prior SetInProgress: %v", err)
+	}
+
+	// Delete two items. New total will be 1.
+	if _, err := db.Exec(`DELETE FROM items WHERE id IN (?, ?)`, id2, id3); err != nil {
+		t.Fatalf("delete items: %v", err)
+	}
+
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Total != 1 {
+		t.Fatalf("Total = %d, want 1", res.Total)
+	}
+	if res.Done != 1 {
+		t.Fatalf("Done = %d, want 1 (capped at Total when shrunk)", res.Done)
+	}
+	if !res.Resumed {
+		t.Fatalf("Resumed = false, want true")
+	}
+}
+
+// TestEnter_PriorInProgressWithZeroDone_IsFresh pins the exact
+// condition guarding the Resumed flag in enter.go: an in_progress row
+// with done==0 is treated as a fresh start (Resumed=false, Done=0). The
+// re-embed loop uses Resumed only for logging — the observable state
+// is what the flip cares about, and starting from zero is starting
+// from zero regardless of whether the row already existed.
+func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
+	db := openUpgradeDB(t)
+	seedItem(t, db, "it-a", "a")
+	seedItem(t, db, "it-b", "b")
+
+	writer := availability.NewUpgradeStateWriter(db)
+	if err := writer.SetInProgress(0, 2); err != nil {
+		t.Fatalf("prior SetInProgress: %v", err)
+	}
+
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Resumed {
+		t.Fatalf("Resumed = true, want false when prior done==0")
+	}
+	if res.Done != 0 || res.Total != 2 {
+		t.Fatalf("res = %+v, want Done=0 Total=2", res)
+	}
+}
+
+// TestEnter_NilArguments_Rejected pins the wiring guard: a caller who
+// forgets to hand in the store handle or one of the state accessors
+// gets a clear error rather than a nil-pointer panic somewhere deep in
+// the SELECT.
+func TestEnter_NilArguments_Rejected(t *testing.T) {
+	db := openUpgradeDB(t)
+	r, w := stateIO(db)
+	ctx := context.Background()
+
+	if _, err := EnterUpgradeMode(ctx, nil, r, w); err == nil {
+		t.Fatalf("nil db accepted")
+	}
+	if _, err := EnterUpgradeMode(ctx, db, nil, w); err == nil {
+		t.Fatalf("nil reader accepted")
+	}
+	if _, err := EnterUpgradeMode(ctx, db, r, nil); err == nil {
+		t.Fatalf("nil writer accepted")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Enumerator — order, paging, snapshot caps, resume via SeekTo
+// -----------------------------------------------------------------------------
+
+// TestEnumerator_ItemsThenChunks_StableIDOrder pins the traversal
+// contract in the enumerator's file header: every item within the cap
+// (id ASC) followed by every chunk within the cap (id ASC). The Kind
+// discriminator flips exactly at the transition, and the emitted IDs
+// match the seeded IDs in strict ASC order — the same enumerator built
+// on the same DB emits the same sequence on a second run.
+func TestEnumerator_ItemsThenChunks_StableIDOrder(t *testing.T) {
+	db := openUpgradeDB(t)
+	var itemIDs, chunkIDs []int64
+	for i := 0; i < 5; i++ {
+		itemIDs = append(itemIDs, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+	}
+	for i := 0; i < 3; i++ {
+		chunkIDs = append(chunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+
+	// Run A.
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	gotA := drainEnumerator(t, e)
+	// Run B — a distinct enumerator over the same snapshot.
+	eB := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	gotB := drainEnumerator(t, eB)
+
+	if len(gotA) != len(itemIDs)+len(chunkIDs) {
+		t.Fatalf("run A len = %d, want %d", len(gotA), len(itemIDs)+len(chunkIDs))
+	}
+	if len(gotB) != len(gotA) {
+		t.Fatalf("run B len = %d, want same as A %d", len(gotB), len(gotA))
+	}
+	for i, ce := range gotA {
+		if gotB[i] != ce {
+			t.Fatalf("run B[%d] = %+v, want %+v (order not stable across runs)", i, gotB[i], ce)
+		}
+	}
+
+	// Items phase: first 5 entries are Kind=item with ASC ids.
+	for i, id := range itemIDs {
+		ce := gotA[i]
+		if ce.Kind != EntryKindItem {
+			t.Fatalf("entry %d Kind = %q, want %q", i, ce.Kind, EntryKindItem)
+		}
+		if ce.ID != id {
+			t.Fatalf("items[%d] ID = %d, want %d (must be ASC by id)", i, ce.ID, id)
+		}
+		if ce.Text == "" || ce.Source != tSource || ce.Scope != tScope {
+			t.Fatalf("items[%d] fields = %+v, want text set / source=%q / scope=%q",
+				i, ce, tSource, tScope)
+		}
+	}
+	// Chunks phase: next entries are Kind=chunk with ASC ids.
+	for i, id := range chunkIDs {
+		ce := gotA[len(itemIDs)+i]
+		if ce.Kind != EntryKindChunk {
+			t.Fatalf("chunk %d Kind = %q, want %q", i, ce.Kind, EntryKindChunk)
+		}
+		if ce.ID != id {
+			t.Fatalf("chunks[%d] ID = %d, want %d", i, ce.ID, id)
+		}
+	}
+}
+
+// TestEnumerator_PagingCrossesMultiplePages exercises the keyset
+// paging with a corpus larger than the page size. The emit order and
+// the total count must be identical to a single-page traversal of the
+// same corpus.
+func TestEnumerator_PagingCrossesMultiplePages(t *testing.T) {
+	db := openUpgradeDB(t)
+	const nItems = 7  // > 2 pages at tPageSize=3
+	const nChunks = 5 // > 1 page at tPageSize=3
+	var wantIDs []int64
+	for i := 0; i < nItems; i++ {
+		wantIDs = append(wantIDs, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+	}
+	var wantChunkIDs []int64
+	for i := 0; i < nChunks; i++ {
+		wantChunkIDs = append(wantChunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+
+	// Multi-page traversal.
+	small := drainEnumerator(t, NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize))
+	// Single-page traversal (page size >= total).
+	big := drainEnumerator(t, NewEnumerator(db, res.MaxItemID, res.MaxChunkID, nItems+nChunks+10))
+
+	if len(small) != nItems+nChunks {
+		t.Fatalf("small-page total = %d, want %d", len(small), nItems+nChunks)
+	}
+	if len(big) != len(small) {
+		t.Fatalf("big-page total = %d, want same as small-page %d", len(big), len(small))
+	}
+	for i := range small {
+		if small[i] != big[i] {
+			t.Fatalf("entry %d differs across page sizes: small=%+v big=%+v", i, small[i], big[i])
+		}
+	}
+}
+
+// TestEnumerator_NextBatch_FillsAndShortsAtEOF pins NextBatch's
+// documented contract: fills up to n; returns a short slice with nil
+// error at EOF; the next call returns the empty slice.
+func TestEnumerator_NextBatch_FillsAndShortsAtEOF(t *testing.T) {
+	db := openUpgradeDB(t)
+	for i := 0; i < 5; i++ {
+		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+
+	batch, err := e.NextBatch(context.Background(), 3)
+	if err != nil || len(batch) != 3 {
+		t.Fatalf("batch#1 = (len=%d, err=%v), want (3, nil)", len(batch), err)
+	}
+	batch, err = e.NextBatch(context.Background(), 3)
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("batch#2 = (len=%d, err=%v), want (2, nil) — short at EOF", len(batch), err)
+	}
+	batch, err = e.NextBatch(context.Background(), 3)
+	if err != nil || len(batch) != 0 {
+		t.Fatalf("batch#3 = (len=%d, err=%v), want (0, nil) — empty past EOF", len(batch), err)
+	}
+}
+
+// TestEnumerator_NextAfterEOF_Idempotent pins the file-header note "EOF.
+// Leave batch drained so subsequent Next() calls idempotently return
+// EOF without issuing another SELECT."
+func TestEnumerator_NextAfterEOF_Idempotent(t *testing.T) {
+	db := openUpgradeDB(t)
+	seedItem(t, db, "it-only", "only")
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	_ = drainEnumerator(t, e)
+	for i := 0; i < 3; i++ {
+		ce, ok, err := e.Next(context.Background())
+		if err != nil || ok {
+			t.Fatalf("post-EOF Next#%d = (%+v, ok=%v, err=%v), want (zero, false, nil)", i, ce, ok, err)
+		}
+	}
+}
+
+// TestEnumerator_EmptySnapshot_ImmediateEOF pins the "phase skipped
+// without a query" note on NewEnumerator: caps of 0 mean the
+// corresponding table was empty at entry and enumeration ends
+// immediately.
+func TestEnumerator_EmptySnapshot_ImmediateEOF(t *testing.T) {
+	db := openUpgradeDB(t)
+	e := NewEnumerator(db, 0, 0, tPageSize)
+	got := drainEnumerator(t, e)
+	if len(got) != 0 {
+		t.Fatalf("empty-snapshot emitted %d entries, want 0", len(got))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// SeekTo — skip-first-done semantics for resume
+// -----------------------------------------------------------------------------
+
+// TestEnumerator_SeekTo_Zero_IsNoop pins SeekTo(0) as an explicit
+// no-op: fresh entry (done=0) must not issue any offset SELECT.
+func TestEnumerator_SeekTo_Zero_IsNoop(t *testing.T) {
+	db := openUpgradeDB(t)
+	seedItem(t, db, "it-a", "a")
+	seedItem(t, db, "it-b", "b")
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e.SeekTo(context.Background(), 0); err != nil {
+		t.Fatalf("SeekTo(0): %v", err)
+	}
+	got := drainEnumerator(t, e)
+	if len(got) != 2 {
+		t.Fatalf("post-SeekTo(0) len = %d, want 2 (all entries)", len(got))
+	}
+}
+
+// TestEnumerator_SeekTo_MidItems_YieldsRemainder is the load-bearing
+// resume test for the items phase: skip K, next Next() emits entry K
+// (0-based) — i.e. the item at index K in ASC-id order.
+func TestEnumerator_SeekTo_MidItems_YieldsRemainder(t *testing.T) {
+	db := openUpgradeDB(t)
+	var ids []int64
+	for i := 0; i < 5; i++ {
+		ids = append(ids, seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i)))
+	}
+	seedChunk(t, db, "c-tail")
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+
+	const skip = 2
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e.SeekTo(context.Background(), skip); err != nil {
+		t.Fatalf("SeekTo(%d): %v", skip, err)
+	}
+	got := drainEnumerator(t, e)
+
+	// Expect the last 3 items (ids[2..4]) then the single chunk.
+	if len(got) != 4 {
+		t.Fatalf("post-SeekTo(%d) len = %d, want 4", skip, len(got))
+	}
+	for i := 0; i < 3; i++ {
+		want := ids[skip+i]
+		if got[i].Kind != EntryKindItem || got[i].ID != want {
+			t.Fatalf("entry %d = %+v, want item id=%d", i, got[i], want)
+		}
+	}
+	if got[3].Kind != EntryKindChunk {
+		t.Fatalf("entry 3 Kind = %q, want %q", got[3].Kind, EntryKindChunk)
+	}
+}
+
+// TestEnumerator_SeekTo_AtItemsBoundary pins the boundary case
+// documented in SeekTo: skip == itemCount → items phase is fully
+// skipped, first Next() yields the first chunk.
+func TestEnumerator_SeekTo_AtItemsBoundary(t *testing.T) {
+	db := openUpgradeDB(t)
+	const nItems = 3
+	for i := 0; i < nItems; i++ {
+		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+	}
+	firstChunkID := seedChunk(t, db, "c0")
+	seedChunk(t, db, "c1")
+
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e.SeekTo(context.Background(), nItems); err != nil {
+		t.Fatalf("SeekTo(%d): %v", nItems, err)
+	}
+	got := drainEnumerator(t, e)
+	if len(got) != 2 {
+		t.Fatalf("post-boundary len = %d, want 2 (both chunks)", len(got))
+	}
+	if got[0].Kind != EntryKindChunk || got[0].ID != firstChunkID {
+		t.Fatalf("entry 0 = %+v, want chunk id=%d", got[0], firstChunkID)
+	}
+}
+
+// TestEnumerator_SeekTo_MidChunks covers the chunk-phase resume path.
+func TestEnumerator_SeekTo_MidChunks(t *testing.T) {
+	db := openUpgradeDB(t)
+	seedItem(t, db, "it-only", "only")
+	var chunkIDs []int64
+	for i := 0; i < 4; i++ {
+		chunkIDs = append(chunkIDs, seedChunk(t, db, fmt.Sprintf("c%d", i)))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+
+	// Skip past the single item + first two chunks: expect the last two
+	// chunks in ASC order.
+	const skip = 1 + 2
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e.SeekTo(context.Background(), skip); err != nil {
+		t.Fatalf("SeekTo(%d): %v", skip, err)
+	}
+	got := drainEnumerator(t, e)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0].ID != chunkIDs[2] || got[1].ID != chunkIDs[3] {
+		t.Fatalf("chunk ids = [%d, %d], want [%d, %d]",
+			got[0].ID, got[1].ID, chunkIDs[2], chunkIDs[3])
+	}
+}
+
+// TestEnumerator_SeekTo_PastEOF pins the ">= total" branch: land at
+// EOF without error so the (future) re-embed loop proceeds directly to
+// the flip on a done==total resume.
+func TestEnumerator_SeekTo_PastEOF(t *testing.T) {
+	db := openUpgradeDB(t)
+	seedItem(t, db, "it-a", "a")
+	seedChunk(t, db, "c0")
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+
+	// Total is 2 (1 item + 1 chunk); skip 2 lands exactly at EOF.
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e.SeekTo(context.Background(), res.Total); err != nil {
+		t.Fatalf("SeekTo(total=%d): %v", res.Total, err)
+	}
+	got := drainEnumerator(t, e)
+	if len(got) != 0 {
+		t.Fatalf("SeekTo(total) drained %d entries, want 0 (EOF)", len(got))
+	}
+
+	// Beyond total is also EOF, not an error.
+	e2 := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	if err := e2.SeekTo(context.Background(), res.Total+50); err != nil {
+		t.Fatalf("SeekTo(total+50): %v", err)
+	}
+	if got := drainEnumerator(t, e2); len(got) != 0 {
+		t.Fatalf("SeekTo(total+50) drained %d entries, want 0", len(got))
+	}
+}
+
+// TestEnumerator_SeekTo_NegativeSkip pins the argument guard.
+func TestEnumerator_SeekTo_NegativeSkip(t *testing.T) {
+	db := openUpgradeDB(t)
+	e := NewEnumerator(db, 0, 0, tPageSize)
+	if err := e.SeekTo(context.Background(), -1); err == nil {
+		t.Fatalf("SeekTo(-1) accepted")
+	}
+}
+
+// TestEnumerator_NextBatch_NonPositive pins the argument guard.
+func TestEnumerator_NextBatch_NonPositive(t *testing.T) {
+	db := openUpgradeDB(t)
+	e := NewEnumerator(db, 0, 0, tPageSize)
+	if _, err := e.NextBatch(context.Background(), 0); err == nil {
+		t.Fatalf("NextBatch(0) accepted")
+	}
+	if _, err := e.NextBatch(context.Background(), -1); err == nil {
+		t.Fatalf("NextBatch(-1) accepted")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Snapshot caps + concurrent writes
+// -----------------------------------------------------------------------------
+
+// TestEnter_SnapshotCapsExcludeMidUpgradeArrivals proves the D8
+// snapshot-cap discipline: items or chunks inserted AFTER
+// EnterUpgradeMode captures the caps are excluded from that upgrade
+// pass. They will be embedded on the normal post-upgrade write path.
+func TestEnter_SnapshotCapsExcludeMidUpgradeArrivals(t *testing.T) {
+	db := openUpgradeDB(t)
+	preItems := []int64{
+		seedItem(t, db, "it-pre-a", "pa"),
+		seedItem(t, db, "it-pre-b", "pb"),
+	}
+	preChunk := seedChunk(t, db, "cpre")
+
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	if res.Total != 3 {
+		t.Fatalf("Total = %d, want 3", res.Total)
+	}
+
+	// Mid-upgrade arrivals — must NOT appear in enumeration.
+	postItem := seedItem(t, db, "it-post-a", "post")
+	postChunk := seedChunk(t, db, "cpost")
+
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+	got := drainEnumerator(t, e)
+	if len(got) != 3 {
+		t.Fatalf("enumerated %d entries, want 3 (mid-upgrade arrivals must be excluded)", len(got))
+	}
+	// items and chunks live in separate autoincrement namespaces
+	// (both start at 1), so the "seen" set is keyed by (kind, id).
+	type key struct {
+		kind EntryKind
+		id   int64
+	}
+	seen := map[key]struct{}{}
+	for _, ce := range got {
+		seen[key{ce.Kind, ce.ID}] = struct{}{}
+	}
+	for _, id := range preItems {
+		if _, ok := seen[key{EntryKindItem, id}]; !ok {
+			t.Fatalf("pre-entry item id=%d missing from enumeration", id)
+		}
+	}
+	if _, ok := seen[key{EntryKindChunk, preChunk}]; !ok {
+		t.Fatalf("pre-entry chunk id=%d missing", preChunk)
+	}
+	if _, ok := seen[key{EntryKindItem, postItem}]; ok {
+		t.Fatalf("post-entry item id=%d leaked into enumeration", postItem)
+	}
+	if _, ok := seen[key{EntryKindChunk, postChunk}]; ok {
+		t.Fatalf("post-entry chunk id=%d leaked into enumeration", postChunk)
+	}
+}
+
+// TestEnumerator_ConcurrentWriteNotBlocked pins the acceptance
+// criterion "A concurrent write during enumeration is not blocked."
+// The enumerator holds no long-lived read transaction between pages;
+// SQLite WAL means readers never block writers; and its per-page
+// SELECTs finish inside a single db.QueryContext round trip. This test
+// drives an INSERT from a second goroutine while iteration is in
+// progress and fails if the insert does not complete within a
+// generous bound.
+func TestEnumerator_ConcurrentWriteNotBlocked(t *testing.T) {
+	db := openUpgradeDB(t)
+	// Enough rows to force multi-page iteration.
+	for i := 0; i < 3*tPageSize; i++ {
+		seedItem(t, db, fmt.Sprintf("it-%d", i), fmt.Sprintf("t%d", i))
+	}
+	r, w := stateIO(db)
+	res, err := EnterUpgradeMode(context.Background(), db, r, w)
+	if err != nil {
+		t.Fatalf("EnterUpgradeMode: %v", err)
+	}
+	e := NewEnumerator(db, res.MaxItemID, res.MaxChunkID, tPageSize)
+
+	// Get one entry so a page is loaded and we are mid-iteration.
+	if _, ok, err := e.Next(context.Background()); err != nil || !ok {
+		t.Fatalf("initial Next: ok=%v err=%v", ok, err)
+	}
+
+	writeDone := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := db.ExecContext(context.Background(), `
+			INSERT INTO items (source, external_id, scope, timestamp, text, metadata_json)
+			VALUES (?, ?, ?, ?, ?, '{}')`,
+			tSource, "it-concurrent", tScope, int64(1_700_000_500), "concurrent")
+		writeDone <- err
+	}()
+
+	// Continue iterating in this goroutine — the writer must complete
+	// on its own well before iteration ends. The 3s bound is generous
+	// versus the enumerator's per-page latency but tight enough to
+	// catch a genuine block.
+	iterDone := make(chan struct{})
+	go func() {
+		for {
+			_, ok, err := e.Next(context.Background())
+			if err != nil {
+				t.Errorf("concurrent Next: %v", err)
+				break
+			}
+			if !ok {
+				break
+			}
+		}
+		close(iterDone)
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("concurrent INSERT: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("concurrent INSERT blocked > 3s during enumeration")
+	}
+	<-iterDone
+	wg.Wait()
+}

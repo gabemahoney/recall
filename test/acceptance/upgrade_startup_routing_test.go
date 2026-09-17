@@ -45,6 +45,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -121,36 +122,94 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 
 // TestUpgrade_StartupRouting_Mismatch pins the D7 clause: on
 // config/active mismatch, serve enters upgrade mode and status
-// answers with reason + progress from the FIRST poll — no waiting
-// for the (unwired) upgrade engine.
+// answers with reason + progress DURING the engine's run — an
+// operator inspecting the state directory while the engine is
+// mid-lifecycle sees the upgrade signal on both paths and the
+// Upgrade progress block populated with the durable counters.
+//
+// # Adaptation (E15 t3.o7w.zn.r4)
+//
+// The empty-DB shape the original test relied on now completes
+// instantly (total=0 → straight to flip) — status would race the
+// flip. We seed a small corpus AND arm the pre-flip pause seam so
+// the engine parks at (Done=Total, InProgress=true) after the
+// re-embed pass. StatusSnapshot via the resident REST/MCP can't
+// answer during the pause (Host.Run has not started), so this
+// variant reads the durable row directly via test-side WAL and
+// exercises the one-shot `recall status --json` binding for the
+// aggregator-precedence assertion.
 func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	dir := t.TempDir()
 	const configModelID = testkit.UpgradeFakeModelIDAlpha
 	const activeModelID = testkit.UpgradeFakeModelIDBeta
 
-	testkit.WithConfigModel(t, dir, configModelID)
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	// Seed under the active (old) model so the engine has something
+	// to re-embed. 4 items + 1 chunk = 5 entries — one D1 batch.
 	testkit.WithActiveModelInDB(t, dir, activeModelID)
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, activeModelID, testkit.DefaultUpgradeCorpusItems())
+	wantTotal := seed.EmbeddingCount
 
-	h, err := testkit.StartServe(t, testkit.ServeOptions{
-		StateDir:         dir,
-		ReadinessTimeout: upgradeRoutingReadinessTimeout,
-		Env: []string{
-			fake.EnvFakeModelID + "=" + configModelID,
-		},
+	testkit.WithConfigModel(t, dir, configModelID)
+
+	// Pre-flip pause gate — a path the engine polls for existence.
+	// Never created in this test: the engine reaches Done=Total then
+	// parks until t.Cleanup cancels the subprocess.
+	gatePath := fmt.Sprintf("%s/mismatch-pause.gate", dir)
+
+	port, err := testkit.PickFreePort()
+	if err != nil {
+		t.Fatalf("PickFreePort: %v", err)
+	}
+	baseEnv := []string{
+		fake.EnvFakeModelID + "=" + configModelID,
+		upgrade.PauseBeforeFlipEnvVar + "=" + gatePath,
+	}
+	runCtx, runCancel := context.WithTimeout(context.Background(), upgradeRoutingReadinessTimeout)
+	defer runCancel()
+	cmd, buf := startServe(t, runCtx, dir, port, baseEnv...)
+	subprocessDone := make(chan error, 1)
+	go func() { subprocessDone <- cmd.Wait() }()
+	t.Cleanup(func() {
+		runCancel()
+		select {
+		case <-subprocessDone:
+		case <-time.After(5 * time.Second):
+		}
 	})
-	if err != nil {
-		t.Fatalf("StartServe: %v\n--- subprocess output ---\nNote: mismatch routing must NOT refuse startup (D7).",
-			err)
+
+	// Wait for the engine to reach the pause gate: Done == Total,
+	// InProgress=true. Poll the durable row directly.
+	insp := testkit.OpenStateForInspection(t, dir)
+	waitForDurableDone(t, runCtx, insp.DB(), wantTotal, wantTotal, subprocessDone, buf)
+
+	// (a) Durable row present with populated counters — the D7
+	// signal an operator's SR-8 status render pulls its Done/Total
+	// from.
+	row := testkit.ReadUpgradeStateRow(t, insp.DB())
+	if !row.InProgress {
+		t.Fatalf("upgrade_state row: InProgress=false; want true")
+	}
+	if row.Total != wantTotal {
+		t.Errorf("upgrade_state row: Total=%d; want %d", row.Total, wantTotal)
+	}
+	if row.Done < 0 || row.Total < 0 {
+		t.Errorf("upgrade_state row: negative Done/Total: %+v", row)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), upgradeRoutingStatusPollTimeout)
-	defer cancel()
-	s, err := testkit.StatusSnapshot(ctx, h)
-	if err != nil {
-		t.Fatalf("StatusSnapshot: %v\n--- subprocess output ---\n%s", err, h.Output.String())
+	// (b) One-shot CLI status: both paths not_operational with the
+	// upgrade reason (D5 aggregator precedence). Runs against the
+	// same state dir via testkit.SpawnStandaloneCLI so the wire
+	// contract is identical to what an operator would see.
+	statusCtx, statusCancel := context.WithTimeout(runCtx, upgradeRoutingStatusPollTimeout)
+	defer statusCancel()
+	s, ok := captureOneshotStatus(t, statusCtx, dir, baseEnv)
+	if !ok {
+		t.Fatalf("one-shot CLI status capture failed\n--- subprocess output ---\n%s", buf.String())
 	}
-
-	// Both paths not_operational with the upgrade reason.
 	if s.Query.State != availability.StateNotOperational {
 		t.Errorf("Query.State = %q; want %q", s.Query.State, availability.StateNotOperational)
 	}
@@ -163,23 +222,15 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	if !strings.Contains(s.Ingest.Reason, availability.ReasonUpgradeInProgress) {
 		t.Errorf("Ingest.Reason = %q; want to contain %q", s.Ingest.Reason, availability.ReasonUpgradeInProgress)
 	}
-
-	// Upgrade progress block present with InProgress=true. Total=0
-	// is legal — the counting side (Task 2) hasn't landed yet — but
-	// the FIELDS must be accessible so an operator sees "0 of N" or
-	// bare "upgrade in progress" from the first status poll.
 	if s.Upgrade == nil {
 		t.Fatalf("Upgrade progress block absent; want non-nil for upgrade-mode entry")
 	}
 	if !s.Upgrade.InProgress {
 		t.Errorf("Upgrade.InProgress = false; want true")
 	}
-	if s.Upgrade.Done < 0 || s.Upgrade.Total < 0 {
-		t.Errorf("Upgrade.Done/Total negative: %+v; want non-negative", s.Upgrade)
+	if s.Upgrade.Total != wantTotal {
+		t.Errorf("Upgrade.Total = %d; want %d", s.Upgrade.Total, wantTotal)
 	}
-	// Task 2's counting is unwired — the current wiring writes
-	// (0,0) via SetInProgress. Accept 0/N; a future run with the
-	// engine wired will see positive Total.
 }
 
 // TestUpgrade_StartupRouting_FirstRunInit pins D6: an empty DB (no
@@ -251,16 +302,25 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 // drives the re-embed pass, the FAIL_AFTER_PROBE arm below will
 // surface to the process's exit path and this test will run untouched.
 func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
-	t.Skip("depends on E15 Epic Task 2 upgrade engine — current serve wiring publishes the " +
-		"upgrade_state row and continues without driving Embed, so RECALL_FAKE_FAIL_AFTER_PROBE has " +
-		"nowhere to surface a fault-to-exit path yet. Test body is the SR-4.2 contract; remove the " +
-		"skip when the engine lands.")
-
 	dir := t.TempDir()
 	const configModelID = testkit.UpgradeFakeModelIDAlpha
 	const activeModelID = testkit.UpgradeFakeModelIDBeta
 
+	// Seed a non-empty corpus under the active model so the engine
+	// has at least one Embed call to make — RECALL_FAKE_FAIL_AFTER_PROBE
+	// surfaces only when Embed is called after Probe, which requires
+	// a non-empty enumerator. An empty corpus would short-circuit
+	// to the flip immediately and the never-wedge fault would never
+	// fire.
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	testkit.SeedUpgradeCorpus(t, dir, ct, activeModelID, testkit.DefaultUpgradeCorpusItems())
 	testkit.WithConfigModel(t, dir, configModelID)
+	// SeedUpgradeCorpus set active=activeModelID already; keep the
+	// explicit call for the grep-tellable "this is the pre-swap DB
+	// active" contract.
 	testkit.WithActiveModelInDB(t, dir, activeModelID)
 
 	// Launch serve directly (not StartServe) so we can observe an

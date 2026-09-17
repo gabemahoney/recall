@@ -19,14 +19,22 @@ package store
 //   3. For every chunk whose constituent_item_ids JSON array contains
 //      the edited item ID:
 //        - DELETE the chunk's search_fts row at rowid = -chunk.id
-//        - DELETE the chunk-kind embedding row (row_key='chunk:<id>')
+//        - DELETE EVERY chunk-kind embedding row for this chunk id
+//          (row_key='chunk:<id>:<model_id>' — the E15 encoding threads
+//          model_id through the primary key, so a chunk may hold
+//          coexisting rows under multiple model_ids during an upgrade
+//          window; the dissolve must remove all of them via
+//          deleteAllEmbeddingRowsForEntry so no orphan vector survives
+//          the canonical row's disappearance)
 //        - DELETE the chunks row
 //      Chunks are dissolved wholesale — an edit invalidates every
 //      chunk containing the item, and no prior version is retained.
-//   4. DELETE the item-kind embedding row for this item (row_key=
-//      'item:<id>'). Between commit and re-embed the item scores in
-//      no semantic query because absent embedding rows do not score
-//      by construction (SR-1.4 KNN filters row_key + kind + model_id).
+//   4. DELETE EVERY item-kind embedding row for this item id
+//      (row_key='item:<id>:<model_id>' — see step 3 for the multi-
+//      model rationale). Between commit and re-embed the item scores
+//      in no semantic query because absent embedding rows do not
+//      score by construction (SR-1.4 KNN filters row_key + kind +
+//      model_id).
 //   5. Enqueue pending_work rows so the item is re-chunked and
 //      re-embedded:
 //        - PendingEmbed  {source, external_id}     — item re-embed
@@ -157,10 +165,11 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 		); err != nil {
 			return fmt.Errorf("store.PropagateEdit: delete chunk FTS %d: %w", cid, err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM embeddings WHERE row_key = ?`,
-			embeddingRowKey(EmbeddingKindChunk, cid),
-		); err != nil {
+		// row_key now embeds model_id (E15 upgrade coexistence); a
+		// chunk may have rows under multiple models during an upgrade
+		// window, and dissolving the chunk must remove all of them so
+		// no orphan vector survives the canonical row's disappearance.
+		if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindChunk, cid); err != nil {
 			return fmt.Errorf("store.PropagateEdit: delete chunk embedding %d: %w", cid, err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -170,12 +179,9 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 		}
 	}
 
-	// 4) Delete the item's own vector. Idempotent — a missing row is
-	// not an error (mirrors DeleteEmbedding's contract).
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM embeddings WHERE row_key = ?`,
-		embeddingRowKey(EmbeddingKindItem, e.ItemID),
-	); err != nil {
+	// 4) Delete the item's own vector across every model. Idempotent —
+	// a missing row is not an error (mirrors DeleteEmbedding).
+	if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindItem, e.ItemID); err != nil {
 		return fmt.Errorf("store.PropagateEdit: delete item embedding: %w", err)
 	}
 
@@ -234,8 +240,13 @@ type DeletePropagation struct {
 //     regular FTS5 table — a plain DELETE drops the item's tokenised
 //     text from the shadow tables (SR-1.5, no prior version surviving).
 //  3. For every containing chunk: delete its FTS row (rowid = -cid),
-//     its chunk-kind embedding row, and the chunk row itself.
-//  4. Delete the item-kind embedding row (row_key='item:<id>').
+//     EVERY chunk-kind embedding row for the chunk id (row_key
+//     encoding is 'chunk:<id>:<model_id>' post-E15 so a chunk may
+//     hold rows under multiple model_ids during an upgrade window),
+//     and the chunk row itself.
+//  4. Delete EVERY item-kind embedding row for this item id
+//     (row_key='item:<id>:<model_id>'; see step 3 for the multi-
+//     model rationale).
 //  5. Delete every annotation for the item. The FK carries
 //     ON DELETE CASCADE, but the explicit DELETE keeps the write
 //     ordering deterministic (and independent of PRAGMA foreign_keys).
@@ -309,10 +320,8 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 		); err != nil {
 			return fmt.Errorf("store.PropagateDelete: delete chunk FTS %d: %w", cid, err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM embeddings WHERE row_key = ?`,
-			embeddingRowKey(EmbeddingKindChunk, cid),
-		); err != nil {
+		// Delete every model's row for this chunk (E15 coexistence).
+		if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindChunk, cid); err != nil {
 			return fmt.Errorf("store.PropagateDelete: delete chunk embedding %d: %w", cid, err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -322,12 +331,10 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 		}
 	}
 
-	// 4) Delete the item-kind embedding row. Idempotent (missing row
-	//    is not an error).
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM embeddings WHERE row_key = ?`,
-		embeddingRowKey(EmbeddingKindItem, d.ItemID),
-	); err != nil {
+	// 4) Delete the item-kind embedding rows across every model
+	//    (E15 upgrade coexistence). Idempotent — a missing row is
+	//    not an error.
+	if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindItem, d.ItemID); err != nil {
 		return fmt.Errorf("store.PropagateDelete: delete item embedding: %w", err)
 	}
 

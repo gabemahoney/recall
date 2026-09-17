@@ -58,6 +58,7 @@ import (
 	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/startup"
+	"github.com/gabemahoney/recall/internal/upgrade"
 )
 
 // coreEmbedderProber adapts a core.Embedder to config.Prober. Startup
@@ -247,36 +248,73 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			case startup.KindNormalStartup:
 				fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
 					decision.PriorActiveModelID)
+				// Orphan cleanup (E15 Epic Task 2, subtask 3p): a
+				// prior process may have crashed between the flip
+				// commit and the deferred deletion pass, leaving
+				// vec0 rows tagged with a superseded model_id. The
+				// SR-1.4 KNN filter keeps them unreachable, but the
+				// epic's "zero old-model rows" acceptance requires
+				// they be removed on the next boot. Idempotent — a
+				// no-op when nothing to clean.
+				if err := upgrade.OrphanCleanup(runCtx, rt.Store); err != nil {
+					fmt.Fprintf(stderr, "recall serve: orphan cleanup: %v\n", err)
+				}
 			case startup.KindFirstRunInit:
 				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
 					decision.ConfigModelID)
-			case startup.KindUpgrade:
-				// Upgrade-mode entry (D7): serve continues so the SR-8
-				// status surface can answer with the upgrade reason
-				// from the moment of entry. Startup publishes the
-				// canonical durable upgrade-state row with
-				// (in_progress=1, done=0, total=0) via E14's writer;
-				// the aggregator's D5 precedence formats status +
-				// progress on every subsequent poll. The upgrade engine
-				// itself is Epic Task 2 — hook point below.
-				if err := availability.NewUpgradeStateWriter(rt.Store.DB()).SetInProgress(0, 0); err != nil {
-					return fmt.Errorf("startup: publish upgrade-state entry: %w", err)
+			case startup.KindUpgrade, startup.KindResumeUpgrade:
+				// Upgrade / resume-upgrade routing (E15 Epic Task 2):
+				// the durable upgrade-state row is written by the
+				// engine's EnterUpgradeMode (fresh entry) or preserved
+				// (resume). The engine drives Embed under the new
+				// model, publishes progress per D1-bounded batch, then
+				// atomically flips the active model ID and deletes the
+				// superseded vectors. A TEI failure at any point
+				// surfaces as a *upgrade.HaltError which we translate
+				// into a non-zero exit — SR-4.2 never-wedge posture.
+				//
+				// The embedder used is rt.Embedder — resolved by
+				// OpenRuntime against the same env-var tier the config
+				// probe used. Config already probed successfully
+				// (mcResult); rt.Embedder is bound to the incoming
+				// (config-declared) model.
+				if rt.Embedder == nil {
+					return fmt.Errorf("recall serve: upgrade required but no embedder resolved (config=%q, active=%q) — cannot proceed",
+						decision.ConfigModelID, decision.PriorActiveModelID)
 				}
-				fmt.Fprintf(stderr,
-					"recall serve: startup routing: upgrade required (old=%q, new=%q); "+
-						"upgrade engine not yet wired (E15 Epic Task 2) — status reports upgrading; writes idle-retry until the engine flips the active ID\n",
-					decision.PriorActiveModelID, decision.ConfigModelID)
-			case startup.KindResumeUpgrade:
-				// Resume path: the durable in-progress flag was already
-				// set by a prior run; DecideStartup already read the
-				// preserved (done, total). Progress MUST NOT be reset —
-				// SR-8 status renders the same counters an operator
-				// last saw. Serve continues; the upgrade engine will
-				// resume from those counters when it lands.
-				fmt.Fprintf(stderr,
-					"recall serve: startup routing: resume interrupted upgrade (in-progress, done=%d, total=%d); "+
-						"upgrade engine not yet wired (E15 Epic Task 2)\n",
-					decision.UpgradeState.Done, decision.UpgradeState.Total)
+				if decision.Kind == startup.KindResumeUpgrade {
+					fmt.Fprintf(stderr,
+						"recall serve: startup routing: resume interrupted upgrade (in-progress, done=%d, total=%d, old=%q, new=%q)\n",
+						decision.UpgradeState.Done, decision.UpgradeState.Total,
+						decision.PriorActiveModelID, decision.ConfigModelID)
+				} else {
+					fmt.Fprintf(stderr,
+						"recall serve: startup routing: upgrade required (old=%q, new=%q); running upgrade engine\n",
+						decision.PriorActiveModelID, decision.ConfigModelID)
+				}
+				engineDeps := upgrade.EngineDeps{
+					DB:          rt.Store.DB(),
+					Store:       rt.Store,
+					Embedder:    rt.Embedder,
+					StateReader: availability.NewUpgradeStateReader(rt.Store.DB()),
+					StateWriter: availability.NewUpgradeStateWriter(rt.Store.DB()),
+					Log:         stderr,
+				}
+				engineParams := upgrade.Params{
+					OldModelID: decision.PriorActiveModelID,
+					NewModelID: decision.ConfigModelID,
+				}
+				if err := upgrade.Run(runCtx, engineDeps, engineParams); err != nil {
+					// Classify: a HaltError is the SR-4.2 never-wedge
+					// exit path (TEI failure post-probe) — return
+					// non-zero rather than idling NotOperational.
+					// Every other error surfaces verbatim.
+					if upgrade.IsHalt(err) {
+						fmt.Fprintf(stderr, "recall serve: upgrade halted: %v\n", err)
+					}
+					return err
+				}
+				fmt.Fprintln(stderr, "recall serve: upgrade complete; proceeding to steady state")
 			default:
 				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 			}

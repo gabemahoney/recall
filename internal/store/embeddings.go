@@ -170,7 +170,12 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	if err != nil {
 		return fmt.Errorf("store.WriteEmbedding: serialize vector: %w", err)
 	}
-	rowKey := embeddingRowKey(e.Kind, e.ID)
+	// row_key now embeds model_id (E15 upgrade coexistence) — the
+	// DELETE + INSERT below therefore only touches THIS entry's row
+	// under THIS model. An old-model row for the same (kind, id) — if
+	// one exists during an in-progress upgrade — lives at a different
+	// row_key and is left untouched by this write.
+	rowKey := embeddingRowKey(e.Kind, e.ID, e.ModelID)
 
 	// SR-1.4 write-side atomicity: the active-model ID read must
 	// share the write's transaction so a concurrent SetActiveModelID
@@ -219,20 +224,88 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) error {
 	return nil
 }
 
-// DeleteEmbedding removes the embedding row for (kind, id) if present.
-// A missing row is not an error: E11's delete-propagation queue calls
-// this speculatively and prefers an idempotent no-op over a
-// ErrNotFound branch. Only the vec0 table is touched (SR-1.2).
+// DeleteEmbedding removes EVERY embedding row for (kind, id),
+// regardless of the model_id the row was written under. A missing row
+// is not an error: E11's delete-propagation queue calls this
+// speculatively and prefers an idempotent no-op over a ErrNotFound
+// branch. Only the vec0 table is touched (SR-1.2).
+//
+// # Why "every model"
+//
+// After the E15 row_key refactor (kind:id:model_id), an entry can have
+// coexisting rows under multiple model_ids during an upgrade window.
+// A forget/edit that would leave one model's vector behind is a
+// correctness bug: the deleted item must be provably absent from
+// every model's KNN, not just the currently-active model's. This
+// helper enumerates the row_keys for the entry via a Go-side
+// prefix-match over the kind partition and issues one DELETE per key.
+// The vec0 partition-key filter on `kind` bounds the scan to the
+// relevant partition; the deletion is cold-path and does not compete
+// with the query hot loop.
 func (s *Store) DeleteEmbedding(ctx context.Context, kind EmbeddingKind, id int64) error {
 	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
 		return fmt.Errorf("store.DeleteEmbedding: invalid kind %q", kind)
 	}
-	if _, err := s.db.ExecContext(ctx,
-		`DELETE FROM embeddings WHERE row_key = ?`, embeddingRowKey(kind, id),
-	); err != nil {
+	if err := deleteAllEmbeddingRowsForEntry(ctx, s.db, kind, id); err != nil {
 		return fmt.Errorf("store.DeleteEmbedding: %w", err)
 	}
 	return nil
+}
+
+// deleteAllEmbeddingRowsForEntry deletes every embedding row for
+// (kind, id) across all model_ids currently present. Callable inside
+// or outside a transaction — the executor interface satisfies both
+// *sql.DB and *sql.Tx.
+//
+// The lookup is a two-step: enumerate row_keys in the kind partition
+// whose prefix matches "<kind>:<id>:" (Go-side filter — vec0 does not
+// support LIKE on the primary-key column across all builds), then
+// DELETE each by primary key (fast). PropagateEdit / PropagateDelete
+// pass their own transaction so the vector delete is committed with
+// the canonical row changes atomically.
+func deleteAllEmbeddingRowsForEntry(ctx context.Context, exec sqlExecutor, kind EmbeddingKind, id int64) error {
+	prefix := embeddingRowKeyPrefix(kind, id)
+	rows, err := exec.QueryContext(ctx,
+		`SELECT row_key FROM embeddings WHERE kind = ?`, string(kind))
+	if err != nil {
+		return fmt.Errorf("enumerate row_keys: %w", err)
+	}
+	var keys []string
+	for rows.Next() {
+		var rk string
+		if err := rows.Scan(&rk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan row_key: %w", err)
+		}
+		if strings.HasPrefix(rk, prefix) {
+			keys = append(keys, rk)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate row_keys: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close row_keys: %w", err)
+	}
+	for _, rk := range keys {
+		if _, err := exec.ExecContext(ctx,
+			`DELETE FROM embeddings WHERE row_key = ?`, rk,
+		); err != nil {
+			return fmt.Errorf("delete row_key %q: %w", rk, err)
+		}
+	}
+	return nil
+}
+
+// sqlExecutor is the narrow shape both *sql.DB and *sql.Tx satisfy so
+// deleteAllEmbeddingRowsForEntry can be called from either a bare
+// store method (uses s.db directly) or inside a PropagateEdit /
+// PropagateDelete transaction. Kept unexported — this is a
+// package-local helper concern.
+type sqlExecutor interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
 // HasEmbedding reports whether an embedding row exists for (kind,
@@ -245,17 +318,32 @@ func (s *Store) HasEmbedding(ctx context.Context, kind EmbeddingKind, id int64) 
 	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
 		return false, fmt.Errorf("store.HasEmbedding: invalid kind %q", kind)
 	}
-	var one int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT 1 FROM embeddings WHERE row_key = ?`, embeddingRowKey(kind, id),
-	).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	// After the E15 row_key refactor (kind:id:model_id), any-model
+	// presence needs an enumerate-and-prefix-match rather than an
+	// exact row_key lookup — model_id is unknown at this call site
+	// by design (E11 uses HasEmbedding to detect stale-model rows
+	// before an active-model write path). We scan the kind partition
+	// and short-circuit at the first prefix hit.
+	prefix := embeddingRowKeyPrefix(kind, id)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT row_key FROM embeddings WHERE kind = ?`, string(kind))
 	if err != nil {
 		return false, fmt.Errorf("store.HasEmbedding: %w", err)
 	}
-	return true, nil
+	defer rows.Close()
+	for rows.Next() {
+		var rk string
+		if err := rows.Scan(&rk); err != nil {
+			return false, fmt.Errorf("store.HasEmbedding: scan: %w", err)
+		}
+		if strings.HasPrefix(rk, prefix) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("store.HasEmbedding: rows: %w", err)
+	}
+	return false, nil
 }
 
 // KNNHit is one result of a vec0 KNN. Distance is vec0's L2 output —
@@ -374,7 +462,12 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		ph := make([]string, len(q.CandidateIDs))
 		for i, id := range q.CandidateIDs {
 			ph[i] = "?"
-			args = append(args, embeddingRowKey(q.Kind, id))
+			// row_key encodes model_id (E15 coexistence). Build the
+			// candidate keys under the currently-active model — the
+			// KNN's model_id filter above already scopes to `active`,
+			// so old-model rows can never leak in regardless of the
+			// caller's CandidateIDs.
+			args = append(args, embeddingRowKey(q.Kind, id, active))
 		}
 		conds = append(conds, "row_key IN ("+strings.Join(ph, ",")+")")
 	}
@@ -399,7 +492,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		if err := rows.Scan(&rowKey, &dist); err != nil {
 			return nil, fmt.Errorf("store.KNNSearch: scan: %w", err)
 		}
-		kind, id, err := parseEmbeddingRowKey(rowKey)
+		kind, id, _, err := parseEmbeddingRowKey(rowKey)
 		if err != nil {
 			return nil, fmt.Errorf("store.KNNSearch: %w", err)
 		}
@@ -411,30 +504,78 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	return hits, nil
 }
 
-// embeddingRowKey encodes (kind, id) into the single-column vec0
-// primary key. vec0 permits exactly one primary-key column, so a
-// natural (kind, id) composite must be flattened. The delimiter is
-// ':' because neither kind constant ("item"/"chunk") contains one
-// and the id is a decimal integer — the split is unambiguous.
-func embeddingRowKey(kind EmbeddingKind, id int64) string {
-	return string(kind) + ":" + strconv.FormatInt(id, 10)
+// embeddingRowKey encodes (kind, id, modelID) into the single-column
+// vec0 primary key. vec0 permits exactly one primary-key column, so a
+// natural (kind, id, model_id) composite must be flattened.
+//
+// # Why model_id is in the key (E15 upgrade coexistence)
+//
+// The E15 model-upgrade acceptance (t3.o7w.zn.r4.je) asserts that
+// during an upgrade, old-model and new-model vector rows for the same
+// canonical (kind, id) entry COEXIST until the deferred deletion pass
+// runs — SR-1.4's KNN model-ID filter (see KNNSearch) keeps the
+// old-model rows unreachable, so the mixed state is safe. The row_key
+// primary key is what makes coexistence possible: two different
+// model_ids produce two different row_keys and neither displaces the
+// other.
+//
+// # Delimiter
+//
+// The three components are joined with ':'. Neither kind constant
+// ("item"/"chunk") contains a colon and the id is a decimal integer;
+// model_ids observed to date (fake tier and TEI-served IDs) are
+// colon-free tokens. parseEmbeddingRowKey uses LastIndexByte to
+// tolerate a colon appearing inside a future model_id — the id is
+// bounded by the first two colons and the tail is the model_id.
+//
+// The old two-component encoding ("<kind>:<id>") is gone; every write
+// path threads the model_id through this constructor, and KNNSearch
+// builds candidate keys with the same active model ID it binds for
+// the model_id constraint.
+func embeddingRowKey(kind EmbeddingKind, id int64, modelID string) string {
+	return string(kind) + ":" + strconv.FormatInt(id, 10) + ":" + modelID
+}
+
+// embeddingRowKeyPrefix returns the "<kind>:<id>:" prefix that every
+// row_key for the entry begins with, regardless of model_id. Used by
+// the entry-scoped delete helper below and by any Go-side row_key
+// filter that needs to accept multi-model rows for a given entry.
+func embeddingRowKeyPrefix(kind EmbeddingKind, id int64) string {
+	return string(kind) + ":" + strconv.FormatInt(id, 10) + ":"
 }
 
 // parseEmbeddingRowKey reverses embeddingRowKey. Returns an error on
 // a malformed key so a corrupt vec0 row surfaces rather than being
 // silently attributed to an item that does not exist.
-func parseEmbeddingRowKey(rowKey string) (EmbeddingKind, int64, error) {
+//
+// The model_id tail is captured verbatim so a caller (KNNSearch's
+// result decoder, orphan-cleanup) can compare it to the currently-
+// active ID without a second parse.
+func parseEmbeddingRowKey(rowKey string) (EmbeddingKind, int64, string, error) {
+	// First colon separates kind from the rest.
 	i := strings.IndexByte(rowKey, ':')
-	if i <= 0 || i == len(rowKey)-1 {
-		return "", 0, fmt.Errorf("malformed embedding row_key %q", rowKey)
+	if i <= 0 {
+		return "", 0, "", fmt.Errorf("malformed embedding row_key %q", rowKey)
 	}
 	kind := EmbeddingKind(rowKey[:i])
 	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
-		return "", 0, fmt.Errorf("malformed embedding row_key %q: unknown kind", rowKey)
+		return "", 0, "", fmt.Errorf("malformed embedding row_key %q: unknown kind", rowKey)
 	}
-	id, err := strconv.ParseInt(rowKey[i+1:], 10, 64)
+	rest := rowKey[i+1:]
+	// Second colon separates id from model_id. A future model_id
+	// containing colons is tolerated because the id is bounded by the
+	// FIRST colon in `rest`.
+	j := strings.IndexByte(rest, ':')
+	if j <= 0 || j == len(rest)-1 {
+		return "", 0, "", fmt.Errorf("malformed embedding row_key %q: missing model_id", rowKey)
+	}
+	id, err := strconv.ParseInt(rest[:j], 10, 64)
 	if err != nil {
-		return "", 0, fmt.Errorf("malformed embedding row_key %q: %w", rowKey, err)
+		return "", 0, "", fmt.Errorf("malformed embedding row_key %q: %w", rowKey, err)
 	}
-	return kind, id, nil
+	modelID := rest[j+1:]
+	if modelID == "" {
+		return "", 0, "", fmt.Errorf("malformed embedding row_key %q: empty model_id", rowKey)
+	}
+	return kind, id, modelID, nil
 }

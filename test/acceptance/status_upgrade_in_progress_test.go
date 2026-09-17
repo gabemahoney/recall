@@ -171,13 +171,28 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 }
 
 // prepareUpgradeSeededHarness builds the shared testkit state dir,
-// seeds the canonical upgrade row through the schema contract BEFORE
-// starting the subprocess (so the reader observes the row on its very
-// first read), and returns the ready subprocess harness.
+// starts the resident subprocess through the normal (match-model)
+// routing so the REST/MCP surfaces come up, then seeds the canonical
+// upgrade_state row directly via WAL. This exercises the SR-8
+// aggregator's upgrade precedence branch against the SAME durable
+// row shape the E15 engine writes at runtime — but without invoking
+// the engine (which, with E15 Epic Task 2 wired, would flip the
+// active model and delete the seed row as part of its own
+// lifecycle).
 //
-// Seed BEFORE StartServe: the resident-process reader is not caching,
-// but seeding before start also proves the reader is walking the same
-// canonical DDL the seed helper installs — no test-only DB init needed.
+// # Why not "seed BEFORE start" any more (E15 t3.o7w.zn.r4)
+//
+// The pre-engine test seeded the row before StartServe so the very
+// first status poll observed it. With the upgrade engine now
+// wired, that shape routes the subprocess to KindResumeUpgrade at
+// startup — the engine reads the seeded row (Done=3, Total=10),
+// recomputes total against the corpus, tries to re-embed under the
+// config's model, and fails with ErrUpgradeModelIsActive (config
+// model equals DB active model). The workaround is to route
+// through KindNormalStartup (config == active) so surfaces come up
+// cleanly, THEN seed the durable row so subsequent status polls
+// see it via the same D5 precedence branch a real in-progress
+// upgrade triggers.
 func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHarness {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
@@ -191,10 +206,6 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 		},
 		Drain: &testkit.DrainOptions{Mode: testkit.DrainFull},
 	})
-	// Seed while the Load-owned store handle is still open — the
-	// canonical schema helper installs the table if absent (matches
-	// what E15's migration will do) and writes the singleton row.
-	testkit.SeedUpgradeState(t, handle.Store.DB(), done, total)
 	// Close the Load handle so the subprocess can open the file cleanly.
 	if err := handle.Close(); err != nil {
 		t.Fatalf("testkit.Handle.Close: %v", err)
@@ -203,8 +214,8 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 
 	// Fake-tier embedder (sanitisedServeEnv default) + no chunker
 	// override — the resident process wires the fake embedder health
-	// seam as always-up, so the upgrade signal is the ONLY thing
-	// pinning both paths down. That isolates the row under test.
+	// seam as always-up, so the upgrade signal (once we seed it
+	// below) is the ONLY thing pinning both paths down.
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir: stateDir,
 		Env: []string{
@@ -219,6 +230,17 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
+
+	// Seed the durable upgrade_state row via WAL now that the
+	// subprocess is up. The resident aggregator has no cache, so
+	// the very next status poll observes the seeded row through
+	// the same reader path a real in-progress upgrade would use.
+	sideStore, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatalf("open side store for post-start upgrade seed: %v", err)
+	}
+	t.Cleanup(func() { _ = sideStore.Close() })
+	testkit.SeedUpgradeState(t, sideStore.DB(), done, total)
 	return harness
 }
 

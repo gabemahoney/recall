@@ -252,7 +252,11 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, e
 	// handle a same-key rewrite). A fresh chunk never has a prior row,
 	// but honouring the contract keeps the chunk write behave-identically
 	// to the item write on repeat.
-	rowKey := embeddingRowKey(EmbeddingKindChunk, chunkID)
+	// row_key now includes model_id (E15 upgrade coexistence). The
+	// DELETE + INSERT below therefore only touches THIS chunk's row
+	// under THIS model — an older-model chunk row (if one existed
+	// mid-upgrade) lives at a different row_key.
+	rowKey := embeddingRowKey(EmbeddingKindChunk, chunkID, w.ModelID)
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM embeddings WHERE row_key = ?`, rowKey,
 	); err != nil {

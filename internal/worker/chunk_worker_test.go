@@ -194,16 +194,40 @@ func (h *chunkHarness) listChunks() []chunkRow {
 
 // chunkEmbeddingModelID returns the model_id stamped on the
 // embeddings row for (EmbeddingKindChunk, chunkID). Errors if no row.
+//
+// After the E15 row_key refactor the encoding is
+// "chunk:<id>:<model_id>", so a lookup keyed by (kind, id) alone must
+// use a prefix match instead of exact-row_key equality. Since the
+// test setup writes exactly one model's row per chunk at a time (no
+// upgrade in flight), the prefix scan yields a single match.
 func (h *chunkHarness) chunkEmbeddingModelID(chunkID int64) string {
 	h.tb.Helper()
-	var mid string
-	if err := h.store.DB().QueryRowContext(h.ctx,
-		`SELECT model_id FROM embeddings WHERE row_key = ? AND kind = ?`,
-		"chunk:"+itoa64(chunkID), string(store.EmbeddingKindChunk),
-	).Scan(&mid); err != nil {
+	prefix := "chunk:" + itoa64(chunkID) + ":"
+	rows, err := h.store.DB().QueryContext(h.ctx,
+		`SELECT row_key, model_id FROM embeddings WHERE kind = ?`,
+		string(store.EmbeddingKindChunk),
+	)
+	if err != nil {
 		h.tb.Fatalf("chunk embedding model_id lookup: %v", err)
 	}
-	return mid
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var rk, mid string
+		if err := rows.Scan(&rk, &mid); err != nil {
+			h.tb.Fatalf("chunk embedding row scan: %v", err)
+		}
+		if len(rk) >= len(prefix) && rk[:len(prefix)] == prefix {
+			got = append(got, mid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		h.tb.Fatalf("chunk embedding rows: %v", err)
+	}
+	if len(got) != 1 {
+		h.tb.Fatalf("chunk %d embedding rows = %d, want 1", chunkID, len(got))
+	}
+	return got[0]
 }
 
 // findFTSChunkForTerm runs an FTS5 MATCH on the shared search_fts
@@ -1303,4 +1327,3 @@ func TestChunkWorker_StartRequeuesPriorInProgress(t *testing.T) {
 		t.Fatalf("chunks = %d, want 1 (Start+recover produced the chunk)", got)
 	}
 }
-

@@ -141,28 +141,42 @@ func snapshotFTSRowsIM(t *testing.T, db *sql.DB, id int64) []ftsRowIM {
 	return out
 }
 
-func snapshotEmbeddingRowsIM(t *testing.T, db *sql.DB, rowKey string) []embeddingRowIM {
+func snapshotEmbeddingRowsIM(t *testing.T, db *sql.DB, rowKeyPrefix string) []embeddingRowIM {
 	t.Helper()
+	// After the E15 row_key refactor the encoding is
+	// "<kind>:<id>:<model_id>" so a snapshot keyed on the (kind, id)
+	// portion needs a prefix scan rather than exact equality — this
+	// test does not know the DB's active model_id ahead of time.
+	// The kind partition filter narrows the vec0 scan; the Go-side
+	// prefix match picks the matching rows.
+	kind := ""
+	if len(rowKeyPrefix) >= 5 && rowKeyPrefix[:5] == "item:" {
+		kind = "item"
+	} else if len(rowKeyPrefix) >= 6 && rowKeyPrefix[:6] == "chunk:" {
+		kind = "chunk"
+	}
 	rows, err := db.QueryContext(context.Background(),
 		`SELECT row_key, source, scope, kind, model_id, vec_to_json(embedding)
 		 FROM embeddings
-		 WHERE row_key = ?
-		 ORDER BY row_key`, rowKey,
+		 WHERE kind = ?
+		 ORDER BY row_key`, kind,
 	)
 	if err != nil {
-		t.Fatalf("snapshotEmbeddingRowsIM(%q): %v", rowKey, err)
+		t.Fatalf("snapshotEmbeddingRowsIM(%q): %v", rowKeyPrefix, err)
 	}
 	defer rows.Close()
 	var out []embeddingRowIM
 	for rows.Next() {
 		var r embeddingRowIM
 		if err := rows.Scan(&r.RowKey, &r.Source, &r.Scope, &r.Kind, &r.ModelID, &r.Embedding); err != nil {
-			t.Fatalf("snapshotEmbeddingRowsIM(%q): scan: %v", rowKey, err)
+			t.Fatalf("snapshotEmbeddingRowsIM(%q): scan: %v", rowKeyPrefix, err)
 		}
-		out = append(out, r)
+		if len(r.RowKey) >= len(rowKeyPrefix) && r.RowKey[:len(rowKeyPrefix)] == rowKeyPrefix {
+			out = append(out, r)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		t.Fatalf("snapshotEmbeddingRowsIM(%q): rows: %v", rowKey, err)
+		t.Fatalf("snapshotEmbeddingRowsIM(%q): rows: %v", rowKeyPrefix, err)
 	}
 	return out
 }
@@ -448,14 +462,14 @@ func TestAnnotate_ImmutabilityHoldsAcrossMultipleAttaches(t *testing.T) {
 	}
 }
 
-// embeddingItemRowKeyIM composes the vec0 primary key the store uses
-// for item embeddings ("item:<id>"). Duplicating the format here rather
-// than importing the store's unexported helper keeps the test's
-// expectation of the on-disk shape explicit — a future change to the
-// row_key encoding would fail this test with a clear "no row found"
-// pointer rather than a silent skip.
+// embeddingItemRowKeyIM composes the (kind, id) prefix of the vec0
+// primary key the store uses for item embeddings ("item:<id>:"). The
+// full row_key includes a model_id tail (E15 upgrade coexistence); the
+// snapshot helper matches rows by prefix so this test's assertion
+// stays byte-identical across DBs whose model_id is unknown to the
+// test setup.
 func embeddingItemRowKeyIM(id int64) string {
-	return "item:" + itoaIM(id)
+	return "item:" + itoaIM(id) + ":"
 }
 
 // itoaIM is a tiny int64→decimal helper so the row_key builder above

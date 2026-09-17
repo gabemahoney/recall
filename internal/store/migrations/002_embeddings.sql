@@ -8,11 +8,24 @@
 --
 -- One vec0 virtual table holds every embedding. Layout, in vec0 grammar:
 --
---   row_key   TEXT PRIMARY KEY   — "<kind>:<id>", so item id=5 and
---                                  chunk id=5 cannot collide on the
---                                  globally-unique vec0 primary key.
---                                  vec0 only supports a single primary
---                                  key column, hence the encoding.
+--   row_key   TEXT PRIMARY KEY   — "<kind>:<id>:<model_id>". Three
+--                                  colon-joined components. Item id=5
+--                                  and chunk id=5 cannot collide
+--                                  because kind is in the key; two
+--                                  different model_ids for the same
+--                                  (kind, id) can COEXIST as separate
+--                                  rows during an E15 upgrade window,
+--                                  which is what makes the deferred
+--                                  old-vector deletion pass safe (the
+--                                  SR-1.4 KNN model_id filter keeps
+--                                  the stale model row unreachable
+--                                  regardless). vec0 only supports a
+--                                  single primary key column, hence
+--                                  the flattening. Construction and
+--                                  parse live in embeddings.go
+--                                  (embeddingRowKey /
+--                                  parseEmbeddingRowKey) — the ONE
+--                                  encoding site (grep-audit target).
 --   source    TEXT PARTITION KEY — canonical item/chunk locality; per
 --                                  SR-1.4 embeddings partition by
 --                                  source (Slack/GitHub/…) so a scoped
