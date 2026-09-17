@@ -1,0 +1,241 @@
+package availability
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// DefaultProbeTimeout is the D1 per-probe deadline. 500ms is long
+// enough for a healthy loopback HTTP round-trip on a warm sidecar and
+// a SQLite ping, and short enough that a hung dependency cannot stall
+// the surface. Callers that need a different budget construct Probes
+// with a non-zero Timeout field; the aggregator uses the default.
+const DefaultProbeTimeout = 500 * time.Millisecond
+
+// ProbeResult is the outcome of one binary health probe: up/down plus
+// the operator-facing reason when down. Reason is empty when Up is
+// true. The five probes share this shape except upgrade, which also
+// carries progress counters (see UpgradeProbeResult).
+type ProbeResult struct {
+	Up     bool
+	Reason string
+}
+
+// UpgradeProbeResult is the upgrade probe's outcome: the durable row
+// (zero when no upgrade) and a probe-level error when the read itself
+// failed under the deadline. When Err is non-nil the caller treats the
+// upgrade signal as unknown; the aggregator conservatively falls back
+// to "no upgrade in progress" so a probe outage cannot itself trigger
+// the upgrade-in-progress refusal path.
+//
+// Timeouts on this probe do NOT synthesize an upgrade — an in-progress
+// upgrade is a POSITIVE signal (the writer set the flag), and a probe
+// timeout means we couldn't read the state, not that a new upgrade
+// started.
+type UpgradeProbeResult struct {
+	Row UpgradeStateRow
+	Err error
+}
+
+// HealthChecker is the narrow interface a probe uses for a sidecar
+// health check. The TEI client's Probe method and the llama-server
+// client's Health method are adapted through this interface at the
+// wiring layer so the availability package holds no HTTP concern
+// itself. Any error → down; nil error → up.
+type HealthChecker interface {
+	Health(ctx context.Context) error
+}
+
+// HealthCheckFunc adapts an ordinary function into a HealthChecker.
+// The wiring layer uses this to expose tei.Client.Probe (whose signature
+// returns a ProbeResult rather than a bare error) through the same
+// narrow shape as llm.Client.Health.
+type HealthCheckFunc func(ctx context.Context) error
+
+// Health implements HealthChecker.
+func (f HealthCheckFunc) Health(ctx context.Context) error { return f(ctx) }
+
+// TailSignals is the narrow interface the tail probe depends on. E13's
+// slack.HealthSignals interface (TailConnected + GapRepairComplete +
+// IngestHealthy) satisfies this shape via method-set subset — importing
+// slack from availability would form a lifecycle-layered dependency the
+// serve wiring can already avoid by holding an interface. Nil signals
+// are legal and report down with the tail reason.
+type TailSignals interface {
+	TailConnected() bool
+	GapRepairComplete() bool
+}
+
+// Probes bundles the five signal sources with the per-probe timeout.
+// The zero value is not usable (no DB, no sidecars); the caller
+// constructs it explicitly and passes it to the aggregator's Status
+// fan-out. Any field may be nil — an unwired dependency probes down
+// with the appropriate reason, so an early-boot process can still
+// answer Status().
+type Probes struct {
+	// DB is the SQLite handle. When nil, ProbeDB reports down with
+	// ReasonDatabaseUnavailable.
+	DB *sql.DB
+
+	// Embedder is the TEI health seam. When nil, ProbeEmbedder reports
+	// down with ReasonEmbedderDown.
+	Embedder HealthChecker
+
+	// Chunker is the llama-server health seam. When nil, ProbeChunker
+	// reports down with ReasonChunkerDown.
+	Chunker HealthChecker
+
+	// Tail exposes the E13 ingest tail composite. When nil, ProbeTail
+	// reports down with ReasonTailDown.
+	Tail TailSignals
+
+	// Upgrade reads the canonical durable upgrade record. When nil,
+	// ProbeUpgrade reports "no upgrade in progress" with no error.
+	Upgrade *UpgradeStateReader
+
+	// Timeout is the per-probe deadline. Zero uses
+	// DefaultProbeTimeout.
+	Timeout time.Duration
+}
+
+// timeout returns the effective per-probe deadline.
+func (p Probes) timeout() time.Duration {
+	if p.Timeout > 0 {
+		return p.Timeout
+	}
+	return DefaultProbeTimeout
+}
+
+// runBool runs op under a per-probe deadline. When op returns before
+// the deadline, its (up, reason) is returned verbatim. When the
+// deadline fires first, the probe is reported down with a
+// FormatTimeoutReason string built from downReason. Cancelling the
+// outer ctx also aborts the probe — the returned reason names the
+// dependency and the timeout so operator logs point at the actual
+// dependency, not a bare "context deadline exceeded".
+//
+// # Goroutine discipline
+//
+// The op runs in a supervised goroutine. If op honours the child
+// context (which every HTTP client and SQL driver in this repo does),
+// the goroutine returns promptly after the deadline. If it does NOT
+// (a wedged custom checker), the goroutine is orphaned but never leaks
+// state into ProbeResult — the outer function returns via the timeout
+// branch with a bounded delay. The caller never sees a partial result.
+func (p Probes) runBool(ctx context.Context, downReason string, op func(context.Context) (bool, string)) ProbeResult {
+	to := p.timeout()
+	probeCtx, cancel := context.WithTimeout(ctx, to)
+	defer cancel()
+
+	type outcome struct {
+		up     bool
+		reason string
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		up, reason := op(probeCtx)
+		ch <- outcome{up: up, reason: reason}
+	}()
+
+	select {
+	case o := <-ch:
+		return ProbeResult{Up: o.up, Reason: o.reason}
+	case <-probeCtx.Done():
+		return ProbeResult{Up: false, Reason: FormatTimeoutReason(downReason, to)}
+	}
+}
+
+// ProbeDB pings the SQLite handle under the per-probe deadline. A nil
+// handle, ping error, or timeout each report down with
+// ReasonDatabaseUnavailable (with the timeout suffix when applicable).
+func (p Probes) ProbeDB(ctx context.Context) ProbeResult {
+	if p.DB == nil {
+		return ProbeResult{Up: false, Reason: ReasonDatabaseUnavailable}
+	}
+	return p.runBool(ctx, ReasonDatabaseUnavailable, func(cctx context.Context) (bool, string) {
+		if err := p.DB.PingContext(cctx); err != nil {
+			return false, ReasonDatabaseUnavailable
+		}
+		return true, ""
+	})
+}
+
+// ProbeEmbedder invokes the TEI health seam under the per-probe
+// deadline. A nil seam, non-nil error, or timeout each report down
+// with ReasonEmbedderDown.
+func (p Probes) ProbeEmbedder(ctx context.Context) ProbeResult {
+	if p.Embedder == nil {
+		return ProbeResult{Up: false, Reason: ReasonEmbedderDown}
+	}
+	return p.runBool(ctx, ReasonEmbedderDown, func(cctx context.Context) (bool, string) {
+		if err := p.Embedder.Health(cctx); err != nil {
+			return false, ReasonEmbedderDown
+		}
+		return true, ""
+	})
+}
+
+// ProbeChunker invokes the llama-server health seam under the
+// per-probe deadline. A nil seam, non-nil error, or timeout each
+// report down with ReasonChunkerDown.
+func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
+	if p.Chunker == nil {
+		return ProbeResult{Up: false, Reason: ReasonChunkerDown}
+	}
+	return p.runBool(ctx, ReasonChunkerDown, func(cctx context.Context) (bool, string) {
+		if err := p.Chunker.Health(cctx); err != nil {
+			return false, ReasonChunkerDown
+		}
+		return true, ""
+	})
+}
+
+// ProbeTail reads the E13 ingest tail composite. The signals are
+// atomic loads so no timeout is needed structurally, BUT the read runs
+// through runBool anyway so a pathological signal source that blocks
+// on TailConnected cannot stall the fan-out. Down when either signal
+// is false; reason is ReasonTailDown.
+func (p Probes) ProbeTail(ctx context.Context) ProbeResult {
+	if p.Tail == nil {
+		return ProbeResult{Up: false, Reason: ReasonTailDown}
+	}
+	return p.runBool(ctx, ReasonTailDown, func(cctx context.Context) (bool, string) {
+		if !p.Tail.TailConnected() {
+			return false, ReasonTailDown
+		}
+		if !p.Tail.GapRepairComplete() {
+			return false, ReasonTailDown
+		}
+		return true, ""
+	})
+}
+
+// ProbeUpgrade reads the canonical upgrade record under the per-probe
+// deadline. See UpgradeProbeResult for the timeout/error semantics.
+func (p Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
+	if p.Upgrade == nil {
+		return UpgradeProbeResult{}
+	}
+	to := p.timeout()
+	probeCtx, cancel := context.WithTimeout(ctx, to)
+	defer cancel()
+
+	type outcome struct {
+		row UpgradeStateRow
+		err error
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		row, err := p.Upgrade.Read(probeCtx)
+		ch <- outcome{row: row, err: err}
+	}()
+
+	select {
+	case o := <-ch:
+		return UpgradeProbeResult{Row: o.row, Err: o.err}
+	case <-probeCtx.Done():
+		return UpgradeProbeResult{Err: errors.New("upgrade probe: timeout")}
+	}
+}

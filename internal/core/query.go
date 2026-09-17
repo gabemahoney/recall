@@ -140,6 +140,11 @@ type queryConfig struct {
 	// verbatim, resumed pages read it from the cursor); the decay stage
 	// NEVER reads the wall clock itself (SR-5.3 pure function contract).
 	referenceTime time.Time
+	// availability, when non-nil, is the query-refusal gate consulted
+	// BEFORE mode dispatch in Query (SR-8 + SR-4.2). See
+	// core/status.go for the wiring rationale and the QueryRefusalError
+	// shape every mode returns identically when the gate trips.
+	availability AvailabilityChecker
 }
 
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
@@ -190,6 +195,14 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	var cfg queryConfig
 	for _, o := range opts {
 		o(&cfg)
+	}
+	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
+	// modes — semantic, lexical, hybrid, browse — refuse with byte-
+	// identical text when the query path is down (see
+	// core/status.go). No-op when WithAvailability is not set (test
+	// entry points).
+	if err := checkAvailabilityGate(ctx, cfg); err != nil {
+		return nil, err
 	}
 	mode, err := req.resolveMode()
 	if err != nil {
