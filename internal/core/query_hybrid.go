@@ -46,13 +46,12 @@ import (
 // guaranteed true by resolveMode (empty text is normalized to browse
 // upstream, so this function never has to re-check).
 //
-// Leg-depth policy: each leg is invoked with the request's own k.
-// Both legs return their top-k ranked items over the SAME filtered
-// population; fuseRRF merges their union, and Query caps the fused
-// list at k. This is the least-committal shape — no hidden depth
-// multiplier, no separate "fusion k" — matching the plain reading
-// of SR-5.1. A future recall-tuning epic can widen the leg-side
-// candidate depth without changing the fusion contract.
+// Leg-depth policy: single-shot calls (retrievalLimit==0) invoke each
+// leg with the request's own k; paginated calls run the legs at the
+// cursor-frozen maxTotal+1 depth (deep fusion — see the retrievalLimit
+// comment below and SR-5.1's fusion-depth clarification). In both
+// cases the legs rank the SAME filtered population, fuseRRF merges
+// their union, and the k cap (single-shot only) applies AFTER fusion.
 func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
 	// Precondition: hybrid's semantic leg needs an embedder. Surface
 	// the SAME sentinel a bare semantic query would (ErrEmbedderNot-
@@ -69,25 +68,22 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	if err != nil {
 		return nil, err
 	}
-	// Pagination signal (E5 orchestrator decision on escalation #1):
-	// retrievalLimit > 0 iff QueryPage is driving this call. On the
-	// paginated path, QueryPage pins retrievalLimit to the cursor-
-	// frozen k (never wider), so each leg runs at depth k and the
-	// hybrid fusion output is the FULL fused pool (up to ~2*k
-	// envelopes across the union of the two legs) — the pagination
-	// engine slices from that pool. Single-shot callers pass
-	// retrievalLimit==0, and the final `fused[:k]` cap below preserves
-	// E4's hybrid-k contract byte-identically.
-	//
-	// Why hybrid does NOT widen to maxTotal+1 like the other modes:
-	// RRF fused scores are leg-depth-sensitive (an item's rank in a
-	// leg contributes 1/(k+rank) to its fused score, and its rank in
-	// a leg CHANGES when the leg depth changes — items that fell out
-	// of a shallow leg get a real rank in a deeper one, diluting the
-	// E4 PRD "conceptual-only + literal-token both in top results"
-	// criterion). Keyset resume also requires a page-invariant total
-	// order (SR-5.4 no-overlap/no-omission); cursor-frozen depth
-	// delivers both properties.
+	// Pagination signal: retrievalLimit > 0 iff QueryPage is driving
+	// this call. On the paginated path, QueryPage pins retrievalLimit
+	// to the cursor-frozen maxTotal+1 (deep fusion — same depth as the
+	// other modes, per /tmp/hybrid-mode-analysis.md, superseding the E5
+	// escalation-#1 cursor-frozen-k choice). Each leg runs at that
+	// depth and the hybrid fusion output is the FULL fused pool (up to
+	// ~2x the depth across the union of the two legs) — the pagination
+	// engine slices from that pool. Because maxTotal lives inside the
+	// cursor-frozen normalized query, the fused total order is
+	// identical on every page (SR-5.4 page-invariance), even though
+	// RRF fused scores are leg-depth-sensitive. The known cost is RRF
+	// depth dilution: the conceptual-only trio member sits ~rank 14 on
+	// the seed corpus, so the SR-10.4 trio pin is top-20 rather than
+	// top-10. Single-shot callers pass retrievalLimit==0, and the
+	// final `fused[:k]` cap below preserves E4's hybrid-k contract
+	// byte-identically.
 	paginated := retrievalLimit > 0
 	if paginated {
 		k = retrievalLimit

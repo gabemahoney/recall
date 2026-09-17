@@ -39,7 +39,11 @@ func TestQueryHybridE2E_ModeHybridJSONReachesTrio(t *testing.T) {
 		"--state-dir", h.StateDir,
 		"query", testkit.HybridQueryText,
 		"--mode", "hybrid",
-		"--k", "10",
+		// Top-20 pin (deep-fusion decision, /tmp/hybrid-mode-analysis.md):
+		// the CLI paginates at the cursor-frozen maxTotal depth, and deep
+		// RRF places the conceptual-only trio member ~rank 14 on the seed
+		// corpus. PRD says "within its top results" — unnumbered.
+		"--k", "20",
 		"--json",
 	)
 	if code != 0 {

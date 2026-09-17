@@ -147,33 +147,28 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// (SR-5.4 no-overlap/no-omission). Every page of a chain computes
 	// the same depth and therefore sees the same total order.
 	//
-	// Mode-split (orchestrator decision E5 escalation #1):
+	// Uniform depth = maxTotal + 1 for ALL modes (deep-fusion decision,
+	// /tmp/hybrid-mode-analysis.md, superseding the E5 escalation-#1
+	// cursor-frozen-k mode-split):
 	//
-	//   - Browse / lexical / semantic: retrievalLimit = maxTotal + 1.
-	//     These modes are head-stable — the ranking of the first N
-	//     results is independent of the retrieval limit for any N <=
-	//     limit (browse uses `ORDER BY timestamp DESC, id DESC LIMIT`;
-	//     lexical is BM25 with deterministic id-DESC tiebreak; semantic
-	//     KNN orders by distance). Deepening only extends the tail, so
-	//     pagination can slice at any depth up to maxTotal safely.
+	//   - Browse / lexical / semantic are head-stable — the ranking of
+	//     the first N results is independent of the retrieval limit for
+	//     any N <= limit (browse uses `ORDER BY timestamp DESC, id DESC
+	//     LIMIT`; lexical is BM25 with deterministic id-DESC tiebreak;
+	//     semantic KNN orders by distance). Deepening only extends the
+	//     tail, so pagination can slice at any depth up to maxTotal.
 	//
-	//   - Hybrid: retrievalLimit = the cursor-frozen k (norm.K).
-	//     RRF fused scores are leg-depth-sensitive — an item at
-	//     lexical rank 12 contributes nothing when the leg depth is 9
-	//     and does when it's 17. Widening hybrid to maxTotal+1 dilutes
-	//     the E4 PRD "conceptual-only + literal-token both in top
-	//     results" criterion (the conceptual-only trio member slips
-	//     from top-k to well below it under a 100-deep RRF), so
-	//     hybrid pins depth to the cursor-frozen k. Single-shot
-	//     hybrid stays byte-identical to E4 (queryHybrid retains its
-	//     final `fused[:k]` cap when retrievalLimit==0). Paginated
-	//     hybrid walks the fused pool (up to ~2k envelopes across the
-	//     union of the two legs) and exhausts with more:false before
-	//     max_total in practice — accepted semantics for E5.
+	//   - Hybrid RRF fused scores ARE leg-depth-sensitive, but maxTotal
+	//     is inside the cursor-frozen normalized query, so the fused
+	//     total order is identical on every page of a chain — SR-5.4
+	//     page-invariance holds by construction. Deep legs cost a known,
+	//     bounded quality dilution (the conceptual-only trio member
+	//     sits ~rank 14 instead of top-10 on the seed corpus; the
+	//     SR-10.4 trio pin is top-20 accordingly) and buy back a fully
+	//     paginable hybrid pool (~maxTotal envelopes instead of ~2k).
+	//     Single-shot hybrid is unchanged (queryHybrid retains its
+	//     final `fused[:k]` cap when retrievalLimit==0).
 	retrievalLimit := maxTotal + 1
-	if mode == coretype.RetrievalModeHybrid {
-		retrievalLimit = k
-	}
 	widened := append([]QueryOption(nil), opts...)
 	widened = append(widened, withRetrievalLimit(retrievalLimit))
 	// Arm the SR-5.3 decay stage from the normalized-query blob so
