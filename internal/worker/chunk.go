@@ -19,8 +19,8 @@ package worker
 // (every canonical item in that source+scope, chronologically ASC).
 // Boundary heuristics partition the uncovered suffix of that batch
 // into confident spans + unresolved boundaries; confident spans of
-// two or more items become chunks, unresolved boundaries invoke the
-// UnresolvedHandler (a no-op in E7 — E8 wires the tier-2 LLM).
+// two or more items become chunks, unresolved boundaries are resolved
+// by the tier-2 Resolver when one is wired (nil Resolver: E7 drop).
 //
 // # Why re-derive the batch each drain
 //
