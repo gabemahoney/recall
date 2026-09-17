@@ -1,0 +1,446 @@
+package store
+
+// Chunk write primitives (SR-1.3, SR-1.5, SR-1.4). This file owns the
+// transactional entry point the E7 tier-1 heuristic chunker uses to
+// commit a confident chunk span. Three writes happen inside ONE
+// transaction:
+//
+//   1. The chunks row (canonical derived record — SR-1.3).
+//   2. A search_fts row keyed at `rowid = -chunks.id`, `kind='chunk'`,
+//      `ref_id=chunks.id`, so the chunk text is FTS-searchable in the
+//      same index items live in (SR-1.5 same-transaction propagation).
+//   3. An embeddings vec0 row under EmbeddingKindChunk, stamped with
+//      the DB's active model ID (SR-1.4 model-ID discipline; a
+//      concurrent operator clearing the active ID out from under this
+//      writer surfaces ErrActiveModelUnset / ErrModelInactive and
+//      rolls the whole write back).
+//
+// Partial failure — a broken FTS insert, an embeddings insert against
+// an inactive model, an FK / trigger violation — rolls the whole
+// transaction back, so the store never carries a chunk row without its
+// FTS entry and its embedding, and never carries a chunk embedding
+// without its chunk row.
+//
+// One-source / one-scope enforcement lives HERE, not in callers:
+// WriteChunk selects the (source, scope) tuple for every constituent
+// item and refuses to write if any constituent disagrees. That
+// enforcement is a store-layer promise so a future non-chunker caller
+// (a bulk import, a repair tool) cannot construct a mixed-source or
+// mixed-scope chunk by accident.
+//
+// # Chunk FTS row encoding
+//
+// The 001 schema shares one search_fts table between items and chunks
+// with `kind` as the discriminator. Items use `rowid = items.id`;
+// chunks use `rowid = -chunks.id`. AUTOINCREMENT starts at 1 for both
+// tables so items land in the positive-rowid half and chunks in the
+// negative half without collision. `ref_id` stores the positive
+// chunks.id for hydration by future chunk-side retrievers. This file
+// is the single construction site for the negative-rowid encoding.
+//
+// # SR-9 isolation
+//
+// This file writes chunks and is completely orthogonal to the query
+// path. Nothing in this file reads pending_work, nothing here is
+// imported by internal/core query files, and the chunk KNN / chunk
+// FTS reads are NOT wired to any retrieval surface in E7 (deliberate
+// forward seam — E7 writes chunks; a later Epic consults them).
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// searchKindChunk is the value written to the FTS `kind` UNINDEXED
+// column for chunk-text rows. Mirror of searchKindItem in items.go.
+const searchKindChunk = "chunk"
+
+// ErrChunkSourceMismatch is returned by WriteChunk when the caller-
+// supplied Source disagrees with the source recorded on one or more
+// constituent items. The chunker only ever operates on a single
+// source+scope batch, so this being returned indicates a store or
+// caller bug rather than routine data — surface it typed so tests and
+// future callers can assert on it without string-matching.
+var ErrChunkSourceMismatch = errors.New("store: chunk constituents span multiple sources")
+
+// ErrChunkScopeMismatch is returned by WriteChunk when the caller-
+// supplied Scope disagrees with the scope recorded on one or more
+// constituent items. See ErrChunkSourceMismatch for rationale.
+var ErrChunkScopeMismatch = errors.New("store: chunk constituents span multiple scopes")
+
+// ErrChunkTooFewItems is returned by WriteChunk when the caller
+// supplied fewer than two constituent items. A one-item span is a
+// passthrough per SR-3.1 / SR-1.3 and must never become a chunk row —
+// the 003_chunks migration also enforces this via a BEFORE INSERT
+// trigger; this Go-side check makes the refusal grep-visible and
+// avoids ever reaching the failing INSERT.
+var ErrChunkTooFewItems = errors.New("store: chunk must reference at least two items")
+
+// ErrChunkUnknownItem is returned by WriteChunk when a constituent
+// item ID does not resolve to a row in the items table. Emitted with
+// the offending ID wrapped for context.
+var ErrChunkUnknownItem = errors.New("store: chunk references unknown item")
+
+// ChunkWrite is the input to WriteChunk. Every field is required
+// except ChunkText (which may be empty only when the caller has an
+// exotic use case — the tier-1 chunker always populates it). The
+// caller supplies the derived text and the embedding vector; the
+// store commits them atomically alongside the canonical chunk row.
+type ChunkWrite struct {
+	// Source and Scope are the shared partition of every constituent.
+	// WriteChunk verifies this against items(source, scope) before
+	// writing.
+	Source string
+	Scope  string
+
+	// ConstituentItemIDs is the ordered constituent list. Order is
+	// preserved verbatim in the JSON array persisted on chunks.
+	// The tier-1 chunker feeds items in source+scope time order.
+	ConstituentItemIDs []int64
+
+	// ChunkText is the derived aggregate — the tier-1 chunker joins
+	// constituent text with newlines. WriteChunk treats it as an
+	// opaque blob and writes it verbatim into chunks.chunk_text and
+	// the FTS row's `text` column.
+	ChunkText string
+
+	// TSStart / TSEnd bracket the constituent timestamp range. The
+	// caller supplies these to match the constituent items — WriteChunk
+	// does not recompute from the items table (that would be a second
+	// SELECT for a value the caller already has).
+	TSStart time.Time
+	TSEnd   time.Time
+
+	// ModelID is the embedding model that produced Vector. Must equal
+	// the DB's active embedding model ID (SR-1.4); a mismatch is
+	// converted into ErrModelInactive by the underlying embedding
+	// write path and the whole chunk write rolls back.
+	ModelID string
+
+	// Vector is the chunk-text embedding under EmbeddingKindChunk.
+	// Length must equal EmbeddingDim; a wrong-dimension vector is
+	// rejected before any tx is opened.
+	Vector []float32
+}
+
+// WriteChunk commits one chunk row + its FTS row + its vec0
+// embedding row inside a single transaction. On any error the
+// transaction rolls back and the store is untouched.
+//
+// The returned coretype.Chunk carries the assigned chunk ID plus the
+// echoed input fields, so callers can log or forward the resulting
+// canonical record without a re-read.
+//
+// See the file header for the invariants this function upholds
+// (one-source/one-scope, min-two-items, model-ID gate, negative-rowid
+// FTS encoding, SR-9 isolation).
+func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, error) {
+	// Fast-path validations — argument shape before opening a tx so a
+	// malformed call never touches the write lock.
+	if w.Source == "" {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: empty source")
+	}
+	if len(w.ConstituentItemIDs) < 2 {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: %w (got %d)",
+			ErrChunkTooFewItems, len(w.ConstituentItemIDs))
+	}
+	if w.ChunkText == "" {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: empty chunk text")
+	}
+	if w.ModelID == "" {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: empty model ID")
+	}
+	if len(w.Vector) != EmbeddingDim {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: vector has %d dims, want %d",
+			len(w.Vector), EmbeddingDim)
+	}
+	if w.TSEnd.Before(w.TSStart) {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: ts_end %s before ts_start %s",
+			w.TSEnd, w.TSStart)
+	}
+
+	// Serialize the constituent ID list as a JSON array. The chunks
+	// schema persists this as opaque text; the 003 trigger uses
+	// json_array_length on the exact bytes we write here.
+	constituentJSON, err := json.Marshal(w.ConstituentItemIDs)
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: marshal constituent ids: %w", err)
+	}
+
+	// Serialize the embedding vector once, up front — a malformed
+	// vector fails before the tx open.
+	blob, err := sqlitevec.SerializeFloat32(w.Vector)
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: serialize vector: %w", err)
+	}
+
+	// _txlock=immediate on the store DSN means BeginTx acquires the
+	// write lock up front — the model-ID and one-source/one-scope
+	// probes below share the write's serialization envelope, so a
+	// concurrent SetActiveModelID or item mutation cannot slip
+	// between guard and INSERT.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// One-source / one-scope enforcement (see file header). Pull every
+	// referenced item's (source, scope) and refuse if any disagree
+	// with the caller-supplied values. NULL scope on the items row is
+	// treated as "" so an unscoped item matches an empty w.Scope
+	// exactly.
+	if err := verifyChunkConstituents(ctx, tx, w); err != nil {
+		return coretype.Chunk{}, err
+	}
+
+	// Model-ID gate (mirrors WriteEmbedding). Read the active model ID
+	// inside this transaction so it cannot be raced.
+	var activeNS sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`SELECT value FROM service_metadata WHERE key = ?`, activeModelKey,
+	).Scan(&activeNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return coretype.Chunk{}, ErrActiveModelUnset
+		}
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: read active model: %w", err)
+	}
+	if !activeNS.Valid || activeNS.String == "" {
+		return coretype.Chunk{}, ErrActiveModelUnset
+	}
+	if activeNS.String != w.ModelID {
+		return coretype.Chunk{}, ErrModelInactive
+	}
+
+	// 1) canonical chunks row.
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO chunks (constituent_item_ids, source, scope, chunk_text, ts_start, ts_end)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		string(constituentJSON), w.Source, nullString(w.Scope),
+		w.ChunkText, w.TSStart.Unix(), w.TSEnd.Unix(),
+	)
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: insert chunk row: %w", err)
+	}
+	chunkID, err := res.LastInsertId()
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: last insert id: %w", err)
+	}
+
+	// 2) FTS row — rowid = -chunkID so it never collides with an item
+	// row that happens to share a positive id. See file header.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO search_fts (rowid, text, kind, ref_id)
+		VALUES (?, ?, ?, ?)`,
+		-chunkID, w.ChunkText, searchKindChunk, chunkID,
+	); err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: insert FTS: %w", err)
+	}
+
+	// 3) Embedding row — DELETE-then-INSERT to mirror WriteEmbedding's
+	// replace-not-duplicate contract (vec0 partition-key columns are
+	// immutable in UPDATE, so DELETE+INSERT is the only correct way to
+	// handle a same-key rewrite). A fresh chunk never has a prior row,
+	// but honouring the contract keeps the chunk write behave-identically
+	// to the item write on repeat.
+	rowKey := embeddingRowKey(EmbeddingKindChunk, chunkID)
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM embeddings WHERE row_key = ?`, rowKey,
+	); err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: delete prior embedding: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO embeddings(row_key, source, scope, kind, model_id, embedding)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		rowKey, w.Source, w.Scope, string(EmbeddingKindChunk), w.ModelID, blob,
+	); err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: insert embedding: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: commit: %w", err)
+	}
+
+	// Copy inputs into the returned canonical record. TSStart/TSEnd
+	// are UTC-normalised to match the store's read-time convention
+	// (see scanItem in items.go).
+	return coretype.Chunk{
+		ID:                 chunkID,
+		Source:             w.Source,
+		Scope:              w.Scope,
+		ConstituentItemIDs: append([]int64(nil), w.ConstituentItemIDs...),
+		ChunkText:          w.ChunkText,
+		TSStart:            w.TSStart.UTC(),
+		TSEnd:              w.TSEnd.UTC(),
+	}, nil
+}
+
+// ListItemsChronological returns every item in the given source+scope
+// ordered by (timestamp ASC, id ASC) so the chunker walks arrivals
+// oldest-first. Unlike ListItems (browse — newest-first), the
+// chronological order is the natural traversal for boundary heuristics
+// working on adjacent pairs.
+//
+// scope is matched exactly; passing "" selects items whose scope IS
+// NULL (which is how items.go writes an empty scope). This mirrors
+// LookupItemByExternalID's convention.
+//
+// Annotations are not populated — the chunker only needs the item's
+// core fields (id, timestamp, author, metadata_json).
+func (s *Store) ListItemsChronological(ctx context.Context, source, scope string) ([]coretype.Item, error) {
+	if source == "" {
+		return nil, fmt.Errorf("store.ListItemsChronological: empty source")
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if scope == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+			FROM items
+			WHERE source = ? AND scope IS NULL
+			ORDER BY timestamp ASC, id ASC`, source)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+			FROM items
+			WHERE source = ? AND scope = ?
+			ORDER BY timestamp ASC, id ASC`, source, scope)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store.ListItemsChronological: query: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]coretype.Item, 0)
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store.ListItemsChronological: scan: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListItemsChronological: rows: %w", err)
+	}
+	return items, nil
+}
+
+// ChunkCoveredItemIDs returns the union of constituent_item_ids across
+// every existing chunk row in the given source+scope. The chunker uses
+// this to skip items already grouped by a prior chunker run so
+// re-drains are idempotent: an item that is already covered is never
+// re-chunked. Empty result on no chunks is a normal outcome.
+//
+// The constituent list is stored as a JSON array on chunks; parsing
+// it Go-side rather than via a json_each subquery keeps the store's
+// dependency on SQLite JSON1 confined to the 003 trigger.
+func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (map[int64]struct{}, error) {
+	if source == "" {
+		return nil, fmt.Errorf("store.ChunkCoveredItemIDs: empty source")
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if scope == "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT constituent_item_ids FROM chunks WHERE source = ? AND scope IS NULL`,
+			source)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT constituent_item_ids FROM chunks WHERE source = ? AND scope = ?`,
+			source, scope)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store.ChunkCoveredItemIDs: query: %w", err)
+	}
+	defer rows.Close()
+
+	covered := make(map[int64]struct{})
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, fmt.Errorf("store.ChunkCoveredItemIDs: scan: %w", err)
+		}
+		var ids []int64
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return nil, fmt.Errorf("store.ChunkCoveredItemIDs: malformed constituent_item_ids: %w", err)
+		}
+		for _, id := range ids {
+			covered[id] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ChunkCoveredItemIDs: rows: %w", err)
+	}
+	return covered, nil
+}
+
+// verifyChunkConstituents runs the one-source / one-scope + existence
+// check for a chunk's constituent item set inside the caller's
+// transaction. Returns typed errors (ErrChunkUnknownItem,
+// ErrChunkSourceMismatch, ErrChunkScopeMismatch) so the write path
+// can surface the specific violation.
+//
+// The verification is a single SELECT with an IN-list rather than N
+// point lookups — a chunker span is typically tens of items and the
+// IN-list keeps the tx's read-lock time small.
+func verifyChunkConstituents(ctx context.Context, tx *sql.Tx, w ChunkWrite) error {
+	ph := make([]string, len(w.ConstituentItemIDs))
+	args := make([]any, len(w.ConstituentItemIDs))
+	for i, id := range w.ConstituentItemIDs {
+		ph[i] = "?"
+		args[i] = id
+	}
+	q := `SELECT id, source, scope FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("store.WriteChunk: verify constituents: %w", err)
+	}
+	defer rows.Close()
+
+	seen := make(map[int64]struct{}, len(w.ConstituentItemIDs))
+	for rows.Next() {
+		var (
+			id     int64
+			src    string
+			scopeN sql.NullString
+		)
+		if err := rows.Scan(&id, &src, &scopeN); err != nil {
+			return fmt.Errorf("store.WriteChunk: verify constituents scan: %w", err)
+		}
+		if src != w.Source {
+			return fmt.Errorf("store.WriteChunk: item %d source=%q, chunk source=%q: %w",
+				id, src, w.Source, ErrChunkSourceMismatch)
+		}
+		itemScope := ""
+		if scopeN.Valid {
+			itemScope = scopeN.String
+		}
+		if itemScope != w.Scope {
+			return fmt.Errorf("store.WriteChunk: item %d scope=%q, chunk scope=%q: %w",
+				id, itemScope, w.Scope, ErrChunkScopeMismatch)
+		}
+		seen[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store.WriteChunk: verify constituents rows: %w", err)
+	}
+	for _, id := range w.ConstituentItemIDs {
+		if _, ok := seen[id]; !ok {
+			return fmt.Errorf("store.WriteChunk: item %d: %w", id, ErrChunkUnknownItem)
+		}
+	}
+	return nil
+}

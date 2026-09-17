@@ -77,6 +77,38 @@ type Annotation struct {
 	AttachedAt time.Time
 }
 
+// Chunk is a derived, ordered grouping of Items produced by the E7
+// heuristic chunker. It maps 1:1 to a row in the `chunks` table
+// (SR-1.3). A Chunk always references two or more items in the same
+// source and same scope — single-item spans are stored as items only,
+// not as chunk rows.
+type Chunk struct {
+	// ID is the stable internal identifier assigned at insert.
+	ID int64
+
+	// Source and Scope are the source+scope shared by every constituent
+	// item. The store rejects a Chunk whose constituent items disagree
+	// on either field.
+	Source Source
+	Scope  string
+
+	// ConstituentItemIDs is the ordered list of items that make up
+	// this chunk. Order matches the chunker's input traversal order
+	// (source+scope batch, oldest first).
+	ConstituentItemIDs []int64
+
+	// ChunkText is the derived aggregate text — for the tier-1
+	// heuristic chunker this is the constituent items' text joined
+	// with newlines. Later tiers may reshape it (e.g. summarised),
+	// but the store layer treats it as an opaque blob.
+	ChunkText string
+
+	// TSStart / TSEnd bracket the constituent timestamp range —
+	// earliest and latest item timestamp respectively.
+	TSStart time.Time
+	TSEnd   time.Time
+}
+
 // PendingKind enumerates the background-work kinds that can be enqueued.
 // The concrete workers land in later Epics; E1 only stores the entries.
 type PendingKind string
