@@ -1,0 +1,52 @@
+# Slack app manifest for the recall ingest source.
+#
+# This is the ONE, dedicated Slack app the recall service uses. It is
+# intentionally minimal and read-only: recall observes public channel
+# and private group history via Socket Mode and writes nothing back to
+# Slack. There is no interactivity block, no user-token scopes, no DM
+# or MPDM scopes — DM / group-DM content must be unreachable by
+# construction, not merely filtered downstream.
+#
+# Scope justification (all read-only):
+#   - channels:history, groups:history — the message stream E13 tails.
+#   - channels:read, groups:read       — conversations.info channel-name
+#                                        resolution; the defined source
+#                                        of the channel-name metadata
+#                                        E13 attaches to each item.
+#   - users:read                       — author display-name resolution.
+#
+# App-level token scope (NOT expressible in the manifest schema):
+#   - connections:write — the Socket Mode transport scope E13 consumes.
+#     Slack's manifest format has no field for app-level token scopes;
+#     the operator creates an app-level token carrying connections:write
+#     out-of-band after the app is created from this manifest. Adding an
+#     unknown key here would break "admin can create the app from the
+#     file without edits", so the scope is documented, not encoded.
+#
+# The full installation runbook (create-from-manifest, app-token
+# creation with connections:write, workspace install) is E16 scope.
+# This file is only the shape.
+display_information:
+  name: recall
+  description: Read-only Slack ingest source for the recall semantic-search service.
+  background_color: "#1f2937"
+features:
+  bot_user:
+    display_name: recall
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - channels:history
+      - groups:history
+      - channels:read
+      - groups:read
+      - users:read
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
