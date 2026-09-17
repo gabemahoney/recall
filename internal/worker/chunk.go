@@ -33,13 +33,20 @@ package worker
 // filter (items already grouped by a prior chunker run are skipped
 // so no duplicate chunk row appears).
 //
-// # Tier-2 seam
+// # Tier-2 seam (E8)
 //
-// UnresolvedHandler receives adjacent-pair positions the heuristics
-// could not confidently resolve. Its E7 implementation is a no-op
-// (NoopUnresolvedHandler): unresolved spans PRODUCE NO CHUNK ROW
-// and their items remain singletons (SR-1.3). E8's tier-2 LLM
-// implements the interface; this Epic ships the seam only.
+// Resolver receives every unresolved boundary of ONE chunker job in
+// a single batched call and returns a per-boundary split/no-split
+// verdict. A no-split verdict MERGES the two spans partitionSpans
+// left on either side of the boundary; a split keeps them apart.
+// The Resolver interface lives in boundary.go; a nil Resolver on
+// ChunkOptions preserves the exact E7 behaviour (unresolved
+// boundaries drop; items on either side stay singletons per SR-1.3)
+// so the pure-tier-1 wiring is untouched.
+//
+// The old fire-and-forget UnresolvedHandler seam (E7) has been
+// superseded — a decision-returning Resolver replaces it. See the
+// t3.o7w.fq.kn ticket's stale-check amendments.
 //
 // # Threshold constants
 //
@@ -106,41 +113,28 @@ const ChunkBorderlineGapThreshold = 10 * time.Minute
 // finally posts) counts as a topic shift. PM-locked.
 const ChunkAuthorMonologueRunLen = 4
 
-// UnresolvedBoundary is the input to an UnresolvedHandler. It
+// UnresolvedBoundary is the input to a tier-2 Resolver call. It
 // identifies the adjacent pair of items the tier-1 heuristics could
-// not confidently resolve — the caller (chunker) has already declined
-// to chunk across this boundary, and the handler decides whether the
-// pair should be revisited by a higher tier.
+// not confidently resolve — the caller (chunker) has partitioned the
+// batch around this pair and is asking the Resolver whether the two
+// sides belong to the same span (no-split, merge) or different spans
+// (split, keep apart).
 //
-// The pair items are supplied by value (not by ID) so an E8
-// implementation can reason about the boundary without a second DB
+// The pair items are supplied by value (not by ID) so an E8 Resolver
+// implementation can render prompt context without a second DB
 // round-trip; the chunker already had them loaded.
+//
+// The Resolver interface itself lives in boundary.go so the tier-1
+// walk in this file need not import the llm package (SR-9 keeps
+// internal/core off llm; the chunker's boundary walk stays free of
+// LLM-shaped types too — Resolver is defined in worker/ but its
+// LLM-backed implementation is the sole llm importer).
 type UnresolvedBoundary struct {
 	// Left is the earlier item in the pair (position i in the
 	// chronological batch); Right is the later item (position i+1).
 	Left  coretype.Item
 	Right coretype.Item
 }
-
-// UnresolvedHandler is the tier-2 escalation seam (SR-3.1). E7 wires
-// a no-op implementation (NoopUnresolvedHandler); E8 will supply an
-// LLM-backed one. The interface is deliberately narrow — one method
-// per unresolved boundary, sync, no return — so a slow / failing
-// tier-2 cannot back-pressure the tier-1 drain (SR-9 spirit: the
-// chunker is a background worker, not a query dependency).
-//
-// Implementations MUST return promptly. Long work belongs on a
-// separate queue kind the tier-2 owns.
-type UnresolvedHandler interface {
-	HandleUnresolved(ctx context.Context, b UnresolvedBoundary)
-}
-
-// NoopUnresolvedHandler is the E7 default. Every unresolved boundary
-// is dropped on the floor; the items stay singletons per SR-1.3.
-type NoopUnresolvedHandler struct{}
-
-// HandleUnresolved is a no-op.
-func (NoopUnresolvedHandler) HandleUnresolved(ctx context.Context, b UnresolvedBoundary) {}
 
 // BoundaryDecision is the per-pair verdict the tier-1 heuristics
 // return. The chunker walks the batch and accumulates a running
@@ -206,8 +200,9 @@ const (
 // dialogue-shaped, signal 3 abstained because there is no Slack
 // marker. The chunker declines to chunk across an Unresolved
 // boundary (items on either side stay singletons) and escalates the
-// pair to the UnresolvedHandler for a possible tier-2 decision. E8
-// implements the handler; E7 ships a no-op (NoopUnresolvedHandler).
+// pair to a tier-2 Resolver if one is wired. When no Resolver is
+// wired (nil Resolver, exact E7 semantics) the boundary drops
+// silently and the items on either side remain singletons.
 //
 // runLen is the length of the same-author run ENDING at left
 // (inclusive). The caller tracks it so signal 2 (and the borderline
@@ -277,19 +272,30 @@ type span struct {
 }
 
 // partitionSpans walks the batch left-to-right and returns
-// (confident spans, unresolved boundaries). A confident span with
-// fewer than two items is dropped by the caller — the chunker never
-// writes a chunk row for a singleton (SR-3.1 acceptance criterion).
+// (confident spans, unresolved boundaries, boundaryAfterSpanIdx).
+// A confident span with fewer than two items is dropped by the
+// caller — the chunker never writes a chunk row for a singleton
+// (SR-3.1 acceptance criterion).
+//
+// boundaryAfterSpanIdx parallels the unresolved slice: entry k is
+// the index i such that unresolved[k] sits between spans[i] and
+// spans[i+1] in the returned span sequence. The tier-2 wiring in
+// processRow uses this to fold "no-split" verdicts by merging the
+// adjacent span pairs — without the index, "which spans does this
+// boundary separate?" would require a second walk to reconstruct.
+// A ConfidentBoundary is NEVER exposed via this array; the tier-2
+// resolver only ever ratifies the tier-1 borderline pattern.
 //
 // The batch MUST already be filtered to uncovered items and MUST be
 // in chronological (timestamp ASC, id ASC) order. The caller owns
 // that shape.
-func partitionSpans(batch []coretype.Item) ([]span, []UnresolvedBoundary) {
+func partitionSpans(batch []coretype.Item) ([]span, []UnresolvedBoundary, []int) {
 	if len(batch) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var spans []span
 	var unresolved []UnresolvedBoundary
+	var boundaryAfterSpanIdx []int
 	current := span{items: []coretype.Item{batch[0]}}
 	runLen := 1
 	for i := 1; i < len(batch); i++ {
@@ -307,6 +313,11 @@ func partitionSpans(batch []coretype.Item) ([]span, []UnresolvedBoundary) {
 			current = span{items: []coretype.Item{right}}
 			runLen = 1
 		case Unresolved:
+			// The boundary sits between the span we are about to
+			// flush (index len(spans) BEFORE the append) and the one
+			// we are opening. Capture the pre-append index so the
+			// mapping stays stable even if spans grows further.
+			boundaryAfterSpanIdx = append(boundaryAfterSpanIdx, len(spans))
 			spans = append(spans, current)
 			unresolved = append(unresolved, UnresolvedBoundary{Left: left, Right: right})
 			current = span{items: []coretype.Item{right}}
@@ -314,7 +325,7 @@ func partitionSpans(batch []coretype.Item) ([]span, []UnresolvedBoundary) {
 		}
 	}
 	spans = append(spans, current)
-	return spans, unresolved
+	return spans, unresolved, boundaryAfterSpanIdx
 }
 
 // ChunkOptions configures NewChunkWorker. Store and Embedder are
@@ -324,9 +335,14 @@ type ChunkOptions struct {
 	Store    *store.Store
 	Embedder core.Embedder
 
-	// Handler is the tier-2 escalation seam. Nil defaults to
-	// NoopUnresolvedHandler (E7 behaviour: drop).
-	Handler UnresolvedHandler
+	// Resolver is the tier-2 escalation seam (E8). Nil preserves the
+	// exact E7 behaviour: unresolved boundaries drop, items on
+	// either side remain singletons. Non-nil: after tier-1
+	// partitions the batch, ONE Resolver call routes every
+	// unresolved boundary through tier-2 and the returned verdicts
+	// merge or keep-apart the adjacent spans before chunk rows are
+	// written.
+	Resolver Resolver
 
 	PoolSize     int
 	BaseBackoff  time.Duration
@@ -340,9 +356,9 @@ type ChunkOptions struct {
 // intentionally identical to Worker (embed) — see the embed.go
 // package doc for the shared crash-safety and concurrency contract.
 type ChunkWorker struct {
-	store   *store.Store
-	emb     core.Embedder
-	handler UnresolvedHandler
+	store    *store.Store
+	emb      core.Embedder
+	resolver Resolver // may be nil — see ChunkOptions.Resolver
 
 	poolSize     int
 	baseBackoff  time.Duration
@@ -365,7 +381,9 @@ type ChunkWorker struct {
 }
 
 // NewChunkWorker constructs a chunker Worker. Store and Embedder are
-// required; a nil Handler defaults to NoopUnresolvedHandler.
+// required; Resolver is optional — a nil Resolver keeps the exact E7
+// drop-the-boundary semantics so operators can run the chunker
+// against a stack without an LLM sidecar in front of it.
 func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 	if opts.Store == nil {
 		return nil, errors.New("worker.NewChunkWorker: Store is required")
@@ -373,14 +391,10 @@ func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 	if opts.Embedder == nil {
 		return nil, errors.New("worker.NewChunkWorker: Embedder is required")
 	}
-	h := opts.Handler
-	if h == nil {
-		h = NoopUnresolvedHandler{}
-	}
 	w := &ChunkWorker{
 		store:        opts.Store,
 		emb:          opts.Embedder,
-		handler:      h,
+		resolver:     opts.Resolver, // nil is a first-class value here
 		poolSize:     opts.PoolSize,
 		baseBackoff:  opts.BaseBackoff,
 		maxBackoff:   opts.MaxBackoff,
@@ -635,19 +649,40 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) erro
 		return nil
 	}
 
-	spans, unresolved := partitionSpans(uncovered)
+	spans, unresolved, boundaryAfterSpanIdx := partitionSpans(uncovered)
 
-	// Route unresolved boundaries to the tier-2 seam. In E7 this is
-	// a no-op; the items on either side of the boundary remain
-	// singletons (no chunk row) which matches SR-1.3.
-	for _, b := range unresolved {
-		w.handler.HandleUnresolved(ctx, b)
+	// Tier-2 escalation (E8). With a Resolver wired, batch every
+	// unresolved boundary of this job into ONE Resolver call and
+	// fold "no-split" verdicts by merging the adjacent spans. With
+	// no Resolver (E7 semantics), unresolved boundaries drop
+	// silently and the items on either side remain singletons.
+	//
+	// Errors from the Resolver propagate untouched so processOne
+	// routes the row to RetryPending — queue-level retry is
+	// deliberately the only retry surface (tier-2 must not spin
+	// against a wedged LLM sidecar; SR-9 keeps the drain honest).
+	if w.resolver != nil && len(unresolved) > 0 {
+		verdicts, err := w.resolver.Resolve(ctx, unresolved)
+		if err != nil {
+			return err
+		}
+		if len(verdicts) != len(unresolved) {
+			// Belt-and-braces: the Resolver contract requires a
+			// verdict per boundary, but a mis-behaving implementation
+			// must not silently produce a wrong merge. Treat this as
+			// a retryable error — the row goes back on the queue and
+			// a re-drain re-derives the batch.
+			return fmt.Errorf(
+				"worker.ChunkWorker.processRow: resolver returned %d verdicts, want %d",
+				len(verdicts), len(unresolved))
+		}
+		spans = applyBoundaryVerdicts(spans, verdicts, boundaryAfterSpanIdx)
 	}
 
-	// Write chunks for confident spans of two or more items. A
-	// single-item span is never a chunk row — the acceptance
-	// criterion, the 003 trigger, and the Go-side ErrChunkTooFewItems
-	// all agree on that.
+	// Write chunks for spans of two or more items. A single-item
+	// span is never a chunk row — the acceptance criterion, the 003
+	// trigger, and the Go-side ErrChunkTooFewItems all agree on
+	// that.
 	for _, sp := range spans {
 		if len(sp.items) < 2 {
 			continue
@@ -657,6 +692,65 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) erro
 		}
 	}
 	return nil
+}
+
+// applyBoundaryVerdicts folds a Resolver's per-boundary verdicts back
+// into the span sequence tier-1 produced. Merge semantics:
+//
+//   - verdicts[k].Split == true keeps spans[boundaryAfterSpanIdx[k]]
+//     and spans[boundaryAfterSpanIdx[k]+1] apart (tier-2 confirmed
+//     the boundary; it becomes a confident boundary retroactively).
+//   - verdicts[k].Split == false MERGES those two spans into one —
+//     tier-2 said "no topic shift; treat this as one conversation".
+//     Merged item lists are concatenated in walk order which is
+//     already chronological because partitionSpans walked the batch
+//     in timestamp ASC / id ASC.
+//
+// Consecutive no-split verdicts on adjacent boundaries cascade
+// (spans i, i+1, i+2 all collapse into one) because the walk builds
+// a running accumulator: when the boundary immediately after the
+// currently-open span says merge, the next span is appended into the
+// accumulator without flushing. That preserves chronological order
+// (the accumulator only ever absorbs the next span, never rewinds).
+//
+// The union operation is O(len(spans)) with a single pass; no
+// union-find needed because merges are strictly between neighbours
+// in walk order.
+func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAfterSpanIdx []int) []span {
+	if len(spans) == 0 {
+		return spans
+	}
+	// mergeAfter[i] == true means "do not close the span after spans[i];
+	// fold spans[i+1] into it". Populated from the parallel verdict/
+	// boundary-index arrays so the walk below is a straight-line
+	// merge.
+	mergeAfter := make([]bool, len(spans))
+	for k, v := range verdicts {
+		if k >= len(boundaryAfterSpanIdx) {
+			// Length mismatch is caught before we get here, but the
+			// bounds check keeps this helper safe for future callers.
+			break
+		}
+		if !v.Split {
+			mergeAfter[boundaryAfterSpanIdx[k]] = true
+		}
+	}
+	out := make([]span, 0, len(spans))
+	current := span{items: append([]coretype.Item(nil), spans[0].items...)}
+	for i := 0; i < len(spans)-1; i++ {
+		next := spans[i+1]
+		if mergeAfter[i] {
+			// Absorb next into current. The next span's leading item
+			// is Right of the boundary being dissolved; chronological
+			// order is preserved because partitionSpans walked ASC.
+			current.items = append(current.items, next.items...)
+			continue
+		}
+		out = append(out, current)
+		current = span{items: append([]coretype.Item(nil), next.items...)}
+	}
+	out = append(out, current)
+	return out
 }
 
 // writeChunkSpan builds the derived chunk text, embeds it, and

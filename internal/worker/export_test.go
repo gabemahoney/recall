@@ -23,7 +23,7 @@ func DecideBoundaryForTest(left, right coretype.Item, runLen int) BoundaryDecisi
 // are preserved verbatim — element i of the outer slice is the ordered
 // item list of span i.
 func PartitionSpansForTest(batch []coretype.Item) ([][]coretype.Item, []UnresolvedBoundary) {
-	spans, unresolved := partitionSpans(batch)
+	spans, unresolved, _ := partitionSpans(batch)
 	out := make([][]coretype.Item, len(spans))
 	for i, sp := range spans {
 		items := make([]coretype.Item, len(sp.items))

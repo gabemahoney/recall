@@ -56,6 +56,10 @@ var forbiddenImportsCore = []struct {
 		Path:   "github.com/gabemahoney/recall/internal/embed/fake",
 		Reason: "SR-6/SR-9: the deterministic fake embedder is a test-only backend and must not leak into production sources",
 	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/llm",
+		Reason: "SR-9: queries must be independent of the LLM sidecar; tier-2 boundary resolution and summarisation live on the async chunker/summariser paths, never on the query path.",
+	},
 }
 
 // TestCore_ImportGraphExcludesWorkerAndIngest inspects the production

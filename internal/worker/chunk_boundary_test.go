@@ -314,22 +314,35 @@ func TestPartitionSpans_TableDriven(t *testing.T) {
 	}
 }
 
-// TestPartitionSpans_UnresolvedReachesRecordingHandler proves the seam
+// TestPartitionSpans_UnresolvedReachesRecordingResolver proves the seam
 // contract at the primitive layer: an unresolved boundary is not just
-// absent from chunk output — it PROPAGATES through the handler when a
-// caller invokes it in the same shape processRow does (once per
-// unresolved boundary, with Left+Right supplied).
-func TestPartitionSpans_UnresolvedReachesRecordingHandler(t *testing.T) {
+// absent from chunk output — it PROPAGATES through the Resolver seam
+// when a caller invokes it in the same shape processRow does (batched,
+// with Left+Right supplied). The RecordingResolver captures every
+// forwarded boundary and returns a per-boundary verdict slice.
+func TestPartitionSpans_UnresolvedReachesRecordingResolver(t *testing.T) {
 	batch := testkit.BuildChunkSequence([]testkit.ChunkMsgSpec{
 		{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
 		{ID: 2, Author: testkit.ChunkAuthorBeta, Text: testkit.ChunkTextB, OffsetFromBase: worker.ChunkBorderlineGapThreshold + 3*time.Minute},
 	})
 	_, unresolved := worker.PartitionSpansForTest(batch)
+	if len(unresolved) != 1 {
+		t.Fatalf("unresolved = %d, want 1", len(unresolved))
+	}
 
-	var rec testkit.RecordingUnresolvedHandler
+	var rec testkit.RecordingResolver
 	ctx := context.Background()
-	for _, b := range unresolved {
-		rec.HandleUnresolved(ctx, b)
+	verdicts, err := rec.Resolve(ctx, unresolved)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if len(verdicts) != len(unresolved) {
+		t.Fatalf("verdicts = %d, want %d", len(verdicts), len(unresolved))
+	}
+	// Default Reply is all-split (E7-equivalent) so the sole verdict
+	// must carry Split=true.
+	if !verdicts[0].Split {
+		t.Fatalf("verdict[0].Split = false, want true (RecordingResolver default Reply)")
 	}
 	got := rec.Boundaries()
 	if len(got) != 1 {

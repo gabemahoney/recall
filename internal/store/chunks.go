@@ -266,6 +266,25 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, e
 		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: insert embedding: %w", err)
 	}
 
+	// 4) Summary enqueue — inside the SAME transaction so a chunk row
+	// and its follow-up work item share one atomic step (E8; see
+	// coretype.PendingSummary). Covers both initial creation and the
+	// WriteChunk replace/rebuild path because every successful commit
+	// of this function reaches here. Payload carries the assigned
+	// chunk ID as JSON so the summariser worker resolves the target
+	// directly at drain time (no external_id round-trip needed —
+	// unlike pending_chunk, the summary job is chunk-native).
+	summaryPayload, err := json.Marshal(map[string]int64{"chunk_id": chunkID})
+	if err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: marshal summary payload: %w", err)
+	}
+	if err := enqueuePendingTx(ctx, tx, PendingWork{
+		Kind:        coretype.PendingSummary,
+		PayloadJSON: string(summaryPayload),
+	}); err != nil {
+		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: enqueue summary: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: commit: %w", err)
 	}

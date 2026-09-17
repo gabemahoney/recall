@@ -216,34 +216,71 @@ func BuildChunkSequence(specs []ChunkMsgSpec) []coretype.Item {
 }
 
 // -----------------------------------------------------------------------
-// Recording unresolved-boundary handler.
+// Recording tier-2 boundary Resolver (E8).
 //
-// The heuristic tests assert that unresolved decisions PROPAGATE to the
+// The chunker-side tests assert that unresolved decisions REACH the
 // tier-2 seam (t3.o7w.23.x2.9m acceptance: "unresolved spans carry the
-// tier-2-deferred marker and are asserted PRESENT on the handler's
-// inputs — not merely absent from chunk output"). The worker
-// behavioral tests use the same recorder to prove no unresolved
-// boundary is invented when the input has none.
+// tier-2-deferred marker and are asserted PRESENT on the seam's
+// inputs — not merely absent from chunk output"). Under E8 the seam
+// is a decision-returning Resolver, not a fire-and-forget handler; the
+// recorder captures inputs and returns a caller-supplied verdict slice
+// so the same recorder can drive both the "was the seam invoked?"
+// assertion and the "does merging land the expected chunk shape?"
+// assertion in one type. The Reply field's semantics:
+//
+//   - nil (zero value) → return all-split verdicts, exactly matching
+//     the E7 drop-the-boundary semantics so pre-existing tests that
+//     merely assert seam invocation see the same chunk output they
+//     saw before wiring E8.
+//   - non-nil          → return Reply verbatim, so a test can pin the
+//     verdict per boundary and assert on the resulting merges.
+//
+// A Resolve invocation with more boundaries than Reply entries is a
+// programmer error the recorder returns as an explicit error so a
+// misaligned test fails loudly rather than silently truncating.
 // -----------------------------------------------------------------------
 
-// RecordingUnresolvedHandler captures every UnresolvedBoundary the
-// chunker forwards, in call order. Safe for concurrent use — the
-// chunker's pool may fire multiple boundaries in parallel across
-// distinct rows. Zero value is ready to use.
-type RecordingUnresolvedHandler struct {
+// RecordingResolver captures every UnresolvedBoundary the chunker
+// forwards, in call order, and returns a caller-configured verdict
+// slice. Safe for concurrent use — the chunker's pool may fire
+// multiple resolver calls in parallel across distinct rows. Zero
+// value is ready to use.
+type RecordingResolver struct {
 	mu         sync.Mutex
 	boundaries []worker.UnresolvedBoundary
+
+	// Reply, if set, is returned verbatim on every Resolve call. It
+	// must be at least as long as the boundary slice passed in.
+	// Nil means "return all-split" (E7-equivalent no-merge behaviour).
+	Reply []worker.BoundaryVerdict
 }
 
-// HandleUnresolved records b for later inspection.
-func (r *RecordingUnresolvedHandler) HandleUnresolved(_ context.Context, b worker.UnresolvedBoundary) {
+// Resolve records every input boundary and returns the configured
+// verdicts. See RecordingResolver's doc for Reply semantics.
+func (r *RecordingResolver) Resolve(_ context.Context, bs []worker.UnresolvedBoundary) ([]worker.BoundaryVerdict, error) {
 	r.mu.Lock()
-	r.boundaries = append(r.boundaries, b)
+	r.boundaries = append(r.boundaries, bs...)
+	reply := r.Reply
 	r.mu.Unlock()
+
+	if reply == nil {
+		out := make([]worker.BoundaryVerdict, len(bs))
+		for i := range out {
+			out[i] = worker.BoundaryVerdict{Split: true}
+		}
+		return out, nil
+	}
+	if len(reply) < len(bs) {
+		return nil, fmt.Errorf("testkit.RecordingResolver: Reply has %d entries, need >= %d",
+			len(reply), len(bs))
+	}
+	out := make([]worker.BoundaryVerdict, len(bs))
+	copy(out, reply[:len(bs)])
+	return out, nil
 }
 
 // Boundaries returns a copy of the captured boundary list in call order.
-func (r *RecordingUnresolvedHandler) Boundaries() []worker.UnresolvedBoundary {
+func (r *RecordingResolver) Boundaries() []worker.UnresolvedBoundary {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]worker.UnresolvedBoundary, len(r.boundaries))
@@ -251,14 +288,14 @@ func (r *RecordingUnresolvedHandler) Boundaries() []worker.UnresolvedBoundary {
 	return out
 }
 
-// Reset clears the recorded boundaries so a single handler can be
+// Reset clears the recorded boundaries so a single recorder can be
 // reused across sub-cases in a table-driven test without allocating a
 // fresh instance per row.
-func (r *RecordingUnresolvedHandler) Reset() {
+func (r *RecordingResolver) Reset() {
 	r.mu.Lock()
 	r.boundaries = r.boundaries[:0]
 	r.mu.Unlock()
 }
 
-// Compile-time proof RecordingUnresolvedHandler satisfies the seam.
-var _ worker.UnresolvedHandler = (*RecordingUnresolvedHandler)(nil)
+// Compile-time proof RecordingResolver satisfies the seam.
+var _ worker.Resolver = (*RecordingResolver)(nil)
