@@ -387,6 +387,108 @@ func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (
 	return covered, nil
 }
 
+// ChunksForItems maps each of the given item IDs to its containing
+// chunk row (if any). The returned map is keyed by item ID; items that
+// do not belong to any chunk are absent from the map (never `nil`
+// entries — probe with `_, ok := m[id]`).
+//
+// # Why this shape
+//
+// The E7 envelope-construction stage (internal/core/chunkify.go) needs
+// exactly one thing at query time: "for each ranked hit, does it belong
+// to a chunk, and if so which one?" — a per-item pointer, called ONCE
+// per query, over the K ranked hits. Batching keeps the SQL round-trips
+// at one and folds the constituent-membership decode into the same read.
+// Point-lookups only, no new FTS5 or vec0 scans, matching the SR-9-
+// compatible retrieval discipline (chunks are consulted only after
+// ranking; they never widen the candidate set).
+//
+// # constituent_item_ids is a JSON array
+//
+// The 001 schema stores constituent_item_ids as an opaque JSON array of
+// integer item IDs (SR-1.3). SQLite json1 exposes json_each so a chunk
+// whose array contains any of the target IDs can be matched with a
+// correlated subquery. The query builds one placeholder per target ID
+// and pushes the entire IN-list to SQLite; the deduping-by-chunk-id
+// happens on the SQL side via `chunks.id IN (SELECT DISTINCT c.id ...)`.
+// Decoding is done Go-side (json.Unmarshal per chunk row) because the
+// constituent list is what maps every chunk row back to its full item
+// set, including item IDs that were NOT in the target set. That full
+// set is what the envelope-construction stage needs to hydrate the
+// non-hit constituents of an admitted chunk.
+//
+// An empty ids slice returns an empty map without touching the store.
+func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*coretype.Chunk, error) {
+	out := make(map[int64]*coretype.Chunk, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	// Correlated json_each subquery: for each chunk row, check whether
+	// any element of its constituent_item_ids JSON array is in the
+	// caller-supplied ID set. Runs once per chunk row, but the chunks
+	// table is small relative to items so a full sweep is acceptable.
+	// A future optimisation (indexed json_each shadow table) can slot
+	// in here without changing the caller contract.
+	q := `SELECT c.id, c.source, c.scope, c.constituent_item_ids, c.chunk_text,
+	             c.topic_summary, c.ts_start, c.ts_end
+	      FROM chunks c
+	      WHERE EXISTS (
+	          SELECT 1 FROM json_each(c.constituent_item_ids) je
+	          WHERE je.value IN (` + strings.Join(ph, ",") + `)
+	      )`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.ChunksForItems: query: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			ch         coretype.Chunk
+			scopeNS    sql.NullString
+			summaryNS  sql.NullString
+			raw        string
+			tsStart    int64
+			tsEnd      int64
+		)
+		if err := rows.Scan(&ch.ID, &ch.Source, &scopeNS, &raw, &ch.ChunkText,
+			&summaryNS, &tsStart, &tsEnd); err != nil {
+			return nil, fmt.Errorf("store.ChunksForItems: scan: %w", err)
+		}
+		if scopeNS.Valid {
+			ch.Scope = scopeNS.String
+		}
+		_ = summaryNS // topic_summary is defined-but-empty in E7; E8 will
+		// populate it and thread it into coretype.Chunk. Reading the column
+		// here keeps the SELECT stable across the E7→E8 transition.
+		var cids []int64
+		if err := json.Unmarshal([]byte(raw), &cids); err != nil {
+			return nil, fmt.Errorf("store.ChunksForItems: unmarshal constituents: %w", err)
+		}
+		ch.ConstituentItemIDs = cids
+		ch.TSStart = time.Unix(tsStart, 0).UTC()
+		ch.TSEnd = time.Unix(tsEnd, 0).UTC()
+		chCopy := ch // fresh backing so every map entry points at its own struct
+		for _, id := range cids {
+			// Map EVERY constituent id (not just the caller-supplied ones)
+			// to this chunk — the caller may not have known which items
+			// live in the chunk, and dedup (t3.o7w.23.87.98) will need to
+			// resolve a singleton against any constituent, not just the
+			// ones that were originally hits.
+			out[id] = &chCopy
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ChunksForItems: rows: %w", err)
+	}
+	return out, nil
+}
+
 // verifyChunkConstituents runs the one-source / one-scope + existence
 // check for a chunk's constituent item set inside the caller's
 // transaction. Returns typed errors (ErrChunkUnknownItem,

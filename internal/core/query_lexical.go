@@ -112,24 +112,9 @@ func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, any
 }
 
 // lexicalEnvelope maps one store.LexicalHit to the SR-5.5 envelope for
-// mode=lexical. Item-shaped like browse (one constituent = the item
-// itself), but with a real BM25-derived score. E7 introduces chunk-
-// shaped envelopes additively.
+// mode=lexical. Constructs a singleton via the shared constructor in
+// envelope.go; E7 folds singletons into chunk envelopes downstream when
+// the underlying item belongs to a chunk (see chunkify.go).
 func lexicalEnvelope(h store.LexicalHit) coretype.Envelope {
-	c := coretype.Constituent{
-		ItemID:    h.Item.ID,
-		SourceRef: h.Item.SourceRef,
-	}
-	constituents := []coretype.Constituent{c}
-	return coretype.Envelope{
-		Source:              h.Item.Source,
-		Scope:               h.Item.Scope,
-		Author:              h.Item.Author,
-		Text:                h.Item.Text,
-		Constituents:        constituents,
-		Timestamp:           h.Item.Timestamp,
-		Score:               h.Score,
-		Mode:                coretype.RetrievalModeLexical,
-		MatchedConstituents: []coretype.Constituent{c},
-	}
+	return singleton(h.Item, h.Score, coretype.RetrievalModeLexical)
 }

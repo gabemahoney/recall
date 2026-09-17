@@ -48,34 +48,76 @@ type Constituent struct {
 	SourceRef string `json:"source_ref,omitempty"`
 }
 
+// TimestampRange brackets the earliest and latest constituent
+// timestamps of a multi-item chunk envelope (SR-5.5, E7). Singletons
+// deliberately do NOT populate this field: their single Timestamp is
+// authoritative and a degenerate range (start==end) would blur the
+// wire-visible distinction between "one item, one moment" and "one
+// chunk spanning a window". The distinction is used by later Epics
+// (E8 topic summaries, E10 cross-surface renderers) that need to know
+// whether the envelope describes a moment or an interval.
+type TimestampRange struct {
+	// Start is the earliest constituent timestamp (TSStart on the
+	// canonical chunks row). Always <= End.
+	Start time.Time `json:"start"`
+	// End is the latest constituent timestamp (TSEnd). Also used by the
+	// SR-5.3 recency-decay stage as the chunk's "newest constituent" —
+	// same instant, one source of truth.
+	End time.Time `json:"end"`
+}
+
 // Envelope is the single serialization source for query results
 // (SR-5.5). Every query mode returns []Envelope; later Epics extend by
 // populating additional fields, not by shipping a parallel struct.
 //
 // # Field semantics
 //
-//   - Source, Scope, Timestamp — copied from the underlying item.
-//   - Text — the matched text. Browse returns the item body verbatim;
-//     text modes will return the matched chunk/snippet.
+//   - Source, Scope — copied from the underlying item (singleton) or
+//     from the chunk's shared source/scope (multi-item chunk envelope).
+//   - Text — for singletons the item body; for chunk envelopes the
+//     derived aggregate produced by the chunker (chunks.chunk_text).
 //   - Constituents — ordered item references contributing to this
-//     envelope. Browse: exactly one, pointing at the item itself. E7
-//     chunk envelopes: multiple, in constituent order.
+//     envelope. Singletons carry exactly one (the item itself). E7
+//     chunk envelopes carry two or more in constituent order.
+//   - Timestamp — the envelope's authoritative single-instant timestamp.
+//     Singletons carry the item's own timestamp. Chunk envelopes carry
+//     the LATEST constituent timestamp (== TimestampRange.End) so that
+//     downstream stages with a single-instant contract — the SR-5.3
+//     recency-decay stage's newest-constituent lookup, keyset browse
+//     ordering — read one field with one meaning. The "single moment
+//     vs. a window" distinction is encoded on the wire by the presence
+//     or absence of the TimestampRange field, NOT by a degenerate
+//     start==end range and NOT by making Timestamp optional.
+//   - TimestampRange — earliest/latest constituent timestamps of a
+//     multi-item chunk envelope (E7). Singletons leave this nil so the
+//     JSON field is elided entirely (omitempty on a nil pointer). The
+//     wire contract is thus explicit: singleton  = timestamp only;
+//     chunk = timestamp + timestamp_range.
 //   - Score, Mode — the retrieval-mode discriminator plus its relevance
 //     score. Browse degenerates to (score=0, mode="browse").
 //   - MatchedConstituents — the subset of Constituents whose text
-//     actually matched the query payload. Browse degenerates to the
-//     same single-element list; later text modes carry the true subset.
+//     actually matched the query payload. Singleton degenerate: the same
+//     single-element list. Chunk envelopes carry the true subset (SR-5.2
+//     admission: only constituents that passed all active filters).
+//   - TopicSummary — reserved for E8. Defined-but-empty in E7: the
+//     canonical wire slot exists so E8 can populate it without a
+//     coretype churn, but every envelope in this Epic serializes it as
+//     absent (`omitempty` on the empty string). Singletons will never
+//     populate this field even after E8 (only multi-item chunks summarise).
 //
 // All slice fields serialize as [] (never null) so the JSON contract
-// stays stable — see Query's construction sites.
+// stays stable — see the singleton synthesis and chunk-envelope
+// construction sites in internal/core.
 type Envelope struct {
-	Source              string        `json:"source"`
-	Scope               string        `json:"scope,omitempty"`
-	Author              string        `json:"author,omitempty"`
-	Text                string        `json:"text"`
-	Constituents        []Constituent `json:"constituents"`
-	Timestamp           time.Time     `json:"timestamp"`
-	Score               float64       `json:"score"`
-	Mode                RetrievalMode `json:"mode"`
-	MatchedConstituents []Constituent `json:"matched_constituents"`
+	Source              string          `json:"source"`
+	Scope               string          `json:"scope,omitempty"`
+	Author              string          `json:"author,omitempty"`
+	Text                string          `json:"text"`
+	Constituents        []Constituent   `json:"constituents"`
+	Timestamp           time.Time       `json:"timestamp"`
+	TimestampRange      *TimestampRange `json:"timestamp_range,omitempty"`
+	TopicSummary        string          `json:"topic_summary,omitempty"`
+	Score               float64         `json:"score"`
+	Mode                RetrievalMode   `json:"mode"`
+	MatchedConstituents []Constituent   `json:"matched_constituents"`
 }

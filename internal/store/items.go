@@ -118,6 +118,51 @@ func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID s
 	return it, nil
 }
 
+// ItemsByIDs returns the canonical items for the given internal ID
+// list, in the returned map keyed by ID. Missing IDs (deleted or
+// never-existed) are simply absent from the map — callers decide
+// whether that's an error at their layer.
+//
+// One SELECT with an IN-list rather than N point lookups; the caller
+// site (envelope construction, internal/core/chunkify.go) needs to
+// hydrate the non-hit constituents of an admitted chunk, and a batch
+// keeps that off the per-item hot path. Annotations are NOT populated
+// — the envelope construction stage does not read them, and asking for
+// them would cost an extra JOIN we do not need.
+//
+// An empty or nil id list returns an empty map (never nil) so callers
+// can range without a length check.
+func (s *Store) ItemsByIDs(ctx context.Context, ids []int64) (map[int64]coretype.Item, error) {
+	out := make(map[int64]coretype.Item, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
+	      FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.ItemsByIDs: query: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store.ItemsByIDs: scan: %w", err)
+		}
+		out[it.ID] = it
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ItemsByIDs: rows: %w", err)
+	}
+	return out, nil
+}
+
 // ListFilter captures the predicates the browse query (Task 5) needs.
 // Zero-value fields are treated as "no restriction" — Source == "" means
 // any source, After.IsZero() means no lower bound, etc.

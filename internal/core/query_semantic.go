@@ -169,25 +169,11 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 }
 
 // semanticEnvelope maps one (Item, score) pair to the SR-5.5 envelope
-// for mode=semantic. Item-shaped like browse/lexical (one constituent
-// = the item itself). Score is higher-is-better as produced by the
-// store's centralized distance→similarity transform. E7 introduces
-// chunk-shaped envelopes additively.
+// for mode=semantic. Constructs a singleton via the shared constructor
+// in envelope.go; score is higher-is-better as produced by the store's
+// centralized distance→similarity transform. E7 folds singletons into
+// chunk envelopes downstream when the underlying item belongs to a
+// chunk (see chunkify.go).
 func semanticEnvelope(it coretype.Item, score float64) coretype.Envelope {
-	c := coretype.Constituent{
-		ItemID:    it.ID,
-		SourceRef: it.SourceRef,
-	}
-	constituents := []coretype.Constituent{c}
-	return coretype.Envelope{
-		Source:              it.Source,
-		Scope:               it.Scope,
-		Author:              it.Author,
-		Text:                it.Text,
-		Constituents:        constituents,
-		Timestamp:           it.Timestamp,
-		Score:               score,
-		Mode:                coretype.RetrievalModeSemantic,
-		MatchedConstituents: []coretype.Constituent{c},
-	}
+	return singleton(it, score, coretype.RetrievalModeSemantic)
 }

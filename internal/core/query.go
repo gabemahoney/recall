@@ -223,6 +223,26 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	if derr != nil {
 		return nil, derr
 	}
+	// SR-5.5 envelope-construction stage (E7 t3.o7w.23.87.21): fold
+	// item-hits whose items belong to a chunk into ONE chunk envelope
+	// per touched chunk. Runs BEFORE the decay stage so decay sees the
+	// final chunk-shaped envelope list and can compute
+	// newest-constituent age from the chunk's TimestampRange.End (===
+	// Envelope.Timestamp for chunks). Runs for every ranked mode; the
+	// browse branch returned above so it never lands here — browse
+	// always synthesizes singletons (SR-5.5).
+	//
+	// After folding, MAX aggregation may have promoted a chunk whose
+	// first hit was mid-list; resortRankedEnvelopes re-establishes the
+	// per-mode total order (score DESC + mode-specific ID tiebreak).
+	// Doing this re-sort HERE — inside Query, upstream of decay — keeps
+	// the decay stage's SR-5.4 mirror-the-pipeline-order property intact
+	// for cursor keyset compares.
+	envs, cerr := chunkifyEnvelopes(ctx, s, envs, mode)
+	if cerr != nil {
+		return nil, cerr
+	}
+	resortRankedEnvelopes(envs, mode)
 	// SR-5.3 decay stage: post-fusion for hybrid, post raw scoring for
 	// semantic/lexical, strictly BEFORE the pagination engine slices.
 	// Guards (SR-5.3 no-op cases):
@@ -243,6 +263,14 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	if cfg.halfLifeDays > 0 && !req.Filter.hasTimeRange() {
 		envs = applyRecencyDecay(envs, cfg.halfLifeDays, cfg.referenceTime, mode)
 	}
+	// SR-5.4 chunk-vs-constituent dedup (E7 t3.o7w.23.87.98): pure
+	// function over the final-scored envelope list; runs immediately
+	// after decay (so the "higher score wins" rule respects bias) and
+	// strictly before the pagination engine slices (QueryPage in
+	// pagination_engine.go slices whatever Query returns). Order-
+	// preserving; the paginator just sees a shorter list. See dedup.go
+	// for the tie policy (chunk on tie) and the SR-5.4 rationale.
+	envs = dedupChunkVsConstituent(envs)
 	return envs, nil
 }
 
@@ -338,22 +366,10 @@ func validateK(k int) (int, error) {
 
 // browseEnvelope maps one Item to the SR-5.5 envelope in its browse
 // degenerate form: exactly one constituent (the item itself), score 0,
-// mode "browse", matched_constituents == constituents.
+// mode "browse", matched_constituents == constituents. Browse never
+// folds items into chunk envelopes — even items that belong to a
+// multi-item chunk surface here as their own singleton, per SR-5.5's
+// browse contract.
 func browseEnvelope(it coretype.Item) coretype.Envelope {
-	c := coretype.Constituent{
-		ItemID:    it.ID,
-		SourceRef: it.SourceRef,
-	}
-	constituents := []coretype.Constituent{c}
-	return coretype.Envelope{
-		Source:              it.Source,
-		Scope:               it.Scope,
-		Author:              it.Author,
-		Text:                it.Text,
-		Constituents:        constituents,
-		Timestamp:           it.Timestamp,
-		Score:               0,
-		Mode:                coretype.RetrievalModeBrowse,
-		MatchedConstituents: []coretype.Constituent{c},
-	}
+	return singleton(it, 0, coretype.RetrievalModeBrowse)
 }

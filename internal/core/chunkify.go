@@ -1,0 +1,336 @@
+package core
+
+// Envelope construction stage (SR-1.3, SR-5.2, SR-5.5, E7 Task 2). This
+// file grafts chunk-shaped envelopes onto the ranked/scored hit stream
+// produced by the retrieval legs. It is called by Query for every
+// ranked mode (lexical, semantic, hybrid) — browse is bypassed because
+// the browse contract is "always synthesize singletons, never chunks"
+// (see query.go's browse branch and browseEnvelope's doc).
+//
+// # Contract (PM-locked)
+//
+// Chunks enter the candidate set ONLY via item-hit → containing-chunk
+// mapping. There is no chunk-KNN and no chunk-FTS candidacy; this Epic
+// deliberately does not add either (double-counting risk against
+// SR-5.4 dedup, and chunk-text semantics improve once E8 adds topic
+// summaries). What arrives here is a list of scored singleton
+// envelopes. What leaves is a list of envelopes where every item that
+// belongs to a chunk has been folded into that chunk's envelope, and
+// every other item passes through unchanged.
+//
+// # Score aggregation
+//
+// A chunk envelope's Score is the MAXIMUM of its scored constituents'
+// scores. Rationale (documented so an operator debugging a surprise
+// rank can trace the choice back to a design decision, not an
+// implementation accident):
+//
+//   - MAX preserves the "strongest match wins" intuition — if one
+//     constituent is a near-perfect hit and the others are weak, the
+//     chunk should surface where the strong match would have.
+//   - MAX is monotone: adding a weakly-scored constituent to a chunk
+//     never demotes it. Sum/avg would change chunk rank whenever a
+//     tangentially-relevant sibling is also a hit; MAX doesn't.
+//   - MAX is deterministic and cheap. Any tie among constituents
+//     yields the same chunk score; there is no float ordering artifact
+//     inside the aggregation.
+//
+// # Admission (SR-5.2)
+//
+// A chunk envelope is emitted iff >= 1 constituent passed all active
+// filters. "Passed all filters" means "was in the input ranked list",
+// because the ranking pipeline pre-filters the candidate population
+// (see filter.go's matchesItem call sites in browseQuery, queryLexical,
+// querySemantic). Non-hit constituents did NOT necessarily pass the
+// filters — they may have been below the time-range window, or on a
+// different author — so they surface as text inside the chunk envelope
+// but MUST NOT appear in MatchedConstituents. That list is exactly the
+// passing item IDs in constituent order.
+//
+// A chunk with zero passing constituents is fully suppressed. In this
+// Epic that case cannot arise (a chunk is only reachable via a hit,
+// and a hit is by construction passing), but the invariant is stated
+// so a future refactor that reintroduces chunk-side candidacy inherits
+// SR-5.2 by contract rather than by accident.
+//
+// # Time-range behaviour (deliberate per PRD)
+//
+// A chunk is admitted when ANY constituent falls inside an --after /
+// --before window. The envelope may therefore contain constituent text
+// whose timestamp is OUTSIDE the range: the ranked hit brought the
+// chunk in, and the other constituents come along for context. The
+// envelope's TimestampRange spans all constituents, not just the
+// in-window ones.
+//
+// # Point-lookups only
+//
+// Envelope construction issues at most two batched SQL point-lookups:
+// one to store.ChunksForItems (chunk-for-item map) and one to
+// store.ItemsByIDs (hydrate non-hit constituents so they can carry
+// source_ref on the wire). No FTS5 scan, no vec0 scan. This upper-bound
+// is what makes chunk-envelope construction cost proportional to K, not
+// to the corpus size.
+
+import (
+	"context"
+	"fmt"
+	"sort"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// chunkifyEnvelopes folds the ranked singleton stream into chunk
+// envelopes where an item belongs to a chunk, and passes non-chunked
+// items through unchanged. Order-preserving: the returned slice's order
+// mirrors the input order under the rule "each output envelope appears
+// at the position of the FIRST hit that contributed to it". Ranking
+// stability across ties is inherited from the input.
+//
+// The mode argument threads through to every produced envelope's Mode
+// field; a hybrid input yields hybrid chunk envelopes, a semantic input
+// yields semantic chunk envelopes, and so on. Score aggregation is MAX
+// across scored constituents (see file header).
+func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Envelope, mode coretype.RetrievalMode) ([]coretype.Envelope, error) {
+	if len(envs) == 0 {
+		return envs, nil
+	}
+
+	// Collect the hit item IDs so we can ask the store which of them
+	// belong to a chunk. Singletons carry exactly one constituent (the
+	// item itself) — that invariant is enforced by every dispatcher
+	// (browseEnvelope / lexicalEnvelope / semanticEnvelope route through
+	// singleton() in envelope.go).
+	hitIDs := make([]int64, 0, len(envs))
+	for _, e := range envs {
+		if len(e.Constituents) == 0 {
+			// Defense-in-depth: a malformed leg output shouldn't blow up
+			// the pipeline. Skip and let the entry pass through unmodified
+			// at the end.
+			continue
+		}
+		hitIDs = append(hitIDs, e.Constituents[0].ItemID)
+	}
+
+	chunkForItem, err := s.ChunksForItems(ctx, hitIDs)
+	if err != nil {
+		return nil, fmt.Errorf("core.chunkifyEnvelopes: chunk-for-item lookup: %w", err)
+	}
+	if len(chunkForItem) == 0 {
+		// No hit belongs to a chunk — the ranked stream is already the
+		// desired singleton list. Return the input untouched so the
+		// common (no-chunks-in-store or no-chunk-hit) case pays zero
+		// downstream cost.
+		return envs, nil
+	}
+
+	// Batch-hydrate every distinct constituent of every touched chunk.
+	// We need the full item for source_ref and (for non-hit constituents)
+	// text/timestamp/author. Hit constituents already have this on their
+	// envelope, but pulling everything from one map keeps the assembly
+	// symmetric — the assembly never has to remember "did this
+	// constituent come from the hit stream or a hydration?".
+	toHydrate := map[int64]struct{}{}
+	touchedChunks := map[int64]*coretype.Chunk{}
+	for _, c := range chunkForItem {
+		if _, seen := touchedChunks[c.ID]; seen {
+			continue
+		}
+		touchedChunks[c.ID] = c
+		for _, id := range c.ConstituentItemIDs {
+			toHydrate[id] = struct{}{}
+		}
+	}
+	hydrateIDs := make([]int64, 0, len(toHydrate))
+	for id := range toHydrate {
+		hydrateIDs = append(hydrateIDs, id)
+	}
+	items, err := s.ItemsByIDs(ctx, hydrateIDs)
+	if err != nil {
+		return nil, fmt.Errorf("core.chunkifyEnvelopes: hydrate constituents: %w", err)
+	}
+
+	// Assembly. Walk the input in order; for each envelope decide
+	// whether it belongs to a chunk. If yes, either fold it into the
+	// existing chunk envelope (which was created at the first hit for
+	// that chunk) or create the chunk envelope now. If no, pass the
+	// singleton through.
+	type chunkAcc struct {
+		outIdx     int      // index in out[] where this chunk envelope lives
+		hitIDs     []int64  // item IDs of hits that touched this chunk (dedup + matched-list)
+		maxScore   float64  // running MAX across contributing hits
+		hasScore   bool     // guards the first-hit initialisation of maxScore
+	}
+	byChunk := map[int64]*chunkAcc{}
+	out := make([]coretype.Envelope, 0, len(envs))
+	for _, e := range envs {
+		if len(e.Constituents) == 0 {
+			out = append(out, e)
+			continue
+		}
+		itemID := e.Constituents[0].ItemID
+		ch, ok := chunkForItem[itemID]
+		if !ok {
+			// Non-chunked item: pass the singleton through unchanged so
+			// its wire shape stays byte-identical to E6.
+			out = append(out, e)
+			continue
+		}
+		if acc, exists := byChunk[ch.ID]; exists {
+			// Second (or later) hit of the same chunk: fold — the
+			// envelope was already emitted at the first hit's position,
+			// which preserves the input ordering rule (see chunkifyEnvelopes
+			// doc). MAX over scored constituents.
+			if e.Score > acc.maxScore {
+				acc.maxScore = e.Score
+				out[acc.outIdx].Score = acc.maxScore
+			}
+			if !containsInt64(acc.hitIDs, itemID) {
+				acc.hitIDs = append(acc.hitIDs, itemID)
+			}
+			continue
+		}
+		env, admitErr := buildChunkEnvelope(ch, items, mode)
+		if admitErr != nil {
+			return nil, admitErr
+		}
+		// Seed with THIS hit's score; the MAX aggregation runs against
+		// subsequent hits in the fold branch above.
+		env.Score = e.Score
+		acc := &chunkAcc{
+			outIdx:   len(out),
+			hitIDs:   []int64{itemID},
+			maxScore: e.Score,
+			hasScore: true,
+		}
+		byChunk[ch.ID] = acc
+		out = append(out, env)
+	}
+
+	// Fill in MatchedConstituents from the accumulated hit IDs per
+	// chunk. The list is in CONSTITUENT ORDER (not hit-arrival order),
+	// per SR-5.2: an operator reading the wire should see the passing
+	// items in the same order they appear in the chunk itself.
+	for chunkID, acc := range byChunk {
+		ch := touchedChunks[chunkID]
+		matched := make([]coretype.Constituent, 0, len(acc.hitIDs))
+		for _, cid := range ch.ConstituentItemIDs {
+			if !containsInt64(acc.hitIDs, cid) {
+				continue
+			}
+			it := items[cid]
+			matched = append(matched, coretype.Constituent{
+				ItemID:    it.ID,
+				SourceRef: it.SourceRef,
+			})
+		}
+		out[acc.outIdx].MatchedConstituents = matched
+	}
+
+	return out, nil
+}
+
+// buildChunkEnvelope assembles a chunk envelope from the store's chunk
+// row, hydrating each constituent from items. Fields other than Score
+// and MatchedConstituents are set here; those two are set by the
+// caller (score is folded across contributing hits, matched list is
+// finalised after all hits are seen).
+//
+// SR-5.5 field values:
+//   - Text: the chunk's derived aggregate (chunks.chunk_text). E7's
+//     tier-1 chunker writes joined constituent bodies here; E8 will
+//     also populate TopicSummary.
+//   - Constituents: every item in ch.ConstituentItemIDs in the stored
+//     order (SR-1.3). A constituent whose item row is unexpectedly
+//     missing from the hydration map yields an error rather than a
+//     silent hole — the chunk write path forbids dangling constituents,
+//     so this is an invariant violation worth surfacing.
+//   - Timestamp: TSEnd, the LATEST constituent timestamp. Matches
+//     newest-constituent semantics used by decay and by browse-style
+//     keyset ordering (see coretype.Envelope doc).
+//   - TimestampRange: {TSStart, TSEnd}. Populated as a pointer so its
+//     presence is the wire signal for "this is a chunk envelope".
+//   - TopicSummary: reserved for E8 — defined but empty in E7.
+//   - Author: dropped (empty). Authors of chunk envelopes only make
+//     sense once E8 lands topic summaries with a canonical author
+//     policy; leaving it empty in E7 avoids picking an ordering and
+//     serializes as absent under `omitempty`.
+func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode coretype.RetrievalMode) (coretype.Envelope, error) {
+	constituents := make([]coretype.Constituent, 0, len(ch.ConstituentItemIDs))
+	for _, cid := range ch.ConstituentItemIDs {
+		it, ok := items[cid]
+		if !ok {
+			return coretype.Envelope{}, fmt.Errorf(
+				"core.chunkifyEnvelopes: chunk %d constituent %d missing from hydration set (store invariant violation)",
+				ch.ID, cid,
+			)
+		}
+		constituents = append(constituents, coretype.Constituent{
+			ItemID:    it.ID,
+			SourceRef: it.SourceRef,
+		})
+	}
+	tsRange := &coretype.TimestampRange{
+		Start: ch.TSStart,
+		End:   ch.TSEnd,
+	}
+	return coretype.Envelope{
+		Source:              ch.Source,
+		Scope:               ch.Scope,
+		Text:                ch.ChunkText,
+		Constituents:        constituents,
+		Timestamp:           ch.TSEnd,
+		TimestampRange:      tsRange,
+		Mode:                mode,
+		MatchedConstituents: nil, // filled in by caller after all hits are seen
+		// TopicSummary intentionally left empty — E8 populates.
+	}, nil
+}
+
+// containsInt64 reports membership in a small unordered slice. O(n) is
+// fine for accumulator lists that never exceed a chunk's constituent
+// count (single-digit in practice).
+func containsInt64(xs []int64, x int64) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// resortRankedEnvelopes re-establishes per-mode ordering after
+// chunkifyEnvelopes has folded singleton hits into chunk envelopes.
+// Necessary because MAX aggregation may promote a chunk whose FIRST hit
+// was mid-list (its final score equals the strongest constituent, not
+// the first-hit constituent). Deterministic order:
+//
+//   - Score DESC.
+//   - Mode-specific tiebreak: lexical/semantic use item-ID DESC (matches
+//     internal/store/lexical.go's BM25 tiebreak and semantic.go's KNN
+//     tiebreak); hybrid uses item-ID ASC (matches fusion.go's E4 pin).
+//     The tiebreak reads off smallestConstituentID so chunk envelopes
+//     (multi-constituent) participate under a single, stable key.
+//
+// Ordering must mirror the pinned per-mode total order so downstream
+// pagination keyset compares (pagination_engine.go's atOrBefore) do not
+// stall on an equal-score cluster.
+//
+// Browse never lands here — browse always returns singletons, so
+// chunkifyEnvelopes is never invoked from the browse branch and the
+// re-sort is unnecessary.
+func resortRankedEnvelopes(envs []coretype.Envelope, mode coretype.RetrievalMode) {
+	hybrid := mode == coretype.RetrievalModeHybrid
+	sort.SliceStable(envs, func(i, j int) bool {
+		if envs[i].Score != envs[j].Score {
+			return envs[i].Score > envs[j].Score
+		}
+		ai := smallestConstituentID(envs[i])
+		aj := smallestConstituentID(envs[j])
+		if hybrid {
+			return ai < aj
+		}
+		return ai > aj
+	})
+}
+
