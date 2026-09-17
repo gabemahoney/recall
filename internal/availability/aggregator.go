@@ -123,10 +123,10 @@ type QueryGate interface {
 // captured — no goroutine outlives the call (leak-safe under -race).
 func (p Probes) Status(ctx context.Context) Status {
 	var (
-		wg                 sync.WaitGroup
-		dbRes, embRes      ProbeResult
-		chunkRes, tailRes  ProbeResult
-		upRes              UpgradeProbeResult
+		wg                sync.WaitGroup
+		dbRes, embRes     ProbeResult
+		chunkRes, tailRes ProbeResult
+		upRes             UpgradeProbeResult
 	)
 
 	wg.Add(5)

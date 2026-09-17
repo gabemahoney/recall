@@ -339,7 +339,7 @@ func TestGapRepairer_NewValidation(t *testing.T) {
 	}
 
 	nilChecks := []struct {
-		name  string
+		name   string
 		mutate func(GapRepairerConfig) GapRepairerConfig
 	}{
 		{"Fetcher", func(c GapRepairerConfig) GapRepairerConfig { c.Fetcher = nil; return c }},

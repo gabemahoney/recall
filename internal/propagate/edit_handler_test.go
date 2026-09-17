@@ -75,9 +75,9 @@ func loadEditHandle(t *testing.T) *testkit.Handle {
 // Used to prove SR-1.6 "annotations survive edit unchanged" at row-
 // content granularity, not just row-count granularity.
 type annotationRow struct {
-	Kind, Key   string
-	Value       sql.NullString
-	AttachedAt  int64
+	Kind, Key  string
+	Value      sql.NullString
+	AttachedAt int64
 }
 
 func snapshotAnnotations(t *testing.T, s *store.Store, itemID int64) []annotationRow {
@@ -148,7 +148,7 @@ func itemFTSMatches(t *testing.T, s *store.Store, rowid int64, token string) int
 // ftsShadowContentForToken counts rows in the FTS shadow content table
 // whose c0 column (the tokenised text stored by a non-contentless FTS5
 // — the E11 Stale-check amendment supersedes the 001_initial.sql
-// "content=''" comment) contains sub AND whose id matches rowid. A
+// "content=”" comment) contains sub AND whose id matches rowid. A
 // zero return post-edit proves DELETE+INSERT of the row physically
 // dropped the prior text bytes from search_fts_content for this item.
 func ftsShadowContentForToken(t *testing.T, s *store.Store, rowid int64, sub string) int {
@@ -471,9 +471,9 @@ func TestEditHandler_PayloadCases(t *testing.T) {
 	)
 
 	cases := []struct {
-		name   string
-		setup  func(t *testing.T, h *testkit.Handle) (payload string) // build the payload; may also mutate store state
-		want   finalStatus
+		name  string
+		setup func(t *testing.T, h *testkit.Handle) (payload string) // build the payload; may also mutate store state
+		want  finalStatus
 	}{
 		{
 			name: "malformed payload → FailPending",

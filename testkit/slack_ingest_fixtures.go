@@ -175,28 +175,28 @@ const (
 	// SlackGapRepairEditTargetTs is the ts of the pre-existing message
 	// the reconciler will detect as edited (fetched text differs from
 	// stored text → ClassEdit).
-	SlackGapRepairEditTargetTs   = "1900002000.000100"
+	SlackGapRepairEditTargetTs         = "1900002000.000100"
 	SlackGapRepairEditTargetSecs int64 = 1900002000
 	SlackGapRepairEditTargetNsec int64 = 100000 // 0.000100 seconds → 100 microseconds → 100_000 nanoseconds
 
 	// SlackGapRepairDeleteTargetTs is the ts of the pre-existing message
 	// the reconciler will detect as deleted (stored, in-window, missing
 	// from the fetched slice → ClassDelete).
-	SlackGapRepairDeleteTargetTs   = "1900002100.000100"
+	SlackGapRepairDeleteTargetTs         = "1900002100.000100"
 	SlackGapRepairDeleteTargetSecs int64 = 1900002100
 	SlackGapRepairDeleteTargetNsec int64 = 100000
 
 	// SlackGapRepairDowntimeNewTs is the ts of a fresh message that
 	// landed in the HWM channel during downtime. Reconciler emits
 	// ClassNew for it (unknown external ID).
-	SlackGapRepairDowntimeNewTs   = "1900003000.000100"
+	SlackGapRepairDowntimeNewTs         = "1900003000.000100"
 	SlackGapRepairDowntimeNewSecs int64 = 1900003000
 	SlackGapRepairDowntimeNewNsec int64 = 100000
 
 	// SlackGapRepairDowntimeNoHWMNewTs is the ts of a fresh message
 	// that landed in the no-HWM channel during downtime. Reconciler
 	// emits ClassNew for it via the amended-D3 bounded initial fetch.
-	SlackGapRepairDowntimeNoHWMNewTs   = "1900003500.000100"
+	SlackGapRepairDowntimeNoHWMNewTs         = "1900003500.000100"
 	SlackGapRepairDowntimeNoHWMNewSecs int64 = 1900003500
 	SlackGapRepairDowntimeNoHWMNewNsec int64 = 100000
 

@@ -5,7 +5,7 @@
 // sidecar running Qwen2.5-7B-Instruct (GGUF, Q5_K_M class) on
 // localhost.
 //
-// Design posture
+// # Design posture
 //
 // Every LLM interaction in E8 (tier-2 boundary resolution, topic
 // summaries) routes through one narrow interface so real and fake

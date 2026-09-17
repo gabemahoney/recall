@@ -179,11 +179,11 @@ func buildWorkers(t *testing.T, s *store.Store) (*propagate.EditWorker, *propaga
 //     * post-edit item text is the replacement (edit applied).
 //     * deleted item is unreachable at the store level (delete applied).
 //     * PendingEditPropagate: Done=1, Pending=0, InProgress=0 — the
-//       row terminated exactly once, no double-process.
+//     row terminated exactly once, no double-process.
 //     * PendingDeletePropagate: same.
 //     * Re-embed / re-chunk enqueues for the edit fired exactly once
-//       (delta of +1 each vs the pre-propagation baseline), proving
-//       the propagation ran once and not twice under replay.
+//     (delta of +1 each vs the pre-propagation baseline), proving
+//     the propagation ran once and not twice under replay.
 func TestCrashRestart_EditAndDelete_SurviveAndDrainExactlyOnce(t *testing.T) {
 	h := loadDurabilityHandle(t)
 

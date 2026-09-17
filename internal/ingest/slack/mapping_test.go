@@ -133,8 +133,10 @@ func channelB() Channel {
 
 // channelDM / channelGroupDM are the two "never ingested" containers.
 // Separate constructors so a table row names the shape it is asserting.
-func channelDM() Channel      { return Channel{ID: fixChannelIDA, Name: fixChannelNameA, Kind: KindDM} }
-func channelGroupDM() Channel { return Channel{ID: fixChannelIDA, Name: fixChannelNameA, Kind: KindGroupDM} }
+func channelDM() Channel { return Channel{ID: fixChannelIDA, Name: fixChannelNameA, Kind: KindDM} }
+func channelGroupDM() Channel {
+	return Channel{ID: fixChannelIDA, Name: fixChannelNameA, Kind: KindGroupDM}
+}
 
 // plainMessage is a fresh user message with no subtype. It is the
 // baseline every other message-shape constructor deviates from.

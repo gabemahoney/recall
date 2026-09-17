@@ -188,11 +188,11 @@ func channelKindFromInfo(c *slack.Channel) (ChannelKind, error) {
 // long as the injected Sink is. The tail feeds events serially, so
 // dispatch is called from one goroutine in practice.
 type Dispatcher struct {
-	sink       ingest.Sink
-	disallow   DisallowFunc
-	resolver   ChannelResolver
-	permalink  Permalinker
-	logSink    io.Writer
+	sink      ingest.Sink
+	disallow  DisallowFunc
+	resolver  ChannelResolver
+	permalink Permalinker
+	logSink   io.Writer
 }
 
 // DispatcherConfig bundles the seams NewDispatcher requires. Each is
@@ -315,8 +315,8 @@ func (d *Dispatcher) DispatchClassified(ctx context.Context, c Classified) error
 	}
 
 	var (
-		event ingest.Event
-		ok    bool
+		event  ingest.Event
+		ok     bool
 		mapErr error
 	)
 	switch c.Class {

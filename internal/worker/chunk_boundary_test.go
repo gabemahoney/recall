@@ -16,7 +16,7 @@
 //     items DO NOT double-bound.
 //   - Multi-signal pair produces exactly ONE boundary.
 //   - Borderline (Unresolved) rule: sub-confident gap + author change
-//     + short preceding run. Confident signals override borderline.
+//   - short preceding run. Confident signals override borderline.
 //   - Per-source / per-scope isolation: with the chunker's actual
 //     filter-then-partition sequencing, no resulting span mixes
 //     sources or scopes.
@@ -107,7 +107,7 @@ func TestDecideBoundary_TimeGapAtThreshold_IsContinuation(t *testing.T) {
 // signal misclassification.
 func TestPartitionSpans_TableDriven(t *testing.T) {
 	// Convenience shorthands so the table stays legible.
-	const shortGap = 3 * time.Minute  // < ChunkBorderlineGapThreshold
+	const shortGap = 3 * time.Minute                                 // < ChunkBorderlineGapThreshold
 	borderline := worker.ChunkBorderlineGapThreshold + 2*time.Minute // in [10m,30m)
 	aboveThresh := worker.ChunkTimeGapThreshold + 5*time.Minute      // > 30m
 

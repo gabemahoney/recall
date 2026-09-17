@@ -68,10 +68,10 @@ const ListerStagingDirName = "_lister"
 // and both the listing and the per-channel export drive off the same
 // configuration surface.
 type ExecChannelLister struct {
-	binary      string
-	stagingDir  string
-	token       string
-	extraArgs   []string
+	binary     string
+	stagingDir string
+	token      string
+	extraArgs  []string
 }
 
 // NewExecChannelLister resolves the slackdump binary (with the same
@@ -216,13 +216,13 @@ func ParseChannelListing(data []byte) ([]slack.Channel, error) {
 // listing record. Every field is optional; the classify() method picks
 // a slack.ChannelKind from the flags Slack uses on conversation objects.
 type rawChannel struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	IsChannel  bool   `json:"is_channel"`
-	IsGroup    bool   `json:"is_group"`
-	IsPrivate  bool   `json:"is_private"`
-	IsIM       bool   `json:"is_im"`
-	IsMPIM     bool   `json:"is_mpim"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	IsChannel bool   `json:"is_channel"`
+	IsGroup   bool   `json:"is_group"`
+	IsPrivate bool   `json:"is_private"`
+	IsIM      bool   `json:"is_im"`
+	IsMPIM    bool   `json:"is_mpim"`
 	// Kind (an alternative shape slackdump may emit) is honoured when
 	// the boolean flags are absent so a listing schema tweak that drops
 	// the flags does not silently produce every-channel-as-public.

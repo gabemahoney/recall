@@ -69,9 +69,9 @@ const (
 	//   recTsInside* fall inside the [start, end] window under test;
 	//   recTsOutsideBefore is strictly earlier than start;
 	//   recTsOutsideAfter  is strictly later   than end.
-	recTsInsideOld = "1700000100.000100"
-	recTsInsideMid = "1700000200.000100"
-	recTsInsideNew = "1700000300.000100"
+	recTsInsideOld     = "1700000100.000100"
+	recTsInsideMid     = "1700000200.000100"
+	recTsInsideNew     = "1700000300.000100"
 	recTsOutsideBefore = "1699999000.000100"
 	recTsOutsideAfter  = "1700099999.000100"
 

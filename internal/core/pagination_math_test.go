@@ -214,7 +214,7 @@ func TestSmallestConstituentID(t *testing.T) {
 // env is at-or-before pos iff
 //   - env.Score > pos.SortKey                                (higher score already delivered), or
 //   - env.Score == pos.SortKey AND envID >= pos.ItemID       (larger-ID-first under DESC ties means
-//                                                             larger-or-equal IDs already delivered).
+//     larger-or-equal IDs already delivered).
 //
 // Both lexical and semantic share the direction; the table is run under
 // each mode so a future divergence between them can't slip through.

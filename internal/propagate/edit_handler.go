@@ -23,12 +23,12 @@
 //
 // # SR-9 isolation
 //
-// - This file imports internal/store and internal/coretype (write path
-//   dependencies). It does NOT import internal/core, internal/rest,
-//   internal/mcp, cmd/recall, or internal/llm.
-// - The handler is callable ONLY from a queue worker: EditWorker's
-//   Start / Drain / DrainN / ProcessOne. There is no synchronous public
-//   entry point exposed to a request path.
+//   - This file imports internal/store and internal/coretype (write path
+//     dependencies). It does NOT import internal/core, internal/rest,
+//     internal/mcp, cmd/recall, or internal/llm.
+//   - The handler is callable ONLY from a queue worker: EditWorker's
+//     Start / Drain / DrainN / ProcessOne. There is no synchronous public
+//     entry point exposed to a request path.
 package propagate
 
 import (

@@ -96,8 +96,8 @@ const (
 	// substrings rather than full lines so a future formatter tweak
 	// (adding a trailing hint, changing punctuation) does not force a
 	// test edit.
-	dispLogDMLeakSubstr    = "would risk DM leak"
-	dispLogProceedSubstr   = "proceeding with empty channel name"
+	dispLogDMLeakSubstr     = "would risk DM leak"
+	dispLogProceedSubstr    = "proceeding with empty channel name"
 	dispLogResolverDMSubstr = "resolver reported DM/MPDM"
 )
 
@@ -109,10 +109,10 @@ const (
 // in-memory slice. A configurable emitErr lets a case exercise the
 // "sink emit fails → DispatchClassified returns wrapped error" path.
 type recordingSink struct {
-	mu       sync.Mutex
-	events   []ingest.Event
-	emitErr  error
-	calls    int
+	mu      sync.Mutex
+	events  []ingest.Event
+	emitErr error
+	calls   int
 }
 
 func (s *recordingSink) Emit(ctx context.Context, ev ingest.Event) error {
@@ -664,7 +664,7 @@ func TestDispatchClassified_EmptyChannelIDDropped(t *testing.T) {
 		t.Fatalf("DispatchClassified: %v", err)
 	}
 	if sink.callCount() != 0 {
-		t.Fatalf("Sink.Emit called for empty channel ID; want 0", )
+		t.Fatalf("Sink.Emit called for empty channel ID; want 0")
 	}
 }
 

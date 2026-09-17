@@ -110,12 +110,12 @@ func upgradeFakeSeedFor(modelID string) (uint64, bool) {
 type UpgradeFakeOption func(*upgradeFakeConfig)
 
 type upgradeFakeConfig struct {
-	dim              int
-	refuseProbeIf    map[string]struct{} // config model IDs to refuse probe on
+	dim               int
+	refuseProbeIf     map[string]struct{} // config model IDs to refuse probe on
 	refuseProbeAlways bool
-	slowEmbed        time.Duration
-	pauseAfter       int
-	failAfterProbe   bool
+	slowEmbed         time.Duration
+	pauseAfter        int
+	failAfterProbe    bool
 }
 
 // UpgradeFakeWithProbeDimension makes Probe report d as the served
@@ -235,12 +235,12 @@ type UpgradeFakeEmbedder struct {
 	inner *fake.Embedder
 
 	// Concurrency state.
-	mu           sync.Mutex
-	probeCount   atomic.Int64
-	embedCount   atomic.Int64
-	callLog      []string
-	pauseGate    chan struct{}
-	unblockOnce  sync.Once
+	mu          sync.Mutex
+	probeCount  atomic.Int64
+	embedCount  atomic.Int64
+	callLog     []string
+	pauseGate   chan struct{}
+	unblockOnce sync.Once
 }
 
 // NewUpgradeFakeEmbedder builds an *UpgradeFakeEmbedder that reports

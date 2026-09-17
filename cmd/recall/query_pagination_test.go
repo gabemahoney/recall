@@ -84,9 +84,9 @@ func TestQueryPagination_CursorExclusivity_P(t *testing.T) {
 	validCursor := mintCursorP(t, h.StateDir)
 
 	cases := []struct {
-		name       string
-		extraArgs  []string
-		wantInErr  string // substring the CLI must name in stderr
+		name      string
+		extraArgs []string
+		wantInErr string // substring the CLI must name in stderr
 	}{
 		{
 			name:      "positional text",
@@ -232,7 +232,7 @@ func TestQueryPagination_KOverMaxRejected_P(t *testing.T) {
 //   - Garbage string (not base64-URL): reject in the codec's decode
 //     step.
 //   - Empty string: currently would be treated as "no cursor" — but
-//     an operator passing --cursor='' explicitly asked to resume;
+//     an operator passing --cursor=” explicitly asked to resume;
 //     surface validation should distinguish. If not enforced today,
 //     this subtest documents the behavior expected AT MINIMUM: the
 //     garbage case must fail.
@@ -285,14 +285,14 @@ func TestQueryPagination_KAbsentDefaultsToEight_P(t *testing.T) {
 // pagination entry (scope=target scope, k=4, 7 items), driven
 // through the CLI JSON path:
 //
-//   1. Page 1 has 4 results, has_more:true, a cursor key present in
-//      the JSON.
-//   2. Resume via that cursor returns 3 results, has_more:false, and
-//      the JSON output MUST omit the "cursor" key entirely (assert
-//      key ABSENCE via a raw-map inspection, not the decoded pointer
-//      — a present-but-empty string would decode to a non-nil pointer
-//      but fail this stronger check).
-//   3. Union of page 1 ∪ page 2 = 7 unique item IDs, no overlap.
+//  1. Page 1 has 4 results, has_more:true, a cursor key present in
+//     the JSON.
+//  2. Resume via that cursor returns 3 results, has_more:false, and
+//     the JSON output MUST omit the "cursor" key entirely (assert
+//     key ABSENCE via a raw-map inspection, not the decoded pointer
+//     — a present-but-empty string would decode to a non-nil pointer
+//     but fail this stronger check).
+//  3. Union of page 1 ∪ page 2 = 7 unique item IDs, no overlap.
 func TestQueryPagination_GoldenPathTwoPageWalk_P(t *testing.T) {
 	isolate(t)
 	h := testkit.Load(t)

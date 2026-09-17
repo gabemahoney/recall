@@ -226,14 +226,14 @@ type GapFetcherConfig struct {
 // to call concurrently for different channels (holds no per-channel
 // state beyond the API handle).
 type GapFetcher struct {
-	api            historyAPI
-	joinResolver   ChannelJoinResolver
-	initialWindow  time.Duration
-	pageLimit      int
-	maxPages       int
-	clock          func() time.Time
-	sleep          func(ctx context.Context, d time.Duration) error
-	logSink        io.Writer
+	api           historyAPI
+	joinResolver  ChannelJoinResolver
+	initialWindow time.Duration
+	pageLimit     int
+	maxPages      int
+	clock         func() time.Time
+	sleep         func(ctx context.Context, d time.Duration) error
+	logSink       io.Writer
 }
 
 // NewGapFetcher validates the config and returns a GapFetcher.

@@ -392,8 +392,8 @@ func TestProbeTail_NilSignalsDown(t *testing.T) {
 func TestProbeTail_DownWhenEitherBooleanFalse(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name    string
-		conn    bool
+		name     string
+		conn     bool
 		repaired bool
 	}{
 		{"tail_disconnected", false, true},

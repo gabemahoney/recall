@@ -11,20 +11,20 @@
 // # Package layout
 //
 //   - types.go         — path-state / status / progress structs and the
-//                        D4 exported reason constants.
+//     D4 exported reason constants.
 //   - upgrade_schema.go — the ONE canonical durable upgrade-state
-//                        contract file (D3): schema DDL, column names,
-//                        row struct, and the write-surface interface
-//                        E15 imports for its writes. E14 owns reads
-//                        only.
+//     contract file (D3): schema DDL, column names,
+//     row struct, and the write-surface interface
+//     E15 imports for its writes. E14 owns reads
+//     only.
 //   - upgrade_reader.go — read-only accessor over the canonical schema.
-//                        Absent record → not in progress, no error.
+//     Absent record → not in progress, no error.
 //   - probes.go        — the five timeout-bounded probes (D1: no cache,
-//                        per-call fan-out, default 500ms).
+//     per-call fan-out, default 500ms).
 //   - aggregator.go    — pure function mapping probe results to Status
-//                        per the SR-8 matrix, honouring D5 precedence
-//                        (upgrade > DB > embedder), plus the
-//                        QueryRefusalReason helper the core gate calls.
+//     per the SR-8 matrix, honouring D5 precedence
+//     (upgrade > DB > embedder), plus the
+//     QueryRefusalReason helper the core gate calls.
 //
 // # No I/O in the aggregator
 //

@@ -138,19 +138,19 @@ func NewCoordinator(cfg Config) (*Coordinator, error) {
 // on the disallow list" reads differently from "channel failed to
 // export" in an operator's log stream.
 type ChannelOutcome struct {
-	ChannelID  string
-	Skipped    bool  // disallow-listed
-	Exported   bool  // slackdump ran to completion for this channel
-	Walked     bool  // WalkExport returned nil
-	Advanced   bool  // HWM advanced (LatestTs > prior mark)
-	NewMark    time.Time
+	ChannelID       string
+	Skipped         bool // disallow-listed
+	Exported        bool // slackdump ran to completion for this channel
+	Walked          bool // WalkExport returned nil
+	Advanced        bool // HWM advanced (LatestTs > prior mark)
+	NewMark         time.Time
 	MessagesEmitted int
-	Err        error // non-nil ⇒ mark was NOT advanced
+	Err             error // non-nil ⇒ mark was NOT advanced
 }
 
 // Result summarises one Coordinator.Run.
 type Result struct {
-	ChannelsListed int
+	ChannelsListed  int
 	ChannelsSkipped int
 	ChannelsWalked  int
 	Outcomes        []ChannelOutcome
@@ -169,7 +169,7 @@ type Result struct {
 //     b. Otherwise run the exporter into its own per-channel staging.
 //     c. Walk the export with the persisted mark as the lower bound.
 //     d. On clean walk with non-zero LatestTs, advance the mark
-//        atomically.
+//     atomically.
 //  4. Returns nil unless ctx itself was cancelled. Per-channel errors
 //     live on Result.Outcomes[i].Err.
 func (c *Coordinator) Run(ctx context.Context) (Result, error) {

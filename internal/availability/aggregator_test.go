@@ -52,16 +52,16 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 	)
 
 	cases := []struct {
-		name         string
-		db, embedder availability.ProbeResult
+		name          string
+		db, embedder  availability.ProbeResult
 		chunker, tail availability.ProbeResult
-		upgrade      availability.UpgradeProbeResult
+		upgrade       availability.UpgradeProbeResult
 
-		wantQueryState  availability.PathState
-		wantIngestState availability.PathState
-		wantQueryReason string
+		wantQueryState   availability.PathState
+		wantIngestState  availability.PathState
+		wantQueryReason  string
 		wantIngestReason string
-		wantUpgrade     *availability.UpgradeProgress
+		wantUpgrade      *availability.UpgradeProgress
 	}{
 		// -------- SR-8 baseline rows --------
 		{

@@ -116,7 +116,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 	// with the embedder reason", so per-mode subtests carry those
 	// names in the failure output.
 	modes := []struct {
-		name string          // subtest label; also the wire mode string
+		name string // subtest label; also the wire mode string
 		req  testkit.SurfaceRequest
 	}{
 		{

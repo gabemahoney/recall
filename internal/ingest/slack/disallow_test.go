@@ -191,10 +191,10 @@ func TestDisallow_CommentsBlanksAndDuplicatesHandled(t *testing.T) {
 		standaloneComment,
 		blankLine,
 		whitespaceOnlyLine,
-		spacesAroundIDLine,          // chDisA with surrounding spaces
-		chDisA+inlineCommentMarker,  // duplicate of chDisA with inline comment
-		tabsAroundIDLine,            // chDisB with surrounding tabs
-		chDisB,                      // duplicate of chDisB, no whitespace
+		spacesAroundIDLine,         // chDisA with surrounding spaces
+		chDisA+inlineCommentMarker, // duplicate of chDisA with inline comment
+		tabsAroundIDLine,           // chDisB with surrounding tabs
+		chDisB,                     // duplicate of chDisB, no whitespace
 		standaloneComment,
 	)
 	path := writeDisallowFile(t, body)

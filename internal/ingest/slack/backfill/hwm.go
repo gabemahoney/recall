@@ -72,9 +72,9 @@ const HWMFileName = "hwm.json"
 // loop (which is sequential today, but the seam should not force that
 // choice on a future concurrent redesign).
 type Marks struct {
-	mu    sync.Mutex
-	path  string
-	byCh  map[string]time.Time
+	mu   sync.Mutex
+	path string
+	byCh map[string]time.Time
 }
 
 // LoadMarks reads (or creates) the marks file at
@@ -270,4 +270,3 @@ func (m *Marks) persistLocked() error {
 	}
 	return nil
 }
-

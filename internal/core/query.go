@@ -209,8 +209,8 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		return nil, err
 	}
 	var (
-		envs   []coretype.Envelope
-		derr   error
+		envs []coretype.Envelope
+		derr error
 	)
 	switch mode {
 	case coretype.RetrievalModeBrowse:
