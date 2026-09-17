@@ -425,6 +425,54 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 			wantSubs:    []string{"def-exact", "tier-portability"},
 			wantFileTag: true,
 		},
+		// E6 half_life_days surface-parity rejections (SR-10.4 rejection
+		// entry / t3.o7w.8b.og.ep). The testkit loader mirrors the CLI
+		// guard in cmd/recall/query.go so a mis-authored entry file
+		// cannot slip an invalid decay parameter through to the runner.
+		// Zero on-disk is rejected as a mis-authored disabled sentinel
+		// — the "half-life absent" case is expressed by omitting the
+		// field entirely (rawEntry.HalfLifeDays is a *float64, so nil
+		// means omitted; an explicit `"half_life_days":0` is a real
+		// field carrying zero and is treated as a validation failure).
+		{
+			name:    "half_life_days = 0 (explicit disabled sentinel on-disk)",
+			relPath: "recency/bad-hl-zero.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"hl-zero","mode":"lexical","text":"x","half_life_days":0,"expected":{"ordering":"set","items":[%q]}}`,
+				ItemInfraOncallBoot),
+			wantSubs:    []string{"hl-zero", "half_life_days", "> 0"},
+			wantFileTag: true,
+		},
+		{
+			name:    "half_life_days negative",
+			relPath: "recency/bad-hl-neg.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"hl-neg","mode":"lexical","text":"x","half_life_days":-2.5,"expected":{"ordering":"set","items":[%q]}}`,
+				ItemInfraOncallBoot),
+			wantSubs:    []string{"hl-neg", "half_life_days", "> 0"},
+			wantFileTag: true,
+		},
+		{
+			name:    "recency_delta without half_life_days",
+			relPath: "recency/bad-delta-missing-hl.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"delta-nohl","mode":"lexical","text":"x","expected":{"ordering":"recency_delta","items":[%q]}}`,
+				ItemInfraOncallBoot),
+			// The ordering-requires-hl guard names the ordering AND the
+			// field so the operator knows both which entry to fix and
+			// which field is missing.
+			wantSubs:    []string{"delta-nohl", "half_life_days", "recency_delta"},
+			wantFileTag: true,
+		},
+		{
+			name:    "recency_noop with expected.items populated",
+			relPath: "recency/bad-noop-with-items.jsonl",
+			body: fmt.Sprintf(
+				`{"name":"noop-with-items","mode":"browse","half_life_days":1,"expected":{"ordering":"recency_noop","items":[%q]}}`,
+				ItemInfraOncallBoot),
+			wantSubs:    []string{"noop-with-items", "expected.items", "recency_noop"},
+			wantFileTag: true,
+		},
 	}
 
 	for _, tc := range cases {

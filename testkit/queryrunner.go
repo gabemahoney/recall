@@ -153,6 +153,17 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 		return runPaginatedEntry(ctx, h, entry, queryOpts)
 	}
 
+	// Recency-ordering entries branch into a paired biased-vs-unbiased
+	// walk. Dispatch through core.QueryPage on BOTH legs so the SR-5.3
+	// decay stage is reachable via the paginated orchestrator's
+	// HalfLifeDays plumbing (single-shot core.Query has no exported
+	// hook for the decay option today). Each leg evaluates a specific
+	// predicate — rank-rise for recency_delta, envelope-order identity
+	// for recency_noop — rather than the ordinal evaluate() switch.
+	if entry.Expected.Ordering == OrderingRecencyDelta || entry.Expected.Ordering == OrderingRecencyNoop {
+		return runRecencyEntry(ctx, h, entry, queryOpts)
+	}
+
 	req := buildRequest(entry)
 	envs, err := core.Query(ctx, h.Store, req, queryOpts...)
 	if err != nil {
@@ -540,4 +551,136 @@ func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, categor
 	tb.Helper()
 	entries := LoadQueriesInCategory(tb, h, category)
 	return RunAll(ctx, h, entries, opts...)
+}
+
+// runRecencyEntry drives the SR-10.4 biased-vs-unbiased paired walk
+// for entries whose expected.ordering is recency_delta or
+// recency_noop. Both legs dispatch through core.QueryPage so the
+// SR-5.3 decay stage is reachable via the paginated orchestrator's
+// HalfLifeDays plumbing (single-shot core.Query has no exported hook
+// for the decay QueryOption).
+//
+// Assertions:
+//
+//   - recency_delta: every expected.items ID appears in BOTH result
+//     sets AND its ordinal rank in the biased leg is strictly less
+//     than in the unbiased leg (a "recent moves up" pin). The
+//     acceptance predicate is per-item, so an entry can list one
+//     riser without over-constraining the rest of the ranking.
+//   - recency_noop: the biased and unbiased leg produce byte-identical
+//     item-ID sequences. The acceptance predicate is item-ID identity
+//     (not envelope score) so a caller can pin either the time-range
+//     guard OR the browse-dispatch guard from SR-5.3 without leaking
+//     the decay math into a testdata expectation.
+func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
+	fail := func(msg string) RunResult {
+		return RunResult{
+			Entry:          entry,
+			FailureMessage: fmt.Sprintf("%s (%s:%d): %s", entry.Name, entry.File, entry.Line, msg),
+		}
+	}
+	filter, err := core.NewFilter(entry.FilterSpec)
+	if err != nil {
+		// Loader guaranteed this can't fail; a regression here should
+		// crash loudly during dev, not degrade a test suite.
+		panic(fmt.Sprintf("testkit.runRecencyEntry: core.NewFilter for pre-validated spec: %v", err))
+	}
+	baseReq := core.PageRequest{
+		Filter:    filter,
+		K:         entry.K,
+		KHasValue: entry.K > 0,
+		Text:      entry.Text,
+		Mode:      entry.Mode,
+	}
+
+	biasedReq := baseReq
+	biasedReq.HalfLifeDays = entry.HalfLifeDays
+	biasedPage, err := core.QueryPage(ctx, h.Store, biasedReq, queryOpts...)
+	if err != nil {
+		return fail(fmt.Sprintf("core.QueryPage(biased) returned error: %v", err))
+	}
+	unbiasedPage, err := core.QueryPage(ctx, h.Store, baseReq, queryOpts...)
+	if err != nil {
+		return fail(fmt.Sprintf("core.QueryPage(unbiased) returned error: %v", err))
+	}
+
+	extByID := externalIDsByInternalID(h)
+	collect := func(envs []coretype.Envelope) ([]int64, []string) {
+		ids := make([]int64, 0, len(envs))
+		ext := make([]string, 0, len(envs))
+		for _, e := range envs {
+			if len(e.Constituents) == 0 {
+				ids = append(ids, 0)
+				ext = append(ext, "<no-constituent>")
+				continue
+			}
+			id := e.Constituents[0].ItemID
+			ids = append(ids, id)
+			ext = append(ext, extByID[id])
+		}
+		return ids, ext
+	}
+	biasedIDs, biasedExt := collect(biasedPage.Results)
+	unbiasedIDs, unbiasedExt := collect(unbiasedPage.Results)
+
+	res := RunResult{Entry: entry}
+	res.Envelopes = biasedPage.Results
+	res.GotIDs = biasedIDs
+	res.GotExternalIDs = biasedExt
+
+	switch entry.Expected.Ordering {
+	case OrderingRecencyNoop:
+		if len(biasedIDs) != len(unbiasedIDs) {
+			return fail(fmt.Sprintf(
+				"recency_noop: biased length %d != unbiased length %d\n  biased:   [%s]\n  unbiased: [%s]",
+				len(biasedIDs), len(unbiasedIDs),
+				strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
+		}
+		for i, id := range biasedIDs {
+			if unbiasedIDs[i] != id {
+				return fail(fmt.Sprintf(
+					"recency_noop: item-ID sequence differs at position %d "+
+						"(biased=%s, unbiased=%s); SR-5.3 guard failed to skip the decay stage\n"+
+						"  biased:   [%s]\n  unbiased: [%s]",
+					i, biasedExt[i], unbiasedExt[i],
+					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
+			}
+		}
+		res.Passed = true
+		return res
+
+	case OrderingRecencyDelta:
+		indexOf := func(ids []int64, want int64) int {
+			for i, id := range ids {
+				if id == want {
+					return i
+				}
+			}
+			return -1
+		}
+		for i, wantID := range entry.Expected.ItemIDs {
+			wantExt := entry.Expected.Items[i]
+			br := indexOf(biasedIDs, wantID)
+			ur := indexOf(unbiasedIDs, wantID)
+			if br < 0 || ur < 0 {
+				return fail(fmt.Sprintf(
+					"recency_delta: expected riser %q missing from one or both legs "+
+						"(biased_rank=%d, unbiased_rank=%d; -1 == absent)\n"+
+						"  biased:   [%s]\n  unbiased: [%s]",
+					wantExt, br, ur,
+					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
+			}
+			if !(br < ur) {
+				return fail(fmt.Sprintf(
+					"recency_delta: expected riser %q did NOT move up "+
+						"(biased_rank=%d must be strictly less than unbiased_rank=%d)\n"+
+						"  biased:   [%s]\n  unbiased: [%s]",
+					wantExt, br, ur,
+					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
+			}
+		}
+		res.Passed = true
+		return res
+	}
+	return fail(fmt.Sprintf("internal: runRecencyEntry called with ordering %q", entry.Expected.Ordering))
 }

@@ -1,0 +1,25 @@
+# SR-10.4 recency-bias on/off delta entry (t3.o7w.8b.og.ep).
+#
+# Query: TokenFreq (lexical). The two items carrying TokenFreq have
+# a pinned relative BM25 order (FreqRelativeOrder in constants.go):
+#   [0] ItemAlphaFreqTriple  (2027-01-13, TF=3)  ← higher BM25
+#   [1] ItemAlphaFreqSingle  (2027-01-14, TF=1)  ← lower BM25 but 1 day newer
+#
+# The TF ratio drives the unbiased BM25 gap to roughly 1.5× (fake
+# BM25 with saturation). Under a 1-day half-life, the newer item's
+# recency factor is 2× the older item's, which is more than enough
+# to overcome the 1.5× BM25 gap and flip their order — so
+# AlphaFreqSingle (originally rank 1) rises to rank 0.
+#
+# Lexical mode is chosen deliberately: BM25 scores are strictly
+# positive, so the multiplicative decay direction is unambiguous.
+# Semantic-mode scores can be negative on this corpus (the
+# distance→similarity transform in internal/store/semantic.go can
+# yield <0 for unrelated items), and multiplying a negative score
+# by a huge positive factor flips the sort direction, which would
+# make the on/off delta assertion depend on embedder score signs.
+#
+# The corpus contains exactly two TokenFreq-bearing items (pinned by
+# testkit self-tests), so decay is applied to that two-item set —
+# no cross-scope noise, no widened-retrieval interference.
+{"name":"freq_recent_moves_up","mode":"lexical","text":"photonleap","k":5,"half_life_days":1,"expected":{"ordering":"recency_delta","items":["corp-alpha-freq-single"]}}

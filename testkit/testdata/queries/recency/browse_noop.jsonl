@@ -1,0 +1,13 @@
+# SR-10.4 recency-bias no-op-under-browse entry (t3.o7w.8b.og.ep).
+#
+# Browse (no text) dispatches through browseQuery in core.Query and
+# returns BEFORE the decay call site — the "no text" guard falls out
+# of the dispatch shape rather than an explicit early-return in the
+# decay stage itself. This entry pins the invariant at the testkit
+# schema layer: a browse-mode entry with a positive half_life_days
+# must return the identical timestamp-ordered slice on both the
+# biased and unbiased leg.
+#
+# Scope is pinned to a single channel so the browse slice is small,
+# deterministic, and cheap to compare envelope-by-envelope.
+{"name":"browse_is_noop_under_recency_bias","mode":"browse","filter":{"scope":"eng-infra-emberwatch"},"k":10,"half_life_days":1,"expected":{"ordering":"recency_noop","items":[]}}

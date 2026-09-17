@@ -1,0 +1,18 @@
+# SR-10.4 recency-bias no-op-under-time-range entry (t3.o7w.8b.og.ep).
+#
+# When the filter carries an after OR before bound, SR-5.3 mandates
+# the decay stage be skipped SILENTLY — an explicit time range
+# already constrains the time dimension, so re-weighting on top of
+# it would be a double-application. The core guard lives in
+# internal/core/query.go:
+#
+#   if cfg.halfLifeDays > 0 && !req.Filter.hasTimeRange() { ... }
+#
+# This entry pairs a semantic-mode incident-review query with a
+# time-range filter that includes the entire gradient (TimestampBeforeAll
+# ≤ items ≤ TimestampAfterAll) AND an aggressive 1-day half-life.
+# The runner runs both legs (with and without half_life_days) and
+# asserts byte-identical item-ID sequence — a regression that let
+# the decay stage fire despite the time range would flip the top
+# item and this pin would surface it.
+{"name":"incident_review_time_ranged_is_noop","mode":"semantic","text":"documenting takeaways from the recent production disruption","k":10,"filter":{"after":"2027-01-01T00:00:00Z","before":"2027-03-01T00:00:00Z"},"half_life_days":1,"expected":{"ordering":"recency_noop","items":[]}}

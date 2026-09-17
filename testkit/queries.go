@@ -129,6 +129,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -166,6 +167,25 @@ const (
 
 	// OrderingEmpty — the query must return no envelopes.
 	OrderingEmpty QueryOrdering = "empty"
+
+	// OrderingRecencyDelta — the entry must be re-run with and without
+	// its half_life_days knob; every expected.items ID must appear in
+	// BOTH result sets AND its ordinal rank in the biased run must be
+	// strictly less than in the unbiased run (SR-10.4 "≥1 doc changes
+	// ordinal rank, recent moves up"). Requires half_life_days > 0 at
+	// load time — the runner has nothing to compare against otherwise.
+	OrderingRecencyDelta QueryOrdering = "recency_delta"
+
+	// OrderingRecencyNoop — the entry must be re-run with and without
+	// its half_life_days knob; the two envelope sequences (by item ID)
+	// must be identical (SR-10.4 no-op equality for time-range and
+	// browse). Requires half_life_days > 0 at load time — a no-op
+	// assertion with the parameter absent from both sides would prove
+	// nothing about the SR-5.3 guard actually firing. expected.items is
+	// unused for this ordering; the loader requires it to be empty so a
+	// stray ID next to recency_noop fails at load rather than being
+	// silently ignored.
+	OrderingRecencyNoop QueryOrdering = "recency_noop"
 )
 
 // QueryEntry is one loaded, validated entry. External IDs on
@@ -241,6 +261,18 @@ type QueryEntry struct {
 	//     both the loader validation and the runner's setup step to
 	//     be idempotent across pages.
 	Paginate bool
+
+	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage when
+	// the runner dispatches through core.QueryPage (E6). 0 is the
+	// disabled sentinel — the field was omitted from the entry file and
+	// the runner takes the un-decayed path. Loader-time validation
+	// rejects <=0, ±Inf, and NaN when the field is present, mirroring
+	// the CLI guard in cmd/recall/query.go so a mis-authored entry
+	// never reaches the runner (the presence-vs-omission distinction
+	// is carried by the rawEntry pointer field — an on-disk explicit
+	// `"half_life_days":0` is a load error, whereas OMISSION defaults
+	// to disabled and imposes no validation).
+	HalfLifeDays float64
 }
 
 // SetupAnnotation is one loaded, validated setup step. Item is the
@@ -302,6 +334,7 @@ type rawEntry struct {
 	Filter           *rawFilter         `json:"filter,omitempty"`
 	Expected         rawExpected        `json:"expected"`
 	FakeTierOnly     bool               `json:"fake_tier_only,omitempty"`
+	HalfLifeDays     *float64           `json:"half_life_days,omitempty"`
 	Paginate         bool               `json:"paginate,omitempty"`
 	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
 }
@@ -584,6 +617,63 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		}
 	}
 
+	// Half-life validation (SR-5.3 surface parity at the testkit
+	// schema layer, mirroring the CLI guard in cmd/recall/query.go).
+	// The pointer-vs-value distinction on rawEntry.HalfLifeDays keeps
+	// "field omitted" (nil → disabled) separate from an explicit
+	// on-disk `"half_life_days":0` (rejected as a mis-authored
+	// disabled sentinel that would silently no-op the decay stage the
+	// entry claims to exercise). ±Inf and NaN are rejected here so
+	// they can never reach core.QueryPage's HalfLifeDays field — the
+	// CLI rejects them at parse time; the entry-file surface must
+	// reject them at load time for the same reason.
+	var halfLifeDays float64
+	if raw.HalfLifeDays != nil {
+		v := *raw.HalfLifeDays
+		switch {
+		case math.IsNaN(v):
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: half_life_days: must be a positive finite number (got NaN)",
+				raw.Name)
+		case math.IsInf(v, 0):
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: half_life_days: must be a positive finite number (got %v)",
+				raw.Name, v)
+		case v <= 0:
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: half_life_days: must be > 0 (got %v)", raw.Name, v)
+		}
+		halfLifeDays = v
+	}
+
+	// Recency-ordering entries require half_life_days > 0 on-disk —
+	// a recency assertion with the parameter absent from both the
+	// biased and unbiased side would prove nothing about the SR-5.3
+	// guard actually firing. Non-recency orderings ignore the field
+	// and are unaffected.
+	if expected.Ordering == OrderingRecencyDelta || expected.Ordering == OrderingRecencyNoop {
+		if halfLifeDays <= 0 {
+			return QueryEntry{}, fmt.Errorf(
+				"entry %q: half_life_days: %s ordering requires an explicit "+
+					"positive half_life_days field (the runner needs a value to "+
+					"pass into the biased leg of the on/off comparison)",
+				raw.Name, expected.Ordering)
+		}
+	}
+	// Recency-noop expects biased/unbiased byte-identity on the item-ID
+	// sequence, not a top-k membership check — expected.items is unused
+	// and must be empty so a stray ID next to recency_noop can never
+	// silently pass. Recency-delta REQUIRES expected.items (the risers)
+	// — enforced via resolveExpected's "non-empty for non-empty
+	// orderings" path.
+	if expected.Ordering == OrderingRecencyNoop && len(expected.Items) > 0 {
+		return QueryEntry{}, fmt.Errorf(
+			"entry %q: expected.items: must be empty when ordering=%s (got %d) — "+
+				"the assertion is biased-vs-unbiased envelope-order identity, "+
+				"not a membership check",
+			raw.Name, OrderingRecencyNoop, len(expected.Items))
+	}
+
 	return QueryEntry{
 		Name:             raw.Name,
 		Mode:             mode,
@@ -594,6 +684,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		FakeTierOnly:     raw.FakeTierOnly,
 		Paginate:         raw.Paginate,
 		SetupAnnotations: setup,
+		HalfLifeDays:     halfLifeDays,
 	}, nil
 }
 
@@ -690,16 +781,20 @@ func buildFilterSpec(rf *rawFilter) (core.FilterSpec, error) {
 func resolveExpected(name string, raw rawExpected, h *Handle) (ExpectedResult, error) {
 	ordering := QueryOrdering(raw.Ordering)
 	switch ordering {
-	case OrderingExact, OrderingSet, OrderingEmpty:
+	case OrderingExact, OrderingSet, OrderingEmpty,
+		OrderingRecencyDelta, OrderingRecencyNoop:
 	default:
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.ordering: unknown %q "+
-			"(want exact | set | empty)", name, raw.Ordering)
+			"(want exact | set | empty | recency_delta | recency_noop)", name, raw.Ordering)
 	}
 	if ordering == OrderingEmpty && len(raw.Items) > 0 {
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: must be empty when ordering=empty (got %d)",
 			name, len(raw.Items))
 	}
-	if ordering != OrderingEmpty && len(raw.Items) == 0 {
+	// Non-empty orderings: exact | set | recency_delta each require at
+	// least one expected item. recency_noop's items-must-be-empty rule
+	// is enforced in validateAndResolve so this branch never sees it.
+	if ordering != OrderingEmpty && ordering != OrderingRecencyNoop && len(raw.Items) == 0 {
 		return ExpectedResult{}, fmt.Errorf("entry %q: expected.items: empty (use ordering=empty for a no-result assertion)",
 			name)
 	}

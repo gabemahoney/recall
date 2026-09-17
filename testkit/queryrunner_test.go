@@ -595,6 +595,30 @@ func TestRunEntry_SetupAnnotationsRunBeforeQuery(t *testing.T) {
 	}
 }
 
+// TestRunEntriesInCategory_Recency drives the three shipped recency
+// entries end-to-end on the fake-embedder tier. This is the SR-10.4
+// acceptance pin: all shipped recency/*.jsonl entries load and pass
+// through the runner with no manual inspection.
+func TestRunEntriesInCategory_Recency(t *testing.T) {
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	h := Load(t, Options{
+		Embedder: &EmbedderOptions{Kind: EmbedderFake, ConceptTable: ct},
+		Drain:    &DrainOptions{Mode: DrainFull},
+	})
+	results := RunEntriesInCategory(context.Background(), t, h, "recency")
+	if len(results) == 0 {
+		t.Fatalf("RunEntriesInCategory(recency): zero results — recency entries missing or category-name drift")
+	}
+	for _, r := range results {
+		if !r.Passed {
+			t.Errorf("recency entry %s failed: %s", r.Entry.Name, r.FailureMessage)
+		}
+	}
+}
+
 func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 	// This is a smoke check that the convenience entry point loads the
 	// requested category and executes it end-to-end. The dynamic
