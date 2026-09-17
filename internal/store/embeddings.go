@@ -5,9 +5,10 @@ package store
 //   • WriteEmbedding — replace-not-duplicate upsert into the vec0
 //     table. Rejects any write whose model ID is not the DB's
 //     recorded active model ID; if no active ID is recorded, the
-//     write is refused rather than silently bootstrapping (the embed
-//     worker must call SetActiveModelID explicitly after its probe,
-//     so the bootstrap decision is never buried inside a write path).
+//     write is refused rather than silently bootstrapping. Per E15
+//     t3.o7w.zn.3b.9m the active model ID is set ONLY by startup's
+//     config-driven routing (first-run initialization + the future
+//     upgrade flip); no worker or write path may set it implicitly.
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
 //     NOT touch canonical rows (SR-1.2 separation): an embedding is
@@ -58,16 +59,20 @@ const (
 const activeModelKey = "active_embedding_model_id"
 
 // ErrModelInactive is returned by WriteEmbedding when its ModelID is
-// not the DB's recorded active model ID. The embed worker's bootstrap
-// path wraps this into core.ProbeMismatchError for typed detection at
-// the core layer; the store returns the coarser sentinel here to
-// keep the store→core dependency direction clean (SR-7.1).
+// not the DB's recorded active model ID. Startup routing (E15) is
+// responsible for keeping the DB's active ID in sync with the operator-
+// declared config model; a worker whose probed embedder identity has
+// drifted from the DB's active ID hits this sentinel and its write is
+// rejected — the corrective action is an operator-driven model upgrade
+// via a serve restart with an updated model_config.yaml.
 var ErrModelInactive = errors.New("store: embedding model ID is not the active model")
 
 // ErrActiveModelUnset is returned when a write or read is attempted
 // against a DB that has no active model ID recorded. Fresh DBs start
-// here; the embed worker's contract is "probe, SetActiveModelID once,
-// then write". E15 owns the un-set path (upgrade mode).
+// here; per E15 t3.o7w.zn.3b.kc startup's first-run initialization
+// (D6) writes the config's model as the initial active ID before any
+// worker runs, so an unset ID reaching this path is a startup-order
+// bug (workers running before startup routing).
 var ErrActiveModelUnset = errors.New("store: active embedding model ID is unset")
 
 // Embedding is one row of the embeddings vec0 table. Scope may be
@@ -106,9 +111,9 @@ func (s *Store) GetActiveModelID(ctx context.Context) (string, bool, error) {
 // SetActiveModelID records id as the active embedding model ID. An
 // empty id clears the record — E15's upgrade-mode entry point uses
 // this to force a re-bootstrap. The store never sets this row
-// implicitly during a WriteEmbedding; the embed worker must decide
-// explicitly, so the bootstrap decision is grep-visible at the call
-// site.
+// implicitly during a WriteEmbedding; per E15 t3.o7w.zn.3b.9m only
+// startup routing (first-run initialization + the upgrade flip) may
+// call this method, so the lifecycle decision stays grep-visible.
 //
 // The write is idempotent on repeat and safe from a concurrent
 // WriteEmbedding because SQLite serializes writers (BusyTimeout).
@@ -131,9 +136,8 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 
 // WriteEmbedding upserts one embedding row. Idempotent on the vec0
 // primary key: a rewrite REPLACES rather than duplicating. Rejects
-// any ModelID that is not the current active model ID (SR-1.4) —
-// the embed worker converts that rejection into core.ProbeMismatchError
-// when it also observes a probe/active divergence.
+// any ModelID that is not the current active model ID (SR-1.4);
+// startup routing keeps the DB's active ID authoritative.
 //
 // SR-1.2 separation is preserved: no row in items/chunks/annotations
 // is read or written here. An embedding is data ABOUT an item, not

@@ -329,6 +329,16 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	}
 	socketPath := mcp.SocketPath(opts.StateDir)
 
+	// E15 t3.o7w.zn.3b.fy wired the config loader into serve; every
+	// resident process now refuses on a missing model_config.yaml.
+	// Cross-cutting acceptance tests that predate E15 don't know
+	// about the file, so testkit auto-writes a valid one naming the
+	// fake tier's model ID BEFORE the subprocess starts. Tests that
+	// intentionally exercise a config fault call WithMissingConfig /
+	// WithUnparsableConfig / WithConfigModel BEFORE StartServe — the
+	// helper is a no-op when the file already exists.
+	ensureFakeModelConfigForStartServe(tb, opts.StateDir, opts.Env)
+
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,
 		"--state-dir", opts.StateDir,

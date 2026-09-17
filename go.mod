@@ -8,6 +8,7 @@ require (
 	github.com/ncruces/go-sqlite3 v0.20.0
 	github.com/slack-go/slack v0.29.0
 	github.com/spf13/cobra v1.10.2
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

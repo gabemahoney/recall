@@ -797,37 +797,23 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item)
 	return err
 }
 
-// ensureBootstrap mirrors Worker.ensureBootstrap. The bootstrap logic
-// is duplicated (rather than shared) between the two workers because
-// each carries its own activeModelID cache — a shared bootstrap
-// helper would add cross-worker coupling for no code-size win.
+// ensureBootstrap mirrors Worker.ensureBootstrap. Per E15
+// t3.o7w.zn.3b.9m the worker itself no longer sets the active model
+// ID — startup's config-driven routing owns the lifecycle. Bootstrap
+// reads and caches the DB's recorded active model ID; if unset,
+// startup routing has not yet run and the worker refuses to run.
 func (w *ChunkWorker) ensureBootstrap(ctx context.Context) error {
 	w.bootstrapMu.Lock()
 	defer w.bootstrapMu.Unlock()
 	if w.bootstrapped {
 		return nil
 	}
-	probe, err := w.emb.Probe(ctx)
-	if err != nil {
-		return err
-	}
 	active, ok, err := w.store.GetActiveModelID(ctx)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		if err := w.store.SetActiveModelID(ctx, probe.ModelID); err != nil {
-			return err
-		}
-		w.activeModelID = probe.ModelID
-		w.bootstrapped = true
-		return nil
-	}
-	if active != probe.ModelID {
-		return &core.ProbeMismatchError{
-			ActiveModelID: active,
-			ProbedModelID: probe.ModelID,
-		}
+		return store.ErrActiveModelUnset
 	}
 	w.activeModelID = active
 	w.bootstrapped = true

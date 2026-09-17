@@ -69,6 +69,13 @@ func newChunkHarness(tb testing.TB) *chunkHarness {
 	}
 	tb.Cleanup(func() { _ = s.Close() })
 
+	// E15 t3.o7w.zn.3b.9m: seed the active model ID directly (startup
+	// routing owns that row now; the worker no longer bootstraps it
+	// from a first-drain probe).
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		tb.Fatalf("SetActiveModelID: %v", err)
+	}
+
 	tbl, err := fake.NewConceptTable(map[string][]string{
 		"chunker": {"chunker"},
 	})
@@ -927,6 +934,9 @@ func TestChunkWorker_NilResolver_DropsBoundaries(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
 
 	tbl, _ := fake.NewConceptTable(map[string][]string{"chunker": {"chunker"}})
 	emb, _ := fake.New(tbl)
@@ -985,6 +995,9 @@ func TestChunkWorker_ResolverError_RetriesRow_NoChunkWritten(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
 	tbl, _ := fake.NewConceptTable(map[string][]string{"chunker": {"chunker"}})
 	emb, _ := fake.New(tbl)
 
@@ -1124,6 +1137,9 @@ func TestChunkWorker_GracefulShutdown_CompletesInFlight(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
 	tbl, _ := fake.NewConceptTable(map[string][]string{"chunker": {"chunker"}})
 	emb, _ := fake.New(tbl)
 
@@ -1288,28 +1304,3 @@ func TestChunkWorker_StartRequeuesPriorInProgress(t *testing.T) {
 	}
 }
 
-// TestChunkWorker_ProbeMismatch_ReturnsTypedError guards the SR-1.4
-// active-model gate on the chunker path: with a pre-populated active
-// model ID that disagrees with the fake's probe result, Drain returns
-// core.ProbeMismatchError and writes nothing.
-func TestChunkWorker_ProbeMismatch_ReturnsTypedError(t *testing.T) {
-	h := newChunkHarness(t)
-	if err := h.store.SetActiveModelID(h.ctx, "some-other-model-v9"); err != nil {
-		t.Fatalf("SetActiveModelID: %v", err)
-	}
-	h.seedChunkSequence([]testkit.ChunkMsgSpec{
-		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
-		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: 2 * time.Minute},
-	})
-	_, err := h.wrk.Drain(h.ctx)
-	if err == nil {
-		t.Fatalf("Drain: want ProbeMismatchError, got nil")
-	}
-	var pme *core.ProbeMismatchError
-	if !errors.As(err, &pme) {
-		t.Fatalf("Drain: want ProbeMismatchError, got %T: %v", err, err)
-	}
-	if got := h.countChunks(); got != 0 {
-		t.Fatalf("chunks = %d, want 0 (mismatch aborts before write)", got)
-	}
-}

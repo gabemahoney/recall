@@ -49,6 +49,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
@@ -56,7 +57,38 @@ import (
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/internal/startup"
 )
+
+// coreEmbedderProber adapts a core.Embedder to config.Prober. Startup
+// (E15 t3.o7w.zn.3b.fy) probes the TEI backend BEFORE the store is
+// opened; the adapter lets the config loader stay decoupled from
+// internal/core while cmd/recall's existing embedder resolver stays the
+// single source of truth for backend selection.
+//
+// # Unreachable → indeterminate
+//
+// A core.BackendUnreachableError (dial refused, 5xx, TLS handshake,
+// context cancellation during dial, timeout) is a TRANSPORT failure,
+// not a "the backend cannot serve this model" verdict — see
+// team-lead's ruling on E15 fault iii. The adapter wraps unreachable
+// errors in config.ErrProbeUnreachable so the loader can detect the
+// case via errors.Is and skip fault iii/iv rather than refuse startup.
+// E14's availability aggregator then reports the embedder-down state
+// at runtime, matching the pre-E15 "come up degraded" contract.
+type coreEmbedderProber struct{ e core.Embedder }
+
+// ProbeModel satisfies config.Prober.
+func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error) {
+	p, err := a.e.Probe(ctx)
+	if err != nil {
+		if core.IsBackendUnreachable(err) {
+			return "", 0, fmt.Errorf("%w: %v", config.ErrProbeUnreachable, err)
+		}
+		return "", 0, err
+	}
+	return p.ModelID, p.Dim, nil
+}
 
 // DefaultRESTPort is the loopback TCP port the REST surface binds
 // when --rest-port is omitted. Chosen to sit outside the well-known
@@ -130,6 +162,38 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// E15 t3.o7w.zn.3b.fy: model_config.yaml is startup's
+			// earliest failure gate — it fires BEFORE the store is
+			// opened and BEFORE any upgrade routing. Each of the four
+			// refusal cases prints an operator-facing stderr line and
+			// exits non-zero via main. No fault case touches the DB
+			// or writes upgrade state.
+			//
+			// The Prober is a TEI (or fake) client resolved via the
+			// same env-var seam OpenRuntime will use for the workers;
+			// resolving here and again inside OpenRuntime is a small
+			// double-cost paid once at startup so this file stays free
+			// of the *store.Store handle the routing decision needs.
+			mcProber, err := resolveEmbedder()
+			if err != nil {
+				return fmt.Errorf("resolve embedder for model_config probe: %w", err)
+			}
+			mcResult, err := config.LoadModelConfig(
+				cmd.Context(), stateDir, serve.RequiredEmbeddingDim,
+				coreEmbedderProber{e: mcProber},
+			)
+			if err != nil {
+				var lce *config.LoadModelConfigError
+				if errors.As(err, &lce) {
+					// Refusal: print the operator-facing message
+					// verbatim to stderr and exit non-zero. cobra's
+					// SilenceErrors keeps main from double-printing.
+					fmt.Fprintln(stderr, "recall serve:", lce.Error())
+					return fmt.Errorf("model_config.yaml refused (%s)", lce.Kind)
+				}
+				return err
+			}
+
 			// Signal wiring. A single channel is reused for both
 			// the first (graceful) and second (force) signal so
 			// os/signal's dispatch stays deterministic: the runtime
@@ -153,6 +217,69 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// Close is idempotent; ensure we never leak the store
 			// even if a panic escapes the coordinator.
 			defer func() { _ = rt.Close() }()
+
+			// E15 t3.o7w.zn.3b.kc: startup routing. Now that the DB
+			// is open, compare the operator-declared config model
+			// against the DB's recorded active model and the durable
+			// upgrade-state row (owned by E14's schema). Route to one
+			// of four outcomes:
+			//
+			//   - normal        → proceed to Host.Run below.
+			//   - first-run     → SetActiveModelID(config.model) was
+			//                     performed by DecideStartup; proceed.
+			//   - upgrade       → placeholder hook point. The real
+			//                     upgrade engine is Epic Task 2 of E15;
+			//                     until it lands the process exits
+			//                     non-zero with a clear operator-facing
+			//                     message so a mismatched config never
+			//                     silently writes bad vectors.
+			//   - resume        → same placeholder posture as upgrade.
+			decision, err := startup.DecideStartup(
+				runCtx,
+				mcResult.Config.EmbeddingModel,
+				rt.Store,
+				availability.NewUpgradeStateReader(rt.Store.DB()),
+			)
+			if err != nil {
+				return err
+			}
+			switch decision.Kind {
+			case startup.KindNormalStartup:
+				fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
+					decision.PriorActiveModelID)
+			case startup.KindFirstRunInit:
+				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
+					decision.ConfigModelID)
+			case startup.KindUpgrade:
+				// Upgrade-mode entry (D7): serve continues so the SR-8
+				// status surface can answer with the upgrade reason
+				// from the moment of entry. Startup publishes the
+				// canonical durable upgrade-state row with
+				// (in_progress=1, done=0, total=0) via E14's writer;
+				// the aggregator's D5 precedence formats status +
+				// progress on every subsequent poll. The upgrade engine
+				// itself is Epic Task 2 — hook point below.
+				if err := availability.NewUpgradeStateWriter(rt.Store.DB()).SetInProgress(0, 0); err != nil {
+					return fmt.Errorf("startup: publish upgrade-state entry: %w", err)
+				}
+				fmt.Fprintf(stderr,
+					"recall serve: startup routing: upgrade required (old=%q, new=%q); "+
+						"upgrade engine not yet wired (E15 Epic Task 2) — status reports upgrading; writes idle-retry until the engine flips the active ID\n",
+					decision.PriorActiveModelID, decision.ConfigModelID)
+			case startup.KindResumeUpgrade:
+				// Resume path: the durable in-progress flag was already
+				// set by a prior run; DecideStartup already read the
+				// preserved (done, total). Progress MUST NOT be reset —
+				// SR-8 status renders the same counters an operator
+				// last saw. Serve continues; the upgrade engine will
+				// resume from those counters when it lands.
+				fmt.Fprintf(stderr,
+					"recall serve: startup routing: resume interrupted upgrade (in-progress, done=%d, total=%d); "+
+						"upgrade engine not yet wired (E15 Epic Task 2)\n",
+					decision.UpgradeState.Done, decision.UpgradeState.Total)
+			default:
+				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
+			}
 
 			// Cold-start Slack backfill (t3.o7w.ve.cf.2m). The
 			// zero-source-items check lives on Runtime so this

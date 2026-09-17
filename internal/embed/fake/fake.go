@@ -5,6 +5,55 @@
 // intent of the corpus / queries that also run against real TEI at
 // the release tier.
 //
+// # Test-tier env seams (RECALL_FAKE_*)
+//
+// Since the fake exists solely for SR-10.2 unit/acceptance tiers, a
+// small set of default-off env vars steer its Probe identity and
+// arm fault modes so an acceptance test driving `recall serve` as a
+// subprocess can reproduce SR-4.2 refusal cases and the never-wedge
+// clause. With NONE of these vars set, behaviour is byte-identical
+// to the pre-E15 fake — production selectors (RECALL_EMBEDDER,
+// RECALL_FAKE_CONCEPT_TABLE) are unchanged.
+//
+//	RECALL_FAKE_MODEL_ID        override the ModelID reported by
+//	                            Probe (default: fake.ModelID). Used
+//	                            by the two-model E15 tests to
+//	                            impersonate distinguishable models.
+//	RECALL_FAKE_PROBE_DIM       override the Dim reported by Probe
+//	                            (default: fake.Dim). A value that
+//	                            disagrees with the store's vec0
+//	                            dimension drives the E15 loader's
+//	                            fault-iv (dimension-mismatch) branch.
+//	RECALL_FAKE_REFUSE_PROBE    "1" arms Probe to return
+//	                            core.BackendUnreachableError — the
+//	                            SR-4.2 "unservable model" refusal.
+//	RECALL_FAKE_FAIL_AFTER_PROBE "1" arms every Embed/EmbedOne call
+//	                            AFTER the first Probe to return
+//	                            core.BackendUnreachableError. Drives
+//	                            E15's never-wedge acceptance: a
+//	                            successful probe followed by dead
+//	                            embed leg must exit non-zero, not
+//	                            idle not_operational.
+//	RECALL_FAKE_SLOW_MS         integer milliseconds per Embed call.
+//	                            Zero (default) is unarmed; positive
+//	                            values throttle the re-embed leg for
+//	                            progress-tick acceptance tests.
+//	RECALL_FAKE_PAUSE_AFTER_N   after N Embed calls, subsequent
+//	                            calls block until the file named by
+//	                            RECALL_FAKE_UNBLOCK_FILE exists.
+//	                            Zero (default) is unarmed.
+//	RECALL_FAKE_UNBLOCK_FILE    path polled to release paused Embed
+//	                            calls. Testkit owns the sidecar file
+//	                            (creation atomically signals
+//	                            "release everything now"); a missing
+//	                            path with PAUSE_AFTER_N set is a
+//	                            fatal wiring bug that surfaces on
+//	                            the first paused call.
+//
+// The env vars are read once at New() time so a mutation after
+// construction has no effect — matches the "backend identity is
+// fixed at boot" contract every real embedder honours.
+//
 // Design (per t3.o7w.cc.v8.n9):
 //
 //   - The concept table maps each concept keyword to a mutually
@@ -38,12 +87,38 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
+)
+
+// Env-var names — one exported constant per seam so tests and any
+// future config-side plumbing spell each name in exactly one place.
+const (
+	// EnvFakeModelID overrides the ModelID reported by Probe.
+	EnvFakeModelID = "RECALL_FAKE_MODEL_ID"
+	// EnvFakeProbeDim overrides the Dim reported by Probe (integer).
+	EnvFakeProbeDim = "RECALL_FAKE_PROBE_DIM"
+	// EnvFakeRefuseProbe — "1" makes Probe return BackendUnreachableError.
+	EnvFakeRefuseProbe = "RECALL_FAKE_REFUSE_PROBE"
+	// EnvFakeFailAfterProbe — "1" makes every Embed after Probe fail
+	// with BackendUnreachableError.
+	EnvFakeFailAfterProbe = "RECALL_FAKE_FAIL_AFTER_PROBE"
+	// EnvFakeSlowMs — integer milliseconds to sleep before each Embed.
+	EnvFakeSlowMs = "RECALL_FAKE_SLOW_MS"
+	// EnvFakePauseAfterN — after N successful Embed calls, block
+	// subsequent calls until the file named by EnvFakeUnblockFile
+	// exists.
+	EnvFakePauseAfterN = "RECALL_FAKE_PAUSE_AFTER_N"
+	// EnvFakeUnblockFile — path polled to release paused Embed calls.
+	EnvFakeUnblockFile = "RECALL_FAKE_UNBLOCK_FILE"
 )
 
 // ModelID is the fixed identity the fake reports through Probe. It
@@ -182,6 +257,19 @@ type Embedder struct {
 	// seeded PRNG). Computed once at construction so Embed is a
 	// pure read.
 	basis [][]float32
+
+	// Env-driven fault mode fields. Populated once at New() time; a
+	// zero-value fields group means the fake behaves identically to
+	// the pre-E15 shape.
+	modelIDOverride   string
+	dimOverride       int
+	refuseProbe       bool
+	failAfterProbe    bool
+	slowEmbed         time.Duration
+	pauseAfterN       int64
+	unblockFile       string
+	probeCalls        atomic.Int64
+	embedCalls        atomic.Int64
 }
 
 // New builds a fake Embedder. Returns an error only for a nil or
@@ -199,8 +287,55 @@ func New(table *ConceptTable, opts ...Option) (*Embedder, error) {
 		o(&cfg)
 	}
 	basis := generateBasis(len(table.entries), cfg.seed)
-	return &Embedder{table: table, basis: basis}, nil
+	e := &Embedder{table: table, basis: basis}
+	applyEnvSeams(e)
+	return e, nil
 }
+
+// applyEnvSeams reads the RECALL_FAKE_* env vars and populates the
+// fault-mode fields on e. Default-off: every unset var leaves the
+// corresponding field at its zero value.
+//
+// Malformed integer values (e.g. RECALL_FAKE_PROBE_DIM="banana") are
+// treated as unset — a loud panic here would break existing tests
+// that legitimately have leftover env from a sibling process. The
+// design intent is "operator can't accidentally trigger a fault";
+// tests always pass well-formed integers.
+func applyEnvSeams(e *Embedder) {
+	if v := os.Getenv(EnvFakeModelID); v != "" {
+		e.modelIDOverride = v
+	}
+	if v := os.Getenv(EnvFakeProbeDim); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			e.dimOverride = n
+		}
+	}
+	if os.Getenv(EnvFakeRefuseProbe) == "1" {
+		e.refuseProbe = true
+	}
+	if os.Getenv(EnvFakeFailAfterProbe) == "1" {
+		e.failAfterProbe = true
+	}
+	if v := os.Getenv(EnvFakeSlowMs); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			e.slowEmbed = time.Duration(n) * time.Millisecond
+		}
+	}
+	if v := os.Getenv(EnvFakePauseAfterN); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			e.pauseAfterN = int64(n)
+		}
+	}
+	if v := os.Getenv(EnvFakeUnblockFile); v != "" {
+		e.unblockFile = v
+	}
+}
+
+// unblockPollInterval is the poll cadence for the RECALL_FAKE_UNBLOCK_FILE
+// existence check. Kept short enough that a testkit-driven unblock is
+// picked up promptly and long enough that a paused subprocess does not
+// burn CPU. Not exported — internal detail.
+const unblockPollInterval = 25 * time.Millisecond
 
 // Embed applies embedOne to each input. Preserves order; no
 // deduplication.
@@ -209,6 +344,9 @@ func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, erro
 		return nil, errors.New("fake.Embedder.Embed: texts must be non-empty")
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := e.beforeEmbed(ctx); err != nil {
 		return nil, err
 	}
 	out := make([][]float32, len(texts))
@@ -223,13 +361,89 @@ func (e *Embedder) EmbedOne(ctx context.Context, text string) ([]float32, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := e.beforeEmbed(ctx); err != nil {
+		return nil, err
+	}
 	return e.embedOne(text), nil
 }
 
-// Probe returns the fixed fake identity and the fake's dimension.
-// Never errors: the fake has no backend to be unreachable from.
+// Probe returns the fake's identity — the ModelID and Dim overrides
+// (from RECALL_FAKE_MODEL_ID / RECALL_FAKE_PROBE_DIM) when set,
+// otherwise the fixed defaults. Returns core.BackendUnreachableError
+// when RECALL_FAKE_REFUSE_PROBE=1 (SR-4.2 "unservable" fixture).
 func (e *Embedder) Probe(ctx context.Context) (core.ProbeResult, error) {
-	return core.ProbeResult{ModelID: ModelID, Dim: Dim}, nil
+	e.probeCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return core.ProbeResult{}, err
+	}
+	if e.refuseProbe {
+		return core.ProbeResult{}, &core.BackendUnreachableError{
+			Op:  "probe",
+			Err: errors.New("fake: RECALL_FAKE_REFUSE_PROBE=1 (test-tier fault fixture)"),
+		}
+	}
+	id := ModelID
+	if e.modelIDOverride != "" {
+		id = e.modelIDOverride
+	}
+	dim := Dim
+	if e.dimOverride > 0 {
+		dim = e.dimOverride
+	}
+	return core.ProbeResult{ModelID: id, Dim: dim}, nil
+}
+
+// beforeEmbed is the fault-mode gate applied to every Embed and
+// EmbedOne call BEFORE the pure vector construction runs. Executes
+// three passes in order:
+//
+//  1. FailAfterProbe: if Probe has been called at least once and the
+//     fault is armed, return BackendUnreachableError.
+//  2. SlowEmbed: sleep for the configured duration (context-aware).
+//  3. PauseAfter: after N successful pre-fault calls have crossed
+//     beforeEmbed, block subsequent calls until the unblock file
+//     exists (or ctx expires).
+//
+// The embed-call counter increments before the fault checks so a
+// caller observing the counter through /some seam sees "attempts",
+// not "successes".
+func (e *Embedder) beforeEmbed(ctx context.Context) error {
+	count := e.embedCalls.Add(1)
+	if e.failAfterProbe && e.probeCalls.Load() > 0 {
+		return &core.BackendUnreachableError{
+			Op:  "embed",
+			Err: errors.New("fake: RECALL_FAKE_FAIL_AFTER_PROBE=1 (test-tier fault fixture)"),
+		}
+	}
+	if e.slowEmbed > 0 {
+		select {
+		case <-time.After(e.slowEmbed):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if e.pauseAfterN > 0 && count > e.pauseAfterN {
+		if e.unblockFile == "" {
+			return fmt.Errorf(
+				"fake: %s=%d requires %s to be set",
+				EnvFakePauseAfterN, e.pauseAfterN, EnvFakeUnblockFile,
+			)
+		}
+		// Poll for the unblock file. Existence releases every future
+		// call — the file is a rendez-vous flag, not a signal
+		// pipeline.
+		for {
+			if _, err := os.Stat(e.unblockFile); err == nil {
+				return nil
+			}
+			select {
+			case <-time.After(unblockPollInterval):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
 }
 
 // embedOne is the pure vector construction. It:

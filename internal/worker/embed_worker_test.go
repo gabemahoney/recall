@@ -18,15 +18,14 @@
 //     (PM boundary clarification on t3.o7w.cc.ey.na: E3 has NO
 //     delete-propagation path; deleted-item cases are seeded via
 //     synthetic store-level deletion only.)
-//   - active-ID bootstrap: unset → set from probe; mismatch →
-//     core.ProbeMismatchError; every WriteEmbedding stamps the
-//     current active ID.
+//   - active model stamping: every WriteEmbedding stamps the DB's
+//     recorded active model ID (set once by startup routing per E15
+//     t3.o7w.zn.3b.kc; the harness seeds it before the worker runs).
 package worker_test
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -178,6 +177,14 @@ func newHarness(tb testing.TB) *harness {
 		tb.Fatalf("store.Open: %v", err)
 	}
 	tb.Cleanup(func() { _ = s.Close() })
+
+	// E15 t3.o7w.zn.3b.9m: the worker no longer bootstraps the active
+	// model ID from a first-drain probe. Startup routing owns that row
+	// (D6 first-run initialization). Seed it here so the workers can
+	// run in isolation without a full startup routing pass.
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		tb.Fatalf("SetActiveModelID: %v", err)
+	}
 
 	tbl, err := fake.NewConceptTable(map[string][]string{
 		"greeting":       {"hello", "hi", "greetings"},
@@ -577,6 +584,11 @@ func TestEmbedWorker_ColdStartDrainsPreexistingRows(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	// E15 t3.o7w.zn.3b.9m: startup routing owns the active model ID.
+	// Seed it directly so the worker can run in isolation.
+	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+		t.Fatalf("SetActiveModelID: %v", err)
+	}
 
 	// Enqueue three item+embed pairs BEFORE any worker exists.
 	for i := 0; i < 3; i++ {
@@ -845,66 +857,6 @@ func TestEmbedWorker_NonEmbedKindsUntouched(t *testing.T) {
 	}
 }
 
-// TestEmbedWorker_Bootstrap_UnsetSetsFromProbe: with no active
-// model ID recorded, the first drain probes the embedder and
-// SetActiveModelID(probed). Subsequent writes stamp that same ID.
-func TestEmbedWorker_Bootstrap_UnsetSetsFromProbe(t *testing.T) {
-	h := newHarness(t)
-	// Pre-condition: fresh DB has no active ID.
-	if _, ok, err := h.store.GetActiveModelID(h.ctx); err != nil {
-		t.Fatalf("GetActiveModelID: %v", err)
-	} else if ok {
-		t.Fatalf("expected active model ID unset on fresh DB")
-	}
-	h.seedItem("boot-1", "hello boot")
-	if _, err := h.wrk.Drain(h.ctx); err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	got := h.activeModelIDMust()
-	if got != fake.ModelID {
-		t.Fatalf("active model ID = %q, want %q (probe result)", got, fake.ModelID)
-	}
-	if ids := h.embeddingModelIDs(); len(ids) != 1 || ids[0] != got {
-		t.Fatalf("embedding model_ids = %v, want [%q]", ids, got)
-	}
-}
-
-// TestEmbedWorker_Bootstrap_MismatchReturnsProbeMismatchError: with
-// a pre-existing active ID that DOES NOT match the probe, the first
-// drain returns core.ProbeMismatchError and writes NOTHING.
-func TestEmbedWorker_Bootstrap_MismatchReturnsProbeMismatchError(t *testing.T) {
-	h := newHarness(t)
-	// Pin the DB's active ID to something different from what the
-	// fake probe reports.
-	if err := h.store.SetActiveModelID(h.ctx, "some-other-model-v9"); err != nil {
-		t.Fatalf("SetActiveModelID: %v", err)
-	}
-	h.seedItem("mismatch-1", "hello mismatch")
-	_, err := h.wrk.Drain(h.ctx)
-	if err == nil {
-		t.Fatalf("Drain: want ProbeMismatchError, got nil")
-	}
-	if !core.IsProbeMismatch(err) {
-		t.Fatalf("Drain: want ProbeMismatchError, got %T: %v", err, err)
-	}
-	var pme *core.ProbeMismatchError
-	if !errors.As(err, &pme) {
-		t.Fatalf("errors.As ProbeMismatchError failed: %v", err)
-	}
-	if pme.ActiveModelID != "some-other-model-v9" || pme.ProbedModelID != fake.ModelID {
-		t.Fatalf("ProbeMismatchError fields = %+v", pme)
-	}
-	// No embedding was written, and the pending row is still
-	// pending (bootstrap failed BEFORE claim).
-	if n := h.countEmbeddings(); n != 0 {
-		t.Fatalf("embeddings = %d, want 0", n)
-	}
-	c := h.counts(coretype.PendingEmbed)
-	if c.Pending != 1 || c.Done != 0 || c.InProgress != 0 {
-		t.Fatalf("pending counts = %+v, want {P:1,D:0,IP:0}", c)
-	}
-}
-
 // TestEmbedWorker_AllWritesStampActiveModelID: after a mixed-item
 // drain, every embeddings row carries exactly the active model ID —
 // no stray writes escape the SR-1.4 gate.
@@ -1051,6 +1003,9 @@ func TestEmbedWorker_CrashSurvivesReopen(t *testing.T) {
 		s, err := store.Open(dir)
 		if err != nil {
 			t.Fatalf("store.Open: %v", err)
+		}
+		if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
+			t.Fatalf("SetActiveModelID: %v", err)
 		}
 		tbl, _ := fake.NewConceptTable(map[string][]string{"g": {"hello"}})
 		inner, _ := fake.New(tbl)

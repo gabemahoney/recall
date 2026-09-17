@@ -638,8 +638,8 @@ func TestWriteEmbedding_RefusesWhenActiveModelUnset(t *testing.T) {
 }
 
 // TestWriteEmbedding_RefusesWrongModelID: the write model ID must
-// equal the DB's active ID. A mismatch returns ErrModelInactive (the
-// store-layer sentinel that core.ProbeMismatchError wraps).
+// equal the DB's active ID. A mismatch returns ErrModelInactive — the
+// structural SR-1.4 gate that startup routing (E15) keeps authoritative.
 func TestWriteEmbedding_RefusesWrongModelID(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "wrong-mid-1", "wrong model body")

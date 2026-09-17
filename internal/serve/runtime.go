@@ -63,6 +63,12 @@ import (
 	"github.com/gabemahoney/recall/internal/worker"
 )
 
+// RequiredEmbeddingDim is the vec0 table dimension the config loader
+// (E15 t3.o7w.zn.3b.fy) compares against. Re-exported here so
+// cmd/recall/serve.go can name it without importing internal/store
+// directly (cmd/ store-handle firewall).
+const RequiredEmbeddingDim = store.EmbeddingDim
+
 // DefaultWorkerStopTimeout bounds each worker's Stop call during
 // Runtime.Close. Fifteen seconds gives an in-flight embed/chunk/
 // summary attempt time to complete cleanly (embed is typically

@@ -316,6 +316,15 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
+	// E15 t3.o7w.zn.3b.fy: `recall serve` refuses on a missing
+	// model_config.yaml. Every test that later runs the resident
+	// process against Load's state dir would need to spell the file
+	// itself — cross-cutting cost that testkit.Load absorbs. A
+	// default valid config naming the fake tier's model ID is
+	// written UNLESS one already exists (a caller that seeded a
+	// specific fault via WithMissingConfig / WithUnparsableConfig /
+	// WithConfigModel before Load keeps their shape).
+	ensureDefaultFakeModelConfig(tb, stateDir)
 	s, err := store.Open(stateDir)
 	if err != nil {
 		tb.Fatalf("testkit.Load: open store at %q: %v", stateDir, err)
@@ -344,6 +353,28 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		emb, err = buildEmbedder(opt.Embedder)
 		if err != nil {
 			tb.Fatalf("testkit.Load: build embedder: %v", err)
+		}
+		// E15 t3.o7w.zn.3b.9m removed the embed worker's auto-
+		// bootstrap of the DB's active model ID — the config-driven
+		// startup routing owns that lifecycle in production. In the
+		// unit-tier harness the config-loader path does not run, so
+		// Load bootstraps the row here on the caller's behalf: probe
+		// the constructed embedder for its identity and, when the
+		// caller has not already pinned an active model (via
+		// WithActiveModelInDB before Load), record it. This preserves
+		// the pre-E15 harness contract "Load + EmbedderOptions =
+		// ready-to-drain".
+		if existing, ok, gerr := s.GetActiveModelID(ctx); gerr != nil {
+			tb.Fatalf("testkit.Load: read active model ID: %v", gerr)
+		} else if !ok {
+			probe, perr := emb.Probe(ctx)
+			if perr != nil {
+				tb.Fatalf("testkit.Load: probe embedder for bootstrap: %v", perr)
+			}
+			if err := s.SetActiveModelID(ctx, probe.ModelID); err != nil {
+				tb.Fatalf("testkit.Load: bootstrap SetActiveModelID: %v", err)
+			}
+			_ = existing // silence "declared and not used" on the ok branch
 		}
 	}
 

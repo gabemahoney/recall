@@ -28,17 +28,15 @@
 //
 // The store write path deliberately does NOT auto-bootstrap the
 // active model ID (see internal/store/embeddings.go's DESIGN NOTE).
-// That bootstrap lives HERE: on the first drain call, Probe the
-// embedder, and
+// Per E15 t3.o7w.zn.3b.9m, the worker itself no longer sets the
+// active model ID. Startup's config-driven routing owns the lifecycle
+// (config loader validates + first-run initialization writes; the
+// upgrade flip is E15's Epic Task 2). ensureBootstrap in this file
+// therefore reads-and-caches only: if no active ID is recorded, the
+// worker refuses to run (startup must run first).
 //
-//   - if the DB has no active model ID → SetActiveModelID(probed);
-//   - if the DB has one and it disagrees with the probed ID → return
-//     core.ProbeMismatchError, a typed sentinel E15's upgrade flow
-//     removes.
-//
-// Keeping the bootstrap in the worker keeps the decision grep-visible
-// in one place. WriteEmbedding's ErrActiveModelUnset / ErrModelInactive
-// remain the store's structural gate.
+// WriteEmbedding's ErrActiveModelUnset / ErrModelInactive remain the
+// store's structural gate under SR-1.4.
 //
 // # Concurrency
 //
@@ -326,9 +324,10 @@ func (w *Worker) Stop(ctx context.Context) error {
 // ProcessOne; when the queue is empty it sleeps for pollInterval or
 // until Stop / ctx cancellation. Typed-unreachable errors from
 // ProcessOne are absorbed as retries; only genuinely fatal errors
-// (context cancelled, ProbeMismatchError) unwind the loop, and even
-// those never crash the process — the goroutine returns and its
-// sibling goroutines continue.
+// (context cancelled, store.ErrActiveModelUnset from a bootstrap that
+// ran before startup routing) unwind the loop, and even those never
+// crash the process — the goroutine returns and its sibling goroutines
+// continue.
 func (w *Worker) runLoop(ctx context.Context) {
 	for {
 		select {
@@ -340,11 +339,10 @@ func (w *Worker) runLoop(ctx context.Context) {
 		}
 		worked, err := w.ProcessOne(ctx)
 		if err != nil {
-			// ProbeMismatchError is the only path that reaches
-			// here today (Drain-style callers get errors; the
-			// background loop swallows them and idles until Stop).
-			// Sleep before the next attempt so a wedged bootstrap
-			// does not busy-loop.
+			// Fatal-to-caller errors reach here (Drain-style callers
+			// get them; the background loop swallows and idles until
+			// Stop). Sleep before the next attempt so a wedged
+			// bootstrap does not busy-loop.
 			w.clock.Sleep(ctx, w.pollInterval)
 			continue
 		}
@@ -409,9 +407,9 @@ func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 // (worked=true) when a row was claimed and its attempt finished
 // (whether the attempt completed or was retried). Returns
 // (worked=false) when no claimable row remained. Errors returned
-// here are fatal-to-the-caller conditions (bootstrap ProbeMismatch,
-// store IO failure); typed-unreachable embedder errors are absorbed
-// as retries and do not surface.
+// here are fatal-to-the-caller conditions (bootstrap unset active ID,
+// store IO failure); typed-unreachable embedder errors are absorbed as
+// retries and do not surface.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	_, worked, err := w.processOne(ctx)
 	return worked, err
@@ -550,37 +548,26 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow) error {
 	return nil
 }
 
-// ensureBootstrap is idempotent. First success caches the probed
-// model ID on the Worker; subsequent calls are a lock-check-return.
-// Typed-unreachable propagates so the caller (Drain) surfaces it —
-// the background runLoop swallows and retries via clock.Sleep.
+// ensureBootstrap is idempotent. First success caches the DB's
+// recorded active model ID on the Worker; subsequent calls are a
+// lock-check-return. Per E15 t3.o7w.zn.3b.9m the worker NEVER sets
+// the active model ID — startup's config-driven routing (first-run
+// initialization + upgrade flip) is the sole owner of that row.
+// A DB with no active ID recorded is a programmer / startup error
+// (workers should never start before startup routing has run), so
+// this method returns store.ErrActiveModelUnset unchanged.
 func (w *Worker) ensureBootstrap(ctx context.Context) error {
 	w.bootstrapMu.Lock()
 	defer w.bootstrapMu.Unlock()
 	if w.bootstrapped {
 		return nil
 	}
-	probe, err := w.emb.Probe(ctx)
-	if err != nil {
-		return err
-	}
 	active, ok, err := w.store.GetActiveModelID(ctx)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		if err := w.store.SetActiveModelID(ctx, probe.ModelID); err != nil {
-			return err
-		}
-		w.activeModelID = probe.ModelID
-		w.bootstrapped = true
-		return nil
-	}
-	if active != probe.ModelID {
-		return &core.ProbeMismatchError{
-			ActiveModelID: active,
-			ProbedModelID: probe.ModelID,
-		}
+		return store.ErrActiveModelUnset
 	}
 	w.activeModelID = active
 	w.bootstrapped = true
