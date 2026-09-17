@@ -1,0 +1,166 @@
+package acceptance
+
+// Binding-purity regression test (t3.o7w.w7.5k.z7). Drives the SR-7.1
+// import-graph analyzer (testkit/audit) against the real thin-binding
+// packages and proves the analyzer's negative sensitivity via a
+// synthetic fixture whose sole production import is a forbidden path.
+//
+// Scenarios:
+//
+//   (a) Positive gate — Analyze(internal/mcp + internal/rest,
+//       DefaultBindingForbidden) returns zero violations. A regression
+//       here signals a real SR-7.1 breach: a binding acquired a
+//       forbidden below-core import.
+//
+//   (b) Negative sensitivity — a fixture package written under
+//       t.TempDir(), whose only production import is
+//       internal/store, is analyzed with DefaultBindingForbidden. We
+//       assert exactly one violation is reported and it names the
+//       expected import + reason. build.ImportDir happily parses the
+//       fixture even though it is not module-resolvable, because the
+//       analyzer never asks the loader to type-check the imports —
+//       pkg.Imports comes straight from the parser.
+//
+//   (c) cmd/recall purity — the composition-root binary must also be
+//       thin-binding-pure per the main.go charter. Reuses
+//       DefaultBindingForbidden without extension.
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gabemahoney/recall/testkit/audit"
+)
+
+func TestBindingPurity_RealBindings(t *testing.T) {
+	t.Parallel()
+
+	cfg := audit.Config{
+		Targets: []audit.Target{
+			{ImportPath: "github.com/gabemahoney/recall/internal/mcp"},
+			{ImportPath: "github.com/gabemahoney/recall/internal/rest"},
+		},
+		Forbidden: audit.DefaultBindingForbidden,
+	}
+
+	violations, err := audit.Analyze(cfg)
+	if err != nil {
+		t.Fatalf("audit.Analyze on real bindings: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("SR-7.1 binding purity breached — %d violation(s):\n%s",
+			len(violations), audit.FormatViolations(violations))
+	}
+}
+
+func TestBindingPurity_CmdRecallNoStore(t *testing.T) {
+	t.Parallel()
+
+	// cmd/recall is the composition root — it LEGITIMATELY imports
+	// internal/embed/* backends to wire them (that's the whole point
+	// of a composition root, per the main.go charter). It must still
+	// never touch internal/store directly; store access lives inside
+	// core. This asserts that narrower charter with a bespoke
+	// Forbidden set rather than DefaultBindingForbidden.
+	cfg := audit.Config{
+		Targets: []audit.Target{
+			{ImportPath: "github.com/gabemahoney/recall/cmd/recall"},
+		},
+		Forbidden: []audit.Rule{{
+			Path:   "github.com/gabemahoney/recall/internal/store",
+			Reason: "cmd/recall charter: store access lives inside core, not the composition root.",
+		}},
+	}
+
+	violations, err := audit.Analyze(cfg)
+	if err != nil {
+		t.Fatalf("audit.Analyze on cmd/recall: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("cmd/recall charter breached — %d violation(s):\n%s",
+			len(violations), audit.FormatViolations(violations))
+	}
+}
+
+func TestBindingPurity_NegativeSensitivity(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	// A minimal package whose sole production import is the forbidden
+	// internal/store path. The blank import means the parser records
+	// it in pkg.Imports without any downstream symbol reference — the
+	// analyzer reads pkg.Imports, so this is the tightest positive
+	// signal we can generate.
+	src := `package badbinding
+
+import _ "github.com/gabemahoney/recall/internal/store"
+`
+	if err := os.WriteFile(filepath.Join(dir, "badbinding.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	cfg := audit.Config{
+		Targets:   []audit.Target{{Dir: dir}},
+		Forbidden: audit.DefaultBindingForbidden,
+	}
+
+	violations, err := audit.Analyze(cfg)
+	if err != nil {
+		t.Fatalf("audit.Analyze on fixture: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("fixture: want exactly 1 violation, got %d:\n%s",
+			len(violations), audit.FormatViolations(violations))
+	}
+	v := violations[0]
+	if v.Import != "github.com/gabemahoney/recall/internal/store" {
+		t.Errorf("violation.Import = %q, want internal/store", v.Import)
+	}
+	if v.Package != dir {
+		t.Errorf("violation.Package = %q, want fixture dir %q", v.Package, dir)
+	}
+	if v.Reason == "" {
+		t.Errorf("violation.Reason is empty; DefaultBindingForbidden should carry an SR-7.1 rationale")
+	}
+}
+
+func TestBindingPurity_CustomRuleAgainstFixture(t *testing.T) {
+	t.Parallel()
+
+	// A second fixture proves Config.Forbidden is honored even when the
+	// forbidden path is a synthetic, non-existent module path — the
+	// analyzer is pure string equality on pkg.Imports, so this pins
+	// that contract explicitly.
+	dir := t.TempDir()
+	src := `package fakebinding
+
+import _ "example.com/forbidden/pkg"
+`
+	if err := os.WriteFile(filepath.Join(dir, "fakebinding.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	cfg := audit.Config{
+		Targets: []audit.Target{{Dir: dir}},
+		Forbidden: []audit.Rule{{
+			Path:   "example.com/forbidden/pkg",
+			Reason: "synthetic rule under test",
+		}},
+	}
+
+	violations, err := audit.Analyze(cfg)
+	if err != nil {
+		t.Fatalf("audit.Analyze on fake fixture: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("fake fixture: want exactly 1 violation, got %d:\n%s",
+			len(violations), audit.FormatViolations(violations))
+	}
+	if got, want := violations[0].Import, "example.com/forbidden/pkg"; got != want {
+		t.Errorf("violation.Import = %q, want %q", got, want)
+	}
+	if got, want := violations[0].Reason, "synthetic rule under test"; got != want {
+		t.Errorf("violation.Reason = %q, want %q", got, want)
+	}
+}

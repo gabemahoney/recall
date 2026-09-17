@@ -1,0 +1,938 @@
+package testkit
+
+// Cross-surface query runner (SR-10.2, E10 Task 4 subtask s5). Exported
+// infrastructure that lets an acceptance test drive one SurfaceRequest
+// through the CLI (subprocess), REST (loopback POST), and MCP (SDK
+// client over unix socket) surfaces against the SAME resident
+// `recall serve` process, then structurally compare the *core.Page each
+// returned.
+//
+// # Shape and forward compatibility (see queryrunner.go)
+//
+// The E2 core-executor runner in queryrunner.go pins the extension
+// rule: E10 adds surface executors in a new file, never a rewrite of
+// the core file. This file is that new file. The three surface
+// executors here (RunCLI, RunREST, RunMCP) each accept a SurfaceRequest
+// and return a *core.Page — decoded into the shared envelope shape so a
+// caller can diff structurally rather than by wire form. CheckEquivalence
+// consumes the map of surface-name → *core.Page and reports divergence.
+//
+// # Assertions and control flow
+//
+// Nothing in this file asserts via testing.TB.Fatalf on wire behaviour:
+// the executors return (page, err) so a test can pin its own diagnostic.
+// The one place we accept a testing.TB is for build-cache warmup and
+// t.Cleanup wiring — consistent with the rest of testkit (see Load).
+//
+// # SQLite discipline
+//
+// Load holds the store handle open; the serve subprocess opens the
+// same SQLite file. The store uses WAL journal mode (see
+// internal/store/store_test.go TestOpen_JournalModeIsWAL) which lets
+// concurrent readers run against the last-committed snapshot without
+// blocking a writer. Callers who prefer belt-and-braces close the
+// Load-side Handle (via Handle.Close) before StartServe — see
+// test/acceptance/serve_lifecycle_test.go's prepareStateDir for the
+// pattern. StartServe does not close a Load handle for you; that would
+// hide the caller's own lifecycle mistake.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/rest"
+)
+
+// Default readiness / shutdown timeouts. Mirrored from the acceptance
+// suite's serve_lifecycle_test.go constants so a suite that shares a
+// harness with the lifecycle tests sees identical behaviour.
+const (
+	// DefaultReadinessTimeout bounds the wait for BOTH surfaces (REST
+	// loopback + MCP unix socket) to accept a connection after Start.
+	DefaultReadinessTimeout = 15 * time.Second
+
+	// DefaultShutdownTimeout bounds the SIGTERM → Wait window on Close.
+	// Generous so a wedged subprocess still exits within one test-scope
+	// budget; tight enough that a hung shutdown fails the suite.
+	DefaultShutdownTimeout = 20 * time.Second
+
+	// mcpDialTimeout bounds the socket dial + SDK initialize handshake.
+	// Independent of readiness — readiness already proved the socket
+	// accepts a connection.
+	mcpDialTimeout = 5 * time.Second
+
+	// httpDefaultTimeout bounds one REST round-trip. Generous for -race.
+	httpDefaultTimeout = 10 * time.Second
+)
+
+// SurfaceRequest is the surface-neutral query shape. Fields mirror the
+// three wire surfaces exactly:
+//
+//   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--after/
+//     --before/--filter/--k/--max-total/--cursor/--half-life-days/
+//     --mode/--json).
+//   - REST: internal/rest.queryRequest JSON body.
+//   - MCP:  internal/mcp.queryArgs JSON body.
+//
+// Pointer discipline mirrors the wire types: K and HalfLifeDays are
+// pointers so "absent" and "explicitly zero" are distinguishable
+// (matches the CLI's cobra.Flag.Changed check and the REST/MCP
+// pointer-body decode). Filter Value is a *string so a bare key-exists
+// predicate (nil Value) round-trips distinctly from `key=` empty-string
+// equality.
+type SurfaceRequest struct {
+	Text   string
+	Mode   string
+	Source string
+	Scope  string
+	Author string
+	After  string
+	Before string
+
+	// Filters is the repeated key/value predicate. A nil Value is the
+	// bare "key exists" predicate; a non-nil empty-string Value is
+	// strict empty-string equality.
+	Filters []SurfaceFilter
+
+	// HalfLifeDays > 0 arms SR-5.3 recency-bias. Nil means "flag
+	// omitted"; a non-nil zero/negative/non-finite value is a surface
+	// validation error the executor surfaces verbatim.
+	HalfLifeDays *float64
+
+	// K is the requested page size. Nil means "flag omitted" (core
+	// default applies); a non-nil zero is a surface validation error.
+	K *int
+
+	// MaxTotal is the SR-5.4 cumulative delivery cap. Zero means
+	// omit; non-zero flows through to every surface identically.
+	MaxTotal int
+
+	// Cursor, when non-empty, resumes a prior chain. Exclusive with
+	// every fresh-query field above — surface validation on all three
+	// bindings enforces the exclusion.
+	Cursor string
+}
+
+// SurfaceFilter is one filters[] entry. Value is a *string so absent
+// (bare key predicate) and present-empty (`key=` strict empty match)
+// stay distinguishable end-to-end.
+type SurfaceFilter struct {
+	Key   string
+	Value *string
+}
+
+// ServeOptions controls a StartServe invocation. StateDir is required;
+// callers prepare it via testkit.Load (h.Close closes the store handle,
+// leaving the SQLite file for the subprocess to open) or supply a
+// pre-populated directory built by other means.
+type ServeOptions struct {
+	// StateDir is the resolved SQLite state directory. Required.
+	StateDir string
+
+	// Env is extra "KEY=VALUE" pairs appended to the sanitised child
+	// env (see sanitisedServeEnv). Use this to set test seams like
+	// RECALL_SHUTDOWN_GRACE / RECALL_EMBEDDER without leaking into
+	// other subprocesses.
+	Env []string
+
+	// ReadinessTimeout overrides DefaultReadinessTimeout when non-zero.
+	ReadinessTimeout time.Duration
+
+	// ShutdownTimeout overrides DefaultShutdownTimeout when non-zero.
+	ShutdownTimeout time.Duration
+
+	// RESTPort pins the REST loopback port. Zero means "pick a free
+	// ephemeral port from :0"; pinning is useful for the startup-
+	// failure scenario where a test pre-occupies the port.
+	RESTPort int
+}
+
+// ServeHarness owns one live `recall serve` subprocess plus the
+// transport-layer artifacts the three executors consume. Fields are
+// exported so tests can inspect the buffered subprocess output on a
+// failure without another accessor.
+type ServeHarness struct {
+	StateDir   string
+	RESTPort   int
+	BaseURL    string
+	SocketPath string
+	BinPath    string
+
+	// Env is the caller-supplied ServeOptions.Env recorded at
+	// StartServe time. RunCLI appends it to sanitisedServeEnv() so
+	// the CLI subprocess sees BYTE-IDENTICAL environment to the
+	// resident serve process — critical for semantic/hybrid queries
+	// where the embedder tier is picked from RECALL_EMBEDDER +
+	// tier-specific knobs (RECALL_TEI_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE).
+	// One source of truth: whatever a test passed to ServeOptions.Env
+	// flows into every executor.
+	Env []string
+
+	// Cmd is the running subprocess. ProcessState is nil until Close
+	// (or an out-of-band exit) is observed.
+	Cmd *exec.Cmd
+
+	// Output captures combined stdout+stderr from the subprocess for
+	// post-mortem. Race-safe (exec's fd goroutines write concurrently
+	// with the caller's reads).
+	Output *SafeBuffer
+
+	shutdownTimeout time.Duration
+	closeOnce       sync.Once
+	closeErr        error
+}
+
+// SafeBuffer is a race-safe io.Writer for capturing subprocess output.
+// Exported because ServeHarness.Output is exported and tests do read it
+// directly. Concurrent Write/String calls are safe.
+type SafeBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+// Write appends p to the buffer.
+func (b *SafeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+// String returns the accumulated bytes as a string.
+func (b *SafeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+// binOnce caches the `go build ./cmd/recall` output across every
+// StartServe call in a single `go test` invocation. Placed at package
+// scope so parallel subtests share one binary; the sync.Once records
+// success (binPath) or failure (binErr) once and every subsequent
+// caller sees the same result.
+var (
+	surfaceBinOnce sync.Once
+	surfaceBinPath string
+	surfaceBinErr  error
+)
+
+// EnsureRecallBinary builds the recall binary if it has not been built
+// this test run and returns the absolute path. Errors are returned to
+// the caller (not fatalled); callers that already hold a testing.TB
+// typically pass it via StartServe which converts the error into a tb
+// diagnostic.
+//
+// The output lives in an os.MkdirTemp directory that is intentionally
+// not registered for cleanup — sync.Once means we don't know which test
+// to attach a Cleanup to. The whole tree lives under $TMPDIR and is
+// reaped by the OS.
+func EnsureRecallBinary() (string, error) {
+	surfaceBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "recall-testkit-surface-")
+		if err != nil {
+			surfaceBinErr = fmt.Errorf("mkdir: %w", err)
+			return
+		}
+		surfaceBinPath = filepath.Join(dir, "recall")
+		root, err := moduleRootFromRuntime()
+		if err != nil {
+			surfaceBinErr = fmt.Errorf("locate module root: %w", err)
+			return
+		}
+		cmd := exec.Command("go", "build", "-o", surfaceBinPath, "./cmd/recall")
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			surfaceBinErr = fmt.Errorf("go build ./cmd/recall: %v\n%s", err, out)
+			return
+		}
+	})
+	if surfaceBinErr != nil {
+		return "", surfaceBinErr
+	}
+	return surfaceBinPath, nil
+}
+
+// PickFreePort binds :0 on loopback, reads the resolved port, closes
+// the listener, and returns the port. Racy in principle (the port
+// might be re-taken between close and re-bind) but stable enough for a
+// serial subprocess suite; if the port is stolen the subprocess fails
+// startup and the caller observes it via readiness timeout.
+func PickFreePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("listen :0: %w", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		return 0, fmt.Errorf("close probe listener: %w", err)
+	}
+	return port, nil
+}
+
+// StartServe launches `recall serve` against opts.StateDir, waits for
+// both surfaces to become reachable, and returns a ServeHarness. tb is
+// used only for build-cache warmup logging and a t.Cleanup that calls
+// Close(); it is NOT used to fatal on wire behaviour. All errors are
+// returned to the caller.
+//
+// The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
+// RECALL_LLM_ENDPOINT, and RECALL_FAKE_CONCEPT_TABLE are stripped from
+// the parent env before opts.Env is appended. This prevents a stray
+// value on the developer's shell from steering the subprocess into an
+// unreachable backend; a suite that WANTS a specific embedder tier
+// passes the env vars via opts.Env.
+func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
+	tb.Helper()
+	if opts.StateDir == "" {
+		return nil, errors.New("testkit.StartServe: ServeOptions.StateDir is required")
+	}
+	bin, err := EnsureRecallBinary()
+	if err != nil {
+		return nil, fmt.Errorf("build recall binary: %w", err)
+	}
+	port := opts.RESTPort
+	if port == 0 {
+		port, err = PickFreePort()
+		if err != nil {
+			return nil, err
+		}
+	}
+	readiness := opts.ReadinessTimeout
+	if readiness == 0 {
+		readiness = DefaultReadinessTimeout
+	}
+	shutdown := opts.ShutdownTimeout
+	if shutdown == 0 {
+		shutdown = DefaultShutdownTimeout
+	}
+	socketPath := mcp.SocketPath(opts.StateDir)
+
+	buf := &SafeBuffer{}
+	cmd := exec.Command(bin,
+		"--state-dir", opts.StateDir,
+		"serve",
+		"--rest-port", fmt.Sprintf("%d", port),
+	)
+	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start recall serve: %w", err)
+	}
+	h := &ServeHarness{
+		StateDir:        opts.StateDir,
+		RESTPort:        port,
+		BaseURL:         fmt.Sprintf("http://127.0.0.1:%d", port),
+		SocketPath:      socketPath,
+		BinPath:         bin,
+		Env:             append([]string(nil), opts.Env...),
+		Cmd:             cmd,
+		Output:          buf,
+		shutdownTimeout: shutdown,
+	}
+	if err := waitForServeReadiness(port, socketPath, readiness); err != nil {
+		_ = h.Close()
+		return nil, fmt.Errorf("readiness: %w (subprocess output: %s)", err, buf.String())
+	}
+	tb.Cleanup(func() { _ = h.Close() })
+	return h, nil
+}
+
+// Close signals SIGTERM to the subprocess and waits up to the harness's
+// configured shutdown timeout. If the process is already gone, Close is
+// a no-op. Idempotent.
+func (h *ServeHarness) Close() error {
+	h.closeOnce.Do(func() {
+		if h.Cmd == nil {
+			return
+		}
+		if h.Cmd.ProcessState != nil {
+			return
+		}
+		if err := h.Cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			h.closeErr = fmt.Errorf("signal SIGTERM: %w", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- h.Cmd.Wait() }()
+		select {
+		case err := <-done:
+			// Non-zero exit from SIGTERM is fine (128+15 = 143); we
+			// only record errors that indicate a supervision failure.
+			var ee *exec.ExitError
+			if err != nil && !errors.As(err, &ee) {
+				h.closeErr = fmt.Errorf("wait: %w", err)
+			}
+		case <-time.After(h.shutdownTimeout):
+			_ = h.Cmd.Process.Kill()
+			<-done
+			h.closeErr = fmt.Errorf("subprocess did not exit within %s; killed", h.shutdownTimeout)
+		}
+	})
+	return h.closeErr
+}
+
+// RunCLI runs `recall query` as a subprocess with --json and returns
+// the decoded *core.Page. The state-dir is the harness's — SQLite WAL
+// journal mode lets a read-only CLI session run concurrently against
+// the same DB the serve subprocess owns.
+//
+// Environment: the CLI subprocess sees BYTE-IDENTICAL env to the
+// resident serve process — sanitisedServeEnv() (parent env minus the
+// RECALL_* backend selectors) with the harness's recorded
+// ServeOptions.Env appended. That means the embedder tier a suite
+// picked via ServeOptions.Env (RECALL_EMBEDDER + tier-specific knobs
+// like RECALL_TEI_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE) flows into
+// RunCLI automatically, so semantic and hybrid queries route through
+// the same fake/real backend both surfaces do. One source of truth for
+// the wire env: whatever the caller handed StartServe.
+func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
+	if h == nil {
+		return nil, errors.New("testkit.RunCLI: nil harness")
+	}
+	args := buildCLIArgs(h.StateDir, req)
+	cmd := exec.CommandContext(ctx, h.BinPath, args...)
+	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String())
+	}
+	var page core.Page
+	if err := json.Unmarshal(stdout.Bytes(), &page); err != nil {
+		return nil, fmt.Errorf("decode CLI JSON: %w\n--- stdout ---\n%s", err, stdout.String())
+	}
+	return &page, nil
+}
+
+// buildCLIArgs maps a SurfaceRequest onto the `recall query` flag
+// surface. Order matches cmd/recall/query.go so a reader can cross-
+// check the two. Only cursor-set requests skip the fresh-query flags
+// (surface validation on the CLI would reject them alongside --cursor).
+func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
+	args := []string{"--state-dir", stateDir, "query", "--json"}
+	if req.Cursor != "" {
+		args = append(args, "--cursor", req.Cursor)
+		// Text and other fresh-query fields are forbidden with cursor;
+		// caller is responsible for not setting them. We omit
+		// positional text and the fresh-query flags regardless of
+		// their content so the CLI-side validation never trips.
+		return args
+	}
+	if req.Mode != "" {
+		args = append(args, "--mode", req.Mode)
+	}
+	if req.Source != "" {
+		args = append(args, "--source", req.Source)
+	}
+	if req.Scope != "" {
+		args = append(args, "--scope", req.Scope)
+	}
+	if req.Author != "" {
+		args = append(args, "--author", req.Author)
+	}
+	if req.After != "" {
+		args = append(args, "--after", req.After)
+	}
+	if req.Before != "" {
+		args = append(args, "--before", req.Before)
+	}
+	for _, kv := range req.Filters {
+		if kv.Value == nil {
+			args = append(args, "--filter", kv.Key)
+		} else {
+			args = append(args, "--filter", kv.Key+"="+*kv.Value)
+		}
+	}
+	if req.HalfLifeDays != nil {
+		args = append(args, "--half-life-days", strconvFloat(*req.HalfLifeDays))
+	}
+	if req.K != nil {
+		args = append(args, "--k", fmt.Sprintf("%d", *req.K))
+	}
+	if req.MaxTotal != 0 {
+		args = append(args, "--max-total", fmt.Sprintf("%d", req.MaxTotal))
+	}
+	if req.Text != "" {
+		args = append(args, req.Text)
+	}
+	return args
+}
+
+// strconvFloat renders a float with a repeatable non-scientific form.
+// The CLI's flag parser accepts either strconv.FormatFloat 'f' or 'g'
+// output; 'f' keeps the shell command reproducible when a test dumps
+// its args for post-mortem.
+func strconvFloat(f float64) string {
+	// %v round-trips the value; avoids importing strconv for this one
+	// call site (keeps testkit's import surface small).
+	return fmt.Sprintf("%v", f)
+}
+
+// RunREST issues POST /v1/query to the harness's loopback REST server
+// with the wire body corresponding to req. The response is decoded
+// into *core.Page.
+func RunREST(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
+	if h == nil {
+		return nil, errors.New("testkit.RunREST: nil harness")
+	}
+	body := restBody(req)
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal REST body: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(buf))
+	if err != nil {
+		return nil, fmt.Errorf("build REST request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: httpDefaultTimeout}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", rest.QueryPath, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read REST body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("REST status %d: %s", resp.StatusCode, string(respBody))
+	}
+	var page core.Page
+	if err := json.Unmarshal(respBody, &page); err != nil {
+		return nil, fmt.Errorf("decode REST body: %w\n--- body ---\n%s", err, string(respBody))
+	}
+	return &page, nil
+}
+
+// restBody assembles the JSON body for POST /v1/query from req. The
+// wire field names are pinned by internal/rest.queryRequest; we mirror
+// them here without importing that unexported type — one type per
+// surface, one place the mapping lives.
+func restBody(req SurfaceRequest) map[string]any {
+	out := map[string]any{}
+	if req.Cursor != "" {
+		out["cursor"] = req.Cursor
+		return out
+	}
+	if req.Text != "" {
+		out["text"] = req.Text
+	}
+	if req.Mode != "" {
+		out["mode"] = req.Mode
+	}
+	if req.Source != "" {
+		out["source"] = req.Source
+	}
+	if req.Scope != "" {
+		out["scope"] = req.Scope
+	}
+	if req.Author != "" {
+		out["author"] = req.Author
+	}
+	if req.After != "" {
+		out["after"] = req.After
+	}
+	if req.Before != "" {
+		out["before"] = req.Before
+	}
+	if len(req.Filters) > 0 {
+		filters := make([]map[string]any, 0, len(req.Filters))
+		for _, kv := range req.Filters {
+			entry := map[string]any{"key": kv.Key}
+			if kv.Value != nil {
+				entry["value"] = *kv.Value
+			}
+			filters = append(filters, entry)
+		}
+		out["filters"] = filters
+	}
+	if req.HalfLifeDays != nil {
+		out["half_life_days"] = *req.HalfLifeDays
+	}
+	if req.K != nil {
+		out["k"] = *req.K
+	}
+	if req.MaxTotal != 0 {
+		out["max_total"] = req.MaxTotal
+	}
+	return out
+}
+
+// RunMCP calls the recall_query MCP tool over the harness's unix
+// socket, decodes the TextContent JSON (which the server writes
+// byte-identical to StructuredContent — see internal/mcp/render.go),
+// and returns the *core.Page.
+//
+// A fresh SDK session is opened per call because CallTool is stateful
+// only within a session and the runner has no reason to share one
+// across surfaces. Session/connection teardown is deferred so a caller
+// that fails midway does not leak fds.
+func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
+	if h == nil {
+		return nil, errors.New("testkit.RunMCP: nil harness")
+	}
+	session, conn, err := DialMCPSocket(ctx, h.SocketPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = session.Close()
+		_ = conn.Close()
+	}()
+
+	args := mcpArgs(req)
+	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
+	defer cancel()
+	res, err := session.CallTool(callCtx, &sdk.CallToolParams{
+		Name:      "recall_query",
+		Arguments: args,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recall_query CallTool: %w", err)
+	}
+	if res.IsError {
+		return nil, fmt.Errorf("recall_query tool error: %s", mcpTextOf(res))
+	}
+	body := mcpTextOf(res)
+	if body == "" {
+		return nil, errors.New("recall_query: empty TextContent")
+	}
+	var page core.Page
+	if err := json.Unmarshal([]byte(body), &page); err != nil {
+		return nil, fmt.Errorf("decode MCP TextContent: %w\n--- body ---\n%s", err, body)
+	}
+	return &page, nil
+}
+
+// mcpArgs mirrors internal/mcp.queryArgs field-by-field. Same absent-
+// vs-explicit discipline as restBody.
+func mcpArgs(req SurfaceRequest) map[string]any {
+	out := map[string]any{}
+	if req.Cursor != "" {
+		out["cursor"] = req.Cursor
+		return out
+	}
+	if req.Text != "" {
+		out["text"] = req.Text
+	}
+	if req.Mode != "" {
+		out["mode"] = req.Mode
+	}
+	if req.Source != "" {
+		out["source"] = req.Source
+	}
+	if req.Scope != "" {
+		out["scope"] = req.Scope
+	}
+	if req.Author != "" {
+		out["author"] = req.Author
+	}
+	if req.After != "" {
+		out["after"] = req.After
+	}
+	if req.Before != "" {
+		out["before"] = req.Before
+	}
+	if len(req.Filters) > 0 {
+		filters := make([]map[string]any, 0, len(req.Filters))
+		for _, kv := range req.Filters {
+			entry := map[string]any{"key": kv.Key}
+			if kv.Value != nil {
+				entry["value"] = *kv.Value
+			}
+			filters = append(filters, entry)
+		}
+		out["filters"] = filters
+	}
+	if req.HalfLifeDays != nil {
+		out["half_life_days"] = *req.HalfLifeDays
+	}
+	if req.K != nil {
+		out["k"] = *req.K
+	}
+	if req.MaxTotal != 0 {
+		out["max_total"] = req.MaxTotal
+	}
+	return out
+}
+
+// DialMCPSocket dials the unix socket, wraps the conn in an
+// sdk.IOTransport, and drives the SDK client initialize handshake.
+// Returns the live session PLUS the underlying net.Conn so the caller
+// can close both — the SDK's read/write halves may not each safely
+// close the fd, so we mirror the acceptance suite's discipline: wrap
+// the writer half as a no-op close and close the raw conn exactly once
+// from the caller side.
+func DialMCPSocket(ctx context.Context, socketPath string) (*sdk.ClientSession, net.Conn, error) {
+	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial %q: %w", socketPath, err)
+	}
+	transport := &sdk.IOTransport{
+		Reader: io.NopCloser(conn),
+		Writer: nopWriteCloseConn{conn},
+	}
+	client := sdk.NewClient(&sdk.Implementation{
+		Name:    "recall-testkit-surface",
+		Version: "0.1.0",
+	}, nil)
+	dialCtx, cancel := context.WithTimeout(ctx, mcpDialTimeout)
+	defer cancel()
+	session, err := client.Connect(dialCtx, transport, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("MCP connect: %w", err)
+	}
+	return session, conn, nil
+}
+
+// nopWriteCloseConn wraps a net.Conn so the SDK's io.WriteCloser side
+// does not close the underlying fd. Same discipline as the acceptance
+// suite's helper — one Close call, from the caller.
+type nopWriteCloseConn struct{ net.Conn }
+
+// Close is a no-op; the raw conn is closed once by the caller.
+func (nopWriteCloseConn) Close() error { return nil }
+
+// mcpTextOf returns the concatenation of every TextContent block on a
+// CallToolResult. Success and error paths both emit a single block; a
+// future multi-block shape is handled gracefully.
+func mcpTextOf(res *sdk.CallToolResult) string {
+	var out strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*sdk.TextContent); ok {
+			out.WriteString(tc.Text)
+		}
+	}
+	return out.String()
+}
+
+// CheckEquivalence returns nil when every page in pages agrees on:
+//
+//   - result count and per-envelope constituent item IDs, in order
+//   - per-envelope Score within epsilon
+//   - HasMore flag
+//   - NextCursor presence (nil vs non-nil; the token bytes themselves
+//     are NOT compared — surfaces route the same NormalizedQuery through
+//     an opaque codec, but token equality across surfaces is stronger
+//     than the SR-10.2 requirement and would flake on codec micro-
+//     changes)
+//
+// The returned error is a multi-line diagnostic naming the diverging
+// surface and rank. Callers use it directly in t.Errorf or wrap it.
+//
+// One-entry maps pass trivially. Zero-entry maps return an error
+// (there is nothing to compare — a caller bug).
+func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
+	if len(pages) == 0 {
+		return errors.New("testkit.CheckEquivalence: no pages supplied")
+	}
+	if len(pages) == 1 {
+		return nil
+	}
+	// Pick a stable baseline surface for the diff messages. Sorted
+	// name order so the diagnostic is deterministic across runs.
+	names := make([]string, 0, len(pages))
+	for name := range pages {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	baseName := names[0]
+	base := pages[baseName]
+	if base == nil {
+		return fmt.Errorf("testkit.CheckEquivalence: surface %q returned nil page", baseName)
+	}
+
+	var lines []string
+	for _, name := range names[1:] {
+		other := pages[name]
+		if other == nil {
+			lines = append(lines, fmt.Sprintf("surface %q returned nil page", name))
+			continue
+		}
+		// HasMore
+		if base.HasMore != other.HasMore {
+			lines = append(lines, fmt.Sprintf(
+				"has_more mismatch: %s=%v %s=%v",
+				baseName, base.HasMore, name, other.HasMore))
+		}
+		// Cursor presence (not value)
+		basePresent := base.NextCursor != nil
+		otherPresent := other.NextCursor != nil
+		if basePresent != otherPresent {
+			lines = append(lines, fmt.Sprintf(
+				"cursor-presence mismatch: %s=%v %s=%v",
+				baseName, basePresent, name, otherPresent))
+		}
+		// Result count
+		if len(base.Results) != len(other.Results) {
+			lines = append(lines, fmt.Sprintf(
+				"result count mismatch: %s=%d %s=%d",
+				baseName, len(base.Results), name, len(other.Results)))
+			continue
+		}
+		// Per-envelope: constituent IDs, then score
+		for i := range base.Results {
+			bIDs := constituentItemIDs(base.Results[i])
+			oIDs := constituentItemIDs(other.Results[i])
+			if !int64SliceEqual(bIDs, oIDs) {
+				lines = append(lines, fmt.Sprintf(
+					"rank %d constituent IDs mismatch: %s=%v %s=%v",
+					i, baseName, bIDs, name, oIDs))
+				continue
+			}
+			bs := base.Results[i].Score
+			os := other.Results[i].Score
+			if math.Abs(bs-os) > epsilon {
+				lines = append(lines, fmt.Sprintf(
+					"rank %d score mismatch (epsilon=%g): %s=%g %s=%g",
+					i, epsilon, baseName, bs, name, os))
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return fmt.Errorf("cross-surface equivalence failed (baseline=%q):\n  %s",
+		baseName, strings.Join(lines, "\n  "))
+}
+
+// constituentItemIDs extracts the ordered ItemID sequence from an
+// envelope's Constituents. Empty envelopes yield a nil slice.
+func constituentItemIDs(env coretype.Envelope) []int64 {
+	if len(env.Constituents) == 0 {
+		return nil
+	}
+	out := make([]int64, len(env.Constituents))
+	for i, c := range env.Constituents {
+		out[i] = c.ItemID
+	}
+	return out
+}
+
+func int64SliceEqual(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// sortStrings is strings.Sort without importing sort; used exactly
+// once for a small name slice, keeps the import list tight.
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j-1] > s[j]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// sanitisedServeEnv returns the parent process env with the recall
+// backend selectors stripped. Matches serve_lifecycle_test.go's
+// serveEnv() intent: a stray value on the developer's shell can't push
+// the subprocess into a backend it can't reach.
+func sanitisedServeEnv() []string {
+	strip := map[string]struct{}{
+		"RECALL_EMBEDDER":           {},
+		"RECALL_TEI_ENDPOINT":       {},
+		"RECALL_LLM_ENDPOINT":       {},
+		"RECALL_FAKE_CONCEPT_TABLE": {},
+	}
+	parent := os.Environ()
+	out := make([]string, 0, len(parent))
+	for _, kv := range parent {
+		eq := strings.IndexByte(kv, '=')
+		if eq < 0 {
+			out = append(out, kv)
+			continue
+		}
+		if _, drop := strip[kv[:eq]]; drop {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// waitForServeReadiness polls both the REST loopback port and the MCP
+// unix socket until each accepts a connection or the deadline elapses.
+// Mirrors serve_lifecycle_test.go's waitForReadiness verbatim so a
+// caller sharing a harness sees identical readiness semantics.
+func waitForServeReadiness(restPort int, socketPath string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	restAddr := fmt.Sprintf("127.0.0.1:%d", restPort)
+	restReady, mcpReady := false, false
+	for time.Now().Before(deadline) {
+		if !restReady {
+			if c, err := net.DialTimeout("tcp", restAddr, 200*time.Millisecond); err == nil {
+				_ = c.Close()
+				restReady = true
+			}
+		}
+		if !mcpReady {
+			if _, err := os.Stat(socketPath); err == nil {
+				if c, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond); err == nil {
+					_ = c.Close()
+					mcpReady = true
+				}
+			}
+		}
+		if restReady && mcpReady {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("readiness timeout: rest=%v mcp=%v", restReady, mcpReady)
+}
+
+// moduleRootFromRuntime walks up from this source file until a go.mod
+// is found. Uses runtime.Caller so `go build` runs from the module root
+// regardless of a caller's working directory.
+func moduleRootFromRuntime() (string, error) {
+	// Reuse the same runtime.Caller trick moduleRoot uses in
+	// lint_test.go, but return an error rather than fataling.
+	_, self, _, ok := runtime.Caller(0)
+	if !ok {
+		return "", errors.New("runtime.Caller: could not locate this file")
+	}
+	dir := filepath.Dir(self)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("walked past filesystem root without finding go.mod (started from %s)", filepath.Dir(self))
+		}
+		dir = parent
+	}
+}
