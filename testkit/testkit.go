@@ -259,6 +259,14 @@ type Handle struct {
 	// constructing a backend themselves.
 	Embedder core.Embedder
 
+	// Availability, when non-nil, is threaded into every core.Query
+	// call via core.WithAvailability so the query-refusal gate fires
+	// for release-tier entries whose fault state lives in the shared
+	// state dir (e.g. the upgrade-in-progress row). Leave nil (the
+	// default for Load-constructed handles) to preserve the pre-gate
+	// behaviour that unit-tier suites depend on.
+	Availability core.AvailabilityChecker
+
 	// Worker is the embed worker Load built when Options.Drain was
 	// set; nil otherwise. Exposed so tests can drive additional
 	// ProcessOne / DrainN steps after Load returns (e.g. simulate

@@ -415,6 +415,12 @@ type ChunkExpectation struct {
 	// the runner asserts envelope.TopicSummary == TopicSummary exactly.
 	// See rawChunkExpect doc-comment for authoring guidance.
 	TopicSummary string
+
+	// TopicSummaryContains is a list of substrings ALL of which must
+	// appear in the envelope's TopicSummary. Only consulted when
+	// TopicSummary is empty (see rawChunkExpect for the precedence
+	// rule). Empty (default) — no comparison.
+	TopicSummaryContains []string
 }
 
 // SetupAnnotation is one loaded, validated setup step. Item is the
@@ -567,10 +573,20 @@ type rawEntry struct {
 // deterministic fake-LLM output (e.g. a canned WithSummaryFunc string);
 // the acceptance test that authored the entry is responsible for
 // wiring the fake so the persisted summary matches.
+//
+// TopicSummaryContains (optional, E16 release-tier) is a list of
+// substrings ALL of which must appear in the envelope's TopicSummary.
+// Unlike TopicSummary (exact match), this allows cross-tier entries
+// where the fake LLM and a real LLM at temperature 0 produce
+// structurally different but semantically equivalent summaries. When
+// both TopicSummary and TopicSummaryContains are set, TopicSummary is
+// checked first; a TopicSummaryContains check runs only when
+// TopicSummary is empty.
 type rawChunkExpect struct {
-	Constituents []string `json:"constituents"`
-	Matched      []string `json:"matched"`
-	TopicSummary string   `json:"topic_summary,omitempty"`
+	Constituents          []string `json:"constituents"`
+	Matched               []string `json:"matched"`
+	TopicSummary          string   `json:"topic_summary,omitempty"`
+	TopicSummaryContains  []string `json:"topic_summary_contains,omitempty"`
 }
 
 // rawSetupAnnotate is the on-disk shape of one setup-annotate step.
@@ -1411,12 +1427,17 @@ func resolveChunkExpectations(entryName string, raw []rawChunkExpect, h *Handle)
 			lastPos = pos
 			matchedIDs = append(matchedIDs, h.Items[ext].ID)
 		}
+		var containsCopy []string
+		if len(r.TopicSummaryContains) > 0 {
+			containsCopy = append([]string(nil), r.TopicSummaryContains...)
+		}
 		out = append(out, ChunkExpectation{
-			Constituents:   append([]string(nil), r.Constituents...),
-			ConstituentIDs: conIDs,
-			Matched:        append([]string(nil), r.Matched...),
-			MatchedIDs:     matchedIDs,
-			TopicSummary:   r.TopicSummary,
+			Constituents:         append([]string(nil), r.Constituents...),
+			ConstituentIDs:       conIDs,
+			Matched:              append([]string(nil), r.Matched...),
+			MatchedIDs:           matchedIDs,
+			TopicSummary:         r.TopicSummary,
+			TopicSummaryContains: containsCopy,
 		})
 	}
 	return out, nil

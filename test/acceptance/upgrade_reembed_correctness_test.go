@@ -56,11 +56,12 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// reembedUpgradeReadinessTimeout bounds the whole "subprocess start
-// → upgrade complete → first steady-state status" window. Generous
-// because the upgrade engine's re-embed pass runs synchronously
-// before serve reaches readiness — a small corpus completes in ms
-// but the harness's own build/probe overhead dominates.
+// reembedUpgradeReadinessTimeout bounds the whole upgrade-completion
+// wait in waitForUpgradeAbsent: from the first poll after StartServe
+// returns ready until the DB's active model equals the new model AND
+// upgrade_state is absent. Generous so a loaded suite never times out
+// on a genuinely completing engine; a fast fake-embedder run exits
+// after the first or second 25 ms poll.
 const reembedUpgradeReadinessTimeout = 45 * time.Second
 
 // reembedStatusPollTimeout bounds a single StatusSnapshot fan-out.
@@ -128,13 +129,13 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 		t.Fatalf("StartServe (post-swap): %v", err)
 	}
 
-	// Serve readiness implies the upgrade engine has already
-	// completed — the Run() call is inline before Host.Run per
-	// cmd/recall/serve.go, so a StartServe return = "engine done,
-	// steady state entered". Still: wait for the durable
-	// upgrade_state to be absent as belt-and-braces (the engine
-	// deletes the singleton row inside the flip tx).
-	waitForUpgradeAbsent(t, h)
+	// The E15 Task-3 concurrent-host restructure means REST/MCP come
+	// up BEFORE upgrade.Run finishes — StartServe returning ready does
+	// NOT imply the flip has committed. Poll until the active model in
+	// the DB has flipped to newModel AND upgrade_state is absent so
+	// the Phase-3 assertions below operate on stable post-upgrade
+	// state. See waitForUpgradeAbsent for the full race analysis.
+	waitForUpgradeAbsent(t, h, newModel)
 
 	// Phase 3: assertions.
 
@@ -226,29 +227,49 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	}
 }
 
-// waitForUpgradeAbsent polls the durable upgrade_state row until it
-// reports InProgress=false (absent / cleared). Fatals on timeout —
-// a hung upgrade engine is the failure mode this waiter is meant to
-// surface, not silently mask.
+// waitForUpgradeAbsent polls the durable DB state until the upgrade
+// has provably completed: the active embedding model equals wantModel
+// AND the upgrade_state row is absent (InProgress=false). Fatals if
+// the combined deadline elapses before both conditions are met.
 //
-// The engine writes the flip transaction inline before serve reaches
-// readiness, so this waiter's normal case is "one poll, immediate
-// return". The loop exists so a slower-than-expected commit does
-// not race a StartServe that returns "ready" before the flip has
-// landed in a rare interleaving.
-func waitForUpgradeAbsent(t *testing.T, h *testkit.ServeHarness) {
+// # Why active-model polling is more robust than InProgress polling
+//
+// The E15 Task-3 concurrent-host restructure launches the REST/MCP
+// surfaces concurrently with upgrade.Run. StartServe polls TCP + unix
+// socket readiness, so it returns "ready" while upgrade.Run is still
+// running — or, in a loaded suite, while upgrade.Run has already
+// completed by the time the test calls this helper. Polling only on
+// InProgress ambiguates two states: absent row BEFORE the engine
+// writes EnterUpgradeMode (startup race) vs absent row AFTER the flip
+// transaction commits and deletes the singleton (completion). Both
+// look like InProgress=false.
+//
+// The active embedding model in the DB is the authoritative, monotone
+// signal: it is oldModel until the single-transaction flip commits it
+// to wantModel, and it never regresses. Observing wantModel guarantees
+// the flip transaction committed. The additional InProgress=false
+// check ensures the durable row was cleaned up by the same flip tx,
+// which is the post-condition the caller's assertion (c) directly
+// tests. In the common fast-path the flip has already committed by
+// the time the first poll fires and both conditions are satisfied
+// immediately.
+//
+// Polling interval is 25 ms; the full budget is only paid by a
+// genuinely wedged engine.
+func waitForUpgradeAbsent(t *testing.T, h *testkit.ServeHarness, wantModel string) {
 	t.Helper()
 	deadline := time.Now().Add(reembedUpgradeReadinessTimeout)
 	s := testkit.OpenStateForInspection(t, h.StateDir)
 	for {
+		activeModel, _ := testkit.ReadActiveModelIDFromDB(t, s)
 		row := testkit.ReadUpgradeStateRow(t, s.DB())
-		if !row.InProgress {
+		if activeModel == wantModel && !row.InProgress {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("upgrade did not complete within %s (last row: %+v)\n--- subprocess output ---\n%s",
-				reembedUpgradeReadinessTimeout, row, h.Output.String())
+			t.Fatalf("upgrade did not complete within %s (active=%q want=%q, InProgress=%v)\n--- subprocess output ---\n%s",
+				reembedUpgradeReadinessTimeout, activeModel, wantModel, row.InProgress, h.Output.String())
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 }

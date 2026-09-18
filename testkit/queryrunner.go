@@ -145,9 +145,12 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 		}
 	}
 
-	queryOpts := make([]core.QueryOption, 0, 1)
+	queryOpts := make([]core.QueryOption, 0, 2)
 	if cfg.embedder != nil {
 		queryOpts = append(queryOpts, core.WithEmbedder(cfg.embedder))
+	}
+	if h.Availability != nil {
+		queryOpts = append(queryOpts, core.WithAvailability(h.Availability))
 	}
 
 	// Paginated entries branch here into a two-page walk driven through
@@ -278,6 +281,18 @@ func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extBy
 			return fmt.Sprintf(
 				"expected_chunks[%d]: topic_summary mismatch\n  want: %q\n   got: %q",
 				i, ce.TopicSummary, env.TopicSummary)
+		}
+		// TopicSummaryContains check (E16 release-tier). Only evaluated
+		// when TopicSummary is empty (exact match takes precedence). All
+		// listed substrings must appear in the envelope's TopicSummary.
+		if ce.TopicSummary == "" && len(ce.TopicSummaryContains) > 0 {
+			for _, sub := range ce.TopicSummaryContains {
+				if !strings.Contains(env.TopicSummary, sub) {
+					return fmt.Sprintf(
+						"expected_chunks[%d]: topic_summary_contains: %q not found in %q",
+						i, sub, env.TopicSummary)
+				}
+			}
 		}
 		conSet := map[int64]struct{}{}
 		for _, id := range ce.ConstituentIDs {

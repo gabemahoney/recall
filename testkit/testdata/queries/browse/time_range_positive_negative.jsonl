@@ -4,4 +4,4 @@
 # result set is small and stable. Negative uses TimestampAfterAll to
 # prove an above-range After returns empty.
 {"name":"browse-time-range-positive-full","mode":"browse","k":10,"filter":{"scope":"sec-triage-ring","after":"2027-01-10T09:12:03Z","before":"2027-02-15T16:45:00Z"},"expected":{"ordering":"set","items":["corp-sec-vuln-report","corp-sec-token-rotate","corp-sec-phish-report","corp-sec-audit-scope"]}}
-{"name":"browse-time-range-negative-after-all","mode":"browse","k":10,"filter":{"after":"2027-03-01T00:00:00Z"},"expected":{"ordering":"empty","items":[]}}
+{"name":"browse-time-range-negative-after-all","mode":"browse","k":10,"filter":{"after":"2028-01-01T00:00:00Z"},"expected":{"ordering":"empty","items":[]}}

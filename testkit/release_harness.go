@@ -1,0 +1,233 @@
+//go:build release
+
+package testkit
+
+// Release-tier harness (Epic E16 / t3.o7w.yr.qt.5m). Sibling of
+// surfacerunner.go's StartServe for the real-backend release tier:
+//
+//   - reads and validates the endpoint env vars set by the `make
+//     release-validate` target (RECALL_TEI_ENDPOINT, RECALL_LLM_ENDPOINT);
+//     both MUST be set explicitly — an unset value is a wiring error, not
+//     a silent fall-through to the compiled-in defaults;
+//   - probes the TEI backend once for the served model ID and writes a
+//     model_config.yaml under a fresh temp state dir so the resident
+//     process's startup config gate (E15 SR-4.2 fault iii) succeeds on
+//     first-run;
+//   - starts the recall binary against the temp state dir with the
+//     release-tier env (RECALL_EMBEDDER=tei, both endpoint vars) so the
+//     subprocess resolves the real backends;
+//   - polls all three surfaces' status until every reachable check
+//     agrees on "operational" (bounded by ReleaseHarnessOptions.
+//     ReadinessTimeout);
+//   - REST binds a random ephemeral loopback port propagated through the
+//     harness handle so parallel release runs (e.g. developer + CI) do
+//     not collide;
+//   - teardown kills the recall subprocess (inherited from ServeHarness.
+//     Close) AND removes the temp state dir (a Cleanup this file
+//     registers).
+//
+// # Why in the testkit package
+//
+// The release harness reuses ServeHarness's process lifecycle, env
+// sanitisation, and readiness polling verbatim — factoring it into a
+// separate package would duplicate the state-dir bookkeeping and the
+// subprocess supervision. The `release` build tag keeps this file out
+// of untagged builds so a stray `go test ./...` never dials a real TEI
+// endpoint or creates a release state dir.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/config"
+)
+
+// ReleaseEndpointEnvVars enumerates the two env vars the release-tier
+// harness requires. Exported so the make target's usage doc and the
+// harness's error messages spell the same names.
+var ReleaseEndpointEnvVars = []string{
+	config.TEIEndpointEnvVar, // RECALL_TEI_ENDPOINT
+	config.LLMEndpointEnvVar, // RECALL_LLM_ENDPOINT
+}
+
+// DefaultReleaseReadinessTimeout bounds the wait for BOTH the resident
+// process's REST + MCP sockets to accept a connection AND the release
+// harness's model-config probe to return. Real TEI cold-start can take a
+// few seconds; a generous ceiling keeps flakes off the release gate.
+const DefaultReleaseReadinessTimeout = 30 * time.Second
+
+// releaseProbeTimeout bounds the single /info probe used to identify the
+// TEI model. Kept independent of DefaultReleaseReadinessTimeout so an
+// operator can tell probe-side failures from serve-side ones by which
+// timeout fires.
+const releaseProbeTimeout = 10 * time.Second
+
+// ReleaseHarnessOptions controls a StartReleaseServe invocation. All
+// fields are optional; the zero value produces a ready-to-run harness
+// against the env-configured backends.
+type ReleaseHarnessOptions struct {
+	// ReadinessTimeout overrides DefaultReleaseReadinessTimeout when
+	// non-zero. Applied to the resident process's readiness poll.
+	ReadinessTimeout time.Duration
+
+	// ExtraEnv is appended to the release-tier env (RECALL_EMBEDDER=tei,
+	// RECALL_TEI_ENDPOINT=..., RECALL_LLM_ENDPOINT=...) before the
+	// subprocess starts. Callers who need to seed additional knobs (e.g.
+	// RECALL_SHUTDOWN_GRACE) put them here; the release harness's own
+	// tier-selection env wins over ExtraEnv only when a caller does not
+	// override it.
+	ExtraEnv []string
+}
+
+// ReleaseHarness wraps a *ServeHarness with the release-tier metadata
+// (the model ID probed from TEI, the endpoints in use, the temp state
+// dir). Callers pass ReleaseHarness.ServeHarness through to the existing
+// query / status runners.
+type ReleaseHarness struct {
+	*ServeHarness
+
+	// TEIEndpoint is the resolved TEI base URL. Copied here so callers
+	// (and diagnostics) do not re-read os.Environ.
+	TEIEndpoint string
+
+	// LLMEndpoint is the resolved llama-server base URL.
+	LLMEndpoint string
+
+	// TEIModelID is the model ID the TEI backend reported at
+	// StartReleaseServe time. Recorded so a release-tier assertion can
+	// pin the identity without another probe.
+	TEIModelID string
+}
+
+// StartReleaseServe brings up a release-tier `recall serve` subprocess
+// against a FRESH temp state dir seeded with a model_config.yaml naming
+// the currently-served TEI model. The temp state dir is removed on tb
+// Cleanup so no leaked bytes survive a run.
+//
+// Endpoint env vars MUST be set — this is the release tier and a silent
+// dial against the compiled-in defaults would mask an operator wiring
+// mistake. An unset var returns a typed error naming the missing key.
+func StartReleaseServe(tb testing.TB, opts ReleaseHarnessOptions) (*ReleaseHarness, error) {
+	tb.Helper()
+
+	tei, err := requiredEnv(config.TEIEndpointEnvVar)
+	if err != nil {
+		return nil, err
+	}
+	llm, err := requiredEnv(config.LLMEndpointEnvVar)
+	if err != nil {
+		return nil, err
+	}
+	// Structural validation of the endpoint URLs (scheme + host). Reuses
+	// the config resolvers so an invalid URL surfaces with the same
+	// diagnostic the serve subprocess would emit.
+	if _, err := config.ResolveTEIEndpoint(tei); err != nil {
+		return nil, fmt.Errorf("release harness: invalid %s: %w", config.TEIEndpointEnvVar, err)
+	}
+	if _, err := config.ResolveLLMEndpoint(llm); err != nil {
+		return nil, fmt.Errorf("release harness: invalid %s: %w", config.LLMEndpointEnvVar, err)
+	}
+
+	// Probe TEI /info for the served model ID so the model_config.yaml
+	// we seed matches — the E15 startup config gate refuses when the
+	// configured model does not equal the backend's served model.
+	probeCtx, cancel := context.WithTimeout(context.Background(), releaseProbeTimeout)
+	defer cancel()
+	modelID, err := probeTEIModelID(probeCtx, tei)
+	if err != nil {
+		return nil, fmt.Errorf("release harness: probe %s /info: %w", tei, err)
+	}
+
+	// Fresh temp state dir per run — the release ticket pins "fresh
+	// temp state dir every run (idempotent re-runs)". os.MkdirTemp
+	// under the OS's TMPDIR keeps the dir off testing.TB.TempDir so a
+	// caller that wants to inspect residual state after a failure can
+	// find it (we remove it on Cleanup, so a passing run leaves nothing
+	// behind either way).
+	stateDir, err := os.MkdirTemp("", "recall-release-")
+	if err != nil {
+		return nil, fmt.Errorf("release harness: mkdir temp state: %w", err)
+	}
+	tb.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+
+	// Seed the model_config.yaml BEFORE StartServe. The auto-write in
+	// ensureFakeModelConfigForStartServe is a no-op when the file
+	// already exists, so our real-model config survives.
+	body := fmt.Sprintf("embedding_model: %s\n", modelID)
+	if err := os.WriteFile(config.ModelConfigPath(stateDir), []byte(body), 0o600); err != nil {
+		return nil, fmt.Errorf("release harness: write model_config.yaml: %w", err)
+	}
+
+	// Release-tier env. Order matters: opts.ExtraEnv is appended AFTER
+	// our tier-selection env so a caller who needs to override a knob
+	// (e.g. RECALL_SHUTDOWN_GRACE for the graceful-shutdown test) wins
+	// under exec's last-wins rule. Our RECALL_EMBEDDER=tei survives an
+	// ExtraEnv that does NOT respell it.
+	env := []string{
+		config.EmbedderEnvVar + "=" + config.EmbedderTierTEI,
+		config.TEIEndpointEnvVar + "=" + tei,
+		config.LLMEndpointEnvVar + "=" + llm,
+	}
+	env = append(env, opts.ExtraEnv...)
+
+	readiness := opts.ReadinessTimeout
+	if readiness == 0 {
+		readiness = DefaultReleaseReadinessTimeout
+	}
+	sh, err := StartServe(tb, ServeOptions{
+		StateDir:         stateDir,
+		Env:              env,
+		ReadinessTimeout: readiness,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("release harness: StartServe: %w", err)
+	}
+
+	return &ReleaseHarness{
+		ServeHarness: sh,
+		TEIEndpoint:  tei,
+		LLMEndpoint:  llm,
+		TEIModelID:   modelID,
+	}, nil
+}
+
+// probeTEIModelID does one GET /info against baseURL and returns the
+// backend's model_id. Uses net/http directly (rather than the tei client)
+// so the release harness stays free of loopback-enforcement — a release
+// deployment MAY route TEI through a non-loopback host in the future.
+func probeTEIModelID(ctx context.Context, baseURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/info", nil)
+	if err != nil {
+		return "", fmt.Errorf("build /info request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("dial: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("read body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var info struct {
+		ModelID string `json:"model_id"`
+	}
+	if err := json.Unmarshal(body, &info); err != nil {
+		return "", fmt.Errorf("decode /info: %w", err)
+	}
+	if info.ModelID == "" {
+		return "", errors.New("/info response missing model_id")
+	}
+	return info.ModelID, nil
+}

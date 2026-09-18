@@ -189,13 +189,12 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	// Barrier: wait for the resume run's upgrade to complete before
 	// asserting on terminal durable state / model flip / row counts.
 	//
-	// upgrade_state.InProgress goes to false when the flip transaction
-	// commits, but DeleteSupersededVectors runs AFTER the flip (a
-	// deferred idempotent pass — see internal/upgrade/engine.go stage
-	// 5's comment). Polling ONLY on InProgress can race the deletion
-	// under the concurrent-host restructure. Wait for both signals:
-	// the durable row absent AND zero rows tagged with the old model.
-	waitForUpgradeAbsent(t, h)
+	// waitForUpgradeAbsent polls until active model == newModel AND
+	// upgrade_state is absent — see its doc for the race analysis.
+	// waitForOldModelRowsGone bridges the window between the flip
+	// transaction (which clears upgrade_state) and the deferred
+	// DeleteSupersededVectors pass that removes old-model vec0 rows.
+	waitForUpgradeAbsent(t, h, newModel)
 	waitForOldModelRowsGone(t, h, oldModel)
 
 	// -----------------------------------------------------------------
