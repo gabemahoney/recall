@@ -314,21 +314,26 @@ This command:
    (`http://127.0.0.1:8081/health`) — fails within ~10 s if either is
    unreachable.
 2. Builds the `recall` binary.
-3. Runs the release-tagged acceptance suite (370 subtests as of 2026-09-18)
-   against the live sidecars.
+3. Runs the release-tagged acceptance suite against the live sidecars.
 
-Override endpoints when sidecars are on non-default ports:
+Override endpoints or the drain budget when sidecars are on non-default
+ports or a slower box needs more time:
 
 ```
 make release-validate \
   RECALL_TEI_ENDPOINT=http://127.0.0.1:9080 \
-  RECALL_LLM_ENDPOINT=http://127.0.0.1:9081
+  RECALL_LLM_ENDPOINT=http://127.0.0.1:9081 \
+  RECALL_RELEASE_DRAIN_TIMEOUT=1h
 ```
+
+`RECALL_RELEASE_DRAIN_TIMEOUT` is a Go duration string (e.g. `"1h"`,
+`"45m"`) that overrides the testkit corpus load-and-drain default budget
+at process scope. See the Makefile header for authoritative wording.
 
 Observed runtimes:
 
 - GPU-backed (TEI on L40, llama-server GPU-offloaded): ~5–10 minutes
 - CPU-backed (TEI v1.9.4 CPU float32, llama.cpp CPU-only): ~1 m 37 s
 
-Exit code zero means every release-tagged test passed and the deployment is
-valid to ship.
+`make release-validate` exiting 0 is the authoritative gate: every
+release-tagged test passed and the deployment is valid to ship.

@@ -583,10 +583,10 @@ type rawEntry struct {
 // checked first; a TopicSummaryContains check runs only when
 // TopicSummary is empty.
 type rawChunkExpect struct {
-	Constituents          []string `json:"constituents"`
-	Matched               []string `json:"matched"`
-	TopicSummary          string   `json:"topic_summary,omitempty"`
-	TopicSummaryContains  []string `json:"topic_summary_contains,omitempty"`
+	Constituents         []string `json:"constituents"`
+	Matched              []string `json:"matched"`
+	TopicSummary         string   `json:"topic_summary,omitempty"`
+	TopicSummaryContains []string `json:"topic_summary_contains,omitempty"`
 }
 
 // rawSetupAnnotate is the on-disk shape of one setup-annotate step.

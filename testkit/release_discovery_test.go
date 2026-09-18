@@ -12,13 +12,13 @@ import (
 
 func TestListQueryFilesFS_SyntheticFS(t *testing.T) {
 	fsys := fstest.MapFS{
-		"queries/COVERAGE.md":               &fstest.MapFile{Data: []byte("# doc")},
-		"queries/lexical/one.jsonl":         &fstest.MapFile{Data: []byte("{}\n")},
-		"queries/lexical/two.jsonl":         &fstest.MapFile{Data: []byte("{}\n")},
-		"queries/semantic/a.jsonl":          &fstest.MapFile{Data: []byte("{}\n")},
-		"queries/semantic/README.txt":       &fstest.MapFile{Data: []byte("skip")},
-		"queries/nested/deeper/deep.jsonl":  &fstest.MapFile{Data: []byte("{}\n")},
-		"queries/failure_matrix/a.jsonl":    &fstest.MapFile{Data: []byte("{}\n")},
+		"queries/COVERAGE.md":              &fstest.MapFile{Data: []byte("# doc")},
+		"queries/lexical/one.jsonl":        &fstest.MapFile{Data: []byte("{}\n")},
+		"queries/lexical/two.jsonl":        &fstest.MapFile{Data: []byte("{}\n")},
+		"queries/semantic/a.jsonl":         &fstest.MapFile{Data: []byte("{}\n")},
+		"queries/semantic/README.txt":      &fstest.MapFile{Data: []byte("skip")},
+		"queries/nested/deeper/deep.jsonl": &fstest.MapFile{Data: []byte("{}\n")},
+		"queries/failure_matrix/a.jsonl":   &fstest.MapFile{Data: []byte("{}\n")},
 	}
 	got, err := ListQueryFilesFS(fsys, "queries")
 	if err != nil {
