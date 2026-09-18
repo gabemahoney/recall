@@ -68,7 +68,29 @@ when the backend responds definitively.
 
 ---
 
-## 3. TEI sidecar (embedding model)
+## 3. Supported ingest surfaces
+
+**Slack is the only supported ingest surface in v1.**
+
+`recall serve` ingests content from Slack via two complementary paths:
+
+- **Socket Mode tail** — real-time message stream, active while `recall serve` runs.
+- **slackdump cold-start backfill** — one-shot export of channel history run on first
+  startup when the store contains no Slack items (see §7).
+
+There is no CLI command, REST endpoint, MCP tool, or configuration file to load
+arbitrary text into recall. Loading a non-Slack corpus is only possible through
+internal Go packages (`internal/ingest/testingester`, `core.NewIngestSink`, and a
+worker drain), the same path used by the eval suite under `test/eval/harness/state.go`.
+That path is internal and unsupported for production operators — it requires writing
+Go code against unexported package APIs that may change without notice.
+
+If neither Slack token is set, `recall serve` starts without an ingest tail (valid,
+but no data will be ingested until credentials are provided).
+
+---
+
+## 4. TEI sidecar (embedding model)
 
 `recall` does not launch or manage the TEI process. The operator is responsible
 for starting it before `recall serve`.
@@ -105,9 +127,52 @@ export RECALL_TEI_ENDPOINT=http://127.0.0.1:9080
 The TEI endpoint must be a loopback URL (`127.0.0.1`, `::1`, or `localhost`).
 Non-loopback endpoints are refused at construction.
 
+### Embedder tier selection
+
+`recall` supports two embedder tiers, selected by `RECALL_EMBEDDER`:
+
+| `RECALL_EMBEDDER` value | Tier | Description |
+|-------------------------|------|-------------|
+| unset or `tei` | Real TEI (default) | Connects to the loopback TEI sidecar. Production path. |
+| `fake` | Deterministic fake | In-process concept-basis fake embedder. Offline / test use only. |
+| Any other value | Unknown | Embedder reports down; every semantic/hybrid query is refused. |
+
+**Default:** When `RECALL_EMBEDDER` is unset or empty, the real TEI tier is used.
+
+**Fake tier (`RECALL_EMBEDDER=fake`):**
+
+Requires `RECALL_FAKE_CONCEPT_TABLE` to be set to the path of a concept-table JSON
+file. The JSON shape is `{"concept-a": ["kw1", "kw2"], ...}` — a map from concept
+name to a list of keywords that the fake uses as a deterministic basis for embedding.
+
+```
+export RECALL_EMBEDDER=fake
+export RECALL_FAKE_CONCEPT_TABLE=/path/to/concepts.json
+```
+
+If `RECALL_EMBEDDER=fake` but `RECALL_FAKE_CONCEPT_TABLE` is unset or the file is
+missing or malformed, the behavior differs by path:
+
+- **Ingest / serve path:** the embedder reports down and the embedder health seam is
+  disabled — same effect as an unreachable TEI sidecar.
+- **CLI query path (`recall query`):** `resolveEmbedder` in `cmd/recall/query.go`
+  treats this as a hard construction error and exits non-zero immediately.
+  If `RECALL_FAKE_CONCEPT_TABLE` is unset, the error names both env vars:
+
+  ```
+  RECALL_EMBEDDER=fake requires RECALL_FAKE_CONCEPT_TABLE to point at a JSON concept-table file
+  ```
+
+  If the path is set but the file is missing or malformed, `fake.LoadConceptTable`
+  returns the underlying I/O or JSON parse error. In either case the query does not
+  run.
+
+The fake tier is the main input to the eval suite (`test/eval`), which uses it to run
+offline without a GPU. It is not intended for production deployments.
+
 ---
 
-## 4. llama-server sidecar (chunking model)
+## 5. llama-server sidecar (chunking model)
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class  
 **Port:** `8081` (default; `recall` defaults to `http://127.0.0.1:8081`)
@@ -136,7 +201,7 @@ export RECALL_LLM_ENDPOINT=http://127.0.0.1:9081
 
 ---
 
-## 5. Slack app provisioning
+## 6. Slack app provisioning
 
 `recall` uses its own dedicated Slack app, independent of any other app
 installed to the workspace. This is intentional: sharing an app would couple
@@ -196,7 +261,7 @@ using both paths.
 
 ---
 
-## 6. slackdump auth (cold-start backfill)
+## 7. slackdump auth (cold-start backfill)
 
 `recall serve` runs a cold-start backfill via `slackdump` on first startup
 when the store has no Slack items. This subprocess is AGPL-contained — its
@@ -222,7 +287,7 @@ needed for the staging location.
 
 ---
 
-## 7. Channel disallow list
+## 8. Channel disallow list
 
 By default the recall service ingests every channel the bot token can see.
 To exclude channels, create a text file at any path and point `recall serve`
@@ -270,7 +335,7 @@ For architecture details on the ingester, see
 
 ---
 
-## 8. Starting `recall serve`
+## 9. Starting `recall serve`
 
 ```
 recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
@@ -300,7 +365,7 @@ second signal or a 30-second drain timeout forces an exit.
 
 ---
 
-## 9. Release validation
+## 10. Release validation
 
 After initial deployment and after every upgrade, run:
 

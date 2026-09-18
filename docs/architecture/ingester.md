@@ -12,7 +12,7 @@ and (c) how a downtime delete is detected. If you cannot answer those
 three after reading this document, the document has failed.
 
 Operator setup (env vars, tokens, app manifest) is not repeated here —
-see [Operator setup §5](../operator/setup.md#5-slack-app-provisioning) and
+see [Operator setup §6](../operator/setup.md#6-slack-app-provisioning) and
 [slack-app-manifest.yml](../../slack-app-manifest.yml).
 
 ---

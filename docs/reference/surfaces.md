@@ -132,6 +132,31 @@ Human table: one row per result envelope, with source, scope, matched text, and
 score. JSON: the shared `*core.Page` struct — `{results, has_more, cursor?}` —
 byte-identical to the MCP and REST responses.
 
+#### Score field convention
+
+Every result envelope carries a `score` field. Its meaning and range differ by
+retrieval mode:
+
+| Mode | Score meaning | Range | Notes |
+|------|--------------|-------|-------|
+| `browse` | Always `0` | exactly `0` | Browse is timestamp-ordered; no ranking signal. |
+| `lexical` | BM25 relevance, negated (`−bm25(...)`) | `(-∞, 0]` | Higher (less negative) is more relevant. Value is `0` only at the exact BM25 zero boundary. |
+| `semantic` | Negated cosine distance (`−distance`) | `(-∞, 0]` | Higher (less negative) is more similar. A query that returns `"score": -0.70` is more relevant than one returning `"score": -1.20`. |
+| `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 1]` | Sum of `1 / (60 + rank)` over the legs where the item appears. Higher is better. |
+
+**Why semantic scores are negative:** vec0's KNN distance is lower-is-better.
+`recall` negates it (`score = −distance`) to produce a consistent higher-is-better
+ordering across all modes. The practical result: semantic scores are always `≤ 0`,
+with `0` representing a perfect-match distance of zero and large negative values
+representing dissimilar items.
+
+When `--half-life-days` recency bias is active, scores for `lexical`, `semantic`,
+and `hybrid` results are multiplied by `2^(−age / half_life_days)` before the
+final ranking sort. Browse is excluded: it returns early before the decay stage
+runs (no text payload means no score to re-weight), so its scores are always
+exactly `0` regardless of `--half-life-days`. The result is still sorted
+score-descending (higher-is-better) across the ranked modes.
+
 ---
 
 ### `recall annotate`

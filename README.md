@@ -7,7 +7,7 @@ process that hosts the REST and MCP surfaces and drives the ingest workers.
 
 | Document | Contents |
 |----------|----------|
-| [docs/operator/setup.md](docs/operator/setup.md) | State directory, `model_config.yaml`, TEI and llama-server sidecars, Slack app provisioning (Socket Mode tokens, `slack-app-manifest.yml`), slackdump auth, channel disallow list, starting `recall serve`, release validation |
+| [docs/operator/setup.md](docs/operator/setup.md) | Supported ingest surfaces; state directory, `model_config.yaml`, TEI and llama-server sidecars, Slack app provisioning (Socket Mode tokens, `slack-app-manifest.yml`), slackdump auth, channel disallow list, starting `recall serve`, release validation |
 | [docs/reference/surfaces.md](docs/reference/surfaces.md) | All CLI commands, MCP tools, and REST endpoints; cursor contract; `max_total` cap; recency bias; filter grammar; shared pagination contract |
 | [docs/operator/upgrade-and-availability.md](docs/operator/upgrade-and-availability.md) | Model-upgrade runbook (edit `model_config.yaml`, restart, resume-after-interrupt); availability-state semantics; SR-8 failure matrix |
 | [docs/architecture/ingester.md](docs/architecture/ingester.md) | Ingester interface contract; Slack Socket Mode tail; gap-repair algorithm; health signals |
@@ -23,13 +23,13 @@ make release-validate
 Probes TEI and llama-server (fails fast within ~10 s if either is
 unreachable), builds the `recall` binary, then runs the release-tagged
 acceptance suite. Exit code zero means every release-tagged test passed.
-See [docs/operator/setup.md §9](docs/operator/setup.md#9-release-validation)
+See [docs/operator/setup.md §10](docs/operator/setup.md#10-release-validation)
 for endpoint-override flags and observed runtimes.
 
 ## Slack Socket Mode tail
 
 For full provisioning steps, see
-[docs/operator/setup.md §5 — Slack app provisioning](docs/operator/setup.md#5-slack-app-provisioning).
+[docs/operator/setup.md §6 — Slack app provisioning](docs/operator/setup.md#6-slack-app-provisioning).
 
 ## Suggested recency half-lives
 
