@@ -1,0 +1,334 @@
+# Operator Setup Guide
+
+This guide walks a net-new operator through provisioning `recall` from scratch.
+After completing every step you will have a running `recall serve` that ingests
+Slack, serves the REST and MCP surfaces, and passes release validation.
+
+All concrete values — ports, env vars, file names, error strings — are taken
+directly from the shipped implementation.
+
+---
+
+## 1. State directory
+
+`recall` keeps all persistent state in a single directory on the host.
+Resolution order (first non-empty wins):
+
+1. `--state-dir <path>` flag passed to every `recall` subcommand
+2. `RECALL_STATE_DIR` environment variable
+3. Default: `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, otherwise
+   `$HOME/.local/share/recall`
+
+The directory is created automatically if it does not exist. All subsequent
+paths in this guide are written relative to the chosen state directory.
+
+### Backup rule (SR-1.1)
+
+Stop `recall serve` before copying the state directory. A raw file copy of a
+running WAL database is not a supported backup path. The database file is
+`recall.db` inside the state directory; both that file and the WAL files
+(`recall.db-wal`, `recall.db-shm`) must be captured in the same copy
+operation while the process is stopped.
+
+---
+
+## 2. `model_config.yaml`
+
+`recall serve` reads `model_config.yaml` from the root of the state directory
+on every startup. The file must exist and be valid before the store is opened.
+No upgrade state is written until after the file is accepted.
+
+### Schema
+
+```yaml
+embedding_model: Qwen3-Embedding-0.6B
+```
+
+The only required field is `embedding_model`. The value is compared
+byte-for-byte against the model identity reported by the TEI sidecar.
+
+### Four startup-refusal cases
+
+`recall serve` prints one of the following to stderr and exits non-zero when
+the config is invalid. In no case does the process enter upgrade mode or write
+to the database.
+
+| Case | Trigger | Error text (verbatim) |
+|------|---------|----------------------|
+| (i) Missing file | `model_config.yaml` absent from the state directory | `model_config.yaml is missing: expected at <absolute-path>` |
+| (ii) Unparsable | File exists but is not valid YAML, or `embedding_model` is missing or empty | `model_config.yaml at <path> is unparsable: <reason>` |
+| (iii) Unservable | TEI backend responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
+| (iii) Unservable | TEI backend responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
+| (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is out of scope for v1 — pick a model with dimension 1024 or plan a full rebuild` |
+
+If the TEI backend is simply unreachable at startup (connection refused, 5xx,
+timeout), the process accepts the config and comes up with the embedder
+reported as down on the availability surface. Faults (iii) and (iv) only fire
+when the backend responds definitively.
+
+---
+
+## 3. TEI sidecar (embedding model)
+
+`recall` does not launch or manage the TEI process. The operator is responsible
+for starting it before `recall serve`.
+
+**Model:** `Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
+**Port:** `8080` (default; TEI binds `127.0.0.1:8080`)
+
+Example launch with GPU (L40):
+
+```
+text-embeddings-router \
+  --model-id Qwen3-Embedding-0.6B \
+  --port 8080
+```
+
+Example launch on CPU (float32, as observed in CI on 2026-09-18):
+
+```
+text-embeddings-router \
+  --model-id Qwen3-Embedding-0.6B \
+  --port 8080 \
+  --dtype float32
+```
+
+TEI is stateless with respect to the recall corpus. Killing and restarting it
+loses no data; `recall serve` detects availability via the `/info` health probe.
+
+Override the endpoint when TEI is on a non-default port:
+
+```
+export RECALL_TEI_ENDPOINT=http://127.0.0.1:9080
+```
+
+The TEI endpoint must be a loopback URL (`127.0.0.1`, `::1`, or `localhost`).
+Non-loopback endpoints are refused at construction.
+
+---
+
+## 4. llama-server sidecar (chunking model)
+
+**Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class  
+**Port:** `8081` (default; `recall` defaults to `http://127.0.0.1:8081`)
+
+The chunker is a background pipeline worker. It is not on the query path and
+is never called during retrieval. If the sidecar is unavailable, the query path
+stays operational; the ingest path reports `not_operational` with reason
+`chunking backend unavailable`.
+
+Example launch:
+
+```
+llama-server \
+  --model Qwen2.5-7B-Instruct-Q5_K_M.gguf \
+  --port 8081 \
+  --host 127.0.0.1
+```
+
+Like TEI, llama-server is stateless. Killing and restarting it loses no data.
+
+Override the endpoint when the server is on a non-default port:
+
+```
+export RECALL_LLM_ENDPOINT=http://127.0.0.1:9081
+```
+
+---
+
+## 5. Slack app provisioning
+
+`recall` uses its own dedicated Slack app, independent of any other app
+installed to the workspace. This is intentional: sharing an app would couple
+two projects' credential surfaces and expand recall's install footprint to
+scopes it does not need.
+
+**What is never ingested:** Direct messages and group DMs (MPDMs) are out of
+scope. The app manifest deliberately omits `im:history`, `mpim:history`, and
+the corresponding event subscriptions, so DM content is unreachable by
+construction.
+
+### Step 1 — Create the app from the manifest
+
+The canonical app definition is at `slack-app-manifest.yml` in the repo root.
+It declares:
+
+- Bot scopes: `channels:history`, `groups:history`, `channels:read`,
+  `groups:read`, `users:read`
+- Event subscriptions: `message.channels`, `message.groups`
+- Socket Mode enabled
+
+Go to [api.slack.com/apps](https://api.slack.com/apps), click **Create New
+App**, choose **From an app manifest**, paste the contents of
+`slack-app-manifest.yml`, and create the app.
+
+### Step 2 — Add the app-level token
+
+The manifest schema cannot express the `connections:write` app-level token
+scope. After the app is created:
+
+1. In the app settings page, go to **Settings → Basic Information**.
+2. Under **App-Level Tokens**, click **Generate Token and Scopes**.
+3. Add the `connections:write` scope.
+4. Generate the token. It begins with `xapp-`.
+
+### Step 3 — Install the app to the workspace
+
+In **Settings → Install App**, install the app to your workspace. After
+installation you will have a bot token beginning with `xoxb-`.
+
+### Step 4 — Set environment variables
+
+```
+export RECALL_SLACK_APP_TOKEN=xapp-...   # app-level token (connections:write)
+export RECALL_SLACK_BOT_TOKEN=xoxb-...  # bot token (API calls)
+```
+
+Both are required for the Socket Mode tail. If either is set without the
+other, `recall serve` exits non-zero naming the missing credential.
+
+If neither is set, `recall serve` runs without the Slack tail (valid for
+non-Slack deployments).
+
+Note: `RECALL_SLACK_BOT_TOKEN` (Socket Mode tail) is distinct from
+`RECALL_SLACK_TOKEN` (slackdump-driven cold-start backfill). Set both when
+using both paths.
+
+---
+
+## 6. slackdump auth (cold-start backfill)
+
+`recall serve` runs a cold-start backfill via `slackdump` on first startup
+when the store has no Slack items. This subprocess is AGPL-contained — its
+code is never linked or imported.
+
+**Binary path:** `slackdump` must be on `PATH`, or override with:
+
+```
+export RECALL_SLACKDUMP_BIN=/path/to/slackdump
+```
+
+**Auth:** slackdump uses the Slack bot token passed as `RECALL_SLACK_TOKEN`
+(note: not `RECALL_SLACK_BOT_TOKEN` — the backfill and tail paths use
+separate variable names). Set it to the `xoxb-...` bot token:
+
+```
+export RECALL_SLACK_TOKEN=xoxb-...
+```
+
+slackdump writes its export archive into a staging area inside the state
+directory. The path is managed automatically; no operator configuration is
+needed for the staging location.
+
+---
+
+## 7. Channel disallow list
+
+By default the recall service ingests every channel the bot token can see.
+To exclude channels, create a text file at any path and point `recall serve`
+at it:
+
+```
+export RECALL_SLACK_DISALLOW=/path/to/disallow.txt
+```
+
+File format:
+
+```
+# One channel ID per line (e.g. C0123ABCD)
+# Blank lines and comment lines are ignored
+C0123ABCD
+C9EXAMPLE
+```
+
+The file is consulted at each ingest boundary (not cached). An edit takes
+effect on the next message or backfill pass without a restart.
+
+A missing file is not an error; absence admits every channel.
+
+### Retroactive prune
+
+Adding a channel to the disallow list after it has already been ingested does
+not remove existing items. To retroactively remove all items for a channel:
+
+```
+recall ingest slack forget <channel-id>
+```
+
+This command is CLI-only, destructive, and cannot be undone. It deletes every
+item for the channel, runs the full delete cascade (FTS, embeddings,
+annotations), and resets the channel's backfill high-water mark so a
+subsequent re-add re-ingests from origin.
+
+The rationale for CLI-only: `recall serve` and any agent process it hosts
+share the same Unix user. Exposing a destructive operation on the MCP or REST
+surface would allow an agent to trigger it accidentally. Restricting it to the
+CLI sidesteps that risk without requiring an authentication model.
+
+For architecture details on the ingester, see
+[docs/architecture/ingester.md](../architecture/ingester.md).
+
+---
+
+## 8. Starting `recall serve`
+
+```
+recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
+```
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--state-dir` | See §1 | Overrides `RECALL_STATE_DIR` |
+| `--rest-port` | `7317` | REST surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
+| `--log-level` | `info` | Accepted for interface stability; structured logger wired in a later task |
+
+The REST surface binds `127.0.0.1:<--rest-port>`. No flag, config file, or
+environment variable can move it off the loopback interface.
+
+On first startup with a fresh state directory:
+
+1. `model_config.yaml` is read and TEI is probed.
+2. The database is opened and the active model ID is initialized.
+3. A cold-start Slack backfill runs (if `slackdump` is configured and no
+   Slack items exist).
+4. The Socket Mode tail starts (if credentials are configured).
+5. REST (`127.0.0.1:7317`) and MCP surfaces become ready.
+
+Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
+drains in-flight requests, stops background workers, and closes the store. A
+second signal or a 30-second drain timeout forces an exit.
+
+---
+
+## 9. Release validation
+
+After initial deployment and after every upgrade, run:
+
+```
+make release-validate
+```
+
+This command:
+
+1. Probes TEI (`http://127.0.0.1:8080/info`) and llama-server
+   (`http://127.0.0.1:8081/health`) — fails within ~10 s if either is
+   unreachable.
+2. Builds the `recall` binary.
+3. Runs the release-tagged acceptance suite (370 subtests as of 2026-09-18)
+   against the live sidecars.
+
+Override endpoints when sidecars are on non-default ports:
+
+```
+make release-validate \
+  RECALL_TEI_ENDPOINT=http://127.0.0.1:9080 \
+  RECALL_LLM_ENDPOINT=http://127.0.0.1:9081
+```
+
+Observed runtimes:
+
+- GPU-backed (TEI on L40, llama-server GPU-offloaded): ~5–10 minutes
+- CPU-backed (TEI v1.9.4 CPU float32, llama.cpp CPU-only): ~1 m 37 s
+
+Exit code zero means every release-tagged test passed and the deployment is
+valid to ship.

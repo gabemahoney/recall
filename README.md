@@ -3,59 +3,50 @@
 `recall` is a local semantic-search service. `recall serve` runs the resident
 process that hosts the REST and MCP surfaces and drives the ingest workers.
 
-This README currently documents only what E13 introduces: the Slack Socket
-Mode tail's operator setup. Broader service documentation is assembled in
-E16.
+## Docs
+
+| Document | Contents |
+|----------|----------|
+| [docs/operator/setup.md](docs/operator/setup.md) | State directory, `model_config.yaml`, TEI and llama-server sidecars, Slack app provisioning (Socket Mode tokens, `slack-app-manifest.yml`), slackdump auth, channel disallow list, starting `recall serve`, release validation |
+| [docs/reference/surfaces.md](docs/reference/surfaces.md) | All CLI commands, MCP tools, and REST endpoints; cursor contract; `max_total` cap; recency bias; filter grammar; shared pagination contract |
+| [docs/operator/upgrade-and-availability.md](docs/operator/upgrade-and-availability.md) | Model-upgrade runbook (edit `model_config.yaml`, restart, resume-after-interrupt); availability-state semantics; SR-8 failure matrix |
+| [docs/architecture/ingester.md](docs/architecture/ingester.md) | Ingester interface contract; Slack Socket Mode tail; gap-repair algorithm; health signals |
+
+## Release validation
+
+After initial deploy, after every upgrade, and before any release:
+
+```
+make release-validate
+```
+
+Probes TEI and llama-server (fails fast within ~10 s if either is
+unreachable), builds the `recall` binary, then runs the release-tagged
+acceptance suite. Exit code zero means every release-tagged test passed.
+See [docs/operator/setup.md §9](docs/operator/setup.md#9-release-validation)
+for endpoint-override flags and observed runtimes.
 
 ## Slack Socket Mode tail
 
-`recall serve` optionally tails a Slack workspace over Socket Mode. The tail
-is off unless credentials are supplied; when it is on it observes public
-channel and private group history read-only and never writes back to Slack.
+For full provisioning steps, see
+[docs/operator/setup.md §5 — Slack app provisioning](docs/operator/setup.md#5-slack-app-provisioning).
 
-### Required tokens
+## Suggested recency half-lives
 
-Socket Mode uses two distinct Slack credentials. Both are required for the
-tail; supplying one without the other is a startup error.
+> **These values are advisory only.** The `recall` service never applies
+> recency bias automatically. Decay is applied only when the caller
+> explicitly passes `--half-life-days` (CLI) or `half_life_days` (MCP /
+> REST). No per-source value is ever read or injected by the service
+> itself.
 
-| Purpose                            | Token type          | Prefix   | Env var                    |
-| ---------------------------------- | ------------------- | -------- | -------------------------- |
-| Open the Socket Mode WebSocket     | App-level token     | `xapp-`  | `RECALL_SLACK_APP_TOKEN`   |
-| Web API calls off the tail         | Bot token           | `xoxb-`  | `RECALL_SLACK_BOT_TOKEN`   |
+| Source | Suggested starting half-life | Rationale |
+|--------|------------------------------|-----------|
+| Slack (active workspace) | 14 days | Most actionable signal is in the past two weeks; month-old conversations still matter and reach a quarter-weight at 28 days |
+| Slack (quieter / archival workspace) | 60 days | Lower message volume means older threads remain relevant longer |
 
-The app-level token must carry the `connections:write` scope. The bot token
-carries the scopes declared in `slack-app-manifest.yml`.
-
-### Startup behaviour
-
-- **Neither var set** — the tail is disabled and `recall serve` runs
-  without it. This preserves the "serve up without Slack" contract for
-  deployments that use only the E12 backfill path (or no Slack at all).
-- **Either var set** — the tail is treated as intentional. Both values
-  must be present and carry the expected prefix; otherwise `recall serve`
-  exits non-zero with a message naming the offending env var. A partially
-  configured tail is refused rather than silently dropped.
-
-Note: `RECALL_SLACK_BOT_TOKEN` (the Socket Mode tail) is a distinct env
-key from `RECALL_SLACK_TOKEN` (the slackdump-driven cold-start backfill).
-The two ingest paths take their bot token from separate variables so
-either can be configured independently.
-
-### Provisioning the Slack app
-
-The canonical app definition lives in
-[`slack-app-manifest.yml`](slack-app-manifest.yml) at the repo root. Create
-the app in Slack from that manifest — it declares the bot scopes, the
-`message.channels` / `message.groups` event subscriptions, and the Socket
-Mode flag. After the app is created, generate an app-level token with
-`connections:write` (this scope is not expressible in the manifest schema
-and must be added out-of-band), install the app to the workspace, and
-supply the resulting `xapp-…` and `xoxb-…` values through the env vars
-above.
-
-### What is not ingested
-
-Direct messages and group DMs (MPDMs) are never ingested. The manifest
-deliberately omits `im:*` and `mpim:*` scopes and the corresponding event
-subscriptions, so DM / group-DM content is unreachable by construction —
-not merely filtered downstream.
+**How to choose a value:** a half-life of N days means a message from N
+days ago scores at half the weight of an equally-similar message from
+today. Use a shorter half-life when recency matters most (e.g., "what are
+we working on right now?") and a longer one when historical coverage is
+important. Omit the parameter entirely to disable recency bias and rank
+purely by similarity.

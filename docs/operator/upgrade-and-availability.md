@@ -1,0 +1,254 @@
+# Upgrade Runbook and Availability Semantics
+
+This document covers two tightly coupled topics:
+
+1. **Upgrade runbook** — how to change the embedding model.
+2. **Availability semantics** — how to interpret `recall status` output
+   and what each failure condition means.
+
+The upgrade process drives the most complex availability state, which is why
+the two topics are combined here.
+
+---
+
+## Part 1: Upgrade Runbook
+
+### What a model upgrade does
+
+Switching the embedding model requires re-embedding every item and chunk in the
+database under the new model. `recall` handles this automatically on startup:
+it compares the `model_config.yaml` against the recorded active model in the
+database and enters upgrade mode when they differ.
+
+During the upgrade window, both the query path and the ingest path are
+`not_operational`. All queries and ingest calls are refused with the reason
+`upgrade in progress: re-embedded X of Y`. The Slack tail disconnects for the
+duration. Progress is visible via `recall status` or `GET /v1/status`.
+
+### Preconditions
+
+Before starting an upgrade:
+
+- Both sidecars must be running (TEI and llama-server).
+- The new TEI model must be already loaded and serving. `recall serve` probes
+  TEI at startup; an unresponsive or wrong-model TEI produces a startup
+  refusal before any upgrade state is written (see startup-refusal cases in the
+  [operator setup guide](setup.md#four-startup-refusal-cases)).
+- Run `make release-validate` now. Record the result. You will re-run it after
+  the upgrade to confirm correctness.
+
+### Step 1 — Edit `model_config.yaml`
+
+In the state directory, update `embedding_model` to the new model name:
+
+```yaml
+embedding_model: <new-model-name>
+```
+
+The value must match the model ID that TEI will report from its `/info`
+endpoint. The comparison is byte-for-byte.
+
+### Step 2 — Restart the TEI sidecar with the new model
+
+Stop the running TEI process and start it with the new model. The exact flags
+depend on the new model, but the port must remain `8080` (or your configured
+`RECALL_TEI_ENDPOINT` override).
+
+### Step 3 — Restart `recall serve`
+
+```
+recall serve [--state-dir <path>]
+```
+
+On startup:
+
+1. `model_config.yaml` is read and TEI is probed.
+2. The active model in the database is compared to `model_config.yaml`.
+3. Mismatch is detected automatically — no additional flag or command is
+   needed.
+4. `recall serve` logs a startup routing decision to stderr:
+   ```
+   recall serve: startup routing: upgrade required (old="<old>", new="<new>"); will run upgrade engine concurrently with host
+   ```
+5. The REST and MCP surfaces start immediately and respond to status queries
+   while the upgrade runs in the background.
+
+### During the upgrade window
+
+While the upgrade is running:
+
+- Both paths report `not_operational`.
+- **Queries** on all three surfaces (CLI, MCP, REST) are refused with the
+  reason: `upgrade in progress: re-embedded X of Y`
+- **Ingest calls** (annotate) on all three surfaces are refused with the same
+  reason string.
+- **Status** always answers regardless of path state. Monitor via:
+  ```
+  recall status [--state-dir <path>]
+  ```
+  or:
+  ```
+  GET http://127.0.0.1:7317/v1/status
+  ```
+  Progress is shown as `upgrade: re-embedded X of Y`.
+- **Standalone CLI** — a `recall query` or `recall annotate` launched in
+  a separate terminal while `recall serve` is running the upgrade in another
+  process will also refuse with the upgrade reason. The upgrade gate is
+  enforced against durable database state, not against the live process.
+- **Slack tail** — disconnected for the duration of the upgrade window. On
+  reconnect after the upgrade completes, the gap-repair pass runs automatically
+  and fills in any messages that arrived at Slack during the outage.
+
+Expected downtime is proportional to corpus size and backend throughput.
+Observed on reference hardware (CPU sidecars, 2026-09-18): the upgrade
+finishes within the `make release-validate` run budget. For large corpora on
+GPU-backed sidecars, plan for 5–10 minutes.
+
+### Completion
+
+When the upgrade completes:
+
+- `recall serve` logs:
+  ```
+  recall serve: upgrade complete; releasing Slack tail
+  ```
+- Both paths return to `operational`.
+- The Slack tail reconnects and runs gap repair.
+- Old-model vectors are deleted from the database.
+- After this point, no query can be satisfied by an old-model vector.
+
+### Step 4 — Run release validation
+
+```
+make release-validate
+```
+
+All release-tagged acceptance tests must pass before the deployment is
+considered valid. A failing test means the new model's vectors do not satisfy
+the corpus-level quality requirements.
+
+---
+
+## Resume after interrupt
+
+If `recall serve` is stopped mid-upgrade:
+
+- The durable upgrade-state row persists in the database.
+- On the next `recall serve` startup, the routing decision is:
+  ```
+  recall serve: startup routing: resume interrupted upgrade (in-progress, done=N, total=M, ...)
+  ```
+- The upgrade resumes from the recorded progress (not from zero).
+- The service stays offline (`not_operational`) until the upgrade completes.
+
+This holds across any number of restarts. The operator does not need to take
+any additional action; just restart `recall serve`.
+
+---
+
+## Configuration refusal cases
+
+`recall serve` exits non-zero (without touching the database) in these cases
+(see also [operator setup guide §2](setup.md#four-startup-refusal-cases) for
+full error text):
+
+| Case | Error |
+|------|-------|
+| (i) `model_config.yaml` missing | `model_config.yaml is missing: expected at <path>` |
+| (ii) File unparsable | `model_config.yaml at <path> is unparsable: <reason>` |
+| (iii) Backend cannot serve the model | `embedding model "<name>" is not servable: ...` |
+| (iv) Dimension mismatch | `embedding model "<name>" produces dimension N but the embeddings table requires dimension 1024: ...` |
+
+Case (iv) is a documented limitation: changing to a model that produces a
+different embedding dimension requires rebuilding the `vec0` embeddings table,
+which is not supported in v1. Pick a replacement model with dimension 1024, or
+plan a full table rebuild before attempting the upgrade.
+
+---
+
+## Part 2: Availability Semantics
+
+### Two-axis binary model
+
+`recall status` reports two independent path states, each binary:
+
+- `operational` — the path is fully functional.
+- `not_operational` — one or more required dependencies are unavailable.
+
+When the query path is `not_operational`, every query mode (semantic, lexical,
+hybrid, browse) fails with the same reason. There is no partial-degradation
+state in which some modes serve while others fail. This simplification ensures
+status and behavior are always consistent.
+
+### Status is always responsive
+
+`GET /v1/status`, `recall_status`, and `recall status` always answer,
+including throughout an upgrade and including when both paths are
+`not_operational`. A down path is data reported by status, not an error in
+status.
+
+### All query modes fail together
+
+When the query path is down, every retrieval mode returns the same refusal
+reason. An agent or caller cannot selectively keep lexical retrieval serving
+while semantic is broken.
+
+### Failure matrix (SR-8)
+
+| Failure condition | Query path | Ingest path | Notes |
+|-------------------|-----------|-------------|-------|
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. |
+| Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
+| Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. |
+| Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`. The `upgrade` field in the status JSON carries `{in_progress, done, total}`. |
+| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
+
+### Chunker-down: pipeline not draining, not events dropped
+
+When the chunking backend is unavailable, the ingest path is reported as
+`not_operational`. This means the chunk-and-embed pipeline is not processing
+the pending-work queue — not that new events are being lost. The Slack tail
+continues to accept new messages and enqueue them durably. Once the chunker
+recovers, the queue drains.
+
+### Reason strings
+
+The exact reason strings emitted are:
+
+| Constant | Value |
+|----------|-------|
+| Embedder down | `embedding backend unavailable` |
+| Chunker down | `chunking backend unavailable` |
+| Tail down | `ingest tail unavailable` |
+| Database unavailable | `database unavailable` |
+| Upgrade in progress (no count yet) | `upgrade in progress` |
+| Upgrade in progress (with count) | `upgrade in progress: re-embedded X of Y` |
+
+These strings are identical across all three surfaces (CLI, MCP, REST). The
+query-refusal gate uses the same constants as the status surface, so
+`recall query` exits with the same reason string that `recall status` shows.
+
+### JSON shape
+
+```json
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "upgrade in progress: re-embedded 42 of 1000"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "upgrade in progress: re-embedded 42 of 1000"
+  },
+  "upgrade": {
+    "in_progress": true,
+    "done": 42,
+    "total": 1000
+  }
+}
+```
+
+`reason` is omitted from the JSON when the path is `operational` (JSON
+`omitempty`). `upgrade` is omitted when no upgrade is in progress.
+
+`state` serializes as exactly `"operational"` or `"not_operational"`.

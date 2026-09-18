@@ -1,0 +1,455 @@
+# Surface Reference
+
+Complete caller-facing reference for the three `recall` surfaces: CLI, MCP
+tools, and REST endpoints. All three surfaces share one implementation
+(SR-7.1): query, annotate, and status execute through one core package; the
+bindings only parse arguments and render results.
+
+Pagination and cursor semantics are described once in the
+[Shared pagination contract](#shared-pagination-contract) section and cross-
+referenced from each surface.
+
+---
+
+## CLI (`recall`)
+
+The binary is named `recall`. All subcommands accept a global `--state-dir`
+flag (or the `RECALL_STATE_DIR` environment variable) to specify the state
+directory.
+
+### `recall serve`
+
+```
+recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
+```
+
+Starts the resident process: MCP surface, REST surface, Slack ingest tail, and
+background chunk/embed workers.
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--state-dir` | See operator setup guide | Overrides `RECALL_STATE_DIR` |
+| `--rest-port` | `7317` | TCP port for the REST surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
+| `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
+
+`recall serve` is the only subcommand that starts a resident process. All other
+subcommands are one-shot.
+
+---
+
+### `recall query`
+
+```
+recall query [text] [--mode <mode>] [filter flags] [--half-life-days <n>]
+             [--k <n>] [--max-total <n>] [--cursor <token>] [--json]
+             [--state-dir <path>]
+```
+
+Browse or search items. With no text (and no `--mode`), returns items newest-
+first (browse). With text, defaults to semantic mode.
+
+#### Positional argument
+
+| Argument | Notes |
+|----------|-------|
+| `[text]` | Optional. Empty or whitespace-only is browse. Mutually exclusive with `--cursor`. |
+
+#### Retrieval mode
+
+| Flag | Values | Default |
+|------|--------|---------|
+| `--mode` | `browse`, `lexical`, `semantic`, `hybrid` | `semantic` when text is present; `browse` when text is absent |
+
+Mode is ignored when `text` is empty.
+
+- **browse** — items newest-first by timestamp; no model call.
+- **lexical** — FTS5 / BM25 ranked over the filtered population.
+- **semantic** — KNN over the embedding index (requires TEI sidecar).
+- **hybrid** — reciprocal-rank fusion of the semantic and lexical legs.
+
+#### Filter flags
+
+All filter flags are conjunctive (AND). All are mutually exclusive with
+`--cursor`.
+
+| Flag | Notes |
+|------|-------|
+| `--source <s>` | Restrict to items from this source (e.g. `slack`). |
+| `--scope <s>` | Restrict to items in this scope (e.g. a Slack channel ID). |
+| `--after <RFC3339>` | Items at or after this timestamp (inclusive). |
+| `--before <RFC3339>` | Items at or before this timestamp (inclusive). |
+| `--author <s>` | Restrict to items from this author. |
+| `--filter <key>[=<value>]` | Metadata-or-annotation predicate. **Repeatable.** |
+
+`--filter` grammar (SR-5.2):
+
+- `--filter urgent` — bare key: matches any item where the key `urgent` is
+  present in either ingest-time metadata or annotations, with any value.
+- `--filter urgent=high` — key/value: strict equality.
+- `--filter urgent=` — strict empty-string equality (narrow subset of bare).
+
+Keys may come from either ingest-time metadata (author, channel name, etc.) or
+from caller-attached annotations. Both are evaluated through one shared filter
+path.
+
+#### Recency bias
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--half-life-days <n>` | Disabled (0) | Positive finite number; fractional values accepted (e.g. `0.5` for a 12-hour half-life). |
+
+When set, each result's score is multiplied by `2^(−age / half_life_days)`
+where age is measured from the query's frozen reference time (captured in the
+cursor at page 1).
+
+Validation errors: zero, negative, `NaN`, `+Inf`, and `-Inf` are all rejected
+with a named error. Non-numeric input is caught by the flag parser.
+
+Silent no-ops (SR-5.3): `--half-life-days` is silently ignored when `--after`
+or `--before` is supplied, or when the query has no text payload.
+
+Per-source suggested half-lives may be documented elsewhere as advisory-only;
+they are never auto-applied.
+
+#### Pagination
+
+| Flag | Default | Max | Notes |
+|------|---------|-----|-------|
+| `--k <n>` | `8` | `50` | Page size. Non-positive or > 50 is rejected. |
+| `--max-total <n>` | `100` | — | Cumulative cap across the cursor chain. Non-positive is rejected. |
+| `--cursor <token>` | — | — | Resume token from a prior page. Exclusive with all fresh-query flags and positional text. |
+
+See the [Shared pagination contract](#shared-pagination-contract) for cursor
+semantics, conflict rules, and the has-more / final-page contract.
+
+#### Output
+
+| Flag | Notes |
+|------|-------|
+| `--json` | Emit results as JSON instead of a human table. Allowed alongside `--cursor`. |
+
+Human table: one row per result envelope, with source, scope, matched text, and
+score. JSON: the shared `*core.Page` struct — `{results, has_more, cursor?}` —
+byte-identical to the MCP and REST responses.
+
+---
+
+### `recall annotate`
+
+```
+recall annotate [item-id | --source <s> --external-id <e>]
+                --tag <t> [--tag <t> ...]
+                --set <k>=<v> [--set <k>=<v> ...]
+                [--json] [--state-dir <path>]
+```
+
+Attach tags and key/value entries to an existing item. At least one `--tag`
+or `--set` is required.
+
+#### Item reference (mutually exclusive forms)
+
+| Form | Notes |
+|------|-------|
+| `[item-id]` positional | Internal item ID (positive integer). |
+| `--source <s> --external-id <e>` | Source + external-ID pair. Both must be supplied together. |
+
+The two forms are mutually exclusive; mixing them or supplying neither is a
+validation error.
+
+#### Annotation flags
+
+| Flag | Notes |
+|------|-------|
+| `--tag <t>` | Bare tag. **Repeatable.** |
+| `--set <k>=<v>` | Key/value entry. **Repeatable.** Split on the first `=`; value may contain `=`. Empty key is an error. |
+
+Annotations are additive and idempotent. Re-attaching an identical tag or
+`(key, value)` pair is a no-op reported in the result. Multi-valued keys are
+supported: attaching the same key with a different value accumulates a second
+row.
+
+No remove operation exists on any surface (SR-1.6).
+
+Tags become filterable immediately via `--filter <tagname>` (bare-key
+predicate). No GPU work is involved; the index update is synchronous.
+
+#### Output
+
+| Flag | Notes |
+|------|-------|
+| `--json` | Emit the `AnnotateResult` as JSON. |
+
+---
+
+### `recall status`
+
+```
+recall status [--json] [--state-dir <path>]
+```
+
+Report SR-8 availability of the query and ingest paths. Always exits 0; a
+down path is data, not an error.
+
+Output (table mode):
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  ingest tail unavailable
+upgrade: re-embedded 42 of 1000
+```
+
+The upgrade progress line is present only when an upgrade is in progress.
+
+| Flag | Notes |
+|------|-------|
+| `--json` | Emit the `availability.Status` struct as JSON. |
+
+JSON shape:
+
+```json
+{
+  "query":  {"state": "operational", "reason": ""},
+  "ingest": {"state": "not_operational", "reason": "ingest tail unavailable"},
+  "upgrade": {"in_progress": true, "done": 42, "total": 1000}
+}
+```
+
+The `upgrade` field is omitted when no upgrade is in progress.
+
+A one-shot `recall status` invocation has no live Slack tail, so the ingest
+path always reports `not_operational` / `ingest tail unavailable` when run
+standalone. `recall serve`'s own status surface reflects live tail signals.
+
+---
+
+### `recall ingest slack forget` (CLI-only, destructive)
+
+```
+recall ingest slack forget <channel-id> [--state-dir <path>]
+```
+
+Retroactively remove all items ingested from a Slack channel. Runs
+synchronously; exits only after the full delete cascade (FTS, embeddings,
+annotations) completes. Exits non-zero when the channel yields zero items.
+
+**Rationale for CLI-only surface:** `recall serve` and any agent process it
+hosts share the same Unix user. Exposing this destructive operation on MCP or
+REST would allow an agent to trigger it accidentally. No authentication model
+exists in v1 to close that risk.
+
+This command is intended for use after adding a channel to the disallow list;
+it resets the channel's backfill high-water mark so a subsequent re-add
+re-ingests from origin.
+
+---
+
+## MCP tools
+
+The MCP surface is hosted on a Unix socket derived from the state directory.
+It is served via the official `modelcontextprotocol/go-sdk`. Three tools:
+
+### `recall_query`
+
+Search or browse the index. Returns the shared paginated page envelope.
+
+| Parameter | Type | Default | Notes |
+|-----------|------|---------|-------|
+| `text` | string | (absent = browse) | Query payload. |
+| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. |
+| `source` | string | — | Filter by source. |
+| `scope` | string | — | Filter by scope. |
+| `author` | string | — | Filter by author. |
+| `after` | string (RFC3339) | — | Lower timestamp bound. |
+| `before` | string (RFC3339) | — | Upper timestamp bound. |
+| `filters` | array of `{key, value?}` | — | Metadata-or-annotation predicates. Absent `value` = any-value key-exists; present `value` (including `""`) = strict equality. |
+| `half_life_days` | number | Disabled | Recency-bias half-life in days. Same validation as CLI. |
+| `k` | integer | `8` | Page size (max `50`). |
+| `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
+| `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
+
+Response: the shared `{results, has_more, cursor?}` JSON envelope.
+
+### `recall_annotate`
+
+Attach tags and key/value entries to an item.
+
+| Parameter | Type | Notes |
+|-----------|------|-------|
+| `item_id` | integer | Internal item ID (> 0). Mutually exclusive with `source` + `external_id`. |
+| `source` | string | Source component. Paired with `external_id`. |
+| `external_id` | string | External-ID component. Paired with `source`. |
+| `tags` | array of string | Bare tags to attach. |
+| `entries` | array of `{key, value}` | Key/value entries. `value` is required (empty string is valid). |
+
+### `recall_status`
+
+Takes no arguments. Returns the `availability.Status` JSON struct.
+
+Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
+a separate tool.
+
+---
+
+## REST endpoints
+
+The REST surface binds `127.0.0.1:<--rest-port>` (default port `7317`). Binding
+to any non-loopback address is structurally impossible. All responses use
+`Content-Type: application/json`. Non-2xx responses carry `{"error": "<msg>"}`.
+
+### `POST /v1/query`
+
+Request body (JSON):
+
+```json
+{
+  "text": "...",
+  "mode": "semantic",
+  "source": "...",
+  "scope": "...",
+  "author": "...",
+  "after": "2026-01-01T00:00:00Z",
+  "before": "2026-12-31T23:59:59Z",
+  "filters": [
+    {"key": "urgent"},
+    {"key": "priority", "value": "high"}
+  ],
+  "half_life_days": 7.0,
+  "k": 10,
+  "max_total": 50,
+  "cursor": "..."
+}
+```
+
+All fields are optional. `cursor` is body-carried (not a URL parameter) and is
+exclusive with all fresh-query fields (see
+[Shared pagination contract](#shared-pagination-contract)).
+
+Response: `{results, has_more, cursor?}` — the shared `*core.Page` struct,
+byte-identical to the MCP and CLI `--json` output.
+
+### `POST /v1/annotate`
+
+Request body (JSON):
+
+```json
+{
+  "item_id": 42,
+  "tags": ["urgent"],
+  "entries": [{"key": "priority", "value": "high"}]
+}
+```
+
+Or using source + external_id:
+
+```json
+{
+  "source": "slack",
+  "external_id": "C0123ABCD/1234567890.123456",
+  "tags": ["urgent"]
+}
+```
+
+`item_id` and `source`/`external_id` are mutually exclusive. `item_id` is a
+pointer field; explicit `0` is rejected (must be `> 0`).
+
+Response: `core.AnnotateResult` JSON.
+
+### `GET /v1/status`
+
+No request body. Returns the `availability.Status` JSON struct.
+
+Wrong verb on any route (e.g. `GET /v1/query`) returns `405 Method Not Allowed`
+with `Allow: POST` (or `Allow: GET` for the status route) and a JSON error
+body.
+
+---
+
+## Shared pagination contract
+
+This section applies identically to all three surfaces.
+
+### Pagination unit
+
+One result envelope (a multi-item chunk or a singleton item) counts as one
+result. `k` controls the maximum number of envelopes per page; `max_total`
+controls the total number of envelopes across all pages of a cursor chain.
+
+### Defaults and limits
+
+| Parameter | Default | Maximum | Rejection rule |
+|-----------|---------|---------|----------------|
+| `k` | `8` | `50` | Non-positive or > 50 → validation error |
+| `max_total` | `100` | — (caller-controlled) | Non-positive → validation error |
+
+`max_total` defaults to `100` across all three surfaces. It is documented here
+in the shared section to avoid duplication; every surface section above also
+states the default.
+
+### Cursor
+
+The cursor is a stateless, opaque, URL-safe base64 token. It encodes the full
+normalized query (mode, text, filters, k, max_total, half-life), the frozen
+reference time used for recency scoring, the keyset position of the last
+delivered result, and the running count of results delivered so far.
+
+The cursor is cross-surface: a cursor obtained from a REST response can be
+resumed on the CLI (`--cursor`) or via the MCP `recall_query` tool.
+
+The cursor survives service restarts (no server-side session).
+
+### Cursor exclusivity
+
+A call that supplies a cursor alongside any fresh-query parameter is rejected
+at the surface. Offending parameters are named in the error message:
+
+```
+--cursor is exclusive with fresh-query parameters; remove: --mode, --k
+```
+
+(CLI phrasing; MCP and REST use equivalent field-name wording.)
+
+The `--json` flag and `--state-dir` are presentation and environment — they
+are allowed alongside `--cursor`.
+
+### Malformed or version-mismatched cursor
+
+A cursor that cannot be decoded, or that carries a version byte the current
+binary does not support, is rejected with an error instructing the caller to
+re-issue the query from scratch. The cursor is never silently ignored.
+
+### has-more and final-page cursor
+
+Every page response carries a boolean `has_more` field. When `has_more` is
+`false`, the cursor field is absent from the response (not present with an
+empty value). A caller should not attempt to resume after receiving
+`has_more: false`.
+
+Pagination stops at `max_total` even if more candidates exist:
+
+```json
+{"results": [...], "has_more": false}
+```
+
+### half_life_days validation
+
+The recency-bias parameter is rejected at the surface for any of the following:
+
+- Zero
+- Negative
+- `NaN`
+- `+Inf` or `-Inf`
+- Non-numeric (caught by the flag parser before reaching the query path)
+
+Fractional values are accepted (e.g. `0.5` = 12-hour half-life).
+
+Silent no-ops: the parameter is silently ignored when an explicit time range
+(`after`/`before`) is supplied, or when the query has no text payload (browse
+mode). Per-source suggested half-lives are advisory-only and are never
+auto-applied by the service.
+
+### Chunk-vs-constituent deduplication
+
+A chunk and any of its constituent items are never both present in the same
+result set. Deduplication is applied before pagination slicing and holds across
+page boundaries for a given cursor chain.
