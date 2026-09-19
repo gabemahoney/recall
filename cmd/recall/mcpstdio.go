@@ -184,6 +184,12 @@ func runMCPStdio(ctx context.Context, mcpPort int, stderr io.Writer) error {
 		serveDone <- local.Run(serveCtx, &sdk.StdioTransport{})
 	}()
 
+	// The select arm that fires first decides the path — this ordering is
+	// the sole disambiguator between clean disconnect and upstream loss.
+	// On the clean path we then close the upstream session so its Wait
+	// returns and the watcher goroutine exits before we do (no leak); that
+	// Close-induced Wait return is NOT upstream loss because the clean arm
+	// already won, so it is drained and discarded rather than surfaced.
 	select {
 	case err := <-upstreamLost:
 		// Upstream gone after the retry budget: tear down stdio serving
@@ -193,6 +199,12 @@ func runMCPStdio(ctx context.Context, mcpPort int, stderr io.Writer) error {
 		return fmt.Errorf("recall MCP surface at %s was lost: %w", endpoint, errOrClosed(err))
 	case err := <-serveDone:
 		// Stdio client disconnected (or ctx cancelled): normal teardown.
+		// Close the upstream session so the watcher's upstream.Wait()
+		// returns promptly; drain it so the goroutine exits before we
+		// return. This Wait return is a consequence of our own Close on
+		// the clean path, not upstream loss, so its value is discarded.
+		upstream.Close()
+		<-upstreamLost
 		return err
 	}
 }

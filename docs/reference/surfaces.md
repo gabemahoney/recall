@@ -55,7 +55,7 @@ its own.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--mcp-port` | `7318` | Loopback TCP port of the running `recall serve` MCP Streamable HTTP surface to attach to. Must equal the port that `recall serve` was given explicitly. |
+| `--mcp-port` | `7318` | Port of the running `recall serve` MCP surface to attach to (same default and loopback bind as the [`recall serve`](#recall-serve) `--mcp-port` row). Must equal the port `recall serve` was given explicitly: there is no ephemeral-port discovery and no port file. |
 | `--state-dir` | See operator setup guide | Global flag (or `RECALL_STATE_DIR`). Selects the shared state directory the resident process serves; the bridge does not open the state directory itself. |
 
 **Fixed matching-port requirement.** `--mcp-port` must equal the explicit
