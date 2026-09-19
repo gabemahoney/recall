@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,20 @@ func TestMCPStdio_MCPPortRejectsGarbage(t *testing.T) {
 // text. Bounded via the shared deadline helper so a hang fails loud.
 func TestMCPStdio_DefaultPortInEndpoint(t *testing.T) {
 	isolate(t)
+
+	// Environmental guard: this test assumes NOTHING is listening on the
+	// default MCP port, so the bridge's dial refuses and we can assert on
+	// the unreachable-surface error text. If a developer happens to have a
+	// `recall serve` (or anything) bound to LoopbackHost:DefaultMCPPort,
+	// the dial would SUCCEED and the assertions below would read as a fake
+	// regression. A fast pre-dial detects that and skips with an
+	// explanatory message rather than emitting a misleading failure.
+	target := net.JoinHostPort(rest.LoopbackHost, strconv.Itoa(DefaultMCPPort))
+	if c, err := net.DialTimeout("tcp", target, 200*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Skipf("environmental: something is listening on %s (e.g. a local `recall serve`); "+
+			"this test needs the default MCP port free to observe the fail-fast dial", target)
+	}
 
 	want := fmt.Sprintf("%s:%d", rest.LoopbackHost, DefaultMCPPort)
 	code, stdout, stderr := runBounded(t, "mcp-stdio")

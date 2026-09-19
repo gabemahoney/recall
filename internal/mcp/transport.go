@@ -77,6 +77,14 @@ const loopbackHost = "127.0.0.1"
 // default keeps the transport safe.
 const DefaultReadHeaderTimeout = 10 * time.Second
 
+// DefaultShutdownDrainTimeout bounds how long the ctx-watcher goroutine
+// waits for in-flight MCP sessions to drain once ctx is cancelled before
+// http.Server.Shutdown gives up. It is semantically distinct from
+// DefaultReadHeaderTimeout (a per-request header-read bound) even though
+// the value currently coincides; naming it separately lets the drain
+// budget be tuned without perturbing the header-read guard.
+const DefaultShutdownDrainTimeout = 10 * time.Second
+
 // Server is the MCP transport's lifecycle handle. Construct via
 // [New]; the zero value is not usable. Server satisfies
 // [serve.Server] so a [serve.Host] can drive it alongside the REST
@@ -174,7 +182,7 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// two paths idempotent.
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultReadHeaderTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownDrainTimeout)
 		defer cancel()
 		_ = hs.Shutdown(shutdownCtx)
 	}()

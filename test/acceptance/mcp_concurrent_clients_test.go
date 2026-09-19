@@ -41,6 +41,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"sync"
@@ -171,7 +172,7 @@ func browseScopeIDs(t *testing.T, sess *sdk.ClientSession, mt *mcpTest, who, sco
 	ctx, cancel := context.WithTimeout(context.Background(), concurrentCallTimeout)
 	defer cancel()
 	res, err := sess.CallTool(ctx, &sdk.CallToolParams{
-		Name: "recall_query",
+		Name: toolQuery,
 		Arguments: map[string]any{
 			"mode":   "browse",
 			"source": testkit.SourceSlackfake,
@@ -188,7 +189,15 @@ func browseScopeIDs(t *testing.T, sess *sdk.ClientSession, mt *mcpTest, who, sco
 		t.Errorf("%s: recall_query IsError=true: %s", who, textOf(res))
 		return nil
 	}
-	page := decodePage(t, res)
+	// Decode with t.Errorf discipline, NOT decodePage: this runs on a
+	// worker goroutine and t.FailNow (which decodePage's t.Fatalf calls)
+	// must only be invoked from the test goroutine (testing package
+	// contract). t.Errorf is goroutine-safe; on any decode failure we
+	// report it (naming this session) and return nil.
+	page, ok := decodePageErr(t, who, res)
+	if !ok {
+		return nil
+	}
 	if page.HasMore {
 		t.Errorf("%s: browse(k=%d) returned has_more=true; scope should fit one page",
 			who, core.MaxK)
@@ -204,6 +213,29 @@ func browseScopeIDs(t *testing.T, sess *sdk.ClientSession, mt *mcpTest, who, sco
 	return out
 }
 
+// decodePageErr decodes a successful recall_query result's TextContent
+// JSON into a core.Page using t.Errorf (goroutine-safe) rather than the
+// t.Fatalf-based decodePage helper (mcp_helpers_test.go), so it is safe
+// to call from the worker goroutines this file fans out. It returns
+// (page, true) on success; on any decode failure it reports via t.Errorf
+// — naming the session — and returns (nil, false). This mirrors the file's
+// own Errorf-off-goroutine discipline (testing forbids FailNow off the
+// test goroutine).
+func decodePageErr(t *testing.T, who string, res *sdk.CallToolResult) (*core.Page, bool) {
+	t.Helper()
+	body := textOf(res)
+	if body == "" {
+		t.Errorf("%s: recall_query: expected non-empty TextContent; got none", who)
+		return nil, false
+	}
+	var page core.Page
+	if err := json.Unmarshal([]byte(body), &page); err != nil {
+		t.Errorf("%s: decode page JSON: %v\n--- payload ---\n%s", who, err, body)
+		return nil, false
+	}
+	return &page, true
+}
+
 // callStatusOK issues a recall_status call on the given session to
 // interleave a second tool against the shared SDK server. It asserts the
 // call itself succeeds (non-error) but makes no assertion on the decoded
@@ -214,7 +246,7 @@ func callStatusOK(t *testing.T, sess *sdk.ClientSession, mt *mcpTest, who string
 	ctx, cancel := context.WithTimeout(context.Background(), concurrentCallTimeout)
 	defer cancel()
 	res, err := sess.CallTool(ctx, &sdk.CallToolParams{
-		Name:      "recall_status",
+		Name:      toolStatus,
 		Arguments: map[string]any{},
 	})
 	if err != nil {

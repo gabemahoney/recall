@@ -87,7 +87,14 @@ import (
 // directory itself (the resident process owns it), but the flag stays
 // available so a shared invocation contract holds across surfaces
 // (SR-2.1).
+//
+// The stdout writer in the constructor's uniform (flags, stdout,
+// stderr) signature is intentionally unused here: the stdio MCP
+// transport binds os.Stdin/os.Stdout directly (see runMCPStdio), and
+// stdout belongs exclusively to that transport (SR-2.5). Only stderr —
+// the diagnostics sink — is threaded through.
 func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	_ = stdout // owned by the stdio MCP transport, not this subcommand
 	var mcpPort int
 
 	cmd := &cobra.Command{
@@ -102,7 +109,7 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMCPStdio(cmd.Context(), mcpPort, stdout, stderr)
+			return runMCPStdio(cmd.Context(), mcpPort, stderr)
 		},
 	}
 
@@ -130,7 +137,12 @@ func loopbackMCPEndpoint(port int) string {
 // local server touches stdout, so an unreachable target produces a
 // clean stderr error and a non-zero exit with nothing MCP-shaped
 // written to stdout.
-func runMCPStdio(ctx context.Context, mcpPort int, stdout, stderr io.Writer) error {
+//
+// No stdout writer is threaded in: serving happens over
+// sdk.StdioTransport, which binds os.Stdin/os.Stdout directly, and
+// stdout belongs exclusively to that transport (SR-2.5). Diagnostics
+// go to the injected stderr.
+func runMCPStdio(ctx context.Context, mcpPort int, stderr io.Writer) error {
 	endpoint := loopbackMCPEndpoint(mcpPort)
 
 	// Attach to the resident process. StreamableClientTransport with
@@ -220,7 +232,17 @@ func connectUpstream(ctx context.Context, endpoint string) (*sdk.ClientSession, 
 // mirror of the resident process's tools/list, each tool wired to one
 // shared generic forwarding handler.
 func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server, error) {
-	listed, err := upstream.ListTools(ctx, &sdk.ListToolsParams{})
+	// Attach is not complete until tools/list returns, so this step is
+	// part of bounded connection establishment (SR-2.3): bound it with
+	// the same DefaultUpstreamConnectTimeout as the initialize handshake.
+	// Without it, a squatter that completes initialize but never answers
+	// tools/list would hang the bridge before any stdio serving begins,
+	// defeating the fail-fast posture. The bound lives on this derived
+	// ctx only; the long-lived session ctx stays unbounded so the
+	// established session (forwarding tools/call) is never severed.
+	listCtx, cancel := context.WithTimeout(ctx, DefaultUpstreamConnectTimeout)
+	defer cancel()
+	listed, err := upstream.ListTools(listCtx, &sdk.ListToolsParams{})
 	if err != nil {
 		return nil, err
 	}

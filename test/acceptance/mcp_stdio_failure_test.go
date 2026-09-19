@@ -176,7 +176,7 @@ func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
 //
 // Outcomes only: no retry-count or backoff assertions.
 func TestMCPStdioFailure_MidSessionUpstreamLoss(t *testing.T) {
-	stateDir := prepareParityStateDir(t)
+	stateDir := prepareStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)

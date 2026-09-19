@@ -51,6 +51,17 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
+// Tool-name literals for the registered recall tool set, mirroring
+// internal/mcp's registration. Shared package-wide so no MCP acceptance
+// test carries a bare "recall_query"/"recall_status"/"recall_annotate"
+// literal (test-writing-guide: no hardcoded surface strings). These are
+// the surface contract, not corpus literals.
+const (
+	toolQuery    = "recall_query"
+	toolStatus   = "recall_status"
+	toolAnnotate = "recall_annotate"
+)
+
 // mcpTest bundles the transport-layer artifacts each MCP test needs.
 // Fields are exported so a test can, e.g., inspect the subprocess's
 // buffered output on failure without another helper.
@@ -178,7 +189,7 @@ func callRecallQuery(t *testing.T, mt *mcpTest, args map[string]any) *sdk.CallTo
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	res, err := mt.Session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      "recall_query",
+		Name:      toolQuery,
 		Arguments: args,
 	})
 	if err != nil {

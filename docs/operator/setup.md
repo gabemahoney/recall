@@ -351,13 +351,14 @@ For architecture details on the ingester, see
 ## 9. Starting `recall serve`
 
 ```
-recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
+recall serve [--state-dir <path>] [--rest-port <port>] [--mcp-port <port>] [--log-level <level>]
 ```
 
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--state-dir` | See §1 | Overrides `RECALL_STATE_DIR` |
 | `--rest-port` | `7317` | REST surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
+| `--mcp-port` | `7318` | MCP Streamable HTTP surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
 | `--log-level` | `info` | Accepted for interface stability; structured logger wired in a later task |
 
 The REST surface binds `127.0.0.1:<--rest-port>`. No flag, config file, or
@@ -370,7 +371,7 @@ On first startup with a fresh state directory:
 3. A cold-start Slack backfill runs (if `slackdump` is configured and no
    Slack items exist).
 4. The Socket Mode tail starts (if credentials are configured).
-5. REST (`127.0.0.1:7317`) and MCP surfaces become ready.
+5. REST (`127.0.0.1:7317`) and MCP (`127.0.0.1:7318`) surfaces become ready.
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A

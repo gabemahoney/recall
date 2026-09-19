@@ -38,8 +38,9 @@ Start the service:
 ```
 
 The REST surface comes up on `127.0.0.1:7317` (loopback only), alongside the
-MCP surface. Stop it with Ctrl-C; shutdown is graceful. Check health and
-query at any time:
+MCP Streamable HTTP surface on `127.0.0.1:7318`. Stdio MCP clients attach to a
+running `recall serve` via `recall mcp-stdio`. Stop it with Ctrl-C; shutdown
+is graceful. Check health and query at any time:
 
 ```
 ./recall status

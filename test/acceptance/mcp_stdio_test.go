@@ -48,20 +48,17 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// Flag and tool-name literals for the bridge subcommand. Kept as named
-// constants so a rename is a one-line change and the spawn/parity seams
-// never carry a bare string (test-writing-guide: no hardcoded literals).
-// The flag constants mirror cmd/recall/mcpstdio.go's Use + --mcp-port;
-// the tool names mirror internal/mcp's registered tool set. These are the
-// surface contract, not corpus literals.
+// Flag literals for the bridge subcommand. Kept as named constants so a
+// rename is a one-line change and the spawn/parity seams never carry a
+// bare string (test-writing-guide: no hardcoded literals). The flag
+// constants mirror cmd/recall/mcpstdio.go's Use + --mcp-port. These are
+// the surface contract, not corpus literals.
+// The tool-name constants (toolQuery/toolStatus/toolAnnotate) are shared
+// package-wide from mcp_helpers_test.go.
 const (
 	bridgeSubcommand   = "mcp-stdio"
 	bridgeMCPPortFlag  = "--mcp-port"
 	bridgeStateDirFlag = "--state-dir"
-
-	toolQuery    = "recall_query"
-	toolStatus   = "recall_status"
-	toolAnnotate = "recall_annotate"
 )
 
 // bridgeDialTimeout bounds the stdio bridge's initialize handshake. The
@@ -277,7 +274,7 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 // spawnBridge; here we thread the harness's resolved MCPPort — never 0.
 func startParityHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
 	t.Helper()
-	h := prepareParityStateDir(t)
+	h := prepareStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
@@ -297,7 +294,7 @@ func startBackendDownParityHarness(t *testing.T) (*sdk.ClientSession, *sdk.Clien
 	tei.SetHealthy(false)
 	llama := testkit.StartFakeLlamaServer(t)
 
-	stateDir := prepareParityStateDir(t)
+	stateDir := prepareStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir: stateDir,
 		Env: []string{
@@ -336,18 +333,6 @@ func dialBothTransports(t *testing.T, harness *testkit.ServeHarness) (*sdk.Clien
 
 	bridge := spawnBridge(t, harness.StateDir, harness.MCPPort)
 	return httpSession, bridge.Session
-}
-
-// prepareParityStateDir builds a drained fixture state dir and closes the
-// store handle before the subprocess opens it — the double-open
-// discipline from serve_lifecycle_test.go / cross_surface_equivalence.
-func prepareParityStateDir(t *testing.T) string {
-	t.Helper()
-	h := testkit.Load(t)
-	if err := h.Close(); err != nil {
-		t.Fatalf("testkit.Handle.Close: %v", err)
-	}
-	return h.StateDir
 }
 
 // assertJSONEqual marshals both decoded values and fails if they differ.
