@@ -1,0 +1,46 @@
+# Test review guide
+
+Checklist for reviewing test changes (used by /test-review and for
+self-review before completing test work). Writing conventions live in
+[test-writing-guide.md](test-writing-guide.md).
+
+Goal: keep test suite lines of code low while keeping coverage
+meaningful. Coverage comes from cases, not test count.
+
+## Checklist
+
+- [ ] **Right tier.** No real-backend, GPU, or release-state dependency in
+      untagged tests; anything needing real sidecars carries
+      `//go:build release`.
+- [ ] **Tests behavior.** Asserts on outputs/persisted state/errors, not
+      on internal call patterns. Minimal mocking — heavy mocking means the
+      test belongs at a higher tier.
+- [ ] **Table-driven where 3+ similar cases exist,** with descriptive case
+      names.
+- [ ] **Uses testkit.** Shared harnesses/fixtures/factories instead of
+      copy-pasted setup; new reusable setup was promoted into `testkit/`.
+- [ ] **No corpus literals (SR-10.1).** Corpus references go through
+      testkit named constants.
+- [ ] **Covers negative and edge cases,** not just the happy path;
+      expected-error paths assert the error, not just non-nil.
+- [ ] **Placed correctly.** Added to an existing file whose scope
+      docstring matches, rather than a new near-duplicate file; new files
+      open with a scope docstring.
+- [ ] **No meta-tests.** Doesn't test fixtures/helpers — real tests
+      validate them. (Exception: `testkit` harness code complex enough to
+      have its own bugs keeps its own `_test.go` coverage.)
+- [ ] **Cross-surface changes tested cross-surface.** Behavior touching
+      CLI/MCP/REST is exercised through the shared surface runners.
+- [ ] **Stale tests updated, not appended around.** When behavior changes,
+      the old assertions change with it; no dead or skipped tests left
+      behind without a tracked reason.
+
+## Red flags
+
+- A new test file duplicating the scope of an existing one.
+- Copy-pasted multi-line setup blocks across tests.
+- Assertions on exact error-message text (assert type/sentinel or a
+  stable substring instead).
+- `t.Skip` without a linked bee/issue.
+- Tests that pass with the code change reverted (test the fix, not the
+  scaffolding).

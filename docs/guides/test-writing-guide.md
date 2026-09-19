@@ -1,0 +1,60 @@
+# Test writing guide
+
+How to write tests in this repo. Used by test-writing agents and humans
+alike; the companion self-review checklist is
+[test-review-guide.md](test-review-guide.md).
+
+## Where tests live
+
+| Kind | Location | Runs with |
+|------|----------|-----------|
+| Unit tests | Next to the code (`internal/<pkg>/*_test.go`) | `go test ./...` |
+| Acceptance tests | `test/acceptance/` | `go test ./...` (untagged tier) |
+| Release-tier acceptance | `test/acceptance/` with `//go:build release` | `make release-validate` only |
+| Shared scaffolding | `testkit/` | imported by the above |
+
+Untagged `go test ./...` must NEVER dial real backends, require a GPU, or
+touch release state directories. Tests that need the real TEI or
+llama-server sidecars carry the `release` build tag and run only through
+`make release-validate`.
+
+## Core principles
+
+- **Test behavior, not implementation.** Assert on outputs, persisted
+  state, and returned errors — not on which internal functions were called.
+- **Real dependencies over mocks.** Use `testkit` harnesses, the fake
+  embedder (`testkit.EmbedderFake`), and real filesystem state directories.
+  If a test needs heavy mocking, it is probably written at the wrong level —
+  move it up to an acceptance test.
+- **Table-driven tests.** 3+ cases differing only in inputs become one
+  table-driven test with descriptive case names (the name appears in
+  failure output — make it say what broke).
+- **Coverage through cases, not count.** Cover positive, negative
+  (expected-error), and edge/empty cases. Don't multiply near-identical
+  happy-path tests.
+- **Surface parity is testable.** A capability change that touches CLI,
+  MCP, or REST behavior should be exercised through the shared runners
+  (`testkit` query/status/surface runners) so all surfaces are asserted
+  equivalent, not through one surface only (see
+  [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+
+## Repo-specific contracts
+
+- **No corpus literals outside testkit (SR-10.1).** Never embed a corpus
+  channel name, author, external ID, timestamp, or distinctive text
+  fragment as a literal in a test file outside `testkit/`. Use (or add) a
+  named constant exported by `testkit`. A meta-test enforces this.
+- **File-scope docstring.** Every test file opens with a comment stating
+  the scope of the file — what it covers and, where relevant, what it
+  deliberately does not. Read the target file's docstring before adding a
+  test to it; add to an existing file whose scope matches before creating
+  a new one.
+- **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
+  If two test files need the same setup, promote it to a testkit helper.
+
+## Running
+
+```
+go test ./...          # unit + untagged acceptance; no sidecars needed
+make release-validate  # release-tagged suite; requires real TEI + llama-server
+```

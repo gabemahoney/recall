@@ -1,0 +1,42 @@
+# Doc writing guide
+
+Style and placement conventions for this repo's documentation. Used by
+doc-writing agents and by /doc-review as review criteria.
+
+## Where things go
+
+| Audience | Location | Contents |
+|----------|----------|----------|
+| Users/operators, first contact | `README.md` | What recall is, how to run it, docs map, release validation entry point |
+| Operators | `docs/operator/` | Setup, upgrade, runbooks |
+| Callers of the surfaces | `docs/reference/` | CLI/MCP/REST reference, contracts (pagination, filters) |
+| Engineers | `docs/architecture/` | Design, guidelines, invariants |
+| Engineers/agents | `docs/guides/` | How-to-work-here guides (this file, test guides) |
+
+New content goes in the existing doc whose audience matches; create a new
+file only when no existing doc's scope fits.
+
+## Rules
+
+- **Document the present state only.** No legacy behavior, no history of
+  how the code used to work, no "previously/now" narration. Git history
+  records the past.
+- **No code listings in architecture docs.** Arch docs state guidelines,
+  invariants, and design rationale, and serve as a quick reference —
+  readers (human or LLM) can read the code itself. Small command-line
+  invocations and config snippets are fine; function bodies are not.
+- **Customer-facing docs stay happy-path.** README and operator docs give
+  concrete, copy-pasteable commands for the supported path. Failure
+  matrices and edge-case semantics belong in reference/architecture docs.
+- **Update docs in the same change as the behavior.** A user-visible
+  change updates README/operator/reference docs; an internal design
+  change updates the relevant architecture doc. /doc-review checks this.
+- **Surface parity applies to docs.** When a capability's docs are
+  updated, cover all surfaces it exists on (CLI flag, MCP parameter, REST
+  field) with consistent naming; deliberate surface exceptions are
+  documented with rationale in docs/reference/surfaces.md.
+- **Keep the README's docs table current.** Adding or renaming a doc
+  updates the table in README.md and, if it is one of the pointer targets,
+  the Documentation Locations section in CLAUDE.md.
+- **Link, don't duplicate.** State a fact in one canonical place and link
+  to it; duplicated prose drifts.
