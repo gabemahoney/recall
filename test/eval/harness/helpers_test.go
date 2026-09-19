@@ -1,9 +1,9 @@
 package harness
 
 // Shared test helpers for the harness package. Kept in its own file so
-// that planner_test.go (scheduled for later deletion under Epic
-// t1.ou8.1k) can go away without breaking capture_test.go or the
-// resolve tests.
+// that they remain available after the deletion of the legacy planner
+// tests (planner_test.go no longer exists), without breaking
+// capture_test.go or the resolve tests.
 
 import (
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"

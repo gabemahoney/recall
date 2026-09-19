@@ -13,9 +13,10 @@ package harness
 //   1. BuildBatchInput / WriteBatchInput — the pinned input JSON:
 //      {questions, channels, users, workspace, time_range, today,
 //       state_dir, env, output_file, output_contract}. The
-//      Kind=="channel" DM-exclusion filter is RE-IMPLEMENTED here
-//      (never imported from plannerSystemPrompt, which SR-10 will
-//      delete). Roster entries carry name+ID only — no About/Persona.
+//      Kind=="channel" DM-exclusion filter is RE-IMPLEMENTED here;
+//      the legacy planner prompt that originally owned this filter
+//      has been deleted. Roster entries carry name+ID only — no
+//      About/Persona.
 //      The output_contract is prose only: no flag references, no
 //      example recall command, no CLI usage text of any kind. This
 //      keeps SR-1.5 (agent authors the argv from workspace context)
@@ -157,8 +158,8 @@ func BuildBatchInput(queries []Query, m *corpusfmt.Manifest, stateDir, conceptsP
 	in.Channels = make([]RosterEntry, 0, len(m.Channels))
 	in.Users = make([]RosterEntry, 0, len(m.Users))
 	// Roster: DMs are never ingested, so DMs are never offered to the
-	// skill. This filter is RE-IMPLEMENTED here (do not import from
-	// plannerSystemPrompt — SR-10 will delete it).
+	// skill. This filter is RE-IMPLEMENTED here; the legacy planner
+	// prompt that originally owned it has been deleted.
 	for _, c := range m.Channels {
 		if c.Kind != "channel" {
 			continue

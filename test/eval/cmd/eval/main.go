@@ -1,17 +1,20 @@
 // eval runs the recall retrieval evaluation: load the Slack-shaped
 // corpus into a fresh state directory, hand each natural-language
-// query to an LLM planner, execute the planned `recall query` via the
-// CLI, grade the results against the hand-labeled expectations, and
-// emit a grade matrix (stdout) plus results/last-run.json.
+// query to the eval-planner skill (driven by the batch seam), execute
+// the planned `recall query` via the CLI, grade the results against
+// the hand-labeled expectations, and emit a grade matrix (stdout) plus
+// results/last-run.json.
 //
 // Usage (from the repo root):
 //
-//	go run ./test/eval/cmd/eval [-root test/eval] [-planner auto|anthropic|llama]
+//	go run ./test/eval/cmd/eval [-root test/eval]
 //	                            [-state-dir DIR] [-query id] [-out FILE]
 //
-// Planner backend selection (documented in test/eval/README.md):
-// ANTHROPIC_API_KEY set → Anthropic Messages API; otherwise the local
-// llama-server named by RECALL_LLM_ENDPOINT (default loopback :8081).
+// Planning (documented in test/eval/README.md): a single `claude -p`
+// invocation per run drives the repo-local eval-planner skill for the
+// whole batch; the planned queries are captured from the skill's
+// output file and fed through the unchanged execute/grade pipeline.
+// The signed-in Enterprise Claude login is the sole credential path.
 package main
 
 import (
@@ -54,9 +57,6 @@ func main() {
 
 func run() error {
 	root := flag.String("root", "test/eval", "eval suite root directory")
-	// -planner is preserved as a parsed-but-inert flag; the runner path
-	// no longer constructs NewPlanner. Epic t1.ou8.1k deletes the flag.
-	_ = flag.String("planner", "auto", "(inert) planner backend: retained for CLI compatibility until Epic t1.ou8.1k")
 	stateDir := flag.String("state-dir", "", "recall state directory (default: a fresh temp dir, removed on exit)")
 	only := flag.String("query", "", "run only the query with this id")
 	out := flag.String("out", "", "report path (default <root>/results/last-run.json)")

@@ -2,8 +2,16 @@
 
 A repeatable end-to-end evaluation of recall's retrieval quality: a
 realistic Slack-shaped corpus, a hand-labeled natural-language query
-set, and a harness that has an LLM plan each query as a `recall query`
-invocation, executes it, and grades the results.
+set, and a harness that hands the whole batch of questions to a single
+repo-local planner skill (`.claude/skills/eval-planner/`), which
+designates one `recall query` invocation per question; the harness then
+executes each invocation and grades the results.
+
+The planner is the eval-planner skill and nothing else — there is no
+backend selection, availability probe, or fallback, and nothing reads
+any `ANTHROPIC_*` environment variable. The skill runs headlessly via
+`claude -p` and the signed-in Enterprise Claude login is the sole
+credential path.
 
 ## What the corpus is
 
@@ -67,11 +75,17 @@ loudly with the fix printed.
    has both item embeddings and chunk rows (FTS + vector) populated,
    so chunk retrieval works offline.
 2. Builds `cmd/recall` once.
-3. For each query: the **LLM planner** turns the question into a plan
-   (`mode`, `text`, `channel`, `author`, `after`/`before`, `k`); the
-   harness renders it as `recall query … --json` (transport: **CLI**),
-   runs it with the fake embedder tier pinned, and maps returned
-   envelope constituents back to corpus ts values via permalink.
+3. **Plans the whole batch in one skill invocation.** The harness writes
+   ONE input JSON file describing every question plus the workspace
+   context, runs the `eval-planner` skill once via `claude -p`, and reads
+   back ONE output JSON file that designates exactly one `recall query`
+   command string per question ID (see "The batch planner" below). Each
+   designated command string is parsed into a plan (`mode`, `text`,
+   `channel`, `author`, `after`/`before`, `k`), executed as
+   `recall query … --json` (transport: **CLI**) with the fake embedder
+   tier pinned, and the returned envelope constituents are mapped back to
+   corpus ts values via permalink. The `-query id` flag filters which
+   questions go into the batch; the skill still runs exactly once.
 4. Grades:
    - `item_set` — exact set → A; misses+extras ≤ `near_threshold` → B;
      >50 % of expected recalled → C; else F.
@@ -82,34 +96,133 @@ loudly with the fix printed.
    `results/last-run.json` (query, plan, argv, returned ids, grade,
    reasoning).
 
-Planner errors and CLI failures grade F with the error recorded — a
-broken backend shows up in the matrix rather than aborting the run.
+## The batch planner
 
-## Planner backends
+The eval-planner skill (`.claude/skills/eval-planner/SKILL.md`) is the
+sole planner. It runs **once per run**, over the entire question set,
+and the harness owns everything around it: the input it reads, the
+`recall` it can call, the permissions it runs under, and the output it
+must produce.
 
-Selection (`-planner auto|anthropic|llama`, default `auto`):
+### Input / output contract
 
-- `ANTHROPIC_API_KEY` set → **Anthropic Messages API** via plain
-  net/http (model `ANTHROPIC_MODEL`, default `claude-sonnet-4-6`;
-  endpoint `ANTHROPIC_BASE_URL` for testing). The SDK is deliberately
-  not vendored: the eval suite adds no go.mod entries.
-- otherwise → **local llama-server** through `internal/llm`'s
-  JSON-schema-constrained `/completion` client (`RECALL_LLM_ENDPOINT`,
-  default `http://127.0.0.1:8081`).
+Both files are harness-created temp files that live **under the repo
+root** (`test/eval/.batch-tmp/`, git-ignored) with absolute,
+whitespace-free paths. The repo-root placement is required by the
+permission model below (in-cwd file I/O only).
 
-Both backends share one system prompt (workspace roster, channel
-blurbs, mode semantics, and TODAY pinned to the corpus end date so
-"last week"/"this month" resolve against corpus time) and one JSON
-plan schema.
+The **input** JSON (`harness/batch.go`, pinned cross-file with the
+skill) carries:
+
+- `questions` — every query's `{id, text}` (already filtered by
+  `-query` if that flag was set).
+- `channels` / `users` — the workspace roster as `{name, id}` pairs
+  (name + ID only; personas/about are deliberately withheld). DMs are
+  excluded — they are never ingested, so they are never offered to the
+  skill.
+- `workspace`, `time_range`, and `today` (TODAY is pinned to the corpus
+  **end** date so "last week"/"this month" resolve against corpus time,
+  not the wall clock).
+- `state_dir` and `env` (the fake-tier `RECALL_EMBEDDER` /
+  `RECALL_FAKE_CONCEPT_TABLE` values already exported for the skill).
+- `output_file` and `output_contract` — where to write and a prose-only
+  description of the output shape (no flag references or example
+  commands: the skill authors the argv from the roster and the
+  question, not from a cheat sheet).
+
+The **output** JSON is `{"results":[{"id","invocation"}]}`: exactly one
+verbatim `recall query …` command string per input question ID, as the
+skill would type it into a shell. The harness hands each `invocation`
+string **byte-for-byte** to the capture parser — it never tokenizes or
+normalizes it first.
+
+### Wrapper isolation
+
+The skill's Bash tool sees a PATH-shadowing `recall` wrapper
+(`harness/wrapper.go`), not the user's real binary. The wrapper is the
+agent's **sole reachable** `recall` entry point:
+
+- It **strips every agent-supplied `--state-dir`** (both `--state-dir V`
+  and `--state-dir=V` forms, uniformly, even past a `--`) and
+  **appends the eval's own `--state-dir`** after all surviving args, so
+  the LAST `--state-dir` reaching the real binary is the eval's
+  (last-flag-wins in `internal/config.pickStateDir`). It also
+  unconditionally exports `RECALL_STATE_DIR`, `RECALL_EMBEDDER=fake`,
+  and `RECALL_FAKE_CONCEPT_TABLE` as a fail-closed backstop.
+- It then `exec`s the real binary by absolute path.
+
+This guarantees the agent's exploratory `recall query …` calls can
+never touch the user's real recall state. The harness's own
+`Executor.Run` path (which executes the graded plans) calls the real
+binary **directly** by absolute path and does not go through the
+wrapper.
+
+### Permission model
+
+The skill runs headlessly as:
+
+    claude -p "/eval-planner input=<abs> output=<abs>" \
+        --permission-mode acceptEdits \
+        --setting-sources project \
+        --allowedTools "Bash(recall:*)"
+
+- `--allowedTools "Bash(recall:*)"` grants the **bare** `recall` command
+  (never an absolute path — the allow rule matches the literal text the
+  agent typed, before PATH resolution to the wrapper). Unrelated
+  commands (e.g. `ls /`) are denied.
+- `--permission-mode acceptEdits` (NOT default mode) lets the skill
+  **read the input** and **write the output**: in-cwd Read needs no
+  grant, and in-cwd Write is auto-accepted under `acceptEdits`. That is
+  why both temp files live under the repo root. Out-of-cwd Write remains
+  DENIED — the protective posture we want. We deliberately do **not**
+  grant bare `Read` / `Write` (that would permit arbitrary-path file
+  I/O); path-scoped `Write(//abs)` was probed and returns DENIED, so
+  it is not an option.
+- `--setting-sources project` scopes to repo-local `.claude/settings*`
+  only, so no user- or machine-level settings leak in and change the
+  effective permission set.
+
+The invoker never reads any `ANTHROPIC_*` env var; `make eval-live`
+unsets `ANTHROPIC_API_KEY` outright so the run exercises the Enterprise
+Claude login path deterministically.
+
+### Failure semantics
+
+There are two failure tiers:
+
+- **Per-question failures** grade that question F with a distinguishable
+  error string and the run **continues** — a bad plan shows up in the
+  matrix rather than aborting. The classes (`harness/batch.go`) are
+  `missing-entry`, `no-designation`, `duplicate-designation`,
+  `parse-error`, and `unmapped-flag`, each with a stable error prefix.
+- **Whole-batch aborts** stop the run with a distinct sentinel error and
+  no report — invoker error, timeout (the ~15-min whole-batch deadline),
+  output file missing, output unparseable, or **zero designated
+  invocations across all IDs**. The zero-designation abort is THE
+  misconfiguration signal: a headless `claude -p` can exit 0 even when
+  the permission set denied every meaningful tool call (it just emits a
+  text answer saying it couldn't do the work), so a clean exit alone
+  proves nothing — a missing/empty output file is what surfaces a broken
+  permission model, skill wiring, or wrapper PATH.
 
 ## Interpreting the grade
 
 The rollup (`A/B/C/D/F` counts) is the headline. Per query, the JSON
-report carries the plan and the exact argv, so a low grade separates
-into the two failure classes: a bad *plan* (rerun the argv by hand —
-if a better flag combination finds the answer, the planner is at
-fault) or a bad *retrieval* (no flag combination surfaces the labeled
-items). `reasoning` shows hit/miss/extra counts or the missing terms.
+report (`results/last-run.json`) carries two views of the invocation:
+
+- `raw_invocation` — the verbatim command string the **skill authored**
+  (IDs or names exactly as it typed them, pre-resolution). Recorded for
+  every question that had a designation, including F rows from
+  `parse-error` / `unmapped-flag`.
+- `argv` — the **harness-rendered** argument vector actually executed
+  (the plan resolved to channel/author IDs, embedder tier pinned).
+
+Having both separates a low grade into two failure classes: a bad
+*plan* (rerun the argv by hand — if a better flag combination finds the
+answer, the planner is at fault; compare `raw_invocation` to see what
+the skill intended) or a bad *retrieval* (no flag combination surfaces
+the labeled items). `reasoning` shows hit/miss/extra counts or the
+missing terms.
 
 ## Extending
 
@@ -155,9 +268,38 @@ against the real-embedder signal.
     go vet ./test/eval/...
     go test -race ./test/eval/...
 
-`harness/e2e_test.go` runs the full pipeline (real corpus, real CLI)
-with a stub planner and hand-picked plans, and asserts DM decoys ("pork chops"
-in the DM) never surface. Per-query expected grades are pinned (deploy-failure
-= A, econnrefused = A, ts2345 = B) with chunks enabled. The Anthropic backend
-is tested against an httptest stand-in; live-LLM runs are intentionally not
-part of `go test`.
+Untagged `go test` is hermetic and **Claude-free**: it never dials the
+Claude CLI. `harness/e2e_test.go` runs the full pipeline (real corpus,
+real CLI) with a **stub batch invoker** that supplies fixed
+`{id, invocation}` entries in place of the skill, and asserts DM decoys
+("pork chops" in the DM) never surface. Per-query expected grades are
+pinned (deploy-failure = A, econnrefused = A, ts2345 = B) with chunks
+enabled. Hermetic seam correlation and failure classes live in
+`batch_test.go`; the invoker's command-shape (pinned flag list) is
+asserted in `invoker_test.go` without launching `claude`.
+
+### Live smoke (`make eval-live`)
+
+The one live end-to-end test that actually dials Claude is
+`harness/live_smoke_test.go`, gated behind `//go:build eval_live`. It is
+reachable only through the make target:
+
+    make eval-live
+
+which probes for `claude` on PATH, builds `./cmd/recall`, then runs the
+`eval_live`-tagged smoke with `ANTHROPIC_API_KEY` unset (`env -u`) so the
+Enterprise Claude login path is exercised deterministically. It runs the
+full batch under the ~15-minute budget (default `go test -timeout 30m`,
+override via `EVAL_LIVE_TEST_TIMEOUT`), retains its batch input/output
+and state-dir artifacts for inspection, and asserts coverage (every
+question graded exactly once) plus a liveness floor of at least one
+non-F grade. The `claude` CLI must be interactively authenticated first;
+there is no cheap headless auth check, so a login failure surfaces at run
+time as the whole-batch abort.
+
+> Removed: earlier revisions selected a planner backend via a `-planner
+> auto|anthropic|llama` flag (Anthropic Messages API vs a local
+> llama-server), tested against an httptest Anthropic stand-in. That
+> selection surface, the `ANTHROPIC_*` dependency, and the shared system
+> prompt are all gone — the eval-planner skill is the only planner. The
+> `-query` flag survives as the batch-composition filter.

@@ -69,9 +69,9 @@ package harness
 //
 // Env: the invoker copies the process env and prefixes PATH with the
 // wrapper dir (via the pathEnv value returned by MaterializeWrapper).
-// It NEVER reads ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL /
-// ANTHROPIC_MODEL. The signed-in Enterprise Claude login is the sole
-// credential path (SR-2.3).
+// It NEVER reads the Anthropic API key / base URL / model env vars.
+// The signed-in Enterprise Claude login is the sole credential path
+// (SR-2.3).
 
 import (
 	"context"
@@ -147,8 +147,8 @@ type InvokerCommand struct {
 	// (in-cwd input/output permission model).
 	Dir string
 	// Env is the environment the process will see. Tests assert that
-	// PATH is present and wrapper-dir-first, and that no ANTHROPIC_*
-	// variable is present unless the outer process env already
+	// PATH is present and wrapper-dir-first, and that no Anthropic
+	// API env variable is present unless the outer process env already
 	// contained it (this invoker never introduces one).
 	Env []string
 }
@@ -181,10 +181,10 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 	// slice verbatim; last-write-wins in most libc getenv semantics
 	// but portability calls for a single entry).
 	//
-	// We deliberately do NOT read or set ANTHROPIC_API_KEY /
-	// ANTHROPIC_BASE_URL / ANTHROPIC_MODEL. Whatever the outer process
-	// env has for those is passed through unchanged (typically unset
-	// on the smoke host — see Epic body SR-2.3).
+	// We deliberately do NOT read or set the Anthropic API key, base
+	// URL, or model env vars. Whatever the outer process env has for
+	// those is passed through unchanged (typically unset on the smoke
+	// host — see Epic body SR-2.3).
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
