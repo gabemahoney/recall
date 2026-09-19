@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -25,18 +24,6 @@ import (
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 	"github.com/gabemahoney/recall/test/eval/harness"
 )
-
-// unavailableInvoker is the placeholder BatchInvoker wired in this
-// build. The real claude-CLI invoker lands in Epic t1.ou8.y2; until
-// then any cmd/eval run reaches state build then hard-aborts with a
-// distinguishable SR-7 invoker-error abort. No anthropic/llama
-// fallback exists on this path.
-type unavailableInvoker struct{}
-
-func (unavailableInvoker) Name() string { return "unavailable" }
-func (unavailableInvoker) Invoke(_ context.Context, _, _ string) error {
-	return errors.New("skill invoker not available in this build")
-}
 
 // repoRoot walks up from start looking for go.mod. It's used to
 // anchor the batch input/output temp files under the repo root per
@@ -169,8 +156,38 @@ func run() error {
 	inputPath := filepath.Join(batchTmp, "input.json")
 	outputPath := filepath.Join(batchTmp, "output.json")
 
+	// Materialize the PATH-shadowing `recall` wrapper (Epic t1.ou8.6v)
+	// so bare `recall` in the eval-planner skill's Bash calls resolves
+	// to the wrapper, which pins state to the eval's state dir and
+	// forces fake-tier env. The wrapper dir must NOT collide with the
+	// dir holding the real binary — MaterializeWrapper hard-fails on
+	// that. Use a separate temp dir.
+	wrapperDir, err := os.MkdirTemp("", "recall-eval-wrapper-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(wrapperDir)
+	_, pathEnv, err := harness.MaterializeWrapper(harness.WrapperSpec{
+		BinPath:      bin,
+		EvalStateDir: dir,
+		ConceptsPath: conceptsPath,
+		Dir:          wrapperDir,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Real headless claude-CLI invoker. It runs `claude -p` on the
+	// repo-local eval-planner skill for the whole batch under the
+	// pinned permission model (see harness/invoker.go). No fallback:
+	// launch or nonzero-exit failures abort the run via SR-7.
+	invoker, err := harness.NewClaudeInvoker(pathEnv)
+	if err != nil {
+		return err
+	}
+
 	seam := &harness.BatchSeam{
-		Invoker:      unavailableInvoker{},
+		Invoker:      invoker,
 		StateDir:     dir,
 		ConceptsPath: conceptsPath,
 		Log:          os.Stdout,
