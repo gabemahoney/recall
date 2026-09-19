@@ -84,11 +84,15 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # stubs in batch_stub_test.go and skips the live smoke entirely. This
 # target flips the tag.
 #
-# SR-2.3 enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY
-# in the child env (env -u style) so the smoke exercises the OAuth /
-# subscription auth path deterministically regardless of the caller's
-# shell. This is a hermetic guarantee, not a fail-loud check on the
-# operator — a wrapper that silently re-injected the key would defeat
+# SR-2.3 enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY,
+# ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL in the child env (env -u style)
+# so the smoke exercises the OAuth / subscription auth path against the
+# default Anthropic endpoint and model deterministically, regardless of
+# the caller's shell. The live smoke contract pins all three: a set
+# BASE_URL or MODEL would silently redirect the run off the sanctioned
+# path just as a re-injected key would. env -u tolerates any of them
+# being already unset. This is a hermetic guarantee, not a fail-loud
+# check on the operator — silently re-injecting any of these would defeat
 # SR-2.3 and is out of scope here.
 #
 # Login-failure semantics: if `claude` is on PATH but the CLI is not
@@ -217,10 +221,11 @@ eval-live-build:
 
 # eval-live-run executes the eval_live-tagged smoke. The build tag
 # `eval_live` gates the live-Claude smoke; untagged `go test` never
-# dials Claude. ANTHROPIC_API_KEY is UNSET in the child env via
-# `env -u` so SR-2.3 (subscription auth path) is exercised
+# dials Claude. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and
+# ANTHROPIC_MODEL are UNSET in the child env via `env -u` so SR-2.3
+# (subscription auth path, default endpoint + model) is exercised
 # deterministically regardless of the caller's shell state.
 eval-live-run:
-	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT), ANTHROPIC_API_KEY unset)..."
-	@env -u ANTHROPIC_API_KEY \
+	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT); ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
+	@env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL \
 	 go test -tags eval_live -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)

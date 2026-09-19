@@ -273,7 +273,8 @@ func wellFormedBrowseByID(t testing.TB, m *corpusfmt.Manifest, _ string, text, s
 }
 
 // withJSON returns cmd with a trailing `--json` flag appended. The
-// capture parser projects --json onto Plan.JSONOutput.
+// capture parser silently strips --json (pinned SR-4.4 contract): it
+// leaves no trace on the resulting Plan.
 func withJSON(cmd string) string {
 	return cmd + " --json"
 }

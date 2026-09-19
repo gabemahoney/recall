@@ -436,6 +436,136 @@ func TestBatchUnknownScopeAuthorAndBareBrowseSeamPassthrough(t *testing.T) {
 	}
 }
 
+// TestBatchByIDScopeAuthorAndJSONDesignations covers the two remaining
+// SR-6 well-formed designation shapes at the seam layer: scope/author
+// supplied as manifest IDs (rather than names), and a --json-bearing
+// designation. Both must grade OK, and the parser's contract must hold
+// through the seam: the ID values land verbatim on Plan.Channel/Author
+// (pre-resolution), and --json is silently stripped (no trace on Plan).
+func TestBatchByIDScopeAuthorAndJSONDesignations(t *testing.T) {
+	m := testManifest()
+	stateDir, inputPath, outputPath, conceptsPath := batchTempPaths(t)
+
+	scopeID := channelID(t, m, "food")
+	authorID := userID(t, m, "bob")
+	byIDInv := wellFormedBrowseByID(t, m, stateDir, "pork", "food", "bob")
+	jsonInv := withJSON(wellFormedBrowseInvocation(t, m, stateDir, "pork", "food", ""))
+
+	queries := []Query{
+		{ID: "q-by-id", Question: "who grilled pork", Category: "browse",
+			Expected: Expected{Kind: "content_check", MustContain: []string{"pork"}}},
+		{ID: "q-json", Question: "who grilled pork (json)", Category: "browse",
+			Expected: Expected{Kind: "content_check", MustContain: []string{"pork"}}},
+	}
+	stub := newStubBatchInvoker()
+	stub.Entries = []BatchOutputEntry{
+		designatedEntry("q-by-id", byIDInv),
+		designatedEntry("q-json", jsonInv),
+	}
+	seam := batchSeam(stub, stateDir, conceptsPath, nil)
+
+	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	byID := map[string]BatchOutcome{}
+	for _, o := range outcomes {
+		byID[o.QueryID] = o
+	}
+
+	// ID-valued scope/author: OK, verbatim IDs on the Plan, raw preserved.
+	oid := byID["q-by-id"]
+	if !oid.OK {
+		t.Errorf("q-by-id not OK: FailClass=%q Err=%q", oid.FailClass, oid.Err)
+	}
+	if oid.Plan.Channel != scopeID {
+		t.Errorf("q-by-id Plan.Channel = %q, want verbatim ID %q", oid.Plan.Channel, scopeID)
+	}
+	if oid.Plan.Author != authorID {
+		t.Errorf("q-by-id Plan.Author = %q, want verbatim ID %q", oid.Plan.Author, authorID)
+	}
+	if oid.RawInvocation != byIDInv {
+		t.Errorf("q-by-id RawInvocation = %q, want %q", oid.RawInvocation, byIDInv)
+	}
+
+	// --json-bearing: OK, raw preserved verbatim (incl. --json), but the
+	// flag left no trace on the Plan — no field carries it (SR-4.4 strip).
+	oj := byID["q-json"]
+	if !oj.OK {
+		t.Errorf("q-json not OK: FailClass=%q Err=%q", oj.FailClass, oj.Err)
+	}
+	if oj.RawInvocation != jsonInv {
+		t.Errorf("q-json RawInvocation = %q, want verbatim %q (incl. --json)", oj.RawInvocation, jsonInv)
+	}
+	if !strings.Contains(oj.RawInvocation, "--json") {
+		t.Errorf("q-json RawInvocation %q lost the --json flag; raw must be byte-for-byte", oj.RawInvocation)
+	}
+	// The stripped --json must parse to the same Plan as the flag-free
+	// invocation — proof it left no residue.
+	if want := byID["q-by-id"].Plan.Text; oj.Plan.Text != want {
+		t.Errorf("q-json Plan.Text = %q, want %q (--json must not perturb the Plan)", oj.Plan.Text, want)
+	}
+	if oj.Plan.Mode != "" {
+		t.Errorf("q-json Plan.Mode = %q, want empty (no --json residue)", oj.Plan.Mode)
+	}
+}
+
+// TestBatchTeleratesUnknownTopLevelOutputKey pins the seam's forward
+// compatibility: an output file carrying an unknown top-level key
+// alongside "results" still decodes cleanly and produces correct
+// outcomes. Future SKILL.md additions can extend the output object
+// without breaking Acquire (batch.go tolerates unknown top-level keys).
+func TestBatchToleratesUnknownTopLevelOutputKey(t *testing.T) {
+	m := testManifest()
+	stateDir, inputPath, outputPath, conceptsPath := batchTempPaths(t)
+
+	queries := []Query{
+		{ID: "q-ok", Question: "who grilled pork", Category: "browse",
+			Expected: Expected{Kind: "content_check", MustContain: []string{"pork"}}},
+		{ID: "q-empty", Question: "no designation", Category: "browse",
+			Expected: Expected{Kind: "content_check", MustContain: []string{"x"}}},
+	}
+	inv := wellFormedBrowseInvocation(t, m, stateDir, "pork", "food", "")
+	stub := newStubBatchInvoker()
+	stub.Entries = []BatchOutputEntry{
+		designatedEntry("q-ok", inv),
+		noDesignationEntry("q-empty"),
+	}
+	// A future/unknown top-level key merged alongside "results".
+	stub.ExtraTopLevel = map[string]any{
+		"skill_version": "9.9.9",
+		"diagnostics":   map[string]any{"tokens": 1234},
+	}
+	seam := batchSeam(stub, stateDir, conceptsPath, nil)
+
+	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	if err != nil {
+		t.Fatalf("Acquire aborted on unknown top-level key: %v", err)
+	}
+	if len(outcomes) != 2 {
+		t.Fatalf("outcomes = %d, want 2", len(outcomes))
+	}
+	// Confirm the extra key actually landed in the on-disk output file —
+	// otherwise the test would pass without exercising the tolerance.
+	raw, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("read output file: %v", err)
+	}
+	if !strings.Contains(string(raw), "skill_version") {
+		t.Fatalf("output file missing the unknown top-level key; fixture did not exercise tolerance:\n%s", raw)
+	}
+	byID := map[string]BatchOutcome{}
+	for _, o := range outcomes {
+		byID[o.QueryID] = o
+	}
+	if o := byID["q-ok"]; !o.OK || o.RawInvocation != inv {
+		t.Errorf("q-ok outcome bad despite valid results: %+v", o)
+	}
+	if o := byID["q-empty"]; o.OK || o.FailClass != BatchFailNoDesignation {
+		t.Errorf("q-empty should be F(no-designation): %+v", o)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // SR-7 whole-batch aborts (each distinguishable via errors.Is)
 // -----------------------------------------------------------------------------
@@ -454,10 +584,7 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 	type abortCase struct {
 		name      string
 		configure func(*stubBatchInvoker)
-		// prepOutput lets a case pre-plant an unparseable output file
-		// separately from configuring the stub.
-		prepOutput func(t *testing.T, outputPath string, stub *stubBatchInvoker)
-		wantErr    error
+		wantErr   error
 	}
 	cases := []abortCase{
 		{
@@ -519,9 +646,6 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 			stub := newStubBatchInvoker()
 			if tc.configure != nil {
 				tc.configure(stub)
-			}
-			if tc.prepOutput != nil {
-				tc.prepOutput(t, outputPath, stub)
 			}
 			seam := batchSeam(stub, stateDir, conceptsPath, nil)
 			// Timeout case gets a short deadline; others share the default.

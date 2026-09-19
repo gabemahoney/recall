@@ -42,31 +42,6 @@ func newResolveExecutor(t *testing.T) (*Executor, *corpusfmt.Manifest) {
 	return e, m
 }
 
-// pickChannel returns the first "channel"-kind manifest entry (DMs are
-// not offered to the planner, so this mirrors the production surface).
-func pickChannel(t *testing.T, m *corpusfmt.Manifest) corpusfmt.Channel {
-	t.Helper()
-	for _, c := range m.Channels {
-		if c.Kind == "channel" {
-			return c
-		}
-	}
-	t.Fatal("manifest has no channel-kind entries")
-	return corpusfmt.Channel{}
-}
-
-// pickUser returns the first non-bot manifest user.
-func pickUser(t *testing.T, m *corpusfmt.Manifest) corpusfmt.User {
-	t.Helper()
-	for _, u := range m.Users {
-		if !u.Bot {
-			return u
-		}
-	}
-	t.Fatal("manifest has no non-bot users")
-	return corpusfmt.User{}
-}
-
 // flagValue returns the token immediately following `flag` in argv, or
 // "" if the flag is absent.
 func flagValue(argv []string, flag string) string {

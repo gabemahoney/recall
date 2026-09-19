@@ -40,7 +40,7 @@ Read the file whose absolute path is the `input` value from the arguments. It is
 - `workspace`: string. The workspace label.
 - `time_range`: `{start, end}`. Corpus bounds as `YYYY-MM-DD` strings.
 - `today`: string `YYYY-MM-DD`. Treat this as the current date when planning any time-relative wording in a question (for example, "last week" is relative to `today`, not to your wall clock).
-- `state_dir`: string. Sanctioned workspace knowledge you may reference when authoring your invocations.
+- `state_dir`: string. Informational only — where the evaluation data lives. NEVER place it (or any other storage-location or environment argument) in an invocation; the environment handles storage isolation on your behalf.
 - `env`: object with fake-tier environment values that are already exported for you.
 - `output_file`: string. The absolute path you must write to. It matches the `output` value in the arguments; use the `output` value from the arguments as authoritative.
 - `output_contract`: string. A prose description of the output shape. What you read here must match Step 4 below.

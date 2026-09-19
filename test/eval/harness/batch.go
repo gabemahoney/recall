@@ -325,11 +325,15 @@ var (
 // DefaultBatchTimeout. The value is tunable per seam instance — the
 // real invoker (Epic t1.ou8.y2) must not add a second timeout.
 //
-// StateDir and ConceptsPath are baked into the input file as the
-// exact values the skill's authored invocations MUST use (--state-dir
-// and RECALL_FAKE_CONCEPT_TABLE respectively). Log is the harness log
-// sink for non-fatal notes (e.g., unmatched output IDs); nil means
-// discard.
+// StateDir and ConceptsPath are baked into the input file as
+// INFORMATIONAL context only — they record where the eval's state and
+// concept table live, enforced out-of-band by the PATH-shadowing
+// wrapper and its fake-tier env. The skill's authored invocations must
+// NEVER echo them (no --state-dir, no RECALL_FAKE_CONCEPT_TABLE): the
+// capture layer rejects a stray --state-dir as a parse error, and the
+// wrapper injects storage/env isolation on the skill's behalf. Log is
+// the harness log sink for non-fatal notes (e.g., unmatched output
+// IDs); nil means discard.
 type BatchSeam struct {
 	Invoker      BatchInvoker
 	Timeout      time.Duration

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 	"github.com/gabemahoney/recall/test/eval/harness"
@@ -46,6 +47,22 @@ func repoRoot(start string) (string, error) {
 		}
 		dir = parent
 	}
+}
+
+// assertPathSafe rejects a path that is not absolute or that contains
+// whitespace, naming the cause. The batch input/output paths are derived
+// from the repo root and threaded into the eval-planner prompt, which the
+// skill parses by whitespace-splitting; a stray space or a relative path
+// would fail obscurely downstream. Mirrors the eval_live smoke's
+// assertPathSafe for the production run path.
+func assertPathSafe(label, p string) error {
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("%s %q is not absolute (batch paths must be absolute)", label, p)
+	}
+	if strings.ContainsAny(p, " \t\n\r") {
+		return fmt.Errorf("%s %q contains whitespace (batch paths must be whitespace-free; the eval-planner prompt is whitespace-split)", label, p)
+	}
+	return nil
 }
 
 func main() {
@@ -142,6 +159,16 @@ func run() error {
 	// cleaned up after the run.
 	rr, err := repoRoot(*root)
 	if err != nil {
+		return err
+	}
+	// The eval-planner skill parses its prompt by whitespace-splitting
+	// the input=/output= tokens (see .claude/skills/eval-planner), so a
+	// repo path containing a space would tokenize into extra fields and
+	// fail obscurely inside the model. The permission model also pins
+	// absolute paths. Validate loudly here with a named cause — this
+	// mirrors live_smoke_test.go's assertPathSafe intent for the
+	// production path.
+	if err := assertPathSafe("repo root", rr); err != nil {
 		return err
 	}
 	batchParent := filepath.Join(rr, "test", "eval", ".batch-tmp")

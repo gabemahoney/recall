@@ -11,34 +11,7 @@ package harness
 import (
 	"strings"
 	"testing"
-
-	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
-
-// pickManifestChannel returns the first "channel"-kind manifest entry.
-// Mirrors the production surface (DMs are not offered to the planner).
-func pickManifestChannel(t *testing.T, m *corpusfmt.Manifest) corpusfmt.Channel {
-	t.Helper()
-	for _, c := range m.Channels {
-		if c.Kind == "channel" {
-			return c
-		}
-	}
-	t.Fatal("manifest has no channel-kind entries")
-	return corpusfmt.Channel{}
-}
-
-// pickManifestUser returns the first non-bot manifest user.
-func pickManifestUser(t *testing.T, m *corpusfmt.Manifest) corpusfmt.User {
-	t.Helper()
-	for _, u := range m.Users {
-		if !u.Bot {
-			return u
-		}
-	}
-	t.Fatal("manifest has no non-bot users")
-	return corpusfmt.User{}
-}
 
 // identityExecutor returns an Executor whose ResolveChannel and
 // ResolveAuthor are identity functions — verbatim scope/author values
@@ -58,8 +31,8 @@ func identityExecutor() *Executor {
 // supported mapped flag lands on a fully populated Plan.
 func TestCaptureFullFlagMapping(t *testing.T) {
 	m := testManifest()
-	c := pickManifestChannel(t, m)
-	u := pickManifestUser(t, m)
+	c := pickChannel(t, m)
+	u := pickUser(t, m)
 	cmd := "recall query \"error budget\" --mode hybrid --scope " + c.ID +
 		" --author " + u.ID +
 		" --after 2026-09-01T00:00:00Z --before 2026-09-30T00:00:00Z --k 12"
@@ -141,8 +114,8 @@ func TestCaptureJSONValueRejected(t *testing.T) {
 // loaded manifest entry.
 func TestCaptureScopeAndAuthorVerbatim(t *testing.T) {
 	m := testManifest()
-	c := pickManifestChannel(t, m)
-	u := pickManifestUser(t, m)
+	c := pickChannel(t, m)
+	u := pickUser(t, m)
 
 	t.Run("scope-by-id", func(t *testing.T) {
 		got := ParseInvocation("recall query hello --scope " + c.ID)
