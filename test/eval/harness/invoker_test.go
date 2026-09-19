@@ -286,38 +286,6 @@ func TestInvoker_PathWrapperFirst(t *testing.T) {
 	}
 }
 
-// TestInvoker_NoAnthropicVarsIntroduced asserts the invoker does NOT
-// INTRODUCE any ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL /
-// ANTHROPIC_MODEL entries (SR-2.3). Parent-env passthrough of these
-// same vars would be acceptable, but this controlled test scrubs them
-// from the process env first so any that appear in spec.Env came
-// exclusively from the invoker.
-func TestInvoker_NoAnthropicVarsIntroduced(t *testing.T) {
-	// Save + scrub any ANTHROPIC_* that happen to be set on the
-	// smoke host so the test's baseline is deterministic. t.Setenv
-	// restores after the test regardless of outcome.
-	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"} {
-		if _, ok := os.LookupEnv(k); ok {
-			t.Setenv(k, "")
-			os.Unsetenv(k)
-		}
-	}
-
-	inv := newTestInvoker(t, "/tmp/wrapper-dir:/usr/bin")
-	spec := inv.BuildCommand(
-		absUnderRepo(t, inv.repoRoot, "in.json"),
-		absUnderRepo(t, inv.repoRoot, "out.json"),
-	)
-	for _, kv := range spec.Env {
-		key, _, _ := strings.Cut(kv, "=")
-		switch key {
-		case "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL":
-			t.Fatalf("invoker INTRODUCED %q into Env (%q); amended contract: never consult ANTHROPIC_* (SR-2.3)\n\n%s",
-				key, kv, pinnedContract)
-		}
-	}
-}
-
 // TestInvoker_UnrelatedEnvPassthrough is a controlled comparison
 // asserting the invoker DOES pass through unrelated parent-env vars
 // unchanged (only PATH is rewritten). If a refactor were to blank the

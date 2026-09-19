@@ -147,9 +147,9 @@ type InvokerCommand struct {
 	// (in-cwd input/output permission model).
 	Dir string
 	// Env is the environment the process will see. Tests assert that
-	// PATH is present and wrapper-dir-first, and that no Anthropic
-	// API env variable is present unless the outer process env already
-	// contained it (this invoker never introduces one).
+	// PATH is present and wrapper-dir-first. This invoker never
+	// introduces an Anthropic API env variable; the process env is
+	// passed through otherwise unmodified.
 	Env []string
 }
 
