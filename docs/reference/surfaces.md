@@ -107,6 +107,18 @@ recall query [text] [--mode <mode>] [filter flags] [--half-life-days <n>]
 Browse or search items. With no text (and no `--mode`), returns items newest-
 first (browse). With text, defaults to semantic mode.
 
+**No text = browse = newest-first truncation at `k`.** Browse returns only the
+newest `--k` matches and does not rank, so on-topic evidence older than the
+newest `k` is silently omitted. Add query text to rank over the full history:
+ranked modes are filter-first — `--author` (and every other filter) narrows the
+candidate set *before* ranking, and ranking then spans that filtered
+population's entire history, with no recency window (recency decay is opt-in via
+`--half-life-days`). Bare browse is correct only for "most recent N" questions;
+for topical or persona questions about an author ("what does X talk about",
+"describe X"), pass query text and prefer `--mode hybrid`. Browse responses
+carry a [`total_matching`](#browse-total_matching) count so a caller can see the
+magnitude of what the newest-`k` window omitted.
+
 #### Positional argument
 
 | Argument | Notes |
@@ -188,7 +200,11 @@ semantics, conflict rules, and the has-more / final-page contract.
 | `--json` | Emit results as JSON instead of a human table. Allowed alongside `--cursor`. |
 
 Human table: one row per result envelope, with source, scope, matched text, and
-score. JSON: the shared `*core.Page` struct — `{results, has_more, cursor?}` —
+score. On a browse response the table is followed by a trailer line —
+`--- showing newest N of TOTAL matching (browse is newest-first; add query text
+to rank over the full history)` — surfacing the [`total_matching`](#browse-total_matching)
+magnitude; the trailer is absent on ranked responses. JSON: the shared
+`*core.Page` struct — `{results, has_more, cursor?, total_matching?}` —
 byte-identical to the MCP and REST responses.
 
 #### Result envelope shape
@@ -440,11 +456,18 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
 
-Response: the shared `{results, has_more, cursor?}` JSON envelope. Each
-element of `results` is an envelope described in
+Response: the shared `{results, has_more, cursor?, total_matching?}` JSON
+envelope. Browse responses add [`total_matching`](#browse-total_matching); it is
+absent on ranked responses. Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
 `matched_constituents` semantics.
+
+The tool description states the same browse-truncation guidance the CLI `--help`
+carries: no text = browse = newest-first truncation at `k`; add query text to
+rank over the filtered population's full history (ranked modes filter-first, no
+recency window); prefer `hybrid` for topical or persona questions about an
+author.
 
 ### `recall_annotate`
 
@@ -501,12 +524,24 @@ All fields are optional. `cursor` is body-carried (not a URL parameter) and is
 exclusive with all fresh-query fields (see
 [Shared pagination contract](#shared-pagination-contract)).
 
-Response: `{results, has_more, cursor?}` — the shared `*core.Page` struct,
-byte-identical to the MCP and CLI `--json` output. Each element of
-`results` is an envelope described in
+Response: `{results, has_more, cursor?, total_matching?}` — the shared
+`*core.Page` struct, byte-identical to the MCP and CLI `--json` output. Browse
+responses add [`total_matching`](#browse-total_matching); it is absent on ranked
+responses. Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
 `matched_constituents` semantics.
+
+REST has no per-request description field, so its browse-truncation guidance
+lives here: a request with no `text` resolves to browse — newest-first,
+truncated at `k`, no ranking — so on-topic evidence older than the newest `k` is
+silently omitted. Add `text` to rank over the full history (ranked modes are
+filter-first — every filter narrows the candidate set before ranking, which then
+spans the entire filtered history with no recency window; recency decay is
+opt-in via `half_life_days`). Bare browse is correct only for "most recent N"
+questions; for topical or persona questions about an author, send `text` and
+prefer `"mode": "hybrid"`. Read `total_matching` to see the magnitude of what
+the newest-`k` window omitted.
 
 ### `POST /v1/annotate`
 
@@ -612,6 +647,37 @@ Pagination stops at `max_total` even if more candidates exist:
 ```json
 {"results": [...], "has_more": false}
 ```
+
+`has_more` signals only that a next page exists under the current cursor chain;
+it does not convey how much of the matching population remains uncovered. On
+browse responses that magnitude is carried separately by
+[`total_matching`](#browse-total_matching).
+
+### Browse total_matching
+
+Browse responses (any query that resolves to browse mode — no text, or an
+explicit `mode=browse`, in which case any text is ignored) carry an additional
+`total_matching` field: the full count of items matching the filter, independent
+of `k` and `max_total`. Because
+browse returns only the newest `k` matches, `total_matching` lets a caller see
+the magnitude of what the newest-`k` window omitted — reading, for example,
+`"showing newest 30 of 412"` signals that adding query text (which ranks over
+the entire filtered history) would surface evidence beyond the newest-`k`
+window.
+
+The field is present only on browse responses. Ranked modes
+(`semantic`/`lexical`/`hybrid`) omit it entirely (nil pointer, `omitempty`):
+their ranking already spans the full filtered population, so there is no
+recency-truncation to signal. A browse response over an empty population carries
+`total_matching: 0`. It lands identically on all three surfaces (CLI `--json`,
+MCP, REST), because all three marshal the same `*core.Page` struct verbatim; the
+CLI human table additionally renders it as the `showing newest N of TOTAL`
+trailer line.
+
+**Concurrent-insert skew caveat:** the total count and the returned page are
+computed as two separate statements. An insert that lands between them can skew
+`total_matching` against the page by one row. This is acceptable for a browse
+magnitude hint and is not corrected.
 
 ### half_life_days validation
 

@@ -266,10 +266,15 @@ type ListFilter struct {
 	WithAnnotations bool
 }
 
-// ListItems returns matching items newest-first. Returns an empty slice
-// (not an error) when nothing matches — the browse query treats "no
-// results" as a normal outcome.
-func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, error) {
+// whereClause builds the shared first-class WHERE fragment (and its
+// positional args) for the five SQL-pushable ListFilter predicates
+// (source/scope/after/before/author). It returns the fragment WITHOUT a
+// leading "WHERE" (empty string when no predicate is set) so callers can
+// compose it into either a SELECT ... or a SELECT COUNT(*). Extracted so
+// ListItems and CountItems share ONE construction and cannot drift (a
+// count over a different predicate set than its paired list would be a
+// silent correctness bug).
+func whereClause(f ListFilter) (string, []any) {
 	var (
 		conds []string
 		args  []any
@@ -294,12 +299,21 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 		conds = append(conds, "author = ?")
 		args = append(args, f.Author)
 	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// ListItems returns matching items newest-first. Returns an empty slice
+// (not an error) when nothing matches — the browse query treats "no
+// results" as a normal outcome.
+func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, error) {
+	where, args := whereClause(f)
 
 	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
 	      FROM items`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
+	q += where
 	q += " ORDER BY timestamp DESC, id DESC"
 	if f.Limit > 0 {
 		q += " LIMIT ?"
@@ -330,6 +344,35 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 		}
 	}
 	return items, nil
+}
+
+// CountItems returns the number of items matching the first-class
+// predicates in f. It applies the SAME WHERE clause as ListItems
+// (source/scope/after/before/author) but issues a SELECT COUNT(*) with
+// no ORDER BY and no LIMIT, so it is served entirely by the existing
+// items_by_scope_time / items_by_time indexes.
+//
+// It intentionally ignores f.Limit and f.WithAnnotations — a total is a
+// property of the matching population, not of any one page, and pair
+// predicates are evaluated in Go (not SQL), so the annotation-bearing
+// pair-filtered count is computed by the caller from the browse page
+// fetch's rows, not here (see core.browseQueryWithTotal).
+//
+// Snapshot caveat: CountItems and the paired ListItems call are two
+// separate statements. A concurrent insert landing between them can skew
+// the reported total against the returned page by one row. This is
+// acceptable for a browse total-matching hint; if it ever needs
+// tightening, read_snapshot.go (ReadChunkifySnapshot) is the in-repo
+// precedent for a snapshot-spanning read.
+func (s *Store) CountItems(ctx context.Context, f ListFilter) (int64, error) {
+	where, args := whereClause(f)
+	q := "SELECT COUNT(*) FROM items" + where
+
+	var n int64
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store.CountItems: query: %w", err)
+	}
+	return n, nil
 }
 
 // attachAnnotations fetches all annotations for the given item slice in

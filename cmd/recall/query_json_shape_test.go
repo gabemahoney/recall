@@ -315,6 +315,93 @@ func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
 	}
 }
 
+// TestJSONShape_BrowseCarriesTotalMatching_B pins the b.b81 envelope
+// addition: a browse `--json` response carries a top-level total_matching
+// key whose value is a JSON number equal to the full matching population
+// (here: the count of in-scope corpus items), independent of the page's
+// --k. Pre-fix the field did not exist, so a caller could not see the
+// magnitude of what the newest-k window truncated.
+func TestJSONShape_BrowseCarriesTotalMatching_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	var want float64
+	for _, it := range h.Items {
+		if it.Scope == testkit.ChannelEngInfraEmberwatch {
+			want++
+		}
+	}
+	if want == 0 {
+		t.Fatalf("test setup: expected >0 items in scope")
+	}
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--k", "1",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("browse total query: exit %d. stderr=%q", code, stderr)
+	}
+	page := unmarshalPageDocB(t, stdout)
+	got, ok := page["total_matching"]
+	if !ok {
+		t.Fatalf("browse JSON must carry total_matching key; page=%v", page)
+	}
+	num, ok := got.(float64)
+	if !ok {
+		t.Fatalf("total_matching must be a JSON number, got %v (%T)", got, got)
+	}
+	if num != want {
+		t.Fatalf("total_matching = %v, want %v (in-scope corpus count)", num, want)
+	}
+}
+
+// TestJSONShape_LexicalOmitsTotalMatching_B pins the omitempty side: a
+// ranked-mode (lexical) `--json` response must NOT carry a total_matching
+// key — ranking already spans the full filtered population, so there is no
+// recency-truncation magnitude to signal, and the nil pointer + omitempty
+// elides the field.
+func TestJSONShape_LexicalOmitsTotalMatching_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query", testkit.TokenSolo,
+		"--mode", "lexical",
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("lexical query: exit %d. stderr=%q", code, stderr)
+	}
+	page := unmarshalPageDocB(t, stdout)
+	if _, ok := page["total_matching"]; ok {
+		t.Fatalf("ranked (lexical) JSON must omit total_matching (omitempty on nil pointer); page=%v", page)
+	}
+	// Guard against a whitespace/casing false-negative: the raw bytes
+	// must not contain the key at all.
+	if strings.Contains(stdout, "total_matching") {
+		t.Fatalf("lexical JSON must not contain total_matching anywhere: %q", stdout)
+	}
+}
+
+// unmarshalPageDocB decodes the full `query --json` document as a generic
+// object so a test can assert on the PRESENCE or ABSENCE of top-level page
+// keys (total_matching), which the results-only unmarshalQueryPage helper
+// hides. Kept local to the JSON-shape file (its scope is envelope/page
+// key pinning).
+func unmarshalPageDocB(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	var page map[string]any
+	if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	return page
+}
+
 // assertKeySetB asserts that obj's key set is exactly want, with no
 // missing and no extra keys. Sorted diff for stable failure output.
 func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string) {

@@ -10,6 +10,7 @@ package main
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -182,6 +183,58 @@ func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
 				i, wantID, pos, lastPos, tableOut)
 		}
 		lastPos = pos
+	}
+}
+
+// TestQuery_BrowseTableShowsTotalMatchingTrailer_B pins the b.b81
+// CLI-surface affordance: a browse table (no --json) prints a "showing
+// newest N of TOTAL matching" trailer so an operator SEES the magnitude of
+// the newest-k window's truncation. Uses the opt-in bulk channel so TOTAL
+// (110) genuinely exceeds the delivered page.
+func TestQuery_BrowseTableShowsTotalMatchingTrailer_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{
+		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
+	})
+
+	const k = 5
+	code, out, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelBulkNoiseFanout,
+		"--k", strconv.Itoa(k),
+	)
+	if code != 0 {
+		t.Fatalf("browse table run: exit %d. stderr=%q", code, stderr)
+	}
+	if !strings.Contains(out, "showing newest") {
+		t.Fatalf("browse table must print the total-matching trailer; output:\n%s", out)
+	}
+	// The trailer must report the delivered page count and the full
+	// population, in that order, on one line.
+	wantN := "newest " + strconv.Itoa(k) + " of " + strconv.Itoa(testkit.BulkNoiseItemCount)
+	if !strings.Contains(out, wantN) {
+		t.Fatalf("trailer must read %q (page-of-total); output:\n%s", wantN, out)
+	}
+}
+
+// TestQuery_LexicalTableOmitsTotalMatchingTrailer_B pins the parity side:
+// a ranked-mode (lexical) table must NOT print the browse truncation
+// trailer — ranking already spans the full filtered population.
+func TestQuery_LexicalTableOmitsTotalMatchingTrailer_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, out, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query", testkit.TokenSolo,
+		"--mode", "lexical",
+	)
+	if code != 0 {
+		t.Fatalf("lexical table run: exit %d. stderr=%q", code, stderr)
+	}
+	if strings.Contains(out, "showing newest") {
+		t.Fatalf("ranked (lexical) table must NOT print the browse total trailer; output:\n%s", out)
 	}
 }
 

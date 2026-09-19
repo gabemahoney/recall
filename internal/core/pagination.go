@@ -169,8 +169,19 @@ type NormalizedQuery struct {
 // available under the current cursor chain. NextCursor is a POINTER so
 // the final page can serialize with the cursor field ENTIRELY ABSENT
 // (encoding/json + omitempty on a nil pointer omits the key).
+// TotalMatching is the browse-only magnitude hint (b.b81). On a browse
+// response it is the COUNT of items matching the filter's first-class
+// predicates (and, when pair predicates are present, the pair filter),
+// independent of k/max_total — so a caller reading "showing newest 30 of
+// 412" can SEE that ranking over the full history (add query text) would
+// surface evidence beyond the newest-k window. It is a POINTER with
+// omitempty so it is ABSENT on ranked responses (semantic/lexical/hybrid
+// have no recency-truncation to signal — ranking already runs over the
+// entire filtered population). nil == "not a browse response". A browse
+// response over an empty population carries a non-nil *0.
 type Page struct {
-	Results    []coretype.Envelope `json:"results"`
-	HasMore    bool                `json:"has_more"`
-	NextCursor *string             `json:"cursor,omitempty"`
+	Results       []coretype.Envelope `json:"results"`
+	HasMore       bool                `json:"has_more"`
+	NextCursor    *string             `json:"cursor,omitempty"`
+	TotalMatching *int64              `json:"total_matching,omitempty"`
 }

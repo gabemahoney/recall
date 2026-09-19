@@ -104,18 +104,6 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		maxTotal = norm.MaxTotal
 	}
 
-	// Quota exhausted (including the clean-boundary case where the cap
-	// was reached exactly at the end of the previous page): empty page
-	// with no cursor.
-	quota := maxTotal - delivered
-	if quota <= 0 {
-		return &Page{Results: make([]coretype.Envelope, 0), HasMore: false}, nil
-	}
-	pageSize := k
-	if quota < pageSize {
-		pageSize = quota
-	}
-
 	// Rebuild a Filter from the normalized-query blob so a resumed
 	// chain uses the SAME filter the fresh query captured. NewFilter
 	// re-validates (an empty pair key would have already been rejected
@@ -137,10 +125,55 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	}
 	// Resolve the effective mode once so we can pick the right
 	// retrieval depth AND so slicing uses the same ordering the
-	// pipeline produced. resolveMode is deterministic.
+	// pipeline produced. resolveMode is deterministic. Resolved BEFORE
+	// the quota-exhausted early return so that path can still attach the
+	// browse-only total_matching (the field must be non-nil on EVERY
+	// browse page of a chain — see the contract on core.Page).
 	mode, err := qreq.resolveMode()
 	if err != nil {
 		return nil, err
+	}
+
+	// pairsTotal receives the browse total_matching computed inline from
+	// the page fetch on the pairs path (b.b81 single-fetch). It stays nil
+	// on the no-pairs path (indexed COUNT(*) fallback) and for the quota-
+	// exhausted early return (which never runs the page fetch).
+	var pairsTotal *int64
+
+	// attachBrowseTotal attaches the browse-only total_matching magnitude
+	// (b.b81) to a page. Ranked modes leave it nil (omitempty). Shared
+	// between the quota-exhausted early return and the normal path so the
+	// field is present on EVERY browse page, even an empty one. When the
+	// page fetch already counted the total inline (pairs path), it is
+	// reused; otherwise the cheap indexed COUNT(*) serves it.
+	attachBrowseTotal := func(page *Page) (*Page, error) {
+		if mode != coretype.RetrievalModeBrowse {
+			return page, nil
+		}
+		if pairsTotal != nil {
+			page.TotalMatching = pairsTotal
+			return page, nil
+		}
+		total, terr := browseNoPairsTotal(ctx, s, filter)
+		if terr != nil {
+			return nil, terr
+		}
+		page.TotalMatching = &total
+		return page, nil
+	}
+
+	// Quota exhausted (including the clean-boundary case where the cap
+	// was reached exactly at the end of the previous page): empty page
+	// with no cursor. A browse response still carries total_matching so
+	// field presence reliably signals browse mode on every page. No page
+	// fetch runs on this path, so the total always comes from COUNT(*).
+	quota := maxTotal - delivered
+	if quota <= 0 {
+		return attachBrowseTotal(&Page{Results: make([]coretype.Envelope, 0), HasMore: false})
+	}
+	pageSize := k
+	if quota < pageSize {
+		pageSize = quota
 	}
 
 	// Retrieval depth is a pure function of the normalized query
@@ -177,6 +210,13 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// the cursor. HalfLifeDays == 0 is the disabled sentinel; the option
 	// still flows through and the stage no-ops inside Query.
 	widened = append(widened, withRecencyDecay(norm.HalfLifeDays, refTime))
+	// Arm the b.b81 single-fetch: on a pairs-bearing browse, Query counts
+	// total_matching from the SAME rows it pages, writing the count here
+	// rather than issuing a second heavy fetch. No-op for ranked modes
+	// and the no-pairs browse path.
+	if mode == coretype.RetrievalModeBrowse {
+		widened = append(widened, withBrowseTotalSink(&pairsTotal))
+	}
 
 	all, err := Query(ctx, s, qreq, widened...)
 	if err != nil {
@@ -203,6 +243,18 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	hasMore := moreCandidates && newDelivered < maxTotal
 
 	page := &Page{Results: pageEnvs, HasMore: hasMore}
+
+	// Browse-only total_matching (b.b81). Browse silently truncates to
+	// newest-k; attaching the full matching count lets any caller SEE the
+	// magnitude of what the newest-k window omitted and learn that a
+	// text-bearing ranked query would rank over the ENTIRE filtered
+	// history. Ranked modes leave this nil (omitempty). On the pairs path
+	// the count was derived inline from the page fetch (pairsTotal); the
+	// no-pairs path uses a cheap indexed COUNT(*). See attachBrowseTotal.
+	if _, terr := attachBrowseTotal(page); terr != nil {
+		return nil, terr
+	}
+
 	if hasMore {
 		nextPos := positionFrom(pageEnvs[len(pageEnvs)-1], mode)
 		tok, err := EncodeCursor(&CursorPayload{

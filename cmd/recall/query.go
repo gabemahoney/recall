@@ -104,10 +104,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Long: "Browse or search items in the recall index with a conjunctive filter.\n" +
 			"\n" +
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
+			"No text = browse = newest-first truncation at k: browse returns only the newest --k matches and does NOT rank, " +
+			"so on-topic evidence older than the newest k is silently omitted. Browse output reports \"showing newest N of TOTAL\" " +
+			"(the JSON envelope carries total_matching) so you can see the magnitude; when TOTAL exceeds N, ADD QUERY TEXT to rank " +
+			"over the full history. For topical or persona questions about an author (\"what does X talk about\", \"describe X\"), " +
+			"pass query text and prefer --mode hybrid — bare browse is correct ONLY for \"most recent N\" questions. " +
 			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (SR-5.1 default). " +
 			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
 			"With --mode hybrid, results are the reciprocal-rank fusion of the semantic and lexical legs " +
 			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
+			"Ranked modes are filter-first: --author (and every other filter) narrows the candidate set BEFORE ranking, " +
+			"and ranking then spans the author's ENTIRE history — there is no recency window in the ranked modes. " +
 			"The --mode flag accepts 'browse', 'lexical', 'semantic', and 'hybrid'.\n" +
 			"\n" +
 			"The `--filter <key>[=<value>]` flag is repeatable. With a value, the pair matches an item " +

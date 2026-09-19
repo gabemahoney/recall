@@ -164,8 +164,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 // call the tool at all; the field-level docs live in the JSON schema.
 const queryToolDescription = "Browse or search items in the recall index (browse / lexical / semantic / hybrid). " +
 	"With no text and no mode, returns the filtered items newest-first (browse). " +
-	"With text, dispatches to the named retrieval mode (default: semantic). " +
-	"Results are the shared paginated envelope: {results, has_more, cursor}. " +
+	"No text = browse = newest-first truncation at k: browse returns only the newest k matches and does NOT rank, " +
+	"so on-topic evidence older than the newest k is silently omitted. The browse result carries total_matching " +
+	"(the full count of matching items) so you can see the magnitude; when it exceeds the returned count, ADD QUERY TEXT " +
+	"to rank over the filtered population's FULL history (prefer mode 'hybrid' for topical or persona questions about an author). " +
+	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
+	"Results are the shared paginated envelope: {results, has_more, cursor}; browse responses add total_matching. " +
 	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters."
 
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +

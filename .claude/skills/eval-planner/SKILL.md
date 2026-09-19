@@ -57,6 +57,19 @@ For each question in `questions`, decide which `recall query ...` invocation bes
 
 Every question ID in the input must have exactly one final designation in your output. Do not omit any ID and do not designate the same ID more than once.
 
+### Choosing browse vs. a text-bearing ranked query
+
+A query with NO text resolves to browse mode: newest-first, no ranking, capped at `--k`. Browse therefore shows only the newest k matches and silently omits any older item, no matter how on-topic. (Browse output reports "showing newest N of TOTAL" — if TOTAL greatly exceeds N, you are seeing a small recent slice of a much larger population.) A query WITH text runs a ranked mode (semantic / lexical / hybrid). Ranked modes are filter-first: `--author`, `--scope`, and every other filter narrow the candidate set first, and ranking then spans that population's ENTIRE history — there is no recency window. Confirm this against `recall query --help`; do not assume flag shapes from memory.
+
+Decide by what the question asks, not by whether it names a person:
+
+- "Most recent N …" / "latest …" / "what did X post recently" — the answer IS the newest items, so bare browse is correct. Example (good): `recall query --author <AUTHOR_ID> --k 20`.
+- Topical or persona questions — "what does X talk about", "describe X", "summarize X's interests", "what are the main themes in <scope>" — the answer may live anywhere in history, so browse's newest-k window will miss older evidence. Use a text-bearing ranked query, and prefer `--mode hybrid` (its lexical leg reliably catches must-match terms while the semantic leg catches paraphrase).
+  - Bad (silently truncates — older on-topic evidence never seen): `recall query --author <AUTHOR_ID> --k 30`
+  - Good (ranks over the author's whole history): `recall query "<topical seed words>" --author <AUTHOR_ID> --mode hybrid --k 30`
+
+Persona questions carry no obvious topical seed. Use the two-step you are already encouraged to do while exploring: first browse or run a broad query to DISCOVER the author's recurring topics, then author a text-bearing ranked query whose text names those topics and DESIGNATE that ranked query as the final invocation. Do not designate the bare browse you used only to explore.
+
 ## Step 4: Write the output file
 
 Using the Write tool, write ONE file to the absolute path given by the `output` value from the arguments. Its contents must be a single JSON object of this exact shape:

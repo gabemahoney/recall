@@ -93,6 +93,19 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	// Browse truncation magnitude (b.b81). On a browse response the core
+	// attaches total_matching — the full count of filter matches, of
+	// which this page shows only the newest len(results). Surface it as
+	// "showing newest N of TOTAL" so an operator SEES that older matches
+	// exist beyond the newest-k window and that adding query text would
+	// rank over the whole history. Ranked modes leave TotalMatching nil,
+	// so this trailer prints only for browse.
+	if page.TotalMatching != nil {
+		if _, err := fmt.Fprintf(w, "\n--- showing newest %d of %d matching (browse is newest-first; add query text to rank over the full history)\n",
+			len(page.Results), *page.TotalMatching); err != nil {
+			return err
+		}
+	}
 	// Pagination trailer (SR-5.4): a non-final page shows the resume
 	// cursor; the final page shows a terminal marker so an operator
 	// can distinguish "done" from "output was truncated by their pager".
