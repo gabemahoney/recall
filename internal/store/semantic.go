@@ -82,6 +82,65 @@ type SemanticHit struct {
 	Score float64
 }
 
+// ChunkSemanticHit is one KNN result from the chunk embedding space:
+// the chunk's internal ID and its higher-is-better similarity score.
+type ChunkSemanticHit struct {
+	ChunkID int64
+	Score   float64
+}
+
+// SemanticSearchChunks runs a KNN query against EmbeddingKindChunk
+// embeddings, restricted to the caller-supplied candidate chunk ID set.
+// An empty candidateChunkIDs slice returns an empty result without
+// calling KNNSearch (mirrors SemanticSearch's empty-candidate policy).
+//
+// Source and Scope are passed into the KNNQuery as partition-key
+// filters for structural belt-and-braces alongside the candidate set.
+// Returns an empty slice (not an error) when no active model ID is set.
+func (s *Store) SemanticSearchChunks(ctx context.Context, vector []float32, source, scope string, candidateChunkIDs []int64, k int) ([]ChunkSemanticHit, error) {
+	if k <= 0 {
+		return nil, fmt.Errorf("store.SemanticSearchChunks: k must be > 0, got %d", k)
+	}
+	if len(candidateChunkIDs) == 0 {
+		return []ChunkSemanticHit{}, nil
+	}
+	if _, ok, err := s.GetActiveModelID(ctx); err != nil {
+		return nil, err
+	} else if !ok {
+		return []ChunkSemanticHit{}, nil
+	}
+
+	hits, err := s.KNNSearch(ctx, KNNQuery{
+		Vector:       vector,
+		Kind:         EmbeddingKindChunk,
+		Source:       source,
+		Scope:        scope,
+		CandidateIDs: candidateChunkIDs,
+		K:            k,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]ChunkSemanticHit, 0, len(hits))
+	for _, h := range hits {
+		if h.Kind != EmbeddingKindChunk {
+			continue
+		}
+		out = append(out, ChunkSemanticHit{ChunkID: h.ID, Score: -h.Distance})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ChunkID > out[j].ChunkID
+	})
+	if len(out) > k {
+		out = out[:k]
+	}
+	return out, nil
+}
+
 // SemanticSearch resolves the top-K nearest-neighbour item embeddings
 // restricted to the caller-supplied candidate ID set. See the package-
 // comment discipline block for the full contract; the essentials:

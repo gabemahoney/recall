@@ -1,2 +1,6 @@
 # Run outputs are ephemeral; keep the directory, ignore the reports.
 *.json
+# Exception: b.dog acceptance artifact — 3-run 7B-planner eval protocol (see ticket b.dog).
+!b.dog-7b-chunks-run1.json
+!b.dog-7b-chunks-run2.json
+!b.dog-7b-chunks-run3.json

@@ -121,11 +121,34 @@ func (r *Runner) runOne(ctx context.Context, q Query) QueryResult {
 
 // itemIDsOf recovers corpus ts values from envelope constituents via
 // the permalink lookup, deduped in result order.
+//
+// For chunk envelopes (b.dog): prefer MatchedConstituents when non-empty
+// so that item_set graders see only the precision-filtered subset of
+// constituents (FTS chunk hits report only token-matching items; KNN
+// chunk hits report all constituents). Singleton envelopes and legacy
+// paths always have an empty MatchedConstituents, so the fallback to
+// Constituents keeps backward compatibility.
 func (r *Runner) itemIDsOf(envs []Envelope) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, e := range envs {
-		for _, c := range e.Constituents {
+		// Choose the constituent list: prefer MatchedConstituents
+		// (set by chunk legs) when non-empty, else fall back to the
+		// full Constituents list (singleton / legacy path).
+		constits := e.Constituents
+		if len(e.MatchedConstituents) > 0 {
+			// Re-alias as the same underlying type via a conversion
+			// loop so we don't need a shared struct definition.
+			type cons = struct {
+				ItemID    int64  `json:"item_id"`
+				SourceRef string `json:"source_ref"`
+			}
+			constits = make([]cons, len(e.MatchedConstituents))
+			for i, mc := range e.MatchedConstituents {
+				constits[i] = mc
+			}
+		}
+		for _, c := range constits {
 			ts, ok := r.State.ByPermalink[c.SourceRef]
 			if !ok {
 				continue

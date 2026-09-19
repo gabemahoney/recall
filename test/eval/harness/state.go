@@ -41,6 +41,8 @@ type State struct {
 	SkippedSubtype int
 	// EmbeddedRows is the embed-queue drain count.
 	EmbeddedRows int
+	// ChunkedRows is the chunk-queue drain count.
+	ChunkedRows int
 }
 
 // loadTimeout bounds corpus ingest + embed drain. The corpus is
@@ -143,6 +145,24 @@ func BuildState(ctx context.Context, records []corpusfmt.Record, conceptsPath, s
 		return nil, fmt.Errorf("harness: embed drain reported %d failed rows", stats.Failed)
 	}
 	st.EmbeddedRows = stats.Processed
+
+	// Drain the chunk queue so chunk rows (FTS + vec0) exist for the
+	// query path. The ChunkWorker processes all pending_chunk rows and
+	// writes both the FTS entry and the chunk embedding atomically.
+	// This path is permanent (not a spike hack) — eval corpora always
+	// have chunks after BuildState returns.
+	chunkWrk, err := worker.NewChunkWorker(worker.ChunkOptions{Store: s, Embedder: emb})
+	if err != nil {
+		return nil, fmt.Errorf("harness: build chunk worker: %w", err)
+	}
+	chunkStats, err := chunkWrk.Drain(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("harness: drain chunk queue: %w", err)
+	}
+	if chunkStats.Failed > 0 {
+		return nil, fmt.Errorf("harness: chunk drain reported %d failed rows", chunkStats.Failed)
+	}
+	st.ChunkedRows = chunkStats.Processed
 
 	return st, nil
 }

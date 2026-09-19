@@ -66,6 +66,62 @@ where importing `internal/store` is allowed.
 
 ---
 
+## 1a. ChunkWorker — pending_chunk → chunks table → query path
+
+The table above shows that `KindNewItem` enqueues "chunk/embed pending work
+in one transaction" alongside the item write. The chunk half of that work is
+drained by the **ChunkWorker** (`internal/worker/chunk.go`), which runs as a
+background goroutine inside `recall serve`.
+
+### What it does
+
+For each `pending_chunk` row the ChunkWorker:
+
+1. Resolves the trigger item from its `(source, external_id)` payload.
+2. Re-derives the full source+scope batch (all canonical items for that
+   source+scope, chronologically ascending) so boundary decisions have
+   both neighbours.
+3. Applies tier-1 heuristics (time-gap, participant-change thresholds)
+   to partition the uncovered suffix of the batch into confident spans and
+   unresolved boundaries.
+4. Confident spans of two or more items become **chunk rows**
+   (`store.WriteChunk`), which record `chunk_text`, `ts_start`, `ts_end`,
+   constituent item IDs, and a chunk embedding (produced by the same
+   embedder sidecar the embed worker uses). Unresolved boundaries are
+   forwarded to the optional tier-2 LLM `Resolver` (E8); without one,
+   items on either side of an unresolved boundary remain singletons.
+5. Marks the `pending_chunk` row complete (or retries on transient failure).
+
+The worker is structurally isomorphic to the embed worker: same
+`Start` / `Stop` / `Drain` lifecycle, same in-memory exponential backoff,
+same `RequeueInProgress` backstop on restart.
+
+### Relationship to the query path
+
+Chunk rows written by the ChunkWorker feed **two** production retrieval legs
+in `internal/core/query_chunk.go` (productionized in bug fix b.dog):
+
+- **Chunk FTS leg** (`appendChunkLexicalHits`): FTS5 search over `chunk_text`,
+  finding chunks whose aggregate text matches the query even when no single
+  constituent item's text does. This fixes vocabulary-mismatch misses
+  (b.56k) that the item-side retrieval path cannot cover.
+- **Chunk KNN leg** (`appendChunkSemanticHits`): KNN over chunk embeddings,
+  reusing the single query embedding already computed by the item semantic
+  leg (SR-9 single-embed invariant).
+
+The chunk legs run AFTER the item-side retrieval and chunkification stage;
+their envelopes enter the pipeline before the final re-sort so chunk results
+rank correctly alongside item results. The existing chunk↔item deduplication
+(`dedupChunkVsConstituent`) prevents a chunk and its constituent items from
+both appearing in the same result set.
+
+**In short:** without the ChunkWorker draining `pending_chunk` rows, the
+chunks table stays empty and the chunk retrieval legs return nothing. A
+`recall serve` that comes up with the ChunkWorker disabled silently degrades
+to item-only retrieval.
+
+---
+
 ## 2. Why Socket Mode
 
 Slack offers two ways to receive events: an HTTP webhook the app

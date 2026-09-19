@@ -101,8 +101,20 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 	// item itself) — that invariant is enforced by every dispatcher
 	// (browseEnvelope / lexicalEnvelope / semanticEnvelope route through
 	// singleton() in envelope.go).
+	//
+	// Chunk envelopes (isChunkEnvelope true) are already folded — they
+	// arrived from the direct chunk retrieval leg. Skip them so we don't
+	// attempt to re-fold them into another chunk envelope.
 	hitIDs := make([]int64, 0, len(envs))
 	for _, e := range envs {
+		if isChunkEnvelope(e) {
+			// Defense-in-depth: if a future call-order change causes
+			// direct chunk envelopes to arrive here before the append
+			// legs run, skip them so they are not re-folded. In the
+			// current call order (query.go runs chunkify first, then
+			// appends direct chunks) this branch is not reached.
+			continue
+		}
 		if len(e.Constituents) == 0 {
 			// Defense-in-depth: a malformed leg output shouldn't blow up
 			// the pipeline. Skip and let the entry pass through unmodified
@@ -166,6 +178,34 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 	byChunk := map[int64]*chunkAcc{}
 	out := make([]coretype.Envelope, 0, len(envs))
 	for _, e := range envs {
+		if isChunkEnvelope(e) {
+			// Already a chunk envelope from direct chunk retrieval.
+			// Register it in byChunk via any constituent that appears in
+			// chunkForItem, so constituent singletons arriving later in
+			// the loop fold into this envelope (MAX score) rather than
+			// creating a duplicate.
+			outIdx := len(out)
+			out = append(out, e)
+			// Find the chunk DB ID through any constituent.
+			for _, c := range e.Constituents {
+				if ch, ok := chunkForItem[c.ItemID]; ok {
+					if _, already := byChunk[ch.ID]; !already {
+						existingHitIDs := make([]int64, 0, len(e.MatchedConstituents))
+						for _, mc := range e.MatchedConstituents {
+							existingHitIDs = append(existingHitIDs, mc.ItemID)
+						}
+						byChunk[ch.ID] = &chunkAcc{
+							outIdx:   outIdx,
+							hitIDs:   existingHitIDs,
+							maxScore: e.Score,
+							hasScore: true,
+						}
+					}
+					break // one matching constituent is enough
+				}
+			}
+			continue
+		}
 		if len(e.Constituents) == 0 {
 			out = append(out, e)
 			continue

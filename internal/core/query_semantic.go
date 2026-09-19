@@ -70,13 +70,26 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 // the whitespace-only → browse normalization (that already happened
 // upstream — a zero-embedder-call guarantee that this file preserves
 // by not embedding until AFTER the candidate resolution).
+//
+// Internally delegates to querySemanticWithVec to share the query
+// vector with the chunk semantic leg when called from queryHybrid.
 func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
+	envs, _, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
+	return envs, err
+}
+
+// querySemanticWithVec is the body of querySemantic that also returns the
+// query vector. Used by queryHybrid to share one EmbedOne call across the
+// item semantic leg and the chunk semantic leg — satisfying the SR-9 single-
+// EmbedOne-per-semantic-query invariant. The returned vector is nil when no
+// embedding was issued (empty candidates, trivial-empty filter, nil emb).
+func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, []float32, error) {
 	if emb == nil {
-		return nil, ErrEmbedderNotConfigured
+		return nil, nil, ErrEmbedderNotConfigured
 	}
 	k, err := validateK(req.K)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if retrievalLimit > 0 {
 		k = retrievalLimit
@@ -88,7 +101,7 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 	// filter is a valid filter with a by-construction empty result;
 	// return without touching either the store or the embedder.
 	if req.Filter.TrivialEmpty() {
-		return envelopes, nil
+		return envelopes, nil, nil
 	}
 
 	// Filter-first: resolve the candidate population via ListItems,
@@ -106,7 +119,7 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 	}
 	items, err := s.ListItems(ctx, lf)
 	if err != nil {
-		return nil, fmt.Errorf("core.querySemantic: list items: %w", err)
+		return nil, nil, fmt.Errorf("core.querySemantic: list items: %w", err)
 	}
 
 	candIDs := make([]int64, 0, len(items))
@@ -124,7 +137,7 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 	// saves the TEI round-trip when a caller narrows to an impossible
 	// filter — same "cheap when trivial" posture as browse/lexical.
 	if len(candIDs) == 0 {
-		return envelopes, nil
+		return envelopes, nil, nil
 	}
 
 	// One synchronous EmbedOne. The query hot path is single-shot: we
@@ -135,10 +148,7 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 	// empty result.
 	vec, err := emb.EmbedOne(ctx, req.Text)
 	if err != nil {
-		if IsBackendUnreachable(err) {
-			return nil, fmt.Errorf("core.querySemantic: embed: %w", err)
-		}
-		return nil, fmt.Errorf("core.querySemantic: embed: %w", err)
+		return nil, nil, fmt.Errorf("core.querySemantic: embed: %w", err)
 	}
 
 	hits, err := s.SemanticSearch(ctx, store.SemanticQuery{
@@ -149,7 +159,7 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 		K:            k,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("core.querySemantic: knn: %w", err)
+		return nil, nil, fmt.Errorf("core.querySemantic: knn: %w", err)
 	}
 
 	for _, h := range hits {
@@ -165,7 +175,8 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 			break
 		}
 	}
-	return envelopes, nil
+
+	return envelopes, vec, nil
 }
 
 // semanticEnvelope maps one (Item, score) pair to the SR-5.5 envelope

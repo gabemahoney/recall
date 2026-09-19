@@ -528,6 +528,126 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*c
 	return out, nil
 }
 
+// ChunksByIDs returns the canonical chunk rows for the given chunk IDs,
+// keyed by chunk ID. Missing IDs are absent from the map (never nil
+// values). Used by the chunk retrieval query path to hydrate chunk hits
+// into envelopes after FTS or KNN scoring.
+//
+// An empty ids slice returns an empty map without touching the store.
+func (s *Store) ChunksByIDs(ctx context.Context, ids []int64) (map[int64]*coretype.Chunk, error) {
+	return chunksByIDsOn(ctx, s.db, ids)
+}
+
+// chunksByIDsOn is the ChunksByIDs body factored to accept any queryer
+// (a *sql.DB or a *sql.Tx). Snapshot-spanning read paths (see
+// ReadDirectChunkSnapshot) pass a read-only *sql.Tx so both the chunk
+// lookup and the constituent hydration observe the same WAL snapshot;
+// the direct *sql.DB caller (ChunksByIDs) preserves the original
+// per-call behaviour.
+func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*coretype.Chunk, error) {
+	out := make(map[int64]*coretype.Chunk, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	sqlQ := `SELECT c.id, c.source, c.scope, c.constituent_item_ids, c.chunk_text,
+	             c.topic_summary, c.ts_start, c.ts_end
+	      FROM chunks c
+	      WHERE c.id IN (` + strings.Join(ph, ",") + `)`
+	rows, err := q.QueryContext(ctx, sqlQ, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.ChunksByIDs: query: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			ch        coretype.Chunk
+			scopeNS   sql.NullString
+			summaryNS sql.NullString
+			raw       string
+			tsStart   int64
+			tsEnd     int64
+		)
+		if err := rows.Scan(&ch.ID, &ch.Source, &scopeNS, &raw, &ch.ChunkText,
+			&summaryNS, &tsStart, &tsEnd); err != nil {
+			return nil, fmt.Errorf("store.ChunksByIDs: scan: %w", err)
+		}
+		if scopeNS.Valid {
+			ch.Scope = scopeNS.String
+		}
+		if summaryNS.Valid {
+			ch.TopicSummary = summaryNS.String
+		}
+		var cids []int64
+		if err := json.Unmarshal([]byte(raw), &cids); err != nil {
+			return nil, fmt.Errorf("store.ChunksByIDs: unmarshal constituents: %w", err)
+		}
+		ch.ConstituentItemIDs = cids
+		ch.TSStart = time.Unix(tsStart, 0).UTC()
+		ch.TSEnd = time.Unix(tsEnd, 0).UTC()
+		chCopy := ch
+		out[ch.ID] = &chCopy
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ChunksByIDs: rows: %w", err)
+	}
+	return out, nil
+}
+
+// ListChunkIDs returns the internal IDs of all chunks matching the given
+// filter dimensions (source, scope, and time range). Used by the chunk
+// semantic leg to build the candidate set for KNNSearch, mirroring how
+// querySemantic calls ListItems to resolve item candidates.
+//
+// An empty result is valid — no chunks meet the filter. A nil filter is
+// treated as "no constraints" (all chunks). Time-range semantics: a
+// chunk is included when its span [ts_start, ts_end] overlaps the
+// requested [after, before] window, i.e. ts_start <= before AND
+// ts_end >= after.
+func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter) ([]int64, error) {
+	conds := []string{"1=1"}
+	args := []any{}
+	if f.Source != "" {
+		conds = append(conds, "source = ?")
+		args = append(args, f.Source)
+	}
+	if f.Scope != "" {
+		conds = append(conds, "scope = ?")
+		args = append(args, f.Scope)
+	}
+	if !f.After.IsZero() {
+		conds = append(conds, "ts_end >= ?")
+		args = append(args, f.After.Unix())
+	}
+	if !f.Before.IsZero() {
+		conds = append(conds, "ts_start <= ?")
+		args = append(args, f.Before.Unix())
+	}
+	q := `SELECT id FROM chunks WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY id`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.ListChunkIDs: query: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store.ListChunkIDs: scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.ListChunkIDs: rows: %w", err)
+	}
+	return ids, nil
+}
+
 // ErrChunkNotFound is returned by chunk-by-id readers when the row is
 // absent. Distinct from a soft-not-found on the summariser's payload
 // path so callers can complete-no-op the pending row without spinning.

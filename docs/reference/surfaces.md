@@ -132,6 +132,83 @@ Human table: one row per result envelope, with source, scope, matched text, and
 score. JSON: the shared `*core.Page` struct — `{results, has_more, cursor?}` —
 byte-identical to the MCP and REST responses.
 
+#### Result envelope shape
+
+Query results may be **singleton item envelopes** (one constituent) or **chunk
+envelopes** (two or more constituents). Chunk envelopes are returned when a
+chunk of adjacent messages matched the query directly (via FTS on chunk text or
+KNN on chunk embeddings). Example JSON result array element for each type:
+
+Singleton (fields `source`, `text`, `timestamp`, `scope`, `author`,
+`mode`, and `topic_summary` are present on the wire but elided here for
+brevity; only the fields that differ between singleton and chunk envelopes
+are shown in full):
+
+```json
+{
+  "score": -0.42,
+  "mode": "lexical",
+  "source": "slack",
+  "text": "...",
+  "timestamp": "2026-03-15T10:22:00Z",
+  "constituents": [
+    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+  ],
+  "matched_constituents": [
+    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+  ]
+}
+```
+
+Chunk envelope (three-item chunk; FTS lexical hit — only one constituent
+contained the query tokens). The `timestamp_range` field is present on
+every chunk envelope and absent on singletons; it is the wire-visible
+discriminator between the two envelope types:
+
+```json
+{
+  "score": -1.23,
+  "mode": "lexical",
+  "source": "slack",
+  "text": "...",
+  "timestamp": "2026-03-15T10:24:00Z",
+  "timestamp_range": {
+    "start": "2026-03-15T10:22:00Z",
+    "end":   "2026-03-15T10:24:00Z"
+  },
+  "constituents": [
+    {"item_id": 10, "source_ref": "https://acme.slack.com/archives/C0123/p..."},
+    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p..."},
+    {"item_id": 12, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+  ],
+  "matched_constituents": [
+    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+  ]
+}
+```
+
+**`matched_constituents` semantics:**
+
+- **FTS (lexical/hybrid lexical leg) chunk hit** — only the constituent items
+  whose own text contains at least one of the query tokens (case-insensitive)
+  are listed. Callers that count hits should iterate `matched_constituents`, not
+  `constituents`, to avoid overcounting on exact-token queries. Note that the
+  chunk FTS leg uses OR-token matching (a chunk surfaced by *any* query token
+  qualifies), which is deliberately recall-oriented — a chunk containing only
+  the token "deploy" will surface for the query "deploy failure" even if no
+  item-level hit exists. Precision is protected by `matched_constituents`, which
+  lists only the constituents whose text actually matched; the item FTS leg
+  retains its existing (stricter) match semantics and is unaffected.
+- **KNN (semantic/hybrid semantic leg) chunk hit** — all constituents are
+  listed, because the chunk embedding represents the whole chunk's semantic
+  meaning.
+- **Singleton item envelopes** — `matched_constituents` equals `constituents`
+  (one entry).
+
+A fallback applies: if token matching finds no matching constituent text (e.g.
+match occurred in normalized chunk text only), all constituents are included as
+a conservative fallback.
+
 #### Score field convention
 
 Every result envelope carries a `score` field. Its meaning and range differ by
@@ -142,7 +219,7 @@ retrieval mode:
 | `browse` | Always `0` | exactly `0` | Browse is timestamp-ordered; no ranking signal. |
 | `lexical` | BM25 relevance, negated (`−bm25(...)`) | `(-∞, 0]` | Higher (less negative) is more relevant. Value is `0` only at the exact BM25 zero boundary. |
 | `semantic` | Negated cosine distance (`−distance`) | `(-∞, 0]` | Higher (less negative) is more similar. A query that returns `"score": -0.70` is more relevant than one returning `"score": -1.20`. |
-| `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 1]` | Sum of `1 / (60 + rank)` over the legs where the item appears. Higher is better. |
+| `hybrid` | Reciprocal-rank fusion (RRF) score | `(0, 2/61 ≈ 0.033]` | Sum of `1 / (60 + rank)` over the legs where the item appears. Higher is better. Maximum is reached when an item ranks first in both legs simultaneously (`1/61 + 1/61`); in practice most items appear in only one leg, so scores cluster well below the maximum. |
 
 **Why semantic scores are negative:** vec0's KNN distance is lower-is-better.
 `recall` negates it (`score = −distance`) to produce a consistent higher-is-better
@@ -293,7 +370,11 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
 
-Response: the shared `{results, has_more, cursor?}` JSON envelope.
+Response: the shared `{results, has_more, cursor?}` JSON envelope. Each
+element of `results` is an envelope described in
+[Result envelope shape](#result-envelope-shape) — see that section for
+chunk vs. singleton discrimination (`timestamp_range`) and
+`matched_constituents` semantics.
 
 ### `recall_annotate`
 
@@ -351,7 +432,11 @@ exclusive with all fresh-query fields (see
 [Shared pagination contract](#shared-pagination-contract)).
 
 Response: `{results, has_more, cursor?}` — the shared `*core.Page` struct,
-byte-identical to the MCP and CLI `--json` output.
+byte-identical to the MCP and CLI `--json` output. Each element of
+`results` is an envelope described in
+[Result envelope shape](#result-envelope-shape) — see that section for
+chunk vs. singleton discrimination (`timestamp_range`) and
+`matched_constituents` semantics.
 
 ### `POST /v1/annotate`
 
@@ -397,8 +482,10 @@ This section applies identically to all three surfaces.
 ### Pagination unit
 
 One result envelope (a multi-item chunk or a singleton item) counts as one
-result. `k` controls the maximum number of envelopes per page; `max_total`
-controls the total number of envelopes across all pages of a cursor chain.
+result against `k` and `max_total`. A chunk envelope containing three
+constituent items counts as **1**, not 3. `k` controls the maximum number of
+envelopes per page; `max_total` controls the total number of envelopes across
+all pages of a cursor chain.
 
 ### Defaults and limits
 
@@ -477,4 +564,14 @@ auto-applied by the service.
 
 A chunk and any of its constituent items are never both present in the same
 result set. Deduplication is applied before pagination slicing and holds across
-page boundaries for a given cursor chain.
+page boundaries for a given cursor chain. Specifically:
+
+- A chunk envelope returned on page 1 suppresses its constituent items from
+  appearing as singletons on later pages.
+- A singleton item returned on page 1 suppresses the chunk that contains it
+  from appearing on later pages.
+
+The pagination keyset uses the smallest constituent item ID as the stable key
+for chunk envelopes, so cursor continuation correctly positions pages relative
+to chunk results. Cursor semantics are otherwise unchanged from the singleton
+case.

@@ -52,7 +52,13 @@ import (
 // comment below and SR-5.1's fusion-depth clarification). In both
 // cases the legs rank the SAME filtered population, fuseRRF merges
 // their union, and the k cap (single-shot only) applies AFTER fusion.
-func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
+//
+// The returned []float32 is the query embedding vector produced by the
+// semantic leg. The caller (Query) passes it to appendChunkSemanticHits
+// so hybrid mode gets a chunk KNN leg without a second EmbedOne call
+// (SR-9 single-embed invariant). The vector is nil when no embed was
+// issued (trivial-empty filter, empty candidates).
+func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, []float32, error) {
 	// Precondition: hybrid's semantic leg needs an embedder. Surface
 	// the SAME sentinel a bare semantic query would (ErrEmbedderNot-
 	// Configured) so unit tests that omit the option get a legible
@@ -62,11 +68,11 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// lexical leg is never invoked speculatively when we already know
 	// the query cannot complete.
 	if emb == nil {
-		return nil, ErrEmbedderNotConfigured
+		return nil, nil, ErrEmbedderNotConfigured
 	}
 	k, err := validateK(req.K)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Pagination signal: retrievalLimit > 0 iff QueryPage is driving
 	// this call. On the paginated path, QueryPage pins retrievalLimit
@@ -98,7 +104,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// empty result. Return without touching either leg — no embed
 	// round-trip, no FTS query, no vec0 read.
 	if req.Filter.TrivialEmpty() {
-		return envelopes, nil
+		return envelopes, nil, nil
 	}
 
 	// Both legs receive the SAME request. That is how SR-5.2's
@@ -109,9 +115,14 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// already handle their own store call shape (ListItems + KNN for
 	// semantic; FTS5 + Go-side pair rejection for lexical) and
 	// duplicating that would violate SR-1.6.
-	semHits, err := querySemantic(ctx, s, emb, req, retrievalLimit)
+	//
+	// querySemanticWithVec runs the item KNN leg using ONE EmbedOne call
+	// (SR-9 single-embed invariant). We capture the returned vector so
+	// the caller (Query) can pass it to appendChunkSemanticHits for the
+	// hybrid chunk KNN leg — no second EmbedOne is needed.
+	semHits, queryVec, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
 	if err != nil {
-		return nil, fmt.Errorf("core.queryHybrid: semantic leg: %w", err)
+		return nil, nil, fmt.Errorf("core.queryHybrid: semantic leg: %w", err)
 	}
 	// Hybrid's lexical leg uses OR-token semantics (queryLexicalAny)
 	// rather than the AND semantics of pure `--mode lexical`
@@ -125,7 +136,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// t2.o7w.id.ot.
 	lexHits, err := queryLexicalAny(ctx, s, req, retrievalLimit)
 	if err != nil {
-		return nil, fmt.Errorf("core.queryHybrid: lexical leg: %w", err)
+		return nil, nil, fmt.Errorf("core.queryHybrid: lexical leg: %w", err)
 	}
 
 	// Pure fusion — no I/O, no side effects on inputs. Output is
@@ -146,5 +157,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	if !paginated && len(fused) > k {
 		fused = fused[:k]
 	}
-	return fused, nil
+	// Return the query vector so Query can pass it to appendChunkSemanticHits
+	// for the hybrid chunk KNN leg (SR-9 single-embed invariant).
+	return fused, queryVec, nil
 }

@@ -1,0 +1,260 @@
+package core
+
+// Unit-level pins for the b.dog precision fix:
+// lexicalMatchedConstituents and allConstituents (query_chunk.go).
+//
+// # Motivation
+//
+// The b.dog precision regression (exact-token queries graded C instead of A)
+// was caused by chunk envelopes including ALL constituent items in
+// MatchedConstituents, even items whose own text did not contain the query
+// token. The fix restricts MatchedConstituents for FTS chunk hits to only
+// the constituents whose own text contains at least one query token (case-
+// insensitive substring match).
+//
+// These tests pin:
+//   - lexicalMatchedConstituents: FTS precision policy (only token-matching
+//     items get into MatchedConstituents)
+//   - allConstituents: KNN policy (all constituents marked matched)
+//   - Fallback behaviour: when no constituent matches (edge case), the
+//     caller falls back to allConstituents (tested via integration path)
+
+import (
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// buildChunkForMatchedTest builds a coretype.Chunk with the supplied
+// constituent IDs and a ConstituentItemIDs list. It intentionally omits
+// the full Chunk row fields (ID, Source, etc.) because
+// lexicalMatchedConstituents only touches ConstituentItemIDs.
+func buildChunkForMatchedTest(constituentIDs []int64) *coretype.Chunk {
+	return &coretype.Chunk{
+		ConstituentItemIDs: constituentIDs,
+	}
+}
+
+// buildItemsMap is a convenience for tests: turns a list of (id, text)
+// pairs into the map[int64]coretype.Item shape lexicalMatchedConstituents
+// expects.
+func buildItemsMap(pairs []struct {
+	id   int64
+	text string
+}) map[int64]coretype.Item {
+	out := make(map[int64]coretype.Item, len(pairs))
+	for _, p := range pairs {
+		out[p.id] = coretype.Item{ID: p.id, Text: p.text}
+	}
+	return out
+}
+
+// TestLexicalMatchedConstituents_OnlyTokenMatchersIncluded pins the core
+// precision policy: constituents whose text contains at least one query
+// token appear in MatchedConstituents; constituents that contain NONE of
+// the query tokens are excluded.
+func TestLexicalMatchedConstituents_OnlyTokenMatchersIncluded(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{1, 2, 3})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{1, "Error: connect ECONNREFUSED 127.0.0.1:5432"},      // contains both query tokens
+		{2, "rolling back the deploy"},                          // contains neither "econnrefused" nor "127.0.0.1:5432"
+		{3, "ECONNREFUSED is the postgres unreachable signal"},  // contains the first query token
+	})
+	tokens := []string{"econnrefused", "127.0.0.1:5432"}
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+
+	// Items 1 and 3 contain "econnrefused"; item 2 does not.
+	if len(matched) != 2 {
+		t.Fatalf("want 2 matched constituents (items 1+3), got %d: %v", len(matched), matched)
+	}
+	ids := map[int64]struct{}{}
+	for _, c := range matched {
+		ids[c.ItemID] = struct{}{}
+	}
+	if _, ok := ids[1]; !ok {
+		t.Errorf("item 1 (ECONNREFUSED + IP) should be in MatchedConstituents")
+	}
+	if _, ok := ids[2]; ok {
+		t.Errorf("item 2 (rollback text, no query token) should NOT be in MatchedConstituents")
+	}
+	if _, ok := ids[3]; !ok {
+		t.Errorf("item 3 (contains ECONNREFUSED) should be in MatchedConstituents")
+	}
+}
+
+// TestLexicalMatchedConstituents_CaseInsensitive pins the case-insensitive
+// token match: an uppercase token in the item text must match a lowercase
+// query token, and vice versa.
+func TestLexicalMatchedConstituents_CaseInsensitive(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{10, 11})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{10, "TypeScript error TS2345: type mismatch"},   // "ts2345" matches case-insensitively
+		{11, "no error here, all fine"},                  // no match
+	})
+	tokens := []string{"ts2345"} // lowercase query token
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+
+	if len(matched) != 1 {
+		t.Fatalf("want 1 matched constituent (item 10), got %d", len(matched))
+	}
+	if matched[0].ItemID != 10 {
+		t.Errorf("matched constituent = item %d, want item 10", matched[0].ItemID)
+	}
+}
+
+// TestLexicalMatchedConstituents_EmptyWhenNoMatch pins the edge-case
+// where NO constituent contains any query token. The function returns
+// nil (not an error). Callers (appendChunkLexicalHits) fall back to
+// allConstituents in this case — tested here to document the contract,
+// not to test the fallback itself.
+func TestLexicalMatchedConstituents_EmptyWhenNoMatch(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{20, 21})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{20, "standup sync, no issues"},
+		{21, "lgtm, merging"},
+	})
+	tokens := []string{"econnrefused"}
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+	if len(matched) != 0 {
+		t.Errorf("want empty MatchedConstituents when no constituent matches, got %v", matched)
+	}
+}
+
+// TestLexicalMatchedConstituents_AllMatchWhenEveryConstituentContainsToken
+// pins the "all-pass" case: every constituent text matches the token.
+// This is the typical case for chunk envelopes formed from a homogeneous
+// thread (e.g. the TS2345 thread where every item discusses TS2345).
+func TestLexicalMatchedConstituents_AllMatchWhenAllContainToken(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{30, 31, 32})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{30, "error TS2345 on line 1"},
+		{31, "TS2345 means type mismatch"},
+		{32, "fixed the TS2345 by narrowing the type"},
+	})
+	tokens := []string{"ts2345"}
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+	if len(matched) != 3 {
+		t.Errorf("want 3 matched (all contain ts2345), got %d", len(matched))
+	}
+}
+
+// TestLexicalMatchedConstituents_MissingItemSkipped pins that a
+// constituent ID absent from the items map is silently skipped (defense
+// against store invariant violations).
+func TestLexicalMatchedConstituents_MissingItemSkipped(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{40, 41, 999 /* not in items map */})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{40, "ECONNREFUSED error in logs"},
+		{41, "unrelated text"},
+	})
+	tokens := []string{"econnrefused"}
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+	// Item 40 matches; item 41 does not; item 999 is absent (skipped).
+	if len(matched) != 1 {
+		t.Fatalf("want 1 matched (item 40), got %d: %v", len(matched), matched)
+	}
+	if matched[0].ItemID != 40 {
+		t.Errorf("want item 40, got item %d", matched[0].ItemID)
+	}
+}
+
+// TestAllConstituents_IncludesEveryConstituentInOrder pins the KNN
+// policy: allConstituents returns ALL constituent items in
+// ConstituentItemIDs order, regardless of query tokens.
+func TestAllConstituents_IncludesEveryConstituentInOrder(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{50, 51, 52})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{50, "item 50 text"},
+		{51, "item 51 text"},
+		{52, "item 52 text"},
+	})
+
+	all := allConstituents(ch, items)
+	if len(all) != 3 {
+		t.Fatalf("allConstituents: want 3, got %d", len(all))
+	}
+	// Order must match ConstituentItemIDs order.
+	for i, id := range []int64{50, 51, 52} {
+		if all[i].ItemID != id {
+			t.Errorf("allConstituents[%d] = item %d, want %d", i, all[i].ItemID, id)
+		}
+	}
+}
+
+// TestAllConstituents_MissingItemSkipped mirrors the
+// lexicalMatchedConstituents missing-item test for KNN.
+func TestAllConstituents_MissingItemSkipped(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{60, 61, 999})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{60, "present"},
+		{61, "also present"},
+		// 999 absent
+	})
+
+	all := allConstituents(ch, items)
+	if len(all) != 2 {
+		t.Fatalf("allConstituents: want 2 (999 absent), got %d", len(all))
+	}
+}
+
+// TestLexicalMatchedConstituents_MultiTokenAnyMatch pins the OR semantics:
+// an item is included if it contains AT LEAST ONE of the query tokens
+// (not all of them). This matches the "find constituents relevant to the
+// query" intent.
+func TestLexicalMatchedConstituents_MultiTokenAnyMatch(t *testing.T) {
+	ch := buildChunkForMatchedTest([]int64{70, 71, 72})
+	items := buildItemsMap([]struct {
+		id   int64
+		text string
+	}{
+		{70, "ECONNREFUSED on port 5432"},  // contains token 1 only
+		{71, "configmap had wrong value"},  // contains token 2 only (simulated)
+		{72, "no relevant content"},        // neither token
+	})
+	// Two query tokens; each item matches a different one.
+	tokens := []string{"econnrefused", "configmap"}
+
+	matched := lexicalMatchedConstituents(ch, items, tokens)
+	if len(matched) != 2 {
+		t.Fatalf("want 2 matched (items 70+71, each matching one token), got %d: %v", len(matched), matched)
+	}
+	ids := map[int64]struct{}{}
+	for _, c := range matched {
+		ids[c.ItemID] = struct{}{}
+	}
+	if _, ok := ids[70]; !ok {
+		t.Errorf("item 70 (contains econnrefused) should be matched")
+	}
+	if _, ok := ids[71]; !ok {
+		t.Errorf("item 71 (contains configmap) should be matched")
+	}
+	if _, ok := ids[72]; ok {
+		t.Errorf("item 72 (no token) should NOT be matched")
+	}
+}

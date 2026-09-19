@@ -61,7 +61,11 @@ loudly with the fix printed.
 1. Ingests `corpus.jsonl` into a fresh temp state dir through the
    production Slack mapping (`internal/ingest/slack.MapNewMessage` —
    DMs and skip-list subtypes are refused exactly as in production),
-   then drains the embed queue with the fake embedder.
+   then drains the embed queue and the chunk queue with the fake
+   embedder (via `BuildState` in `harness/state.go`). Draining the
+   chunk queue is a permanent part of corpus loading — every eval run
+   has both item embeddings and chunk rows (FTS + vector) populated,
+   so chunk retrieval works offline.
 2. Builds `cmd/recall` once.
 3. For each query: the **LLM planner** turns the question into a plan
    (`mode`, `text`, `channel`, `author`, `after`/`before`, `k`); the
@@ -118,13 +122,42 @@ items). `reasoning` shows hit/miss/extra counts or the missing terms.
 3. `go test ./test/eval/...` — the label/corpus consistency tests
    catch stale ids, unreachable terms, and category-coverage gaps.
 
+## Score-probe tool (real-embedder validation)
+
+    go run ./test/eval/cmd/score-probe [-root test/eval] [-state-dir DIR]
+
+Validates chunk-vs-item score distributions against the **real TEI embedder**
+(`Qwen3-Embedding-0.6B` at `http://127.0.0.1:8080` by default). Requires a
+live TEI sidecar.
+
+The probe runs four mandatory queries that cover lexical, hybrid, and semantic
+retrieval legs:
+
+| Query id | Mode | Purpose |
+|----------|------|---------|
+| `econnrefused` | lexical | Exact-token precision (expected 1 result, near_threshold=2) |
+| `ts2345-error` | lexical | Exact-token precision (expected 3 results, near_threshold=2) |
+| `deploy-failure` | hybrid | Semantic+lexical fusion, content-check grading |
+| `crate-training` | semantic | Semantic leg validation against real embedder |
+
+For each query it reports: total envelopes returned, per-result score and kind
+(singleton vs chunk), score range, and for item_set queries a grade verdict via
+both `matched_constituents` and all `constituents`. The probe drains both the
+embed queue and the chunk queue with TEI before querying, so scores reflect
+the real embedder's representations.
+
+Use this tool when tuning score-normalization constants or after changing the
+TEI model to verify that the precision gates (econnrefused=A, ts2345=B) hold
+against the real-embedder signal.
+
 ## Tests
 
     go vet ./test/eval/...
     go test -race ./test/eval/...
 
 `harness/e2e_test.go` runs the full pipeline (real corpus, real CLI)
-with a stub planner and hand-picked plans (must grade straight A), and
-asserts DM decoys ("pork chops" in the DM) never surface. The
-Anthropic backend is tested against an httptest stand-in; live-LLM
-runs are intentionally not part of `go test`.
+with a stub planner and hand-picked plans, and asserts DM decoys ("pork chops"
+in the DM) never surface. Per-query expected grades are pinned (deploy-failure
+= A, econnrefused = A, ts2345 = B) with chunks enabled. The Anthropic backend
+is tested against an httptest stand-in; live-LLM runs are intentionally not
+part of `go test`.

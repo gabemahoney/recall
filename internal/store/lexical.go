@@ -201,6 +201,84 @@ func (s *Store) lexicalSearchImpl(ctx context.Context, text string, f ListFilter
 	return hits, nil
 }
 
+// ChunkLexicalHit is one ranked FTS5 result from the chunk-kind rows:
+// the chunk's internal ID and its BM25 score (higher-is-better).
+// Callers hydrate the full chunk row separately via ChunksByIDs.
+type ChunkLexicalHit struct {
+	ChunkID int64
+	Score   float64
+}
+
+// LexicalSearchChunks runs an FTS5/BM25 query against the chunk-kind
+// rows of search_fts (kind='chunk'), joined to the chunks table for
+// first-class filter application in SQL. Returns (chunk_id, score)
+// pairs in score-DESC order, capped at limit (0 = no cap).
+//
+// First-class filter dimensions (source, scope, after, before) are
+// pushed into the SQL WHERE clause via a JOIN to the chunks table —
+// the same push-down discipline as lexicalSearchImpl for items. The
+// anyToken flag follows buildFTSMatchExprWith: false = AND (exact-
+// token contract), true = OR (hybrid's chunk leg).
+func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilter, limit int, anyToken bool) ([]ChunkLexicalHit, error) {
+	matchExpr, ok := buildFTSMatchExprWith(text, anyToken)
+	if !ok {
+		return []ChunkLexicalHit{}, nil
+	}
+
+	conds := []string{"search_fts.kind = 'chunk'", "search_fts MATCH ?"}
+	args := []any{matchExpr}
+	if f.Source != "" {
+		conds = append(conds, "c.source = ?")
+		args = append(args, f.Source)
+	}
+	if f.Scope != "" {
+		conds = append(conds, "c.scope = ?")
+		args = append(args, f.Scope)
+	}
+	// Time-range filter: a chunk overlaps the requested [after, before]
+	// window when its span [ts_start, ts_end] satisfies
+	// ts_end >= after AND ts_start <= before. This is the correct full
+	// overlap test — a chunk is included if any part of its temporal
+	// span falls within the requested window.
+	if !f.After.IsZero() {
+		conds = append(conds, "c.ts_end >= ?")
+		args = append(args, f.After.Unix())
+	}
+	if !f.Before.IsZero() {
+		conds = append(conds, "c.ts_start <= ?")
+		args = append(args, f.Before.Unix())
+	}
+
+	q := `SELECT search_fts.ref_id, -bm25(search_fts) AS score
+	      FROM search_fts
+	      JOIN chunks c ON c.id = search_fts.ref_id
+	      WHERE ` + strings.Join(conds, " AND ") + `
+	      ORDER BY score DESC, search_fts.ref_id DESC`
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store.LexicalSearchChunks: query: %w", err)
+	}
+	defer rows.Close()
+
+	hits := make([]ChunkLexicalHit, 0)
+	for rows.Next() {
+		var h ChunkLexicalHit
+		if err := rows.Scan(&h.ChunkID, &h.Score); err != nil {
+			return nil, fmt.Errorf("store.LexicalSearchChunks: scan: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.LexicalSearchChunks: rows: %w", err)
+	}
+	return hits, nil
+}
+
 // buildFTSMatchExpr turns caller text into an FTS5 MATCH expression
 // that (a) can never inject operators or cause syntax errors and (b)
 // requires every term to appear (implicit AND, the FTS5 default when

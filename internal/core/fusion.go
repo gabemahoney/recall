@@ -101,7 +101,11 @@ func fuseRRF(a, b []coretype.Envelope) []coretype.Envelope {
 				// output can't crash fusion.
 				continue
 			}
-			id := e.Constituents[0].ItemID
+			// Key on smallestConstituentID so chunk envelopes (multi-
+			// constituent) participate under a stable, unique key regardless
+			// of constituent list order. Singleton envelopes have exactly
+			// one constituent so smallestConstituentID == Constituents[0].ItemID.
+			id := smallestConstituentID(e)
 			if cur, ok := accs[id]; ok {
 				cur.score += contrib
 				continue
@@ -120,15 +124,15 @@ func fuseRRF(a, b []coretype.Envelope) []coretype.Envelope {
 		out = append(out, env)
 	}
 
-	// Deterministic order: fused score desc, then ItemID asc as the
-	// exact-tie breaker. The ItemID tiebreak reads off Constituents[0]
-	// — legs always populate it (see the len==0 guard above) so the
-	// closure never panics on empty envelopes.
+	// Deterministic order: fused score desc, then smallest-constituent-ID
+	// asc as the exact-tie breaker. Using smallestConstituentID keeps the
+	// tiebreak stable for chunk envelopes (multi-constituent) and matches
+	// the resortRankedEnvelopes hybrid tiebreak (ascending per E4 pin).
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}
-		return out[i].Constituents[0].ItemID < out[j].Constituents[0].ItemID
+		return smallestConstituentID(out[i]) < smallestConstituentID(out[j])
 	})
 	return out
 }

@@ -120,3 +120,72 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
 	}
 	return chunkForItem, items, nil
 }
+
+// ReadDirectChunkSnapshot performs the ChunksByIDs + ItemsByIDs read
+// pair the direct chunk retrieval legs (appendChunkLexicalHits,
+// appendChunkSemanticHits) need, both queries executed inside a single
+// WAL read snapshot. Mirrors the SR-2.3 guarantee provided by
+// ReadChunkifySnapshot for the item→chunk fold path.
+//
+// Returns:
+//
+//   - chunks: same shape as ChunksByIDs — keyed by chunk ID. Missing
+//     IDs are absent from the map (never nil values).
+//   - items: canonical items for every constituent of every chunk in
+//     chunks. A chunk row referencing an item absent from the same
+//     snapshot signals a store invariant violation — the snapshot
+//     promise guarantees that if a chunk row references an item ID, the
+//     item row observed in the same snapshot MUST be present.
+//
+// chunkIDs is the full set of FTS or KNN hit chunk IDs (before
+// duplicate filtering). Duplicates are tolerated; an empty slice
+// returns two empty maps and does not touch the store.
+//
+// The caller (core.appendChunkLexicalHits / appendChunkSemanticHits) is
+// responsible for the dedup and envelope assembly logic — this method
+// only owns the "two reads, one snapshot" primitive.
+func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64) (
+	map[int64]*coretype.Chunk,
+	map[int64]coretype.Item,
+	error,
+) {
+	if len(chunkIDs) == 0 {
+		return map[int64]*coretype.Chunk{}, map[int64]coretype.Item{}, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: begin read tx: %w", err)
+	}
+	// Read-only tx: Rollback is the correct terminator regardless of
+	// outcome — nothing is written, and the ncruces driver's
+	// query_only=on discipline forbids writes anyway.
+	defer func() { _ = tx.Rollback() }()
+
+	chunks, err := chunksByIDsOn(ctx, tx, chunkIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
+	}
+	if len(chunks) == 0 {
+		return chunks, map[int64]coretype.Item{}, nil
+	}
+
+	// Collect the union of constituent IDs across every returned chunk.
+	seenItem := map[int64]struct{}{}
+	hydrateIDs := make([]int64, 0)
+	for _, ch := range chunks {
+		for _, cid := range ch.ConstituentItemIDs {
+			if _, ok := seenItem[cid]; ok {
+				continue
+			}
+			seenItem[cid] = struct{}{}
+			hydrateIDs = append(hydrateIDs, cid)
+		}
+	}
+
+	items, err := itemsByIDsOn(ctx, tx, hydrateIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
+	}
+	return chunks, items, nil
+}

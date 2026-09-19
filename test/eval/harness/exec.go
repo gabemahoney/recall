@@ -33,6 +33,15 @@ type Envelope struct {
 		ItemID    int64  `json:"item_id"`
 		SourceRef string `json:"source_ref"`
 	} `json:"constituents"`
+	// MatchedConstituents is the precision-filtered subset of Constituents
+	// populated by the chunk retrieval path (b.dog). For FTS chunk hits it
+	// contains only the constituents whose own text matched the query tokens;
+	// for KNN chunk hits it contains all constituents. Empty for singleton
+	// (item) envelopes in the legacy path — callers fall back to Constituents.
+	MatchedConstituents []struct {
+		ItemID    int64  `json:"item_id"`
+		SourceRef string `json:"source_ref"`
+	} `json:"matched_constituents"`
 }
 
 // page mirrors the CLI's SR-5.4 JSON page shape.

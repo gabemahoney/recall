@@ -177,10 +177,23 @@ offline without a GPU. It is not intended for production deployments.
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class  
 **Port:** `8081` (default; `recall` defaults to `http://127.0.0.1:8081`)
 
-The chunker is a background pipeline worker. It is not on the query path and
-is never called during retrieval. If the sidecar is unavailable, the query path
-stays operational; the ingest path reports `not_operational` with reason
-`chunking backend unavailable`.
+The chunker is a background pipeline worker that produces chunk rows (FTS and
+vector) from ingested items. Those chunk rows are used by the query path for
+direct chunk retrieval (FTS and KNN on chunk text/embeddings) across all three
+surfaces (CLI, MCP, REST). The sidecar itself is never called during retrieval
+— it is called at ingest time to build the chunk rows that retrieval then reads.
+
+If the sidecar is unavailable, the query path stays operational (chunk rows
+already in the store continue to be searched); the ingest path reports
+`not_operational` with reason `chunking backend unavailable` because new items
+cannot be chunked until the sidecar recovers.
+
+**Backfill guarantee.** Chunk rows are guaranteed present for all eligible
+historical data because the ChunkWorker processes all `pending_chunk` rows
+regardless of when items were originally ingested. Any item ingested before the
+chunker started (or while the chunker was lagged) accumulates a `pending_chunk`
+row that is processed on the next ChunkWorker drain cycle — no separate backfill
+path or operator action is required.
 
 Example launch:
 
