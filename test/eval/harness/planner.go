@@ -25,8 +25,10 @@ import (
 )
 
 // Plan is the planner's structured output — a direct projection of
-// the recall query CLI flag surface. Channel and Author are workspace
-// NAMES (the executor resolves them to Slack IDs via the manifest).
+// the recall query CLI flag surface. Channel and Author may hold
+// either roster IDs (passed through verbatim by the executor) or
+// workspace names/keys (resolved to IDs via the manifest by the
+// executor seam).
 type Plan struct {
 	Mode      string `json:"mode"`
 	Text      string `json:"text"`
