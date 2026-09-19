@@ -3,14 +3,53 @@
 `recall` is a local semantic-search service. `recall serve` runs the resident
 process that hosts the REST and MCP surfaces and drives the ingest workers.
 
-## Docs
+## Install and run
 
-| Document | Contents |
-|----------|----------|
-| [docs/operator/setup.md](docs/operator/setup.md) | Supported ingest surfaces; state directory, `model_config.yaml`, TEI and llama-server sidecars, Slack app provisioning (Socket Mode tokens, `slack-app-manifest.yml`), slackdump auth, channel disallow list, starting `recall serve`, release validation |
-| [docs/reference/surfaces.md](docs/reference/surfaces.md) | All CLI commands, MCP tools, and REST endpoints; cursor contract; `max_total` cap; recency bias; filter grammar; shared pagination contract |
-| [docs/operator/upgrade-and-availability.md](docs/operator/upgrade-and-availability.md) | Model-upgrade runbook (edit `model_config.yaml`, restart, resume-after-interrupt); availability-state semantics; SR-8 failure matrix |
-| [docs/architecture/ingester.md](docs/architecture/ingester.md) | Ingester interface contract; Slack Socket Mode tail; gap-repair algorithm; health signals |
+Build the binary (requires Go):
+
+```
+go build -o recall ./cmd/recall
+```
+
+Start the two model sidecars. `recall` never launches or manages them — they
+must be running on loopback before `recall serve` starts:
+
+```
+# Embedding model on :8080
+text-embeddings-router --model-id Qwen3-Embedding-0.6B --port 8080
+
+# Chunking model on :8081
+llama-server --model Qwen2.5-7B-Instruct-Q5_K_M.gguf --port 8081 --host 127.0.0.1
+```
+
+Tell `recall` which embedding model to expect. State lives in
+`~/.local/share/recall` by default (override with `--state-dir` or
+`RECALL_STATE_DIR`):
+
+```
+mkdir -p ~/.local/share/recall
+echo 'embedding_model: Qwen3-Embedding-0.6B' > ~/.local/share/recall/model_config.yaml
+```
+
+Start the service:
+
+```
+./recall serve
+```
+
+The REST surface comes up on `127.0.0.1:7317` (loopback only), alongside the
+MCP surface. Stop it with Ctrl-C; shutdown is graceful. Check health and
+query at any time:
+
+```
+./recall status
+./recall query "what are we working on right now?"
+```
+
+Slack is the ingest surface: a Socket Mode tail streams messages in real time
+while `recall serve` runs, with a one-shot backfill on first start. Both
+require Slack credentials to be provisioned before there is anything to
+search.
 
 ## Release validation
 
@@ -23,13 +62,6 @@ make release-validate
 Probes TEI and llama-server (fails fast within ~10 s if either is
 unreachable), builds the `recall` binary, then runs the release-tagged
 acceptance suite. Exit code zero means every release-tagged test passed.
-See [docs/operator/setup.md §10](docs/operator/setup.md#10-release-validation)
-for endpoint-override flags and observed runtimes.
-
-## Slack Socket Mode tail
-
-For full provisioning steps, see
-[docs/operator/setup.md §6 — Slack app provisioning](docs/operator/setup.md#6-slack-app-provisioning).
 
 ## Suggested recency half-lives
 

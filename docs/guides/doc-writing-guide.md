@@ -7,7 +7,7 @@ doc-writing agents and by /doc-review as review criteria.
 
 | Audience | Location | Contents |
 |----------|----------|----------|
-| Users/operators, first contact | `README.md` | What recall is, how to run it, docs map, release validation entry point |
+| Users/operators, first contact | `README.md` | What recall is, how to run it, release validation entry point |
 | Operators | `docs/operator/` | Setup, upgrade, runbooks |
 | Callers of the surfaces | `docs/reference/` | CLI/MCP/REST reference, contracts (pagination, filters) |
 | Engineers | `docs/architecture/` | Design, guidelines, invariants |
@@ -35,8 +35,12 @@ file only when no existing doc's scope fits.
   updated, cover all surfaces it exists on (CLI flag, MCP parameter, REST
   field) with consistent naming; deliberate surface exceptions are
   documented with rationale in docs/reference/surfaces.md.
-- **Keep the README's docs table current.** Adding or renaming a doc
-  updates the table in README.md and, if it is one of the pointer targets,
-  the Documentation Locations section in CLAUDE.md.
+- **The README does not link to extended docs.** No docs index, no
+  "see docs/... for more" pointers — readers find extended docs on their
+  own, and agents find them via the Documentation Locations section in
+  CLAUDE.md. Keep the README to what the tool is, how to run it, and
+  current-state operational quick reference. Adding or renaming a doc that
+  is a Documentation Locations pointer target updates CLAUDE.md, not the
+  README.
 - **Link, don't duplicate.** State a fact in one canonical place and link
   to it; duplicated prose drifts.
