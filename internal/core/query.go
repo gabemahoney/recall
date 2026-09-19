@@ -145,6 +145,16 @@ type queryConfig struct {
 	// core/status.go for the wiring rationale and the QueryRefusalError
 	// shape every mode returns identically when the gate trips.
 	availability AvailabilityChecker
+	// browseTotalSink, when non-nil, requests the browse dispatch to
+	// compute the b.b81 total_matching count from the SAME fetch that
+	// builds the page and write it here (pairs path only — see
+	// browseQueryWithTotal). The pagination orchestrator (QueryPage) sets
+	// this so a pairs-bearing browse page fetches at most ONCE. On the
+	// no-pairs path the LIMIT-k page fetch cannot see the full
+	// population, so the sink is left unwritten and QueryPage falls back
+	// to the indexed COUNT(*) (browseNoPairsTotal). Single-shot callers
+	// never set it, so their browse behavior is byte-identical.
+	browseTotalSink *(*int64)
 }
 
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
@@ -179,6 +189,16 @@ func withRecencyDecay(halfLifeDays float64, referenceTime time.Time) QueryOption
 		c.halfLifeDays = halfLifeDays
 		c.referenceTime = referenceTime
 	}
+}
+
+// withBrowseTotalSink is the package-internal seam QueryPage uses to
+// collect the browse total_matching (b.b81) from the same fetch that
+// builds the page (pairs path). sink receives a non-nil *int64 when the
+// browse dispatch counted the total inline; it is left untouched on the
+// no-pairs path (where QueryPage uses the indexed COUNT(*) instead) and
+// for non-browse modes. Only QueryPage sets this.
+func withBrowseTotalSink(sink *(*int64)) QueryOption {
+	return func(c *queryConfig) { c.browseTotalSink = sink }
 }
 
 // Query executes a request against the given open store and returns up
@@ -228,7 +248,18 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// treated as an error, matching the no-text-with-mode symmetry.
 		// Browse never runs through the decay stage (SR-5.3 "no text"
 		// guard falls out of the dispatch shape — no score to re-weight).
-		return browseQuery(ctx, s, req, cfg.retrievalLimit)
+		// When the pagination orchestrator armed browseTotalSink, compute
+		// the b.b81 total_matching from the SAME fetch (pairs path) so a
+		// pairs-bearing browse page fetches at most once.
+		wantTotal := cfg.browseTotalSink != nil
+		envs, total, berr := browseQueryWithTotal(ctx, s, req, cfg.retrievalLimit, wantTotal)
+		if berr != nil {
+			return nil, berr
+		}
+		if wantTotal && total != nil {
+			*cfg.browseTotalSink = total
+		}
+		return envs, nil
 	case coretype.RetrievalModeLexical:
 		envs, derr = queryLexicalImpl(ctx, s, req, false, cfg.retrievalLimit)
 	case coretype.RetrievalModeSemantic:
@@ -362,9 +393,33 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 // "has-more" probe; single-shot callers pass 0 so behavior is
 // byte-identical to E1.
 func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
+	envelopes, _, err := browseQueryWithTotal(ctx, s, req, retrievalLimit, false)
+	return envelopes, err
+}
+
+// browseQueryWithTotal is the shared browse fetch, serving both the
+// single-shot page (browseQuery) and the paginated page-plus-total
+// (QueryPage). It returns the capped envelope page and, when withTotal is
+// set, the browse total_matching count (b.b81) — the number of items the
+// filter matches, independent of k.
+//
+// The pairs path fetches AT MOST ONCE per browse page (b.b81 review):
+// when pair predicates are present, browse already reads ALL first-class
+// matches (no SQL LIMIT) and evaluates matchesItem in Go. That single
+// in-memory row set yields BOTH the capped page (first k matches) AND the
+// total (every match) — so no second heavy fetch is issued for the total.
+// The no-pairs total is a cheap indexed COUNT(*) served separately by
+// browseNoPairsTotal (the LIMIT-k page fetch cannot see past k), so this
+// function only computes the total inline on the pairs path; withTotal on
+// the no-pairs path returns a nil total pointer so the caller falls back
+// to CountItems.
+//
+// SR-1.6: matchesItem remains the ONLY pair evaluator on both the page
+// and the total — no SQL translation of pair predicates is introduced.
+func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int, withTotal bool) ([]coretype.Envelope, *int64, error) {
 	k, err := validateK(req.K)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if retrievalLimit > 0 {
 		k = retrievalLimit
@@ -374,9 +429,14 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrieva
 
 	// Trivial-empty short-circuit: an After>Before filter is valid but
 	// carries no items by construction. Skip the query entirely so we
-	// don't burn a round-trip on a result we already know is empty.
+	// don't burn a round-trip on a result we already know is empty. The
+	// total is 0 without touching the store.
 	if req.Filter.TrivialEmpty() {
-		return envelopes, nil
+		if withTotal {
+			var zero int64
+			return envelopes, &zero, nil
+		}
+		return envelopes, nil, nil
 	}
 
 	// Push first-class dimensions to the store; annotations are
@@ -384,33 +444,82 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrieva
 	// predicates we can't push a LIMIT to SQL yet (the pairs are
 	// evaluated in Go and might reject rows), so we read all matches
 	// and cap after filtering.
-	lf := store.ListFilter{
-		Source:          req.Filter.source,
-		Scope:           req.Filter.scope,
-		After:           req.Filter.after,
-		Before:          req.Filter.before,
-		Author:          req.Filter.author,
-		WithAnnotations: req.Filter.HasPairs(),
-	}
-	if !req.Filter.HasPairs() {
+	hasPairs := req.Filter.HasPairs()
+	lf := browseListFilter(req.Filter)
+	if !hasPairs {
 		lf.Limit = k
 	}
 
 	items, err := s.ListItems(ctx, lf)
 	if err != nil {
-		return nil, fmt.Errorf("core.Query: list items: %w", err)
+		return nil, nil, fmt.Errorf("core.Query: list items: %w", err)
 	}
 
+	// On the pairs path the fetch above is unbounded, so we count every
+	// match while building the page — deriving the total from the SAME
+	// in-memory rows (no second store round-trip). On the no-pairs path
+	// the fetch is LIMIT-k, so it cannot see the full population; total
+	// stays nil and the caller uses the indexed COUNT(*) instead.
+	countTotal := withTotal && hasPairs
+	var total int64
 	for _, it := range items {
 		if !req.Filter.matchesItem(it) {
 			continue
 		}
-		envelopes = append(envelopes, browseEnvelope(it))
-		if len(envelopes) >= k {
+		if len(envelopes) < k {
+			envelopes = append(envelopes, browseEnvelope(it))
+		} else if !countTotal {
+			// Page full and no total to accumulate — stop early
+			// (byte-identical to the pre-b.b81 cap-at-k behavior).
 			break
 		}
+		total++
 	}
-	return envelopes, nil
+	if countTotal {
+		return envelopes, &total, nil
+	}
+	return envelopes, nil, nil
+}
+
+// browseListFilter maps a core Filter to the store.ListFilter carrying
+// the first-class (SQL-pushable) predicates for browse. WithAnnotations
+// is armed only when pair predicates need the annotations table for the
+// Go-side matchesItem evaluation. Limit is left unset here — callers that
+// want a page LIMIT (browseQuery) or an unbounded scan
+// (browseQueryWithTotal's pairs path / browseNoPairsTotal's COUNT(*))
+// set it themselves. Extracted so the browse page fetch and the browse
+// total-count share ONE WHERE-clause construction (no drift between the
+// counted population and the listed population).
+func browseListFilter(f Filter) store.ListFilter {
+	return store.ListFilter{
+		Source:          f.source,
+		Scope:           f.scope,
+		After:           f.after,
+		Before:          f.before,
+		Author:          f.author,
+		WithAnnotations: f.HasPairs(),
+	}
+}
+
+// browseNoPairsTotal computes the browse total_matching magnitude (b.b81)
+// for a filter WITHOUT pair predicates: an indexed SELECT COUNT(*)
+// (CountItems) served straight from the items_by_scope_time /
+// items_by_time indexes — no rows materialized. This is the ONLY total
+// path that touches the store separately from the page fetch; the pairs
+// path derives its total inline from the single browseQueryWithTotal
+// fetch (no second heavy round-trip), so it never reaches here.
+//
+// A TrivialEmpty filter (After>Before) carries no items by construction,
+// so the total is 0 without touching the store.
+func browseNoPairsTotal(ctx context.Context, s *store.Store, f Filter) (int64, error) {
+	if f.TrivialEmpty() {
+		return 0, nil
+	}
+	n, err := s.CountItems(ctx, browseListFilter(f))
+	if err != nil {
+		return 0, fmt.Errorf("core.Query: count items: %w", err)
+	}
+	return n, nil
 }
 
 // QueryStateDir opens the store for stateDir, runs Query, and closes.
