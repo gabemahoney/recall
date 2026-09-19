@@ -8,7 +8,9 @@ package acceptance
 //
 // The helpers layer on top of serve_lifecycle_test.go's binary harness
 // (requireRecallBin / startServe / prepareStateDir / pickFreePort /
-// waitForReadiness / mcp.SocketPath). What they add:
+// waitForReadiness). startServe now allocates the MCP port internally
+// and hands back its loopback base URL; waitForReadiness probes that
+// URL at the HTTP level, which the SDK handler answers. What they add:
 //
 //   - startRESTServe: launch `recall serve` against a testkit-seeded
 //     state dir, wait for both surfaces to be reachable, hand back a
@@ -43,7 +45,6 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -52,12 +53,12 @@ import (
 // needs. Fields are exported so a failing test can, e.g., dump the
 // subprocess's captured output from within an assertion helper.
 type restTest struct {
-	StateDir   string
-	SocketPath string
-	BaseURL    string
-	Client     *http.Client
-	Cmd        *exec.Cmd
-	Output     *safeBuffer
+	StateDir string
+	MCPURL   string
+	BaseURL  string
+	Client   *http.Client
+	Cmd      *exec.Cmd
+	Output   *safeBuffer
 }
 
 // restRequestTimeout bounds a single REST round-trip. Generous enough
@@ -84,25 +85,25 @@ func startRESTServe(t *testing.T, opts ...testkit.Options) *restTest {
 	stateDir := h.StateDir
 
 	restPort := pickFreePort(t)
-	socketPath := mcp.SocketPath(stateDir)
 
 	// Detached ctx: shutdown is driven by t.Cleanup via SIGTERM so an
-	// in-flight request cannot race a parent-ctx cancel.
-	cmd, buf := startServe(t, context.Background(), stateDir, restPort)
+	// in-flight request cannot race a parent-ctx cancel. startServe
+	// picks the MCP port itself and returns its loopback base URL.
+	cmd, buf, _, mcpURL := startServe(t, context.Background(), stateDir, restPort)
 
-	if err := waitForReadiness(restPort, socketPath, serveReadinessTimeout); err != nil {
+	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
 	}
 
 	rt := &restTest{
-		StateDir:   stateDir,
-		SocketPath: socketPath,
-		BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", restPort),
-		Client:     &http.Client{Timeout: restRequestTimeout},
-		Cmd:        cmd,
-		Output:     buf,
+		StateDir: stateDir,
+		MCPURL:   mcpURL,
+		BaseURL:  fmt.Sprintf("http://127.0.0.1:%d", restPort),
+		Client:   &http.Client{Timeout: restRequestTimeout},
+		Cmd:      cmd,
+		Output:   buf,
 	}
 	t.Cleanup(func() { rt.teardown(t) })
 	return rt

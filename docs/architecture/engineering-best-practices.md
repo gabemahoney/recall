@@ -9,11 +9,11 @@ docs against this document.
 
 ## Surface parity
 
-**Rule:** CLI, MCP (stdio transport), and MCP (HTTP transport) are
-first-class, co-equal surfaces for this service. Every capability the service
-exposes must present the identical method/tool signature across all of them —
-no surface-specific shortcuts, no extra fields on one surface, no divergent
-semantics.
+**Rule:** CLI, MCP, and REST are three first-class, co-equal logical surfaces
+for this service; the MCP surface is served over two transports (stdio and
+HTTP). Every capability the service exposes must present the identical
+method/tool signature across all surfaces — no surface-specific shortcuts, no
+extra fields on one surface, no divergent semantics.
 
 Concretely:
 
@@ -27,14 +27,13 @@ Concretely:
   for destructive-operation safety) must be documented with rationale in
   [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
 
-This generalizes the existing SR-7.1 principle already documented in
+This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI, MCP, and REST
-currently share one core implementation — query, annotate, and status execute
-through one core package, and the bindings only parse args and render
-results. Same principle, extended to cover the stdio and HTTP MCP transports
-once bee `b.ext` (MCP server: support stdio and HTTP transports) lands. The
-transports added by `b.ext` are not secondary access paths; they carry the
-exact same tool signatures as the existing Unix-socket MCP surface.
+share one core implementation — query, annotate, and status execute through
+one core package, and the bindings only parse args and render results. The
+MCP surface's stdio and HTTP transports are not secondary access paths; both
+expose the shared core tool set (`recall_query`, `recall_annotate`,
+`recall_status`) through that same core package.
 
 ---
 

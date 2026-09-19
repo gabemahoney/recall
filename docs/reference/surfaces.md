@@ -20,7 +20,7 @@ directory.
 ### `recall serve`
 
 ```
-recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
+recall serve [--state-dir <path>] [--rest-port <port>] [--mcp-port <port>] [--log-level <level>]
 ```
 
 Starts the resident process: MCP surface, REST surface, Slack ingest tail, and
@@ -30,10 +30,69 @@ background chunk/embed workers.
 |------|---------|-------|
 | `--state-dir` | See operator setup guide | Overrides `RECALL_STATE_DIR` |
 | `--rest-port` | `7317` | TCP port for the REST surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
+| `--mcp-port` | `7318` | TCP port for the MCP Streamable HTTP surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
 
-`recall serve` is the only subcommand that starts a resident process. All other
-subcommands are one-shot.
+`recall serve` is the only subcommand that starts the resident service. Every
+other subcommand is one-shot, except `recall mcp-stdio`, which is a long-lived
+bridge attached to a running `recall serve` (it starts no resident service of
+its own).
+
+---
+
+### `recall mcp-stdio`
+
+```
+recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
+```
+
+Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
+attaches to the resident process at `127.0.0.1:<--mcp-port>` and re-serves that
+MCP session over its own stdin/stdout, so a standard stdio MCP client drives the
+same three tools against live resident state. The tool set is mirrored verbatim
+from the resident process at attach time; the bridge carries no tool logic of
+its own.
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--mcp-port` | `7318` | Loopback TCP port of the running `recall serve` MCP Streamable HTTP surface to attach to. Must equal the port that `recall serve` was given explicitly. |
+| `--state-dir` | See operator setup guide | Global flag (or `RECALL_STATE_DIR`). Selects the shared state directory the resident process serves; the bridge does not open the state directory itself. |
+
+**Fixed matching-port requirement.** `--mcp-port` must equal the explicit
+`--mcp-port` the running `recall serve` was started with. There is no ephemeral
+port support and no port file: an ephemeral serve port cannot be discovered, so
+both commands must be given the same explicit port.
+
+**Failure behaviors:**
+
+- **Resident process not running.** The bridge dials loopback before serving
+  anything on stdout. If no resident process answers at `127.0.0.1:<--mcp-port>`,
+  it prints a clear actionable error to stderr naming that dial target, exits
+  non-zero, and writes nothing MCP-shaped to stdout. Connection establishment is
+  bounded (a squatter that accepts TCP but never answers HTTP is cut off after a
+  10s connect deadline).
+- **Mid-session upstream loss.** If the resident MCP session is lost while the
+  bridge is serving, the SDK's bounded retry budget is applied; once that budget
+  is spent the stdio MCP session closes (the attached client observes
+  session-closed) and the bridge exits non-zero. No reconnection loop is layered
+  on top of the SDK's.
+
+**Attach example.** Configure the bridge as an MCP client `command` entry so the
+client launches it on demand:
+
+```json
+{
+  "mcpServers": {
+    "recall": {
+      "command": "recall",
+      "args": ["mcp-stdio", "--mcp-port", "7318"]
+    }
+  }
+}
+```
+
+The referenced `recall serve` must already be running with a matching explicit
+`--mcp-port`.
 
 ---
 
@@ -348,8 +407,19 @@ re-ingests from origin.
 
 ## MCP tools
 
-The MCP surface is hosted on a Unix socket derived from the state directory.
-It is served via the official `modelcontextprotocol/go-sdk`. Three tools:
+The MCP surface is served over two transports:
+
+- **Streamable HTTP** on a dedicated loopback listener at
+  `127.0.0.1:<--mcp-port>` (default port `7318`). The bind host is structurally
+  hard-coded to `127.0.0.1`; no flag, environment variable, or config can expose
+  it off-loopback.
+- **The `recall mcp-stdio` bridge**, which attaches to that loopback listener
+  and re-serves the same session over stdin/stdout for stdio MCP clients (see
+  [`recall mcp-stdio`](#recall-mcp-stdio)).
+
+Both transports carry the same three tools via the official
+`modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
+both. Three tools:
 
 ### `recall_query`
 

@@ -20,13 +20,14 @@ were doing.
 ### Steps to reproduce
 
 Numbered steps with exact, copy-pasteable commands — every flag, every
-argument. Name the surface used (CLI, MCP stdio, MCP HTTP, REST), since
-a surface-parity bug may reproduce on only one.
+argument. Name the surface used (CLI, MCP, or REST), since a surface-parity
+bug may reproduce on only one; when the surface is MCP, also name the
+transport (stdio bridge vs HTTP), since a bug can be transport-specific.
 
 ### Environment
 
 - recall version / git commit
-- Surface: CLI / MCP (stdio) / MCP (HTTP) / REST
+- Surface: CLI / MCP / REST (if MCP, name the transport: stdio bridge or HTTP)
 - Sidecar state: TEI and llama-server endpoints, reachable or not,
   GPU- or CPU-backed if relevant
 - Relevant prior state: state directory contents, `model_config.yaml`,

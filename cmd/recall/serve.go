@@ -1,12 +1,12 @@
 package main
 
 // `recall serve` binding (SR-7.2, E10 Task 1 subtask hk). This file
-// is pure wiring: parse the two lifecycle-relevant flags, resolve
-// the state directory through the shared root-flag helper, hand off
-// to internal/serve to assemble the store + background workers,
-// register the two lifecycle-level server skeletons (REST + MCP)
-// with the surface-agnostic host coordinator, and translate
-// SIGINT/SIGTERM into ordered graceful shutdown.
+// is pure wiring: parse the lifecycle-relevant flags, resolve the
+// state directory through the shared root-flag helper, hand off to
+// internal/serve to assemble the store + background workers, register
+// the two lifecycle-level server skeletons (REST + MCP) with the
+// surface-agnostic host coordinator, and translate SIGINT/SIGTERM
+// into ordered graceful shutdown.
 //
 // # No store or worker imports
 //
@@ -20,10 +20,11 @@ package main
 //
 // # Flag surface
 //
-// Per the ticket's stale-check: only --rest-port and --log-level.
-// The state directory reuses the global --state-dir (main.go).
-// There is no bind-address flag anywhere: loopback is structural
-// in internal/rest.LoopbackHost, not a configurable default.
+// --rest-port, --mcp-port, and --log-level. The state directory
+// reuses the global --state-dir (main.go). There is no bind-address
+// flag anywhere: loopback is structural in internal/rest.LoopbackHost
+// (REST) and the internal/mcp loopback constant (MCP), not a
+// configurable default.
 //
 // # Signal semantics
 //
@@ -99,6 +100,14 @@ func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error)
 // collision.
 const DefaultRESTPort = 7317
 
+// DefaultMCPPort is the loopback TCP port the MCP Streamable HTTP
+// surface binds when --mcp-port is omitted. Sits adjacent to the REST
+// default (7317) for operator-visible readability and clears the
+// well-known on-box ports TEI (8080) and llama-server (8081) already
+// occupy in the recall topology; a distinct four-digit port keeps
+// `ss -ltnp` output collision-free.
+const DefaultMCPPort = 7318
+
 // DefaultShutdownGrace bounds the graceful-shutdown phase after
 // the first signal. On expiry, the process exits non-zero even if
 // the coordinator has not returned — a wedged surface must not
@@ -133,6 +142,10 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 //	              host is hard-coded to 127.0.0.1 inside
 //	              internal/rest, so this flag names the port ONLY —
 //	              no non-loopback bind is expressible.
+//	--mcp-port    loopback TCP port for the MCP Streamable HTTP
+//	              surface. The bind host is hard-coded to 127.0.0.1
+//	              inside internal/mcp, so this flag names the port
+//	              ONLY — no non-loopback bind is expressible.
 //	--log-level   operator-visible log verbosity. Accepted today
 //	              for interface stability; wired into a structured
 //	              logger in a later task.
@@ -141,16 +154,16 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		restPort int
+		mcpPort  int
 		logLevel string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the recall service (MCP + REST) as a resident process",
-		Long: "Run the recall service as a resident process hosting the MCP unix-socket transport and the loopback REST endpoint against the state directory. " +
+		Long: "Run the recall service as a resident process hosting the loopback REST endpoint and the loopback MCP Streamable HTTP transport against the state directory. " +
 			"State directory resolution reuses the global --state-dir flag (env: RECALL_STATE_DIR). " +
-			"The REST surface binds 127.0.0.1:<--rest-port> — the loopback host is structural (not a configurable default). " +
-			"The MCP surface binds a unix socket derived from the state directory. " +
+			"The REST surface binds 127.0.0.1:<--rest-port> and the MCP surface binds 127.0.0.1:<--mcp-port> — the loopback host is structural on both (not a configurable default). " +
 			"SIGINT/SIGTERM initiate an ordered graceful shutdown (stop accepting, drain in-flight, stop workers, close store); a second signal or a bounded drain timeout forces exit.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
@@ -409,7 +422,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
 				rest.New(restPort, buildRESTDeps(rt, availProbes)),
-				mcp.New(stateDir, buildMCPDeps(rt, availProbes)),
+				mcp.New(mcpPort, buildMCPDeps(rt, availProbes)),
 			)
 
 			runDone := make(chan error, 1)
@@ -580,6 +593,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.IntVar(&restPort, "rest-port", DefaultRESTPort,
 		fmt.Sprintf("loopback TCP port for the REST surface (bind host hard-coded to %s; default %d)",
 			rest.LoopbackHost, DefaultRESTPort))
+	f.IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
+		fmt.Sprintf("loopback TCP port for the MCP Streamable HTTP surface (bind host hard-coded to %s; default %d)",
+			rest.LoopbackHost, DefaultMCPPort))
 	f.StringVar(&logLevel, "log-level", "info",
 		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
 	return cmd

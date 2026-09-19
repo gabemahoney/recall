@@ -517,21 +517,20 @@ func doREST(t *testing.T, ctx context.Context, url string, body any) (int, []byt
 	return resp.StatusCode, respBody
 }
 
-// callMCPTool dials the MCP socket, calls the tool with args, and
-// returns the raw result. A transport-level error is a hard failure;
-// tool-level errors (IsError=true) are returned to the caller for
-// inspection.
+// callMCPTool dials the MCP HTTP endpoint, calls the tool with args,
+// and returns the raw result. A transport-level error is a hard
+// failure; tool-level errors (IsError=true) are returned to the caller
+// for inspection.
 func callMCPTool(t *testing.T, ctx context.Context, h *testkit.ServeHarness, name string, args map[string]any) *sdk.CallToolResult {
 	t.Helper()
 	dialCtx, dialCancel := context.WithTimeout(ctx, offlineRefusalMCPTimeout)
 	defer dialCancel()
-	session, conn, err := testkit.DialMCPSocket(dialCtx, h.SocketPath)
+	session, err := testkit.DialMCPHTTP(dialCtx, h.MCPURL)
 	if err != nil {
-		t.Fatalf("DialMCPSocket: %v", err)
+		t.Fatalf("DialMCPHTTP: %v", err)
 	}
 	defer func() {
 		_ = session.Close()
-		_ = conn.Close()
 	}()
 	callCtx, callCancel := context.WithTimeout(ctx, offlineRefusalMCPTimeout)
 	defer callCancel()

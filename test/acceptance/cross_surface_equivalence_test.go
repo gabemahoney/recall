@@ -4,7 +4,7 @@ package acceptance
 // t3.o7w.w7.5k.mw). Drives one resident `recall serve` subprocess and,
 // for a representative query set covering every retrieval mode, dispatches
 // the SAME SurfaceRequest through CLI (subprocess), REST (loopback POST),
-// and MCP (SDK client over unix socket) via testkit.RunCLI / RunREST /
+// and MCP (SDK client over Streamable HTTP) via testkit.RunCLI / RunREST /
 // RunMCP. testkit.CheckEquivalence asserts the three *core.Page results
 // agree on IDs / order / scores (within epsilon) and cursor-presence.
 //

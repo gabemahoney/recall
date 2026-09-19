@@ -1,18 +1,18 @@
 package acceptance
 
-// mcp_annotate_test.go — recall_annotate behavior over the unix socket
-// (E10 Task 2 subtask y1 / team task #4). Uses the shared MCP client
-// helpers in mcp_helpers_test.go (owned by tw-query) to dial a real
-// `recall serve` subprocess. Corpus items reach the test via the
-// testkit Item* constants; no external-ID or corpus-body literals
-// appear here.
+// mcp_annotate_test.go — recall_annotate behavior over the MCP
+// Streamable HTTP transport (E10 Task 2 subtask y1 / team task #4).
+// Uses the shared MCP client helpers in mcp_helpers_test.go (owned by
+// tw-query) to dial a real `recall serve` subprocess. Corpus items
+// reach the test via the testkit Item* constants; no external-ID or
+// corpus-body literals appear here.
 //
 // Scenarios pinned by the ticket (t3.o7w.w7.kw.y1):
 //
 //   (a) Positive: a recall_annotate call attaches a tag AND a
 //       key/value entry to a corpus item referenced by
 //       source + external_id. A subsequent recall_query on the SAME
-//       socket filtering on that annotation — first with the
+//       session filtering on that annotation — first with the
 //       bare-key predicate (SR-1.6 marker form) and then with the
 //       {key, value} predicate — returns the annotated item.
 //       A second sub-test proves the item_id reference form works by
@@ -40,7 +40,7 @@ import (
 
 // callAnnotate invokes recall_annotate with the given argument map
 // and returns the raw CallToolResult. Kept local to this file — the
-// shared MCP helpers own the socket dial + recall_query wrapper but do
+// shared MCP helpers own the HTTP dial + recall_query wrapper but do
 // not (yet) export an annotate wrapper. Fatals on a transport-level
 // error; a tool-level error (IsError=true) is returned to the caller
 // so error-flow assertions can inspect it.

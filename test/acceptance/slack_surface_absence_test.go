@@ -10,7 +10,7 @@ package acceptance
 //
 //   - a CLI subcommand named "backfill" anywhere in the recall command
 //     tree (at any depth);
-//   - an MCP tool exposing backfill on the resident unix-socket server;
+//   - an MCP tool exposing backfill on the resident MCP HTTP server;
 //   - a REST route exposing backfill on the loopback listener.
 //
 // # Why this file is structured for extension
@@ -247,7 +247,7 @@ func parseAvailableCommands(help string) []string {
 	return names
 }
 
-// TestSlackSurfaceAbsence_MCP dials the resident MCP unix socket via
+// TestSlackSurfaceAbsence_MCP dials the resident MCP HTTP server via
 // the shared startMCPServe harness, calls ListTools, and asserts that
 // no advertised tool's Name or Description contains a banned
 // substring. The manifest is fetched once per surface; each banned

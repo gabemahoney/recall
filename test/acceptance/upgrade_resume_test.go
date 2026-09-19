@@ -131,7 +131,7 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 		fake.EnvFakeCallLogFile + "=" + callLog,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
-	phase1Cmd, phase1Buf := startServe(t, phase1Ctx, dir, phase1Port, phase1Env...)
+	phase1Cmd, phase1Buf, _, _ := startServe(t, phase1Ctx, dir, phase1Port, phase1Env...)
 	phase1Done := make(chan error, 1)
 	go func() { phase1Done <- phase1Cmd.Wait() }()
 

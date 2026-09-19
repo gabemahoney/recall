@@ -176,18 +176,17 @@ func getRESTStatus(ctx context.Context, h *inProcessStatusHarness) (int, []byte,
 	return resp.StatusCode, body, nil
 }
 
-// getMCPStatus opens a fresh MCP session against the harness's unix
-// socket, calls recall_status, decodes the TextContent JSON into an
-// availability.Status. Session/conn are closed on return.
+// getMCPStatus opens a fresh MCP session against the harness's MCP
+// HTTP endpoint, calls recall_status, decodes the TextContent JSON into
+// an availability.Status. The session is closed on return.
 func getMCPStatus(ctx context.Context, h *inProcessStatusHarness) (availability.Status, error) {
 	var zero availability.Status
-	session, conn, err := testkit.DialMCPSocket(ctx, h.mcpSocket)
+	session, err := testkit.DialMCPHTTP(ctx, h.mcpURL)
 	if err != nil {
 		return zero, err
 	}
 	defer func() {
 		_ = session.Close()
-		_ = conn.Close()
 	}()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{
 		Name:      "recall_status",

@@ -125,7 +125,7 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", durableProgressSlowMs),
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
-	cmd, buf := startServe(t, ctx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, ctx, dir, port, baseEnv...)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	t.Cleanup(func() {

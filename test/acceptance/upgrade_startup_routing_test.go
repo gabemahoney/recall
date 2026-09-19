@@ -170,7 +170,7 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), upgradeRoutingReadinessTimeout)
 	defer runCancel()
-	cmd, buf := startServe(t, runCtx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, runCtx, dir, port, baseEnv...)
 	subprocessDone := make(chan error, 1)
 	go func() { subprocessDone <- cmd.Wait() }()
 	t.Cleanup(func() {
