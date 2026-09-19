@@ -1,0 +1,265 @@
+package main
+
+// `recall mcp-stdio` binding (SR-2, E1 Task gy subtask o7). This file
+// is the stdio side of the MCP surface: a bridge subcommand that
+// attaches to a running `recall serve` process's loopback HTTP MCP
+// endpoint and re-serves that MCP session over its own stdin/stdout,
+// so a standard stdio MCP client (e.g. a `claude -p --mcp-config`
+// command entry) drives all three tools against live resident state
+// (SR-9.1).
+//
+// # No tool logic here
+//
+// This bridge carries no recall tool logic (SR-2.2). The upstream
+// resident process is the sole authority on the tool set: at attach
+// time we call tools/list once and mirror each tool verbatim (name,
+// description, input/output schemas) into a local SDK Server, wired
+// to ONE generic forwarding handler that relays every call-tool
+// request upstream and returns the result unchanged. There is no
+// per-tool code, no hardcoded tool-name list, and no raw JSON-RPC
+// frame pumping — the SDK client/server pair owns the wire on both
+// sides.
+//
+// # Accepted deviations (SR-5)
+//
+//   - tools/list is mirrored once at attach; a later upstream
+//     listChanged is not forwarded (the tool set is static per
+//     SR-5.2).
+//   - the stdio client's initialize handshake is answered by the
+//     local mirrored server, so serverInfo/capabilities are the
+//     bridge's, not upstream's (SR-5.1). Parity binds tool results
+//     only.
+//   - the forwarding handler drops req.Params.Meta (the inbound
+//     stdio _meta) when relaying tools/call upstream; only Name and
+//     Arguments cross. The go-sdk v1.8.0 stateful HTTP server rejects
+//     a tools/call whose _meta carries a protocolVersion >= 2026-07-28
+//     that does not match the version it negotiated for the upstream
+//     session; dropping Meta lets the upstream session use its own
+//     negotiated version rather than one leaked in from the stdio
+//     client's handshake. Tool arguments and results are unaffected.
+//
+// # Failure posture (SR-2.3 / SR-2.4)
+//
+// Upstream Connect (the initialize handshake) happens BEFORE any
+// stdio MCP serving begins. An unreachable target yields a clear
+// actionable error naming the dial target and suggesting the fix,
+// a non-zero exit via main's Execute error path, and nothing
+// MCP-shaped on stdout. Connection establishment is bounded.
+//
+// Mid-session, MaxRetries is never set (the SDK default bounded
+// retry budget applies, never a negative disable). When the upstream
+// session is lost and that budget is spent — observed here as the
+// client session's Wait returning — we close the stdio MCP session so
+// the attached client observes session-closed, then exit non-zero. No
+// reconnection loop is layered on top of the SDK's.
+//
+// # Dependency charter (SR-2.5)
+//
+// Bridge code lives under cmd/recall only. Imports are limited to the
+// go-sdk client/stdio transport API, internal/rest (LoopbackHost),
+// cobra, and the standard library. All diagnostics go to stderr —
+// stdout belongs exclusively to the stdio MCP transport.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
+
+	"github.com/gabemahoney/recall/internal/rest"
+)
+
+// newMCPStdioCmd registers the `mcp-stdio` subcommand.
+//
+// Flag surface:
+//
+//	--mcp-port   loopback TCP port of the running `recall serve` MCP
+//	             Streamable HTTP surface to attach to (default
+//	             DefaultMCPPort). Must match the serve process.
+//
+// The global --state-dir flag (env: RECALL_STATE_DIR) is inherited
+// from the root command; this bridge does not open the state
+// directory itself (the resident process owns it), but the flag stays
+// available so a shared invocation contract holds across surfaces
+// (SR-2.1).
+func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
+	var mcpPort int
+
+	cmd := &cobra.Command{
+		Use:   "mcp-stdio",
+		Short: "Bridge a stdio MCP client to a running recall serve MCP surface",
+		Long: "Attach to a running `recall serve` at 127.0.0.1:<--mcp-port> and re-serve its MCP session over this process's stdin/stdout, " +
+			"so a standard stdio MCP client (e.g. a `claude -p --mcp-config` command entry) drives the recall tools against live resident state. " +
+			"The tool set is mirrored verbatim from the resident process at attach time; this bridge carries no tool logic of its own. " +
+			"Both processes must be given the same explicit --mcp-port (env: RECALL_STATE_DIR selects the shared state directory the resident process serves). " +
+			"The bridge dials loopback before serving anything on stdout: if no resident process answers it prints an error to stderr and exits non-zero without emitting a partial MCP session.",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runMCPStdio(cmd.Context(), mcpPort, stdout, stderr)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+	cmd.Flags().IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
+		fmt.Sprintf("loopback TCP port of the running recall serve MCP surface to attach to (%s:<port>, default %d)",
+			rest.LoopbackHost, DefaultMCPPort))
+	return cmd
+}
+
+// loopbackMCPEndpoint composes the base URL of the resident process's
+// MCP Streamable HTTP surface. The MCP transport is root-mounted, so
+// the endpoint is the bare loopback base URL with no path suffix
+// (matching internal/mcp's root mount).
+func loopbackMCPEndpoint(port int) string {
+	return "http://" + net.JoinHostPort(rest.LoopbackHost, strconv.Itoa(port))
+}
+
+// runMCPStdio dials the resident MCP surface, mirrors its tool set,
+// and re-serves the mirrored surface over stdin/stdout until either
+// side closes.
+//
+// Order is load-bearing for the SR-2.3 fail-fast contract: the
+// upstream Connect (initialize handshake) must complete before the
+// local server touches stdout, so an unreachable target produces a
+// clean stderr error and a non-zero exit with nothing MCP-shaped
+// written to stdout.
+func runMCPStdio(ctx context.Context, mcpPort int, stdout, stderr io.Writer) error {
+	endpoint := loopbackMCPEndpoint(mcpPort)
+
+	// Attach to the resident process. StreamableClientTransport with
+	// MaxRetries left unset selects the SDK's default bounded retry
+	// budget (SR-2.4); no negative disable, no custom loop.
+	upstream, err := connectUpstream(ctx, endpoint)
+	if err != nil {
+		return fmt.Errorf("cannot reach the recall MCP surface at %s: %w\n"+
+			"start a resident process with `recall serve` and pass the same --mcp-port to both commands",
+			endpoint, err)
+	}
+	defer upstream.Close()
+
+	// Mirror the resident tool set once at attach (SR-5.2: static set).
+	local, err := mirrorServer(ctx, upstream)
+	if err != nil {
+		return fmt.Errorf("cannot mirror the recall tool set from %s: %w", endpoint, err)
+	}
+
+	fmt.Fprintf(stderr, "recall mcp-stdio: attached to %s; serving MCP over stdin/stdout\n", endpoint)
+
+	// Re-serve the mirrored surface over this process's stdin/stdout.
+	// Run returns when the stdio client disconnects, ctx is cancelled,
+	// or (via the watcher below) the upstream session is lost.
+	//
+	// The watcher observes upstream loss at the client session's Wait
+	// point. When the SDK's bounded retry budget is spent Wait returns;
+	// cancelling the serve context then closes the stdio session so the
+	// attached client observes session-closed, and we exit non-zero
+	// (SR-2.4).
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	upstreamLost := make(chan error, 1)
+	go func() { upstreamLost <- upstream.Wait() }()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- local.Run(serveCtx, &sdk.StdioTransport{})
+	}()
+
+	select {
+	case err := <-upstreamLost:
+		// Upstream gone after the retry budget: tear down stdio serving
+		// so the client sees session-closed, then exit non-zero.
+		cancelServe()
+		<-serveDone
+		return fmt.Errorf("recall MCP surface at %s was lost: %w", endpoint, errOrClosed(err))
+	case err := <-serveDone:
+		// Stdio client disconnected (or ctx cancelled): normal teardown.
+		return err
+	}
+}
+
+// DefaultUpstreamConnectTimeout bounds the upstream initialize
+// handshake (SR-2.3: "bounded connection establishment"). Without it
+// the SDK's default http.Client has no timeout, so a squatter that
+// accepts the TCP connection but never answers HTTP would hang the
+// bridge indefinitely before any stdio serving begins.
+//
+// The timeout is applied as a deadline on the ctx passed to Connect,
+// not via http.Client.Timeout: the StreamableClientTransport's HTTP
+// client is reused for the long-lived session (SSE/long-poll), so a
+// blanket client-level timeout could sever the live session. The
+// go-sdk (v1.8.0) drives the whole handshake off the Connect ctx but
+// runs the post-connect session listen on a background context, so a
+// deadline scoped to Connect bounds establishment without touching the
+// established session.
+const DefaultUpstreamConnectTimeout = 10 * time.Second
+
+// connectUpstream opens a client session against the resident MCP
+// surface. The initialize handshake happens inside Connect, so a
+// returned nil error means the surface is live and negotiated.
+func connectUpstream(ctx context.Context, endpoint string) (*sdk.ClientSession, error) {
+	client := sdk.NewClient(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
+	// MaxRetries deliberately left at its zero value so the SDK applies
+	// its default bounded budget (SR-2.4). Do not set it.
+	transport := &sdk.StreamableClientTransport{Endpoint: endpoint}
+	// Bound only the handshake: the deadline lives on this derived ctx,
+	// which the SDK stops consulting once the session is established.
+	connectCtx, cancel := context.WithTimeout(ctx, DefaultUpstreamConnectTimeout)
+	defer cancel()
+	return client.Connect(connectCtx, transport, nil)
+}
+
+// mirrorServer builds a local SDK Server whose tool set is a verbatim
+// mirror of the resident process's tools/list, each tool wired to one
+// shared generic forwarding handler.
+func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server, error) {
+	listed, err := upstream.ListTools(ctx, &sdk.ListToolsParams{})
+	if err != nil {
+		return nil, err
+	}
+
+	local := sdk.NewServer(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
+	handler := forwardingHandler(upstream)
+	for _, tool := range listed.Tools {
+		// Re-register verbatim: name, description, and input/output
+		// schemas travel exactly as the resident process reported them.
+		// The untyped Server.AddTool takes the schemas as-is (no SDK
+		// re-inference), preserving byte-parity of tools/list.
+		local.AddTool(tool, handler)
+	}
+	return local, nil
+}
+
+// forwardingHandler is the single generic handler shared by every
+// mirrored tool. It relays the inbound call-tool request upstream by
+// forwarding Name and Arguments only, and passes the resident
+// process's result back unchanged (SR-2.2: no per-tool code, no local
+// tool logic). Raw arguments (json.RawMessage) forward verbatim.
+// req.Params.Meta is deliberately NOT forwarded — see "Accepted
+// deviations" in this file's header for why the inbound stdio _meta is
+// dropped.
+func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
+	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		return upstream.CallTool(ctx, &sdk.CallToolParams{
+			Name:      req.Params.Name,
+			Arguments: req.Params.Arguments,
+		})
+	}
+}
+
+// errOrClosed normalizes a nil Wait error into an explicit
+// "connection closed" so the surfaced message is never empty when the
+// upstream simply went away without a protocol error.
+func errOrClosed(err error) error {
+	if err == nil {
+		return fmt.Errorf("connection closed by the resident process")
+	}
+	return err
+}
