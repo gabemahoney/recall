@@ -107,20 +107,26 @@ func LoadManifest(path string) (*Manifest, error) {
 	return &m, nil
 }
 
-// ChannelByKey returns the channel with the given key (or name).
+// ChannelByKey returns the channel matching the given value against its
+// Key, Name, or ID. Callers may thus resolve either a roster identifier
+// (workspace ID) or a symbolic key/name — the loaded manifest is the
+// sole source of matchable IDs; no IDs are synthesized here.
 func (m *Manifest) ChannelByKey(key string) (Channel, bool) {
 	for _, c := range m.Channels {
-		if c.Key == key || c.Name == key {
+		if c.Key == key || c.Name == key || c.ID == key {
 			return c, true
 		}
 	}
 	return Channel{}, false
 }
 
-// UserByKey returns the user with the given key (or name).
+// UserByKey returns the user matching the given value against its Key,
+// Name, or ID. Callers may thus resolve either a roster identifier
+// (workspace ID) or a symbolic key/name — the loaded manifest is the
+// sole source of matchable IDs; no IDs are synthesized here.
 func (m *Manifest) UserByKey(key string) (User, bool) {
 	for _, u := range m.Users {
-		if u.Key == key || u.Name == key {
+		if u.Key == key || u.Name == key || u.ID == key {
 			return u, true
 		}
 	}

@@ -1,5 +1,21 @@
 # Build artifacts
 /recall
 
-# Local agent state
-/.claude/
+# Local agent state under .claude/. Repo-local skills (.claude/skills/)
+# ARE project-owned config resolved by `claude -p --setting-sources
+# project` and must be checked in, so we ignore the volatile bits by
+# name rather than the whole dir. .claude/settings.json is deliberately
+# ignored: Epic t1.ou8.y2 pins the permission model on-the-fly via
+# --permission-mode / --allowedTools, not via a checked-in settings file.
+/.claude/settings.json
+/.claude/settings.local.json
+/.claude/*.log
+/.claude/cache/
+/.claude/logs/
+/.claude/history/
+/.claude/sessions/
+
+# cmd/eval batch seam input/output temp files (SR-8.4 amendment:
+# must live under the repo root; the harness cleans them up on exit
+# but a crash may leave residue).
+/test/eval/.batch-tmp/

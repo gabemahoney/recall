@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -85,18 +84,5 @@ func TestParsePercent(t *testing.T) {
 		if diff := got - want; diff > 1e-9 || diff < -1e-9 {
 			t.Fatalf("parsePercent(%q) = %v, want %v", in, got, want)
 		}
-	}
-}
-
-func TestExtractJSON(t *testing.T) {
-	got, err := extractJSON("Here is the plan:\n```json\n{\"mode\": \"lexical\", \"text\": \"x\"}\n```\ndone")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(got, "{") || !strings.HasSuffix(got, "}") {
-		t.Fatalf("extractJSON returned %q", got)
-	}
-	if _, err := extractJSON("no json here"); err == nil {
-		t.Fatal("want error for missing JSON")
 	}
 }

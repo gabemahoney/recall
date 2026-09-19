@@ -73,14 +73,61 @@ RELEASE_TEST_TIMEOUT ?= 90m
 # The release-tagged acceptance package.
 RELEASE_TEST_PKG ?= ./test/acceptance/
 
+# ---------------------------------------------------------------------------
+# eval-live: live Claude smoke gate (Epic E-ou8 / SR-13.5, SR-2.3)
+# ---------------------------------------------------------------------------
+#
+# Sequenced: probe (claude CLI on PATH) → build recall binary → run the
+# eval_live-tagged smoke test in ./test/eval/harness/. The `eval_live`
+# build tag is the ONLY gate that lets the harness dial the real Claude
+# CLI; untagged `go test ./...` NEVER dials Claude — it compiles the
+# stubs in batch_stub_test.go and skips the live smoke entirely. This
+# target flips the tag.
+#
+# SR-2.3 enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY,
+# ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL in the child env (env -u style)
+# so the smoke exercises the OAuth / subscription auth path against the
+# default Anthropic endpoint and model deterministically, regardless of
+# the caller's shell. The live smoke contract pins all three: a set
+# BASE_URL or MODEL would silently redirect the run off the sanctioned
+# path just as a re-injected key would. env -u tolerates any of them
+# being already unset. This is a hermetic guarantee, not a fail-loud
+# check on the operator — silently re-injecting any of these would defeat
+# SR-2.3 and is out of scope here.
+#
+# Login-failure semantics: if `claude` is on PATH but the CLI is not
+# logged in (or the session is expired), the probe cannot cheaply tell
+# — there is no headless "am I authed?" subcommand that both exits fast
+# and does not consume tokens. Login failures therefore surface at run
+# time as the smoke's whole-batch abort (the harness reports "claude
+# invocation failed" and fails the test). Run `claude` interactively
+# once to authenticate before invoking this target on a fresh box.
+
+# Test timeout for the eval_live smoke. The batch budget in the harness
+# is ~15 minutes (state build + per-query execute + LLM-judge grade);
+# 30m gives comfortable headroom for slower boxes or a chatty judge.
+# Overridable on the make CLI — set to a small value (e.g. 5s) to smoke-
+# test the target wiring without paying for a full live run.
+EVAL_LIVE_TEST_TIMEOUT ?= 30m
+
+# The eval_live-tagged smoke package.
+EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
+
 .PHONY: release-validate release-validate-probe release-validate-build \
-	release-validate-run help
+	release-validate-run \
+	eval-live eval-live-probe eval-live-build eval-live-run \
+	help
 
 help:
 	@echo "Targets:"
 	@echo "  release-validate         Run the release-tier acceptance suite."
 	@echo "                           Sidecars (TEI + llama-server) MUST be"
 	@echo "                           running; the probe fails fast otherwise."
+	@echo "  eval-live                Run the live Claude smoke (eval_live tag)."
+	@echo "                           Requires \`claude\` on PATH and an"
+	@echo "                           interactively-authenticated CLI session."
+	@echo "                           Untagged \`go test ./...\` never dials"
+	@echo "                           Claude — this target is the only gate."
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -89,6 +136,7 @@ help:
 	@echo "  RELEASE_TEST_TIMEOUT  default $(RELEASE_TEST_TIMEOUT) (go test -timeout)"
 	@echo "  RECALL_RELEASE_DRAIN_TIMEOUT   Go duration string (e.g. \"1h\") — overrides"
 	@echo "                                 the testkit corpus load-and-drain default."
+	@echo "  EVAL_LIVE_TEST_TIMEOUT default $(EVAL_LIVE_TEST_TIMEOUT) (go test -timeout for eval-live)"
 
 # release-validate is the ONE documented release-tier entry point.
 # Sequenced: reachability probe (fail-fast) → build recall binary →
@@ -139,3 +187,45 @@ release-validate-run:
 	 RECALL_LLM_ENDPOINT="$(RECALL_LLM_ENDPOINT)" \
 	 RECALL_RELEASE_DRAIN_TIMEOUT="$(RECALL_RELEASE_DRAIN_TIMEOUT)" \
 	 go test -tags release -timeout $(RELEASE_TEST_TIMEOUT) -v $(RELEASE_TEST_PKG)
+
+# eval-live is the ONE documented live-Claude smoke entry point.
+# Sequenced: probe (claude CLI present) → build recall binary →
+# eval_live-tagged smoke. Failure at any stage aborts non-zero naming
+# the failed precondition; make's default -e discipline flows the exit
+# code up unmodified.
+eval-live: eval-live-probe eval-live-build eval-live-run
+	@echo "eval-live: OK"
+
+# eval-live-probe verifies `claude` is on PATH and prints its version.
+# There is no cheap headless auth check (`claude` has no non-interactive
+# "am I logged in?" subcommand that does not consume tokens), so login
+# failures surface at run time as the smoke's whole-batch abort — see
+# the header commentary above.
+eval-live-probe:
+	@echo "eval-live: probing for claude CLI..."
+	@command -v claude > /dev/null 2>&1 \
+		|| { \
+			echo "eval-live: \`claude\` not found on PATH — install the Claude Code CLI (https://docs.claude.com/en/docs/claude-code) and retry" >&2; \
+			exit 1; \
+		}
+	@echo "  claude    $$(command -v claude)"
+	@echo "  version   $$(claude --version 2>&1 | head -n1)"
+
+# eval-live-build compiles the recall binary. The harness also builds
+# it lazily on first invocation, but doing it here surfaces a compile
+# failure with the make target's error stream rather than buried in a
+# per-test build cache warning.
+eval-live-build:
+	@echo "eval-live: building ./cmd/recall..."
+	@go build ./cmd/recall
+
+# eval-live-run executes the eval_live-tagged smoke. The build tag
+# `eval_live` gates the live-Claude smoke; untagged `go test` never
+# dials Claude. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and
+# ANTHROPIC_MODEL are UNSET in the child env via `env -u` so SR-2.3
+# (subscription auth path, default endpoint + model) is exercised
+# deterministically regardless of the caller's shell state.
+eval-live-run:
+	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT); ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
+	@env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL \
+	 go test -tags eval_live -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)

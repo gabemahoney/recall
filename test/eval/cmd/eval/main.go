@@ -1,17 +1,20 @@
 // eval runs the recall retrieval evaluation: load the Slack-shaped
 // corpus into a fresh state directory, hand each natural-language
-// query to an LLM planner, execute the planned `recall query` via the
-// CLI, grade the results against the hand-labeled expectations, and
-// emit a grade matrix (stdout) plus results/last-run.json.
+// query to the eval-planner skill (driven by the batch seam), execute
+// the planned `recall query` via the CLI, grade the results against
+// the hand-labeled expectations, and emit a grade matrix (stdout) plus
+// results/last-run.json.
 //
 // Usage (from the repo root):
 //
-//	go run ./test/eval/cmd/eval [-root test/eval] [-planner auto|anthropic|llama]
+//	go run ./test/eval/cmd/eval [-root test/eval]
 //	                            [-state-dir DIR] [-query id] [-out FILE]
 //
-// Planner backend selection (documented in test/eval/README.md):
-// ANTHROPIC_API_KEY set → Anthropic Messages API; otherwise the local
-// llama-server named by RECALL_LLM_ENDPOINT (default loopback :8081).
+// Planning (documented in test/eval/README.md): a single `claude -p`
+// invocation per run drives the repo-local eval-planner skill for the
+// whole batch; the planned queries are captured from the skill's
+// output file and fed through the unchanged execute/grade pipeline.
+// The signed-in Enterprise Claude login is the sole credential path.
 package main
 
 import (
@@ -20,10 +23,47 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 	"github.com/gabemahoney/recall/test/eval/harness"
 )
+
+// repoRoot walks up from start looking for go.mod. It's used to
+// anchor the batch input/output temp files under the repo root per
+// the Epic t1.ou8.1a permission-model amendment.
+func repoRoot(start string) (string, error) {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("could not locate go.mod above %s", start)
+		}
+		dir = parent
+	}
+}
+
+// assertPathSafe rejects a path that is not absolute or that contains
+// whitespace, naming the cause. The batch input/output paths are derived
+// from the repo root and threaded into the eval-planner prompt, which the
+// skill parses by whitespace-splitting; a stray space or a relative path
+// would fail obscurely downstream. Mirrors the eval_live smoke's
+// assertPathSafe for the production run path.
+func assertPathSafe(label, p string) error {
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("%s %q is not absolute (batch paths must be absolute)", label, p)
+	}
+	if strings.ContainsAny(p, " \t\n\r") {
+		return fmt.Errorf("%s %q contains whitespace (batch paths must be whitespace-free; the eval-planner prompt is whitespace-split)", label, p)
+	}
+	return nil
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -34,7 +74,6 @@ func main() {
 
 func run() error {
 	root := flag.String("root", "test/eval", "eval suite root directory")
-	plannerKind := flag.String("planner", "auto", "planner backend: auto, anthropic, llama")
 	stateDir := flag.String("state-dir", "", "recall state directory (default: a fresh temp dir, removed on exit)")
 	only := flag.String("query", "", "run only the query with this id")
 	out := flag.String("out", "", "report path (default <root>/results/last-run.json)")
@@ -66,12 +105,6 @@ func run() error {
 		}
 		queries = filtered
 	}
-
-	planner, err := harness.NewPlanner(*plannerKind, m)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("planner: %s\n", planner.Name())
 
 	dir := *stateDir
 	if dir == "" {
@@ -119,9 +152,88 @@ func run() error {
 		},
 	}
 
-	runner := &harness.Runner{Manifest: m, State: state, Planner: planner, Exec: exec}
+	// Batch input/output temp files must live UNDER the repo root
+	// (Epic t1.ou8.1a permission-model amendment): the claude-CLI
+	// invoker Epic t1.ou8.y2 will only be allowed to Read/Write in-cwd.
+	// Absolute, whitespace-free paths in a git-ignored temp dir,
+	// cleaned up after the run.
+	rr, err := repoRoot(*root)
+	if err != nil {
+		return err
+	}
+	// The eval-planner skill parses its prompt by whitespace-splitting
+	// the input=/output= tokens (see .claude/skills/eval-planner), so a
+	// repo path containing a space would tokenize into extra fields and
+	// fail obscurely inside the model. The permission model also pins
+	// absolute paths. Validate loudly here with a named cause — this
+	// mirrors live_smoke_test.go's assertPathSafe intent for the
+	// production path.
+	if err := assertPathSafe("repo root", rr); err != nil {
+		return err
+	}
+	batchParent := filepath.Join(rr, "test", "eval", ".batch-tmp")
+	if err := os.MkdirAll(batchParent, 0o755); err != nil {
+		return fmt.Errorf("mkdir batch temp parent: %w", err)
+	}
+	batchTmp, err := os.MkdirTemp(batchParent, "run-")
+	if err != nil {
+		return fmt.Errorf("mkdir batch temp: %w", err)
+	}
+	defer os.RemoveAll(batchTmp)
+	inputPath := filepath.Join(batchTmp, "input.json")
+	outputPath := filepath.Join(batchTmp, "output.json")
+
+	// Materialize the PATH-shadowing `recall` wrapper (Epic t1.ou8.6v)
+	// so bare `recall` in the eval-planner skill's Bash calls resolves
+	// to the wrapper, which pins state to the eval's state dir and
+	// forces fake-tier env. The wrapper dir must NOT collide with the
+	// dir holding the real binary — MaterializeWrapper hard-fails on
+	// that. Use a separate temp dir.
+	wrapperDir, err := os.MkdirTemp("", "recall-eval-wrapper-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(wrapperDir)
+	_, pathEnv, err := harness.MaterializeWrapper(harness.WrapperSpec{
+		BinPath:      bin,
+		EvalStateDir: dir,
+		ConceptsPath: conceptsPath,
+		Dir:          wrapperDir,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Real headless claude-CLI invoker. It runs `claude -p` on the
+	// repo-local eval-planner skill for the whole batch under the
+	// pinned permission model (see harness/invoker.go). No fallback:
+	// launch or nonzero-exit failures abort the run via SR-7.
+	invoker, err := harness.NewClaudeInvoker(pathEnv)
+	if err != nil {
+		return err
+	}
+
+	seam := &harness.BatchSeam{
+		Invoker:      invoker,
+		StateDir:     dir,
+		ConceptsPath: conceptsPath,
+		Log:          os.Stdout,
+	}
+	fmt.Printf("planner: %s\n", seam.PlannerName())
+
+	runner := &harness.Runner{
+		Manifest:   m,
+		State:      state,
+		Batch:      seam,
+		Exec:       exec,
+		InputPath:  inputPath,
+		OutputPath: outputPath,
+	}
 	fmt.Printf("running %d queries ...\n", len(queries))
-	rep := runner.RunAll(ctx, queries, os.Stdout)
+	rep, err := runner.RunAll(ctx, queries, os.Stdout)
+	if err != nil {
+		return err
+	}
 
 	harness.SortResults(rep.Results)
 	harness.PrintReport(os.Stdout, rep)
