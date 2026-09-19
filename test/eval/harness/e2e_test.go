@@ -1,7 +1,7 @@
 package harness
 
 // End-to-end smoke over the REAL corpus and the REAL recall CLI, with
-// a stub planner supplying fixed plans (so the test needs no LLM
+// a stub batch invoker supplying fixed plans (so the test needs no LLM
 // backend). This validates the whole pipeline the eval runs on:
 // slack-mapper ingest → fake-embedder drain → chunk-queue drain →
 // CLI query on all modes → permalink→ts recovery → grading.
@@ -24,25 +24,10 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
-
-// stubPlanner returns canned plans per question.
-type stubPlanner struct{ plans map[string]Plan }
-
-func (s *stubPlanner) Name() string { return "stub" }
-func (s *stubPlanner) PlanQuery(_ context.Context, question string) (Plan, error) {
-	p, ok := s.plans[question]
-	if !ok {
-		return Plan{}, contextError(question)
-	}
-	return p, nil
-}
-
-type contextError string
-
-func (e contextError) Error() string { return "stub planner: no plan for question: " + string(e) }
 
 func TestEndToEndWithStubPlanner(t *testing.T) {
 	if testing.Short() {
@@ -109,7 +94,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	//
 	// Plans are hand-picked to be consistent with the 7B planner's
 	// lexical/low-k choices on the spike branch (spike b.hpq, see ticket
-	// b.dog). The stub planner is deterministic, so the expected grades
+	// b.dog). The batch stub is deterministic, so the expected grades
 	// below are exact pins, not tolerances.
 	queries := []Query{
 		{
@@ -187,7 +172,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	}
 
 	// expectedGrades maps query ID to the minimum expected grade.
-	// The stub planner is deterministic, so these are exact pins.
+	// The batch stub is deterministic, so these are exact pins.
 	expectedGrades := map[string]string{
 		"econnrefused":   "A",
 		"dana-latest":    "A",
@@ -196,16 +181,31 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		"ts2345":         "B",
 	}
 
-	planner := &stubPlanner{plans: map[string]Plan{
+	// The batch stub emits ONE verbatim `recall query ...` command per
+	// query ID — the same five plans the old per-question stubPlanner
+	// returned, now expressed as invocation strings keyed by ID. Scope
+	// and author values come from the loaded Manifest by KEY so fixtures
+	// survive corpus regeneration.
+	devHelp := channelName(t, m, "dev-help")
+	dogs := channelName(t, m, "dogs")
+	dana := userName(t, m, "dana")
+
+	stub := newStubBatchInvoker()
+	stub.Entries = []BatchOutputEntry{
 		// econnrefused: exact-token lexical, K=1 — returns exactly the
 		// ECONNREFUSED message (or the chunk whose MatchedConstituents
 		// reduces to just that item).
-		queries[0].Question: {Mode: "lexical", Text: "ECONNREFUSED 127.0.0.1:5432", Channel: "dev-help", K: 1},
+		designatedEntry("econnrefused",
+			"recall query "+quoteArg("ECONNREFUSED 127.0.0.1:5432")+
+				" --mode lexical --scope "+devHelp+" --k 1"),
 		// dana-latest: browse by author, K=1 — returns dana's latest.
-		queries[1].Question: {Mode: "browse", Author: "dana", K: 1},
+		designatedEntry("dana-latest",
+			"recall query --mode browse --author "+dana+" --k 1"),
 		// crate-training: semantic, K=8 — semantic recall of puppy-
 		// crate-training advice.
-		queries[2].Question: {Mode: "semantic", Text: "crate training puppy advice", Channel: "dogs", K: 8},
+		designatedEntry("crate-training",
+			"recall query "+quoteArg("crate training puppy advice")+
+				" --mode semantic --scope "+dogs+" --k 8"),
 		// deploy-failure: lexical K=5 in dev-help — planner-realistic
 		// text "deploy failure" is vocabulary-mismatched (no corpus
 		// message contains the token "failure"). The chunk leg's OR
@@ -213,18 +213,38 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		// reaches the postmortem chunk via the same token. This is the
 		// b.56k regression pin: AND semantics would return nothing
 		// (grade F) because "failure" is absent from all chunk texts.
-		queries[3].Question: {Mode: "lexical", Text: "deploy failure", Channel: "dev-help", K: 5},
+		designatedEntry("deploy-failure",
+			"recall query "+quoteArg("deploy failure")+
+				" --mode lexical --scope "+devHelp+" --k 5"),
 		// ts2345: lexical K=5 in dev-help — scoping to dev-help means
 		// the general-channel digest (.000517) is not returned; 1 miss
 		// within near_threshold=2 → B.
-		queries[4].Question: {Mode: "lexical", Text: "TS2345", Channel: "dev-help", K: 5},
-	}}
+		designatedEntry("ts2345",
+			"recall query TS2345 --mode lexical --scope "+devHelp+" --k 5"),
+	}
 
-	runner := &Runner{Manifest: m, State: state, Planner: planner, Exec: exec}
-	rep := runner.RunAll(ctx, queries, testWriter{t})
+	seam := &BatchSeam{
+		Invoker:      stub,
+		Timeout:      60 * time.Second,
+		StateDir:     state.StateDir,
+		ConceptsPath: conceptsPath,
+	}
 
-	if rep.Transport != "cli" || rep.PlannerBackend != "stub" {
-		t.Fatalf("report header = %+v", rep)
+	runner := &Runner{
+		Manifest:   m,
+		State:      state,
+		Batch:      seam,
+		Exec:       exec,
+		InputPath:  filepath.Join(t.TempDir(), "batch-in.json"),
+		OutputPath: filepath.Join(t.TempDir(), "batch-out.json"),
+	}
+	rep, err := runner.RunAll(ctx, queries, testWriter{t})
+	if err != nil {
+		t.Fatalf("RunAll: %v", err)
+	}
+
+	if rep.Transport != "cli" || rep.PlannerBackend != stub.Name() {
+		t.Fatalf("report header = %+v (planner backend want %q)", rep, stub.Name())
 	}
 
 	// Per-query grade assertions (replacing the old all-A rollup).
@@ -244,6 +264,12 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		if res.Grade != want {
 			t.Errorf("query %s: grade = %s (%s), want %s",
 				res.QueryID, res.Grade, res.Reasoning, want)
+		}
+		// SR-9: every designated result carries the verbatim invocation
+		// string the skill (here: the batch stub) authored.
+		if res.RawInvocation == "" {
+			t.Errorf("query %s: raw_invocation empty; want the verbatim `recall query ...` string",
+				res.QueryID)
 		}
 	}
 	// Completeness check: every expected query ID must appear exactly

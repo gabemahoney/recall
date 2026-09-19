@@ -18,11 +18,17 @@ import (
 
 // QueryResult is one row of the run report.
 type QueryResult struct {
-	QueryID  string   `json:"query_id"`
-	Category string   `json:"category"`
-	Question string   `json:"question"`
-	Plan     Plan     `json:"plan"`
-	Argv     []string `json:"argv,omitempty"`
+	QueryID  string `json:"query_id"`
+	Category string `json:"category"`
+	Question string `json:"question"`
+	Plan     Plan   `json:"plan"`
+	// RawInvocation is the verbatim `recall query ...` command string as
+	// the skill authored it (pre-resolution: IDs or names as written)
+	// — SR-9 additive field. Populated for EVERY designated question,
+	// including those grading F on parse-error or unmapped-flag.
+	// Coexists with the post-resolution Argv below.
+	RawInvocation string   `json:"raw_invocation,omitempty"`
+	Argv          []string `json:"argv,omitempty"`
 	// ReturnedItemIDs are corpus ts values recovered from the result
 	// envelopes' constituent source_refs (deduped, result order).
 	ReturnedItemIDs []string    `json:"returned_item_ids"`
@@ -47,29 +53,51 @@ type Report struct {
 	Rollup         map[string]int `json:"rollup"`
 }
 
-// Runner wires the pieces together.
+// Runner wires the pieces together. The Planner field of the previous
+// per-question loop is replaced by the batch seam (SR-3.2): RunAll
+// acquires every plan up front via Batch.Acquire, then the per-query
+// loop only executes and grades the ID-matched outcome.
 type Runner struct {
 	Manifest *corpusfmt.Manifest
 	State    *State
-	Planner  Planner
+	Batch    *BatchSeam
 	Exec     *Executor
+	// InputPath / OutputPath are the pre-chosen absolute, whitespace-
+	// free paths for the single batch invocation's input and output
+	// files. The caller (cmd/eval/main.go) owns creating and cleaning
+	// them; the runner only reads/writes at these locations.
+	InputPath  string
+	OutputPath string
 }
 
-// RunAll evaluates every query. Operational failures (planner error,
-// CLI error) grade F with the error recorded — a flaky backend should
-// show up in the matrix, not abort the run.
-func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) *Report {
+// RunAll acquires all plans in one batch seam call, then executes and
+// grades each ID-matched outcome. SR-6 per-question failures grade F
+// with the seam's distinguishable error string and the run continues.
+// SR-7 whole-batch aborts return an error and no report — the caller
+// surfaces the abort instead of producing a uniform-F report.
+func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*Report, error) {
+	outcomes, err := r.Batch.Acquire(ctx, queries, r.Manifest, r.InputPath, r.OutputPath)
+	if err != nil {
+		return nil, err
+	}
 	rep := &Report{
 		RanAt:          time.Now().UTC(),
-		PlannerBackend: r.Planner.Name(),
+		PlannerBackend: r.Batch.PlannerName(),
 		Transport:      "cli",
 		StateDir:       r.State.StateDir,
 		CorpusMessages: r.State.Ingested,
 		SkippedDM:      r.State.SkippedDM,
 	}
+	// Index outcomes by ID. Acquire guarantees one entry per input
+	// query in queries order, but ID lookup keeps the runner
+	// output-order-independent.
+	byID := make(map[string]BatchOutcome, len(outcomes))
+	for _, o := range outcomes {
+		byID[o.QueryID] = o
+	}
 	for _, q := range queries {
 		start := time.Now()
-		res := r.runOne(ctx, q)
+		res := r.runOne(ctx, q, byID[q.ID])
 		res.Elapsed = json.Number(fmt.Sprintf("%.2f", time.Since(start).Seconds()))
 		rep.Results = append(rep.Results, res)
 		fmt.Fprintf(log, "  [%s] %-28s %s\n", res.Grade, q.ID, res.Reasoning)
@@ -79,25 +107,31 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) *Re
 		grades = append(grades, res.Grade)
 	}
 	rep.Rollup = Rollup(grades)
-	return rep
+	return rep, nil
 }
 
-func (r *Runner) runOne(ctx context.Context, q Query) QueryResult {
+// runOne consumes the seam outcome for one question. A per-question
+// failure (BatchOutcome.OK == false) grades F with the outcome's
+// distinguishable error string; a successful outcome executes and
+// grades the ID-matched plan exactly as before.
+func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) QueryResult {
 	res := QueryResult{
 		QueryID:  q.ID,
 		Category: q.Category,
 		Question: q.Question,
 		Expected: q.Expected,
 	}
-	plan, err := r.Planner.PlanQuery(ctx, q.Question)
-	if err != nil {
-		res.Grade, res.Error = "F", err.Error()
-		res.Reasoning = "planner error"
+	// raw_invocation is recorded whenever the seam preserved one — this
+	// covers OK plans AND parse-error/unmapped-flag F rows (SR-9).
+	res.RawInvocation = outcome.RawInvocation
+	if !outcome.OK {
+		res.Grade, res.Error = "F", outcome.Err
+		res.Reasoning = "batch planner: " + string(outcome.FailClass)
 		return res
 	}
-	res.Plan = plan
+	res.Plan = outcome.Plan
 
-	envs, argv, err := r.Exec.Run(ctx, plan)
+	envs, argv, err := r.Exec.Run(ctx, outcome.Plan)
 	res.Argv = argv
 	if err != nil {
 		res.Grade, res.Error = "F", err.Error()

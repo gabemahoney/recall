@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,6 +25,38 @@ import (
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 	"github.com/gabemahoney/recall/test/eval/harness"
 )
+
+// unavailableInvoker is the placeholder BatchInvoker wired in this
+// build. The real claude-CLI invoker lands in Epic t1.ou8.y2; until
+// then any cmd/eval run reaches state build then hard-aborts with a
+// distinguishable SR-7 invoker-error abort. No anthropic/llama
+// fallback exists on this path.
+type unavailableInvoker struct{}
+
+func (unavailableInvoker) Name() string { return "unavailable" }
+func (unavailableInvoker) Invoke(_ context.Context, _, _ string) error {
+	return errors.New("skill invoker not available in this build")
+}
+
+// repoRoot walks up from start looking for go.mod. It's used to
+// anchor the batch input/output temp files under the repo root per
+// the Epic t1.ou8.1a permission-model amendment.
+func repoRoot(start string) (string, error) {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("could not locate go.mod above %s", start)
+		}
+		dir = parent
+	}
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -34,7 +67,9 @@ func main() {
 
 func run() error {
 	root := flag.String("root", "test/eval", "eval suite root directory")
-	plannerKind := flag.String("planner", "auto", "planner backend: auto, anthropic, llama")
+	// -planner is preserved as a parsed-but-inert flag; the runner path
+	// no longer constructs NewPlanner. Epic t1.ou8.1k deletes the flag.
+	_ = flag.String("planner", "auto", "(inert) planner backend: retained for CLI compatibility until Epic t1.ou8.1k")
 	stateDir := flag.String("state-dir", "", "recall state directory (default: a fresh temp dir, removed on exit)")
 	only := flag.String("query", "", "run only the query with this id")
 	out := flag.String("out", "", "report path (default <root>/results/last-run.json)")
@@ -66,12 +101,6 @@ func run() error {
 		}
 		queries = filtered
 	}
-
-	planner, err := harness.NewPlanner(*plannerKind, m)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("planner: %s\n", planner.Name())
 
 	dir := *stateDir
 	if dir == "" {
@@ -119,9 +148,48 @@ func run() error {
 		},
 	}
 
-	runner := &harness.Runner{Manifest: m, State: state, Planner: planner, Exec: exec}
+	// Batch input/output temp files must live UNDER the repo root
+	// (Epic t1.ou8.1a permission-model amendment): the claude-CLI
+	// invoker Epic t1.ou8.y2 will only be allowed to Read/Write in-cwd.
+	// Absolute, whitespace-free paths in a git-ignored temp dir,
+	// cleaned up after the run.
+	rr, err := repoRoot(*root)
+	if err != nil {
+		return err
+	}
+	batchParent := filepath.Join(rr, "test", "eval", ".batch-tmp")
+	if err := os.MkdirAll(batchParent, 0o755); err != nil {
+		return fmt.Errorf("mkdir batch temp parent: %w", err)
+	}
+	batchTmp, err := os.MkdirTemp(batchParent, "run-")
+	if err != nil {
+		return fmt.Errorf("mkdir batch temp: %w", err)
+	}
+	defer os.RemoveAll(batchTmp)
+	inputPath := filepath.Join(batchTmp, "input.json")
+	outputPath := filepath.Join(batchTmp, "output.json")
+
+	seam := &harness.BatchSeam{
+		Invoker:      unavailableInvoker{},
+		StateDir:     dir,
+		ConceptsPath: conceptsPath,
+		Log:          os.Stdout,
+	}
+	fmt.Printf("planner: %s\n", seam.PlannerName())
+
+	runner := &harness.Runner{
+		Manifest:   m,
+		State:      state,
+		Batch:      seam,
+		Exec:       exec,
+		InputPath:  inputPath,
+		OutputPath: outputPath,
+	}
 	fmt.Printf("running %d queries ...\n", len(queries))
-	rep := runner.RunAll(ctx, queries, os.Stdout)
+	rep, err := runner.RunAll(ctx, queries, os.Stdout)
+	if err != nil {
+		return err
+	}
 
 	harness.SortResults(rep.Results)
 	harness.PrintReport(os.Stdout, rep)

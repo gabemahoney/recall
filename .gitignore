@@ -3,3 +3,8 @@
 
 # Local agent state
 /.claude/
+
+# cmd/eval batch seam input/output temp files (SR-8.4 amendment:
+# must live under the repo root; the harness cleans them up on exit
+# but a crash may leave residue).
+/test/eval/.batch-tmp/
