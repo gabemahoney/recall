@@ -3,9 +3,9 @@ package testkit
 // Cross-surface query runner (SR-10.2, E10 Task 4 subtask s5). Exported
 // infrastructure that lets an acceptance test drive one SurfaceRequest
 // through the CLI (subprocess), REST (loopback POST), and MCP (SDK
-// client over unix socket) surfaces against the SAME resident
-// `recall serve` process, then structurally compare the *core.Page each
-// returned.
+// client over loopback Streamable HTTP) surfaces against the SAME
+// resident `recall serve` process, then structurally compare the
+// *core.Page each returned.
 //
 // # Shape and forward compatibility (see queryrunner.go)
 //
@@ -60,7 +60,6 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 )
 
@@ -69,7 +68,8 @@ import (
 // harness with the lifecycle tests sees identical behaviour.
 const (
 	// DefaultReadinessTimeout bounds the wait for BOTH surfaces (REST
-	// loopback + MCP unix socket) to accept a connection after Start.
+	// loopback + MCP loopback Streamable HTTP) to answer at the HTTP
+	// level after Start.
 	DefaultReadinessTimeout = 15 * time.Second
 
 	// DefaultShutdownTimeout bounds the SIGTERM → Wait window on Close.
@@ -77,9 +77,9 @@ const (
 	// budget; tight enough that a hung shutdown fails the suite.
 	DefaultShutdownTimeout = 20 * time.Second
 
-	// mcpDialTimeout bounds the socket dial + SDK initialize handshake.
-	// Independent of readiness — readiness already proved the socket
-	// accepts a connection.
+	// mcpDialTimeout bounds the MCP Streamable HTTP connect + SDK
+	// initialize handshake. Independent of readiness — readiness
+	// already proved the SDK handler answers at the HTTP level.
 	mcpDialTimeout = 5 * time.Second
 
 	// httpDefaultTimeout bounds one REST round-trip. Generous for -race.
@@ -166,6 +166,11 @@ type ServeOptions struct {
 	// ephemeral port from :0"; pinning is useful for the startup-
 	// failure scenario where a test pre-occupies the port.
 	RESTPort int
+
+	// MCPPort pins the MCP loopback port. Zero means "pick a free
+	// ephemeral port from :0"; pinning is useful for the startup-
+	// failure scenario where a test pre-occupies the port.
+	MCPPort int
 }
 
 // ServeHarness owns one live `recall serve` subprocess plus the
@@ -173,11 +178,16 @@ type ServeOptions struct {
 // exported so tests can inspect the buffered subprocess output on a
 // failure without another accessor.
 type ServeHarness struct {
-	StateDir   string
-	RESTPort   int
-	BaseURL    string
-	SocketPath string
-	BinPath    string
+	StateDir string
+	RESTPort int
+	BaseURL  string
+	// MCPPort is the resolved MCP loopback port and MCPURL is the
+	// base URL the SDK Streamable HTTP client points its Endpoint at
+	// (the transport mounts its handler at the root path). Analogous
+	// to RESTPort/BaseURL.
+	MCPPort int
+	MCPURL  string
+	BinPath string
 
 	// Env is the caller-supplied ServeOptions.Env recorded at
 	// StartServe time. RunCLI appends it to sanitisedServeEnv() so
@@ -319,6 +329,13 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 			return nil, err
 		}
 	}
+	mcpPort := opts.MCPPort
+	if mcpPort == 0 {
+		mcpPort, err = PickFreePort()
+		if err != nil {
+			return nil, err
+		}
+	}
 	readiness := opts.ReadinessTimeout
 	if readiness == 0 {
 		readiness = DefaultReadinessTimeout
@@ -327,7 +344,6 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	if shutdown == 0 {
 		shutdown = DefaultShutdownTimeout
 	}
-	socketPath := mcp.SocketPath(opts.StateDir)
 
 	// E15 t3.o7w.zn.3b.fy wired the config loader into serve; every
 	// resident process now refuses on a missing model_config.yaml.
@@ -344,6 +360,7 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		"--state-dir", opts.StateDir,
 		"serve",
 		"--rest-port", fmt.Sprintf("%d", port),
+		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
 	cmd.Stdout = buf
@@ -355,14 +372,15 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		StateDir:        opts.StateDir,
 		RESTPort:        port,
 		BaseURL:         fmt.Sprintf("http://127.0.0.1:%d", port),
-		SocketPath:      socketPath,
+		MCPPort:         mcpPort,
+		MCPURL:          fmt.Sprintf("http://127.0.0.1:%d", mcpPort),
 		BinPath:         bin,
 		Env:             append([]string(nil), opts.Env...),
 		Cmd:             cmd,
 		Output:          buf,
 		shutdownTimeout: shutdown,
 	}
-	if err := waitForServeReadiness(port, socketPath, readiness); err != nil {
+	if err := waitForServeReadiness(port, h.MCPURL, readiness); err != nil {
 		_ = h.Close()
 		return nil, fmt.Errorf("readiness: %w (subprocess output: %s)", err, buf.String())
 	}
@@ -592,27 +610,24 @@ func restBody(req SurfaceRequest) map[string]any {
 	return out
 }
 
-// RunMCP calls the recall_query MCP tool over the harness's unix
-// socket, decodes the TextContent JSON (which the server writes
-// byte-identical to StructuredContent — see internal/mcp/render.go),
-// and returns the *core.Page.
+// RunMCP calls the recall_query MCP tool over the harness's loopback
+// Streamable HTTP transport, decodes the TextContent JSON (which the
+// server writes byte-identical to StructuredContent — see
+// internal/mcp/render.go), and returns the *core.Page.
 //
 // A fresh SDK session is opened per call because CallTool is stateful
 // only within a session and the runner has no reason to share one
-// across surfaces. Session/connection teardown is deferred so a caller
-// that fails midway does not leak fds.
+// across surfaces. Session teardown is deferred so a caller that
+// fails midway does not leak the session.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
 	}
-	session, conn, err := DialMCPSocket(ctx, h.SocketPath)
+	session, err := DialMCPHTTP(ctx, h.MCPURL)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_ = session.Close()
-		_ = conn.Close()
-	}()
+	defer func() { _ = session.Close() }()
 
 	args := mcpArgs(req)
 	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
@@ -690,21 +705,17 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 	return out
 }
 
-// DialMCPSocket dials the unix socket, wraps the conn in an
-// sdk.IOTransport, and drives the SDK client initialize handshake.
-// Returns the live session PLUS the underlying net.Conn so the caller
-// can close both — the SDK's read/write halves may not each safely
-// close the fd, so we mirror the acceptance suite's discipline: wrap
-// the writer half as a no-op close and close the raw conn exactly once
-// from the caller side.
-func DialMCPSocket(ctx context.Context, socketPath string) (*sdk.ClientSession, net.Conn, error) {
-	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
-	if err != nil {
-		return nil, nil, fmt.Errorf("dial %q: %w", socketPath, err)
-	}
-	transport := &sdk.IOTransport{
-		Reader: io.NopCloser(conn),
-		Writer: nopWriteCloseConn{conn},
+// DialMCPHTTP opens an SDK client session over the MCP Streamable
+// HTTP transport pointed at baseURL (the harness's MCPURL — the
+// internal/mcp transport mounts its handler at the root path, so the
+// Endpoint is the bare base URL). MaxRetries is left at the SDK
+// default. Returns the live *sdk.ClientSession; the caller closes it
+// (session.Close tears the HTTP session down — there is no raw
+// net.Conn to manage over HTTP). This is the single canonical
+// MCP-dial helper.
+func DialMCPHTTP(ctx context.Context, baseURL string) (*sdk.ClientSession, error) {
+	transport := &sdk.StreamableClientTransport{
+		Endpoint: baseURL,
 	}
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    "recall-testkit-surface",
@@ -714,19 +725,10 @@ func DialMCPSocket(ctx context.Context, socketPath string) (*sdk.ClientSession, 
 	defer cancel()
 	session, err := client.Connect(dialCtx, transport, nil)
 	if err != nil {
-		_ = conn.Close()
-		return nil, nil, fmt.Errorf("MCP connect: %w", err)
+		return nil, fmt.Errorf("MCP connect: %w", err)
 	}
-	return session, conn, nil
+	return session, nil
 }
-
-// nopWriteCloseConn wraps a net.Conn so the SDK's io.WriteCloser side
-// does not close the underlying fd. Same discipline as the acceptance
-// suite's helper — one Close call, from the caller.
-type nopWriteCloseConn struct{ net.Conn }
-
-// Close is a no-op; the raw conn is closed once by the caller.
-func (nopWriteCloseConn) Close() error { return nil }
 
 // mcpTextOf returns the concatenation of every TextContent block on a
 // CallToolResult. Success and error paths both emit a single block; a
@@ -927,14 +929,23 @@ func sanitisedServeEnv() []string {
 	return out
 }
 
-// waitForServeReadiness polls both the REST loopback port and the MCP
-// unix socket until each accepts a connection or the deadline elapses.
-// Mirrors serve_lifecycle_test.go's waitForReadiness verbatim so a
-// caller sharing a harness sees identical readiness semantics.
-func waitForServeReadiness(restPort int, socketPath string, timeout time.Duration) error {
+// waitForServeReadiness polls the REST loopback port (a bare TCP
+// accept) and the MCP Streamable HTTP surface (an HTTP-level probe
+// the SDK handler itself answers) until both are ready or the
+// deadline elapses.
+//
+// The MCP check is deliberately NOT a bare TCP dial: the SDK
+// Streamable HTTP handler is only meaningfully up once it answers an
+// HTTP request. We POST an MCP-shaped body and treat ANY
+// handler-originated HTTP response (any status code — the handler
+// answers 400/405/406/200 depending on headers, all of which prove
+// the handler is mounted and serving) as ready. Only a connection-
+// level failure (dial refused, no response) is "not yet ready".
+func waitForServeReadiness(restPort int, mcpURL string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	restAddr := fmt.Sprintf("127.0.0.1:%d", restPort)
 	restReady, mcpReady := false, false
+	probeClient := &http.Client{Timeout: 200 * time.Millisecond}
 	for time.Now().Before(deadline) {
 		if !restReady {
 			if c, err := net.DialTimeout("tcp", restAddr, 200*time.Millisecond); err == nil {
@@ -943,11 +954,8 @@ func waitForServeReadiness(restPort int, socketPath string, timeout time.Duratio
 			}
 		}
 		if !mcpReady {
-			if _, err := os.Stat(socketPath); err == nil {
-				if c, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond); err == nil {
-					_ = c.Close()
-					mcpReady = true
-				}
+			if mcpHandlerAnswers(probeClient, mcpURL) {
+				mcpReady = true
 			}
 		}
 		if restReady && mcpReady {
@@ -956,6 +964,29 @@ func waitForServeReadiness(restPort int, socketPath string, timeout time.Duratio
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("readiness timeout: rest=%v mcp=%v", restReady, mcpReady)
+}
+
+// mcpHandlerAnswers issues one MCP-shaped POST at the Streamable HTTP
+// endpoint and reports whether the SDK handler produced ANY HTTP
+// response. A returned response (regardless of status code) proves the
+// handler is mounted and serving; a transport error (connection
+// refused, timeout before headers) means the surface is not up yet.
+func mcpHandlerAnswers(client *http.Client, baseURL string) bool {
+	body := strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`)
+	req, err := http.NewRequest(http.MethodPost, baseURL, body)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return true
 }
 
 // moduleRootFromRuntime walks up from this source file until a go.mod

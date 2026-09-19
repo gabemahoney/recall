@@ -58,9 +58,10 @@ var ReleaseEndpointEnvVars = []string{
 }
 
 // DefaultReleaseReadinessTimeout bounds the wait for BOTH the resident
-// process's REST + MCP sockets to accept a connection AND the release
-// harness's model-config probe to return. Real TEI cold-start can take a
-// few seconds; a generous ceiling keeps flakes off the release gate.
+// process's REST + MCP loopback surfaces to answer at the HTTP level
+// AND the release harness's model-config probe to return. Real TEI
+// cold-start can take a few seconds; a generous ceiling keeps flakes
+// off the release gate.
 const DefaultReleaseReadinessTimeout = 30 * time.Second
 
 // releaseProbeTimeout bounds the single /info probe used to identify the

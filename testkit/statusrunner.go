@@ -13,7 +13,7 @@ package testkit
 // The E10 charter pins that new surface executors land in a new file
 // rather than a rewrite of surfacerunner.go. This file is that new
 // file for the status operation. The three executors here reuse the
-// harness's env / bin path / base URL / socket path unchanged; they
+// harness's env / bin path / base URL unchanged; they
 // share exactly one thing with the query executors — the ServeHarness
 // they run against — so a single `serve` process serves both
 // operations under a single test.
@@ -127,24 +127,21 @@ func RunRESTStatus(ctx context.Context, h *ServeHarness) (availability.Status, e
 }
 
 // RunMCPStatus calls the recall_status MCP tool over the harness's
-// unix socket and decodes the TextContent JSON into an
-// availability.Status. The tool takes no arguments; a fresh session is
-// opened per call for the same reason RunMCP does — CallTool is only
-// session-stateful and the runner has no reason to share a session
-// across surfaces.
+// loopback Streamable HTTP transport and decodes the TextContent JSON
+// into an availability.Status. The tool takes no arguments; a fresh
+// session is opened per call for the same reason RunMCP does —
+// CallTool is only session-stateful and the runner has no reason to
+// share a session across surfaces.
 func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
 	var zero availability.Status
 	if h == nil {
 		return zero, errors.New("testkit.RunMCPStatus: nil harness")
 	}
-	session, conn, err := DialMCPSocket(ctx, h.SocketPath)
+	session, err := DialMCPHTTP(ctx, h.MCPURL)
 	if err != nil {
 		return zero, err
 	}
-	defer func() {
-		_ = session.Close()
-		_ = conn.Close()
-	}()
+	defer func() { _ = session.Close() }()
 
 	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
 	defer cancel()

@@ -36,7 +36,7 @@ package mcp
 // external-package alternative would round-trip through
 // sdk.NewInMemoryTransports for an integration-style exercise — the
 // cross-surface acceptance test already covers that path via the
-// unix-socket subprocess harness.
+// Streamable HTTP subprocess harness.
 
 import (
 	"context"

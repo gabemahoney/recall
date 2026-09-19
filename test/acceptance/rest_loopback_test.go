@@ -61,7 +61,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/rest"
 )
 
@@ -83,12 +82,11 @@ const nonLoopbackDialTimeout = 500 * time.Millisecond
 func TestRESTLoopback_Behavioral(t *testing.T) {
 	stateDir := prepareStateDir(t)
 	restPort := pickFreePort(t)
-	socketPath := mcp.SocketPath(stateDir)
 
 	// Detached ctx; we drive teardown via SIGTERM in a deferred
 	// cleanup so the assertion path doesn't race the parent-ctx
 	// cancel wiring startServe registers.
-	cmd, buf := startServe(t, context.Background(), stateDir, restPort)
+	cmd, buf, _, mcpURL := startServe(t, context.Background(), stateDir, restPort)
 	defer func() {
 		if cmd.ProcessState != nil {
 			return
@@ -97,7 +95,7 @@ func TestRESTLoopback_Behavioral(t *testing.T) {
 		_ = waitWithTimeout(t, cmd, serveShutdownTimeout)
 	}()
 
-	if err := waitForReadiness(restPort, socketPath, serveReadinessTimeout); err != nil {
+	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
 		t.Fatalf("readiness: %v\n--- subprocess output ---\n%s", err, buf.String())
 	}
 

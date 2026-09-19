@@ -1,18 +1,20 @@
 package acceptance
 
-// Shared MCP-client-over-unix-socket helpers for the E10 Task 2 MCP
-// acceptance suites (t3.o7w.w7.kw.an — recall_query behavior;
+// Shared MCP-client-over-Streamable-HTTP helpers for the E10 Task 2
+// MCP acceptance suites (t3.o7w.w7.kw.an — recall_query behavior;
 // t3.o7w.w7.kw.y1 — recall_annotate behavior). Owned by tw-query.
 //
 // The helpers here layer on top of serve_lifecycle_test.go's binary
 // harness (requireRecallBin / startServe / prepareStateDir /
-// pickFreePort / waitForReadiness / mcp.SocketPath). What they add:
+// pickFreePort / waitForReadiness / mcpBaseURL). What they add:
 //
-//   - dialMCP: launch `recall serve` against a testkit state dir,
-//     wait for both surfaces to come up, dial the unix socket, hand
-//     back an initialized *sdk.ClientSession, and register t.Cleanup
-//     that closes the session and drains the subprocess. Every MCP
-//     test uses this — the SDK client is not usable until the socket
+//   - startMCPServe: launch `recall serve` against a testkit state
+//     dir (with an ephemeral --mcp-port picked by startServe), wait
+//     for both surfaces to come up via the HTTP-level readiness
+//     probe, dial the MCP Streamable HTTP endpoint, hand back an
+//     initialized *sdk.ClientSession, and register t.Cleanup that
+//     closes the session and drains the subprocess. Every MCP test
+//     uses this — the SDK client is not usable until the HTTP
 //     transport is connected AND the initialize handshake has
 //     succeeded, and Connect() drives both.
 //
@@ -21,24 +23,23 @@ package acceptance
 //     shape as a generic map so the tests do not have to import the
 //     server-side arg types (those live in an internal package).
 //
-//   - parsePage / parseAnnotateResult: decode the tool's TextContent
-//     JSON into the shared core.Page / core.AnnotateResult shapes.
-//     Per internal/mcp/render.go the server writes byte-identical
-//     JSON into StructuredContent and TextContent; we parse the text
-//     form so we exercise the fallback path a minimal MCP client
-//     would take (and avoid a second decode step out of `any`).
+//   - decodePage / textOf: decode the tool's TextContent JSON into
+//     the shared core.Page shape. Per internal/mcp/render.go the
+//     server writes byte-identical JSON into StructuredContent and
+//     TextContent; we parse the text form so we exercise the
+//     fallback path a minimal MCP client would take (and avoid a
+//     second decode step out of `any`).
 //
 // The subprocess launch model is deliberate: the transport under
-// test IS the unix socket wired inside the resident `recall serve`
-// process. Building an in-process SDK server would sidestep exactly
-// the code path the E10 Task 2 tickets pin.
+// test IS the Streamable HTTP listener wired inside the resident
+// `recall serve` process (the SDK handler is mounted at the root
+// path, so the MCP base URL is http://127.0.0.1:<mcp-port> with no
+// path suffix). Building an in-process SDK server would sidestep
+// exactly the code path the E10 Task 2 tickets pin.
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -47,7 +48,6 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -55,15 +55,16 @@ import (
 // Fields are exported so a test can, e.g., inspect the subprocess's
 // buffered output on failure without another helper.
 type mcpTest struct {
-	StateDir   string
-	SocketPath string
-	Session    *sdk.ClientSession
-	Cmd        *exec.Cmd
-	Output     *safeBuffer
+	StateDir string
+	MCPPort  int
+	MCPURL   string
+	Session  *sdk.ClientSession
+	Cmd      *exec.Cmd
+	Output   *safeBuffer
 }
 
-// mcpClientDialTimeout bounds the socket dial and initialize
-// handshake. The socket has already been proven reachable by
+// mcpClientDialTimeout bounds the HTTP dial and initialize handshake.
+// The Streamable HTTP surface has already been proven reachable by
 // waitForReadiness; this budget is the SDK-side round-trip.
 const mcpClientDialTimeout = 5 * time.Second
 
@@ -74,10 +75,14 @@ const mcpSubprocessShutdown = 15 * time.Second
 
 // startMCPServe launches `recall serve` against a testkit-prepared
 // state dir, waits for both surfaces to come up, dials the MCP
-// unix socket via an sdk.IOTransport backed by the raw conn, and
-// runs the initialize handshake. The returned mcpTest carries the
-// live *sdk.ClientSession plus enough context for a failure post-
-// mortem. t.Cleanup tears down the session and the subprocess.
+// Streamable HTTP endpoint via the SDK client transport, and runs
+// the initialize handshake. The returned mcpTest carries the live
+// *sdk.ClientSession plus enough context for a failure post-mortem.
+// t.Cleanup tears down the session and the subprocess.
+//
+// startServe picks the ephemeral --mcp-port and returns both the
+// port and its loopback base URL; startMCPServe threads those through
+// the HTTP-level readiness wait and the SDK dial.
 //
 // The state dir is prepared via testkit.Load with h.Close() called
 // before the subprocess starts so SQLite is not double-opened —
@@ -92,33 +97,33 @@ func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 	stateDir := h.StateDir
 
 	restPort := pickFreePort(t)
-	socketPath := mcp.SocketPath(stateDir)
 
 	// Detached ctx: we drive shutdown deterministically in t.Cleanup
 	// via SIGTERM rather than by parent-ctx cancel — the ctx-cancel
 	// path in startServe would race the CallTool sequences.
-	cmd, buf := startServe(t, context.Background(), stateDir, restPort)
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, restPort)
 
-	if err := waitForReadiness(restPort, socketPath, serveReadinessTimeout); err != nil {
+	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
 	}
 
-	session, err := dialMCPSocket(t, socketPath)
+	session, err := dialMCPHTTP(t, mcpURL)
 	if err != nil {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		_ = cmd.Wait()
-		t.Fatalf("dial MCP socket %q: %v\n--- subprocess output ---\n%s",
-			socketPath, err, buf.String())
+		t.Fatalf("dial MCP HTTP %q: %v\n--- subprocess output ---\n%s",
+			mcpURL, err, buf.String())
 	}
 
 	mt := &mcpTest{
-		StateDir:   stateDir,
-		SocketPath: socketPath,
-		Session:    session,
-		Cmd:        cmd,
-		Output:     buf,
+		StateDir: stateDir,
+		MCPPort:  mcpPort,
+		MCPURL:   mcpURL,
+		Session:  session,
+		Cmd:      cmd,
+		Output:   buf,
 	}
 	t.Cleanup(func() { mt.teardown(t) })
 	return mt
@@ -149,45 +154,20 @@ func (mt *mcpTest) teardown(t *testing.T) {
 	}
 }
 
-// dialMCPSocket dials the unix socket and drives the SDK client's
-// initialize handshake, mirroring the server's IOTransport-over-
-// net.Conn wiring in internal/mcp/transport.go. Returns a live
-// *sdk.ClientSession.
-func dialMCPSocket(t *testing.T, socketPath string) (*sdk.ClientSession, error) {
+// dialMCPHTTP dials the MCP Streamable HTTP endpoint via the SDK
+// client's StreamableClientTransport and drives the initialize
+// handshake against the subprocess's resolved loopback base URL
+// (the SDK handler is mounted at the root path, so baseURL carries
+// no path suffix). Returns a live *sdk.ClientSession; the session
+// owns the HTTP transport teardown — there is no raw net.Conn to
+// manage, so no t.Cleanup conn-close is needed here (the session
+// Close happens in teardown). Mirrors testkit.DialMCPHTTP.
+func dialMCPHTTP(t *testing.T, baseURL string) (*sdk.ClientSession, error) {
 	t.Helper()
-	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
-	}
-	// The SDK closes the transport when the session closes; wrap the
-	// conn so the reader and writer halves cannot each independently
-	// close the underlying fd. The transport package uses the same
-	// discipline server-side.
-	transport := &sdk.IOTransport{
-		Reader: io.NopCloser(conn),
-		Writer: nopWriteCloseConn{conn},
-	}
-	client := sdk.NewClient(&sdk.Implementation{
-		Name:    "recall-acceptance-client",
-		Version: "0.1.0",
-	}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), mcpClientDialTimeout)
 	defer cancel()
-	session, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("connect: %w", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return session, nil
+	return testkit.DialMCPHTTP(ctx, baseURL)
 }
-
-// nopWriteCloseConn wraps a net.Conn so its Close call on the SDK's
-// io.WriteCloser side is a no-op — the raw conn is closed exactly
-// once via the t.Cleanup registered in dialMCPSocket.
-type nopWriteCloseConn struct{ net.Conn }
-
-func (nopWriteCloseConn) Close() error { return nil }
 
 // callRecallQuery invokes the recall_query tool with the given
 // argument map and returns the raw CallToolResult. Callers that

@@ -204,9 +204,9 @@ type inProcessStatusHarness struct {
 	// harness-consuming test can drive real corpus-backed
 	// core.QueryPage calls through the same *store.Store the harness's
 	// probes read.
-	handle    *testkit.Handle
-	restURL   string
-	mcpSocket string
+	handle  *testkit.Handle
+	restURL string
+	mcpURL  string
 }
 
 // startInProcessStatusHarness builds the shared availability.Probes
@@ -284,13 +284,14 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		restWG.Wait()
 	})
 
-	// MCP server bound to a socket under the load's state dir.
+	// MCP server on an ephemeral loopback port (Addr() resolves the
+	// bound host:port after ready).
 	mcpDeps := mcp.Deps{
 		Query:    panicMCPQuery(t),
 		Annotate: panicMCPAnnotate(t),
 		Status:   mcp.StatusFunc(statusFn),
 	}
-	mcpSrv := mcp.New(handle.StateDir, mcpDeps)
+	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})
 	mcpCtx, mcpCancel := context.WithCancel(context.Background())
 	var mcpWG sync.WaitGroup
@@ -321,7 +322,7 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		fakeTail:  fakeTail,
 		handle:    handle,
 		restURL:   "http://" + restSrv.Addr(),
-		mcpSocket: mcpSrv.Addr(),
+		mcpURL:    "http://" + mcpSrv.Addr(),
 	}
 }
 
@@ -384,20 +385,20 @@ func (h *inProcessStatusHarness) timeStatusREST(ctx context.Context, bound time.
 	return resp.StatusCode, body, nil
 }
 
-// timeStatusMCP calls the recall_status tool over the harness's unix
-// socket under a bounded sub-context and fails if latency exceeds bound.
+// timeStatusMCP calls the recall_status tool over the harness's HTTP
+// MCP endpoint under a bounded sub-context and fails if latency
+// exceeds bound. The bound applies to the CallTool round-trip.
 func (h *inProcessStatusHarness) timeStatusMCP(ctx context.Context, bound time.Duration) (availability.Status, error) {
 	var zero availability.Status
 	callCtx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 
-	session, conn, err := testkit.DialMCPSocket(callCtx, h.mcpSocket)
+	session, err := testkit.DialMCPHTTP(callCtx, h.mcpURL)
 	if err != nil {
 		return zero, err
 	}
 	defer func() {
 		_ = session.Close()
-		_ = conn.Close()
 	}()
 
 	start := time.Now()

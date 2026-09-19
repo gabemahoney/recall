@@ -1,133 +1,123 @@
 // Package mcp hosts the Model Context Protocol binding surface of
 // the recall serve process (SR-7.1, SR-7.2). This file wires the
-// SDK server built in server.go onto a unix-domain-socket listener
-// under the surface-agnostic serve.Server lifecycle contract:
+// SDK server built in server.go onto a loopback-only TCP listener
+// serving the MCP Streamable HTTP transport under the surface-
+// agnostic serve.Server lifecycle contract, mirroring
+// internal/rest/server.go:
 //
-//   - bind a unix socket at SocketPath(stateDir) — one canonical
-//     path per state directory, colocated with recall.db so it
-//     inherits the directory's ownership/permissions;
-//   - close readyCh once the socket is bound (SR-7.2 readiness
+//   - bind a single TCP listener at LoopbackHost:port — the bind
+//     host is hard-coded to 127.0.0.1, so no operator flag, config
+//     file, or environment variable can move the listener off-host;
+//   - mount go-sdk's NewStreamableHTTPHandler (returning the shared
+//     newSDKServer handle) on an http.Server so every HTTP session
+//     is multiplexed by the SDK's own Streamable HTTP machinery —
+//     no per-connection accept loop, no local listener file;
+//   - close readyCh once the listener is bound (SR-7.2 readiness
 //     contract), so a caller that observes readiness can safely
-//     dial the socket;
-//   - accept until the caller's ctx is cancelled or Shutdown is
-//     called; each accepted connection gets its own MCP session
-//     (SDK's Server.Run over an IOTransport on the conn);
-//   - on shutdown, close the listener, close every live conn to
-//     unblock its in-flight session, wait for the accept loop and
-//     every session goroutine to return, then remove the socket
-//     file so the next start does not fail on stale state.
+//     issue an MCP request;
+//   - serve until the caller's ctx is cancelled or Shutdown is
+//     called; on shutdown drain in-flight sessions cleanly, honoring
+//     ctx as the drain deadline.
 //
-// # Why one Server.Run per connection
+// # One shared SDK server, session-multiplexed by the handler
 //
-// The SDK's Server.Run "runs the server over the given transport,
-// which must be persistent … a convenience for servers that handle
-// a single session (or one session at a time)". A unix socket
-// yields one persistent stream per accept — the natural pairing.
-// Multiple concurrent clients each hold their own session with the
-// SAME sdk.Server handle (tool set + implementation info are
-// shared), so registration lives once in server.go and every
-// accepted conn is a bind-and-Run against the shared server.
+// The SDK's StreamableHTTPHandler creates or looks up an MCP session
+// per HTTP session, all against the SAME sdk.Server handle (tool set
+// + implementation info are process-wide). Registration therefore
+// lives once in server.go; this file only builds the handler over
+// that shared handle and drives the HTTP lifecycle. Multiple
+// concurrent clients each hold their own MCP session against the one
+// server.
+//
+// # Loopback discipline is structural
+//
+// The constructor takes ONLY a port; the bind host is hard-coded to
+// 127.0.0.1 (loopbackHost). A grep for net.Listen in this package
+// must return exactly one call, and it must hard-code the loopback
+// host. Mirrors internal/rest.LoopbackHost, but the constant is
+// package-local — importing internal/rest would broaden this
+// package's import charter.
 //
 // # Binding constraint
 //
 // The E10 charter pins this package's imports to
-// core/coretype/config/serve/stdlib + the MCP SDK. The store handle
-// and embedder reach the tool handlers through Deps closures the
-// resident-process assembler (cmd/recall/serve.go) binds — this
-// package never sees internal/store, internal/worker,
-// internal/embed, or internal/llm directly.
+// core/coretype/config/serve/availability/stdlib + the MCP SDK
+// (net/http permitted). The store handle and embedder reach the tool
+// handlers through Deps closures the resident-process assembler
+// (cmd/recall/serve.go) binds — this package never sees
+// internal/store, internal/worker, internal/embed, or internal/llm
+// directly.
 package mcp
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"os"
-	"path/filepath"
+	"net/http"
+	"strconv"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
-// SocketFileName is the socket basename inside the state directory.
-// Chosen to sort adjacent to recall.db for operator-visible
-// directory listings.
-const SocketFileName = "mcp.sock"
+// loopbackHost is the ONLY host this package will ever bind. Kept
+// package-local (rather than importing internal/rest.LoopbackHost)
+// so this package's import charter stays core/coretype/config/serve/
+// availability/stdlib + MCP SDK; changing it is a design-review
+// event, not a routine edit.
+const loopbackHost = "127.0.0.1"
 
-// SocketPath returns the deterministic unix-socket path for a given
-// resolved state directory. Callers (tests, MCP clients on the
-// same box, log messages) share this one resolver.
-func SocketPath(stateDir string) string {
-	return filepath.Join(stateDir, SocketFileName)
-}
+// DefaultReadHeaderTimeout bounds the header-read phase of an
+// incoming request. An http.Server that never times out a slow
+// client is a resource leak waiting for its first probe; a small
+// default keeps the transport safe.
+const DefaultReadHeaderTimeout = 10 * time.Second
 
 // Server is the MCP transport's lifecycle handle. Construct via
 // [New]; the zero value is not usable. Server satisfies
 // [serve.Server] so a [serve.Host] can drive it alongside the REST
 // surface without either package knowing about the other.
 type Server struct {
-	stateDir string
-	path     string
+	port int
 
-	// sdk is the modelcontextprotocol/go-sdk server whose tools
-	// were registered in server.go. Every accepted unix connection
-	// spins up a Server.Run against this shared handle — tool set
-	// + implementation info are process-wide, one session per conn.
+	// sdk is the modelcontextprotocol/go-sdk server whose tools were
+	// registered in server.go. The Streamable HTTP handler returns
+	// this shared handle for every HTTP session — tool set +
+	// implementation info are process-wide, one MCP session per HTTP
+	// session, all multiplexed by the SDK handler.
 	sdk *sdk.Server
 
-	// sessionCtx / sessionCancel drive the ctx-cancel path into
-	// every in-flight sdk.Server.Run. Shutdown cancels sessionCtx
-	// so each Run sees ctx.Done() and closes its session; combined
-	// with the conn-close below (which unblocks the underlying
-	// IOTransport read) that gives a two-signal drain even when a
-	// client leaves the socket idle mid-request.
-	sessionCtx    context.Context
-	sessionCancel context.CancelFunc
-
-	// mu guards the listener + conns map. Start assigns them
-	// (before closing readyCh); Shutdown consumes them.
-	mu    sync.Mutex
-	ln    net.Listener
-	conns map[net.Conn]struct{}
-
-	// closing is set by Shutdown (or by the ctx-watcher inside
-	// Start) so the Accept loop distinguishes the expected "use of
-	// closed network connection" from a genuine accept failure.
-	// atomic so Accept-loop reads do not race Shutdown's write on
-	// a fast shutdown path.
-	closing atomic.Bool
-
-	// wg tracks in-flight session goroutines. Shutdown waits on
-	// this after closing the listener + all live conns so the
-	// socket-file removal races nothing.
-	wg sync.WaitGroup
+	// mu guards the http.Server / address assignment. Start writes
+	// them once (before closing readyCh) and Shutdown/Addr read them.
+	mu   sync.Mutex
+	hs   *http.Server
+	addr string
 }
 
 // Compile-time proof this type still satisfies the coordinator's
 // Server contract.
 var _ serve.Server = (*Server)(nil)
 
-// New constructs an MCP transport Server whose listener lives at
-// SocketPath(stateDir) and whose SDK server exposes the two recall
-// tools (recall_query, recall_annotate) implemented against deps.
+// New constructs an MCP transport Server bound to loopbackHost:port
+// whose SDK server exposes the three recall tools (recall_query,
+// recall_annotate, recall_status) implemented against deps. Port 0
+// is a legitimate "pick an ephemeral port" value that tests use; the
+// caller retrieves the resolved address via [Server.Addr] after
+// readiness.
 //
-// deps.Query and deps.Annotate must be non-nil — the underlying
-// registration panics otherwise; a wiring bug should fail loud at
-// construction rather than mid-request. The state directory MUST
-// already exist (the caller's OpenRuntime / ResolveStateDir
-// contract) — this constructor does no filesystem work; binding
-// happens in Start.
-func New(stateDir string, deps Deps) *Server {
+// deps.Query, deps.Annotate, and deps.Status must be non-nil — the
+// underlying registration panics otherwise; a wiring bug should fail
+// loud at construction rather than mid-request. The bind host stays
+// hard-coded to loopbackHost — no configuration path can move the
+// bind off loopback.
+func New(port int, deps Deps) *Server {
 	return &Server{
-		stateDir: stateDir,
-		path:     SocketPath(stateDir),
-		sdk:      newSDKServer(deps),
-		conns:    make(map[net.Conn]struct{}),
+		port: port,
+		sdk:  newSDKServer(deps),
 	}
 }
 
@@ -135,180 +125,84 @@ func New(stateDir string, deps Deps) *Server {
 // prefixes.
 func (s *Server) Name() string { return "mcp" }
 
-// Addr returns the socket path this server binds to. Available
-// before Start is called so tests can dial it after readiness.
-func (s *Server) Addr() string { return s.path }
-
-// Start removes any stale predecessor socket, binds the unix
-// listener, closes readyCh, and accepts connections until ctx is
-// cancelled or Shutdown is called. Each accepted connection gets
-// its own SDK session via sdk.Server.Run over an IOTransport that
-// reads/writes on the conn. Returns nil on graceful shutdown; any
-// other error is a genuine bind or accept failure.
-func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
-	// Remove a stale socket from a crashed predecessor. os.Remove
-	// on a non-existent path is not-exist, which we tolerate; any
-	// other stat/permission error surfaces so the operator sees
-	// the real reason bind will fail.
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("mcp: remove stale socket %q: %w", s.path, err)
-	}
-
-	ln, err := net.Listen("unix", s.path)
-	if err != nil {
-		return fmt.Errorf("mcp: bind unix %q: %w", s.path, err)
-	}
-
-	sessionCtx, sessionCancel := context.WithCancel(ctx)
+// Addr returns the resolved listen address (host:port) once Start
+// has bound the listener. Before Start completes bind it returns the
+// empty string. Useful for tests that request port 0 and need to
+// learn the ephemeral port.
+func (s *Server) Addr() string {
 	s.mu.Lock()
-	s.ln = ln
-	s.sessionCtx = sessionCtx
-	s.sessionCancel = sessionCancel
+	defer s.mu.Unlock()
+	return s.addr
+}
+
+// Start binds loopbackHost:port, closes readyCh, and serves the MCP
+// Streamable HTTP handler until Shutdown is called or ctx is
+// cancelled. Every HTTP session is dispatched to the shared SDK
+// server via NewStreamableHTTPHandler mounted at the root path.
+// Returns nil on graceful shutdown (http.ErrServerClosed absorbed);
+// any other error is a genuine bind or serve failure.
+func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(s.port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("mcp: bind %s: %w", addr, err)
+	}
+
+	// One handler over the shared SDK server. getServer returns the
+	// same handle for every request; the SDK handler multiplexes MCP
+	// sessions internally. Mounted at the root path — the sole route,
+	// so a testkit client points its Streamable transport Endpoint at
+	// the bare base URL.
+	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
+		return s.sdk
+	}, nil)
+	hs := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	s.mu.Lock()
+	s.hs = hs
+	s.addr = ln.Addr().String()
 	s.mu.Unlock()
 
 	close(readyCh)
 
-	// Watch ctx so a coordinator cancel unwinds the accept loop
-	// even if Shutdown has not been called. Setting closing before
-	// closing the listener makes the Accept-loop error handling
-	// deterministic: any Accept error observed after closing=true
-	// is the expected "use of closed network connection" and Start
-	// returns nil.
+	// Watch ctx so a coordinator cancel unwinds the listener even if
+	// Shutdown has not been called (steady-state failure path in
+	// serve.Host). Shutdown honoring http.ErrServerClosed keeps the
+	// two paths idempotent.
 	go func() {
 		<-ctx.Done()
-		s.closing.Store(true)
-		sessionCancel()
-		_ = ln.Close()
-		s.closeAllConns()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultReadHeaderTimeout)
+		defer cancel()
+		_ = hs.Shutdown(shutdownCtx)
 	}()
 
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if s.closing.Load() {
-				return nil
-			}
-			return fmt.Errorf("mcp: accept: %w", err)
-		}
-		s.registerConn(conn)
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			defer s.unregisterConn(c)
-			defer c.Close()
-			transport := &sdk.IOTransport{
-				Reader: nopReadCloser{c},
-				Writer: nopWriteCloser{c},
-			}
-			// A session Run error is not a lifecycle failure of
-			// the transport — a mis-framed client, an aborted
-			// handshake, or a plain disconnect all surface as an
-			// error here. The transport keeps accepting; the
-			// coordinator only sees a lifecycle failure if the
-			// Accept loop itself dies.
-			_ = s.sdk.Run(sessionCtx, transport)
-		}(conn)
-	}
-}
-
-// Shutdown stops accepting new connections, cancels the shared
-// session context (so every in-flight sdk.Server.Run sees
-// ctx.Done()), closes every live conn (which unblocks the
-// IOTransport's blocking Read even if the session's ctx-close
-// dispatch has not yet reached the transport), waits for in-flight
-// session goroutines to finish, and removes the socket file.
-// Honors ctx as the drain deadline: on ctx.Done() the drain is
-// abandoned and ctx.Err() is returned; the socket-file removal
-// still runs so the next start does not fail on stale state.
-//
-// Safe to call multiple times: after the first successful call the
-// listener is nil and further calls return nil.
-func (s *Server) Shutdown(ctx context.Context) error {
-	s.mu.Lock()
-	ln := s.ln
-	s.ln = nil
-	cancel := s.sessionCancel
-	s.sessionCancel = nil
-	s.mu.Unlock()
-	if ln == nil {
-		return nil
-	}
-	s.closing.Store(true)
-	if cancel != nil {
-		cancel()
-	}
-	closeErr := ln.Close()
-	s.closeAllConns()
-
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-
-	var drainErr error
-	select {
-	case <-done:
-	case <-ctx.Done():
-		drainErr = ctx.Err()
-	}
-
-	// Best-effort socket file removal. A stale file at start-up is
-	// expected and handled by Start; the removal here keeps
-	// operator-visible directory listings tidy on the happy path.
-	_ = os.Remove(s.path)
-
-	if drainErr != nil {
-		return drainErr
-	}
-	if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-		return fmt.Errorf("mcp: close listener: %w", closeErr)
+	if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("mcp: serve: %w", err)
 	}
 	return nil
 }
 
-// registerConn / unregisterConn / closeAllConns keep a live set of
-// accepted conns so Shutdown can force-close them. Closing the net
-// conn is the fast path that guarantees the IOTransport's read
-// unblocks — the sessionCancel drives the SDK's own shutdown
-// discipline, but a mis-behaved session that never checks ctx would
-// otherwise wedge the drain until its client disconnected.
-func (s *Server) registerConn(c net.Conn) {
+// Shutdown stops accepting new connections and closes the listener,
+// then drains in-flight MCP sessions. Honors ctx as the drain
+// deadline: on ctx.Done() the underlying http.Server stops waiting
+// and returns ctx.Err() while any still-in-flight connections keep
+// running (their cancellation arrives separately via the ctx wired
+// into each request through http.Server.BaseContext in Start).
+//
+// Safe to call multiple times: after the first successful call the
+// underlying http.Server is closed and further Shutdown calls return
+// nil. Tolerates the ctx-cancel + Shutdown two-signal pattern — the
+// ctx-watcher goroutine in Start and an explicit Shutdown both drive
+// hs.Shutdown, which is itself idempotent.
+func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	if s.conns != nil {
-		s.conns[c] = struct{}{}
-	}
+	hs := s.hs
 	s.mu.Unlock()
-}
-
-func (s *Server) unregisterConn(c net.Conn) {
-	s.mu.Lock()
-	if s.conns != nil {
-		delete(s.conns, c)
+	if hs == nil {
+		return nil
 	}
-	s.mu.Unlock()
+	return hs.Shutdown(ctx)
 }
-
-func (s *Server) closeAllConns() {
-	s.mu.Lock()
-	for c := range s.conns {
-		_ = c.Close()
-	}
-	s.conns = map[net.Conn]struct{}{}
-	s.mu.Unlock()
-}
-
-// nopReadCloser / nopWriteCloser adapt a net.Conn to
-// sdk.IOTransport's io.ReadCloser + io.WriteCloser fields WITHOUT
-// letting either half close the conn independently. The per-session
-// goroutine already closes the net.Conn once (defer c.Close()); if
-// we passed the raw conn on both sides the transport's own close
-// path could double-close and the Close error dance would need to
-// tolerate that. Wrapping keeps the closer discipline single-source.
-type nopReadCloser struct{ io.Reader }
-
-func (nopReadCloser) Close() error { return nil }
-
-type nopWriteCloser struct{ io.Writer }
-
-func (nopWriteCloser) Close() error { return nil }

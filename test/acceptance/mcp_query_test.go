@@ -2,9 +2,9 @@ package acceptance
 
 // Behavior tests for the recall_query MCP tool exposed by
 // `recall serve` (SR-7.1, E10 Task 2 subtask an —
-// t3.o7w.w7.kw.an.md). Drives the real subprocess over a real unix
-// socket via the modelcontextprotocol/go-sdk client, exercising the
-// same code path an on-box agent would.
+// t3.o7w.w7.kw.an.md). Drives the real subprocess over the MCP
+// Streamable HTTP transport via the modelcontextprotocol/go-sdk
+// client, exercising the same code path an on-box agent would.
 //
 // Coverage pins:
 //
@@ -30,7 +30,7 @@ package acceptance
 //      union covers every item in the scope — the SR-5.4 no-
 //      double-delivery / no-omission invariant.
 //
-// The unix-socket client dial + initialize handshake lives in
+// The Streamable HTTP client dial + initialize handshake lives in
 // mcp_helpers_test.go so the annotate suite (t3.o7w.w7.kw.y1) can
 // reuse it.
 
