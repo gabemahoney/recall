@@ -5,9 +5,10 @@
 Project-specific engineering best practices live in
 [docs/architecture/engineering-best-practices.md](docs/architecture/engineering-best-practices.md).
 Review passes (/code-review, /doc-review) should check changes against that
-document. Key rule: CLI, MCP (stdio), and MCP (HTTP) are co-equal surfaces —
-every capability must present identical signatures and semantics on all of
-them (see the Surface parity section).
+document. Key rule: CLI, MCP, and REST are three co-equal logical surfaces
+(MCP is served over both the stdio and HTTP transports) — every capability
+must present identical signatures and semantics on all of them (see the
+Surface parity section).
 
 ## Documentation Locations
 
