@@ -1,0 +1,380 @@
+package harness
+
+// Table-driven tests for the argv-to-Plan capture parser (SR-13.3/
+// SR-13.5). Every positive-case scope/author value comes from the SAME
+// entry of the loaded corpus manifest, so ID and name cannot drift and
+// no Slack literals appear in this file. All tests are hermetic — no
+// binary build, no network, no subprocess — and cover the three
+// mutually-distinguishable outcome classes: CaptureOK,
+// CaptureUnmappedFlag, and CaptureParseError.
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/test/eval/corpusfmt"
+)
+
+// pickManifestChannel returns the first "channel"-kind manifest entry.
+// Mirrors the production surface (DMs are not offered to the planner).
+func pickManifestChannel(t *testing.T, m *corpusfmt.Manifest) corpusfmt.Channel {
+	t.Helper()
+	for _, c := range m.Channels {
+		if c.Kind == "channel" {
+			return c
+		}
+	}
+	t.Fatal("manifest has no channel-kind entries")
+	return corpusfmt.Channel{}
+}
+
+// pickManifestUser returns the first non-bot manifest user.
+func pickManifestUser(t *testing.T, m *corpusfmt.Manifest) corpusfmt.User {
+	t.Helper()
+	for _, u := range m.Users {
+		if !u.Bot {
+			return u
+		}
+	}
+	t.Fatal("manifest has no non-bot users")
+	return corpusfmt.User{}
+}
+
+// identityExecutor returns an Executor whose ResolveChannel and
+// ResolveAuthor are identity functions — verbatim scope/author values
+// pass through Args unchanged. Used for round-trip assertions that
+// exercise ONLY the Args rendering, not any resolver logic.
+func identityExecutor() *Executor {
+	return &Executor{
+		BinPath:        "recall",
+		StateDir:       "/dev/null/state",
+		ConceptsPath:   "/dev/null/concepts.json",
+		ResolveChannel: func(name string) (string, bool) { return name, true },
+		ResolveAuthor:  func(name string) (string, bool) { return name, true },
+	}
+}
+
+// TestCaptureFullFlagMapping — one well-formed argv exercising every
+// supported mapped flag lands on a fully populated Plan.
+func TestCaptureFullFlagMapping(t *testing.T) {
+	m := testManifest()
+	c := pickManifestChannel(t, m)
+	u := pickManifestUser(t, m)
+	cmd := "recall query \"error budget\" --mode hybrid --scope " + c.ID +
+		" --author " + u.ID +
+		" --after 2026-09-01T00:00:00Z --before 2026-09-30T00:00:00Z --k 12"
+	got := ParseInvocation(cmd)
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+	}
+	want := Plan{
+		Mode:    "hybrid",
+		Text:    "error budget",
+		Channel: c.ID,
+		Author:  u.ID,
+		After:   "2026-09-01T00:00:00Z",
+		Before:  "2026-09-30T00:00:00Z",
+		K:       12,
+	}
+	if got.Plan != want {
+		t.Fatalf("plan = %+v\nwant %+v", got.Plan, want)
+	}
+}
+
+// TestCaptureUnmappedByDesignFlags — each of the five SR-4.3 flags
+// yields CaptureUnmappedFlag with UnmappedFlag set (never a parse
+// error). Both spellings — space-separated and `=` — are exercised.
+func TestCaptureUnmappedByDesignFlags(t *testing.T) {
+	cases := []struct {
+		flag string
+	}{
+		{"--filter"},
+		{"--source"},
+		{"--half-life-days"},
+		{"--max-total"},
+		{"--cursor"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.flag+"-space", func(t *testing.T) {
+			got := ParseInvocation("recall query hello " + tc.flag + " somevalue")
+			if got.Class != CaptureUnmappedFlag {
+				t.Fatalf("class = %v, want CaptureUnmappedFlag (err=%q)", got.Class, got.Err)
+			}
+			if got.UnmappedFlag != tc.flag {
+				t.Fatalf("UnmappedFlag = %q, want %q", got.UnmappedFlag, tc.flag)
+			}
+		})
+		t.Run(tc.flag+"-equals", func(t *testing.T) {
+			got := ParseInvocation("recall query hello " + tc.flag + "=somevalue")
+			if got.Class != CaptureUnmappedFlag {
+				t.Fatalf("class = %v, want CaptureUnmappedFlag (err=%q)", got.Class, got.Err)
+			}
+			if got.UnmappedFlag != tc.flag {
+				t.Fatalf("UnmappedFlag = %q, want %q", got.UnmappedFlag, tc.flag)
+			}
+		})
+	}
+}
+
+// TestCaptureJSONStripped — `--json` present is silently dropped; the
+// invocation still parses cleanly and Plan is unaffected.
+func TestCaptureJSONStripped(t *testing.T) {
+	got := ParseInvocation("recall query hello --mode lexical --json")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v want CaptureOK; err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Mode != "lexical" || got.Plan.Text != "hello" {
+		t.Fatalf("plan = %+v", got.Plan)
+	}
+}
+
+// TestCaptureJSONValueRejected — `--json=X` is a parse error (SR-4.4).
+func TestCaptureJSONValueRejected(t *testing.T) {
+	got := ParseInvocation("recall query hello --json=true")
+	if got.Class != CaptureParseError {
+		t.Fatalf("class = %v want CaptureParseError; err=%q", got.Class, got.Err)
+	}
+}
+
+// TestCaptureScopeAndAuthorVerbatim — --scope and --author values pass
+// through untouched in BOTH domains (ID and Name) drawn from the SAME
+// loaded manifest entry.
+func TestCaptureScopeAndAuthorVerbatim(t *testing.T) {
+	m := testManifest()
+	c := pickManifestChannel(t, m)
+	u := pickManifestUser(t, m)
+
+	t.Run("scope-by-id", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --scope " + c.ID)
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Channel != c.ID {
+			t.Fatalf("Channel = %q, want %q", got.Plan.Channel, c.ID)
+		}
+	})
+	t.Run("scope-by-name", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --scope " + c.Name)
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Channel != c.Name {
+			t.Fatalf("Channel = %q, want %q", got.Plan.Channel, c.Name)
+		}
+	})
+	t.Run("author-by-id", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --author " + u.ID)
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Author != u.ID {
+			t.Fatalf("Author = %q, want %q", got.Plan.Author, u.ID)
+		}
+	})
+	t.Run("author-by-name", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --author " + u.Name)
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Author != u.Name {
+			t.Fatalf("Author = %q, want %q", got.Plan.Author, u.Name)
+		}
+	})
+}
+
+// TestCaptureAbsentModeWithText — no `--mode` and text present leaves
+// Plan.Mode empty (SR-4.2). Round-tripping the Plan through
+// Executor.Args must NOT emit `--mode`, since the executor treats
+// empty and "browse" identically.
+func TestCaptureAbsentModeWithText(t *testing.T) {
+	got := ParseInvocation("recall query hello")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Mode != "" {
+		t.Fatalf("Plan.Mode = %q, want empty", got.Plan.Mode)
+	}
+	if got.Plan.Text != "hello" {
+		t.Fatalf("Plan.Text = %q, want %q", got.Plan.Text, "hello")
+	}
+	argv, err := identityExecutor().Args(got.Plan)
+	if err != nil {
+		t.Fatalf("Args: %v", err)
+	}
+	for _, a := range argv {
+		if a == "--mode" {
+			t.Fatalf("Args emitted --mode for empty-mode plan: %v", argv)
+		}
+	}
+}
+
+// TestCaptureAbsentModeNoText — no `--mode` and no text (browse
+// default). Plan.Mode stays empty; Args round-trips without --mode.
+func TestCaptureAbsentModeNoText(t *testing.T) {
+	got := ParseInvocation("recall query")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Mode != "" || got.Plan.Text != "" {
+		t.Fatalf("Plan = %+v want empty Mode+Text", got.Plan)
+	}
+	argv, err := identityExecutor().Args(got.Plan)
+	if err != nil {
+		t.Fatalf("Args: %v", err)
+	}
+	for _, a := range argv {
+		if a == "--mode" {
+			t.Fatalf("Args emitted --mode for empty-mode plan: %v", argv)
+		}
+	}
+}
+
+// TestCaptureExplicitInvalidModePassesVerbatim — the parser does no
+// enum-check; a bogus --mode value lands on Plan.Mode verbatim.
+func TestCaptureExplicitInvalidModePassesVerbatim(t *testing.T) {
+	got := ParseInvocation("recall query hello --mode telepathy")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Mode != "telepathy" {
+		t.Fatalf("Plan.Mode = %q, want %q", got.Plan.Mode, "telepathy")
+	}
+}
+
+// TestCaptureKOutOfRangeStillIntegerParses — --k 80 exceeds the
+// documented ceiling but is a valid integer; the parser accepts it.
+func TestCaptureKOutOfRangeStillIntegerParses(t *testing.T) {
+	got := ParseInvocation("recall query hello --k 80")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.K != 80 {
+		t.Fatalf("Plan.K = %d, want 80", got.Plan.K)
+	}
+}
+
+// TestCaptureKNonIntegerIsParseError — non-integer --k is rejected.
+func TestCaptureKNonIntegerIsParseError(t *testing.T) {
+	got := ParseInvocation("recall query hello --k eight")
+	if got.Class != CaptureParseError {
+		t.Fatalf("class = %v want CaptureParseError; err=%q", got.Class, got.Err)
+	}
+}
+
+// TestCaptureUnknownFlagIsParseError — a flag the parser does not know
+// (and is not on the unmapped-by-design list) is a parse error.
+func TestCaptureUnknownFlagIsParseError(t *testing.T) {
+	got := ParseInvocation("recall query hello --nope")
+	if got.Class != CaptureParseError {
+		t.Fatalf("class = %v want CaptureParseError; err=%q", got.Class, got.Err)
+	}
+	if !strings.Contains(got.Err, "unknown flag") {
+		t.Fatalf("Err = %q, want mention of \"unknown flag\"", got.Err)
+	}
+}
+
+// TestCaptureStrayStateDirIsParseError — the --state-dir flag belongs
+// on the outer `recall` command, not inside a query invocation.
+func TestCaptureStrayStateDirIsParseError(t *testing.T) {
+	got := ParseInvocation("recall query hello --state-dir /tmp")
+	if got.Class != CaptureParseError {
+		t.Fatalf("class = %v want CaptureParseError; err=%q", got.Class, got.Err)
+	}
+}
+
+// TestCaptureTokenizerRejections — one case each for the shell
+// constructs the tokenizer refuses, plus the argv-level parse errors
+// (missing flag value, second positional, non-`recall query`
+// command). All must land on CaptureParseError.
+func TestCaptureTokenizerRejections(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"pipe", "recall query hello | wc"},
+		{"redirection", "recall query hello > out.json"},
+		{"logical-and", "recall query hello && echo ok"},
+		{"command-substitution", "recall query $(whoami)"},
+		{"env-assignment-prefix", "FOO=bar recall query hello"},
+		{"unbalanced-quote", "recall query \"hello"},
+		{"non-recall-query-command", "grep query hello"},
+		{"flag-missing-value", "recall query hello --mode"},
+		{"second-positional", "recall query hello world"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseInvocation(tc.cmd)
+			if got.Class != CaptureParseError {
+				t.Fatalf("class = %v want CaptureParseError; err=%q; plan=%+v; flag=%q",
+					got.Class, got.Err, got.Plan, got.UnmappedFlag)
+			}
+		})
+	}
+}
+
+// TestCaptureQuotedMultiWordPositional — a quoted multi-word
+// positional tokenizes to a single Plan.Text with spaces preserved.
+func TestCaptureQuotedMultiWordPositional(t *testing.T) {
+	got := ParseInvocation("recall query \"error budget policy\" --mode lexical")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Text != "error budget policy" {
+		t.Fatalf("Plan.Text = %q, want %q", got.Plan.Text, "error budget policy")
+	}
+}
+
+// TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs — SR-5.3: the
+// PARSER accepts a non-browse mode with no text; Executor.Args is the
+// layer that catches it. Together with the browse case above this
+// proves the boundary between the two responsibilities.
+func TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs(t *testing.T) {
+	got := ParseInvocation("recall query --mode lexical")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v err=%q", got.Class, got.Err)
+	}
+	if got.Plan.Mode != "lexical" || got.Plan.Text != "" {
+		t.Fatalf("Plan = %+v", got.Plan)
+	}
+	_, err := identityExecutor().Args(got.Plan)
+	if err == nil {
+		t.Fatal("Args accepted lexical mode with empty text; want error")
+	}
+	if !strings.Contains(err.Error(), "lexical") {
+		t.Fatalf("Args error %q does not mention the mode", err)
+	}
+}
+
+// TestCaptureThreeClassesMutuallyDistinguishable — one representative
+// per class must arrive with a different Class discriminator, so
+// downstream callers can branch on Class alone.
+func TestCaptureThreeClassesMutuallyDistinguishable(t *testing.T) {
+	ok := ParseInvocation("recall query hello")
+	unmapped := ParseInvocation("recall query hello --filter x")
+	parseErr := ParseInvocation("recall query hello --nope")
+
+	if ok.Class != CaptureOK {
+		t.Fatalf("ok class = %v", ok.Class)
+	}
+	if unmapped.Class != CaptureUnmappedFlag {
+		t.Fatalf("unmapped class = %v", unmapped.Class)
+	}
+	if parseErr.Class != CaptureParseError {
+		t.Fatalf("parseErr class = %v", parseErr.Class)
+	}
+	if ok.Class == unmapped.Class || ok.Class == parseErr.Class || unmapped.Class == parseErr.Class {
+		t.Fatalf("classes collide: ok=%v unmapped=%v parseErr=%v",
+			ok.Class, unmapped.Class, parseErr.Class)
+	}
+	// The unmapped result carries the flag name; the parse-error
+	// result carries a non-empty Err; the OK result carries neither.
+	if unmapped.UnmappedFlag == "" {
+		t.Fatal("unmapped result missing UnmappedFlag")
+	}
+	if parseErr.Err == "" {
+		t.Fatal("parse-error result missing Err")
+	}
+	if ok.UnmappedFlag != "" || ok.Err != "" {
+		t.Fatalf("ok result has stray fields: %+v", ok)
+	}
+}

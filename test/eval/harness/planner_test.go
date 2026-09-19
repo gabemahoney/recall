@@ -7,8 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
 
 // TestAnthropicPlannerRoundTrip drives the Anthropic backend against
@@ -96,13 +94,4 @@ func TestPlannerSystemPromptContent(t *testing.T) {
 	if strings.Contains(s, "dm-alice-bob") {
 		t.Error("system prompt must not offer the DM channel")
 	}
-}
-
-func testManifest() *corpusfmt.Manifest {
-	path := "../corpus/manifest.yaml"
-	m, err := corpusfmt.LoadManifest(path)
-	if err != nil {
-		panic(err)
-	}
-	return m
 }
