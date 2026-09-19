@@ -20,7 +20,7 @@ directory.
 ### `recall serve`
 
 ```
-recall serve [--state-dir <path>] [--rest-port <port>] [--log-level <level>]
+recall serve [--state-dir <path>] [--rest-port <port>] [--mcp-port <port>] [--log-level <level>]
 ```
 
 Starts the resident process: MCP surface, REST surface, Slack ingest tail, and
@@ -30,6 +30,7 @@ background chunk/embed workers.
 |------|---------|-------|
 | `--state-dir` | See operator setup guide | Overrides `RECALL_STATE_DIR` |
 | `--rest-port` | `7317` | TCP port for the REST surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
+| `--mcp-port` | `7318` | TCP port for the MCP Streamable HTTP surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
 
 `recall serve` is the only subcommand that starts a resident process. All other
@@ -348,8 +349,11 @@ re-ingests from origin.
 
 ## MCP tools
 
-The MCP surface is hosted on a Unix socket derived from the state directory.
-It is served via the official `modelcontextprotocol/go-sdk`. Three tools:
+The MCP surface is served over MCP Streamable HTTP on a dedicated loopback
+listener at `127.0.0.1:<--mcp-port>` (default port `7318`). The bind host is
+structurally hard-coded to `127.0.0.1`; no flag, environment variable, or
+config can expose it off-loopback. It is served via the official
+`modelcontextprotocol/go-sdk`. Three tools:
 
 ### `recall_query`
 
