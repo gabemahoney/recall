@@ -112,10 +112,6 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	// completes (engine runs inline before Host.Run).
 	llmSrv := startFakeLlamaServer(t)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)
-	port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("PickFreePort: %v", err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), durableProgressUpgradeBudget)
 	defer cancel()
 
@@ -125,7 +121,7 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", durableProgressSlowMs),
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
-	cmd, buf, _, _ := startServe(t, ctx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, ctx, dir, baseEnv...)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	t.Cleanup(func() {

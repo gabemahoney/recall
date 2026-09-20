@@ -119,10 +119,6 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	phase1Ctx, phase1Cancel := context.WithTimeout(context.Background(), resumePhaseBudget)
 	defer phase1Cancel()
 
-	phase1Port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("PickFreePort (phase 1): %v", err)
-	}
 	phase1Env := []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
@@ -131,7 +127,7 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 		fake.EnvFakeCallLogFile + "=" + callLog,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
-	phase1Cmd, phase1Buf, _, _ := startServe(t, phase1Ctx, dir, phase1Port, phase1Env...)
+	phase1Cmd, phase1Buf, _, _ := startServe(t, phase1Ctx, dir, phase1Env...)
 	phase1Done := make(chan error, 1)
 	go func() { phase1Done <- phase1Cmd.Wait() }()
 

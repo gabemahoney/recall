@@ -4,23 +4,23 @@ package acceptance
 // responsiveness (E14 Task 3, t3.o7w.kh.hh.p2).
 //
 // Two contracts pinned in one file because both use the same
-// in-process tri-surface harness (REST + MCP + direct statusFn) built
-// once and driven with different fault knobs per subtest.
+// in-process two-surface harness (MCP + direct statusFn) built once and
+// driven with different fault knobs per subtest.
 //
 // # SQLite-down contract
 //
 //   - DBFault.SetDown(true) makes ProbeDB report down with
 //     ReasonDatabaseUnavailable while the STATUS path stays answerable
-//     — the D2 "status always 200" property is the whole point of the
-//     unified availability seam.
-//   - All three surfaces return within a bounded deadline (context, no
-//     wall-clock sleep) and REST is HTTP 200 with both paths not_op
-//     and reason=ReasonDatabaseUnavailable.
+//     — the D2 "status always answerable" property is the whole point
+//     of the unified availability seam.
+//   - Both surfaces return within a bounded deadline (context, no
+//     wall-clock sleep) with both paths not_op and
+//     reason=ReasonDatabaseUnavailable.
 //
 // # Hang responsiveness (SR-9 / D1)
 //
 //   - With FakeTEI.SetHang(true), Status answers within ~2×
-//     DefaultProbeTimeout on all three surfaces; both paths not_op
+//     DefaultProbeTimeout on both surfaces; both paths not_op
 //     with the embedder reason (either the bare ReasonEmbedderDown or
 //     FormatTimeoutReason of it — the race between op-returns and
 //     probeCtx.Done() picks one non-deterministically; both start with
@@ -29,7 +29,7 @@ package acceptance
 //     result is chunker-down: query operational, ingest not_op with
 //     the chunker reason (bare or timeout-suffixed, same rationale).
 //
-// # Why in-process tri-surface
+// # Why in-process two-surface
 //
 // DBFault is a nil-swap on the *sql.DB handle — no env var reaches it,
 // so the SQLite-down half REQUIRES the in-process harness team-lead's
@@ -42,9 +42,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
-	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -54,9 +51,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/mcp"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -92,20 +87,6 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 		if _, err := h.timeStatusDirect(ctx, dbDownResponsivenessBound); err != nil {
 			t.Fatalf("direct statusFn: %v", err)
 		}
-		// REST — must be HTTP 200 per D2; parse the body.
-		restStatus, restBody, err := h.timeStatusREST(ctx, dbDownResponsivenessBound)
-		if err != nil {
-			t.Fatalf("REST /v1/status: %v", err)
-		}
-		if restStatus != http.StatusOK {
-			t.Fatalf("REST /v1/status returned %d; D2 requires 200 even when DB is down\nbody=%s",
-				restStatus, string(restBody))
-		}
-		var restDecoded availability.Status
-		if err := json.Unmarshal(restBody, &restDecoded); err != nil {
-			t.Fatalf("decode REST body: %v\n--- body ---\n%s", err, string(restBody))
-		}
-		assertDBDownStatus(t, "rest", restDecoded)
 
 		// MCP — must return success (no IsError) with a decoded body.
 		mcpDecoded, err := h.timeStatusMCP(ctx, dbDownResponsivenessBound)
@@ -133,20 +114,6 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 		}
 		assertEmbedderDownStatus(t, "cli(direct)", direct)
 
-		restStatus, restBody, err := h.timeStatusREST(ctx, hangResponsivenessBound)
-		if err != nil {
-			t.Fatalf("REST /v1/status under embedder hang: %v", err)
-		}
-		if restStatus != http.StatusOK {
-			t.Fatalf("REST /v1/status returned %d under embedder hang; want 200 per D2",
-				restStatus)
-		}
-		var restDecoded availability.Status
-		if err := json.Unmarshal(restBody, &restDecoded); err != nil {
-			t.Fatalf("decode REST body: %v", err)
-		}
-		assertEmbedderDownStatus(t, "rest", restDecoded)
-
 		mcpDecoded, err := h.timeStatusMCP(ctx, hangResponsivenessBound)
 		if err != nil {
 			t.Fatalf("MCP recall_status under embedder hang: %v", err)
@@ -168,19 +135,6 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 		}
 		assertChunkerDownStatus(t, "cli(direct)", direct)
 
-		restStatus, restBody, err := h.timeStatusREST(ctx, hangResponsivenessBound)
-		if err != nil {
-			t.Fatalf("REST /v1/status under chunker hang: %v", err)
-		}
-		if restStatus != http.StatusOK {
-			t.Fatalf("REST returned %d under chunker hang; want 200", restStatus)
-		}
-		var restDecoded availability.Status
-		if err := json.Unmarshal(restBody, &restDecoded); err != nil {
-			t.Fatalf("decode REST body: %v", err)
-		}
-		assertChunkerDownStatus(t, "rest", restDecoded)
-
 		mcpDecoded, err := h.timeStatusMCP(ctx, hangResponsivenessBound)
 		if err != nil {
 			t.Fatalf("MCP recall_status under chunker hang: %v", err)
@@ -190,8 +144,8 @@ func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 }
 
 // inProcessStatusHarness wires one availability.Probes closure into
-// three surfaces (direct, REST, MCP), all reading the same statusFn.
-// Fault knobs (dbFault, fakeTEI, fakeLlama, fakeTail) are exported so
+// two surfaces (direct + MCP), both reading the same statusFn. Fault
+// knobs (dbFault, fakeTEI, fakeLlama, fakeTail) are exported so
 // subtests can flip them; reset() puts every knob back to the
 // "everything healthy" baseline.
 type inProcessStatusHarness struct {
@@ -204,14 +158,13 @@ type inProcessStatusHarness struct {
 	// harness-consuming test can drive real corpus-backed
 	// core.QueryPage calls through the same *store.Store the harness's
 	// probes read.
-	handle  *testkit.Handle
-	restURL string
-	mcpURL  string
+	handle *testkit.Handle
+	mcpURL string
 }
 
 // startInProcessStatusHarness builds the shared availability.Probes
-// wired to fault-injectable fakes plus a real store, and stands up
-// REST + MCP servers reading the same probes.Status closure.
+// wired to fault-injectable fakes plus a real store, and stands up an
+// MCP server reading the same probes.Status closure.
 func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
@@ -248,44 +201,16 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	// One statusFn every surface reads. The DB pointer is updated by
 	// rewiring Probes.DB on every Status call so a mid-test SetDown
 	// affects the very next fan-out.
-	statusFn := rest.StatusFunc(func(ctx context.Context) availability.Status {
+	statusFn := func(ctx context.Context) availability.Status {
 		probes.DB = dbFault.DB()
 		return probes.Status(ctx)
-	})
-
-	// REST server on an ephemeral port. Query/Annotate are wired to
-	// panic-if-invoked stubs — the acceptance file only exercises
-	// GET /v1/status, so any invocation of the other closures is a
-	// wiring bug we want to surface loudly.
-	restSrv := rest.New(0, rest.Deps{
-		Query:    panicRESTQuery(t),
-		Annotate: panicRESTAnnotate(t),
-		Status:   statusFn,
-	})
-	restReady := make(chan struct{})
-	restCtx, restCancel := context.WithCancel(context.Background())
-	var restWG sync.WaitGroup
-	restWG.Add(1)
-	go func() {
-		defer restWG.Done()
-		if err := restSrv.Start(restCtx, restReady); err != nil {
-			t.Logf("rest.Start returned: %v", err)
-		}
-	}()
-	select {
-	case <-restReady:
-	case <-time.After(3 * time.Second):
-		restCancel()
-		restWG.Wait()
-		t.Fatalf("rest.Server.Start did not signal ready within 3s")
 	}
-	t.Cleanup(func() {
-		restCancel()
-		restWG.Wait()
-	})
 
 	// MCP server on an ephemeral loopback port (Addr() resolves the
-	// bound host:port after ready).
+	// bound host:port after ready). Query/Annotate are wired to
+	// panic-if-invoked stubs — the acceptance file only exercises the
+	// status surface, so any invocation of the other closures is a
+	// wiring bug we want to surface loudly.
 	mcpDeps := mcp.Deps{
 		Query:    panicMCPQuery(t),
 		Annotate: panicMCPAnnotate(t),
@@ -321,7 +246,6 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		fakeLlama: fakeLlama,
 		fakeTail:  fakeTail,
 		handle:    handle,
-		restURL:   "http://" + restSrv.Addr(),
 		mcpURL:    "http://" + mcpSrv.Addr(),
 	}
 }
@@ -354,35 +278,6 @@ func (h *inProcessStatusHarness) timeStatusDirect(ctx context.Context, bound tim
 		return s, errors.New("statusFn exceeded latency bound: " + elapsed.String() + " > " + bound.String())
 	}
 	return s, nil
-}
-
-// timeStatusREST issues GET /v1/status under a bounded sub-context and
-// fails if latency exceeds bound. Returns the raw status code + body
-// so the caller can assert D2 (200) and decode the availability.Status.
-func (h *inProcessStatusHarness) timeStatusREST(ctx context.Context, bound time.Duration) (int, []byte, error) {
-	callCtx, cancel := context.WithTimeout(ctx, bound)
-	defer cancel()
-	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, h.restURL+rest.StatusPath, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	client := &http.Client{Timeout: bound + 200*time.Millisecond}
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	elapsed := time.Since(start)
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	if elapsed > bound {
-		return resp.StatusCode, body,
-			errors.New("REST /v1/status exceeded latency bound: " + elapsed.String() + " > " + bound.String())
-	}
-	return resp.StatusCode, body, nil
 }
 
 // timeStatusMCP calls the recall_status tool over the harness's HTTP
@@ -433,34 +328,21 @@ func (h *inProcessStatusHarness) timeStatusMCP(ctx context.Context, bound time.D
 	return s, nil
 }
 
-// panicRESTQuery / panicRESTAnnotate / panicMCPQuery / panicMCPAnnotate
-// are wiring guards: the acceptance suite here only exercises the
-// status surface, so an invocation of a non-status closure is a wiring
-// bug we want to surface loudly.
+// panicMCPQuery / panicMCPAnnotate are wiring guards: the acceptance
+// suite here only exercises the status surface, so an invocation of a
+// non-status closure is a wiring bug we want to surface loudly.
 //
 // # Why t.Errorf + return, not t.Fatalf
 //
-// These closures run on the REST/MCP server's request-handling
-// goroutines, NOT the test goroutine. testing.T.FailNow (which
-// t.Fatalf calls) is documented as undefined behavior outside the
-// test goroutine — it uses runtime.Goexit, which unwinds the WRONG
-// stack when called from a request handler. t.Errorf is safe from any
-// goroutine (it only appends to the test's message buffer + marks
-// failed), so we log the wiring bug loudly and return a bogus error
-// to the caller; the test goroutine observes the failure via t.Failed
-// on the enclosing subtest's return path.
-func panicRESTQuery(t *testing.T) rest.QueryFunc {
-	return func(context.Context, core.PageRequest) (*core.Page, error) {
-		t.Errorf("Deps.Query invoked from a status-only test")
-		return nil, errStatusOnlyStubInvoked
-	}
-}
-func panicRESTAnnotate(t *testing.T) rest.AnnotateFunc {
-	return func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
-		t.Errorf("Deps.Annotate invoked from a status-only test")
-		return core.AnnotateResult{}, errStatusOnlyStubInvoked
-	}
-}
+// These closures run on the MCP server's request-handling goroutines,
+// NOT the test goroutine. testing.T.FailNow (which t.Fatalf calls) is
+// documented as undefined behavior outside the test goroutine — it uses
+// runtime.Goexit, which unwinds the WRONG stack when called from a
+// request handler. t.Errorf is safe from any goroutine (it only appends
+// to the test's message buffer + marks failed), so we log the wiring
+// bug loudly and return a bogus error to the caller; the test goroutine
+// observes the failure via t.Failed on the enclosing subtest's return
+// path.
 func panicMCPQuery(t *testing.T) mcp.QueryFunc {
 	return func(context.Context, core.PageRequest) (*core.Page, error) {
 		t.Errorf("Deps.Query invoked from a status-only test")
@@ -551,10 +433,3 @@ func assertChunkerDownStatus(t *testing.T, surface string, s availability.Status
 			surface, s.Ingest.Reason, availability.ReasonChunkerDown)
 	}
 }
-
-// silence unused import warnings for stdlib packages only referenced
-// via inlined helpers (net imported for potential future uses when
-// the helper set grows; kept explicit rather than blank so a real use
-// will find it).
-var _ net.Conn
-var _ coretype.RetrievalMode

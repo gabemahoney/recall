@@ -3,22 +3,22 @@ package acceptance
 // Cross-surface equivalence acceptance (E10 Task 4 subtask mw —
 // t3.o7w.w7.5k.mw). Drives one resident `recall serve` subprocess and,
 // for a representative query set covering every retrieval mode, dispatches
-// the SAME SurfaceRequest through CLI (subprocess), REST (loopback POST),
-// and MCP (SDK client over Streamable HTTP) via testkit.RunCLI / RunREST /
-// RunMCP. testkit.CheckEquivalence asserts the three *core.Page results
-// agree on IDs / order / scores (within epsilon) and cursor-presence.
+// the SAME SurfaceRequest through CLI (subprocess) and MCP (SDK client
+// over Streamable HTTP) via testkit.RunCLI / RunMCP.
+// testkit.CheckEquivalence asserts the two *core.Page results agree on
+// IDs / order / scores (within epsilon) and cursor-presence.
 //
 // Coverage pins to the ticket's mode categories:
 //
 //   - browse   (no text, source+scope filter)
 //   - lexical  (distinctive token)
 //   - filtered (tag/kv annotation filter — annotation seeded through the
-//               live REST surface so all three surfaces observe the same
+//               live MCP surface so both surfaces observe the same
 //               committed row when they query)
 //   - semantic (paraphrase text against the fake concept-basis embedder)
 //   - hybrid   (paraphrase text plus distinctive token)
 //
-// Every case here runs on all three surfaces. Semantic and hybrid
+// Every case here runs on both surfaces. Semantic and hybrid
 // need the fake concept-basis embedder wired into every subprocess
 // (the resident serve + each ephemeral CLI); testkit.StartServe
 // records ServeOptions.Env onto ServeHarness.Env, and RunCLI appends
@@ -30,7 +30,7 @@ package acceptance
 //   * request_id echo/distinctness — every surface's fresh-query page
 //     carries a present, well-formed canonical lowercase v4 UUID
 //     request_id (SR-2.1), asserted per surface via
-//     testkit.WellFormedRequestID, and the three ids are PAIRWISE
+//     testkit.WellFormedRequestID, and the ids are PAIRWISE
 //     DISTINCT (per-fresh-query minting). Distinctness is asserted HERE,
 //     never inside CheckEquivalence, which by design never value-compares
 //     ids (PM ruling).
@@ -46,33 +46,29 @@ package acceptance
 //     reported. Guards both that a surface dropping the field is caught
 //     and that the checker never regresses into value-comparing ids.
 //
-//   * NoCredentials — no Authorization header on any surface request; no
-//     auth env vars appended to the serve subprocess. Loopback is
-//     credentials-free by design (SR-7.1).
+//   * NoCredentials — no Authorization header on the MCP Streamable HTTP
+//     request; no auth env vars appended to the serve subprocess. The MCP
+//     HTTP surface is credentials-free by design (SR-7.1).
 //
 // No corpus literals appear here; every item / channel / token / concept
 // query flows through the testkit constant surface.
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
-	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
 // equivEpsilon bounds the per-envelope score comparison in
 // CheckEquivalence. Every surface routes through the same core.Query on
-// the same DB, so the three copies of a score should be byte-identical.
+// the same DB, so the two copies of a score should be byte-identical.
 // A small non-zero epsilon protects against a future JSON codec swap
 // (e.g. shortest-round-trip vs %v) turning a bit-exact value into a
 // visibly-equivalent but non-identical float; a real ranking regression
@@ -128,42 +124,51 @@ func startEquivalenceHarness(t *testing.T) *testkit.ServeHarness {
 	return harness
 }
 
-// seedEquivFilterTag posts a single annotate to the live REST server so
-// every subsequent query — from any surface — sees the same committed
-// tag row. Using REST rather than a direct-store write keeps the state
-// change on the same code path a real client would use, so a regression
-// in the annotate handler surfaces here too.
+// seedEquivFilterTag calls the live MCP recall_annotate tool over the
+// Streamable HTTP surface so every subsequent query — from any surface —
+// sees the same committed tag row. Seeding through a live serving surface
+// rather than a direct-store write keeps the state change on the same code
+// path a real client would use, so a regression in the annotate handler
+// surfaces here too.
 func seedEquivFilterTag(t *testing.T, h *testkit.ServeHarness) {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{
-		"source":      testkit.SourceSlackfake,
-		"external_id": testkit.ItemInfraOncallBoot,
-		"tags":        []string{equivFilterTag},
+	ctx := context.Background()
+	session, err := testkit.DialMCPHTTP(ctx, h.MCPURL)
+	if err != nil {
+		t.Fatalf("dial MCP for annotate seed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{
+		Name: "recall_annotate",
+		Arguments: map[string]any{
+			"source":      testkit.SourceSlackfake,
+			"external_id": testkit.ItemInfraOncallBoot,
+			"tags":        []string{equivFilterTag},
+		},
 	})
 	if err != nil {
-		t.Fatalf("marshal annotate body: %v", err)
+		t.Fatalf("recall_annotate CallTool: %v", err)
 	}
-	req, err := http.NewRequestWithContext(context.Background(),
-		http.MethodPost, h.BaseURL+rest.AnnotatePath, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("build annotate request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST %s: %v", rest.AnnotatePath, err)
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("seed annotate: status %d: %s", resp.StatusCode, string(respBody))
+	if res.IsError {
+		t.Fatalf("recall_annotate seed tool error: %s", mcpAnnotateTextOf(res))
 	}
 }
 
+// mcpAnnotateTextOf extracts the first TextContent block from a
+// recall_annotate CallToolResult for diagnostics on the error path.
+func mcpAnnotateTextOf(res *sdk.CallToolResult) string {
+	for _, c := range res.Content {
+		if tc, ok := c.(*sdk.TextContent); ok {
+			return tc.Text
+		}
+	}
+	return ""
+}
+
 // equivCase is one entry in the equivalence matrix. Surfaces enumerates
-// which of {"cli","rest","mcp"} must agree; every named surface must
-// return a *core.Page and CheckEquivalence must accept the map.
+// which of {"cli","mcp"} must agree; every named surface must return a
+// *core.Page and CheckEquivalence must accept the map.
 type equivCase struct {
 	name     string
 	req      testkit.SurfaceRequest
@@ -181,8 +186,6 @@ func runSurface(ctx context.Context, t *testing.T, name string, h *testkit.Serve
 	switch name {
 	case "cli":
 		page, err = testkit.RunCLI(ctx, h, req)
-	case "rest":
-		page, err = testkit.RunREST(ctx, h, req)
 	case "mcp":
 		page, err = testkit.RunMCP(ctx, h, req)
 	default:
@@ -236,7 +239,7 @@ func assertPerSurfaceRequestIDs(t *testing.T, pages map[string]*core.Page) {
 // pin. One serve subprocess + one seeded annotation, then five queries
 // each dispatched through every surface listed on their equivCase.
 // CheckEquivalence over the resulting map must return nil for every
-// case; a divergence points at a production bug in one of the three
+// case; a divergence points at a production bug in one of the two
 // bindings.
 func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 	h := startEquivalenceHarness(t)
@@ -247,7 +250,7 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 	kTen := 10
 	twenty := 20
 
-	all := []string{"cli", "rest", "mcp"}
+	all := []string{"cli", "mcp"}
 
 	cases := []equivCase{
 		{
@@ -274,7 +277,7 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 			req: testkit.SurfaceRequest{
 				// No mode / no text: this is a browse-shaped query
 				// whose only predicate is the seeded annotation. The
-				// three surfaces route the same filters[] payload
+				// two surfaces route the same filters[] payload
 				// through core.Query and must agree exactly.
 				Source:  testkit.SourceSlackfake,
 				Filters: []testkit.SurfaceFilter{{Key: equivFilterTag}},
@@ -388,9 +391,9 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &kFive,
 	}
-	base, err := testkit.RunREST(ctx, h, req)
+	base, err := testkit.RunMCP(ctx, h, req)
 	if err != nil {
-		t.Fatalf("baseline RunREST: %v", err)
+		t.Fatalf("baseline RunMCP: %v", err)
 	}
 	if len(base.Results) < 2 {
 		t.Fatalf("baseline page needs >=2 results for the swap perturbation; got %d",
@@ -451,7 +454,7 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 //     each fresh query legitimately mints a distinct id. This is the
 //     load-bearing negative: it guards against a future checker regression
 //     that "helpfully" started comparing id values and would flake the
-//     AllModes suite (whose three surfaces carry three distinct ids).
+//     AllModes suite (whose surfaces carry distinct ids).
 //
 // Together with the AllModes distinctness assertion and the
 // InjectedDivergence ordering/score cases, this pins that the checker is
@@ -468,9 +471,9 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &kFive,
 	}
-	base, err := testkit.RunREST(ctx, h, req)
+	base, err := testkit.RunMCP(ctx, h, req)
 	if err != nil {
-		t.Fatalf("baseline RunREST: %v", err)
+		t.Fatalf("baseline RunMCP: %v", err)
 	}
 	if base.RequestID == nil || !testkit.WellFormedRequestID(*base.RequestID) {
 		t.Fatalf("baseline page must carry a well-formed request_id before perturbation; got %v", base.RequestID)
@@ -542,60 +545,39 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 }
 
 // TestCrossSurfaceEquivalence_NoCredentialsSurface pins the "no auth"
-// contract. Two assertions:
+// contract against the MCP Streamable HTTP surface — the only surviving
+// HTTP surface. It asserts ONLY the absence-of-credentials invariant plus
+// success (SR-9.1): a recall_query tool call dialed over MCP HTTP with no
+// Authorization credentials must succeed. No new MCP behavior is asserted
+// here beyond that invariant.
 //
-//   - A raw POST /v1/query without an Authorization header returns 200.
-//     Documents that the loopback REST surface accepts no credentials
-//     (SR-7.1).
-//   - The harness's subprocess is not launched with any auth-shaped env
-//     var. We assert this by construction: we never appended one in
-//     startEquivalenceHarness, and testkit.sanitisedServeEnv passes the
-//     parent env through minus the fake-tier keys — auth vars, if
-//     present in the parent, are also passed through, but recall
-//     interprets none of them. Rather than dump the child env, we probe
-//     the wire: a request with a syntactically-valid Authorization
-//     header must be accepted (proving no policy checks it) and the
-//     absence of a header must also be accepted.
+// The harness's subprocess is not launched with any auth-shaped env var:
+// we never appended one in startEquivalenceHarness, and
+// testkit.sanitisedServeEnv passes the parent env through minus the
+// fake-tier keys — recall interprets no auth vars regardless. The MCP HTTP
+// transport dial is credentials-free by construction (SR-7.1); a
+// successful call over it proves no auth policy gates the surface.
 func TestCrossSurfaceEquivalence_NoCredentialsSurface(t *testing.T) {
 	h := startEquivalenceHarness(t)
+	ctx := context.Background()
+	kFive := 5
 
-	body := []byte(`{"mode":"browse","source":"` + testkit.SourceSlackfake +
-		`","scope":"` + testkit.ChannelSecTriageRing + `"}`)
-
-	// Case 1: no Authorization header.
-	req1, err := http.NewRequest(http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("build request 1: %v", err)
-	}
-	req1.Header.Set("Content-Type", "application/json")
-	if got := req1.Header.Get("Authorization"); got != "" {
-		t.Fatalf("test built a request that carries Authorization=%q; loopback surface must be exercised without credentials",
-			got)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp1, err := client.Do(req1)
-	if err != nil {
-		t.Fatalf("POST /v1/query without auth: %v", err)
-	}
-	resp1.Body.Close()
-	if resp1.StatusCode != http.StatusOK {
-		t.Errorf("no-auth POST returned %d; want 200 (SR-7.1 loopback is credentials-free)", resp1.StatusCode)
+	req := testkit.SurfaceRequest{
+		Mode:   "browse",
+		Source: testkit.SourceSlackfake,
+		Scope:  testkit.ChannelSecTriageRing,
+		K:      &kFive,
 	}
 
-	// Case 2: an ignored Authorization header must not change the
-	// response (no auth policy is consulted).
-	req2, err := http.NewRequest(http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(body))
+	// The MCP HTTP transport dial carries no Authorization credentials
+	// (SR-7.1: the surface is credentials-free by construction). A
+	// successful query over it is the whole assertion — absence of
+	// credentials plus success — with no further MCP behavior probed.
+	page, err := testkit.RunMCP(ctx, h, req)
 	if err != nil {
-		t.Fatalf("build request 2: %v", err)
+		t.Fatalf("no-credentials MCP recall_query returned an error; the MCP HTTP surface must be credentials-free (SR-7.1/SR-9.1): %v", err)
 	}
-	req2.Header.Set("Content-Type", "application/json")
-	req2.Header.Set("Authorization", "Bearer ignored-by-surface")
-	resp2, err := client.Do(req2)
-	if err != nil {
-		t.Fatalf("POST /v1/query with auth header: %v", err)
-	}
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		t.Errorf("auth-header POST returned %d; want 200 (SR-7.1: loopback ignores Authorization)", resp2.StatusCode)
+	if page == nil {
+		t.Fatalf("no-credentials MCP recall_query returned a nil page; want a successful response")
 	}
 }

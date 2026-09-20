@@ -8,11 +8,11 @@ package acceptance
 //
 // Two directions are covered:
 //
-//   1. REST page 1 → CLI resume: the cursor emitted by RunREST is fed
-//      to RunCLI, which must return the same envelopes the native
-//      RunREST page 2 would have delivered.
-//   2. CLI page 1 → REST resume: symmetric — the cursor emitted by
-//      RunCLI is fed to RunREST, which must match native RunCLI page 2.
+//   1. CLI page 1 → MCP resume: the cursor emitted by RunCLI is fed
+//      to RunMCP, which must return the same envelopes the native
+//      RunCLI page 2 would have delivered.
+//   2. MCP page 1 → CLI resume: symmetric — the cursor emitted by
+//      RunMCP is fed to RunCLI, which must match native RunMCP page 2.
 //
 // Browse mode over ChannelSecTriageRing at k=4 is used for both. The
 // scope carries 7 items, so k=4 yields exactly two pages and the final
@@ -26,8 +26,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -36,7 +34,6 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -68,96 +65,13 @@ func startCursorHarness(t *testing.T) *testkit.ServeHarness {
 // edit here.
 const cursorKPageSize = 4
 
-// TestCrossSurfaceCursor_RESTtoCLI issues REST page 1, then resumes via
-// CLI using page 1's cursor, and asserts the CLI's resumed page equals
-// REST-native page 2 (IDs / order / scores / cursor-presence). The
-// baseline REST page 2 is fetched directly through RunREST so the
+// TestCrossSurfaceCursor_CLItoMCP issues CLI page 1, then resumes via
+// MCP using page 1's cursor, and asserts the MCP's resumed page equals
+// CLI-native page 2 (IDs / order / scores / cursor-presence). The
+// baseline CLI page 2 is fetched directly through RunCLI so the
 // comparison is against a known-good same-surface baseline, ruling out
 // a shared codec bug affecting both surfaces symmetrically.
-func TestCrossSurfaceCursor_RESTtoCLI(t *testing.T) {
-	h := startCursorHarness(t)
-	ctx := context.Background()
-
-	k := cursorKPageSize
-	freshReq := testkit.SurfaceRequest{
-		Mode:   "browse",
-		Source: testkit.SourceSlackfake,
-		Scope:  testkit.ChannelSecTriageRing,
-		K:      &k,
-	}
-
-	// REST page 1 — must carry a resume cursor.
-	restP1, err := testkit.RunREST(ctx, h, freshReq)
-	if err != nil {
-		t.Fatalf("REST page 1: %v", err)
-	}
-	if !restP1.HasMore {
-		t.Fatalf("REST page 1 has_more=false; scope must span >1 page at k=%d "+
-			"(page delivered %d envelope(s))", k, len(restP1.Results))
-	}
-	if restP1.NextCursor == nil || *restP1.NextCursor == "" {
-		t.Fatalf("REST page 1 NextCursor missing; want a non-empty resume token")
-	}
-
-	// REST-native page 2 (baseline).
-	restP2Native, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
-		Cursor: *restP1.NextCursor,
-	})
-	if err != nil {
-		t.Fatalf("REST page 2 (native): %v", err)
-	}
-
-	// CLI resume with REST's cursor.
-	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{
-		Cursor: *restP1.NextCursor,
-	})
-	if err != nil {
-		t.Fatalf("CLI resume from REST cursor: %v", err)
-	}
-
-	// CheckEquivalence enforces the substantive invariants across the
-	// two pages (IDs, order, scores within epsilon, has_more, cursor
-	// presence). A divergence here is a real cross-surface bug: the
-	// cursor was accepted by one binding but decoded differently by the
-	// other.
-	pages := map[string]*core.Page{
-		"aaa_rest_native": restP2Native,
-		"bbb_cli_resumed": cliP2,
-	}
-	if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
-		t.Errorf("REST cursor -> CLI resume diverges from REST-native page 2:\n%v", err)
-	}
-	// Continuation attribution (SR-2.1/SR-7.4): the resumed page must
-	// ECHO page 1's request_id VERBATIM — a continuation never mints. We
-	// compare the CLI-resumed page's id against the REST page-1 id across
-	// the surface boundary; this is the load-bearing cross-surface echo
-	// assertion. (The REST-native page 2 baseline necessarily shares the
-	// id too, since it resumes the same chain; CheckEquivalence already
-	// pins baseline-vs-resumed id agreement, so we assert the page-1 →
-	// resumed link directly here rather than re-deriving it.)
-	assertEchoesRequestID(t, restP1, cliP2, "REST page 1", "CLI resume")
-	// Belt-and-braces on the final-page cursor invariant: both sides
-	// must have has_more=false and a nil NextCursor. CheckEquivalence
-	// enforces the equality; we pin the absolute value here so a
-	// same-surface baseline regression (REST-native page 2 growing an
-	// unexpected cursor) does not slip past a passing equivalence.
-	if restP2Native.HasMore {
-		t.Errorf("REST-native page 2 has_more=true; want false on the terminal page")
-	}
-	if restP2Native.NextCursor != nil {
-		t.Errorf("REST-native page 2 NextCursor=%q; final page must omit cursor entirely",
-			*restP2Native.NextCursor)
-	}
-}
-
-// TestCrossSurfaceCursor_CLItoREST is the symmetric case: CLI issues
-// page 1, REST resumes via the CLI's cursor, and the resumed REST page
-// must equal CLI-native page 2. Together with the REST→CLI test above,
-// this pins bidirectional cursor portability — a codec that silently
-// carries binding-specific state (e.g., an on-disk pointer that only
-// one surface can decode) would fail one direction while passing the
-// other.
-func TestCrossSurfaceCursor_CLItoREST(t *testing.T) {
+func TestCrossSurfaceCursor_CLItoMCP(t *testing.T) {
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
@@ -190,30 +104,113 @@ func TestCrossSurfaceCursor_CLItoREST(t *testing.T) {
 		t.Fatalf("CLI page 2 (native): %v", err)
 	}
 
-	// REST resume with the CLI's cursor.
-	restP2, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
+	// MCP resume with CLI's cursor.
+	mcpP2, err := testkit.RunMCP(ctx, h, testkit.SurfaceRequest{
 		Cursor: *cliP1.NextCursor,
 	})
 	if err != nil {
-		t.Fatalf("REST resume from CLI cursor: %v", err)
+		t.Fatalf("MCP resume from CLI cursor: %v", err)
 	}
 
+	// CheckEquivalence enforces the substantive invariants across the
+	// two pages (IDs, order, scores within epsilon, has_more, cursor
+	// presence). A divergence here is a real cross-surface bug: the
+	// cursor was accepted by one binding but decoded differently by the
+	// other.
 	pages := map[string]*core.Page{
-		"aaa_cli_native":   cliP2Native,
-		"bbb_rest_resumed": restP2,
+		"aaa_cli_native":  cliP2Native,
+		"bbb_mcp_resumed": mcpP2,
 	}
 	if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
-		t.Errorf("CLI cursor -> REST resume diverges from CLI-native page 2:\n%v", err)
+		t.Errorf("CLI cursor -> MCP resume diverges from CLI-native page 2:\n%v", err)
 	}
-	// Continuation attribution, reverse direction: the REST-resumed page
-	// must echo CLI page 1's request_id verbatim across the boundary.
-	assertEchoesRequestID(t, cliP1, restP2, "CLI page 1", "REST resume")
+	// Continuation attribution (SR-2.1/SR-7.4): the resumed page must
+	// ECHO page 1's request_id VERBATIM — a continuation never mints. We
+	// compare the MCP-resumed page's id against the CLI page-1 id across
+	// the surface boundary; this is the load-bearing cross-surface echo
+	// assertion. (The CLI-native page 2 baseline necessarily shares the
+	// id too, since it resumes the same chain; CheckEquivalence already
+	// pins baseline-vs-resumed id agreement, so we assert the page-1 →
+	// resumed link directly here rather than re-deriving it.)
+	assertEchoesRequestID(t, cliP1, mcpP2, "CLI page 1", "MCP resume")
+	// Belt-and-braces on the final-page cursor invariant: both sides
+	// must have has_more=false and a nil NextCursor. CheckEquivalence
+	// enforces the equality; we pin the absolute value here so a
+	// same-surface baseline regression (CLI-native page 2 growing an
+	// unexpected cursor) does not slip past a passing equivalence.
 	if cliP2Native.HasMore {
 		t.Errorf("CLI-native page 2 has_more=true; want false on the terminal page")
 	}
 	if cliP2Native.NextCursor != nil {
 		t.Errorf("CLI-native page 2 NextCursor=%q; final page must omit cursor entirely",
 			*cliP2Native.NextCursor)
+	}
+}
+
+// TestCrossSurfaceCursor_MCPtoCLI is the symmetric case: MCP issues
+// page 1, CLI resumes via the MCP's cursor, and the resumed CLI page
+// must equal MCP-native page 2. Together with the CLI→MCP test above,
+// this pins bidirectional cursor portability — a codec that silently
+// carries binding-specific state (e.g., an on-disk pointer that only
+// one surface can decode) would fail one direction while passing the
+// other.
+func TestCrossSurfaceCursor_MCPtoCLI(t *testing.T) {
+	h := startCursorHarness(t)
+	ctx := context.Background()
+
+	k := cursorKPageSize
+	freshReq := testkit.SurfaceRequest{
+		Mode:   "browse",
+		Source: testkit.SourceSlackfake,
+		Scope:  testkit.ChannelSecTriageRing,
+		K:      &k,
+	}
+
+	// MCP page 1 — must carry a resume cursor.
+	mcpP1, err := testkit.RunMCP(ctx, h, freshReq)
+	if err != nil {
+		t.Fatalf("MCP page 1: %v", err)
+	}
+	if !mcpP1.HasMore {
+		t.Fatalf("MCP page 1 has_more=false; scope must span >1 page at k=%d "+
+			"(page delivered %d envelope(s))", k, len(mcpP1.Results))
+	}
+	if mcpP1.NextCursor == nil || *mcpP1.NextCursor == "" {
+		t.Fatalf("MCP page 1 NextCursor missing; want a non-empty resume token")
+	}
+
+	// MCP-native page 2 (baseline).
+	mcpP2Native, err := testkit.RunMCP(ctx, h, testkit.SurfaceRequest{
+		Cursor: *mcpP1.NextCursor,
+	})
+	if err != nil {
+		t.Fatalf("MCP page 2 (native): %v", err)
+	}
+
+	// CLI resume with the MCP's cursor.
+	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{
+		Cursor: *mcpP1.NextCursor,
+	})
+	if err != nil {
+		t.Fatalf("CLI resume from MCP cursor: %v", err)
+	}
+
+	pages := map[string]*core.Page{
+		"aaa_mcp_native":  mcpP2Native,
+		"bbb_cli_resumed": cliP2,
+	}
+	if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
+		t.Errorf("MCP cursor -> CLI resume diverges from MCP-native page 2:\n%v", err)
+	}
+	// Continuation attribution, reverse direction: the CLI-resumed page
+	// must echo MCP page 1's request_id verbatim across the boundary.
+	assertEchoesRequestID(t, mcpP1, cliP2, "MCP page 1", "CLI resume")
+	if mcpP2Native.HasMore {
+		t.Errorf("MCP-native page 2 has_more=true; want false on the terminal page")
+	}
+	if mcpP2Native.NextCursor != nil {
+		t.Errorf("MCP-native page 2 NextCursor=%q; final page must omit cursor entirely",
+			*mcpP2Native.NextCursor)
 	}
 }
 
@@ -252,7 +249,7 @@ const cursorCarriedKPageSize = 2
 // half of the attribution invariant: not only does a continuation ECHO
 // the chain id on its page body, the cursor IT emits carries the SAME id
 // so the NEXT continuation echoes it too. We resume page 1 cross-surface
-// (REST page 1 -> CLI page 2), then decode the CLI page-2 cursor through
+// (MCP page 1 -> CLI page 2), then decode the CLI page-2 cursor through
 // the core codec (NO raw-token byte comparison, per this file's
 // discipline) and assert its RequestID matches page 1's minted id.
 func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
@@ -260,31 +257,31 @@ func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
 	ctx := context.Background()
 
 	k := cursorCarriedKPageSize
-	restP1, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
+	mcpP1, err := testkit.RunMCP(ctx, h, testkit.SurfaceRequest{
 		Mode:   "browse",
 		Source: testkit.SourceSlackfake,
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &k,
 	})
 	if err != nil {
-		t.Fatalf("REST page 1: %v", err)
+		t.Fatalf("MCP page 1: %v", err)
 	}
-	if restP1.RequestID == nil || !testkit.WellFormedRequestID(*restP1.RequestID) {
-		t.Fatalf("REST page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
+	if mcpP1.RequestID == nil || !testkit.WellFormedRequestID(*mcpP1.RequestID) {
+		t.Fatalf("MCP page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
 	}
-	if restP1.NextCursor == nil || *restP1.NextCursor == "" {
-		t.Fatalf("REST page 1 NextCursor missing; scope must span >1 page at k=%d", k)
+	if mcpP1.NextCursor == nil || *mcpP1.NextCursor == "" {
+		t.Fatalf("MCP page 1 NextCursor missing; scope must span >1 page at k=%d", k)
 	}
 
-	// CLI resumes page 2 with REST's cursor; page 2 is non-terminal at
+	// CLI resumes page 2 with MCP's cursor; page 2 is non-terminal at
 	// k=2 so it MUST itself emit a resume cursor.
-	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{Cursor: *restP1.NextCursor})
+	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{Cursor: *mcpP1.NextCursor})
 	if err != nil {
-		t.Fatalf("CLI resume from REST cursor: %v", err)
+		t.Fatalf("CLI resume from MCP cursor: %v", err)
 	}
 	// The page body echoes the id (the same assertion the handoff tests
 	// pin) — proven again here so a failure localizes to body-vs-cursor.
-	assertEchoesRequestID(t, restP1, cliP2, "REST page 1", "CLI page 2")
+	assertEchoesRequestID(t, mcpP1, cliP2, "MCP page 1", "CLI page 2")
 	if cliP2.NextCursor == nil || *cliP2.NextCursor == "" {
 		t.Fatalf("CLI page 2 NextCursor missing; want a non-terminal page at k=%d", k)
 	}
@@ -296,9 +293,9 @@ func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode CLI page-2 cursor via core codec: %v", err)
 	}
-	if payload.RequestID != *restP1.RequestID {
+	if payload.RequestID != *mcpP1.RequestID {
 		t.Errorf("continuation cursor RequestID=%q does not carry chain id %q; the next hop would mint (SR-7.4)",
-			payload.RequestID, *restP1.RequestID)
+			payload.RequestID, *mcpP1.RequestID)
 	}
 }
 
@@ -363,19 +360,19 @@ func TestCrossSurfaceCursor_PreFeatureNullAttribution(t *testing.T) {
 	// id from — its own request_id is discarded; only the wire shape of
 	// the payload's other fields matters for a normal resume.
 	k := cursorKPageSize
-	restP1, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
+	cliP1, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{
 		Mode:   "browse",
 		Source: testkit.SourceSlackfake,
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &k,
 	})
 	if err != nil {
-		t.Fatalf("REST page 1 (fixture source): %v", err)
+		t.Fatalf("CLI page 1 (fixture source): %v", err)
 	}
-	if restP1.NextCursor == nil || *restP1.NextCursor == "" {
-		t.Fatalf("REST page 1 NextCursor missing; scope must span >1 page at k=%d", k)
+	if cliP1.NextCursor == nil || *cliP1.NextCursor == "" {
+		t.Fatalf("CLI page 1 NextCursor missing; scope must span >1 page at k=%d", k)
 	}
-	preCursor := preFeatureCursor(t, *restP1.NextCursor)
+	preCursor := preFeatureCursor(t, *cliP1.NextCursor)
 
 	t.Run("CLI", func(t *testing.T) {
 		body, err := rawCLIPageJSON(ctx, t, h, preCursor)
@@ -384,16 +381,6 @@ func TestCrossSurfaceCursor_PreFeatureNullAttribution(t *testing.T) {
 		}
 		if requestIDKeyPresent(t, body) {
 			t.Errorf("CLI --json body carries request_id key on a pre-feature-cursor page; want key ENTIRELY ABSENT\n--- body ---\n%s", string(body))
-		}
-	})
-
-	t.Run("REST", func(t *testing.T) {
-		body, err := rawRESTPageJSON(ctx, t, h, preCursor)
-		if err != nil {
-			t.Fatalf("REST resume of pre-feature cursor failed: %v", err)
-		}
-		if requestIDKeyPresent(t, body) {
-			t.Errorf("REST body carries request_id key on a pre-feature-cursor page; want key ENTIRELY ABSENT\n--- body ---\n%s", string(body))
 		}
 	})
 
@@ -428,34 +415,6 @@ func rawCLIPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, 
 		return nil, fmt.Errorf("recall query --cursor: %w\n--- stderr ---\n%s", err, stderr.String())
 	}
 	return stdout.Bytes(), nil
-}
-
-// rawRESTPageJSON POSTs {"cursor": token} to the harness REST endpoint and
-// returns the raw response body bytes for key-presence inspection.
-func rawRESTPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, cursor string) ([]byte, error) {
-	t.Helper()
-	buf, err := json.Marshal(map[string]any{"cursor": cursor})
-	if err != nil {
-		return nil, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(buf))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{}).Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("REST status %d: %s", resp.StatusCode, string(respBody))
-	}
-	return respBody, nil
 }
 
 // rawMCPPageJSON calls recall_query with {"cursor": token} over the

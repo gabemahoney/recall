@@ -2,17 +2,16 @@ package testkit
 
 // Cross-surface query runner (SR-10.2, E10 Task 4 subtask s5). Exported
 // infrastructure that lets an acceptance test drive one SurfaceRequest
-// through the CLI (subprocess), REST (loopback POST), and MCP (SDK
-// client over loopback Streamable HTTP) surfaces against the SAME
-// resident `recall serve` process, then structurally compare the
-// *core.Page each returned.
+// through the CLI (subprocess) and MCP (SDK client over loopback
+// Streamable HTTP) surfaces against the SAME resident `recall serve`
+// process, then structurally compare the *core.Page each returned.
 //
 // # Shape and forward compatibility (see queryrunner.go)
 //
 // The E2 core-executor runner in queryrunner.go pins the extension
 // rule: E10 adds surface executors in a new file, never a rewrite of
-// the core file. This file is that new file. The three surface
-// executors here (RunCLI, RunREST, RunMCP) each accept a SurfaceRequest
+// the core file. This file is that new file. The two surface
+// executors here (RunCLI, RunMCP) each accept a SurfaceRequest
 // and return a *core.Page — decoded into the shared envelope shape so a
 // caller can diff structurally rather than by wire form. CheckEquivalence
 // consumes the map of surface-name → *core.Page and reports divergence.
@@ -62,7 +61,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/rest"
 )
 
 // Default readiness / shutdown timeouts. Mirrored from the acceptance
@@ -83,22 +81,22 @@ const (
 	// already proved the SDK handler answers at the HTTP level.
 	mcpDialTimeout = 5 * time.Second
 
-	// httpDefaultTimeout bounds one REST round-trip. Generous for -race.
+	// httpDefaultTimeout bounds one MCP tool call round-trip. Generous
+	// for -race.
 	httpDefaultTimeout = 10 * time.Second
 )
 
 // SurfaceRequest is the surface-neutral query shape. Fields mirror the
-// three wire surfaces exactly:
+// two wire surfaces exactly:
 //
 //   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--after/
 //     --before/--filter/--k/--max-total/--cursor/--half-life-days/
 //     --mode/--intent/--json).
-//   - REST: internal/rest.queryRequest JSON body.
 //   - MCP:  internal/mcp.queryArgs JSON body.
 //
 // Pointer discipline mirrors the wire types: K and HalfLifeDays are
 // pointers so "absent" and "explicitly zero" are distinguishable
-// (matches the CLI's cobra.Flag.Changed check and the REST/MCP
+// (matches the CLI's cobra.Flag.Changed check and the MCP
 // pointer-body decode). Filter Value is a *string so a bare key-exists
 // predicate (nil Value) round-trips distinctly from `key=` empty-string
 // equality.
@@ -175,11 +173,6 @@ type ServeOptions struct {
 	// ShutdownTimeout overrides DefaultShutdownTimeout when non-zero.
 	ShutdownTimeout time.Duration
 
-	// RESTPort pins the REST loopback port. Zero means "pick a free
-	// ephemeral port from :0"; pinning is useful for the startup-
-	// failure scenario where a test pre-occupies the port.
-	RESTPort int
-
 	// MCPPort pins the MCP loopback port. Zero means "pick a free
 	// ephemeral port from :0"; pinning is useful for the startup-
 	// failure scenario where a test pre-occupies the port.
@@ -192,12 +185,9 @@ type ServeOptions struct {
 // failure without another accessor.
 type ServeHarness struct {
 	StateDir string
-	RESTPort int
-	BaseURL  string
 	// MCPPort is the resolved MCP loopback port and MCPURL is the
 	// base URL the SDK Streamable HTTP client points its Endpoint at
-	// (the transport mounts its handler at the root path). Analogous
-	// to RESTPort/BaseURL.
+	// (the transport mounts its handler at the root path).
 	MCPPort int
 	MCPURL  string
 	BinPath string
@@ -336,13 +326,6 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build recall binary: %w", err)
 	}
-	port := opts.RESTPort
-	if port == 0 {
-		port, err = PickFreePort()
-		if err != nil {
-			return nil, err
-		}
-	}
 	mcpPort := opts.MCPPort
 	if mcpPort == 0 {
 		mcpPort, err = PickFreePort()
@@ -373,8 +356,15 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	cmd := exec.Command(bin,
 		"--state-dir", opts.StateDir,
 		"serve",
-		"--rest-port", fmt.Sprintf("%d", port),
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
+		// Transition-window only: bind the REST listener to an ephemeral
+		// port (internal/rest/server.go sanctions port 0 as the test
+		// value) so concurrent serve subprocesses don't all collide on
+		// the default 7317. The readiness/harness code deliberately has
+		// NO other knowledge of the REST port — no RESTPort field, no
+		// probing, no BaseURL. When epic t1.kjb.us deletes the REST
+		// listener and --rest-port flag, this argument goes away.
+		"--rest-port", "0",
 	)
 	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
 	cmd.Stdout = buf
@@ -384,8 +374,6 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	}
 	h := &ServeHarness{
 		StateDir:        opts.StateDir,
-		RESTPort:        port,
-		BaseURL:         fmt.Sprintf("http://127.0.0.1:%d", port),
 		MCPPort:         mcpPort,
 		MCPURL:          fmt.Sprintf("http://127.0.0.1:%d", mcpPort),
 		BinPath:         bin,
@@ -536,100 +524,6 @@ func strconvFloat(f float64) string {
 	return fmt.Sprintf("%v", f)
 }
 
-// RunREST issues POST /v1/query to the harness's loopback REST server
-// with the wire body corresponding to req. The response is decoded
-// into *core.Page.
-func RunREST(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
-	if h == nil {
-		return nil, errors.New("testkit.RunREST: nil harness")
-	}
-	body := restBody(req)
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("marshal REST body: %w", err)
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(buf))
-	if err != nil {
-		return nil, fmt.Errorf("build REST request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: httpDefaultTimeout}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("POST %s: %w", rest.QueryPath, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read REST body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("REST status %d: %s", resp.StatusCode, string(respBody))
-	}
-	var page core.Page
-	if err := json.Unmarshal(respBody, &page); err != nil {
-		return nil, fmt.Errorf("decode REST body: %w\n--- body ---\n%s", err, string(respBody))
-	}
-	return &page, nil
-}
-
-// restBody assembles the JSON body for POST /v1/query from req. The
-// wire field names are pinned by internal/rest.queryRequest; we mirror
-// them here without importing that unexported type — one type per
-// surface, one place the mapping lives.
-func restBody(req SurfaceRequest) map[string]any {
-	out := map[string]any{}
-	if req.Cursor != "" {
-		out["cursor"] = req.Cursor
-		return out
-	}
-	if req.Text != "" {
-		out["text"] = req.Text
-	}
-	if req.Mode != "" {
-		out["mode"] = req.Mode
-	}
-	if req.Source != "" {
-		out["source"] = req.Source
-	}
-	if req.Scope != "" {
-		out["scope"] = req.Scope
-	}
-	if req.Author != "" {
-		out["author"] = req.Author
-	}
-	if req.After != "" {
-		out["after"] = req.After
-	}
-	if req.Before != "" {
-		out["before"] = req.Before
-	}
-	if len(req.Filters) > 0 {
-		filters := make([]map[string]any, 0, len(req.Filters))
-		for _, kv := range req.Filters {
-			entry := map[string]any{"key": kv.Key}
-			if kv.Value != nil {
-				entry["value"] = *kv.Value
-			}
-			filters = append(filters, entry)
-		}
-		out["filters"] = filters
-	}
-	if req.HalfLifeDays != nil {
-		out["half_life_days"] = *req.HalfLifeDays
-	}
-	if req.Intent != "" {
-		out["intent"] = req.Intent
-	}
-	if req.K != nil {
-		out["k"] = *req.K
-	}
-	if req.MaxTotal != 0 {
-		out["max_total"] = req.MaxTotal
-	}
-	return out
-}
-
 // RunMCP calls the recall_query MCP tool over the harness's loopback
 // Streamable HTTP transport, decodes the TextContent JSON (which the
 // server writes byte-identical to StructuredContent — see
@@ -648,8 +542,8 @@ func restBody(req SurfaceRequest) map[string]any {
 // across the breaking change WITHOUT any test typing an intent literal.
 // An explicit Intent always wins; a continuation request (Cursor set)
 // never receives the default — mcpArgs already drops every fresh-query
-// field, including intent, when Cursor is present. RunCLI/RunREST do NOT
-// default, mirroring the CLI/REST surfaces where intent stays optional.
+// field, including intent, when Cursor is present. RunCLI does NOT
+// default, mirroring the CLI surface where intent stays optional.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
@@ -670,7 +564,7 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
 	defer cancel()
 	res, err := session.CallTool(callCtx, &sdk.CallToolParams{
-		Name:      "recall_query",
+		Name:      MCPQueryToolName,
 		Arguments: args,
 	})
 	if err != nil {
@@ -691,7 +585,7 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 }
 
 // mcpArgs mirrors internal/mcp.queryArgs field-by-field. Same absent-
-// vs-explicit discipline as restBody.
+// vs-explicit discipline as buildCLIArgs.
 func mcpArgs(req SurfaceRequest) map[string]any {
 	out := map[string]any{}
 	if req.Cursor != "" {

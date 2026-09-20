@@ -10,7 +10,7 @@ package acceptance
 //
 //   - startMCPServe: launch `recall serve` against a testkit state
 //     dir (with an ephemeral --mcp-port picked by startServe), wait
-//     for both surfaces to come up via the HTTP-level readiness
+//     for the MCP surface to come up via the HTTP-level readiness
 //     probe, dial the MCP Streamable HTTP endpoint, hand back an
 //     initialized *sdk.ClientSession, and register t.Cleanup that
 //     closes the session and drains the subprocess. Every MCP test
@@ -107,14 +107,12 @@ func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 	}
 	stateDir := h.StateDir
 
-	restPort := pickFreePort(t)
-
 	// Detached ctx: we drive shutdown deterministically in t.Cleanup
 	// via SIGTERM rather than by parent-ctx cancel — the ctx-cancel
 	// path in startServe would race the CallTool sequences.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, restPort)
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
 
-	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
+	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())

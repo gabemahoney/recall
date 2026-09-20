@@ -1,18 +1,18 @@
 package testkit
 
 // Cross-surface status runner (SR-10.2, E14 t3.o7w.kh.33.mn). Sibling
-// of surfacerunner.go's query executors — same three-surface fan-out,
+// of surfacerunner.go's query executors — same cross-surface fan-out,
 // same ServeHarness, but the operation is `recall status` /
-// GET /v1/status / recall_status MCP tool. The three responses are
-// each decoded into the shared availability.Status struct and compared
-// field-by-field; a divergence names the surface AND the field so the
-// operator sees exactly which binding drifted.
+// recall_status MCP tool. Both responses are each decoded into the
+// shared availability.Status struct and compared field-by-field; a
+// divergence names the surface AND the field so the operator sees
+// exactly which binding drifted.
 //
 // # Extension rule (see surfacerunner.go's file header)
 //
 // The E10 charter pins that new surface executors land in a new file
 // rather than a rewrite of surfacerunner.go. This file is that new
-// file for the status operation. The three executors here reuse the
+// file for the status operation. The executors here reuse the
 // harness's env / bin path / base URL unchanged; they
 // share exactly one thing with the query executors — the ServeHarness
 // they run against — so a single `serve` process serves both
@@ -36,8 +36,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -45,17 +43,15 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
-	"github.com/gabemahoney/recall/internal/rest"
 )
 
-// StatusSurfaceCLI, StatusSurfaceREST, and StatusSurfaceMCP are the
-// stable surface names Status() uses in the pages map keys and in the
-// divergence diagnostic. Kept as constants so a caller can spell
-// them in a targeted assertion without duplicating the string.
+// StatusSurfaceCLI and StatusSurfaceMCP are the stable surface names
+// Status() uses in the pages map keys and in the divergence
+// diagnostic. Kept as constants so a caller can spell them in a
+// targeted assertion without duplicating the string.
 const (
-	StatusSurfaceCLI  = "cli"
-	StatusSurfaceREST = "rest"
-	StatusSurfaceMCP  = "mcp"
+	StatusSurfaceCLI = "cli"
+	StatusSurfaceMCP = "mcp"
 )
 
 // mcpStatusToolName is the MCP tool spelling the resident-process
@@ -90,38 +86,6 @@ func RunCLIStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 	var s availability.Status
 	if err := json.Unmarshal(stdout.Bytes(), &s); err != nil {
 		return zero, fmt.Errorf("decode CLI status JSON: %w\n--- stdout ---\n%s", err, stdout.String())
-	}
-	return s, nil
-}
-
-// RunRESTStatus issues GET /v1/status to the harness's loopback REST
-// server. Per D2 the endpoint ALWAYS answers HTTP 200 — a non-200
-// response is a wiring failure and surfaces as an error.
-func RunRESTStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
-	var zero availability.Status
-	if h == nil {
-		return zero, errors.New("testkit.RunRESTStatus: nil harness")
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, h.BaseURL+rest.StatusPath, nil)
-	if err != nil {
-		return zero, fmt.Errorf("build REST request: %w", err)
-	}
-	client := &http.Client{Timeout: httpDefaultTimeout}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return zero, fmt.Errorf("GET %s: %w", rest.StatusPath, err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return zero, fmt.Errorf("read REST body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("REST status %d (want 200 per D2): %s", resp.StatusCode, string(body))
-	}
-	var s availability.Status
-	if err := json.Unmarshal(body, &s); err != nil {
-		return zero, fmt.Errorf("decode REST status: %w\n--- body ---\n%s", err, string(body))
 	}
 	return s, nil
 }
@@ -166,16 +130,16 @@ func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 	return s, nil
 }
 
-// Status runs all three surfaces against one ServeHarness, decodes
-// each response into availability.Status, asserts field-identical,
-// and returns the collected map. On a decode or transport failure the
+// Status runs both surfaces against one ServeHarness, decodes each
+// response into availability.Status, asserts field-identical, and
+// returns the collected map. On a decode or transport failure the
 // error names the offending surface; on a field mismatch the error
 // names the surface AND the diverging field so the failure output
 // meets SR-10.2's "which surface, which field" acceptance criterion.
 //
-// The returned map's keys are StatusSurfaceCLI, StatusSurfaceREST,
-// and StatusSurfaceMCP — callers may inspect any surface's decoded
-// result for a targeted assertion without re-running.
+// The returned map's keys are StatusSurfaceCLI and StatusSurfaceMCP —
+// callers may inspect either surface's decoded result for a targeted
+// assertion without re-running.
 func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Status, error) {
 	if h == nil {
 		return nil, errors.New("testkit.Status: nil harness")
@@ -187,18 +151,13 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 	if err != nil {
 		return nil, fmt.Errorf("cli: %w", err)
 	}
-	restStatus, err := RunRESTStatus(ctx, h)
-	if err != nil {
-		return nil, fmt.Errorf("rest: %w", err)
-	}
 	mcpStatus, err := RunMCPStatus(ctx, h)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: %w", err)
 	}
 	out := map[string]availability.Status{
-		StatusSurfaceCLI:  cliStatus,
-		StatusSurfaceREST: restStatus,
-		StatusSurfaceMCP:  mcpStatus,
+		StatusSurfaceCLI: cliStatus,
+		StatusSurfaceMCP: mcpStatus,
 	}
 	if err := CheckStatusEquivalence(out); err != nil {
 		return out, err

@@ -6,9 +6,9 @@ package acceptance
 // # Contract under test
 //
 // During a running upgrade, at any two instants T1 < T2 in the
-// window, CLI (`recall status --json`), REST (GET /v1/status), and
-// MCP (recall_status) MUST answer with field-identical
-// availability.Status structs. Concretely:
+// window, CLI (`recall status --json`) and MCP (recall_status) MUST
+// answer with field-identical availability.Status structs.
+// Concretely:
 //
 //   - Query.State, Query.Reason, Ingest.State, Ingest.Reason,
 //     Upgrade.InProgress, Upgrade.Done, Upgrade.Total agree across
@@ -69,7 +69,7 @@ const (
 
 	// progressParitySlowMs paces each Embed call (per-batch, not
 	// per-item — see internal/embed/fake/fake.go). 2000ms × 3
-	// batches ≈ 6s of embed work; the CLI subprocess + REST + MCP
+	// batches ≈ 6s of embed work; the CLI subprocess + MCP
 	// fan-out has ample time to land two distinct polls.
 	progressParitySlowMs = 2000
 

@@ -692,11 +692,10 @@ const InvalidCursorMalformed = "not*valid*base64!"
 const InvalidCursorEmpty = ""
 
 // HalfLifeErrorSubstring names the substring the SR-10.4 error_case
-// runner asserts is present in the REST-tier rejection body when
-// raw_half_life_days carries an invalid value. Both the REST handler
-// (internal/rest/handlers.go) and the MCP handler (internal/mcp/server.go)
-// use the same "half_life_days must be" wording; asserting the
-// substring keeps the entry surface-agnostic.
+// runner asserts is present in the rejection body when raw_half_life_days
+// carries an invalid value. The MCP handler (internal/mcp/server.go) uses
+// the "half_life_days must be" wording; asserting the substring keeps the
+// entry surface-agnostic.
 const HalfLifeErrorSubstring = "half_life_days must be"
 
 // MCPQueryToolName is the wire spelling of the recall_query MCP tool
@@ -717,14 +716,13 @@ const MaxTotalOverride = 37
 // the acceptance-tier cross-surface parity is asserted by
 // cross_surface_cursor_test.go).
 const (
-	SurfaceCLI  = "cli"
-	SurfaceREST = "rest"
-	SurfaceMCP  = "mcp"
+	SurfaceCLI = "cli"
+	SurfaceMCP = "mcp"
 )
 
 // AllSurfaceLabels enumerates every valid issuing/resuming surface
 // label. Loader validation uses it.
-var AllSurfaceLabels = []string{SurfaceCLI, SurfaceREST, SurfaceMCP}
+var AllSurfaceLabels = []string{SurfaceCLI, SurfaceMCP}
 
 // DefaultMCPIntent is the fresh-query intent RunMCP substitutes when an
 // acceptance SurfaceRequest reaches the MCP surface without an explicit

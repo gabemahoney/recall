@@ -34,7 +34,7 @@ import (
 
 // ItemRefKind discriminates the two ways an item can be named on the
 // annotate boundary. Shaped as a small enum so E10's structured
-// bindings (MCP tool arg, REST payload) map onto it directly without a
+// bindings (MCP tool arg, CLI flag) map onto it directly without a
 // second translation layer.
 type ItemRefKind string
 
@@ -184,7 +184,7 @@ var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 
 // AnnotateOption tunes one Annotate invocation. Variadic-option shape
 // so pre-E15 callers (test entry points, in-process invocations) keep
-// the two-argument call site while surface bindings (CLI, REST, MCP)
+// the two-argument call site while surface bindings (CLI, MCP)
 // thread the SR-8 ingest-refusal gate through WithIngestAvailability.
 type AnnotateOption func(*annotateConfig)
 

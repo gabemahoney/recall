@@ -6,8 +6,8 @@ package testkit
 // failure-matrix category needs. Each failure-matrix entry names:
 //
 //   - A fault mode via a FaultMode constant (never a raw string).
-//   - The expected SR-8 status triple across all three surfaces (CLI,
-//     MCP, REST): query state + reason, ingest state + reason, and
+//   - The expected SR-8 status triple across both surfaces (CLI,
+//     MCP): query state + reason, ingest state + reason, and
 //     whether the upgrade sub-object is present.
 //   - The expected query behavior during the fault: either a refusal
 //     with a reason substring (embedder down, upgrade in progress) OR
@@ -134,7 +134,7 @@ type ExpectedPathStatus struct {
 }
 
 // ExpectedStatusTriple pins the three status assertions the runner
-// applies to every surface (CLI, MCP, REST) once the fault is
+// applies to every surface (CLI, MCP) once the fault is
 // injected. UpgradePresent flips true only for
 // FaultModeUpgradeInProgress; every other row leaves Status.Upgrade
 // nil (JSON omitempty).

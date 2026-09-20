@@ -200,12 +200,10 @@ func TestMCPStaleSocket_PlainFile(t *testing.T) {
 func runStaleSocketScenario(t *testing.T, stateDir, stalePath string, before staleFingerprint) {
 	t.Helper()
 
-	restPort := pickFreePort(t)
-
 	// Detached ctx: shutdown is driven by an explicit SIGTERM below so
 	// the readiness / MCP-call / fingerprint sequence is not raced by a
 	// parent-ctx cancel.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, restPort)
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
 	killed := false
 	defer func() {
 		if !killed && cmd.ProcessState == nil {
@@ -214,8 +212,8 @@ func runStaleSocketScenario(t *testing.T, stateDir, stalePath string, before sta
 		}
 	}()
 
-	// (1) Startup genuinely unimpeded: both surfaces up within budget.
-	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
+	// (1) Startup genuinely unimpeded: the MCP surface is up within budget.
+	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
 		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
 	}
 

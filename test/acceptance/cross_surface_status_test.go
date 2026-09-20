@@ -3,9 +3,9 @@ package acceptance
 // Cross-surface status equivalence acceptance (E14 Task 2 subtask
 // t3.o7w.kh.33.dw). Drives one resident `recall serve` subprocess
 // per scenario and calls testkit.Status to fan out `recall status
-// --json`, GET /v1/status, and MCP recall_status. Each response is
-// decoded into the shared availability.Status struct and the three
-// must be field-identical.
+// --json` and MCP recall_status. Each response is decoded into the
+// shared availability.Status struct and the two must be
+// field-identical.
 //
 // Two scenarios:
 //
@@ -19,7 +19,7 @@ package acceptance
 //       loopback listener so ProbeEmbedder returns down; llama-server
 //       stays reachable. The query path must report not_operational
 //       with reason ReasonEmbedderDown on every surface, and the
-//       reason string must be BYTE-IDENTICAL across CLI / REST / MCP.
+//       reason string must be BYTE-IDENTICAL across CLI / MCP.
 //
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is Task 3's cross-surface runner responsibility —
@@ -115,11 +115,11 @@ func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 }
 
 // TestStatus_CrossSurfaceEquivalence_Healthy pins the epic parity
-// criterion in the "everything reachable" case: all three surfaces
+// criterion in the "everything reachable" case: both surfaces
 // return field-identical availability.Status structs, and the query
 // path is operational on every surface. Ingest may be down (a
 // loopback serve process has no Slack tail — ProbeTail reports
-// tail-unavailable), but the state MUST match on all three surfaces.
+// tail-unavailable), but the state MUST match on both surfaces.
 func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	llmSrv := startFakeLlamaServer(t)
 	// Fake tier is the sanitised-env default (testkit.sanitisedServeEnv
@@ -139,7 +139,7 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
 	// The Status runner already invoked CheckStatusEquivalence; a
-	// nil return means the three surfaces agreed. Re-check
+	// nil return means the two surfaces agreed. Re-check
 	// explicitly so the acceptance test's own diagnostic surfaces on
 	// a future refactor that stops calling the checker internally.
 	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
@@ -192,10 +192,10 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 	}
 
 	// Every surface must name the embedder as the failing dependency
-	// with the exact ReasonEmbedderDown constant. Iterating all three
-	// (rather than just the baseline) makes the "identical reason"
-	// property explicit in the failure diagnostic.
-	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceREST, testkit.StatusSurfaceMCP} {
+	// with the exact ReasonEmbedderDown constant. Iterating both
+	// surfaces (rather than just the baseline) makes the "identical
+	// reason" property explicit in the failure diagnostic.
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
 		s, ok := statuses[surface]
 		if !ok {
 			t.Fatalf("surface %q missing from Status runner output", surface)
@@ -216,9 +216,8 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 // here catches such drift with a clear diagnostic.
 func TestStatus_CrossSurface_RunnerSurfaceKeysStable(t *testing.T) {
 	want := map[string]string{
-		"cli":  testkit.StatusSurfaceCLI,
-		"rest": testkit.StatusSurfaceREST,
-		"mcp":  testkit.StatusSurfaceMCP,
+		"cli": testkit.StatusSurfaceCLI,
+		"mcp": testkit.StatusSurfaceMCP,
 	}
 	for expected, got := range want {
 		if got != expected {

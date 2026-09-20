@@ -110,10 +110,6 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	// release the engine.
 	gatePath := fmt.Sprintf("%s/pause-before-flip.gate", dir)
 
-	port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("PickFreePort: %v", err)
-	}
 	baseEnv := []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
@@ -122,7 +118,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), atomicFlipCompleteBudget)
 	defer runCancel()
-	cmd, buf, _, _ := startServe(t, runCtx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, runCtx, dir, baseEnv...)
 	subprocessDone := make(chan error, 1)
 	go func() { subprocessDone <- cmd.Wait() }()
 	t.Cleanup(func() {
