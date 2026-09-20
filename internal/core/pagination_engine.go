@@ -60,6 +60,16 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		return nil, err
 	}
 
+	// Resolve the SR-3.1 surface label ONCE from the caller's opts,
+	// defaulting to SurfaceDirect when no binding passed WithSurface. This
+	// is the single resolution seam the query-log capture stage (SR-3,
+	// Task 2) reads; it is positioned here — before the fresh/resume
+	// branch and the Query dispatch — so the capture write can name the
+	// surface on every returned Page (fresh, resumed, refused, or quota-
+	// exhausted). Carried but otherwise unused pending Task 2.
+	surface := resolveSurface(opts)
+	_ = surface
+
 	// Fresh-vs-resume branching. On resume, we take the normalized
 	// query, delivered count, position, and reference time from the
 	// cursor VERBATIM. The CLI is required to reject fresh-query flags

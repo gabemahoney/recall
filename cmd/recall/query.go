@@ -270,6 +270,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq,
+				core.WithSurface(core.SurfaceCLI),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
 			)

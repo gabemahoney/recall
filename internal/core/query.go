@@ -145,6 +145,15 @@ type queryConfig struct {
 	// core/status.go for the wiring rationale and the QueryRefusalError
 	// shape every mode returns identically when the gate trips.
 	availability AvailabilityChecker
+	// surface names the logical binding this query entered through
+	// (SR-3.1). Its sole consumer is the query-log capture stage (SR-3,
+	// Task 2), which records it alongside the request id; no dispatch,
+	// validation, or response behavior reads it. The zero value is the
+	// empty string; QueryPage resolves it to SurfaceDirect when the caller
+	// omitted WithSurface (see resolveSurface). Set via WithSurface by each
+	// cmd/recall binding's closure (cli/rest/mcp); omitted by in-process
+	// and test entry points, which inherit SurfaceDirect.
+	surface Surface
 	// browseTotalSink, when non-nil, requests the browse dispatch to
 	// compute the b.b81 total_matching count from the SAME fetch that
 	// builds the page and write it here (pairs path only — see
@@ -167,6 +176,18 @@ type queryConfig struct {
 // through the same option in QueryStateDir.
 func WithEmbedder(e Embedder) QueryOption {
 	return func(c *queryConfig) { c.embedder = e }
+}
+
+// WithSurface labels a query with the logical binding it entered through
+// (SR-3.1) — SurfaceCLI, SurfaceREST, or SurfaceMCP. The consumer is the
+// query-log capture stage (SR-3, Task 2); the label never affects dispatch,
+// validation, or the response. Omitting this option leaves the config's
+// zero value, which QueryPage resolves to the reserved SurfaceDirect
+// default (see resolveSurface) — the posture for in-process and test entry
+// points. Each cmd/recall binding attaches its own constant so one closure
+// per surface differs only in this label.
+func WithSurface(s Surface) QueryOption {
+	return func(c *queryConfig) { c.surface = s }
 }
 
 // withRetrievalLimit is the package-internal seam the pagination

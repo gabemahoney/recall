@@ -602,23 +602,27 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 }
 
 // buildQueryClosure binds the Runtime's store handle + resolved
-// embedder into ONE canonical core.QueryPage closure both binding
-// surfaces (MCP and REST) reuse. The embedder is attached via
-// core.WithEmbedder only when it resolved cleanly at startup (a nil
-// Embedder means semantic / hybrid modes will get the core's own
-// "embedder required" error at request time, which is the same
-// degradation posture the Runtime uses for the embed / chunk
+// embedder into a core.QueryPage closure. It is parameterized by
+// surface (SR-3.1): buildMCPDeps and buildRESTDeps each call it with
+// their own core.Surface constant, so the two closures are identical
+// EXCEPT for the surface label they attach via core.WithSurface — one
+// closure per surface differing only in that label. The embedder is
+// attached via core.WithEmbedder only when it resolved cleanly at
+// startup (a nil Embedder means semantic / hybrid modes will get the
+// core's own "embedder required" error at request time, which is the
+// same degradation posture the Runtime uses for the embed / chunk
 // workers).
 //
 // Keeping this closure construction in cmd/recall — not inside
 // internal/mcp or internal/rest — preserves the E10 binding
 // constraint that both surface packages import only core + coretype
-// + config + serve + stdlib (+ the MCP SDK for internal/mcp). The
-// store handle lives on the Runtime and reaches the handlers through
-// closure capture.
-func buildQueryClosure(rt *serve.Runtime) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+// + config + serve + stdlib (+ the MCP SDK for internal/mcp), and is
+// where SR-3.1 attaches the surface label so no label logic leaks into
+// the surface packages. The store handle lives on the Runtime and
+// reaches the handlers through closure capture.
+func buildQueryClosure(rt *serve.Runtime, surface core.Surface) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
-		var opts []core.QueryOption
+		opts := []core.QueryOption{core.WithSurface(surface)}
 		if rt.Embedder != nil {
 			opts = append(opts, core.WithEmbedder(rt.Embedder))
 		}
@@ -661,7 +665,7 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // functions.
 func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
 	return mcp.Deps{
-		Query:    buildQueryClosure(rt),
+		Query:    buildQueryClosure(rt, core.SurfaceMCP),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}
@@ -671,7 +675,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
 // closures. See buildMCPDeps for the DRY / duplication rationale.
 func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider) rest.Deps {
 	return rest.Deps{
-		Query:    buildQueryClosure(rt),
+		Query:    buildQueryClosure(rt, core.SurfaceREST),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}
