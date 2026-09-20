@@ -699,6 +699,13 @@ const InvalidCursorEmpty = ""
 // substring keeps the entry surface-agnostic.
 const HalfLifeErrorSubstring = "half_life_days must be"
 
+// MCPQueryToolName is the wire spelling of the recall_query MCP tool
+// (see internal/mcp/server.go queryToolName). Kept as a package-local
+// constant — mirroring mcpStatusToolName — so a spelling change on the
+// server side surfaces here as a test-visible failure rather than a
+// silent drift, and no runner inlines the literal (SR-10.3).
+const MCPQueryToolName = "recall_query"
+
 // SR-10.4 per-request max_total override target. Chosen well under the
 // bulk fixture's 110-item pool AND under the DefaultMaxTotal=100 so the
 // override entry proves the override applies without ambiguity.

@@ -159,6 +159,65 @@ func newSDKServer(deps Deps) *sdk.Server {
 	return s
 }
 
+// InProcessSession is the client-side handle an in-process caller uses
+// to invoke the recall tools over the in-memory transport pair. It
+// exposes exactly the CallTool method the testkit runner needs; Close
+// tears down the client session (the paired server session ends when
+// the client disconnects). The concrete return type is the SDK's
+// *sdk.ClientSession, so a caller already using the Streamable HTTP
+// dial helper drives this seam with the same CallTool signature.
+type InProcessSession = sdk.ClientSession
+
+// NewInProcess wires the three recall tools (via the same newSDKServer
+// path the HTTP transport uses) to an in-process client over the SDK's
+// in-memory transport pair (sdk.NewInMemoryTransports), and returns a
+// connected client session. It exists solely for in-process invocation
+// by testkit's SR-10.4 error_case runner (queryrunner.go): the runner
+// dispatches recall_query arguments through the real handleQuery
+// validation path to prove the MCP-tier runtime rejection contract
+// (half_life_days, k, max_total) fires without binding a TCP listener —
+// it adds NO net.Listen, so the package's one-listener discipline
+// (TestMCPLoopback_Structural) is unchanged, and it registers the same
+// tool set with identical wire behavior.
+//
+// deps carries the full Deps bundle; every closure must be non-nil.
+// newSDKServer panics on a nil Query/Annotate/Status exactly as the
+// HTTP path does — the caller (testkit) supplies non-nil Annotate and
+// Status stubs, so this seam never relaxes that construction-time
+// guard.
+//
+// The returned close func shuts down both the client session and the
+// server session; the caller defers it. Not for production; the only
+// in-tree caller is testkit.
+func NewInProcess(ctx context.Context, deps Deps) (*InProcessSession, func(), error) {
+	server := newSDKServer(deps)
+
+	serverTransport, clientTransport := sdk.NewInMemoryTransports()
+
+	// Servers must be connected before clients: the client initializes
+	// the MCP session during its own connect.
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mcp.NewInProcess: server connect: %w", err)
+	}
+
+	client := sdk.NewClient(&sdk.Implementation{
+		Name:    implName,
+		Version: implVersion,
+	}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		_ = serverSession.Close()
+		return nil, nil, fmt.Errorf("mcp.NewInProcess: client connect: %w", err)
+	}
+
+	closeFn := func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	}
+	return clientSession, closeFn, nil
+}
+
 // queryToolDescription is the human-facing hint shown in the tool
 // manifest. Kept short: the model reads this to decide whether to
 // call the tool at all; the field-level docs live in the JSON schema.

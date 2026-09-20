@@ -168,18 +168,19 @@ codec round-trip as well.
 
 Satisfying entries: `contract/half_life_validation.jsonl` —
 
-- `half-life-zero-rest-reject` — `raw_half_life_days=0`, asserts REST
-  handler's `half_life_days must be` rejection body.
-- `half-life-negative-rest-reject` — `raw_half_life_days=-1.5`, same.
+- `half-life-zero-mcp-reject` — `raw_half_life_days=0`, asserts the MCP
+  `recall_query` handler's `half_life_days must be` rejection text.
+- `half-life-negative-mcp-reject` — `raw_half_life_days=-1.5`, same.
 
-The runner's `runErrorCaseEntry` dispatches each entry through
-`rest.InProcessQueryHandler` (an exported testing seam added on this
-subtask) against `httptest.NewRecorder`, threading
-`raw_half_life_days` verbatim from disk. The handler's byte-identical
-`"half_life_days must be"` phrasing (shared with MCP:
-`internal/mcp/server.go:387`) is asserted as a substring in the
-response body — surface-agnostic, so a hypothetical future MCP-tier
-dispatch would land against the same substring.
+The runner's `runErrorCaseEntry` dispatches each entry through the
+in-process MCP `recall_query` binding (`mcp.NewInProcess` over the
+SDK's in-memory transport pair, feeding the real `handleQuery`
+validation — an exported testing seam added on this subtask),
+threading `raw_half_life_days` verbatim from disk. The handler's
+`"half_life_days must be"` phrasing (`internal/mcp/server.go:464-468`)
+is asserted as a substring of the error-shaped tool result
+(`IsError=true`) — substring match, so the exact surface-owned wording
+can change without re-authoring the fixture.
 
 **Documented exception (NaN / ±Inf).** JSONL cannot express these
 tokens (RFC 8259 §6). Coverage stays at:
@@ -354,7 +355,7 @@ today per the note above).
 | 7 | Filter dimensions (source/time/author/metadata/annotation) | PRESENT                        |
 | 8 | Pagination overlap/omission                  | PRESENT                        |
 | 9 | Cross-surface equivalence                    | PRESENT                        |
-| 10 | Cursor round-trip across surfaces           | PRESENT (plus queries-tier `pagination/cursor_roundtrip.jsonl` naming CLI↔REST issuing/resuming surfaces on-disk) |
+| 10 | Cursor round-trip across surfaces           | PRESENT (plus queries-tier `pagination/cursor_roundtrip.jsonl` naming MCP issuing/resuming surfaces on-disk) |
 | 11 | Cursor rejection malformed/version-mismatched | PRESENT with documented exception (empty-cursor Kind unreachable at core.QueryPage; unit tier only) |
 | 12 | Default max_total cap of 100                 | PRESENT (contract/max_total_default_cap.jsonl over opt-in bulk fixture) |
 | 13 | Per-request max_total override               | PRESENT (contract/max_total_override.jsonl) |

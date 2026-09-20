@@ -12,7 +12,8 @@ package acceptance
 //     cursor tokens; runner asserts a typed *core.CursorError with
 //     matching Kind.
 //   - half_life_validation.jsonl — surface-tier runtime rejection of
-//     zero / negative half_life_days via an in-process REST handler.
+//     zero / negative half_life_days via the in-process MCP recall_query
+//     binding (mcp.NewInProcess feeding the real handleQuery validation).
 //
 // Every entry passes through the runner's ordering-specific branch;
 // no bespoke per-entry logic here.
