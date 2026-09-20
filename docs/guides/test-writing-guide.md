@@ -41,10 +41,22 @@ llama-server sidecars carry the `release` build tag and run only through
 
 ## Repo-specific contracts
 
-- **No corpus literals outside testkit (SR-10.1).** Never embed a corpus
-  channel name, author, external ID, timestamp, or distinctive text
+- **No corpus literals outside testkit (SR-10.1).** Scope: the testkit
+  acceptance corpus (enforced by `testkit/lint_test.go`). Never embed a
+  corpus channel name, author, external ID, timestamp, or distinctive text
   fragment as a literal in a test file outside `testkit/`. Use (or add) a
   named constant exported by `testkit`. A meta-test enforces this.
+- **Derive expected corpus IDs from the loaded fixture, never pin them
+  (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
+  loaded manifest — the named-constant rule of SR-10.1 does not apply here,
+  because the expected ID must come from the fixture at runtime rather than
+  any literal. When a test asserts on which corpus item(s) the code under
+  test returns, resolve each expected ID from the same loaded manifest +
+  corpus fixture the code uses — look the item up by a stable,
+  human-readable key (e.g. author + channel + a text substring) at test
+  setup and assert on the resolved ID. Do not hardcode a raw external ID
+  (e.g. a Slack `ts`) as the expected result, even via a named constant.
+  The resolver MUST fail loudly (`t.Fatalf`) on zero or multiple matches.
 - **File-scope docstring.** Every test file opens with a comment stating
   the scope of the file — what it covers and, where relevant, what it
   deliberately does not. Read the target file's docstring before adding a

@@ -23,11 +23,62 @@ package harness
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
+
+// itemKey names a single corpus message by stable, human-readable
+// coordinates (author key + channel key + a substring of the message
+// text) rather than by its raw Slack ts. The keys resolve against the
+// same loaded manifest + corpus fixture the code under test uses, so
+// fixtures survive corpus regeneration (SR-13 hygiene; mirrors the
+// derive-from-manifest pattern already used elsewhere in this package).
+type itemKey struct {
+	authorKey  string // manifest user key (matched against Record.UserName via manifest Name)
+	channelKey string // manifest channel key (matched against Record.ChannelName via manifest Name)
+	textSubstr string // a substring that uniquely identifies the message within (author, channel)
+}
+
+// resolveItemID returns the Slack ts of the single corpus record matching
+// the given key. It FAILS LOUDLY (t.Fatalf) if the key matches zero or
+// more than one record — silently returning the first match or an empty
+// ID would reintroduce the exact "silently passes against the wrong
+// message" failure this fixture guards against.
+func resolveItemID(t *testing.T, m *corpusfmt.Manifest, recs []corpusfmt.Record, k itemKey) string {
+	t.Helper()
+
+	author, ok := m.UserByKey(k.authorKey)
+	if !ok {
+		t.Fatalf("resolveItemID: author key %q not in manifest", k.authorKey)
+	}
+	channel, ok := m.ChannelByKey(k.channelKey)
+	if !ok {
+		t.Fatalf("resolveItemID: channel key %q not in manifest", k.channelKey)
+	}
+
+	var matches []string
+	for _, r := range recs {
+		if r.UserName == author.Name &&
+			r.ChannelName == channel.Name &&
+			strings.Contains(r.Text, k.textSubstr) {
+			matches = append(matches, r.Ts)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0]
+	case 0:
+		t.Fatalf("resolveItemID: key {author=%q channel=%q substr=%q} matched ZERO corpus records; fixture is stale or the substring is wrong",
+			k.authorKey, k.channelKey, k.textSubstr)
+	default:
+		t.Fatalf("resolveItemID: key {author=%q channel=%q substr=%q} matched %d corpus records %v; substring is not unique within (author, channel)",
+			k.authorKey, k.channelKey, k.textSubstr, len(matches), matches)
+	}
+	return "" // unreachable; t.Fatalf stops the test
+}
 
 func TestEndToEndWithStubPlanner(t *testing.T) {
 	if testing.Short() {
@@ -47,6 +98,31 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Expected item IDs are derived from the loaded corpus fixture by a
+	// stable human-readable key (author + channel + text substring),
+	// never pinned as raw Slack ts literals (bee b.vtu / SR-13). Each
+	// resolver call FAILS LOUDLY on zero or multiple matches.
+	econnrefusedID := resolveItemID(t, m, recs, itemKey{
+		authorKey: "chris", channelKey: "dev-help",
+		textSubstr: "Error: connect ECONNREFUSED 127.0.0.1:5432",
+	})
+	danaLatestID := resolveItemID(t, m, recs, itemKey{
+		authorKey: "dana", channelKey: "movies",
+		textSubstr: "the wolves at the end of the grey",
+	})
+	ts2345OpenerID := resolveItemID(t, m, recs, itemKey{
+		authorKey: "chris", channelKey: "dev-help",
+		textSubstr: "anyone seen this before? typescript is yelling at me",
+	})
+	ts2345ReplyID := resolveItemID(t, m, recs, itemKey{
+		authorKey: "grace", channelKey: "dev-help",
+		textSubstr: "if you're seeing TS2345 for undefined it's already on",
+	})
+	ts2345DigestID := resolveItemID(t, m, recs, itemKey{
+		authorKey: "recall-bot", channelKey: "general",
+		textSubstr: "weekly digest — week of aug 10",
+	})
 
 	state, err := BuildState(ctx, recs, conceptsPath, t.TempDir())
 	if err != nil {
@@ -100,12 +176,12 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		{
 			ID: "econnrefused", Category: "exact-token",
 			Question: "Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432",
-			Expected: Expected{Kind: "item_set", ItemIDs: []string{"1788885962.000069"}},
+			Expected: Expected{Kind: "item_set", ItemIDs: []string{econnrefusedID}},
 		},
 		{
 			ID: "dana-latest", Category: "recency",
 			Question: "Show me Dana's most recent post",
-			Expected: Expected{Kind: "item_set", ItemIDs: []string{"1789149930.000809"}},
+			Expected: Expected{Kind: "item_set", ItemIDs: []string{danaLatestID}},
 		},
 		{
 			ID: "crate-training", Category: "semantic-topic",
@@ -153,17 +229,18 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		{
 			// ts2345: exact-token item_set. Plan uses dev-help scope so
 			// the general-channel weekly-digest mention is not returned
-			// (1 miss: 1786957200.000517 is not in dev-help). Symmetric
-			// diff = 1, within near_threshold=2 → grade B.
-			// MatchedConstituents on the TS2345 thread chunk is restricted
-			// to [.000012, .000025] (the two items whose own text contains
-			// "TS2345") — the 12 other thread members are NOT counted,
+			// (1 miss: the recall-bot digest item is in #general, not
+			// dev-help). Symmetric diff = 1, within near_threshold=2 →
+			// grade B. MatchedConstituents on the TS2345 thread chunk is
+			// restricted to the two dev-help items whose own text contains
+			// "TS2345" (the thread opener and grace's reply, resolved by
+			// key above) — the 12 other thread members are NOT counted,
 			// resolving the precision regression.
 			ID: "ts2345", Category: "exact-token",
 			Question: "Find the messages that mention the error code TS2345",
 			Expected: Expected{
 				Kind:    "item_set",
-				ItemIDs: []string{"1786458120.000012", "1786459454.000025", "1786957200.000517"},
+				ItemIDs: []string{ts2345OpenerID, ts2345ReplyID, ts2345DigestID},
 				Tolerance: &Tolerance{
 					Exact: "A", Near: "B", NearThreshold: 2, Far: "C", Wrong: "F",
 				},
@@ -217,7 +294,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 			"recall query "+quoteArg("deploy failure")+
 				" --mode lexical --scope "+devHelp+" --k 5"),
 		// ts2345: lexical K=5 in dev-help — scoping to dev-help means
-		// the general-channel digest (.000517) is not returned; 1 miss
+		// the general-channel recall-bot digest is not returned; 1 miss
 		// within near_threshold=2 → B.
 		designatedEntry("ts2345",
 			"recall query TS2345 --mode lexical --scope "+devHelp+" --k 5"),
