@@ -19,8 +19,14 @@ meaningful. Coverage comes from cases, not test count.
       names.
 - [ ] **Uses testkit.** Shared harnesses/fixtures/factories instead of
       copy-pasted setup; new reusable setup was promoted into `testkit/`.
-- [ ] **No corpus literals (SR-10.1).** Corpus references go through
-      testkit named constants.
+- [ ] **No corpus literals (SR-10.1).** Scope: the testkit acceptance
+      corpus. Corpus references go through testkit named constants.
+- [ ] **Expected corpus IDs derived, not pinned (SR-13).** Scope:
+      eval-corpus fixtures under `test/eval/`, where the named-constant
+      rule of SR-10.1 does not apply. Expected result item IDs are resolved
+      from the loaded fixture by a stable human-readable key at setup, not
+      hardcoded as raw external IDs (even via constants); the resolver
+      fails loudly on zero/multiple matches.
 - [ ] **Covers negative and edge cases,** not just the happy path;
       expected-error paths assert the error, not just non-nil.
 - [ ] **Placed correctly.** Added to an existing file whose scope
