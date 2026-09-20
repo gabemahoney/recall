@@ -60,8 +60,8 @@ func TestLexicalMatchedConstituents_OnlyTokenMatchersIncluded(t *testing.T) {
 		text string
 	}{
 		{1, "Error: connect ECONNREFUSED 127.0.0.1:5432"},      // contains both query tokens
-		{2, "rolling back the deploy"},                          // contains neither "econnrefused" nor "127.0.0.1:5432"
-		{3, "ECONNREFUSED is the postgres unreachable signal"},  // contains the first query token
+		{2, "rolling back the deploy"},                         // contains neither "econnrefused" nor "127.0.0.1:5432"
+		{3, "ECONNREFUSED is the postgres unreachable signal"}, // contains the first query token
 	})
 	tokens := []string{"econnrefused", "127.0.0.1:5432"}
 
@@ -95,8 +95,8 @@ func TestLexicalMatchedConstituents_CaseInsensitive(t *testing.T) {
 		id   int64
 		text string
 	}{
-		{10, "TypeScript error TS2345: type mismatch"},   // "ts2345" matches case-insensitively
-		{11, "no error here, all fine"},                  // no match
+		{10, "TypeScript error TS2345: type mismatch"}, // "ts2345" matches case-insensitively
+		{11, "no error here, all fine"},                // no match
 	})
 	tokens := []string{"ts2345"} // lowercase query token
 
@@ -233,9 +233,9 @@ func TestLexicalMatchedConstituents_MultiTokenAnyMatch(t *testing.T) {
 		id   int64
 		text string
 	}{
-		{70, "ECONNREFUSED on port 5432"},  // contains token 1 only
-		{71, "configmap had wrong value"},  // contains token 2 only (simulated)
-		{72, "no relevant content"},        // neither token
+		{70, "ECONNREFUSED on port 5432"}, // contains token 1 only
+		{71, "configmap had wrong value"}, // contains token 2 only (simulated)
+		{72, "no relevant content"},       // neither token
 	})
 	// Two query tokens; each item matches a different one.
 	tokens := []string{"econnrefused", "configmap"}

@@ -57,5 +57,11 @@ llama-server sidecars carry the `release` build tag and run only through
 
 ```
 go test ./...          # unit + untagged acceptance; no sidecars needed
+make fmt-check          # fail if any Go file is not gofmt-clean, repo-wide
 make release-validate  # release-tagged suite; requires real TEI + llama-server
 ```
+
+`go test ./...` includes a repo-wide gofmt check, and `make fmt-check` is the
+standalone always-fresh gate. See
+[engineering-best-practices.md — Formatting](../architecture/engineering-best-practices.md)
+for how the two mechanisms work and the test-cache caveat.

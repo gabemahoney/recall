@@ -116,6 +116,7 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 .PHONY: release-validate release-validate-probe release-validate-build \
 	release-validate-run \
 	eval-live eval-live-probe eval-live-build eval-live-run \
+	fmt-check \
 	help
 
 help:
@@ -128,6 +129,9 @@ help:
 	@echo "                           interactively-authenticated CLI session."
 	@echo "                           Untagged \`go test ./...\` never dials"
 	@echo "                           Claude — this target is the only gate."
+	@echo "  fmt-check                Fail if ANY committed Go file is not"
+	@echo "                           gofmt-clean, repo-wide. Names the"
+	@echo "                           offending files. Read-only (never writes)."
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -232,3 +236,41 @@ eval-live-run:
 	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT); ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
 	@env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL \
 	 go test -tags eval_live -count=1 -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)
+
+# ---------------------------------------------------------------------------
+# fmt-check: repo-wide gofmt gate (Bug b.vor)
+# ---------------------------------------------------------------------------
+#
+# `gofmt -l .` lists every Go file under the repo root whose formatting
+# differs from gofmt's canonical form; it prints NOTHING and exits zero when
+# the tree is clean. This target turns a non-empty listing into a loud,
+# non-zero failure that NAMES the offending files.
+#
+# Why this exists: `go vet` does not check formatting, so the repo's standard
+# verification path (`go build ./... && go vet ./... && go test ./...`) cannot
+# catch unformatted committed code on its own. Prior format drift accumulated
+# silently because each bee's own check was scoped to the files that bee
+# touched — repo-wide drift was invisible by construction. This gate is
+# deliberately REPO-WIDE (the `.` argument walks the whole tree), never
+# file-scoped, closing exactly that hole.
+#
+# Read-only: this target NEVER writes (no `gofmt -w`). It reports and fails
+# so the fix is a deliberate `gofmt -w` by a human/agent, not a silent
+# in-place rewrite mid-verification. Run `gofmt -w .` to fix, then re-run.
+#
+# Complementary to the Go test enforcing the same invariant (added by the
+# Test Writer role) so that untagged `go test ./...` also catches drift:
+# both read the same `gofmt -l` signal over the same tree, so they agree by
+# construction and never conflict. The test makes drift fail the standard
+# suite; this target gives a fast, standalone, dependency-free check (no Go
+# test build required) for local use and CI wiring.
+fmt-check:
+	@echo "fmt-check: checking repo-wide gofmt cleanliness (gofmt -l .)..."
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "fmt-check: the following Go files are not gofmt-clean:" >&2; \
+		echo "$$unformatted" | sed 's/^/  /' >&2; \
+		echo "fmt-check: run \`gofmt -w .\` to fix, then re-run." >&2; \
+		exit 1; \
+	fi
+	@echo "fmt-check: all Go files are gofmt-clean"
