@@ -53,6 +53,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -127,6 +128,26 @@ func newSDKServer(deps Deps) *sdk.Server {
 		panic("mcp.newSDKServer: Deps.Status is nil")
 	}
 
+	// Resolve each hand-written schema ONCE at construction. The SDK's
+	// method-form AddTool (used below) does NOT validate arguments — its
+	// doc comment makes validating against the input schema the caller's
+	// responsibility — so the hand-written "additionalProperties": false
+	// declarations are inert until we validate against them ourselves. A
+	// malformed schema here is a programmer error (a wiring bug in this
+	// package's own constants), so we panic, matching the nil-deps guards
+	// above rather than deferring the fault to first request.
+	queryValidator := mustResolveSchema(queryToolName, queryInputSchema)
+	annotateValidator := mustResolveSchema(annotateToolName, annotateInputSchema)
+	statusValidator := mustResolveSchema(statusToolName, statusInputSchema)
+
+	// recall_query gets a per-tool reshape hook so a mode-enum violation
+	// carries the established shared wording ("mode %q: not a valid
+	// retrieval mode …") that the CLI emits, rather than the raw
+	// jsonschema enum text — keeping error wording identical across
+	// surfaces (best-practices surface-parity rule). Other query
+	// violations fall through to the generic "invalid arguments" shape.
+	queryValidator.reshape = reshapeQuerySchemaError
+
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
 		Version: implVersion,
@@ -137,6 +158,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 		Description: queryToolDescription,
 		InputSchema: json.RawMessage(queryInputSchema),
 	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if res := queryValidator.validate(req.Params.Arguments); res != nil {
+			return res, nil
+		}
 		return handleQuery(ctx, req, deps.Query)
 	})
 
@@ -145,6 +169,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 		Description: annotateToolDescription,
 		InputSchema: json.RawMessage(annotateInputSchema),
 	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if res := annotateValidator.validate(req.Params.Arguments); res != nil {
+			return res, nil
+		}
 		return handleAnnotate(ctx, req, deps.Annotate)
 	})
 
@@ -153,10 +180,97 @@ func newSDKServer(deps Deps) *sdk.Server {
 		Description: statusToolDescription,
 		InputSchema: json.RawMessage(statusInputSchema),
 	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if res := statusValidator.validate(req.Params.Arguments); res != nil {
+			return res, nil
+		}
 		return handleStatus(ctx, req, deps.Status)
 	})
 
 	return s
+}
+
+// schemaValidator carries a tool name and the resolved form of its
+// hand-written input schema. It is the enforcement the SDK's method-form
+// AddTool omits: the schema string is sent to the client as advisory
+// metadata, but nothing server-side rejected a violating argument body
+// until this ran (b.sa4). One is built per tool at registration.
+type schemaValidator struct {
+	toolName string
+	resolved *jsonschema.Resolved
+	// reshape, when non-nil, gets first crack at a validation failure so a
+	// specific tool can restate one violation in its own shared wording
+	// (surface parity). It receives the decoded instance and the raw
+	// jsonschema error; a non-nil return is used verbatim as the tool-error
+	// text, an empty return falls through to the generic "invalid
+	// arguments" message. Left nil for tools with no such special case.
+	reshape func(instance map[string]any, err error) string
+}
+
+// mustResolveSchema unmarshals a hand-written JSON schema string and
+// resolves it for validation. A parse or resolve failure is a programmer
+// error in this package's own constants, so it panics at construction —
+// same spirit as the nil-deps panics in newSDKServer.
+func mustResolveSchema(toolName, schema string) schemaValidator {
+	var s jsonschema.Schema
+	if err := json.Unmarshal([]byte(schema), &s); err != nil {
+		panic(fmt.Sprintf("mcp: %s input schema is not valid JSON schema: %v", toolName, err))
+	}
+	resolved, err := s.Resolve(nil)
+	if err != nil {
+		panic(fmt.Sprintf("mcp: resolving %s input schema: %v", toolName, err))
+	}
+	return schemaValidator{toolName: toolName, resolved: resolved}
+}
+
+// validate checks a raw argument payload against the resolved schema,
+// mirroring the SDK's own applySchema input path: unmarshal into a
+// map[string]any so that empty or absent arguments become {} (which must
+// stay valid for nullary recall_status and no-text browse recall_query),
+// then Validate. A violation returns a tool error (IsError result, not a
+// protocol error) naming the tool and the specific violation — e.g. the
+// unknown property an LLM caller misspelled — so the caller can self-
+// correct. A nil return means "valid, proceed to the handler".
+func (v schemaValidator) validate(args json.RawMessage) *sdk.CallToolResult {
+	instance := make(map[string]any)
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &instance); err != nil {
+			return toolError(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
+		}
+	}
+	if err := v.resolved.Validate(instance); err != nil {
+		if v.reshape != nil {
+			if msg := v.reshape(instance, err); msg != "" {
+				return toolError(msg)
+			}
+		}
+		return toolError(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
+	}
+	return nil
+}
+
+// reshapeQuerySchemaError is recall_query's schemaValidator reshape hook.
+// It restates exactly one violation — an invalid `mode` (a value outside
+// the retrieval-mode enum) — in the shared wording the CLI uses
+// (cmd/recall/query.go), so identical caller mistakes read identically on
+// both surfaces (best-practices surface-parity rule). Every other
+// violation (unknown property, wrong type, missing required) returns ""
+// and falls through to the generic "invalid arguments" message.
+//
+// jsonschema-go v0.4.3 surfaces validation failures as plain fmt.Errorf
+// strings with no structured detail, so the mode case is recognized by
+// its stable substring — the per-property enum failure the library emits
+// as "validating /properties/mode: enum: …". The match is deliberately
+// narrow (that exact schema path + keyword) to avoid catching an enum
+// added elsewhere later; the offending value is taken from the decoded
+// instance, not scraped from the error text.
+func reshapeQuerySchemaError(instance map[string]any, err error) string {
+	if err == nil || !strings.Contains(err.Error(), "validating /properties/mode: enum:") {
+		return ""
+	}
+	mode, _ := instance["mode"].(string)
+	return fmt.Sprintf(
+		"recall_query: mode %q: not a valid retrieval mode (want one of: browse, lexical, semantic, hybrid)",
+		mode)
 }
 
 // InProcessSession is the client-side handle an in-process caller uses
@@ -245,7 +359,10 @@ const statusToolDescription = "Report the SR-8 availability of the query and ing
 
 // statusInputSchema has no properties: recall_status is a nullary tool.
 // additionalProperties=false so a caller that passes a stray argument
-// sees a schema rejection at the SDK boundary rather than silent drop.
+// sees a schema rejection at the MCP boundary (enforced by
+// schemaValidator.validate at the registration wrapper — the SDK's
+// method-form AddTool does not validate against this schema itself)
+// rather than a silent drop.
 const statusInputSchema = `{
   "type": "object",
   "additionalProperties": false,
@@ -368,8 +485,11 @@ type annotateArgs struct {
 // surface validation, and calls the injected QueryFunc. Errors from
 // argument parsing or validation surface as tool errors (IsError=
 // true); errors from the core surface the same way, with typed
-// error shapes (core.CursorError, core.UnknownModeError) reshaped
-// so the model sees the offending parameter name.
+// error shapes (core.CursorError) reshaped so the model sees the
+// offending parameter name. An invalid mode never reaches the core:
+// the schema's retrieval-mode enum is enforced at the registration
+// boundary (schemaValidator + reshapeQuerySchemaError), which restates
+// it in the shared "mode %q: not a valid retrieval mode …" wording.
 func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*sdk.CallToolResult, error) {
 	var args queryArgs
 	if len(req.Params.Arguments) > 0 {
@@ -644,9 +764,11 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // reshapeQueryError rewrites core's typed query errors so the
 // resulting tool-error message names the offending MCP parameter.
 // Mirrors cmd/recall/query.go's flag-name reshaping — the parameter
-// naming shifts (--cursor → cursor, --mode → mode) but the intent
-// is identical: the caller should not have to grep source to learn
-// which input to fix.
+// naming shifts (--cursor → cursor) but the intent is identical: the
+// caller should not have to grep source to learn which input to fix.
+// An invalid mode is not reshaped here; the schema enum rejects it at
+// the registration boundary (see reshapeQuerySchemaError) so it never
+// reaches the core.
 func reshapeQueryError(err error) string {
 	// SR-8 query-refusal (QueryRefusalError) is handled at the call site
 	// in handleQuery, not here: the refusal carries a request id that
@@ -657,27 +779,24 @@ func reshapeQueryError(err error) string {
 	if errors.As(err, &cerr) {
 		return "recall_query: cursor: " + cerr.Error()
 	}
-	var ume *core.UnknownModeError
-	if errors.As(err, &ume) {
-		return fmt.Sprintf("recall_query: mode %q: not a valid retrieval mode (want one of: browse, lexical, semantic, hybrid)",
-			string(ume.Mode))
-	}
 	return "recall_query: " + err.Error()
 }
 
 // handleStatus fans out to the injected StatusFunc and renders the
 // shared availability.Status. Per design decision D2 the status tool
 // ALWAYS returns a success result — a down path is data, not an error.
-// The tool takes no arguments; a stray argument is rejected by the
-// JSON schema (additionalProperties=false) before we get here, so a
-// non-empty Arguments payload is a caller bug we surface as a tool
-// error rather than silently discard.
+// The tool takes no arguments. The schema declaration alone never
+// enforced that: the SDK's method-form AddTool does not validate
+// arguments against the input schema, so additionalProperties=false was
+// advisory metadata only (b.sa4). Enforcement now happens in the
+// registration wrapper (schemaValidator.validate) before this runs; the
+// probe below is retained as defense in depth for any client the wrapper
+// somehow bypasses.
 func handleStatus(ctx context.Context, req *sdk.CallToolRequest, fn StatusFunc) (*sdk.CallToolResult, error) {
 	if len(req.Params.Arguments) > 0 {
-		// The schema already forbids properties; an argument body that
-		// is not "{}" would fail schema validation upstream. Defense in
-		// depth: if the caller sent something other than the empty
-		// object (a client that skips schema validation), name the
+		// Defense in depth: schemaValidator.validate already rejects a
+		// non-empty object upstream (additionalProperties=false). If a
+		// caller somehow reaches here with a non-"{}" body, name the
 		// constraint rather than pretend to render.
 		var probe map[string]any
 		if err := json.Unmarshal(req.Params.Arguments, &probe); err != nil {
