@@ -125,6 +125,38 @@ func ReadQueryLogStateDir(ctx context.Context, stateDir string) ([]QueryLogEntry
 	return readQueryLogDB(ctx, s.DB())
 }
 
+// ReadQueryLogByRequestIDStateDir is the acceptance-path reader keyed by a
+// chain's request_id: it opens its own WAL-safe read handle against stateDir
+// and returns the SINGLE query_log row whose request_id matches, plus a found
+// flag. request_id is UNIQUE NOT NULL in the schema, so at most one row can
+// match; found=false means no row carries that id (e.g. a fresh insert has
+// not committed yet, or a continuation minted a second row — the failure this
+// helper is built to catch). Distinctly named (…ByRequestIDStateDir) so it
+// does not collide with a by-request-id reader a concurrent test writer may
+// also add.
+func ReadQueryLogByRequestIDStateDir(ctx context.Context, stateDir, requestID string) (QueryLogEntry, bool, error) {
+	rows, err := ReadQueryLogStateDir(ctx, stateDir)
+	if err != nil {
+		return QueryLogEntry{}, false, err
+	}
+	var match QueryLogEntry
+	found := 0
+	for _, e := range rows {
+		if e.RequestID == requestID {
+			match = e
+			found++
+		}
+	}
+	if found > 1 {
+		// UNIQUE(request_id) makes this impossible at the schema level; if
+		// it ever fires the caller wants the loud signal, not a silent pick.
+		return QueryLogEntry{}, false, fmt.Errorf(
+			"testkit.ReadQueryLogByRequestIDStateDir: %d rows carry request_id %q; want at most 1 (UNIQUE)",
+			found, requestID)
+	}
+	return match, found == 1, nil
+}
+
 // ReadQueryResultsStateDir is the acceptance-path companion to
 // ReadQueryResults: it opens its own WAL-safe read handle against
 // stateDir and returns the result rows attributed to queryLogID. Safe to
