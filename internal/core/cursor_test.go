@@ -11,6 +11,7 @@ package core_test
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -20,6 +21,13 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// samplePayloadRequestID is the request-id the round-trip fixture pins.
+// It is a canonical lowercase RFC 4122 v4 UUID (the shape core.newRequestID
+// mints, SR-2.1) — NOT corpus data (no channel/author/external-id/text
+// fragment), so it lives inline here rather than in testkit: the request-id
+// is chain-identity metadata, outside the SR-10.1 corpus-literal deny-set.
+const samplePayloadRequestID = "3f2a1c8e-9b47-4d61-a2f0-1e5c7b90d834"
 
 // samplePayload returns a payload with every field populated at full
 // precision so the round-trip test can catch a silent truncation
@@ -55,6 +63,7 @@ func samplePayload() *core.CursorPayload {
 		ReferenceTime: ref,
 		Position:      pos,
 		Delivered:     17,
+		RequestID:     samplePayloadRequestID,
 	}
 }
 
@@ -74,6 +83,15 @@ func TestCursorCodec_RoundTripFieldIdentity(t *testing.T) {
 
 	if out.Delivered != in.Delivered {
 		t.Errorf("Delivered: got %d want %d", out.Delivered, in.Delivered)
+	}
+	// RequestID (SR-2.1/2.2): round-tripped verbatim alongside every
+	// other field. Guard against an empty want so a fixture that stopped
+	// populating the id can't make this assertion vacuously pass.
+	if in.RequestID == "" {
+		t.Fatalf("fixture RequestID empty; round-trip check would be vacuous")
+	}
+	if out.RequestID != in.RequestID {
+		t.Errorf("RequestID: got %q want %q", out.RequestID, in.RequestID)
 	}
 	// time.Time equality: compare wall + monotonic-stripped instants
 	// via .Equal() so JSON's timezone normalization doesn't false-fail.
@@ -314,5 +332,105 @@ func TestCursorCodec_DecodeFailureModes(t *testing.T) {
 				t.Errorf("errors.Is(err, ErrCursor) = false; want true")
 			}
 		})
+	}
+}
+
+// TestCursorCodec_PreFeatureCursorDecodesToEmptyRequestID pins the
+// additive-v1 compatibility contract (pagination.go / cursor.go
+// version-byte rule): a cursor minted BEFORE the request-id field
+// existed carries a JSON body with no request-id key and a version byte
+// still 0x01. The current decoder must accept it — no version bump, no
+// error — and yield an empty RequestID (the omitempty zero value).
+//
+// The token is hand-built exactly like the codec builds it
+// ([version byte][JSON body], RawURLEncoding) but with a JSON body that
+// deliberately OMITS the RequestID key, reproducing a pre-feature encoder.
+func TestCursorCodec_PreFeatureCursorDecodesToEmptyRequestID(t *testing.T) {
+	// A minimal, valid pre-feature payload body: note the ABSENCE of any
+	// RequestID key. This is what an old encoder (before the field was
+	// added) would have written.
+	body := []byte(`{"Query":{"Mode":"semantic","Text":"cost surprise","K":8,"MaxTotal":100},"Delivered":17}`)
+	if strings.Contains(string(body), "RequestID") {
+		t.Fatalf("test body must omit the RequestID key to model a pre-feature cursor")
+	}
+	raw := append([]byte{0x01}, body...) // version byte still v1
+	token := base64.RawURLEncoding.EncodeToString(raw)
+
+	out, err := core.DecodeCursor(token)
+	if err != nil {
+		t.Fatalf("DecodeCursor(pre-feature token): unexpected error %v", err)
+	}
+	if out.RequestID != "" {
+		t.Errorf("RequestID: got %q want empty string (pre-feature cursor)", out.RequestID)
+	}
+	// Sanity: the rest of the pre-feature body still decoded, so we know
+	// the decode path ran to completion rather than short-circuiting.
+	if out.Delivered != 17 {
+		t.Errorf("Delivered: got %d want 17", out.Delivered)
+	}
+
+	// The version byte the decoder accepted is still 0x01 — no bump was
+	// required for the additive field. Re-derive it from the token.
+	rt, derr := base64.RawURLEncoding.DecodeString(token)
+	if derr != nil {
+		t.Fatalf("re-decode token bytes: %v", derr)
+	}
+	if len(rt) == 0 || rt[0] != 0x01 {
+		t.Fatalf("version byte: got %v want 0x01", rt)
+	}
+}
+
+// TestCursorCodec_EmptyRequestIDOmittedOnWire pins the omitempty wire
+// contract: encoding a payload whose RequestID is empty yields a token
+// whose decoded JSON body contains NO request-id key at all — "absent",
+// not "present-but-empty". This is what makes a fresh v1 encoder produce
+// tokens byte-compatible with pre-feature decoders and keeps the wire
+// compact for chains that carry no id.
+func TestCursorCodec_EmptyRequestIDOmittedOnWire(t *testing.T) {
+	p := samplePayload()
+	p.RequestID = "" // empty id must vanish from the wire
+
+	tok, err := core.EncodeCursor(p)
+	if err != nil {
+		t.Fatalf("EncodeCursor: %v", err)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(tok)
+	if err != nil {
+		t.Fatalf("base64 decode token: %v", err)
+	}
+	if len(raw) < 1 {
+		t.Fatalf("token decoded to empty bytes")
+	}
+	body := raw[1:] // strip the version byte
+
+	// Structural assertion: the marshaled object must not contain a
+	// RequestID key. Unmarshal into a generic map and check key presence
+	// so the check is robust to field ordering / whitespace.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatalf("unmarshal wire body: %v", err)
+	}
+	if _, present := obj["RequestID"]; present {
+		t.Errorf("wire body carries a RequestID key for an empty id; want it absent. body=%s", body)
+	}
+
+	// Cross-check with a non-empty id: the SAME encoder MUST emit the key
+	// when the id is present, so absence above is caused by omitempty and
+	// not by a codec that drops the field unconditionally.
+	p.RequestID = samplePayloadRequestID
+	tok2, err := core.EncodeCursor(p)
+	if err != nil {
+		t.Fatalf("EncodeCursor (populated id): %v", err)
+	}
+	raw2, err := base64.RawURLEncoding.DecodeString(tok2)
+	if err != nil {
+		t.Fatalf("base64 decode token2: %v", err)
+	}
+	var obj2 map[string]json.RawMessage
+	if err := json.Unmarshal(raw2[1:], &obj2); err != nil {
+		t.Fatalf("unmarshal wire body2: %v", err)
+	}
+	if _, present := obj2["RequestID"]; !present {
+		t.Errorf("wire body missing RequestID key for a populated id; want it present. body=%s", raw2[1:])
 	}
 }

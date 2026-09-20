@@ -36,6 +36,7 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"testing"
 	"time"
@@ -44,9 +45,16 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// requestIDPattern matches a canonical lowercase RFC 4122 version-4 UUID
+// in 8-4-4-4-12 form — the exact shape core.newRequestID mints (SR-2.1).
+// The version nibble is pinned to 4 and the variant nibble to 8/9/a/b so
+// this is a genuine v4 assertion, not a loose hex-with-dashes check.
+var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // Flag literals for the bridge subcommand. Kept as named constants so a
 // rename is a one-line change and the spawn/parity seams never carry a
@@ -189,6 +197,18 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 		}
 		httpPage := decodePage(t, callTool(t, http, toolQuery, args))
 		bridgePage := decodePage(t, callTool(t, bridge, toolQuery, args))
+		// SR-2.1: each fresh query mints its own unique v4 request-id, so
+		// the HTTP and bridge calls (two independent fresh queries against
+		// one resident) legitimately carry DISTINCT request_ids. Everything
+		// else on the page must still be byte-identical. First strengthen
+		// the parity check by asserting BOTH transports surface a
+		// well-formed request-id (shape-check the field the equality
+		// comparison is about to drop), then normalise it away so the
+		// strict equality below still catches any OTHER divergence.
+		assertWellFormedRequestID(t, "recall_query page (HTTP)", httpPage)
+		assertWellFormedRequestID(t, "recall_query page (stdio bridge)", bridgePage)
+		httpPage.RequestID = nil
+		bridgePage.RequestID = nil
 		assertJSONEqual(t, "recall_query page", httpPage, bridgePage)
 	})
 
@@ -352,6 +372,23 @@ func assertJSONEqual(t *testing.T, what string, httpVal, bridgeVal any) {
 	if string(httpJSON) != string(bridgeJSON) {
 		t.Errorf("%s: decoded results diverge across transports\n--- HTTP ---\n%s\n--- stdio bridge ---\n%s",
 			what, httpJSON, bridgeJSON)
+	}
+}
+
+// assertWellFormedRequestID pins that a recall_query page carries a
+// non-nil request_id (SR-2.1: minted on every fresh query) whose value is
+// a canonical lowercase v4 UUID. Called on BOTH transports before the
+// per-request id is normalised out of the cross-transport equality check:
+// the two transports run independent fresh queries and so legitimately
+// mint DISTINCT ids, but each must still be a valid id, and stripping it
+// must not silently pass a page that never carried one.
+func assertWellFormedRequestID(t *testing.T, what string, page *core.Page) {
+	t.Helper()
+	if page.RequestID == nil {
+		t.Fatalf("%s: request_id absent; SR-2.1 mints one on every fresh query", what)
+	}
+	if !requestIDPattern.MatchString(*page.RequestID) {
+		t.Errorf("%s: request_id %q is not a canonical lowercase v4 UUID", what, *page.RequestID)
 	}
 }
 

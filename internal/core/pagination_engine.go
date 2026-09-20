@@ -37,6 +37,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -70,6 +71,13 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		delivered int
 		refTime   time.Time
 		pos       *KeysetPosition
+		// requestID is the SR-2.1 chain id: minted on the fresh branch
+		// (after validation, before Query, so refusals carry it), taken
+		// VERBATIM from the decoded cursor on the continuation branch
+		// (empty for pre-feature cursors, never re-minted). It stamps
+		// every emitted cursor and every returned Page under the
+		// absent-not-empty rule.
+		requestID string
 	)
 	if req.Cursor != "" {
 		payload, derr := DecodeCursor(req.Cursor)
@@ -79,9 +87,15 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		norm = payload.Query
 		delivered = payload.Delivered
 		refTime = payload.ReferenceTime
+		requestID = payload.RequestID
 		p := payload.Position
 		pos = &p
 	} else {
+		// Fresh query: mint the request id now — after validation, before
+		// Query — so a refusal surfacing from the Query call below can be
+		// stamped with it (SR-2.3). Minting is unconditional (SR-2.1: no
+		// dependency on logging/config state).
+		requestID = newRequestID()
 		// Freeze the reference time now (page 1). Round-tripped verbatim
 		// through every subsequent cursor; E6 consumes it, E5 preserves
 		// it. UTC so the wire format is timezone-invariant.
@@ -94,6 +108,19 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 			MaxTotal:     maxTotal,
 			HalfLifeDays: req.HalfLifeDays,
 		}
+	}
+
+	// stampRequestID applies the SR-2.1 request-id to a page under the
+	// absent-not-empty rule (Page.RequestID contract): nil when the chain
+	// has no id (pre-feature-cursor continuation), a pointer to the id
+	// otherwise. Applied to EVERY returned Page — including the cursorless
+	// quota-exhausted early return.
+	stampRequestID := func(page *Page) *Page {
+		if requestID != "" {
+			id := requestID
+			page.RequestID = &id
+		}
+		return page
 	}
 
 	// Post-decode: replay the codec-carried k/max_total. This is the
@@ -169,7 +196,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// fetch runs on this path, so the total always comes from COUNT(*).
 	quota := maxTotal - delivered
 	if quota <= 0 {
-		return attachBrowseTotal(&Page{Results: make([]coretype.Envelope, 0), HasMore: false})
+		return attachBrowseTotal(stampRequestID(&Page{Results: make([]coretype.Envelope, 0), HasMore: false}))
 	}
 	pageSize := k
 	if quota < pageSize {
@@ -220,6 +247,15 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 
 	all, err := Query(ctx, s, qreq, widened...)
 	if err != nil {
+		// Stamp the SR-2.3 request-id onto a refusal surfacing from Query.
+		// checkAvailabilityGate builds *QueryRefusalError with no request-id
+		// awareness, so QueryPage sets it here to the chain's id (freshly
+		// minted on a fresh query; the decoded cursor id — possibly empty —
+		// on a continuation). All other errors propagate untouched.
+		var refusal *QueryRefusalError
+		if errors.As(err, &refusal) {
+			refusal.RequestID = requestID
+		}
 		return nil, err
 	}
 
@@ -242,7 +278,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// signal even when the store has more items.
 	hasMore := moreCandidates && newDelivered < maxTotal
 
-	page := &Page{Results: pageEnvs, HasMore: hasMore}
+	page := stampRequestID(&Page{Results: pageEnvs, HasMore: hasMore})
 
 	// Browse-only total_matching (b.b81). Browse silently truncates to
 	// newest-k; attaching the full matching count lets any caller SEE the
@@ -262,6 +298,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 			ReferenceTime: refTime,
 			Position:      nextPos,
 			Delivered:     newDelivered,
+			RequestID:     requestID,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("core.QueryPage: encode cursor: %w", err)

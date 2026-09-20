@@ -107,9 +107,19 @@ func WithAvailability(a AvailabilityChecker) QueryOption {
 // the SR-8 property.
 type QueryRefusalError struct {
 	Reason string
+	// RequestID is the SR-2.3 request-id, ADJACENT metadata stamped by
+	// QueryPage after checkAvailabilityGate constructs the error — it is
+	// NEVER part of the reason string and is EXCLUDED from Error(), so the
+	// byte-identical refusal-reason invariant (Reason and Error() output
+	// stay identical across modes for a given status snapshot) is
+	// untouched. Holds the chain's id: the freshly minted id on a refused
+	// fresh query, the decoded cursor id on a refused continuation, and
+	// the empty string for a refused continuation of a pre-feature cursor.
+	RequestID string
 }
 
-// Error renders the operator-facing string.
+// Error renders the operator-facing string. RequestID is deliberately
+// excluded — it is adjacent metadata, not part of the refusal reason.
 func (e *QueryRefusalError) Error() string {
 	return fmt.Sprintf("recall: query unavailable: %s", e.Reason)
 }
