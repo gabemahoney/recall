@@ -59,6 +59,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/rest"
@@ -309,11 +310,12 @@ func PickFreePort() (int, error) {
 // returned to the caller.
 //
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
-// RECALL_LLM_ENDPOINT, and RECALL_FAKE_CONCEPT_TABLE are stripped from
-// the parent env before opts.Env is appended. This prevents a stray
-// value on the developer's shell from steering the subprocess into an
-// unreachable backend; a suite that WANTS a specific embedder tier
-// passes the env vars via opts.Env.
+// RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
+// (config.QueryLogEnvVar) are stripped from the parent env before
+// opts.Env is appended. This prevents a stray value on the developer's
+// shell from steering the subprocess into an unreachable backend or the
+// wrong query-log posture; a suite that WANTS a specific embedder tier
+// or query-log posture passes the env vars via opts.Env.
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	if opts.StateDir == "" {
@@ -936,7 +938,9 @@ func sortStrings(s []string) {
 //
 //   - Strip: a stray RECALL_EMBEDDER / RECALL_TEI_ENDPOINT /
 //     RECALL_LLM_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE on the developer's
-//     shell can't steer the subprocess into an unreachable backend.
+//     shell can't steer the subprocess into an unreachable backend, and a
+//     stray RECALL_QUERY_LOG (config.QueryLogEnvVar) can't flip the SR-3
+//     capture posture or hard-fail serve startup on an invalid value.
 //   - Prime: E14 t2.o7w.kh.33's SR-8 status wiring introduced a
 //     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
 //     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
@@ -965,6 +969,14 @@ func sanitisedServeEnv() []string {
 		"RECALL_TEI_ENDPOINT":       {},
 		"RECALL_LLM_ENDPOINT":       {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
+		// A stray RECALL_QUERY_LOG on the developer's shell would leak into
+		// every harness subprocess (serve + every RunCLI leg), silently
+		// steering the SR-3 capture posture out from under a test — and
+		// hard-failing serve startup entirely on an invalid value. Strip it
+		// here so the child env is neutral; a suite that WANTS a specific
+		// posture passes config.QueryLogEnvVar=... via ServeOptions.Env
+		// (last-wins over this sanitised base).
+		config.QueryLogEnvVar: {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+2)

@@ -80,10 +80,12 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	for _, o := range opts {
 		o(&logCfg)
 	}
-	surface := logCfg.surface
-	if surface == "" {
-		surface = SurfaceDirect
-	}
+	// resolveSurface is the SINGLE surface-resolution seam (SR-3.1): it
+	// re-folds opts and applies the SurfaceDirect default, so the
+	// direct-default rule lives in exactly one place rather than being
+	// duplicated inline here. The logCfg fold above still serves the
+	// other two capture fields (diagnostics sink + logging-enabled gate).
+	surface := resolveSurface(opts)
 	logEnabled := logCfg.queryLoggingEnabled()
 	logDiag := logCfg.queryLogDiag
 

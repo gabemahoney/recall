@@ -30,16 +30,19 @@ package core_test
 //   - contains (pagination_engine_test.go): tiny substring shim.
 // They are NOT redefined here.
 //
-// # Epic 4 handoff slot
+// # Logging-OFF zero-writes (t3.vfd.ke.ou.nt, SR-7.4)
 //
-// The SR-3 logging-OFF zero-writes scenario (a WithQueryLogging(false)
-// fresh query must leave query_log AND query_results empty) is Epic 4's
-// obligation and is intentionally NOT written here. It slots in as a
-// sibling test alongside the fresh-capture tests below, driving the same
-// browseCaptureRequest helper with core.WithQueryLogging(false) and
-// asserting readQueryLog(...) returns zero rows. The helpers below
-// (browseCaptureRequest, readQueryLog) are shaped so that test needs no
-// new scaffolding.
+// The SR-3 logging-OFF scenarios live below as siblings of the fresh /
+// continuation capture tests, driving the same browseCaptureRequest helper
+// with core.WithQueryLogging(false): a fresh page leaves query_log AND
+// query_results empty; a continuation (including one whose fresh page also
+// ran with logging off) appends nothing — no row created, no counter
+// mutated; and a chain whose fresh page ran with logging ON then continued
+// with logging OFF leaves the originating row byte-identical. All assert
+// the Page is otherwise identical to the enabled path — the ephemeral
+// request_id is still minted, well-formed (testkit.WellFormedRequestID),
+// rides the emitted cursor (core.DecodeCursor), and is echoed across the
+// chain — via the same testkit querylog reader (no literal SQL).
 
 import (
 	"bytes"
@@ -632,6 +635,192 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 	}
 	if stdoutSink.Len() != 0 {
 		t.Errorf("stdout-equivalent sink got %q, want empty (capture never writes stdout)", stdoutSink.String())
+	}
+}
+
+// TestQueryLogCapture_LoggingOff_FreshWritesNothing is the SR-3 / SR-7.4
+// logging-OFF fresh witness (Epic 3 option landed, default enabled;
+// t3.vfd.ke.ou.nt handoff): a fresh browse page run with
+// core.WithQueryLogging(false) leaves BOTH query_log and query_results
+// empty, yet the served Page is otherwise identical to the enabled path —
+// an ephemeral request_id is still minted, well-formed, and rides the
+// emitted cursor; results/has_more/cursor semantics are unchanged.
+func TestQueryLogCapture_LoggingOff_FreshWritesNothing(t *testing.T) {
+	h := testkit.Load(t)
+	ctx := context.Background()
+
+	const k, maxTotal = 4, 100
+	req := browseCaptureRequest(t, k, maxTotal)
+	page, err := core.QueryPage(ctx, h.Store, req,
+		core.WithSurface(core.SurfaceCLI), core.WithQueryLogging(false))
+	if err != nil {
+		t.Fatalf("logging-off fresh QueryPage: %v", err)
+	}
+
+	// Ephemeral request_id still minted and well-formed even with capture off.
+	if page.RequestID == nil {
+		t.Fatalf("logging-off fresh page: RequestID nil; the id is minted regardless of capture")
+	}
+	if !testkit.WellFormedRequestID(*page.RequestID) {
+		t.Errorf("logging-off fresh page: request_id %q is not a well-formed v4 UUID", *page.RequestID)
+	}
+	// The minted id rides the emitted cursor (SR-2.1/2.2): decode it back and
+	// compare — the chain carries the id even though nothing was persisted.
+	if page.NextCursor != nil {
+		payload, err := core.DecodeCursor(*page.NextCursor)
+		if err != nil {
+			t.Fatalf("decode emitted cursor: %v", err)
+		}
+		if payload.RequestID != *page.RequestID {
+			t.Errorf("emitted cursor request_id = %q, want served page id %q",
+				payload.RequestID, *page.RequestID)
+		}
+	}
+
+	// The whole point: capture wrote nothing on EITHER table.
+	logs := readQueryLog(t, h.Store)
+	if len(logs) != 0 {
+		t.Fatalf("logging-off fresh page wrote %d query_log rows, want 0", len(logs))
+	}
+	// No query_log row means no origin id to attribute results to; scan the
+	// plausible id range to prove no orphaned query_results rows exist either.
+	for id := int64(1); id <= int64(len(page.Results))+8; id++ {
+		if rows := readQueryResults(t, h.Store, id); len(rows) != 0 {
+			t.Fatalf("logging-off fresh page wrote %d query_results rows under log id %d, want 0",
+				len(rows), id)
+		}
+	}
+}
+
+// TestQueryLogCapture_LoggingOff_ContinuationWritesNothing pins the
+// logging-OFF CONTINUATION zero-writes contract (SR-3 / SR-7.4): a chain
+// whose fresh page ALSO ran with logging off appends nothing on
+// continuation — no row created, no counter mutated — while the Page
+// semantics are unchanged. The ephemeral request_id minted on the fresh
+// page is echoed across the chain (same id on page 2, carried on the
+// cursor), and results/has_more/cursor behave exactly as with logging on.
+func TestQueryLogCapture_LoggingOff_ContinuationWritesNothing(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a multi-page continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	const k = 3
+	req := browseCaptureRequest(t, k, len(h.Items)+50)
+	page1, err := core.QueryPage(ctx, h.Store, req, core.WithQueryLogging(false))
+	if err != nil {
+		t.Fatalf("logging-off page 1: %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("logging-off page 1: want a continuable chain; has_more=%v cursor_nil=%v",
+			page1.HasMore, page1.NextCursor == nil)
+	}
+	if page1.RequestID == nil || !testkit.WellFormedRequestID(*page1.RequestID) {
+		t.Fatalf("logging-off page 1: RequestID = %v, want a well-formed v4 UUID", page1.RequestID)
+	}
+
+	// Fresh page wrote nothing.
+	if logs := readQueryLog(t, h.Store); len(logs) != 0 {
+		t.Fatalf("logging-off page 1 wrote %d query_log rows, want 0", len(logs))
+	}
+
+	// Continue the chain, still with logging off.
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+		core.WithQueryLogging(false))
+	if err != nil {
+		t.Fatalf("logging-off page 2: %v", err)
+	}
+
+	// request_id is echoed verbatim across the id-carrying chain.
+	if page2.RequestID == nil || *page2.RequestID != *page1.RequestID {
+		t.Errorf("logging-off page 2: request_id = %v, want page-1 id %q (echoed across the chain)",
+			page2.RequestID, *page1.RequestID)
+	}
+	// The echoed id also rides page 2's emitted cursor.
+	if page2.NextCursor != nil {
+		payload, err := core.DecodeCursor(*page2.NextCursor)
+		if err != nil {
+			t.Fatalf("decode page-2 cursor: %v", err)
+		}
+		if payload.RequestID != *page1.RequestID {
+			t.Errorf("page-2 cursor request_id = %q, want chain id %q", payload.RequestID, *page1.RequestID)
+		}
+	}
+
+	// The continuation appended NOTHING: no row created, no counters.
+	if logs := readQueryLog(t, h.Store); len(logs) != 0 {
+		t.Fatalf("logging-off continuation wrote %d query_log rows, want 0 (no append, no insert)", len(logs))
+	}
+	// And no orphaned query_results rows across the plausible id range.
+	total := len(page1.Results) + len(page2.Results)
+	for id := int64(1); id <= int64(total)+8; id++ {
+		if rows := readQueryResults(t, h.Store, id); len(rows) != 0 {
+			t.Fatalf("logging-off continuation wrote %d query_results rows under log id %d, want 0",
+				len(rows), id)
+		}
+	}
+}
+
+// TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing pins the mixed-mode
+// contract (SR-3 / SR-7.4): a chain whose FRESH page ran with logging ON,
+// then continued with logging OFF, mutates NOTHING on the continuation —
+// the fresh row is byte-identical before and after, no result rows are
+// appended — while the Page semantics (echoed request_id, cursor carriage,
+// has_more) are unchanged.
+func TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	const k = 3
+	req := browseCaptureRequest(t, k, len(h.Items)+50)
+	// Fresh page with logging ON (default) — writes exactly one row.
+	page1, err := core.QueryPage(ctx, h.Store, req)
+	if err != nil {
+		t.Fatalf("logging-on page 1: %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("logging-on page 1: want a continuable chain; has_more=%v cursor_nil=%v",
+			page1.HasMore, page1.NextCursor == nil)
+	}
+	if page1.RequestID == nil {
+		t.Fatalf("logging-on page 1: RequestID nil; a fresh query must mint one")
+	}
+
+	// Snapshot the fresh row + its result rows before the logging-off continuation.
+	before := readQueryLog(t, h.Store)
+	if len(before) != 1 {
+		t.Fatalf("after logging-on page 1: got %d query_log rows, want 1", len(before))
+	}
+	beforeResults := readQueryResults(t, h.Store, before[0].ID)
+
+	// Continue with logging OFF: the append is suppressed.
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+		core.WithQueryLogging(false))
+	if err != nil {
+		t.Fatalf("logging-off continuation: %v", err)
+	}
+	// request_id echoed across the chain regardless of the flip.
+	if page2.RequestID == nil || *page2.RequestID != *page1.RequestID {
+		t.Errorf("mixed-mode page 2: request_id = %v, want page-1 id %q", page2.RequestID, *page1.RequestID)
+	}
+
+	// The originating row is byte-identical: no counter/latency/has_more mutation.
+	after := readQueryLog(t, h.Store)
+	if len(after) != 1 {
+		t.Fatalf("after logging-off continuation: got %d query_log rows, want 1 (no new row)", len(after))
+	}
+	if after[0] != before[0] {
+		t.Errorf("logging-off continuation mutated the row:\n before=%+v\n after =%+v", before[0], after[0])
+	}
+	// No result rows appended under the origin id.
+	afterResults := readQueryResults(t, h.Store, after[0].ID)
+	if len(afterResults) != len(beforeResults) {
+		t.Errorf("logging-off continuation appended result rows: %d -> %d (want unchanged)",
+			len(beforeResults), len(afterResults))
 	}
 }
 

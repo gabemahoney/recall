@@ -239,6 +239,14 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// SR-3 query-log switch, resolved per invocation (CLI is
+			// one-shot). An invalid RECALL_QUERY_LOG errors the command;
+			// off suppresses all capture writes for this query.
+			queryLoggingEnabled, err := config.ResolveQueryLogging()
+			if err != nil {
+				return err
+			}
+
 			pageReq := core.PageRequest{
 				Filter:    filter,
 				K:         k,
@@ -275,9 +283,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithAvailability(av.Provider),
 				// SR-3.4 query-log diagnostics on the command's stderr —
 				// NEVER stdout (stdout carries the query result payload).
-				// Logging stays at its default (enabled); Epic 4 wires
-				// RECALL_QUERY_LOG.
 				core.WithQueryLogDiagnostics(stderr),
+				// SR-3 capture gate resolved above from RECALL_QUERY_LOG;
+				// off suppresses all query-log writes for this invocation.
+				core.WithQueryLogging(queryLoggingEnabled),
 			)
 			if err != nil {
 				// SR-8 query-refusal gate: the availability aggregator

@@ -22,6 +22,20 @@ The binary is named `recall`. All subcommands accept a global `--state-dir`
 flag (or the `RECALL_STATE_DIR` environment variable) to specify the state
 directory.
 
+Two environment variables affect query behavior across every surface:
+
+| Variable | Values | Default | Invalid value |
+|----------|--------|---------|---------------|
+| `RECALL_STATE_DIR` | path | See operator setup guide | — |
+| `RECALL_QUERY_LOG` | `on`, `off` (trimmed, case-insensitive) | `on` (unset or empty = enabled) | `RECALL_QUERY_LOG="<raw>": unknown value (want "on" or "off")` — `recall serve` fails at startup; a one-shot `recall query` fails at invocation. |
+
+`RECALL_QUERY_LOG` gates the query log: every executed query (and every
+fresh-query refusal) is recorded to the state-dir database, including the query
+text. `off` suppresses all capture writes; the query still runs and returns a
+schema-identical response (the page-level `request_id` is still minted). What is
+recorded, the privacy implication, and how to inspect the log are documented in
+the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
+
 ### `recall serve`
 
 ```

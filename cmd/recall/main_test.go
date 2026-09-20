@@ -117,6 +117,13 @@ func isolate(t *testing.T) {
 	t.Setenv(config.StateDirEnvVar, "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("HOME", t.TempDir())
+	// Pin the SR-3 query-log switch to its unset-equivalent so a value in
+	// the developer's shell can't flip existing CLI tests (empty==unset
+	// ruling — config.ResolveQueryLogging treats "" as the enabled
+	// default). t.Setenv can only SET, not unset, so "" is the strongest
+	// hermetic pin available. Tests exercising the switch override this
+	// with a later t.Setenv (later Setenv wins).
+	t.Setenv(config.QueryLogEnvVar, "")
 	// Prime the fake tier — see the file-header rationale.
 	path, err := testkit.EnsureFakeConceptTablePath()
 	if err != nil {
