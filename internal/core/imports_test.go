@@ -75,8 +75,8 @@ var forbiddenImportsCore = []struct {
 // workers) plus the propagate package itself. Adding a new entry here
 // is a signal to review whether the new caller genuinely belongs on
 // the worker side of the SR-1.7 boundary — a query-serving package
-// (internal/core production files, internal/rest, internal/mcp,
-// cmd/recall query paths) must NEVER appear on this list.
+// (internal/core production files, internal/mcp, cmd/recall query
+// paths) must NEVER appear on this list.
 var propagateAllowedImporters = map[string]struct{}{
 	"github.com/gabemahoney/recall/internal/propagate": {},
 	"github.com/gabemahoney/recall/internal/serve":     {},
@@ -93,7 +93,6 @@ var propagateAllowedImporters = map[string]struct{}{
 // must not import propagate" is the right assertion.
 var propagateForbiddenImporters = []string{
 	"github.com/gabemahoney/recall/internal/core",
-	"github.com/gabemahoney/recall/internal/rest",
 	"github.com/gabemahoney/recall/internal/mcp",
 	"github.com/gabemahoney/recall/cmd/recall",
 }

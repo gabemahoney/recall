@@ -1,9 +1,14 @@
 package acceptance
 
 // End-to-end lifecycle tests for `recall serve` (SR-7.2, E10 Task 1
-// subtask ou). Drives the real recall binary as a subprocess against
-// a testkit-prepared state directory, and pins the four PM-required
-// scenarios:
+// subtask ou; MCP-single-surface negative proof SR-6.2/SR-10.4,
+// subtask oz). Drives the real recall binary as a subprocess against
+// a testkit-prepared state directory. The REST surface is removed
+// (idea b.256); serve binds only the MCP Streamable HTTP listener, so
+// this file pins the MCP-only lifecycle: every scenario watches the
+// single MCP listener, never a REST surface.
+//
+// Scenarios:
 //
 //  1. Startup readiness — the MCP Streamable HTTP listener is
 //     reachable within a bounded readiness timeout. MCP readiness is
@@ -20,6 +25,16 @@ package acceptance
 //     MCP server's bind fail, the coordinator aborts startup, the
 //     process exits non-zero, and the MCP HTTP port is not left
 //     accepting connections.
+//  5. No-REST-surface negative proof (SR-6.2/SR-10.4) — once serve is
+//     ready, the subprocess must own exactly ONE listening TCP socket,
+//     bound to loopback on the chosen --mcp-port, and must serve none
+//     of the retired REST routes. Listener count is proven by
+//     enumerating the subprocess's own LISTEN-state sockets from /proc
+//     (not by scanning for a hardcoded port), which is strictly
+//     stronger than "nothing listens on the old REST port": it fails
+//     if serve bound ANY second listener anywhere. Route absence is
+//     proven by issuing the three retired /v1/ requests at the sole
+//     listener and asserting no REST-shaped response comes back.
 //
 // The suite deliberately uses testkit.Load to prepare the state dir
 // (h.Close closes the store handle before the subprocess opens it so
@@ -39,6 +54,7 @@ package acceptance
 // realistic on-disk shape a live serve process must open.
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +64,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -518,6 +535,304 @@ func TestServeLifecycle_StartupFailure(t *testing.T) {
 	if mcpPortAccepting(mcpPort) {
 		t.Errorf("MCP HTTP port %d still accepting connections after startup failure", mcpPort)
 	}
+}
+
+// TestServeLifecycle_NoRESTSurface pins scenario 5: the MCP-single-
+// surface negative proof (SR-6.2/SR-10.4). After REST wiring removal
+// serve must bind exactly one HTTP listener — the MCP Streamable HTTP
+// surface on --mcp-port — and must serve none of the retired REST
+// routes. The proof has two independent halves:
+//
+//  1. Listener absence. Rather than probing for the old REST port
+//     literal (which would be flaky against parallel free-port picks
+//     and would reintroduce a swept token), we enumerate the
+//     subprocess's OWN listening TCP sockets from /proc and assert
+//     there is exactly one, bound to loopback on the chosen
+//     --mcp-port. This is strictly stronger than asserting nothing
+//     listens on the former REST default port: it fails if serve bound
+//     ANY second listener, on any port.
+//  2. Route absence. We issue the three retired REST requests
+//     (POST /v1/query, POST /v1/annotate, GET /v1/status) at the sole
+//     listener's base URL and assert none is answered as a REST
+//     endpoint: no 2xx carrying a REST response envelope. The MCP SDK
+//     handler is mounted at root and answers unknown paths/methods with
+//     a 4xx/5xx (no REST body), which passes.
+//
+// Sweep exemption: the "/v1/query", "/v1/annotate", "/v1/status"
+// literals below are the DESIGNATED SR-8.1 sweep exemption recorded in
+// epic t1.kjb.96's body — this test IS the guard proving those routes
+// are dead, so they must not be "fixed" by the stale-reference sweep.
+//
+// The listener enumeration is Linux-specific (/proc/<pid>/fd and
+// /proc/net/tcp*). The suite is already unix-only (syscall.SIGTERM),
+// so the helper stays local to this file rather than growing a
+// cross-platform testkit dependency.
+func TestServeLifecycle_NoRESTSurface(t *testing.T) {
+	stateDir := prepareStateDir(t)
+
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+
+	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
+		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
+	}
+
+	// Half 1: exactly one listening socket, on loopback:mcpPort.
+	listeners, err := listeningSockets(cmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("enumerate listening sockets for pid %d: %v\n--- subprocess output ---\n%s",
+			cmd.Process.Pid, err, buf.String())
+	}
+	if len(listeners) != 1 {
+		t.Fatalf("serve owns %d listening TCP sockets, want exactly 1 (the MCP listener); sockets=%v\n--- subprocess output ---\n%s",
+			len(listeners), listeners, buf.String())
+	}
+	sole := listeners[0]
+	if !sole.loopback {
+		t.Errorf("sole listening socket %v is not bound to loopback; MCP must be loopback-only", sole)
+	}
+	if sole.port != mcpPort {
+		t.Errorf("sole listening socket is on port %d, want the MCP port %d", sole.port, mcpPort)
+	}
+
+	// Half 2: none of the retired REST routes is served. Each request
+	// goes to the sole listener's base URL; a REST endpoint would answer
+	// 2xx with a REST envelope, an MCP-at-root handler answers 4xx/5xx
+	// with no REST body. Either a transport error or a non-REST response
+	// passes.
+	client := &http.Client{Timeout: 2 * time.Second}
+	restProbes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/query"},
+		{http.MethodPost, "/v1/annotate"},
+		{http.MethodGet, "/v1/status"},
+	}
+	for _, p := range restProbes {
+		if served, detail := restRouteServed(client, mcpURL, p.method, p.path); served {
+			t.Errorf("retired REST route %s %s appears to be served: %s", p.method, p.path, detail)
+		}
+	}
+}
+
+// listenSocket is a decoded LISTEN-state TCP socket owned by the serve
+// subprocess: its bound port and whether the bound address is loopback.
+type listenSocket struct {
+	port     int
+	loopback bool
+}
+
+func (s listenSocket) String() string {
+	return fmt.Sprintf("{port:%d loopback:%t}", s.port, s.loopback)
+}
+
+// listeningSockets enumerates the LISTEN-state TCP sockets owned by
+// pid by joining the socket inodes referenced from /proc/<pid>/fd
+// against the LISTEN rows of /proc/net/tcp and /proc/net/tcp6. Only
+// state 0A (LISTEN) rows are considered BEFORE the inode join — an
+// established or TIME_WAIT socket left by the readiness probe carries a
+// live inode under the pid's fds too, and counting it would fabricate a
+// second "listener". Returns one entry per distinct listening socket
+// the process owns.
+func listeningSockets(pid int) ([]listenSocket, error) {
+	inodes, err := socketInodes(pid)
+	if err != nil {
+		return nil, err
+	}
+	byInode := map[uint64]listenSocket{}
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		rows, err := parseListenRows(path)
+		if err != nil {
+			return nil, err
+		}
+		for ino, sock := range rows {
+			if _, owned := inodes[ino]; owned {
+				byInode[ino] = sock
+			}
+		}
+	}
+	out := make([]listenSocket, 0, len(byInode))
+	for _, s := range byInode {
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// socketInodes returns the set of socket inodes referenced by the
+// process's open file descriptors. Each /proc/<pid>/fd entry that is a
+// socket resolves to a "socket:[<inode>]" symlink target; non-socket
+// fds are skipped.
+func socketInodes(pid int) (map[uint64]struct{}, error) {
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", fdDir, err)
+	}
+	inodes := map[uint64]struct{}{}
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
+		if err != nil {
+			// Fd churned closed between ReadDir and Readlink; skip it.
+			continue
+		}
+		const prefix = "socket:["
+		if !strings.HasPrefix(target, prefix) || !strings.HasSuffix(target, "]") {
+			continue
+		}
+		inoStr := target[len(prefix) : len(target)-1]
+		ino, err := strconv.ParseUint(inoStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		inodes[ino] = struct{}{}
+	}
+	return inodes, nil
+}
+
+// parseListenRows reads a /proc/net/tcp{,6} table and returns the
+// LISTEN-state (st == 0A) rows keyed by socket inode. Each value
+// records the decoded local port and whether the local address is
+// loopback (127.0.0.0/8 for v4, ::1 for v6). Non-LISTEN rows are
+// filtered out here so callers never join against them.
+func parseListenRows(path string) (map[uint64]listenSocket, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	out := map[uint64]listenSocket{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	first := true
+	for sc.Scan() {
+		if first { // header row
+			first = false
+			continue
+		}
+		fields := strings.Fields(sc.Text())
+		// sl local_address rem_address st ... inode ...
+		if len(fields) < 10 {
+			continue
+		}
+		if fields[3] != "0A" { // 0A == TCP_LISTEN
+			continue
+		}
+		addr, port, err := parseHexAddrPort(fields[1])
+		if err != nil {
+			continue
+		}
+		ino, err := strconv.ParseUint(fields[9], 10, 64)
+		if err != nil {
+			continue
+		}
+		out[ino] = listenSocket{port: port, loopback: addrIsLoopback(addr)}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", path, err)
+	}
+	return out, nil
+}
+
+// parseHexAddrPort splits a /proc/net/tcp local_address token
+// ("HEXADDR:HEXPORT") into the raw address bytes and the decoded port.
+// The address half is 8 hex chars for IPv4 and 32 for IPv6; the byte
+// order is the kernel's native little-endian per 32-bit word, but
+// loopback detection below does not depend on re-ordering, only on the
+// exact well-known encodings.
+func parseHexAddrPort(tok string) (addrHex string, port int, err error) {
+	i := strings.IndexByte(tok, ':')
+	if i < 0 {
+		return "", 0, fmt.Errorf("no port separator in %q", tok)
+	}
+	addrHex = tok[:i]
+	p, err := strconv.ParseUint(tok[i+1:], 16, 32)
+	if err != nil {
+		return "", 0, fmt.Errorf("parse port in %q: %w", tok, err)
+	}
+	return addrHex, int(p), nil
+}
+
+// addrIsLoopback reports whether a /proc/net/tcp local address (the hex
+// string half of local_address) is a loopback bind. IPv4 loopback
+// 127.0.0.1 is stored little-endian as "0100007F"; the whole 127.0.0.0/8
+// range shares the "7F" high byte in the last two hex chars. IPv6
+// loopback ::1 is "00000000000000000000000000000001".
+func addrIsLoopback(addrHex string) bool {
+	switch len(addrHex) {
+	case 8: // IPv4: last octet (high byte, little-endian) is 127 == 0x7F
+		return strings.EqualFold(addrHex[6:8], "7F")
+	case 32: // IPv6
+		return strings.EqualFold(addrHex, "00000000000000000000000000000001")
+	default:
+		return false
+	}
+}
+
+// restRouteServed reports whether a request to method+path at baseURL
+// is answered as a live REST endpoint. A retired route is NOT served
+// when the request either errors at the transport level or comes back
+// without a REST response shape. It IS served (test failure) only when
+// the response is a 2xx AND its body carries a REST envelope
+// (JSON object with a REST-shaped field). The MCP SDK handler mounted
+// at root answers unknown /v1/ paths with a 4xx/5xx and no REST body,
+// which correctly reads as "not served". Returns a human-readable
+// detail for the failure message when served.
+func restRouteServed(client *http.Client, baseURL, method, path string) (served bool, detail string) {
+	req, err := http.NewRequest(method, baseURL+path, strings.NewReader("{}"))
+	if err != nil {
+		return false, ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		// Transport error — nothing answered as REST.
+		return false, ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Any 4xx/5xx (e.g. MCP handler rejecting the unknown route) is
+		// the expected "route is dead" outcome.
+		return false, ""
+	}
+	if looksLikeRESTEnvelope(body) {
+		return true, fmt.Sprintf("status=%d body=%q", resp.StatusCode, truncate(body, 200))
+	}
+	return false, ""
+}
+
+// looksLikeRESTEnvelope reports whether a response body carries the
+// retired REST response shape. The removed REST surface wrapped results
+// and errors in a JSON envelope with these top-level keys; an MCP
+// JSON-RPC or transport-layer body does not. Matching any is enough to
+// flag a route as still REST-served — the assertion wants to catch a
+// resurrected REST handler, not to validate a specific schema.
+func looksLikeRESTEnvelope(body []byte) bool {
+	s := string(body)
+	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
+		return false
+	}
+	for _, key := range []string{`"results"`, `"annotated"`, `"status"`, `"page"`, `"total"`} {
+		if strings.Contains(s, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// truncate bounds a byte slice for inclusion in a failure message.
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "…"
 }
 
 // waitWithTimeout runs cmd.Wait in a goroutine and t.Fatals if it

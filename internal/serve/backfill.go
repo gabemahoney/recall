@@ -87,7 +87,7 @@ func (rt *Runtime) SetSinkAvailability(g core.IngestChecker) {
 //     incremental backfill discipline owns further updates).
 //
 // The check is the ONLY reachable trigger for backfill in the resident
-// process. No CLI subcommand, no MCP tool, no REST route re-enters this
+// process. No CLI subcommand and no MCP tool re-enters this
 // path — the ticket's acceptance criterion is explicit that a runtime
 // backfill API MUST NOT exist. Keeping the trigger method-shaped
 // (rather than a public package function) means the closure has to

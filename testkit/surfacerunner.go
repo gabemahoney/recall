@@ -357,14 +357,6 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		"--state-dir", opts.StateDir,
 		"serve",
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
-		// Transition-window only: bind the REST listener to an ephemeral
-		// port (internal/rest/server.go sanctions port 0 as the test
-		// value) so concurrent serve subprocesses don't all collide on
-		// the default 7317. The readiness/harness code deliberately has
-		// NO other knowledge of the REST port — no RESTPort field, no
-		// probing, no BaseURL. When epic t1.kjb.us deletes the REST
-		// listener and --rest-port flag, this argument goes away.
-		"--rest-port", "0",
 	)
 	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
 	cmd.Stdout = buf

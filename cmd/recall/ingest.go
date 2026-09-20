@@ -20,11 +20,10 @@ package main
 //
 // # Surface containment
 //
-// Forget is CLI-only. There is no MCP tool that reaches this code, and
-// no REST route resolves to it — internal/mcp and internal/rest hold
-// query + annotate closures only (see buildMCPDeps / buildRESTDeps in
-// serve.go). Anyone extending those surfaces to expose forget breaks the
-// ticket's acceptance criterion.
+// Forget is CLI-only. There is no MCP tool that reaches this code —
+// internal/mcp holds query + annotate closures only (see buildMCPDeps
+// in serve.go). Anyone extending a binding surface to expose forget
+// breaks the ticket's acceptance criterion.
 
 import (
 	"errors"

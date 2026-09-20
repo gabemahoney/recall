@@ -13,8 +13,8 @@
 //   - Analyze accepts either a Go import path OR a filesystem directory
 //     (matching build.Import's srcDir semantics).
 //   - The forbidden set is a parameter, not a package-scope literal, so
-//     the same analyzer covers internal/rest, internal/mcp, cmd/recall,
-//     and any future binding by supplying the appropriate set.
+//     the same analyzer covers internal/mcp, cmd/recall, and any
+//     future binding by supplying the appropriate set.
 //   - Test files (TestGoFiles, XTestGoFiles) are EXCLUDED — the audit
 //     is about the production surface, and tests legitimately import
 //     packages they exercise.
@@ -45,8 +45,8 @@ import (
 )
 
 // DefaultBindingForbidden is the SR-7.1 forbidden-set applicable to
-// every thin binding package (internal/mcp, internal/rest, cmd/recall
-// and any future binding). Each entry documents which SR-7.1 promise
+// every thin binding package (internal/mcp, cmd/recall and any
+// future binding). Each entry documents which SR-7.1 promise
 // it protects. Callers can extend or replace this list via Config.
 //
 // The list is exhaustive with respect to the CURRENT below-core tree:

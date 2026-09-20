@@ -115,9 +115,8 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// SR-8 ingest-refusal: surface the BARE reason string
 				// so CLI stderr carries the reason CONSTANT verbatim
 				// (cobra prefixes "Error: "). Same identity property
-				// the query CLI upholds — REST wraps it in
-				// {"error":"<reason>"}, MCP returns it bare; all three
-				// read the same constant.
+				// the query CLI upholds — the MCP tool returns it bare;
+				// both surfaces read the same constant.
 				var refusal *core.IngestRefusalError
 				if errors.As(err, &refusal) {
 					return errors.New(refusal.Reason)

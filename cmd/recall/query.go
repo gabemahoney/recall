@@ -308,9 +308,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// string so CLI stderr carries the reason CONSTANT
 				// verbatim (cobra prefixes "Error: "). The identity
 				// property is on the constant (availability.ReasonXxx
-				// / FormatUpgradeReason output) — REST wraps it in
-				// {"error":"<reason>"}, MCP returns it bare; all three
-				// read the same constant.
+				// / FormatUpgradeReason output) — the MCP tool returns
+				// it bare; both surfaces read the same constant.
 				var refusal *core.QueryRefusalError
 				if errors.As(err, &refusal) {
 					// SR-2.3: when the refusal carries a request id, write

@@ -26,8 +26,10 @@ const (
 	// SurfaceCLI labels queries entering through the `recall` CLI one-shot
 	// path (cmd/recall/query.go → QueryPageStateDir).
 	SurfaceCLI Surface = "cli"
-	// SurfaceREST labels queries entering through the resident REST surface
-	// (internal/rest, wired in cmd/recall/serve.go's buildRESTDeps).
+	// SurfaceREST labels queries that entered through the REST surface, which
+	// has since been removed (idea b.256). The constant is retained only for
+	// compatibility with historical query_log rows recorded while REST existed;
+	// final disposition of the constant belongs to epic t1.kjb.96's sweep.
 	SurfaceREST Surface = "rest"
 	// SurfaceMCP labels queries entering through the MCP surface over
 	// either transport — the resident Streamable HTTP endpoint and the

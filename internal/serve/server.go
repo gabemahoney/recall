@@ -7,9 +7,9 @@
 //     together as a unit? (Host coordinator, host.go)
 //
 // The package is deliberately surface-agnostic: it never mentions
-// MCP or REST, imports neither internal/mcp nor internal/rest, and
-// exposes no protocol-specific knobs. The two concrete binding
-// surfaces implement Server in their own packages, plug into a Host
+// any concrete binding, imports no binding package (e.g. internal/mcp),
+// and exposes no protocol-specific knobs. Each concrete binding
+// surface implements Server in its own package, plugs into a Host
 // through NewHost, and the coordinator runs them behind a single
 // context-driven lifecycle.
 //
@@ -20,10 +20,10 @@
 // bounded context. Everything else (protocol framing, request
 // dispatch, wire format) varies wildly per surface. Elevating those
 // three obligations into a small interface lets the coordinator
-// treat MCP and REST identically for the purposes of startup
-// ordering, error handling, and graceful shutdown — which is the
-// whole point of the E10 lifecycle promise: either both surfaces
-// are up together or neither is (SR-7.2).
+// treat every registered surface identically for the purposes of
+// startup ordering, error handling, and graceful shutdown — which is
+// the whole point of the E10 lifecycle promise: all registered
+// surfaces up together or none (SR-7.2).
 //
 // # Runtime split
 //
@@ -31,7 +31,7 @@
 // the store handle + background workers. That file DOES import
 // internal/store and internal/worker (it is the process host, not a
 // binding surface) — the constraint the E10 charter pins is that
-// binding surfaces (internal/rest, internal/mcp) may only reach the
+// binding surfaces (e.g. internal/mcp) may only reach the
 // store/workers indirectly, through the *store.Store handle Runtime
 // exposes. Keeping the assembly here means cmd/recall/serve.go
 // stays pure wiring and cmd/ does not import store/worker directly
@@ -41,7 +41,7 @@ package serve
 import "context"
 
 // Server is the surface-agnostic lifecycle contract every hosted
-// server (MCP, REST, future) implements. The interface is
+// server (MCP, future) implements. The interface is
 // intentionally minimal so a new surface can be added without
 // re-negotiating with the coordinator.
 //
@@ -72,7 +72,7 @@ import "context"
 // # Naming
 //
 // Name returns a short, stable identifier used in coordinator
-// error messages and operator-facing logs ("mcp", "rest"). It must
+// error messages and operator-facing logs (e.g. "mcp"). It must
 // not be empty and must not vary across the server's lifetime.
 type Server interface {
 	// Name identifies the server in log lines and error prefixes.
