@@ -8,7 +8,12 @@ package ingest_test
 //  1. Replay determinism. The same scripted event slice, run into two
 //     independently-opened fresh state directories, produces byte-equal
 //     items, annotations, and pending_work table contents. Any drift
-//     here means a future acceptance suite cannot compare runs.
+//     here means a future acceptance suite cannot compare runs. This
+//     requires a frozen clock on the store: the pending-enqueue zero-value
+//     fallback stamps EnqueuedAt via the store's injectable clock, so both
+//     runs must share one fixed instant or they diverge across a unix-second
+//     boundary (b.gyu). runScriptedY9 installs frozenClockY9 for exactly
+//     this reason.
 //
 //  2. JSONL fidelity. FromJSONL over an authored corpus (with # comments
 //     and blank lines, per format.go's contract) yields the same events
@@ -79,12 +84,27 @@ func scriptedEventsY9Det() []ingest.Event {
 	}
 }
 
+// frozenClockY9 is the single fixed instant installed on every store the
+// replay/roundtrip tests build (see runScriptedY9). It is truncated to a
+// whole second because pending_work.enqueued_at is a unix-seconds integer,
+// so callers can assert byte-equal EnqueuedAt across runs without off-by-one
+// flake (b.gyu).
+var frozenClockY9 = time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC)
+
 // runScriptedY9 opens a fresh store at a t.TempDir(), replays the given
 // events through the core sink, and returns the (still-open) store.
 // The store is cleaned up by t.Cleanup so tests can freely query it.
 func runScriptedY9(t *testing.T, events []ingest.Event) *store.Store {
 	t.Helper()
 	s := openStoreY9(t)
+	// Freeze the store's clock before wiring the sink. The pending-enqueue
+	// zero-value fallback stamps EnqueuedAt via the store's injectable clock
+	// (Store.SetClock; nil restores time.Now UTC). The determinism contract
+	// below compares pending_work rows byte-equal across two independently
+	// opened stores, so a wall-clock-derived EnqueuedAt would diverge by one
+	// whenever the two runs straddle a unix-second boundary (b.gyu). The same
+	// fixed instant is used everywhere; mirror internal/core/annotate_test.go.
+	s.SetClock(func() time.Time { return frozenClockY9 })
 	sink := core.NewIngestSink(s)
 	ig := testingester.New(events)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -282,7 +282,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (coretype.Chunk, e
 	if err != nil {
 		return coretype.Chunk{}, fmt.Errorf("store.WriteChunk: marshal summary payload: %w", err)
 	}
-	if err := enqueuePendingTx(ctx, tx, PendingWork{
+	if err := s.enqueuePendingTx(ctx, tx, PendingWork{
 		Kind:        coretype.PendingSummary,
 		PayloadJSON: string(summaryPayload),
 	}); err != nil {

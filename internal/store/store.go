@@ -74,11 +74,12 @@ type Store struct {
 
 // Clock is the time source used by write paths that need attached-at,
 // enqueued-at, and similar timestamps. Injecting a Clock is the minimal
-// convention established here — E1–E3 did not need one (see
-// internal/store/pending.go, which reaches for time.Now directly); the
-// annotation write path is the first surface that must be deterministic
-// under test. Broader adoption (routing every timestamp through this
-// clock) is deferred until a caller needs it.
+// convention established here; the annotation write path was merely the
+// first surface that had to be deterministic under test. Pending-enqueue
+// now also routes through this injectable clock — enqueuePendingTx stamps
+// its zero-value fallback via s.now() rather than reaching for time.Now
+// directly. Broader adoption (routing every timestamp through this clock)
+// continues as callers need it.
 type Clock func() time.Time
 
 // SetClock installs a deterministic time source on this Store. Passing
