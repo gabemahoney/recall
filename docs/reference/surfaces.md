@@ -5,6 +5,11 @@ tools, and REST endpoints. All three surfaces share one implementation
 (SR-7.1): query, annotate, and status execute through one core package; the
 bindings only parse arguments and render results.
 
+recall is designed to be used by LLM agents, via a skill: agents call the MCP
+tools directly, or invoke the CLI from a skill's shell commands. The REST
+endpoints exist today but are not how agents are expected to interact with the
+service (removal is proposed in idea bee b.256).
+
 Pagination and cursor semantics are described once in the
 [Shared pagination contract](#shared-pagination-contract) section and cross-
 referenced from each surface.

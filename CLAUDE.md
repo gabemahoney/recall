@@ -8,7 +8,10 @@ Review passes (/code-review, /doc-review) should check changes against that
 document. Key rule: CLI, MCP, and REST are three co-equal logical surfaces
 (MCP is served over both the stdio and HTTP transports) — every capability
 must present identical signatures and semantics on all of them (see the
-Surface parity section).
+Surface parity section). Intended consumers are LLM agents, via a skill:
+agents use MCP (tool calls) and the CLI (skill shell commands); REST exists
+today but is not how agents are expected to reach the service (removal is
+proposed in idea bee b.256).
 
 ## Documentation Locations
 
