@@ -395,6 +395,67 @@ func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {
 	}
 }
 
+// TestQueryFlags_IntentAccepted_B pins the SR-5.3 --intent surface at the
+// parse tier: --intent is an optional raw pass-through with no validation
+// (empty, whitespace-only, and a real string all parse) — the core owns
+// trim/empty⇒NULL, so the CLI must never reject any value here.
+func TestQueryFlags_IntentAccepted_B(t *testing.T) {
+	cases := []struct {
+		name   string
+		intent string
+	}{
+		{"natural-language question", "why did the merge fail"},
+		{"empty string is absent, not an error", ""},
+		{"whitespace-only is absent, not an error", "   \t "},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			code, _, stderr := runFlagsB(t,
+				"--state-dir", stateDir,
+				"query",
+				"--intent", tc.intent,
+			)
+			if code != 0 {
+				t.Fatalf("--intent %q must exit 0 (raw pass-through, never a parse error), got %d. stderr=%q",
+					tc.intent, code, stderr)
+			}
+		})
+	}
+}
+
+// TestQueryFlags_IntentWithCursorRejected_B pins that --intent is a
+// fresh-query flag on cursorConflictFlags: combining it with --cursor
+// exits non-zero with the offender-naming error shape, and when --intent
+// is the SOLE conflicting flag the message names ONLY --intent (not some
+// other fresh-query flag that was never passed).
+func TestQueryFlags_IntentWithCursorRejected_B(t *testing.T) {
+	isolate(t)
+	stateDir := filepath.Join(t.TempDir(), "s")
+	code, _, stderr := runFlagsB(t,
+		"--state-dir", stateDir,
+		"query",
+		"--cursor", "some-opaque-token",
+		"--intent", "why did the merge fail",
+	)
+	if code == 0 {
+		t.Fatalf("--intent with --cursor must exit non-zero")
+	}
+	if !strings.Contains(stderr, "--intent") {
+		t.Fatalf("stderr must name --intent as the offender, got %q", stderr)
+	}
+	// --intent is the only fresh-query flag passed, so no other flag name
+	// may be listed as an offender.
+	for _, other := range []string{"--mode", "--source", "--scope", "--after",
+		"--before", "--author", "--filter", "--k", "--max-total", "--half-life-days"} {
+		if strings.Contains(stderr, other) {
+			t.Fatalf("only --intent was passed, but stderr also names %s: %q", other, stderr)
+		}
+	}
+}
+
 // extractStringPairsB unmarshals metadataJSON and returns up to want
 // string-valued (key,value) pairs in a deterministic (sorted) order.
 // Returns an error if fewer than want string-valued keys exist.

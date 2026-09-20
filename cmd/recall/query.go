@@ -56,6 +56,11 @@ var cursorConflictFlags = []string{
 	"k",
 	"max-total",
 	"half-life-days",
+	// --intent is the SR-5.3 fresh-query diagnostic parameter (recorded
+	// only in query_log.intent). It is fresh-query-only — a continuation
+	// updates the originating row where intent already lives — so it is
+	// forbidden alongside --cursor like every other fresh-query flag.
+	"intent",
 }
 
 // newQueryCmd registers the `query` subcommand.
@@ -79,6 +84,10 @@ var cursorConflictFlags = []string{
 //	--cursor          resume token from a prior page; exclusive with
 //	                  every fresh-query flag above (naming the
 //	                  offender in the error message)
+//	--intent          natural-language question behind the query,
+//	                  recorded in the query log for diagnostics only
+//	                  (no ranking effect); empty/whitespace is absent,
+//	                  never an error; trimmed to NULL by the core
 //	--json            emit JSON instead of the human table
 //
 // The global --state-dir flag is inherited from the root command.
@@ -96,6 +105,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		asJSON       bool
 		mode         string
 		halfLifeDays float64
+		intent       string
 	)
 
 	cmd := &cobra.Command{
@@ -259,6 +269,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// core treats that as the disabled sentinel (SR-5.3),
 				// so no branch is needed here to translate omission.
 				HalfLifeDays: halfLifeDays,
+				// intent passes through RAW — trim and empty⇒NULL are the
+				// core's job (binding purity: parse/pass, no logic). Empty
+				// or whitespace-only is absent, never an error.
+				Intent: intent,
 			}
 
 			// SR-4.2 availability gate: every process that runs a
@@ -362,6 +376,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		"recency-bias half-life in days (SR-5.3; positive finite, fractional accepted); "+
 			"absent or 0 disables the decay stage. Silently no-ops when --after/--before "+
 			"is set or the query has no text.")
+	f.StringVar(&intent, "intent", "",
+		"the natural-language question behind the query, recorded in the query log "+
+			"for diagnostics only, no ranking effect")
 	return cmd
 }
 

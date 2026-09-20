@@ -116,6 +116,9 @@ func newQueryHandler(fn QueryFunc) http.Handler {
 			if req.HalfLifeDays != nil {
 				offenders = append(offenders, "half_life_days")
 			}
+			if req.Intent != "" {
+				offenders = append(offenders, "intent")
+			}
 			if len(offenders) > 0 {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
 					"query: cursor is exclusive with fresh-query parameters; remove: %s",
@@ -210,6 +213,8 @@ func newQueryHandler(fn QueryFunc) http.Handler {
 			MaxTotal:     maxTotal,
 			Cursor:       req.Cursor,
 			HalfLifeDays: halfLifeDays,
+			// Forwarded raw — trim and empty⇒NULL are the core's job.
+			Intent: req.Intent,
 		})
 		if qerr != nil {
 			// SR-8 query-refusal (SR-2.3): 503 with the byte-identical

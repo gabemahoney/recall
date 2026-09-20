@@ -9,6 +9,7 @@ package main
 // Handle data at runtime (SR-10.1).
 
 import (
+	"context"
 	"sort"
 	"strconv"
 	"strings"
@@ -431,5 +432,81 @@ func TestQuery_InvalidFlagsNonZero_B(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "--after") {
 		t.Fatalf("stderr should name --after, got %q", stderr)
+	}
+}
+
+// TestQuery_IntentPersistsToQueryLog_B pins the SR-5.3 end-to-end
+// contract at the CLI tier: --intent records the EXACT (untrimmed-visible)
+// string in query_log.intent, while omission and whitespace-only values
+// leave the column NULL. The core owns trim+empty⇒NULL; this test asserts
+// the observable persisted outcome via the typed testkit reader
+// (Intent.Valid distinguishes NULL from a stored empty string) rather than
+// re-deriving the rule. The delivered page is asserted UNCHANGED by the
+// flag: intent is diagnostics-only with no ranking effect.
+func TestQuery_IntentPersistsToQueryLog_B(t *testing.T) {
+	cases := []struct {
+		name        string
+		passIntent  bool
+		intent      string
+		wantValid   bool
+		wantPersist string
+	}{
+		{"present intent persists verbatim", true, "why did the deploy fail last night", true, "why did the deploy fail last night"},
+		{"omitted intent is NULL", false, "", false, ""},
+		{"whitespace-only intent is NULL", true, "   \t ", false, ""},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			h := testkit.Load(t)
+
+			args := []string{
+				"--state-dir", h.StateDir,
+				"query",
+				"--scope", testkit.ChannelEngInfraEmberwatch,
+				"--json",
+			}
+			if tc.passIntent {
+				args = append(args, "--intent", tc.intent)
+			}
+
+			code, stdout, stderr := run(t, args...)
+			if code != 0 {
+				t.Fatalf("intent query: exit %d. stderr=%q", code, stderr)
+			}
+
+			// Page output is unaffected by --intent: identity+order match
+			// the same browse expectation regardless of the flag.
+			wantExtIDs := expectedBrowseIDsB(h, testkit.ChannelEngInfraEmberwatch, time.Time{}, 8)
+			wantIDs := extIDToInternalB(h, wantExtIDs)
+			envs := unmarshalQueryPage(t, stdout)
+			gotIDs := idsFromEnvsB(envs)
+			if len(gotIDs) != len(wantIDs) {
+				t.Fatalf("intent must not change page: got %d envelopes, want %d", len(gotIDs), len(wantIDs))
+			}
+			for i := range wantIDs {
+				if gotIDs[i] != wantIDs[i] {
+					t.Fatalf("intent must not reorder page at %d: got %d want %d", i, gotIDs[i], wantIDs[i])
+				}
+			}
+
+			// Persisted query_log.intent, read through the sole testkit
+			// reader. Exactly one fresh-query row is expected.
+			rows, err := testkit.ReadQueryLogStateDir(context.Background(), h.StateDir)
+			if err != nil {
+				t.Fatalf("read query_log: %v", err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("fresh query must write exactly 1 query_log row, got %d", len(rows))
+			}
+			got := rows[0].Intent
+			if got.Valid != tc.wantValid {
+				t.Fatalf("query_log.intent Valid = %v, want %v (String=%q)", got.Valid, tc.wantValid, got.String)
+			}
+			if tc.wantValid && got.String != tc.wantPersist {
+				t.Fatalf("query_log.intent = %q, want exact %q", got.String, tc.wantPersist)
+			}
+		})
 	}
 }

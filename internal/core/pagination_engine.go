@@ -89,6 +89,14 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	logEnabled := logCfg.queryLoggingEnabled()
 	logDiag := logCfg.queryLogDiag
 
+	// SR-5.1 intent normalization happens ONCE here (trim; empty ⇒ SQL
+	// NULL) so both FRESH-row writes below — the executed-query row and
+	// the SR-3.2 refused fresh-query row — stamp the SAME trimmed value.
+	// Intent is deliberately absent from the cursor, so continuations
+	// never read it: the value is scoped to the fresh (req.Cursor == "")
+	// branches only.
+	intent := normalizeIntent(req.Intent)
+
 	// Fresh-vs-resume branching. On resume, we take the normalized
 	// query, delivered count, position, and reference time from the
 	// cursor VERBATIM. The CLI is required to reject fresh-query flags
@@ -317,6 +325,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 					filterSpec:    norm.Filter,
 					k:             norm.K,
 					halfLifeDays:  norm.HalfLifeDays,
+					intent:        intent,
 					refused:       true,
 					refusalReason: refusal.Reason,
 					latencyMS:     time.Since(entry).Milliseconds(),
@@ -407,6 +416,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 				filterSpec:   norm.Filter,
 				k:            norm.K,
 				halfLifeDays: norm.HalfLifeDays,
+				intent:       intent,
 				refused:      false,
 				latencyMS:    time.Since(entry).Milliseconds(),
 				resultCount:  int64(len(pageEnvs)),

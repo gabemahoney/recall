@@ -90,6 +90,18 @@ type PageRequest struct {
 	// so resumed pages decay against the same half-life the fresh
 	// query captured.
 	HalfLifeDays float64
+
+	// Intent is the SR-5.1 fresh-query diagnostic parameter: the
+	// natural-language question behind the query, recorded ONLY in
+	// query_log.intent. It is whitespace-trimmed at the core (empty
+	// after trim ⇒ SQL NULL) and has NO effect on validation, ranking,
+	// dispatch, or the served response. It is deliberately NOT carried
+	// in the cursor (not a field of NormalizedQuery/CursorPayload), so
+	// the cursor v1 wire shape is unchanged: continuations update the
+	// originating row where the fresh query's intent already lives.
+	// Only the two FRESH-row writes (the executed-query row and the
+	// SR-3.2 refused fresh-query row) consume it.
+	Intent string
 }
 
 // KeysetPosition is the deterministic resume anchor. SortKey is the

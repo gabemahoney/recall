@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
@@ -50,6 +51,7 @@ type queryLogInputs struct {
 	filterSpec    FilterSpec
 	k             int
 	halfLifeDays  float64
+	intent        sql.NullString // SR-5.1: trimmed fresh-query intent; invalid ⇒ SQL NULL.
 	refused       bool
 	refusalReason string
 	latencyMS     int64
@@ -65,7 +67,10 @@ type queryLogInputs struct {
 //     unix-seconds convention; the store never calls time.Now()).
 //   - surface: the resolved SR-3.1 label.
 //   - text: the raw query text.
-//   - intent: NULL for now — Epic 5 fills it.
+//   - intent: the SR-5.1 fresh-query intent, already trimmed to a
+//     nullable by the caller (empty-after-trim ⇒ SQL NULL). Only the
+//     two fresh-row writes pass a present value; continuations never
+//     touch this column.
 //   - mode: the resolved effective mode string (resolveMode output).
 //   - filters_json: the normalized FilterSpec marshalled to JSON.
 //   - k / half_life_days: the resolved page knobs.
@@ -77,7 +82,7 @@ func buildQueryLogRecord(in queryLogInputs) store.QueryLogRecord {
 		Timestamp:    in.timestamp,
 		Surface:      string(in.surface),
 		Text:         in.text,
-		Intent:       sql.NullString{}, // Epic 5 fills this.
+		Intent:       in.intent,
 		Mode:         string(in.mode),
 		FiltersJSON:  marshalFilterSpec(in.filterSpec),
 		K:            int64(in.k),
@@ -91,6 +96,18 @@ func buildQueryLogRecord(in queryLogInputs) store.QueryLogRecord {
 		rec.RefusalReason = sql.NullString{String: in.refusalReason, Valid: true}
 	}
 	return rec
+}
+
+// normalizeIntent applies the SR-5.1 core normalization to a raw intent
+// string: whitespace-trimmed, and empty-after-trim collapses to SQL NULL
+// (an invalid sql.NullString). This is the SINGLE place intent is
+// normalized — surfaces pass the raw value; trim/NULL is the core's job.
+func normalizeIntent(raw string) sql.NullString {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: trimmed, Valid: true}
 }
 
 // marshalFilterSpec serializes the normalized FilterSpec to the

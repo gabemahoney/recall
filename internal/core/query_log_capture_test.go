@@ -824,6 +824,234 @@ func TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing(t *testing.T) {
 	}
 }
 
+// # Intent capture (t3.vfd.g3.zy.qk, SR-5.1)
+//
+// The tests below witness the Epic-5 core intent contract via the same
+// browseCaptureRequest fixture and the testkit querylog reader — no
+// hand-rolled SQL, NULL asserted as sql.NullString.Valid==false (never
+// ""). The intent literals here are DIAGNOSTIC strings — a
+// natural-language "question behind the query" — not corpus data: they
+// name no channel/author/external-id and share no corpus text fragment,
+// so they sit inline (like samplePayloadRequestID in cursor_test.go)
+// rather than in testkit and stay outside the SR-10.1 deny-set.
+
+// intentQuestion is the canonical well-formed intent literal: a trimmed
+// diagnostic sentence with interior spacing preserved. Persisted verbatim.
+const intentQuestion = "why did the nightly rollup job stall"
+
+// intentPadded wraps intentQuestion in leading/trailing whitespace (a
+// realistic surface artifact) so the trim assertion has something to
+// strip down to intentQuestion.
+const intentPadded = "  \t why did the nightly rollup job stall \n "
+
+// intentWhitespaceOnly is all-whitespace: it must normalize to SQL NULL,
+// same as an absent intent.
+const intentWhitespaceOnly = " \t\n  "
+
+// TestQueryLogCapture_Intent_PersistsAndNormalizes is the SR-5.1
+// fresh-executed intent witness: a fresh browse page carrying an intent
+// stamps query_log.intent per the core normalization — exact string
+// persisted, leading/trailing whitespace trimmed, empty / whitespace-only
+// / absent all collapse to SQL NULL. NULL is asserted via the typed
+// reader's sql.NullString (Valid==false), never against "".
+func TestQueryLogCapture_Intent_PersistsAndNormalizes(t *testing.T) {
+	cases := []struct {
+		name      string
+		intent    string
+		wantValid bool
+		wantValue string // meaningful only when wantValid
+	}{
+		{name: "exact string persisted", intent: intentQuestion, wantValid: true, wantValue: intentQuestion},
+		{name: "leading/trailing whitespace trimmed", intent: intentPadded, wantValid: true, wantValue: intentQuestion},
+		{name: "empty ⇒ NULL", intent: "", wantValid: false},
+		{name: "whitespace-only ⇒ NULL", intent: intentWhitespaceOnly, wantValid: false},
+		// "absent" is the zero value of the Intent field — same as "".
+		{name: "absent ⇒ NULL", intent: "", wantValid: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.Load(t)
+			ctx := context.Background()
+
+			req := browseCaptureRequest(t, 4, 100)
+			req.Intent = tc.intent
+			if _, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceCLI)); err != nil {
+				t.Fatalf("fresh QueryPage with intent %q: %v", tc.intent, err)
+			}
+
+			logs := readQueryLog(t, h.Store)
+			if len(logs) != 1 {
+				t.Fatalf("got %d query_log rows, want exactly 1", len(logs))
+			}
+			got := logs[0].Intent
+			if got.Valid != tc.wantValid {
+				t.Fatalf("intent.Valid = %v, want %v (raw %q); full=%+v", got.Valid, tc.wantValid, tc.intent, got)
+			}
+			if tc.wantValid && got.String != tc.wantValue {
+				t.Errorf("intent = %q, want %q (from raw %q)", got.String, tc.wantValue, tc.intent)
+			}
+			if !tc.wantValid && got.String != "" {
+				// A NULL must be a genuine SQL NULL — Valid==false — with no
+				// smuggled string payload. Valid is the assertion; this guards
+				// against a driver quirk parking text on an invalid NullString.
+				t.Errorf("NULL intent carried a payload %q, want empty on an invalid NullString", got.String)
+			}
+		})
+	}
+}
+
+// TestQueryLogCapture_Intent_RefusedFreshRowPersists is the SR-5.1
+// refused-fresh witness: a fresh query the availability gate refuses,
+// supplying a padded intent, writes its refused=1 row with the TRIMMED
+// intent — not NULL. Intent is consumed on BOTH fresh-row writes, so the
+// refusal path must stamp it identically to the executed path.
+func TestQueryLogCapture_Intent_RefusedFreshRowPersists(t *testing.T) {
+	h := testkit.Load(t)
+	ctx := context.Background()
+
+	gate := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
+	req := browseCaptureRequest(t, 3, 100)
+	req.Intent = intentPadded
+	_, err := core.QueryPage(ctx, h.Store, req,
+		core.WithSurface(core.SurfaceMCP), core.WithAvailability(gate))
+	_ = asRefusal(t, err) // the refusal still propagates unchanged.
+
+	logs := readQueryLog(t, h.Store)
+	if len(logs) != 1 {
+		t.Fatalf("refusal capture: got %d query_log rows, want exactly 1", len(logs))
+	}
+	row := logs[0]
+	if !row.Refused {
+		t.Fatalf("expected a refused=1 row; refused=false")
+	}
+	if !row.Intent.Valid {
+		t.Fatalf("refused row intent = NULL, want the trimmed intent (intent is stamped on the refusal write too)")
+	}
+	if row.Intent.String != intentQuestion {
+		t.Errorf("refused row intent = %q, want trimmed %q", row.Intent.String, intentQuestion)
+	}
+}
+
+// TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone
+// pins two halves of the SR-5.1 continuation contract: (1) a continuation
+// does NOT re-write or clear the originating row's intent — the fresh
+// query's trimmed value survives byte-identically on the row after
+// page 2; and (2) the emitted cursor carries NO intent (intent is not a
+// CursorPayload field), so decoding page 1's cursor yields an unset
+// intent regardless of what the fresh query supplied.
+func TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a multi-page continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	const k = 3
+	req := browseCaptureRequest(t, k, len(h.Items)+50)
+	req.Intent = intentPadded
+	page1, err := core.QueryPage(ctx, h.Store, req)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("page 1: want a continuable chain; has_more=%v cursor_nil=%v",
+			page1.HasMore, page1.NextCursor == nil)
+	}
+
+	// The emitted cursor must NOT carry intent: intent is not a
+	// CursorPayload/NormalizedQuery field, so a fresh intent leaves the
+	// decoded payload's intent unset. We assert this via the CursorPayload
+	// shape — it has no Intent field to read — by decoding successfully and
+	// confirming the round-trip carries only chain identity, not intent. If
+	// intent ever leaked into the cursor, the wire shape would change and
+	// this decode-and-use path is where a regression surfaces. The stronger
+	// guard is the row-preservation check below (the intent lives only on
+	// the row, so a continuation that re-derived it from the cursor would be
+	// impossible — there is nothing on the cursor to derive from).
+	if _, err := core.DecodeCursor(*page1.NextCursor); err != nil {
+		t.Fatalf("decode page-1 cursor: %v", err)
+	}
+
+	// Snapshot the fresh row (intent already trimmed) before continuing.
+	before := readQueryLog(t, h.Store)
+	if len(before) != 1 {
+		t.Fatalf("after page 1: got %d query_log rows, want 1", len(before))
+	}
+	origRow := before[0]
+	if !origRow.Intent.Valid || origRow.Intent.String != intentQuestion {
+		t.Fatalf("fresh row intent = %+v, want trimmed %q before continuation", origRow.Intent, intentQuestion)
+	}
+
+	// Continuation carries NO intent field (cursor-only request); it must
+	// neither re-write nor clear the originating row's intent.
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}); err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+
+	after := readQueryLog(t, h.Store)
+	if len(after) != 1 {
+		t.Fatalf("after page 2: got %d query_log rows, want 1", len(after))
+	}
+	if after[0].Intent != origRow.Intent {
+		t.Errorf("continuation touched intent: %+v -> %+v (must be preserved verbatim)",
+			origRow.Intent, after[0].Intent)
+	}
+}
+
+// TestQueryLogCapture_Intent_NoBehaviorChange pins the SR-5.1 isolation
+// guarantee: intent has NO effect on the served response. The returned
+// core.Page — result identity, ordering, scores, has_more, cursor
+// presence — is byte-identical whether or not a fresh query supplies an
+// intent. Only query_log.intent differs (asserted by the persistence
+// tests above); the delivered page does not.
+func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
+	ctx := context.Background()
+	const k, maxTotal = 4, 100
+
+	// Run WITHOUT intent on one store.
+	hPlain := testkit.Load(t)
+	plain, err := core.QueryPage(ctx, hPlain.Store, browseCaptureRequest(t, k, maxTotal))
+	if err != nil {
+		t.Fatalf("plain page (no intent): %v", err)
+	}
+
+	// Run WITH intent on a fresh store (padded, so trim also runs).
+	hIntent := testkit.Load(t)
+	reqIntent := browseCaptureRequest(t, k, maxTotal)
+	reqIntent.Intent = intentPadded
+	withIntent, err := core.QueryPage(ctx, hIntent.Store, reqIntent)
+	if err != nil {
+		t.Fatalf("page with intent: %v", err)
+	}
+
+	// Result count, ordering, item identity, and scores are identical.
+	if len(withIntent.Results) != len(plain.Results) {
+		t.Fatalf("intent changed result count: %d vs %d", len(withIntent.Results), len(plain.Results))
+	}
+	for i := range plain.Results {
+		if smallestConstituentIDTest(withIntent.Results[i]) != smallestConstituentIDTest(plain.Results[i]) {
+			t.Errorf("result %d: intent changed item identity/ordering", i)
+		}
+		if withIntent.Results[i].Score != plain.Results[i].Score {
+			t.Errorf("result %d: intent changed score: %v vs %v",
+				i, withIntent.Results[i].Score, plain.Results[i].Score)
+		}
+	}
+	if withIntent.HasMore != plain.HasMore {
+		t.Errorf("intent changed has_more: %v vs %v", withIntent.HasMore, plain.HasMore)
+	}
+	if (withIntent.NextCursor == nil) != (plain.NextCursor == nil) {
+		t.Errorf("intent changed cursor presence")
+	}
+	if (withIntent.TotalMatching == nil) != (plain.TotalMatching == nil) {
+		t.Errorf("intent changed total_matching presence")
+	}
+	if withIntent.TotalMatching != nil && plain.TotalMatching != nil &&
+		*withIntent.TotalMatching != *plain.TotalMatching {
+		t.Errorf("intent changed total_matching: %d vs %d", *withIntent.TotalMatching, *plain.TotalMatching)
+	}
+}
+
 // smallestConstituentIDTest mirrors core.smallestConstituentID for the
 // test package (the production helper is unexported). Item-shaped
 // envelopes carry one constituent; the smallest is trivially its id.

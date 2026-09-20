@@ -37,6 +37,7 @@ package acceptance
 // scopeItemIDs in mcp_query_test.go).
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -287,6 +288,154 @@ func TestRESTRoutes_NonPOSTReturns405WithAllow(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// --- SR-5.4 optional `intent` diagnostic parameter (t3.vfd.g3.zy.9c) ---
+//
+// The landed implementation adds an optional `intent` JSON field to the
+// query request; the handler forwards it raw to core.PageRequest.Intent
+// (trim + empty⇒NULL are the core's job) and it is recorded ONLY in
+// query_log.intent. Non-empty intent joins the cursor-exclusivity
+// offender list under the existing 400 shape. These tests drive the real
+// serve subprocess over loopback (raw map[string]any bodies via restJSON,
+// error text via decodeErrorField — deliberately raw-body so this suite
+// does not depend on any testkit request-type change) and read the
+// persisted intent back through the typed state-dir reader.
+//
+// The row is located by the request_id the browse response echoes (never
+// by table index or row count — several surfaces write into the same
+// shared query_log under one resident serve process, so index order is
+// meaningless), mirroring query_log_surfaces_test.go. NULL is asserted via
+// sql.NullString.Valid, the exact string via .String.
+//
+// These intent literals are diagnostic strings authored for this test, NOT
+// corpus data; they share no substring with any testkit constant or corpus
+// text fragment, so SR-10.1's no-corpus-literals-outside-testkit lint stays
+// green (they are not in the deny-set).
+
+// restIntentBrowseRow drives one fresh browse query carrying the given body
+// (the caller sets or omits `intent`) through POST /v1/query, then returns
+// the single persisted query_log row located by the echoed request_id. It
+// fails the test if the response omits a request_id or no row carries it.
+func restIntentBrowseRow(t *testing.T, rt *restTest, body map[string]any) testkit.QueryLogEntry {
+	t.Helper()
+	resp := restJSON(t, rt, restQueryPath, body)
+	page := decodePageBody(t, resp)
+	if page.RequestID == nil {
+		t.Fatalf("browse response omitted request_id; a fresh query mints one (SR-2.1)")
+	}
+	requestID := *page.RequestID
+
+	row, found, err := testkit.ReadQueryLogByRequestIDStateDir(
+		context.Background(), rt.StateDir, requestID)
+	if err != nil {
+		t.Fatalf("ReadQueryLogByRequestIDStateDir(%q): %v", requestID, err)
+	}
+	if !found {
+		t.Fatalf("no query_log row carries the echoed request_id %q", requestID)
+	}
+	return row
+}
+
+// TestRESTQuery_IntentLandsInQueryLog pins the SR-5.4 happy path: an
+// `intent` in the body is accepted (200) and the exact string lands in
+// query_log.intent, read back through the typed state-dir reader.
+func TestRESTQuery_IntentLandsInQueryLog(t *testing.T) {
+	rt := startRESTServe(t)
+
+	// A diagnostic intent string authored for this test — deliberately
+	// distinct from every testkit constant and corpus text fragment so the
+	// SR-10.1 lint has nothing to match.
+	const intent = "rest-intent-diagnostic-followup-after-oncall-escalation"
+
+	row := restIntentBrowseRow(t, rt, map[string]any{
+		"mode":   "browse",
+		"source": testkit.SourceSlackfake,
+		"scope":  testkit.ChannelSecTriageRing,
+		"intent": intent,
+	})
+	if !row.Intent.Valid {
+		t.Fatalf("query_log.intent = NULL; want the forwarded intent string %q", intent)
+	}
+	if row.Intent.String != intent {
+		t.Errorf("query_log.intent = %q; want the exact forwarded string %q",
+			row.Intent.String, intent)
+	}
+}
+
+// TestRESTQuery_IntentNullWhenAbsentOrBlank pins the two NULL branches: a
+// body without `intent` and a body whose `intent` is empty/whitespace both
+// persist SQL NULL (sql.NullString.Valid == false) — the core trims and
+// maps empty-after-trim to NULL. Each case is a distinct fresh query with
+// its own echoed request_id, so the rows never collide.
+func TestRESTQuery_IntentNullWhenAbsentOrBlank(t *testing.T) {
+	rt := startRESTServe(t)
+
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "absent",
+			body: map[string]any{
+				"mode":   "browse",
+				"source": testkit.SourceSlackfake,
+				"scope":  testkit.ChannelSecTriageRing,
+			},
+		},
+		{
+			name: "empty_string",
+			body: map[string]any{
+				"mode":   "browse",
+				"source": testkit.SourceSlackfake,
+				"scope":  testkit.ChannelSecTriageRing,
+				"intent": "",
+			},
+		},
+		{
+			name: "whitespace_only",
+			body: map[string]any{
+				"mode":   "browse",
+				"source": testkit.SourceSlackfake,
+				"scope":  testkit.ChannelSecTriageRing,
+				"intent": "   \t  ",
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			row := restIntentBrowseRow(t, rt, tc.body)
+			if row.Intent.Valid {
+				t.Errorf("query_log.intent = %q (Valid); want SQL NULL for %s body",
+					row.Intent.String, tc.name)
+			}
+		})
+	}
+}
+
+// TestRESTQuery_IntentWithCursorReturns400 pins the cursor-exclusivity
+// branch for `intent`: a non-empty intent alongside a cursor is a fresh-
+// query parameter conflict, so the handler returns 400 under the existing
+// cursor-exclusivity error shape, naming `intent` among the offenders.
+func TestRESTQuery_IntentWithCursorReturns400(t *testing.T) {
+	rt := startRESTServe(t)
+
+	resp := restJSON(t, rt, restQueryPath, map[string]any{
+		"cursor": "not-a-real-cursor",
+		"intent": "rest-intent-diagnostic-should-be-rejected-with-cursor",
+	})
+	if resp.Status != http.StatusBadRequest {
+		t.Fatalf("status = %d; want 400\n--- body ---\n%s",
+			resp.Status, string(resp.Body))
+	}
+	msg := decodeErrorField(t, resp)
+	if !strings.Contains(msg, "cursor is exclusive with fresh-query parameters") {
+		t.Errorf("error = %q; want it to explain cursor exclusivity", msg)
+	}
+	if !strings.Contains(msg, "intent") {
+		t.Errorf("error = %q; want it to name offender %q", msg, "intent")
 	}
 }
 
