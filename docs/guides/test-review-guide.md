@@ -30,7 +30,7 @@ meaningful. Coverage comes from cases, not test count.
       validate them. (Exception: `testkit` harness code complex enough to
       have its own bugs keeps its own `_test.go` coverage.)
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
-      CLI/MCP/REST is exercised through the shared surface runners.
+      CLI/MCP is exercised through the shared surface runners.
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
       the old assertions change with it; no dead or skipped tests left
       behind without a tracked reason.

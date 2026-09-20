@@ -26,7 +26,7 @@ Satisfying entries:
 - `semantic/filter_positive.jsonl`, `semantic/filter_negative.jsonl` — semantic + filter interactions
 
 Ordering is `set` per the tier-portability rule in `testkit/queries.go`;
-runner asserts top-k set membership across three surfaces via
+runner asserts top-k set membership across both surfaces via
 `testkit/surfacerunner.go`.
 
 ### 2. Pure lexical — PRESENT

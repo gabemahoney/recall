@@ -9,36 +9,37 @@ docs against this document.
 
 ## Surface parity
 
-**Rule:** CLI, MCP, and REST are three first-class, co-equal logical surfaces
-for this service; the MCP surface is served over two transports (stdio and
+**Rule:** CLI and MCP are two first-class, co-equal logical surfaces for this
+service; the MCP surface is served over two transports (stdio and Streamable
 HTTP). Every capability the service exposes must present the identical
-method/tool signature across all surfaces — no surface-specific shortcuts, no
+method/tool signature across both surfaces — no surface-specific shortcuts, no
 extra fields on one surface, no divergent semantics.
 
 Concretely:
 
 - A capability lands on all surfaces in the same change, with the same
   parameter set, defaults, validation rules, and error wording conventions.
-- Response payloads are shared structs, byte-identical across surfaces
+- Response payloads are shared structs, byte-identical across both surfaces
   (e.g. the `*core.Page` envelope returned by query on every surface).
 - Surface bindings only parse arguments and render results; all behavior
-  lives in one core package. A surface binding is the wrong place for logic.
+  lives in one core implementation. A surface binding is the wrong place for
+  logic — the bindings parse, the core executes.
 - Deliberate exceptions (e.g. `recall ingest slack forget` being CLI-only
   for destructive-operation safety) must be documented with rationale in
   [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
 
 ### Recorded deviation: query `intent` requiredness
 
-The `intent` query parameter is present on all three surfaces with identical
+The `intent` query parameter is present on both surfaces with identical
 semantics (diagnostics-only, whitespace-trimmed, stored in `query_log.intent`,
 no ranking effect, cursor-exclusive), but its **requiredness deliberately
 differs**: `intent` is **required on fresh MCP `recall_query` calls** and
-**optional on the CLI and REST**.
+**optional on the CLI**.
 
 Rationale: only the MCP surface has a machine-read parameter schema that an agent
 reliably fills, so requiring `intent` there captures the underlying
-natural-language question without depending on a human to supply it. The CLI and
-REST are driven by callers (humans, scripts) for whom a hard requirement would be
+natural-language question without depending on a human to supply it. The CLI is
+driven by callers (humans, scripts) for whom a hard requirement would be
 friction with no reliable capture guarantee, so `intent` stays optional there.
 
 This is the one sanctioned per-surface signature difference for `intent`; the
@@ -47,9 +48,9 @@ breaking-change callout are documented in
 [docs/reference/surfaces.md](../reference/surfaces.md#recall_query).
 
 This generalizes the SR-7.1 principle documented in
-[docs/reference/surfaces.md](../reference/surfaces.md): CLI, MCP, and REST
-share one core implementation — query, annotate, and status execute through
-one core package, and the bindings only parse args and render results. The
+[docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
+core implementation — query, annotate, and status execute through one core
+package, and the bindings only parse args and render results. The
 MCP surface's stdio and HTTP transports are not secondary access paths; both
 expose the shared core tool set (`recall_query`, `recall_annotate`,
 `recall_status`) through that same core package.
@@ -63,8 +64,8 @@ locations that must be kept consistent:
 
 1. `.claude/skills/eval-planner/SKILL.md` — the eval planner's skill
    instructions.
-2. [docs/reference/surfaces.md](../reference/surfaces.md) — both the CLI
-   `recall query` section and the REST `/v1/query` browse-guidance paragraph.
+2. [docs/reference/surfaces.md](../reference/surfaces.md) — the CLI
+   `recall query` section.
 3. The CLI `--help` long text in `cmd/recall/query.go`.
 4. The MCP tool description (`queryToolDescription`) in
    `internal/mcp/server.go`.

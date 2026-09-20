@@ -1,8 +1,8 @@
 // Package propagate owns the queue-driven edit (E11 Task 1) and delete
 // (E11 Task 2, forthcoming) propagation handlers. It is consumed only
 // by cmd/recall's server wiring — nothing in the query path (internal/
-// core query files, internal/rest, internal/mcp, cmd/recall query
-// helpers) imports it. SR-9 keeps propagation off the query path.
+// core query files, internal/mcp, cmd/recall query helpers) imports
+// it. SR-9 keeps propagation off the query path.
 //
 // # Edit handler in one sentence
 //
@@ -24,8 +24,8 @@
 // # SR-9 isolation
 //
 //   - This file imports internal/store and internal/coretype (write path
-//     dependencies). It does NOT import internal/core, internal/rest,
-//     internal/mcp, cmd/recall, or internal/llm.
+//     dependencies). It does NOT import internal/core, internal/mcp,
+//     cmd/recall, or internal/llm.
 //   - The handler is callable ONLY from a queue worker: EditWorker's
 //     Start / Drain / DrainN / ProcessOne. There is no synchronous public
 //     entry point exposed to a request path.

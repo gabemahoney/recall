@@ -3,8 +3,8 @@ package store
 // Edit / delete propagation write primitives (SR-2.3, SR-1.5). This
 // file is consumed exclusively by internal/propagate — the queue-driven
 // edit/delete handler package. Nothing in the query path (internal/core
-// query files, internal/rest, internal/mcp, cmd/recall) reaches these
-// methods; SR-9 keeps the propagation seam isolated to background work.
+// query files, internal/mcp, cmd/recall) reaches these methods; SR-9
+// keeps the propagation seam isolated to background work.
 //
 // The whole edit propagation is ONE write transaction:
 //
