@@ -435,6 +435,20 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 		HalfLifeDays: halfLifeDays,
 	})
 	if qerr != nil {
+		// SR-2.3 query-refusal: the reason text stays byte-identical and
+		// the request id rides ADJACENT to it — a newline-separated
+		// request_id line appended to the SAME TextContent, never a
+		// second content block. Empty id (refused continuation of a
+		// pre-feature cursor) → no line, payload byte-identical to today.
+		// Non-refusal errors keep flowing through reshapeQueryError.
+		var refusal *core.QueryRefusalError
+		if errors.As(qerr, &refusal) {
+			msg := refusal.Reason
+			if refusal.RequestID != "" {
+				msg += "\nrequest_id: " + refusal.RequestID
+			}
+			return toolError(msg), nil
+		}
 		return toolError(reshapeQueryError(qerr)), nil
 	}
 	return renderPage(page)
@@ -562,17 +576,11 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // is identical: the caller should not have to grep source to learn
 // which input to fix.
 func reshapeQueryError(err error) string {
-	// SR-8 query-refusal gate: return the bare reason string with NO
-	// "recall_query:" wrap so the tool error text carries the reason
-	// CONSTANT verbatim. The identity property is on the constant
-	// (availability.ReasonXxx / FormatUpgradeReason output), not the
-	// full surface payload — REST wraps it in JSON
-	// {"error":"<reason>"}, CLI writes it to stderr, MCP returns it
-	// bare; all three read the same constant.
-	var refusal *core.QueryRefusalError
-	if errors.As(err, &refusal) {
-		return refusal.Reason
-	}
+	// SR-8 query-refusal (QueryRefusalError) is handled at the call site
+	// in handleQuery, not here: the refusal carries a request id that
+	// must ride adjacent to the bare reason constant, so the seam that
+	// emits it lives where the typed error is still in hand. This
+	// function shapes only the remaining non-refusal query errors.
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return "recall_query: cursor: " + cerr.Error()

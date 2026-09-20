@@ -49,6 +49,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -743,6 +744,27 @@ func mcpTextOf(res *sdk.CallToolResult) string {
 	return out.String()
 }
 
+// requestIDPattern matches a canonical lowercase RFC 4122 version-4
+// UUID in 8-4-4-4-12 form: the version nibble is fixed to 4 and the
+// variant nibble to one of 8/9/a/b, exactly the shape core.newRequestID
+// mints (see internal/core/requestid.go). Anchored so a longer string
+// that merely CONTAINS a UUID is rejected. Compiled once at package
+// init — the acceptance suite calls WellFormedRequestID per page per
+// surface and a recompile-per-call would show up in the hot path.
+var requestIDPattern = regexp.MustCompile(
+	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// WellFormedRequestID reports whether s is a canonical lowercase v4
+// UUID as minted by core.newRequestID (SR-2.1). It is the single shared
+// well-formedness predicate for the acceptance suite: acceptance files
+// assert request-id shape through this helper rather than hand-rolling
+// the regex per file (mcp_stdio_test.go carried its own copy before this
+// export). Uppercase hex, a wrong version/variant nibble, surrounding
+// whitespace, or a substring match all return false.
+func WellFormedRequestID(s string) bool {
+	return requestIDPattern.MatchString(s)
+}
+
 // CheckEquivalence returns nil when every page in pages agrees on:
 //
 //   - result count and per-envelope constituent item IDs, in order
@@ -754,17 +776,33 @@ func mcpTextOf(res *sdk.CallToolResult) string {
 //     than the SR-10.2 requirement and would flake on codec micro-
 //     changes)
 //
-// The returned error is a multi-line diagnostic naming the diverging
-// surface and rank. Callers use it directly in t.Errorf or wrap it.
+// Additionally, EVERY page (baseline included) must carry a request_id
+// that is present and a well-formed canonical lowercase v4 UUID
+// (WellFormedRequestID). This is a per-page shape assertion, NOT a
+// cross-surface comparison: request_id values are deliberately never
+// compared across surfaces because each surface run in the equivalence
+// suite is a distinct fresh query and so legitimately mints a DISTINCT
+// id (SR-2.1, SR-7.2). Comparing ids would flake on that by-design
+// distinctness; omitting the shape check would silently pass a surface
+// that dropped the field. Cross-surface DISTINCTNESS is asserted only in
+// the equivalence acceptance test, never here. The assertion is
+// unconditional and holds at every call site, including continuation
+// call sites — a continuation page carries its own chain's id, which is
+// still a valid fresh-query id. Because the check requires a present,
+// well-formed id, a pre-feature-cursor page (which carries NO request_id
+// by design) must NEVER be routed through CheckEquivalence; the cursor
+// acceptance test asserts key absence directly per surface instead.
 //
-// One-entry maps pass trivially. Zero-entry maps return an error
-// (there is nothing to compare — a caller bug).
+// The returned error is a multi-line diagnostic naming the diverging
+// (or malformed-id) surface and rank. Callers use it directly in
+// t.Errorf or wrap it.
+//
+// One-entry maps do NOT pass trivially: the single page is still
+// shape-checked for a present, well-formed request_id. Zero-entry maps
+// return an error (there is nothing to compare — a caller bug).
 func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 	if len(pages) == 0 {
 		return errors.New("testkit.CheckEquivalence: no pages supplied")
-	}
-	if len(pages) == 1 {
-		return nil
 	}
 	// Pick a stable baseline surface for the diff messages. Sorted
 	// name order so the diagnostic is deterministic across runs.
@@ -773,13 +811,34 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 		names = append(names, name)
 	}
 	sortStrings(names)
+
+	var lines []string
+	// Per-page request_id shape check, EVERY surface including the
+	// baseline. Present + well-formed lowercase v4 UUID; values are
+	// never compared (see the function comment). A missing or malformed
+	// id names the offending surface in the same multi-line diagnostic.
+	for _, name := range names {
+		p := pages[name]
+		if p == nil {
+			continue // nil pages are reported by the comparison loop below
+		}
+		if p.RequestID == nil {
+			lines = append(lines, fmt.Sprintf(
+				"surface %q: request_id absent (SR-2.1 mints one on every fresh query)", name))
+			continue
+		}
+		if !WellFormedRequestID(*p.RequestID) {
+			lines = append(lines, fmt.Sprintf(
+				"surface %q: request_id %q is not a canonical lowercase v4 UUID", name, *p.RequestID))
+		}
+	}
+
 	baseName := names[0]
 	base := pages[baseName]
 	if base == nil {
 		return fmt.Errorf("testkit.CheckEquivalence: surface %q returned nil page", baseName)
 	}
 
-	var lines []string
 	for _, name := range names[1:] {
 		other := pages[name]
 		if other == nil {

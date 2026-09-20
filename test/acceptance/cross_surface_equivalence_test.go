@@ -25,12 +25,26 @@ package acceptance
 // that same slice onto the sanitised child env — so passing the
 // fake-tier knobs to StartServe transparently reaches the CLI too.
 //
-// Two additional pins per the ticket:
+// Additional pins per the ticket:
+//
+//   * request_id echo/distinctness — every surface's fresh-query page
+//     carries a present, well-formed canonical lowercase v4 UUID
+//     request_id (SR-2.1), asserted per surface via
+//     testkit.WellFormedRequestID, and the three ids are PAIRWISE
+//     DISTINCT (per-fresh-query minting). Distinctness is asserted HERE,
+//     never inside CheckEquivalence, which by design never value-compares
+//     ids (PM ruling).
 //
 //   * InjectedDivergence — perturb a copy of one surface's page (swap two
 //     results; nudge a score beyond epsilon) and assert CheckEquivalence
 //     REPORTS the divergence. Proves the checker's sensitivity without
 //     touching real fixtures on disk.
+//
+//   * request_id sensitivity — extend the perturbation pattern to the
+//     request_id SHAPE dimension: a missing or malformed id is REPORTED
+//     (naming the surface), while a value-only id difference is NOT
+//     reported. Guards both that a surface dropping the field is caught
+//     and that the checker never regresses into value-comparing ids.
 //
 //   * NoCredentials — no Authorization header on any surface request; no
 //     auth env vars appended to the serve subprocess. Loopback is
@@ -183,6 +197,41 @@ func runSurface(ctx context.Context, t *testing.T, name string, h *testkit.Serve
 	return page
 }
 
+// assertPerSurfaceRequestIDs asserts the SR-2.1 request-id contract on a
+// map of fresh-query pages: each surface's page carries a present,
+// well-formed canonical lowercase v4 UUID request_id (via the shared
+// testkit.WellFormedRequestID predicate), and the ids are PAIRWISE
+// distinct across surfaces. Distinctness is asserted here — never inside
+// testkit.CheckEquivalence, which by design never value-compares ids —
+// because every surface run in this suite is an independent fresh query
+// that must mint its own id. A shared/echoed id (e.g. a surface that
+// forwarded another's id, or a global cached id) would collide here.
+func assertPerSurfaceRequestIDs(t *testing.T, pages map[string]*core.Page) {
+	t.Helper()
+	seen := make(map[string]string, len(pages)) // id -> first surface that carried it
+	for name, p := range pages {
+		if p == nil {
+			t.Errorf("surface %q: nil page (cannot check request_id)", name)
+			continue
+		}
+		if p.RequestID == nil {
+			t.Errorf("surface %q: request_id absent; SR-2.1 mints one on every fresh query", name)
+			continue
+		}
+		id := *p.RequestID
+		if !testkit.WellFormedRequestID(id) {
+			t.Errorf("surface %q: request_id %q is not a canonical lowercase v4 UUID", name, id)
+			continue
+		}
+		if prev, dup := seen[id]; dup {
+			t.Errorf("request_id collision: surfaces %q and %q both minted %q; each fresh query must mint a distinct id (SR-2.1/SR-7.2)",
+				prev, name, id)
+			continue
+		}
+		seen[id] = name
+	}
+}
+
 // TestCrossSurfaceEquivalence_AllModes is the load-bearing acceptance
 // pin. One serve subprocess + one seeded annotation, then five queries
 // each dispatched through every surface listed on their equivCase.
@@ -263,6 +312,17 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 			if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
 				t.Errorf("cross-surface divergence:\n%v", err)
 			}
+			// SR-2.1 / SR-7.2: every surface mints its own request_id on a
+			// fresh query. CheckEquivalence already shape-checks presence
+			// and well-formedness per page (and deliberately never
+			// value-compares ids), but per the PM ruling cross-surface
+			// DISTINCTNESS is asserted HERE, never inside the checker.
+			// Assert (a) each surface's id is present + a canonical
+			// lowercase v4 UUID via the shared testkit helper, and (b) the
+			// ids are PAIRWISE distinct — proving each surface run is an
+			// independent fresh query that mints its own id rather than
+			// echoing a shared one.
+			assertPerSurfaceRequestIDs(t, pages)
 			// Sanity: non-empty except for filtered_by_seeded_tag where
 			// exactly one item is expected but still non-empty. A
 			// silently-empty result set on every surface would pass
@@ -281,6 +341,15 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 // injected-divergence test to mutate ordering / scores without touching
 // the original. Constituents and MatchedConstituents inside envelopes
 // are aliased (not deep-copied) — we only mutate top-level fields.
+//
+// RequestID is copied through (a fresh *string) so the clone carries a
+// present, well-formed id by default. CheckEquivalence now
+// unconditionally shape-checks request_id on EVERY page, so a clone that
+// dropped the field would inject a spurious "request_id absent" line into
+// the diagnostic and mask which perturbation the test is actually
+// isolating. Copying it keeps each perturbation test surgical: only the
+// mutation under test appears in the reported divergence. The request_id
+// sensitivity tests below mutate this copied id deliberately.
 func clonePageForPerturbation(p *core.Page) *core.Page {
 	if p == nil {
 		return nil
@@ -293,6 +362,10 @@ func clonePageForPerturbation(p *core.Page) *core.Page {
 	if p.NextCursor != nil {
 		s := *p.NextCursor
 		out.NextCursor = &s
+	}
+	if p.RequestID != nil {
+		id := *p.RequestID
+		out.RequestID = &id
 	}
 	return out
 }
@@ -362,6 +435,109 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 	}
 	if err := testkit.CheckEquivalence(pagesSelf, equivEpsilon); err != nil {
 		t.Errorf("base vs base unexpectedly diverged: %v", err)
+	}
+}
+
+// TestCrossSurfaceEquivalence_RequestIDSensitivity proves the new
+// request_id shape-check dimension of CheckEquivalence, mirroring the
+// InjectedDivergence pattern for ordering/scores. Three perturbations
+// applied to a COPY of a real baseline page:
+//
+//   - MISSING id (RequestID == nil) MUST be reported, naming the surface.
+//   - MALFORMED id (non-canonical / non-v4-UUID) MUST be reported, naming
+//     the surface.
+//   - VALUE-ONLY difference (a DIFFERENT but still well-formed id) must
+//     NOT be reported — ids are deliberately never value-compared, since
+//     each fresh query legitimately mints a distinct id. This is the
+//     load-bearing negative: it guards against a future checker regression
+//     that "helpfully" started comparing id values and would flake the
+//     AllModes suite (whose three surfaces carry three distinct ids).
+//
+// Together with the AllModes distinctness assertion and the
+// InjectedDivergence ordering/score cases, this pins that the checker is
+// sensitive to request_id SHAPE regressions yet blind to by-design id
+// VALUE divergence.
+func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
+	h := startEquivalenceHarness(t)
+	ctx := context.Background()
+	kFive := 5
+
+	req := testkit.SurfaceRequest{
+		Mode:   "browse",
+		Source: testkit.SourceSlackfake,
+		Scope:  testkit.ChannelSecTriageRing,
+		K:      &kFive,
+	}
+	base, err := testkit.RunREST(ctx, h, req)
+	if err != nil {
+		t.Fatalf("baseline RunREST: %v", err)
+	}
+	if base.RequestID == nil || !testkit.WellFormedRequestID(*base.RequestID) {
+		t.Fatalf("baseline page must carry a well-formed request_id before perturbation; got %v", base.RequestID)
+	}
+
+	// Perturbation A: a page with request_id absent must be reported,
+	// naming the offending surface.
+	missing := clonePageForPerturbation(base)
+	missing.RequestID = nil
+	pagesMissing := map[string]*core.Page{
+		"aaa_base":    base,
+		"bbb_missing": missing,
+	}
+	if err := testkit.CheckEquivalence(pagesMissing, equivEpsilon); err == nil {
+		t.Errorf("CheckEquivalence accepted a page with request_id absent; expected a shape report")
+	} else {
+		msg := err.Error()
+		if !strings.Contains(msg, "request_id absent") {
+			t.Errorf("missing id: err=%v; want it to report request_id absent", err)
+		}
+		if !strings.Contains(msg, "bbb_missing") {
+			t.Errorf("missing id: err=%v; want it to name the offending surface bbb_missing", err)
+		}
+	}
+
+	// Perturbation B: a malformed id (present but not a canonical
+	// lowercase v4 UUID) must be reported, naming the surface.
+	malformed := clonePageForPerturbation(base)
+	badID := "NOT-A-UUID"
+	malformed.RequestID = &badID
+	pagesMalformed := map[string]*core.Page{
+		"aaa_base":      base,
+		"bbb_malformed": malformed,
+	}
+	if err := testkit.CheckEquivalence(pagesMalformed, equivEpsilon); err == nil {
+		t.Errorf("CheckEquivalence accepted a malformed request_id; expected a shape report")
+	} else {
+		msg := err.Error()
+		if !strings.Contains(msg, "not a canonical lowercase v4 UUID") {
+			t.Errorf("malformed id: err=%v; want it to report the malformed id", err)
+		}
+		if !strings.Contains(msg, "bbb_malformed") {
+			t.Errorf("malformed id: err=%v; want it to name the offending surface bbb_malformed", err)
+		}
+	}
+
+	// Perturbation C (the load-bearing negative): a DIFFERENT but
+	// well-formed id must NOT be reported. Everything else about the page
+	// is identical to the baseline, so the only possible divergence is the
+	// id value — which the checker deliberately ignores.
+	valueOnly := clonePageForPerturbation(base)
+	// A distinct, canonical lowercase v4 UUID (variant nibble 'a', version
+	// nibble '4') that is guaranteed != base.RequestID.
+	otherID := "00000000-0000-4000-a000-000000000001"
+	if *base.RequestID == otherID {
+		otherID = "00000000-0000-4000-a000-000000000002"
+	}
+	if !testkit.WellFormedRequestID(otherID) {
+		t.Fatalf("test bug: substitute id %q is not well-formed", otherID)
+	}
+	valueOnly.RequestID = &otherID
+	pagesValueOnly := map[string]*core.Page{
+		"aaa_base":       base,
+		"bbb_value_only": valueOnly,
+	}
+	if err := testkit.CheckEquivalence(pagesValueOnly, equivEpsilon); err != nil {
+		t.Errorf("CheckEquivalence reported a value-only request_id difference; ids must never be value-compared: %v", err)
 	}
 }
 

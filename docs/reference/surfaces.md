@@ -216,8 +216,19 @@ score. On a browse response the table is followed by a trailer line —
 `--- showing newest N of TOTAL matching (browse is newest-first; add query text
 to rank over the full history)` — surfacing the [`total_matching`](#browse-total_matching)
 magnitude; the trailer is absent on ranked responses. JSON: the shared
-`*core.Page` struct — `{results, has_more, cursor?, total_matching?}` —
+`*core.Page` struct — `{results, has_more, cursor?, total_matching?, request_id?}` —
 byte-identical to the MCP and REST responses.
+
+`request_id` is a page-level field (not a per-result field): an RFC 4122 v4
+UUID minted when a fresh query runs and echoed unchanged on every continuation
+page of that cursor chain. It follows the absent-not-empty rule — the key is
+present holding the id whenever the chain has one, and omitted entirely (absent
+key, never an empty string) on a continuation from a pre-feature cursor that
+carries no id. The final page still carries it; absence signals "no id", never
+"final page". This is the canonical statement of the field's semantics; the MCP
+and REST sections reference it. In the human table `request_id` renders as a
+footer line — `--- request_id: <uuid>` — printed last in the trailer block
+(after any pagination marker), and omitted when the id is empty.
 
 #### Result envelope shape
 
@@ -468,9 +479,11 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
 
-Response: the shared `{results, has_more, cursor?, total_matching?}` JSON
-envelope. Browse responses add [`total_matching`](#browse-total_matching); it is
-absent on ranked responses. Each element of `results` is an envelope described in
+Response: the shared `{results, has_more, cursor?, total_matching?, request_id?}`
+JSON envelope. Browse responses add [`total_matching`](#browse-total_matching); it
+is absent on ranked responses. `request_id` is the page-level id described in the
+CLI [`recall query` Output](#output) section (mint-on-fresh-query,
+echoed-unchanged-on-continuation, absent-not-empty). Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
 `matched_constituents` semantics.
@@ -508,6 +521,22 @@ The REST surface binds `127.0.0.1:<--rest-port>` (default port `7317`). Binding
 to any non-loopback address is structurally impossible. All responses use
 `Content-Type: application/json`. Non-2xx responses carry `{"error": "<msg>"}`.
 
+**Query-refusal request id.** When a query is refused (`503`, query path
+unavailable), each surface carries the page-level `request_id` alongside the
+byte-identical refusal reason, placed per the surface's shape:
+
+- **REST** — a sibling `request_id` key in the error object:
+  `{"error": "<reason>", "request_id": "<uuid>"}`.
+- **MCP** — a newline-separated `request_id: <uuid>` line appended after the
+  reason text in the same `TextContent` (not a second content block).
+- **CLI** — the reason on stderr, plus the id on a separate stderr line
+  `request_id: <uuid>`.
+
+On every surface the id is omitted entirely when it is empty, leaving the
+refusal payload byte-identical to the pre-id shape. Refusal reason strings and
+the availability failure matrix are canonical in
+[docs/operator/upgrade-and-availability.md](../operator/upgrade-and-availability.md).
+
 ### `POST /v1/query`
 
 Request body (JSON):
@@ -536,10 +565,12 @@ All fields are optional. `cursor` is body-carried (not a URL parameter) and is
 exclusive with all fresh-query fields (see
 [Shared pagination contract](#shared-pagination-contract)).
 
-Response: `{results, has_more, cursor?, total_matching?}` — the shared
-`*core.Page` struct, byte-identical to the MCP and CLI `--json` output. Browse
-responses add [`total_matching`](#browse-total_matching); it is absent on ranked
-responses. Each element of `results` is an envelope described in
+Response: `{results, has_more, cursor?, total_matching?, request_id?}` — the
+shared `*core.Page` struct, byte-identical to the MCP and CLI `--json` output.
+Browse responses add [`total_matching`](#browse-total_matching); it is absent on
+ranked responses. `request_id` is the page-level id described in the CLI
+[`recall query` Output](#output) section (mint-on-fresh-query,
+echoed-unchanged-on-continuation, absent-not-empty). Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
 `matched_constituents` semantics.

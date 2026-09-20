@@ -284,6 +284,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// read the same constant.
 				var refusal *core.QueryRefusalError
 				if errors.As(err, &refusal) {
+					// SR-2.3: when the refusal carries a request id, write
+					// it on its OWN stderr line (adjacent to, never inside,
+					// the reason). cobra then prints "Error: <reason>" from
+					// the bare-reason error we return — the id line landing
+					// before that Error: line is accepted. Empty id → no
+					// extra line, byte-identical to the pre-feature path.
+					if refusal.RequestID != "" {
+						if _, werr := fmt.Fprintf(stderr, "request_id: %s\n", refusal.RequestID); werr != nil {
+							return werr
+						}
+					}
 					return errors.New(refusal.Reason)
 				}
 				// Cursor decode failures surface the codec's re-issue

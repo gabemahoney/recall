@@ -122,6 +122,16 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 			return err
 		}
 	}
+	// Request-id footer (SR-2.2). Printed LAST in the trailer block so
+	// the pagination marker stays adjacent to the results. Emitted only
+	// when the page carries a non-empty id; a pre-feature-cursor
+	// continuation leaves RequestID nil/empty and prints no footer at all
+	// (absent-not-empty, matching the JSON path's omitempty pin).
+	if page.RequestID != nil && *page.RequestID != "" {
+		if _, err := fmt.Fprintf(w, "\n--- request_id: %s\n", *page.RequestID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

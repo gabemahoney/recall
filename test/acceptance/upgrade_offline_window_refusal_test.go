@@ -341,15 +341,32 @@ func assertMidWindowRESTAnnotate503(t *testing.T, ctx context.Context, h *testki
 }
 
 // assertMidWindowMCPQueryRefused asserts recall_query returns
-// IsError=true with the bare reason as the tool text.
+// IsError=true with the bare reason as the tool text FOLLOWED by the
+// SR-2.3 adjacent request_id line in the SAME TextContent. A fresh query
+// (no cursor) always mints an id, so the payload is
+// `<reason>\nrequest_id: <uuid>`: the reason bytes are pinned EXACTLY as
+// the prefix, then a newline-separated well-formed id. (This is the sole
+// exact-equality MCP query-refusal assertion the SR-2.3 subtask owns
+// reconciling; the sibling assertMidWindowMCPAnnotateRefused stays a bare
+// exact-equality check because IngestRefusalError is out of SR-2.3 scope.)
 func assertMidWindowMCPQueryRefused(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
 	t.Helper()
 	res := callMCPTool(t, ctx, h, "recall_query", map[string]any{"text": "any text"})
 	if !res.IsError {
 		t.Errorf("mid-window MCP recall_query: IsError = false; want true (text=%q)", mcpText(res))
 	}
-	if got := mcpText(res); got != wantReason {
-		t.Errorf("mid-window MCP recall_query text = %q; want %q (bare reason, no prefix)", got, wantReason)
+	got := mcpText(res)
+	if !strings.HasPrefix(got, wantReason) {
+		t.Fatalf("mid-window MCP recall_query text %q does not START with reason %q byte-identical", got, wantReason)
+	}
+	const idSep = "\nrequest_id: "
+	tail := strings.TrimPrefix(got, wantReason)
+	if !strings.HasPrefix(tail, idSep) {
+		t.Fatalf("mid-window MCP recall_query text %q: reason not followed by %q (SR-2.3 adjacency)", got, idSep)
+	}
+	id := strings.TrimPrefix(tail, idSep)
+	if !testkit.WellFormedRequestID(id) {
+		t.Errorf("mid-window MCP recall_query request_id %q is not a well-formed v4 UUID", id)
 	}
 }
 

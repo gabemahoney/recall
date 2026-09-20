@@ -19,6 +19,69 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
+// TestQuery_FreshJSONCarriesWellFormedRequestID_B pins SR-2.2 at the CLI
+// JSON tier: a fresh `recall query --json` mints and echoes a request_id
+// that is a canonical lowercase v4 UUID. The value is pulled through the
+// CENTRALIZED sibling accessor (queryPageRequestID) — no ad-hoc struct —
+// and its shape checked via the shared testkit.WellFormedRequestID
+// predicate so a version/variant-nibble or casing regression trips here.
+func TestQuery_FreshJSONCarriesWellFormedRequestID_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, stdout, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("fresh --json query: exit %d. stderr=%q", code, stderr)
+	}
+	id, present := queryPageRequestID(t, stdout)
+	if !present {
+		t.Fatalf("fresh --json page must carry request_id key; got %q", stdout)
+	}
+	if !testkit.WellFormedRequestID(id) {
+		t.Fatalf("fresh request_id %q is not a canonical lowercase v4 UUID", id)
+	}
+}
+
+// TestQuery_FreshTableShowsRequestIDFooter_B pins the SR-2.2 human-table
+// footer: a fresh browse query's default (table) output ends the trailer
+// block with a `--- request_id: <uuid>` line carrying a well-formed id.
+// The existing table/JSON parity assertion (TestQuery_TableAgreesWithJSON_B)
+// keys off item-id needles and monotonic position, so the appended footer
+// does not disturb it; this test isolates the footer's presence and shape.
+func TestQuery_FreshTableShowsRequestIDFooter_B(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	code, out, stderr := run(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelEngInfraEmberwatch,
+	)
+	if code != 0 {
+		t.Fatalf("fresh table query: exit %d. stderr=%q", code, stderr)
+	}
+	const marker = "--- request_id: "
+	idx := strings.Index(out, marker)
+	if idx < 0 {
+		t.Fatalf("fresh table must print the %q footer; output:\n%s", marker, out)
+	}
+	// Extract the footer's id token (rest of that line) and shape-check it
+	// through the shared predicate.
+	rest := out[idx+len(marker):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	footerID := strings.TrimSpace(rest)
+	if !testkit.WellFormedRequestID(footerID) {
+		t.Fatalf("table footer request_id %q is not a canonical lowercase v4 UUID; output:\n%s", footerID, out)
+	}
+}
+
 // expectedBrowseIDsB computes the newest-first, ID-DESC-tiebreak ordered
 // external-ID slice for the given scope after applying an optional
 // timestamp lower bound. Duplicates the query's ordering discipline in
