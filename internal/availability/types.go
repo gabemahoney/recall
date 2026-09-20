@@ -2,7 +2,7 @@
 // five lightweight health signals (DB, embedder, chunker, ingest tail,
 // upgrade flag) into two independent binary path states — query and
 // ingest — plus a short operator-facing reason. Callers everywhere
-// (CLI /status, MCP recall_status, REST /status, and the query-refusal
+// (CLI /status, MCP recall_status, and the query-refusal
 // gate at core query entry) share this package's aggregator so
 // "operational" means the same thing in every surface, and so a
 // degraded query path refuses ALL modes — semantic, lexical, hybrid,
@@ -135,8 +135,8 @@ const (
 // while an upgrade is running. When Total is positive the string
 // includes the "re-embedded X of Y" progress fragment; when Total is
 // zero (E15 has not counted yet) the bare "upgrade in progress"
-// constant is returned. Kept as one helper so every surface — REST,
-// MCP, CLI, and the query-refusal gate — produces byte-identical text.
+// constant is returned. Kept as one helper so every surface — MCP,
+// CLI, and the query-refusal gate — produces byte-identical text.
 func FormatUpgradeReason(p UpgradeProgress) string {
 	if !p.InProgress {
 		return ""

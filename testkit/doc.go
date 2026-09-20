@@ -45,6 +45,6 @@
 //
 // The Options struct is intentionally small in E1 (StateDir override,
 // Channels filter) but is the anchor point for the SR-10.2 harness
-// factory (fake embedder / fake chunker / three-surface handle) that
+// factory (fake embedder / fake chunker / cross-surface handle) that
 // later Epics will grow around Load.
 package testkit

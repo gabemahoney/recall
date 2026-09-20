@@ -257,8 +257,8 @@ func waitForUpgradeCompletion(t *testing.T, ctx context.Context, db *sql.DB, buf
 // Mid-window assertions
 // -----------------------------------------------------------------------
 
-// assertMidWindowCLIStatus fans the three-surface status runner
-// (Status equivalence check) so all three surfaces agree AND their
+// assertMidWindowCLIStatus fans the cross-surface status runner
+// (Status equivalence check) so both surfaces agree AND their
 // Upgrade block reports the paused row. This one call proves
 // cross-surface parity for the status endpoint AND that the reason
 // string on Query+Ingest is byte-identical to wantReason.
@@ -271,7 +271,7 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 	}
 	// Assert the CLI surface (canonical baseline) against the
 	// paused row. Because Status() already asserted cross-surface
-	// field-identical, all three carry the same values.
+	// field-identical, both carry the same values.
 	cli := statuses[testkit.StatusSurfaceCLI]
 	if cli.Upgrade == nil || !cli.Upgrade.InProgress {
 		t.Fatalf("mid-window CLI status: Upgrade block absent or InProgress=false: %+v", cli.Upgrade)
@@ -391,9 +391,9 @@ func assertMidWindowStandaloneCLIAnnotateRefused(t *testing.T, ctx context.Conte
 // Post-completion assertions
 // -----------------------------------------------------------------------
 
-// assertPostCompletionCLIStatus asserts the three-surface status
+// assertPostCompletionCLIStatus asserts the cross-surface status
 // runner reports Upgrade absent (or InProgress=false) on every
-// surface and Query is operational on all three.
+// surface and Query is operational on both.
 func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
 	t.Helper()
 	statuses, err := testkit.Status(ctx, h)

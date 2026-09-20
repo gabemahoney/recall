@@ -269,8 +269,8 @@ func (h *inProcessStatusHarness) timeStatusDirect(ctx context.Context, bound tim
 	callCtx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	start := time.Now()
-	// Rewire DB inside the harness's statusFn (the REST/MCP servers
-	// hold the same closure, so this stays consistent).
+	// Rewire DB inside the harness's statusFn (the MCP server
+	// holds the same closure, so this stays consistent).
 	h.probes.DB = h.dbFault.DB()
 	s := h.probes.Status(callCtx)
 	elapsed := time.Since(start)

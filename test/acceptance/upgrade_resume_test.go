@@ -161,7 +161,7 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	// Phase 2: restart → resume → complete. No pause, no slow.
 	//
 	// E15 Task 3 concurrent-host restructure: StartServe now returns
-	// as soon as REST/MCP surfaces are ready, which may be BEFORE the
+	// as soon as the MCP surface is ready, which may be BEFORE the
 	// upgrade goroutine finishes the flip + deletion pass. The old
 	// "StartServe return = engine done" invariant is gone by design
 	// (SR-4.2 requires host up DURING the window). A waitForUpgradeAbsent

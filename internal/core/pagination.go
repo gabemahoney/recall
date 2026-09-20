@@ -199,7 +199,7 @@ type NormalizedQuery struct {
 // response over an empty population carries a non-nil *0.
 //
 // RequestID is the SR-2.1 request-id echoed on every page of a chain
-// (SR-2.2), the SINGLE serialization source for all three surfaces. It
+// (SR-2.2), the SINGLE serialization source for all surfaces. It
 // is a POINTER with omitempty following the SAME absent-not-empty pin
 // as NextCursor/TotalMatching: nil (key ENTIRELY ABSENT in JSON) when
 // the chain has no id — the pre-feature-cursor continuation case —

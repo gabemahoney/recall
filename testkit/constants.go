@@ -731,8 +731,8 @@ var AllSurfaceLabels = []string{SurfaceCLI, SurfaceMCP}
 // for existing clients — so this constant is the single place the runner
 // supplies one on the suite's behalf. It exists ONLY so the cross-surface
 // acceptance suite stays green across that breaking change without any
-// test file typing an intent literal: CLI/REST leave intent absent (both
-// surfaces keep it optional), and RunMCP fills THIS value in for the MCP
+// test file typing an intent literal: the CLI leaves intent absent (the
+// surface keeps it optional), and RunMCP fills THIS value in for the MCP
 // leg. The string is deliberately a generic, corpus-disjoint sentinel so
 // it never collides with a query_log.intent assertion or an SR-10.1
 // deny-set fragment. Registered in the lint deny-set (see

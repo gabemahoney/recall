@@ -42,7 +42,7 @@ import (
 // dependency and get both the full Status object (for /status
 // rendering), the projected query refusal decision (for the gate),
 // AND the ingest-side sibling projection (E15 D4 — see
-// IngestChecker). All three surfaces (REST, MCP, CLI standalone)
+// IngestChecker). Both surfaces (MCP, CLI standalone)
 // hold a StatusProvider and thread the same instance into every
 // refusal gate the core exposes.
 type StatusProvider interface {
@@ -52,7 +52,7 @@ type StatusProvider interface {
 }
 
 // Status returns the current SR-8 status by fanning out through the
-// provider. Bindings (REST /status, MCP recall_status, CLI `recall
+// provider. Bindings (MCP recall_status, CLI `recall
 // status`) call this rather than availability.Probes.Status directly
 // so the core stays the single import surface every binding shares
 // (SR-7.2). The core does no work here beyond delegating; the fan-out
@@ -100,11 +100,10 @@ func WithAvailability(a AvailabilityChecker) QueryOption {
 // query-refusal gate trips. Reason is the availability-provider's
 // operator-facing string (from availability.ReasonXxx constants,
 // possibly formatted with progress). Bindings unwrap this to surface
-// the refusal shape appropriate to their protocol (REST → 503 with
-// Reason as body; MCP → structured error; CLI → non-zero exit with
-// Reason on stderr). All four modes return this exact error type with
-// the exact same Reason for a given status snapshot — that identity is
-// the SR-8 property.
+// the refusal shape appropriate to their protocol (MCP → structured
+// error; CLI → non-zero exit with Reason on stderr). Both modes return
+// this exact error type with the exact same Reason for a given status
+// snapshot — that identity is the SR-8 property.
 type QueryRefusalError struct {
 	Reason string
 	// RequestID is the SR-2.3 request-id, ADJACENT metadata stamped by
@@ -133,7 +132,7 @@ func (e *QueryRefusalError) Unwrap() error { return ErrQueryRefused }
 
 // IngestChecker is the ingest-side sibling of AvailabilityChecker
 // (E15 D4). Every ingest entry point — core.IngestSink.Emit (tail /
-// backfill dispatch) and core.Annotate (CLI, REST, MCP) — consults
+// backfill dispatch) and core.Annotate (CLI, MCP) — consults
 // this ONE shape before touching the store, so a down ingest path
 // refuses ALL entry points with byte-identical text. The reason
 // string is the SAME string the SR-8 aggregator produces for the
@@ -151,8 +150,8 @@ type IngestChecker interface {
 
 // IngestRefusalError is the typed error every ingest entry point
 // returns when the ingest-side gate trips. Reason mirrors
-// QueryRefusalError.Reason so a downstream surface (CLI stderr, REST
-// 503 body, MCP structured error) renders identical text whether the
+// QueryRefusalError.Reason so a downstream surface (CLI stderr, MCP
+// structured error) renders identical text whether the
 // caller hit the query gate or the ingest gate. Callers unwrap this
 // via errors.As or errors.Is against ErrIngestRefused.
 type IngestRefusalError struct {

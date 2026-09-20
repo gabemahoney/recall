@@ -201,7 +201,9 @@ func WithEmbedder(e Embedder) QueryOption {
 }
 
 // WithSurface labels a query with the logical binding it entered through
-// (SR-3.1) — SurfaceCLI, SurfaceREST, or SurfaceMCP. The consumer is the
+// (SR-3.1) — SurfaceCLI or SurfaceMCP for the live surfaces (the
+// retained SurfaceREST value is historical, stamped by no binding). The
+// consumer is the
 // query-log capture stage (SR-3, Task 2); the label never affects dispatch,
 // validation, or the response. Omitting this option leaves the config's
 // zero value, which QueryPage resolves to the reserved SurfaceDirect

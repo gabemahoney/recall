@@ -271,8 +271,8 @@ func itoa(n int) string {
 // pollUntilChunkerSignalCleared polls the CLI status surface until
 // availability.Status.Ingest.Reason no longer equals
 // ReasonChunkerDown, or the context deadline elapses. The CLI is the
-// polling probe because its subprocess overhead is the highest of
-// the three — if CLI sees the transition, REST and MCP have too.
+// polling probe because its subprocess overhead is the higher of
+// the two — if CLI sees the transition, MCP has too.
 //
 // Full ingest=operational would additionally require the tail to be
 // up; the tail is intentionally not wired in this subprocess harness

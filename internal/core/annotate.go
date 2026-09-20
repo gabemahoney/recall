@@ -1,10 +1,9 @@
 package core
 
 // Annotate operation (SR-6 + SR-7.1). This file is THE single core
-// implementation of annotate; the CLI binds it today and E10's
-// recall_annotate / POST /v1/annotate bindings map onto the same
-// entry point, sharing the reference union, validation errors, and
-// result type.
+// implementation of annotate; the CLI binds it today and the
+// recall_annotate MCP tool maps onto the same entry point, sharing
+// the reference union, validation errors, and result type.
 //
 // # Discipline
 //

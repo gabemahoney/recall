@@ -131,7 +131,7 @@ func IngestRefusalReason(s Status) (reason string, refuse bool) {
 	return "", false
 }
 
-// Provider is the narrow interface every binding — CLI, REST, MCP,
+// Provider is the narrow interface every binding — CLI, MCP,
 // and the core query-refusal gate — depends on. Probes satisfies it
 // via Status; tests can substitute a canned status without touching
 // the probe layer at all.

@@ -12,7 +12,7 @@ package acceptance
 //
 //   - Query.State, Query.Reason, Ingest.State, Ingest.Reason,
 //     Upgrade.InProgress, Upgrade.Done, Upgrade.Total agree across
-//     all three surfaces at each instant;
+//     both surfaces at each instant;
 //   - Upgrade.Done at T2 > Upgrade.Done at T1 (progress observably
 //     advances between the two instants);
 //   - Query.Reason and Ingest.Reason carry the upgrade wording via
@@ -143,14 +143,14 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	}, "InProgress=true", h.Output)
 
 	// -----------------------------------------------------------------
-	// Instant T1 — first cross-surface fan-out. Poll all three
+	// Instant T1 — first cross-surface fan-out. Poll both
 	// surfaces under a bounded deadline.
 	// -----------------------------------------------------------------
 	statuses1, err := runStatusUnderDeadline(rootCtx, h)
 	if err != nil {
 		t.Fatalf("T1 cross-surface Status: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}
-	// D5 cross-surface: field-identical across all three surfaces
+	// D5 cross-surface: field-identical across both surfaces
 	// (Status runner asserts this). Grab the CLI baseline for the
 	// content checks below.
 	t1 := statuses1[testkit.StatusSurfaceCLI]
@@ -193,7 +193,7 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	// -----------------------------------------------------------------
 	// Post-completion: wait for row absent, then confirm parity
 	// under the "no upgrade" shape — Query operational, Upgrade
-	// cleared, all three surfaces agree.
+	// cleared, both surfaces agree.
 	// -----------------------------------------------------------------
 	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
 		return !r.InProgress
@@ -244,7 +244,7 @@ func waitForRow(t *testing.T, ctx context.Context, db *sql.DB, pred func(availab
 	}
 }
 
-// runStatusUnderDeadline runs the three-surface Status fan-out under
+// runStatusUnderDeadline runs the cross-surface Status fan-out under
 // progressParityStatusDeadline. A deadline hit is a hard failure —
 // SR-4.2 pins that status stays responsive during the window.
 func runStatusUnderDeadline(ctx context.Context, h *testkit.ServeHarness) (map[string]availability.Status, error) {

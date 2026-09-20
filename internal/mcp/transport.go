@@ -87,8 +87,8 @@ const DefaultShutdownDrainTimeout = 10 * time.Second
 
 // Server is the MCP transport's lifecycle handle. Construct via
 // [New]; the zero value is not usable. Server satisfies
-// [serve.Server] so a [serve.Host] can drive it alongside the REST
-// surface without either package knowing about the other.
+// [serve.Server] so a [serve.Host] can drive it through the same
+// lifecycle abstraction without either package knowing about the other.
 type Server struct {
 	port int
 

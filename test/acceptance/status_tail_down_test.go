@@ -46,8 +46,8 @@ import (
 const tailDownQueryText = "hello"
 
 // TestStatus_TailDown_TwoStepRecovery exercises the SR-8 tail row plus
-// the two-step recovery transition, observed via all three surfaces
-// (REST + MCP + direct statusFn) at each phase.
+// the two-step recovery transition, observed via both surfaces
+// (MCP + direct statusFn) at each phase.
 func TestStatus_TailDown_TwoStepRecovery(t *testing.T) {
 	h := startInProcessStatusHarness(t)
 

@@ -78,7 +78,7 @@ const queryLogBogusValue = "maybe"
 
 // startOffSwitchHarness launches ONE serve subprocess with the query-log
 // capture posture forced OFF via ServeOptions.Env. The off value flows into
-// the resident REST + MCP surfaces AND (via ServeHarness.Env, replayed by
+// the resident MCP surface AND (via ServeHarness.Env, replayed by
 // RunCLI) into the CLI leg, so every surface shares one byte-identical capture
 // posture. The browse path needs no embedder, so the state dir is loaded
 // unembedded exactly as the cursor/continuation harnesses do.

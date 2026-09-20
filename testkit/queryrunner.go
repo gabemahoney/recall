@@ -6,8 +6,8 @@ package testkit
 //
 // # Shape and forward compatibility
 //
-// The runner has one dispatch site: core.Query. Bindings (CLI, MCP,
-// REST) execute the same core.Query, so E10's cross-surface equivalence
+// The runner has one dispatch site: core.Query. Bindings (CLI, MCP)
+// execute the same core.Query, so E10's cross-surface equivalence
 // harness adds surface executors as alternate implementations of a
 // single Executor interface — never a rewrite of this file. E2 ships
 // the core executor only.

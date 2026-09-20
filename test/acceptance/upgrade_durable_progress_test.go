@@ -25,8 +25,8 @@ package acceptance
 // pre-empted by the upgrade precedence, so the resident-serve
 // contract's "both paths not_operational with the upgrade reason
 // throughout the window" clause is observable through this
-// standalone CLI even though the resident subprocess's own REST/MCP
-// surfaces are not up during the engine's inline run (per
+// standalone CLI even though the resident subprocess's own MCP
+// surface is not up during the engine's inline run (per
 // cmd/recall/serve.go, upgrade.Run executes before Host.Run).
 //
 // # Why 40 seeded items
@@ -108,7 +108,7 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	testkit.WithConfigModel(t, dir, newModel)
 
 	// Launch serve manually — testkit.StartServe would block on
-	// REST/MCP readiness, which does not open until upgrade
+	// MCP readiness, which does not open until upgrade
 	// completes (engine runs inline before Host.Run).
 	llmSrv := startFakeLlamaServer(t)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)

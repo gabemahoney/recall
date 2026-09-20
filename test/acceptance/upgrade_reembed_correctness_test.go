@@ -22,7 +22,7 @@ package acceptance
 //     — the routing acceptance asserts "no upgrade reason on either
 //     path" rather than requiring live Slack credentials to bring
 //     Ingest fully operational.)
-//   - A known-text semantic query against the resident REST surface
+//   - A known-text semantic query against the resident MCP surface
 //     returns items from the seeded corpus and NEVER surfaces an
 //     upgrade reason.
 //
@@ -129,7 +129,7 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 		t.Fatalf("StartServe (post-swap): %v", err)
 	}
 
-	// The E15 Task-3 concurrent-host restructure means REST/MCP come
+	// The E15 Task-3 concurrent-host restructure means the MCP host comes
 	// up BEFORE upgrade.Run finishes — StartServe returning ready does
 	// NOT imply the flip has committed. Poll until the active model in
 	// the DB has flipped to newModel AND upgrade_state is absent so
@@ -196,8 +196,8 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	}
 
 	// (e) A live query succeeds on the resident CLI surface (which
-	// routes through the same core.QueryPage the REST/MCP surfaces
-	// share). The seeded corpus's texts collectively activate the
+	// routes through the same core.QueryPage the MCP surface
+	// shares). The seeded corpus's texts collectively activate the
 	// deploy/bug/docs concepts, so a semantic query on those
 	// keywords MUST return at least one hit — a zero-hit result
 	// would signal the KNN filter is still targeting the (now
@@ -234,8 +234,8 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 //
 // # Why active-model polling is more robust than InProgress polling
 //
-// The E15 Task-3 concurrent-host restructure launches the REST/MCP
-// surfaces concurrently with upgrade.Run. StartServe polls TCP + unix
+// The E15 Task-3 concurrent-host restructure launches the MCP
+// surface concurrently with upgrade.Run. StartServe polls TCP + unix
 // socket readiness, so it returns "ready" while upgrade.Run is still
 // running — or, in a loaded suite, while upgrade.Run has already
 // completed by the time the test calls this helper. Polling only on

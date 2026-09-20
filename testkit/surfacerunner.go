@@ -126,8 +126,8 @@ type SurfaceRequest struct {
 	// Intent is the SR-5.2/SR-5.3 fresh-query diagnostic string (the
 	// underlying natural-language question, recorded only in
 	// query_log.intent). Explicit-absent discipline matches K: an empty
-	// Intent means "caller did not supply one". CLI/REST pass an empty
-	// Intent through as absent (both surfaces treat it as optional). The
+	// Intent means "caller did not supply one". The CLI passes an empty
+	// Intent through as absent (the surface treats it as optional). The
 	// MCP surface REQUIRES a non-empty intent on a fresh (cursorless)
 	// recall_query and rejects intent alongside a cursor, so RunMCP
 	// substitutes DefaultMCPIntent on a fresh request that lacks an
@@ -140,7 +140,7 @@ type SurfaceRequest struct {
 	MaxTotal int
 
 	// Cursor, when non-empty, resumes a prior chain. Exclusive with
-	// every fresh-query field above — surface validation on all three
+	// every fresh-query field above — surface validation on both
 	// bindings enforces the exclusion.
 	Cursor string
 }

@@ -6,7 +6,7 @@ package acceptance
 //
 // Starts the release harness against the real TEI + llama-server sidecars
 // declared by `make release-validate`, fans out `recall status` across
-// CLI / REST / MCP surfaces, asserts field-identical equivalence, and
+// CLI / MCP surfaces, asserts field-identical equivalence, and
 // tears the subprocess down. On teardown the temp state dir is removed
 // (registered by testkit.StartReleaseServe) so a passing smoke leaves no
 // residue.
@@ -15,7 +15,7 @@ package acceptance
 // contracts hold:
 //   - both endpoint env vars validated and passed through
 //   - TEI /info probed and model_config.yaml seeded so startup succeeds
-//   - three surfaces reachable within the readiness budget
+//   - both surfaces reachable within the readiness budget
 //   - subprocess cleanup wired
 //
 // Deeper release-tier coverage lands in the corpus-drain smoke and the
@@ -30,12 +30,12 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestReleaseHarness_Smoke_ThreeSurfaceStatus is the release-tier gate's
-// smoke: bring up the harness, ask for status on all three surfaces, and
+// TestReleaseHarness_Smoke_TwoSurfaceStatus is the release-tier gate's
+// smoke: bring up the harness, ask for status on both surfaces, and
 // prove they agree. A field mismatch or a transport failure fails the
 // gate; a passing run signals that both sidecars are wired and the
 // resident process's startup succeeded against the real config.
-func TestReleaseHarness_Smoke_ThreeSurfaceStatus(t *testing.T) {
+func TestReleaseHarness_Smoke_TwoSurfaceStatus(t *testing.T) {
 	h, err := testkit.StartReleaseServe(t, testkit.ReleaseHarnessOptions{})
 	if err != nil {
 		t.Fatalf("StartReleaseServe: %v", err)

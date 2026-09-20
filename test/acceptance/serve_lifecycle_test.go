@@ -179,7 +179,7 @@ func prepareStateDir(t *testing.T) string {
 // used to be happy with the "resolver returns error" degradation
 // now runs the query-refusal gate that turns embedder-down into a
 // full-query refusal. Priming to the self-contained fake tier keeps
-// the fleet of MCP / REST / cursor equivalence tests network-free
+// the fleet of MCP / cursor equivalence tests network-free
 // and green. A caller that WANTS a different tier appends its own
 // RECALL_EMBEDDER=... via extraEnv on startServe — the child
 // process's KEY=VALUE last-wins rule applies.

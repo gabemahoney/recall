@@ -290,7 +290,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 
 	// -----------------------------------------------------------------
 	// Phase G: immediate live query succeeds against new vectors.
-	// The subprocess opened its REST/MCP surfaces after the flip.
+	// The subprocess opened its MCP surface after the flip.
 	// The one-shot CLI `recall query` uses the same core.QueryPage
 	// path the resident surfaces route through — spawning it here
 	// against the state dir verifies the SR-1.4 KNN filter serves

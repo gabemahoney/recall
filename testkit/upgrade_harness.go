@@ -295,19 +295,19 @@ func Kill(tb testing.TB, h *ServeHarness) {
 // -----------------------------------------------------------------------
 // Status snapshot
 //
-// StatusSnapshot is a thin wrapper over the existing three-surface
+// StatusSnapshot is a thin wrapper over the existing cross-surface
 // Status runner. It exists so an acceptance test can say
 // "give me the current status, do not care about cross-surface
 // equivalence" without repeating the ctx / harness plumbing — the
 // existing Status() helper both fans out AND asserts equivalence,
 // which is more than the E15 upgrade tests want (mismatch startup
 // routing wants ONE poll to prove the reason is present; a full
-// three-surface pass with equivalence would still work but be an
+// cross-surface pass with equivalence would still work but be an
 // unnecessarily broad assertion).
 //
 // StatusSnapshot returns the CLI surface's decoded availability.Status
 // as the canonical view. Acceptance tests wanting to also assert
-// REST/MCP parity call Status() directly.
+// CLI/MCP parity call Status() directly.
 // -----------------------------------------------------------------------
 
 // StatusSnapshot returns the resident process's Status as seen from

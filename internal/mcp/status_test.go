@@ -58,8 +58,8 @@ type mcpStatusCase struct {
 }
 
 // mcpStatusCases enumerates the state combinations the MCP binding
-// must render faithfully — mirrors the REST case set so the two
-// surfaces share the same coverage grid.
+// must render faithfully — the full status coverage grid the surface
+// is required to serialize.
 func mcpStatusCases() []mcpStatusCase {
 	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4}
 	progReason := availability.FormatUpgradeReason(prog)
