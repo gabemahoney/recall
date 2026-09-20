@@ -428,7 +428,9 @@ operator audit what was searched.
 Two tables hold the log:
 
 - `query_log` — one row per executed query or fresh refusal: `request_id`,
-  `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`), the query `text`,
+  `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
+  on historical rows recorded before the REST surface was removed — idea b.256),
+  the query `text`,
   the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
   `latency_ms`, `result_count`, and `has_more`.

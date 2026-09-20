@@ -214,15 +214,21 @@ func TestMCPLoopback_Structural(t *testing.T) {
 
 	// cmd/recall/*.go non-test sources: no flag whose name is
 	// bind / host / addr / address / interface. cobra flag
-	// registrations take the shape `f.<Kind>Var(&x, "flag-name", ...)`
-	// or `f.<Kind>(&x, "flag-name", ...)` (no persistent variant used in
-	// this codebase); regex matches both. We match the second string
-	// argument — the flag name — with a case-insensitive substring test.
-	// serve registers --mcp-port here, so this scan covers the MCP
-	// command surface. Any future maintainer who adds --bind-host has to
-	// delete this assertion explicitly.
+	// registrations in this codebase take three shapes, all of which
+	// end in a `.<Kind>Var(&x, "flag-name", ...)` call:
+	//   - on a `*pflag.FlagSet` receiver named `f` (query.go, annotate.go,
+	//     serve.go): `f.StringVar(...)`, `f.IntVar(...)`, etc.
+	//   - via `cmd.Flags().<Kind>Var(...)` (status.go, mcpstdio.go).
+	//   - via `root.PersistentFlags().<Kind>Var(...)` (main.go).
+	// The regex below matches the trailing `.<Kind>Var(` call in all
+	// three: an `f.`, `.Flags().`, or `.PersistentFlags().` chain, then
+	// the flag name — the first string literal argument — which we test
+	// with a case-insensitive substring match. serve registers
+	// --mcp-port here, so this scan covers the MCP command surface. Any
+	// future maintainer who adds --bind-host has to delete this assertion
+	// explicitly.
 	cmdSources := readGoNonTestSources(t, "../../cmd/recall")
-	flagNameRe := regexp.MustCompile(`\bf\.[A-Za-z0-9]*(?:Var|VarP|VarPF)?\s*\([^)]*?"([a-zA-Z0-9_.\-]+)"`)
+	flagNameRe := regexp.MustCompile(`(?:\bf\.|\.Flags\(\)\.|\.PersistentFlags\(\)\.)[A-Za-z0-9]*(?:Var|VarP|VarPF)\s*\([^)]*?"([a-zA-Z0-9_.\-]+)"`)
 	banned := regexp.MustCompile(`(?i)(^|[-_])(bind|host|addr|address|interface)([-_]|$)`)
 	for path, src := range cmdSources {
 		for _, m := range flagNameRe.FindAllStringSubmatch(src, -1) {

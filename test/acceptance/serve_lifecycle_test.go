@@ -56,6 +56,7 @@ package acceptance
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -778,12 +779,13 @@ func addrIsLoopback(addrHex string) bool {
 // restRouteServed reports whether a request to method+path at baseURL
 // is answered as a live REST endpoint. A retired route is NOT served
 // when the request either errors at the transport level or comes back
-// without a REST response shape. It IS served (test failure) only when
-// the response is a 2xx AND its body carries a REST envelope
-// (JSON object with a REST-shaped field). The MCP SDK handler mounted
-// at root answers unknown /v1/ paths with a 4xx/5xx and no REST body,
-// which correctly reads as "not served". Returns a human-readable
-// detail for the failure message when served.
+// as a non-2xx (or a 2xx that is not a JSON object). It IS served (test
+// failure) when the response is a 2xx AND its body is a JSON object —
+// either matching the retired REST envelope keys or simply being a JSON
+// object at all. The MCP SDK handler mounted at root answers unknown
+// /v1/ paths with a 4xx/5xx and no JSON-object body, so a 2xx JSON
+// object is itself the resurrection signal regardless of key names.
+// Returns a human-readable detail for the failure message when served.
 func restRouteServed(client *http.Client, baseURL, method, path string) (served bool, detail string) {
 	req, err := http.NewRequest(method, baseURL+path, strings.NewReader("{}"))
 	if err != nil {
@@ -802,24 +804,49 @@ func restRouteServed(client *http.Client, baseURL, method, path string) (served 
 		// the expected "route is dead" outcome.
 		return false, ""
 	}
-	if looksLikeRESTEnvelope(body) {
+	// A 2xx is already a resurrection signal on a retired path: the
+	// MCP-at-root handler answers unknown /v1/ requests with a 4xx/5xx,
+	// so reaching 2xx means SOMETHING accepted the route. A JSON-object
+	// body (whether or not its keys match the old REST envelope) confirms
+	// an application-layer handler rather than a transport artifact, so
+	// treat any 2xx JSON object as served; the envelope-key match is a
+	// second, redundant signal retained for the failure detail.
+	if isJSONObject(body) || looksLikeRESTEnvelope(body) {
 		return true, fmt.Sprintf("status=%d body=%q", resp.StatusCode, truncate(body, 200))
 	}
 	return false, ""
 }
 
+// isJSONObject reports whether body parses as a JSON object ({...}). A
+// 2xx object body on a retired /v1/ path is a resurrection signal on its
+// own: the MCP handler at root rejects unknown routes with 4xx/5xx, so
+// any 2xx object means an application handler answered.
+func isJSONObject(body []byte) bool {
+	var m map[string]json.RawMessage
+	return json.Unmarshal(body, &m) == nil
+}
+
 // looksLikeRESTEnvelope reports whether a response body carries the
 // retired REST response shape. The removed REST surface wrapped results
-// and errors in a JSON envelope with these top-level keys; an MCP
-// JSON-RPC or transport-layer body does not. Matching any is enough to
-// flag a route as still REST-served — the assertion wants to catch a
-// resurrected REST handler, not to validate a specific schema.
+// and errors in JSON bodies with these top-level keys; an MCP JSON-RPC
+// or transport-layer body does not. The set spans all three retired
+// routes: /v1/query and /v1/annotate returned "results"/"annotated"/
+// "page"/"total", and the retired GET /v1/status returned an
+// availability.Status object keyed "query"/"ingest" (see the JSON tags
+// in internal/availability/types.go), so those are included here — the
+// original list omitted them, which left the /v1/status half of the
+// route-absence proof unable to recognize a resurrected status handler.
+// Matching any key is enough to flag a route as still REST-served — the
+// assertion wants to catch a resurrected REST handler, not to validate
+// a specific schema. Note restRouteServed already treats any 2xx JSON
+// object as served via isJSONObject; this key match is the redundant
+// second signal and drives the failure detail.
 func looksLikeRESTEnvelope(body []byte) bool {
 	s := string(body)
 	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
 		return false
 	}
-	for _, key := range []string{`"results"`, `"annotated"`, `"status"`, `"page"`, `"total"`} {
+	for _, key := range []string{`"results"`, `"annotated"`, `"status"`, `"page"`, `"total"`, `"query"`, `"ingest"`, `"state"`} {
 		if strings.Contains(s, key) {
 			return true
 		}

@@ -152,7 +152,7 @@ type queryConfig struct {
 	// validation, or response behavior reads it. The zero value is the
 	// empty string; QueryPage resolves it to SurfaceDirect when the caller
 	// omitted WithSurface (see resolveSurface). Set via WithSurface by each
-	// cmd/recall binding's closure (cli/rest/mcp); omitted by in-process
+	// cmd/recall binding's closure (cli/mcp); omitted by in-process
 	// and test entry points, which inherit SurfaceDirect.
 	surface Surface
 	// browseTotalSink, when non-nil, requests the browse dispatch to

@@ -1052,7 +1052,7 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 // the IN-PROCESS MCP recall_query binding (mcp.NewInProcess over the
 // SDK's in-memory transport pair). Core.QueryPage itself does not
 // validate half_life_days at runtime (silently no-ops on <=0); the
-// validation lives at surface layer (mcp / rest / cli). Routing
+// validation lives at surface layer (mcp / cli). Routing
 // through the MCP handler here is the closest queries-tier proof
 // that the runtime rejection actually fires end-to-end without
 // spinning up a subprocess or binding a TCP listener.
