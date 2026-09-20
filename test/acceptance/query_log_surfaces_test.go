@@ -57,10 +57,10 @@ package acceptance
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -102,8 +102,8 @@ func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
 	for _, leg := range legs {
 		leg := leg
 		t.Run(leg.name, func(t *testing.T) {
-			if leg.restLeg && restRemovalLanded(ctx, h) {
-				t.Skip("b.256 REST removal landed; REST leg not applicable")
+			if leg.restLeg {
+				skipIfRESTRemoved(ctx, t, h)
 			}
 			assertSurfaceLogAttribution(ctx, t, h, leg)
 		})
@@ -184,7 +184,7 @@ func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.S
 		if r.Rank != wantRank {
 			t.Errorf("%s: result %d rank = %d, want %d (1..n delivery order)", leg.name, i, r.Rank, wantRank)
 		}
-		wantID := smallestConstituentIDSurface(page.Results[i])
+		wantID := testkit.SmallestConstituentID(page.Results[i])
 		if r.ItemID != wantID {
 			t.Errorf("%s: result %d item_id = %d, want smallest constituent id %d", leg.name, i, r.ItemID, wantID)
 		}
@@ -194,13 +194,26 @@ func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.S
 	}
 }
 
-// restRemovalLanded reports whether the b.256 REST removal has landed by
-// probing whether the harness's REST surface still answers a fresh browse
-// query. b.256 is NOT landed today, so a live REST surface answers and this
-// returns false (the REST leg runs). If b.256 later removes the surface the
-// probe errors and the leg self-skips — the conditional the subtask calls
-// for, expressed as behaviour rather than a build tag.
-func restRemovalLanded(ctx context.Context, h *testkit.ServeHarness) bool {
+// skipIfRESTRemoved is the SINGLE shared REST-leg gate for the query-log
+// acceptance suite (used by both query_log_surfaces_test.go and
+// query_log_off_switch_test.go). It probes whether the harness's REST
+// surface still answers a fresh browse query and then acts on the SHAPE of
+// the failure, not merely its presence:
+//
+//   - nil error: the REST surface is live (b.256 has NOT landed) — return
+//     and let the caller run the REST leg.
+//   - a POSITIVE removal signal (connection refused, or a 404 route-absent
+//     status): the surface is genuinely gone, so t.Skip the leg — this is
+//     the only condition that legitimately skips.
+//   - ANY other error (a 500, a decode failure, a timeout, a wrong-status
+//     body): a real regression the earlier per-file probes masked by
+//     skipping on ANY error — so t.Fatal loudly instead of hiding it.
+//
+// b.256 is not landed today, so under a healthy harness this returns without
+// skipping and the REST leg runs — the regression-masking hole the review
+// flagged is closed.
+func skipIfRESTRemoved(ctx context.Context, t *testing.T, h *testkit.ServeHarness) {
+	t.Helper()
 	k := surfaceLogKPageSize
 	_, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
 		Mode:   "browse",
@@ -208,23 +221,26 @@ func restRemovalLanded(ctx context.Context, h *testkit.ServeHarness) bool {
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &k,
 	})
-	return err != nil
+	if err == nil {
+		return
+	}
+	if restRemovalSignal(err) {
+		t.Skipf("b.256 REST removal landed (%v); REST leg not applicable", err)
+	}
+	t.Fatalf("REST probe failed with a non-removal error (a live REST surface must answer; "+
+		"b.256 has not landed): %v", err)
 }
 
-// smallestConstituentIDSurface mirrors core.smallestConstituentID (the
-// production helper is unexported) for the acceptance package: an
-// item-shaped envelope carries one constituent, so the smallest is trivially
-// its id; multi-constituent chunk envelopes take the minimum, matching what
-// the writer records in query_results.item_id.
-func smallestConstituentIDSurface(env coretype.Envelope) int64 {
-	if len(env.Constituents) == 0 {
-		return 0
-	}
-	min := env.Constituents[0].ItemID
-	for _, c := range env.Constituents[1:] {
-		if c.ItemID < min {
-			min = c.ItemID
-		}
-	}
-	return min
+// restRemovalSignal reports whether err looks like the REST route being
+// GONE (surface removed) rather than a live-surface regression. A removed
+// surface manifests as either a transport-level connection refusal (nothing
+// listening / route unbound) or an HTTP 404 (router has no handler for the
+// query path). RunREST wraps a non-200 as "REST status <code>: <body>", so
+// a 404 shows up as the "status 404" substring. Every other failure (500,
+// decode error, timeout) is deliberately NOT a removal signal.
+func restRemovalSignal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "status 404")
 }
+

@@ -264,6 +264,24 @@ and REST sections reference it. In the human table `request_id` renders as a
 footer line — `--- request_id: <uuid>` — printed last in the trailer block
 (after any pagination marker), and omitted when the id is empty.
 
+##### Query-refusal request id
+
+When a query is refused (`503`, query path unavailable), each surface carries
+the page-level `request_id` alongside the byte-identical refusal reason, placed
+per the surface's shape:
+
+- **CLI** — the reason on stderr, plus the id on a separate stderr line
+  `request_id: <uuid>`.
+- **MCP** — a newline-separated `request_id: <uuid>` line appended after the
+  reason text in the same `TextContent` (not a second content block).
+- **REST** — a sibling `request_id` key in the error object:
+  `{"error": "<reason>", "request_id": "<uuid>"}`.
+
+On every surface the id is omitted entirely when it is empty, leaving the
+refusal payload byte-identical to the pre-id shape. Refusal reason strings and
+the availability failure matrix are canonical in
+[docs/operator/upgrade-and-availability.md](../operator/upgrade-and-availability.md).
+
 #### Result envelope shape
 
 Query results may be **singleton item envelopes** (one constituent) or **chunk
@@ -527,7 +545,9 @@ Response: the shared `{results, has_more, cursor?, total_matching?, request_id?}
 JSON envelope. Browse responses add [`total_matching`](#browse-total_matching); it
 is absent on ranked responses. `request_id` is the page-level id described in the
 CLI [`recall query` Output](#output) section (mint-on-fresh-query,
-echoed-unchanged-on-continuation, absent-not-empty). Each element of `results` is an envelope described in
+echoed-unchanged-on-continuation, absent-not-empty); on a refused query it rides
+in the `TextContent` per [Query-refusal request id](#query-refusal-request-id).
+Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
 `matched_constituents` semantics.
@@ -565,21 +585,10 @@ The REST surface binds `127.0.0.1:<--rest-port>` (default port `7317`). Binding
 to any non-loopback address is structurally impossible. All responses use
 `Content-Type: application/json`. Non-2xx responses carry `{"error": "<msg>"}`.
 
-**Query-refusal request id.** When a query is refused (`503`, query path
-unavailable), each surface carries the page-level `request_id` alongside the
-byte-identical refusal reason, placed per the surface's shape:
-
-- **REST** — a sibling `request_id` key in the error object:
-  `{"error": "<reason>", "request_id": "<uuid>"}`.
-- **MCP** — a newline-separated `request_id: <uuid>` line appended after the
-  reason text in the same `TextContent` (not a second content block).
-- **CLI** — the reason on stderr, plus the id on a separate stderr line
-  `request_id: <uuid>`.
-
-On every surface the id is omitted entirely when it is empty, leaving the
-refusal payload byte-identical to the pre-id shape. Refusal reason strings and
-the availability failure matrix are canonical in
-[docs/operator/upgrade-and-availability.md](../operator/upgrade-and-availability.md).
+On a refused query (`503`, query path unavailable) the REST error object carries
+a sibling `request_id` key — `{"error": "<reason>", "request_id": "<uuid>"}` —
+described, with the CLI and MCP placements, in the CLI [Query-refusal request
+id](#query-refusal-request-id) section.
 
 ### `POST /v1/query`
 

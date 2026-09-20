@@ -36,7 +36,6 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
-	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -215,25 +214,8 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 func deliveredItemIDs(p *core.Page) []int64 {
 	out := make([]int64, 0, len(p.Results))
 	for _, env := range p.Results {
-		out = append(out, smallestConstituentID(env))
+		out = append(out, testkit.SmallestConstituentID(env))
 	}
 	return out
 }
 
-// smallestConstituentID mirrors the store writer's item_id rule: the smallest
-// constituent ItemID of an envelope. A constituent-less envelope yields 0
-// (the writer would record whatever the store computes; browse envelopes over
-// a ring always carry at least one constituent, so 0 here would itself be a
-// signal worth surfacing in the item_id assertion).
-func smallestConstituentID(env coretype.Envelope) int64 {
-	if len(env.Constituents) == 0 {
-		return 0
-	}
-	min := env.Constituents[0].ItemID
-	for _, c := range env.Constituents[1:] {
-		if c.ItemID < min {
-			min = c.ItemID
-		}
-	}
-	return min
-}

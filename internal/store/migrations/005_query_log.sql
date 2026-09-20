@@ -26,6 +26,16 @@
 -- of documenting deliberately-unenforced constraints in the migration
 -- header (cf. the enforced cascade on annotations.item_id in 001).
 --
+-- DELIBERATELY UNENFORCED CONSTRAINT: query_results has NO
+-- UNIQUE(query_log_id, rank). Continuation appends are idempotent only
+-- in their effect on the parent row's result_count/has_more (set to
+-- absolute values, not incremented — see AppendQueryResults), so
+-- replaying a cursor re-appends duplicate (query_log_id, rank) rows by
+-- design rather than erroring or upserting. This is the ruled,
+-- test-pinned semantics: readers of query_results MUST tolerate
+-- duplicate rank rows arising from replays and dedupe/aggregate as
+-- their use case requires.
+--
 -- Type latitude (SR-1.1 leaves several unstated): text/intent/mode/
 -- filters_json/refusal_reason are TEXT — free-form strings and JSON
 -- blobs, mirroring items.metadata_json's opaque-JSON treatment for

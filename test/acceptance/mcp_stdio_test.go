@@ -36,7 +36,6 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,12 +49,6 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
-
-// requestIDPattern matches a canonical lowercase RFC 4122 version-4 UUID
-// in 8-4-4-4-12 form — the exact shape core.newRequestID mints (SR-2.1).
-// The version nibble is pinned to 4 and the variant nibble to 8/9/a/b so
-// this is a genuine v4 assertion, not a loose hex-with-dashes check.
-var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // Flag literals for the bridge subcommand. Kept as named constants so a
 // rename is a one-line change and the spawn/parity seams never carry a
@@ -387,7 +380,7 @@ func assertWellFormedRequestID(t *testing.T, what string, page *core.Page) {
 	if page.RequestID == nil {
 		t.Fatalf("%s: request_id absent; SR-2.1 mints one on every fresh query", what)
 	}
-	if !requestIDPattern.MatchString(*page.RequestID) {
+	if !testkit.WellFormedRequestID(*page.RequestID) {
 		t.Errorf("%s: request_id %q is not a canonical lowercase v4 UUID", what, *page.RequestID)
 	}
 }
@@ -444,10 +437,10 @@ func assertRefusalReasonParityDistinctID(t *testing.T, what string, httpRes, bri
 		t.Errorf("%s: reason line diverges across transports\n--- HTTP ---\n%q\n--- stdio bridge ---\n%q",
 			what, httpReason, bridgeReason)
 	}
-	if !requestIDPattern.MatchString(httpID) {
+	if !testkit.WellFormedRequestID(httpID) {
 		t.Errorf("%s: HTTP request_id %q is not a canonical lowercase v4 UUID", what, httpID)
 	}
-	if !requestIDPattern.MatchString(bridgeID) {
+	if !testkit.WellFormedRequestID(bridgeID) {
 		t.Errorf("%s: stdio bridge request_id %q is not a canonical lowercase v4 UUID", what, bridgeID)
 	}
 	// The ids are ALLOWED to differ (independent fresh queries); we do not

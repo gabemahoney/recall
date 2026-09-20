@@ -105,6 +105,19 @@ func readQueryResults(t *testing.T, s *store.Store, logID int64) []testkit.Query
 	return rows
 }
 
+// countQueryResults returns the whole-table query_results row count via the
+// testkit helper. The logging-OFF zero-writes tests use this instead of a
+// per-id scan over a guessed id range, so an orphan row written under ANY
+// id is caught — not just ids inside a plausible window.
+func countQueryResults(t *testing.T, s *store.Store) int {
+	t.Helper()
+	n, err := testkit.CountQueryResults(context.Background(), s)
+	if err != nil {
+		t.Fatalf("testkit.CountQueryResults: %v", err)
+	}
+	return n
+}
+
 // emptyFilterJSON is the canonical filters_json for the empty-filter
 // browse request. It is derived the SAME way the engine normalizes the
 // captured filter — NewFilter(FilterSpec{}).Spec() then json.Marshal — so
@@ -216,7 +229,7 @@ func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
 		if r.Rank != wantRank {
 			t.Errorf("result %d: rank = %d, want %d (1..n delivery order)", i, r.Rank, wantRank)
 		}
-		wantID := smallestConstituentIDTest(page.Results[i])
+		wantID := testkit.SmallestConstituentID(page.Results[i])
 		if r.ItemID != wantID {
 			t.Errorf("result %d: item_id = %d, want smallest constituent id %d", i, r.ItemID, wantID)
 		}
@@ -579,14 +592,14 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 	}
 
 	// Broken store: rename query_log away, then run the same fresh query
-	// with a diagnostics writer wired and a separate stdout-equivalent sink.
+	// with a diagnostics writer wired.
 	hBroken := testkit.Load(t)
 	if err := testkit.BreakQueryLog(ctx, hBroken.Store); err != nil {
 		t.Fatalf("BreakQueryLog: %v", err)
 	}
 	t.Cleanup(func() { _ = testkit.RestoreQueryLog(ctx, hBroken.Store) })
 
-	var diag, stdoutSink bytes.Buffer
+	var diag bytes.Buffer
 	reqBroken := browseCaptureRequest(t, 4, 100)
 	broken, err := core.QueryPage(ctx, hBroken.Store, reqBroken,
 		core.WithQueryLogDiagnostics(&diag))
@@ -604,7 +617,7 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 			len(broken.Results), len(healthy.Results))
 	}
 	for i := range broken.Results {
-		if smallestConstituentIDTest(broken.Results[i]) != smallestConstituentIDTest(healthy.Results[i]) {
+		if testkit.SmallestConstituentID(broken.Results[i]) != testkit.SmallestConstituentID(healthy.Results[i]) {
 			t.Errorf("broken page result %d: item id differs from healthy run", i)
 		}
 		if broken.Results[i].Score != healthy.Results[i].Score {
@@ -625,16 +638,15 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 		t.Errorf("broken page: total_matching = %d, want %d", *broken.TotalMatching, *healthy.TotalMatching)
 	}
 
-	// The failure line reached the diagnostics writer; the stdout sink
-	// stayed empty (capture never writes to stdout).
+	// The failure line reached the diagnostics writer. (Stdout protection is
+	// structural at the core tier — capture writes only to the diagnostics
+	// writer it is handed, never to stdout — so there is nothing to assert
+	// here; CLI-tier stdout cleanliness is covered by the acceptance suite.)
 	if diag.Len() == 0 {
 		t.Errorf("diagnostics writer got no failure line; SR-3.4 requires one on a write failure")
 	}
 	if broken.RequestID != nil && !contains(diag.String(), *broken.RequestID) {
 		t.Errorf("diagnostics line %q must name the request_id %q", diag.String(), *broken.RequestID)
-	}
-	if stdoutSink.Len() != 0 {
-		t.Errorf("stdout-equivalent sink got %q, want empty (capture never writes stdout)", stdoutSink.String())
 	}
 }
 
@@ -682,13 +694,11 @@ func TestQueryLogCapture_LoggingOff_FreshWritesNothing(t *testing.T) {
 	if len(logs) != 0 {
 		t.Fatalf("logging-off fresh page wrote %d query_log rows, want 0", len(logs))
 	}
-	// No query_log row means no origin id to attribute results to; scan the
-	// plausible id range to prove no orphaned query_results rows exist either.
-	for id := int64(1); id <= int64(len(page.Results))+8; id++ {
-		if rows := readQueryResults(t, h.Store, id); len(rows) != 0 {
-			t.Fatalf("logging-off fresh page wrote %d query_results rows under log id %d, want 0",
-				len(rows), id)
-		}
+	// No query_log row means no origin id to attribute results to; a
+	// whole-table count proves no orphaned query_results rows exist under
+	// ANY id either (not just a guessed plausible range).
+	if n := countQueryResults(t, h.Store); n != 0 {
+		t.Fatalf("logging-off fresh page wrote %d query_results rows table-wide, want 0", n)
 	}
 }
 
@@ -752,13 +762,9 @@ func TestQueryLogCapture_LoggingOff_ContinuationWritesNothing(t *testing.T) {
 	if logs := readQueryLog(t, h.Store); len(logs) != 0 {
 		t.Fatalf("logging-off continuation wrote %d query_log rows, want 0 (no append, no insert)", len(logs))
 	}
-	// And no orphaned query_results rows across the plausible id range.
-	total := len(page1.Results) + len(page2.Results)
-	for id := int64(1); id <= int64(total)+8; id++ {
-		if rows := readQueryResults(t, h.Store, id); len(rows) != 0 {
-			t.Fatalf("logging-off continuation wrote %d query_results rows under log id %d, want 0",
-				len(rows), id)
-		}
+	// And no orphaned query_results rows anywhere in the table (any id).
+	if n := countQueryResults(t, h.Store); n != 0 {
+		t.Fatalf("logging-off continuation wrote %d query_results rows table-wide, want 0", n)
 	}
 }
 
@@ -863,10 +869,10 @@ func TestQueryLogCapture_Intent_PersistsAndNormalizes(t *testing.T) {
 	}{
 		{name: "exact string persisted", intent: intentQuestion, wantValid: true, wantValue: intentQuestion},
 		{name: "leading/trailing whitespace trimmed", intent: intentPadded, wantValid: true, wantValue: intentQuestion},
-		{name: "empty ⇒ NULL", intent: "", wantValid: false},
+		// At this seam an ABSENT intent is byte-identical to an empty one:
+		// the Intent field's zero value IS "", so one case covers both.
+		{name: "empty (== absent) ⇒ NULL", intent: "", wantValid: false},
 		{name: "whitespace-only ⇒ NULL", intent: intentWhitespaceOnly, wantValid: false},
-		// "absent" is the zero value of the Intent field — same as "".
-		{name: "absent ⇒ NULL", intent: "", wantValid: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1029,7 +1035,7 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 		t.Fatalf("intent changed result count: %d vs %d", len(withIntent.Results), len(plain.Results))
 	}
 	for i := range plain.Results {
-		if smallestConstituentIDTest(withIntent.Results[i]) != smallestConstituentIDTest(plain.Results[i]) {
+		if testkit.SmallestConstituentID(withIntent.Results[i]) != testkit.SmallestConstituentID(plain.Results[i]) {
 			t.Errorf("result %d: intent changed item identity/ordering", i)
 		}
 		if withIntent.Results[i].Score != plain.Results[i].Score {
@@ -1052,18 +1058,3 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 	}
 }
 
-// smallestConstituentIDTest mirrors core.smallestConstituentID for the
-// test package (the production helper is unexported). Item-shaped
-// envelopes carry one constituent; the smallest is trivially its id.
-func smallestConstituentIDTest(env coretype.Envelope) int64 {
-	if len(env.Constituents) == 0 {
-		return 0
-	}
-	min := env.Constituents[0].ItemID
-	for _, c := range env.Constituents[1:] {
-		if c.ItemID < min {
-			min = c.ItemID
-		}
-	}
-	return min
-}

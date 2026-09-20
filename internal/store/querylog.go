@@ -136,6 +136,10 @@ func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results 
 // Each row's Rank is used verbatim (no offset computation). latency_ms is
 // never touched — it belongs to the originating fresh query. A caller may
 // pass zero result rows; the count/has_more update still applies.
+//
+// Rows are appended, never deduplicated: there is no UNIQUE(query_log_id,
+// rank) on query_results, so replaying a cursor re-appends duplicate rank
+// rows by design. Readers must tolerate duplicate rank rows from replays.
 func (s *Store) AppendQueryResults(ctx context.Context, requestID string, results []QueryResultRow, resultCount int64, hasMore bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

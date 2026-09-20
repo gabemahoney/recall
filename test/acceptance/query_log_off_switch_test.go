@@ -156,8 +156,8 @@ func TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation(t *testing.T) {
 	for _, leg := range legs {
 		leg := leg
 		t.Run(leg.name, func(t *testing.T) {
-			if leg.restLeg && offSwitchRESTRemovalLanded(ctx, offH) {
-				t.Skip("b.256 REST removal landed; REST leg not applicable")
+			if leg.restLeg {
+				skipIfRESTRemoved(ctx, t, offH)
 			}
 			assertOffSwitchSurface(ctx, t, offH, baseH, leg)
 		})
@@ -281,23 +281,6 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 				surface, chainID, when)
 		}
 	}
-}
-
-// offSwitchRESTRemovalLanded reports whether the b.256 REST removal has landed
-// by probing whether the OFF harness's REST surface still answers a fresh
-// browse query. b.256 is NOT landed today, so a live REST surface answers and
-// this returns false (the REST leg runs). If b.256 later removes the surface
-// the probe errors and the leg self-skips. Distinct name from the sibling
-// files' probe so the package has no duplicate symbol.
-func offSwitchRESTRemovalLanded(ctx context.Context, h *testkit.ServeHarness) bool {
-	k := offSwitchKPageSize
-	_, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
-		Mode:   "browse",
-		Source: testkit.SourceSlackfake,
-		Scope:  testkit.ChannelSecTriageRing,
-		K:      &k,
-	})
-	return err != nil
 }
 
 // TestQueryLogOffSwitch_InvalidValueStartupFailure pins the SR-4 hard-fail:

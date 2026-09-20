@@ -227,38 +227,6 @@ func TestQueryRefusalError_ErrorStringIncludesReason(t *testing.T) {
 // remain the byte-identity-across-modes acceptance witness and are left
 // untouched.
 
-// uuidV4Lowercase reports whether s is a canonical lowercase RFC 4122
-// version-4 UUID (8-4-4-4-12 hex, version nibble 4, variant nibble in
-// 8..b). Matches newRequestID's output contract without importing a UUID
-// dependency the repo deliberately omits.
-func uuidV4Lowercase(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	for i, c := range s {
-		switch i {
-		case 8, 13, 18, 23:
-			if c != '-' {
-				return false
-			}
-		case 14: // version nibble
-			if c != '4' {
-				return false
-			}
-		case 19: // variant nibble: 8, 9, a, or b
-			if c != '8' && c != '9' && c != 'a' && c != 'b' {
-				return false
-			}
-		default:
-			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-			if !isHex {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // asRefusal unwraps err to *core.QueryRefusalError, failing the test if
 // the error is not a refusal or does not unwrap to ErrQueryRefused.
 func asRefusal(t *testing.T, err error) *core.QueryRefusalError {
@@ -288,7 +256,7 @@ func TestQueryRefusal_FreshQueryPageStampsRequestID(t *testing.T) {
 	_, err := core.QueryPage(context.Background(), nil, req, core.WithAvailability(stub))
 	refusal := asRefusal(t, err)
 
-	if !uuidV4Lowercase(refusal.RequestID) {
+	if !testkit.WellFormedRequestID(refusal.RequestID) {
 		t.Fatalf("fresh QueryPage refusal: RequestID = %q, want lowercase v4 UUID", refusal.RequestID)
 	}
 	if refusal.Reason != availability.ReasonEmbedderDown {
@@ -347,7 +315,7 @@ func TestQueryRefusal_ContinuationEchoesCursorRequestID(t *testing.T) {
 		t.Fatalf("fresh page: want HasMore with a cursor to continue; HasMore=%v cursor_nil=%v",
 			page1.HasMore, page1.NextCursor == nil)
 	}
-	if page1.RequestID == nil || !uuidV4Lowercase(*page1.RequestID) {
+	if page1.RequestID == nil || !testkit.WellFormedRequestID(*page1.RequestID) {
 		t.Fatalf("fresh page: RequestID must be a non-nil v4 UUID, got %v", page1.RequestID)
 	}
 	wantID := *page1.RequestID

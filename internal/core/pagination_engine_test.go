@@ -32,7 +32,6 @@ package core_test
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -345,15 +344,6 @@ func contains(s, sub string) bool {
 	return false
 }
 
-// canonicalV4Re pins the PM-required wire shape of a fresh-query
-// request-id: canonical LOWERCASE 8-4-4-4-12 hex, version nibble 4
-// (RFC 4122 v4), variant char in [89ab]. Anchored so no leading /
-// trailing garbage slips through, and [0-9a-f] (NOT [0-9a-fA-F]) so an
-// uppercase hex digit fails the match — lowercase is the pin, not just
-// the version/variant bits.
-var canonicalV4Re = regexp.MustCompile(
-	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-
 // freshBrowsePageG5 serves page 1 of a fresh browse chain with the
 // given k/maxTotal and returns the Page. Small helper so the request-id
 // tests below don't each re-spell the PageRequest.
@@ -385,7 +375,7 @@ func TestQueryPage_FreshRequestID_CanonicalLowercaseV4(t *testing.T) {
 	if page.RequestID == nil {
 		t.Fatalf("fresh page: RequestID is nil; a fresh query must mint and echo an id")
 	}
-	if !canonicalV4Re.MatchString(*page.RequestID) {
+	if !testkit.WellFormedRequestID(*page.RequestID) {
 		t.Fatalf("fresh request-id %q is not canonical lowercase v4 (8-4-4-4-12, version 4, variant [89ab])",
 			*page.RequestID)
 	}
@@ -404,7 +394,7 @@ func TestQueryPage_FreshRequestID_UniquePerQuery(t *testing.T) {
 			t.Fatalf("repeat %d: RequestID is nil", i)
 		}
 		id := *page.RequestID
-		if !canonicalV4Re.MatchString(id) {
+		if !testkit.WellFormedRequestID(id) {
 			t.Fatalf("repeat %d: id %q not canonical lowercase v4", i, id)
 		}
 		if prev, dup := seen[id]; dup {

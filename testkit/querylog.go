@@ -39,6 +39,7 @@ import (
 	"fmt"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -104,6 +105,25 @@ func ReadQueryResults(ctx context.Context, s *store.Store, queryLogID int64) ([]
 		return nil, fmt.Errorf("testkit.ReadQueryResults: nil store")
 	}
 	return readQueryResultsDB(ctx, s.DB(), queryLogID)
+}
+
+// CountQueryResults returns the TOTAL number of rows in query_results
+// across the whole table on the given open store — no query_log_id filter.
+// It exists for the logging-OFF zero-writes assertions, which must prove NO
+// result row was persisted under ANY origin id: a per-id scan over a
+// guessed "plausible id range" can only ever probe the ids it enumerates
+// and would miss an orphan row written under an id outside that window. A
+// whole-table COUNT closes that gap — zero means genuinely empty.
+func CountQueryResults(ctx context.Context, s *store.Store) (int, error) {
+	if s == nil {
+		return 0, fmt.Errorf("testkit.CountQueryResults: nil store")
+	}
+	var n int
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM query_results`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("testkit.CountQueryResults: %w", err)
+	}
+	return n, nil
 }
 
 // ReadQueryLogStateDir is the acceptance-path reader: it opens its own
@@ -232,6 +252,27 @@ func readQueryResultsDB(ctx context.Context, db *sql.DB, queryLogID int64) ([]Qu
 		return nil, fmt.Errorf("testkit.ReadQueryResults: rows: %w", err)
 	}
 	return out, nil
+}
+
+// SmallestConstituentID mirrors the store writer's query_results.item_id
+// rule (and core's unexported smallestConstituentID): the smallest
+// constituent ItemID of an envelope. Item-shaped envelopes carry a single
+// constituent, so the result is trivially that id; multi-constituent chunk
+// envelopes take the minimum. A constituent-less envelope yields 0 — the
+// same signal the writer would surface, worth catching in an item_id
+// assertion. Exported once here so core_test and acceptance tests share one
+// predicate instead of hand-rolling per-file copies.
+func SmallestConstituentID(env coretype.Envelope) int64 {
+	if len(env.Constituents) == 0 {
+		return 0
+	}
+	min := env.Constituents[0].ItemID
+	for _, c := range env.Constituents[1:] {
+		if c.ItemID < min {
+			min = c.ItemID
+		}
+	}
+	return min
 }
 
 // BreakQueryLog is the SR-7.3 forced-write-failure fixture: it renames
