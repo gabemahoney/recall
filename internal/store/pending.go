@@ -34,7 +34,7 @@ func (s *Store) EnqueuePending(ctx context.Context, p PendingWork) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := enqueuePendingTx(ctx, tx, p); err != nil {
+	if err := s.enqueuePendingTx(ctx, tx, p); err != nil {
 		return fmt.Errorf("store.EnqueuePending: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -47,7 +47,14 @@ func (s *Store) EnqueuePending(ctx context.Context, p PendingWork) error {
 // standalone EnqueuePending and the InsertItem-with-pending flow.
 // Extracting it keeps the CHECK constraint on `kind` behind one
 // insertion path.
-func enqueuePendingTx(ctx context.Context, tx *sql.Tx, p PendingWork) error {
+//
+// It is a method on *Store so its "use now" fallback routes through the
+// store's injectable clock (Store.now / SetClock) rather than reaching
+// for time.Now directly. Production stamps real wall-clock time (no
+// clock installed); tests that need byte-equal enqueued_at across runs
+// install a frozen clock via SetClock. A non-zero p.EnqueuedAt always
+// wins over the clock, preserving the upstream-timestamp contract.
+func (s *Store) enqueuePendingTx(ctx context.Context, tx *sql.Tx, p PendingWork) error {
 	if p.Kind == "" {
 		return fmt.Errorf("pending work: kind is required")
 	}
@@ -57,7 +64,7 @@ func enqueuePendingTx(ctx context.Context, tx *sql.Tx, p PendingWork) error {
 	}
 	enqueuedAt := p.EnqueuedAt
 	if enqueuedAt.IsZero() {
-		enqueuedAt = time.Now().UTC()
+		enqueuedAt = s.now()
 	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO pending_work (kind, payload_json, enqueued_at, status)

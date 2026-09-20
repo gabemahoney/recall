@@ -71,7 +71,7 @@ func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...Pen
 	}
 
 	for _, p := range pending {
-		if err := enqueuePendingTx(ctx, tx, p); err != nil {
+		if err := s.enqueuePendingTx(ctx, tx, p); err != nil {
 			return coretype.Item{}, fmt.Errorf("store.InsertItem: enqueue pending: %w", err)
 		}
 	}

@@ -90,6 +90,75 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 	}
 }
 
+// TestQueue_ZeroEnqueuedAtUsesInstalledClock pins the clock seam in
+// enqueuePendingTx: with a frozen clock installed and a zero EnqueuedAt,
+// the persisted enqueued_at must equal the clock's sentinel instant.
+// The sentinel is deliberately far from any plausible wall-clock now(),
+// so reverting the fix to a direct time.Now() call makes this equality
+// un-passable — a durable deterministic guard against regression.
+func TestQueue_ZeroEnqueuedAtUsesInstalledClock(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+
+	// Sentinel: 2001-09-09 01:46:40 UTC — decades from now(), so no
+	// wall-clock stamp can accidentally satisfy the assertion below.
+	sentinel := time.Unix(1_000_000_000, 0).UTC()
+	s.SetClock(func() time.Time { return sentinel })
+
+	if err := s.EnqueuePending(ctx, PendingWork{
+		Kind:        coretype.PendingChunk,
+		PayloadJSON: `{"item_id":7}`,
+		// EnqueuedAt left zero on purpose — must fall back to the clock.
+	}); err != nil {
+		t.Fatalf("EnqueuePending: %v", err)
+	}
+
+	var enqueuedAt int64
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT enqueued_at FROM pending_work WHERE kind = ?`,
+		string(coretype.PendingChunk),
+	).Scan(&enqueuedAt); err != nil {
+		t.Fatalf("select enqueued_at: %v", err)
+	}
+	if enqueuedAt != sentinel.Unix() {
+		t.Errorf("zero EnqueuedAt did not use installed clock: got enqueued_at=%d, want sentinel=%d",
+			enqueuedAt, sentinel.Unix())
+	}
+}
+
+// TestQueue_ExplicitEnqueuedAtWinsOverClock asserts the upstream-timestamp
+// contract: an explicit non-zero EnqueuedAt is persisted verbatim even
+// when a (different) clock is installed. The clock is only the zero-value
+// fallback, never an override.
+func TestQueue_ExplicitEnqueuedAtWinsOverClock(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+
+	clockInstant := time.Unix(1_000_000_000, 0).UTC()
+	s.SetClock(func() time.Time { return clockInstant })
+
+	explicit := time.Unix(1_700_000_123, 0).UTC()
+	if err := s.EnqueuePending(ctx, PendingWork{
+		Kind:        coretype.PendingEmbed,
+		PayloadJSON: `{"model":"x"}`,
+		EnqueuedAt:  explicit,
+	}); err != nil {
+		t.Fatalf("EnqueuePending: %v", err)
+	}
+
+	var enqueuedAt int64
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT enqueued_at FROM pending_work WHERE kind = ?`,
+		string(coretype.PendingEmbed),
+	).Scan(&enqueuedAt); err != nil {
+		t.Fatalf("select enqueued_at: %v", err)
+	}
+	if enqueuedAt != explicit.Unix() {
+		t.Errorf("explicit EnqueuedAt lost to clock: got enqueued_at=%d, want explicit=%d (clock=%d)",
+			enqueuedAt, explicit.Unix(), clockInstant.Unix())
+	}
+}
+
 // TestQueue_KindCHECK guards CHECK(kind IN (…)) at the schema level.
 func TestQueue_KindCHECK(t *testing.T) {
 	s := openStoreB(t)

@@ -197,14 +197,14 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 	if err != nil {
 		return fmt.Errorf("store.PropagateEdit: marshal payload: %w", err)
 	}
-	if err := enqueuePendingTx(ctx, tx, PendingWork{
+	if err := s.enqueuePendingTx(ctx, tx, PendingWork{
 		Kind:        coretype.PendingEmbed,
 		PayloadJSON: string(payload),
 		EnqueuedAt:  enqueuedAt,
 	}); err != nil {
 		return fmt.Errorf("store.PropagateEdit: enqueue re-embed: %w", err)
 	}
-	if err := enqueuePendingTx(ctx, tx, PendingWork{
+	if err := s.enqueuePendingTx(ctx, tx, PendingWork{
 		Kind:        coretype.PendingChunk,
 		PayloadJSON: string(payload),
 		EnqueuedAt:  enqueuedAt,
@@ -405,7 +405,7 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 			if err != nil {
 				return fmt.Errorf("store.PropagateDelete: marshal payload: %w", err)
 			}
-			if err := enqueuePendingTx(ctx, tx, PendingWork{
+			if err := s.enqueuePendingTx(ctx, tx, PendingWork{
 				Kind:        coretype.PendingChunk,
 				PayloadJSON: string(payload),
 				EnqueuedAt:  enqueuedAt,
