@@ -69,9 +69,8 @@ import (
 // suite's serve_lifecycle_test.go constants so a suite that shares a
 // harness with the lifecycle tests sees identical behaviour.
 const (
-	// DefaultReadinessTimeout bounds the wait for BOTH surfaces (REST
-	// loopback + MCP loopback Streamable HTTP) to answer at the HTTP
-	// level after Start.
+	// DefaultReadinessTimeout bounds the wait for the MCP loopback
+	// Streamable HTTP surface to answer at the HTTP level after Start.
 	DefaultReadinessTimeout = 15 * time.Second
 
 	// DefaultShutdownTimeout bounds the SIGTERM → Wait window on Close.
@@ -316,7 +315,7 @@ func PickFreePort() (int, error) {
 }
 
 // StartServe launches `recall serve` against opts.StateDir, waits for
-// both surfaces to become reachable, and returns a ServeHarness. tb is
+// the MCP surface to become reachable, and returns a ServeHarness. tb is
 // used only for build-cache warmup logging and a t.Cleanup that calls
 // Close(); it is NOT used to fatal on wire behaviour. All errors are
 // returned to the caller.
@@ -395,7 +394,7 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		Output:          buf,
 		shutdownTimeout: shutdown,
 	}
-	if err := waitForServeReadiness(port, h.MCPURL, readiness); err != nil {
+	if err := waitForServeReadiness(h.MCPURL, readiness); err != nil {
 		_ = h.Close()
 		return nil, fmt.Errorf("readiness: %w (subprocess output: %s)", err, buf.String())
 	}
@@ -1038,10 +1037,9 @@ func sanitisedServeEnv() []string {
 	return out
 }
 
-// waitForServeReadiness polls the REST loopback port (a bare TCP
-// accept) and the MCP Streamable HTTP surface (an HTTP-level probe
-// the SDK handler itself answers) until both are ready or the
-// deadline elapses.
+// waitForServeReadiness polls the MCP Streamable HTTP surface (an
+// HTTP-level probe the SDK handler itself answers) until it is ready
+// or the deadline elapses.
 //
 // The MCP check is deliberately NOT a bare TCP dial: the SDK
 // Streamable HTTP handler is only meaningfully up once it answers an
@@ -1050,29 +1048,20 @@ func sanitisedServeEnv() []string {
 // answers 400/405/406/200 depending on headers, all of which prove
 // the handler is mounted and serving) as ready. Only a connection-
 // level failure (dial refused, no response) is "not yet ready".
-func waitForServeReadiness(restPort int, mcpURL string, timeout time.Duration) error {
+func waitForServeReadiness(mcpURL string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	restAddr := fmt.Sprintf("127.0.0.1:%d", restPort)
-	restReady, mcpReady := false, false
+	mcpReady := false
 	probeClient := &http.Client{Timeout: 200 * time.Millisecond}
 	for time.Now().Before(deadline) {
-		if !restReady {
-			if c, err := net.DialTimeout("tcp", restAddr, 200*time.Millisecond); err == nil {
-				_ = c.Close()
-				restReady = true
-			}
+		if mcpHandlerAnswers(probeClient, mcpURL) {
+			mcpReady = true
 		}
-		if !mcpReady {
-			if mcpHandlerAnswers(probeClient, mcpURL) {
-				mcpReady = true
-			}
-		}
-		if restReady && mcpReady {
+		if mcpReady {
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return fmt.Errorf("readiness timeout: rest=%v mcp=%v", restReady, mcpReady)
+	return fmt.Errorf("readiness timeout: mcp=%v", mcpReady)
 }
 
 // mcpHandlerAnswers issues one MCP-shaped POST at the Streamable HTTP
