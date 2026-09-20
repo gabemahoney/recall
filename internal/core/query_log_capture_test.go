@@ -1057,4 +1057,3 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 		t.Errorf("intent changed total_matching: %d vs %d", *withIntent.TotalMatching, *plain.TotalMatching)
 	}
 }
-
