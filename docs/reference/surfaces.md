@@ -583,6 +583,37 @@ Takes no arguments. Returns the `availability.Status` JSON struct.
 Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
 a separate tool.
 
+### Argument validation
+
+Every tool call's arguments are validated against the tool's input schema at
+the MCP boundary, before the handler runs. This holds for all three tools:
+
+- **Unknown properties are rejected.** A property the schema does not declare
+  (`additionalProperties: false`) fails validation rather than being silently
+  dropped. A misspelled `recall_query` argument such as `{"txet": "…"}` is
+  rejected — it does not degrade to a browse. The rejection is returned as a
+  tool error (an `isError` result, not a protocol error) naming the offending
+  property, e.g.
+  `recall_query: invalid arguments: validating root: unexpected additional properties ["txet"]`.
+- **Declared `enum` constraints are enforced here.** An invalid `recall_query`
+  `mode` (a value outside `browse`/`lexical`/`semantic`/`hybrid`) is caught at
+  the MCP boundary and reported in the same wording the CLI uses, each surface
+  keeping its own property/flag prefix:
+
+  ```
+  recall_query: mode "not-a-mode": not a valid retrieval mode (want one of: browse, lexical, semantic, hybrid)
+  ```
+
+  The CLI reports the identical constraint as
+  `--mode "not-a-mode": not a valid retrieval mode (want one of: …)`. The
+  surfaces share the `not a valid retrieval mode (want one of: …)` wording and
+  differ only in enforcement point — a deliberate surface difference: the CLI
+  rejects a bad `--mode` in its core-level mode check, while MCP rejects it at
+  the schema boundary and restates the schema's enum error in the shared
+  wording so the model sees one consistent message across surfaces.
+- **Type and `required` constraints are enforced here** as generic
+  `<tool>: invalid arguments: …` tool errors.
+
 ---
 
 ## Shared pagination contract

@@ -222,10 +222,13 @@ func TestStatusMCP_TextContentEqualsStructuredContent(t *testing.T) {
 }
 
 // TestStatusMCP_RejectsNonEmptyArguments pins the nullary contract at
-// the defense-in-depth layer. The schema (additionalProperties=false,
-// no properties) already rejects a stray argument at the SDK
-// boundary; if a client skipping schema validation POSTs a non-empty
-// object, handleStatus MUST surface IsError=true with a message
+// the defense-in-depth layer. The stray-argument reject is ENFORCED
+// upstream in the registration wrapper (schemaValidator.validate against
+// additionalProperties=false) — NOT by the SDK boundary itself, which
+// (b.sa4) never validated arguments against the input schema. This test
+// exercises handleStatus DIRECTLY, below that wrapper, pinning the
+// retained in-handler probe: if a client somehow reaches handleStatus
+// with a non-empty object, it MUST surface IsError=true with a message
 // naming the constraint — not render as if the object was empty.
 func TestStatusMCP_RejectsNonEmptyArguments(t *testing.T) {
 	calls := 0

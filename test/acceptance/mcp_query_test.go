@@ -18,7 +18,9 @@ package acceptance
 //      return CallToolResult.IsError=true with a self-descriptive
 //      message. The subprocess must remain live across all three
 //      calls, proving the handlers do not panic:
-//        * unknown --mode value (UnknownModeError reshape)
+//        * unknown --mode value (enum enforced at the MCP boundary,
+//          b.sa4, then reshaped to the shared CLI wording "not a
+//          valid retrieval mode" — no longer a deep core reshape)
 //        * k > core.MaxK
 //        * cursor + text conflict (SR-5.4 exclusivity)
 //
@@ -98,6 +100,14 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 		wantSub string
 	}{
 		{
+			// Mode enum violations are now enforced at the MCP schema
+			// boundary (additionalProperties/enum enforcement, b.sa4), before
+			// QueryFunc — not deep in the core. At the boundary the violation
+			// is reshaped to the shared CLI-parity wording, so the tool error
+			// reads "not a valid retrieval mode" (identical to the CLI's
+			// message for the same mistake). That wording round-tripped: it
+			// was the ORIGINAL pre-b.sa4 expectation here, restored now that
+			// the reshape hook restates the boundary rejection in CLI terms.
 			name:    "unknown-mode",
 			args:    map[string]any{"mode": "not-a-mode", "text": "x"},
 			wantSub: "not a valid retrieval mode",
