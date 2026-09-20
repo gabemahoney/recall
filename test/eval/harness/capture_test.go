@@ -264,6 +264,91 @@ func TestCaptureHalfLifeDays(t *testing.T) {
 	})
 }
 
+// TestCaptureIntent — --intent is a mapped flag (b.vfd): a free-form
+// value (spaces included) lands on Plan.Intent verbatim with no
+// validation, mirroring --mode/--author. Both spellings parse, it
+// round-trips through Executor.Args verbatim, and it is never
+// CaptureUnmappedFlag or CaptureParseError. Absent --intent leaves
+// Plan.Intent empty and re-renders argv without the flag.
+func TestCaptureIntent(t *testing.T) {
+	const phrase = "find the on-call rotation policy"
+
+	t.Run("value-with-spaces-verbatim", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --intent \"" + phrase + "\"")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Intent != phrase {
+			t.Fatalf("Plan.Intent = %q, want %q", got.Plan.Intent, phrase)
+		}
+	})
+	t.Run("equals-spelling", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --intent=" + "rotate")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Intent != "rotate" {
+			t.Fatalf("Plan.Intent = %q, want %q", got.Plan.Intent, "rotate")
+		}
+	})
+	t.Run("round-trips-through-args", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --intent \"" + phrase + "\"")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		// The flag re-renders as its own token immediately followed by the
+		// value verbatim (Executor.Args does not re-quote; the batch seam
+		// joins argv for the report but exec passes the slice directly).
+		found := false
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--intent" && argv[i+1] == phrase {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("Args did not render --intent %q verbatim: %v", phrase, argv)
+		}
+	})
+	t.Run("absent-leaves-empty-and-unrendered", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.Intent != "" {
+			t.Fatalf("Plan.Intent = %q, want empty", got.Plan.Intent)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		for _, a := range argv {
+			if a == "--intent" {
+				t.Fatalf("Args rendered --intent for a plan without it: %v", argv)
+			}
+		}
+	})
+	t.Run("never-unmapped-or-parse-error", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --intent \"" + phrase + "\"")
+		if got.Class == CaptureUnmappedFlag {
+			t.Fatalf("--intent classified CaptureUnmappedFlag (flag=%q)", got.UnmappedFlag)
+		}
+		if got.Class == CaptureParseError {
+			t.Fatalf("--intent classified CaptureParseError: %q", got.Err)
+		}
+	})
+	t.Run("missing-value-is-parse-error", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --intent")
+		if got.Class != CaptureParseError {
+			t.Fatalf("class = %v, want CaptureParseError; err=%q", got.Class, got.Err)
+		}
+	})
+}
+
 // TestCaptureKOutOfRangeStillIntegerParses — --k 80 exceeds the
 // documented ceiling but is a valid integer; the parser accepts it.
 func TestCaptureKOutOfRangeStillIntegerParses(t *testing.T) {

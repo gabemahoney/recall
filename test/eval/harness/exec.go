@@ -105,6 +105,9 @@ func (e *Executor) Args(p Plan) ([]string, error) {
 	if p.HalfLifeDays != "" {
 		args = append(args, "--half-life-days", p.HalfLifeDays)
 	}
+	if p.Intent != "" {
+		args = append(args, "--intent", p.Intent)
+	}
 	args = append(args, "--json")
 	return args, nil
 }
