@@ -28,9 +28,10 @@ package harness
 //     enumerated by the ticket:
 //       * well-formed, --json present, scope/author by manifest ID vs
 //         name, unknown scope/author, non-browse empty text
+//       * a --filter designation (once "unmapped by design", now mapped
+//         and graded OK — b.uez)
 //       * missing an ID (short), malformed entry, no designation,
-//         duplicate designation, zero designations, unmatched extra ID,
-//         unmapped-by-design flag
+//         duplicate designation, zero designations, unmatched extra ID
 //       * invoker returns error, simulated timeout (blocks until ctx
 //         cancel), writes no output file, writes garbage
 //
@@ -299,16 +300,15 @@ func nonBrowseEmptyTextInvocation() string {
 	return "recall query"
 }
 
-// unmappedFlagInvocation builds a shell string using one of the
-// SR-4.3 unmapped-by-design flags (--filter is the canonical case).
-// Callers can pass "" to default to --filter.
-func unmappedFlagInvocation(t testing.TB, m *corpusfmt.Manifest, flag, scopeKey string) string {
+// filterFlagInvocation builds a shell string using the --filter flag
+// (`--filter starred`). Since b.uez this is a fully mapped, well-formed
+// designation: the seam grades it OK with the filter on the Plan. It is
+// the batch-layer regression fixture for the four flags that were once
+// "unmapped by design" and auto-F'd.
+func filterFlagInvocation(t testing.TB, m *corpusfmt.Manifest, scopeKey string) string {
 	t.Helper()
-	if flag == "" {
-		flag = "--filter"
-	}
-	return fmt.Sprintf("recall query --scope %s %s starred",
-		channelName(t, m, scopeKey), flag)
+	return fmt.Sprintf("recall query --scope %s --filter starred",
+		channelName(t, m, scopeKey))
 }
 
 // malformedInvocation builds a shell string that cannot be tokenized
