@@ -95,6 +95,8 @@ func ParseInvocation(cmdline string) CaptureResult {
 //   - --k VAL         -> Plan.K (must be integer; no range check)
 //   - --half-life-days VAL -> Plan.HalfLifeDays verbatim (must parse
 //     as a float; range checks are the CLI's job, mirroring --k)
+//   - --intent VAL    -> Plan.Intent verbatim (free-form string, no
+//     validation, mirroring --mode/--author)
 //   - --json          -> silently stripped (never an error)
 //   - --filter/--source/--max-total/--cursor
 //     -> CaptureUnmappedFlag naming the flag
@@ -177,7 +179,7 @@ func MapArgv(argv []string) CaptureResult {
 		// Mapped flags. All require a value.
 		switch flag {
 		case "--mode", "--scope", "--author", "--after", "--before", "--k",
-			"--half-life-days":
+			"--half-life-days", "--intent":
 			if !haveValue {
 				if i+1 >= len(argv) {
 					return CaptureResult{
@@ -216,6 +218,8 @@ func MapArgv(argv []string) CaptureResult {
 					}
 				}
 				plan.HalfLifeDays = value
+			case "--intent":
+				plan.Intent = value
 			}
 		default:
 			return CaptureResult{

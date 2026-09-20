@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -145,6 +146,15 @@ type queryConfig struct {
 	// core/status.go for the wiring rationale and the QueryRefusalError
 	// shape every mode returns identically when the gate trips.
 	availability AvailabilityChecker
+	// surface names the logical binding this query entered through
+	// (SR-3.1). Its sole consumer is the query-log capture stage (SR-3,
+	// Task 2), which records it alongside the request id; no dispatch,
+	// validation, or response behavior reads it. The zero value is the
+	// empty string; QueryPage resolves it to SurfaceDirect when the caller
+	// omitted WithSurface (see resolveSurface). Set via WithSurface by each
+	// cmd/recall binding's closure (cli/rest/mcp); omitted by in-process
+	// and test entry points, which inherit SurfaceDirect.
+	surface Surface
 	// browseTotalSink, when non-nil, requests the browse dispatch to
 	// compute the b.b81 total_matching count from the SAME fetch that
 	// builds the page and write it here (pairs path only — see
@@ -155,7 +165,28 @@ type queryConfig struct {
 	// to the indexed COUNT(*) (browseNoPairsTotal). Single-shot callers
 	// never set it, so their browse behavior is byte-identical.
 	browseTotalSink *(*int64)
+	// queryLogDiag is the SR-3.4 diagnostics sink: the query-log capture
+	// stage writes AT MOST one line here when a log write fails (never on
+	// success, never on the store.ErrNotFound append case). The zero value
+	// is nil = silent — the capture stage must NEVER write to stdout, so a
+	// missing sink drops the diagnostic entirely. Each cmd/recall binding
+	// wires its own writer (serve's log stream, the CLI's stderr) via
+	// WithQueryLogDiagnostics; in-process and test callers omit it and get
+	// silence.
+	queryLogDiag io.Writer
+	// queryLogEnabled gates the SR-3 capture stage inside QueryPage. It
+	// DEFAULTS ENABLED — the zero value of queryConfig must have logging
+	// ON, so the field is inverted internally (loggingDisabled) and the
+	// exported option flips it. Epic 4 wires RECALL_QUERY_LOG through
+	// WithQueryLogging so only config + surfaces change there; the core
+	// capture wiring reads the resolved flag via queryLoggingEnabled().
+	loggingDisabled bool
 }
+
+// queryLoggingEnabled reports whether the SR-3 capture stage should run
+// for this invocation. Logging is enabled by default (the zero value of
+// queryConfig); WithQueryLogging(false) is the only way to disable it.
+func (c queryConfig) queryLoggingEnabled() bool { return !c.loggingDisabled }
 
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
 // semantic modes never dereference it, so browse/lexical callers may
@@ -167,6 +198,40 @@ type queryConfig struct {
 // through the same option in QueryStateDir.
 func WithEmbedder(e Embedder) QueryOption {
 	return func(c *queryConfig) { c.embedder = e }
+}
+
+// WithSurface labels a query with the logical binding it entered through
+// (SR-3.1) — SurfaceCLI, SurfaceREST, or SurfaceMCP. The consumer is the
+// query-log capture stage (SR-3, Task 2); the label never affects dispatch,
+// validation, or the response. Omitting this option leaves the config's
+// zero value, which QueryPage resolves to the reserved SurfaceDirect
+// default (see resolveSurface) — the posture for in-process and test entry
+// points. Each cmd/recall binding attaches its own constant so one closure
+// per surface differs only in this label.
+func WithSurface(s Surface) QueryOption {
+	return func(c *queryConfig) { c.surface = s }
+}
+
+// WithQueryLogDiagnostics sets the SR-3.4 diagnostics sink for the
+// query-log capture stage: the writer that receives AT MOST one line when
+// a log write fails (never on success, never on the store.ErrNotFound
+// append case). Callers pass a stderr / serve-log writer; NEVER CLI
+// stdout. Omitting this option leaves the config's nil default = silent,
+// so an in-process or test caller emits no diagnostics. The label never
+// affects dispatch, validation, the served Page, or the propagated error
+// (SR-3.4 write isolation).
+func WithQueryLogDiagnostics(w io.Writer) QueryOption {
+	return func(c *queryConfig) { c.queryLogDiag = w }
+}
+
+// WithQueryLogging toggles the SR-3 query-log capture stage. Logging is
+// ENABLED BY DEFAULT (the zero value of queryConfig captures); passing
+// false disables all capture writes on every path. This is the seam Epic
+// 4 wires from RECALL_QUERY_LOG so only config + surfaces change there.
+// Enabling/disabling never affects dispatch, validation, the served Page,
+// or the propagated error.
+func WithQueryLogging(enabled bool) QueryOption {
+	return func(c *queryConfig) { c.loggingDisabled = !enabled }
 }
 
 // withRetrievalLimit is the package-internal seam the pagination

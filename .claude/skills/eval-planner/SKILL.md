@@ -54,6 +54,7 @@ For each question in `questions`, decide which `recall query ...` invocation bes
 - You are encouraged to explore. You may run `recall query ...` via the Bash tool multiple times per question, trying different phrasings, scopes, authors, modes, or time bounds, and reading the results before committing to a final choice. Exploration is unpenalized.
 - Use the roster (`channels`, `users`) and the `time_range` / `today` values to author scope, author, and time-bound values grounded in real workspace knowledge, not guesses.
 - When you have chosen the invocation you want graded, record its command-line string exactly as you typed it into Bash — the ONE verbatim string. This is the "authored" form: the designated invocation must be exactly the command as you typed it, with no storage-location or environment arguments added (the environment handles storage isolation on your behalf), and it must not be the post-shell tokenized argv. It is the single command line, as a shell would receive it.
+- The designated invocation for each question MUST include `--intent` with that question's `text` field verbatim (the natural-language question, unmodified). This applies to every question's final designation regardless of query shape; the recall query text, mode, scope, author, and time bounds you chose remain whatever you planned — `--intent` is carried alongside them, not in place of them.
 
 Every question ID in the input must have exactly one final designation in your output. Do not omit any ID and do not designate the same ID more than once.
 
@@ -104,6 +105,7 @@ Rules:
 - Each array element has exactly two string fields, `id` and `invocation`.
 - Every input question `id` appears exactly once in `results`.
 - Each `invocation` is exactly one verbatim command-line string, as you authored it into Bash (never the post-shell argv; never wrapper-injected flags or environment).
+- Each `invocation` includes `--intent` set to that question's `text` field verbatim.
 - No additional keys, no comments, no prose outside the JSON object.
 
 Write ONLY this output file. Do not write any other file on disk.

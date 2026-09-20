@@ -188,6 +188,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// resolving here and again inside OpenRuntime is a small
 			// double-cost paid once at startup so this file stays free
 			// of the *store.Store handle the routing decision needs.
+			// SR-3 query-log switch, resolved ONCE per process at
+			// startup. Unlike the embedder's degrade-and-continue
+			// posture, an invalid RECALL_QUERY_LOG HARD-FAILS the
+			// command here (SR-4): a misconfigured audit knob must not
+			// silently fall through to the default. The resolved
+			// boolean threads into every surface's query closure below
+			// so REST and MCP inherit the same capture setting.
+			queryLoggingEnabled, err := config.ResolveQueryLogging()
+			if err != nil {
+				return err
+			}
+
 			mcProber, err := resolveEmbedder()
 			if err != nil {
 				return fmt.Errorf("resolve embedder for model_config probe: %w", err)
@@ -421,8 +433,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				rest.New(restPort, buildRESTDeps(rt, availProbes)),
-				mcp.New(mcpPort, buildMCPDeps(rt, availProbes)),
+				rest.New(restPort, buildRESTDeps(rt, availProbes, stderr, queryLoggingEnabled)),
+				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled)),
 			)
 
 			runDone := make(chan error, 1)
@@ -602,25 +614,40 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 }
 
 // buildQueryClosure binds the Runtime's store handle + resolved
-// embedder into ONE canonical core.QueryPage closure both binding
-// surfaces (MCP and REST) reuse. The embedder is attached via
-// core.WithEmbedder only when it resolved cleanly at startup (a nil
-// Embedder means semantic / hybrid modes will get the core's own
-// "embedder required" error at request time, which is the same
-// degradation posture the Runtime uses for the embed / chunk
+// embedder into a core.QueryPage closure. It is parameterized by
+// surface (SR-3.1): buildMCPDeps and buildRESTDeps each call it with
+// their own core.Surface constant, so the two closures are identical
+// EXCEPT for the surface label they attach via core.WithSurface — one
+// closure per surface differing only in that label. The embedder is
+// attached via core.WithEmbedder only when it resolved cleanly at
+// startup (a nil Embedder means semantic / hybrid modes will get the
+// core's own "embedder required" error at request time, which is the
+// same degradation posture the Runtime uses for the embed / chunk
 // workers).
 //
 // Keeping this closure construction in cmd/recall — not inside
 // internal/mcp or internal/rest — preserves the E10 binding
 // constraint that both surface packages import only core + coretype
-// + config + serve + stdlib (+ the MCP SDK for internal/mcp). The
-// store handle lives on the Runtime and reaches the handlers through
-// closure capture.
-func buildQueryClosure(rt *serve.Runtime) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+// + config + serve + stdlib (+ the MCP SDK for internal/mcp), and is
+// where SR-3.1 attaches the surface label so no label logic leaks into
+// the surface packages. The store handle lives on the Runtime and
+// reaches the handlers through closure capture.
+func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, queryLoggingEnabled bool) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
-		var opts []core.QueryOption
+		opts := []core.QueryOption{core.WithSurface(surface)}
+		// SR-3 query-log switch, resolved ONCE at serve startup and
+		// threaded in here so every surface closure carries the same
+		// capture setting; RECALL_QUERY_LOG=off disables all writes.
+		opts = append(opts, core.WithQueryLogging(queryLoggingEnabled))
 		if rt.Embedder != nil {
 			opts = append(opts, core.WithEmbedder(rt.Embedder))
+		}
+		// SR-3.4 query-log diagnostics: the serve process's log stream
+		// (stderr) receives at most one line when a query-log write fails.
+		// The enabled/disabled gate is threaded via WithQueryLogging above
+		// (RECALL_QUERY_LOG); no other logging logic lives in serve wiring.
+		if diag != nil {
+			opts = append(opts, core.WithQueryLogDiagnostics(diag))
 		}
 		// SR-4.2 pre-dispatch refusal gate. Passed at every query
 		// call site so no mode (semantic, lexical, hybrid, browse)
@@ -659,9 +686,9 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // neither depends on the other); the shared builders above keep the
 // wiring DRY without dragging a shared package into existence for two
 // functions.
-func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
+func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool) mcp.Deps {
 	return mcp.Deps{
-		Query:    buildQueryClosure(rt),
+		Query:    buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}
@@ -669,9 +696,9 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
 
 // buildRESTDeps assembles the REST surface's Deps from the shared
 // closures. See buildMCPDeps for the DRY / duplication rationale.
-func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider) rest.Deps {
+func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool) rest.Deps {
 	return rest.Deps{
-		Query:    buildQueryClosure(rt),
+		Query:    buildQueryClosure(rt, core.SurfaceREST, diag, queryLoggingEnabled),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}

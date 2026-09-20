@@ -56,6 +56,11 @@ var cursorConflictFlags = []string{
 	"k",
 	"max-total",
 	"half-life-days",
+	// --intent is the SR-5.3 fresh-query diagnostic parameter (recorded
+	// only in query_log.intent). It is fresh-query-only — a continuation
+	// updates the originating row where intent already lives — so it is
+	// forbidden alongside --cursor like every other fresh-query flag.
+	"intent",
 }
 
 // newQueryCmd registers the `query` subcommand.
@@ -79,6 +84,10 @@ var cursorConflictFlags = []string{
 //	--cursor          resume token from a prior page; exclusive with
 //	                  every fresh-query flag above (naming the
 //	                  offender in the error message)
+//	--intent          natural-language question behind the query,
+//	                  recorded in the query log for diagnostics only
+//	                  (no ranking effect); empty/whitespace is absent,
+//	                  never an error; trimmed to NULL by the core
 //	--json            emit JSON instead of the human table
 //
 // The global --state-dir flag is inherited from the root command.
@@ -96,6 +105,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		asJSON       bool
 		mode         string
 		halfLifeDays float64
+		intent       string
 	)
 
 	cmd := &cobra.Command{
@@ -239,6 +249,14 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// SR-3 query-log switch, resolved per invocation (CLI is
+			// one-shot). An invalid RECALL_QUERY_LOG errors the command;
+			// off suppresses all capture writes for this query.
+			queryLoggingEnabled, err := config.ResolveQueryLogging()
+			if err != nil {
+				return err
+			}
+
 			pageReq := core.PageRequest{
 				Filter:    filter,
 				K:         k,
@@ -251,6 +269,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// core treats that as the disabled sentinel (SR-5.3),
 				// so no branch is needed here to translate omission.
 				HalfLifeDays: halfLifeDays,
+				// intent passes through RAW — trim and empty⇒NULL are the
+				// core's job (binding purity: parse/pass, no logic). Empty
+				// or whitespace-only is absent, never an error.
+				Intent: intent,
 			}
 
 			// SR-4.2 availability gate: every process that runs a
@@ -270,8 +292,15 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq,
+				core.WithSurface(core.SurfaceCLI),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
+				// SR-3.4 query-log diagnostics on the command's stderr —
+				// NEVER stdout (stdout carries the query result payload).
+				core.WithQueryLogDiagnostics(stderr),
+				// SR-3 capture gate resolved above from RECALL_QUERY_LOG;
+				// off suppresses all query-log writes for this invocation.
+				core.WithQueryLogging(queryLoggingEnabled),
 			)
 			if err != nil {
 				// SR-8 query-refusal gate: the availability aggregator
@@ -284,6 +313,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// read the same constant.
 				var refusal *core.QueryRefusalError
 				if errors.As(err, &refusal) {
+					// SR-2.3: when the refusal carries a request id, write
+					// it on its OWN stderr line (adjacent to, never inside,
+					// the reason). cobra then prints "Error: <reason>" from
+					// the bare-reason error we return — the id line landing
+					// before that Error: line is accepted. Empty id → no
+					// extra line, byte-identical to the pre-feature path.
+					if refusal.RequestID != "" {
+						if _, werr := fmt.Fprintf(stderr, "request_id: %s\n", refusal.RequestID); werr != nil {
+							return werr
+						}
+					}
 					return errors.New(refusal.Reason)
 				}
 				// Cursor decode failures surface the codec's re-issue
@@ -336,6 +376,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		"recency-bias half-life in days (SR-5.3; positive finite, fractional accepted); "+
 			"absent or 0 disables the decay stage. Silently no-ops when --after/--before "+
 			"is set or the query has no text.")
+	f.StringVar(&intent, "intent", "",
+		"the natural-language question behind the query, recorded in the query log "+
+			"for diagnostics only, no ranking effect")
 	return cmd
 }
 

@@ -98,3 +98,19 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	// with a single field, so a manual buffer is unneeded here.
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
+
+// writeJSONRefusal writes the SR-8 query-refusal body: the byte-identical
+// reason under "error" plus, when present, the SR-2.3 request id under a
+// "request_id" SIBLING key in the same object. An empty id omits the
+// sibling key entirely so the body stays byte-identical to the
+// pre-feature refusal shape. The struct's json tags fix key order
+// (error before request_id) and omitempty drops the id when empty — no
+// manual buffer needed.
+func writeJSONRefusal(w http.ResponseWriter, status int, reason, requestID string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error     string `json:"error"`
+		RequestID string `json:"request_id,omitempty"`
+	}{Error: reason, RequestID: requestID})
+}

@@ -173,12 +173,12 @@ func browseScopeIDs(t *testing.T, sess *sdk.ClientSession, mt *mcpTest, who, sco
 	defer cancel()
 	res, err := sess.CallTool(ctx, &sdk.CallToolParams{
 		Name: toolQuery,
-		Arguments: map[string]any{
+		Arguments: withDefaultMCPIntent(map[string]any{
 			"mode":   "browse",
 			"source": testkit.SourceSlackfake,
 			"scope":  scope,
 			"k":      core.MaxK,
-		},
+		}),
 	})
 	if err != nil {
 		t.Errorf("%s: recall_query CallTool: %v\n--- subprocess output ---\n%s",

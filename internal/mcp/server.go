@@ -172,7 +172,8 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse (ranked order is relevance, not recency). " +
 	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
 	"Results are the shared paginated envelope: {results, has_more, cursor}; browse responses add total_matching. " +
-	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters."
+	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters. " +
+	"On a fresh query (no cursor) the intent parameter is REQUIRED: pass the underlying natural-language question verbatim; it is forbidden alongside a cursor."
 
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
 	"Tags and entries are additive and idempotent; re-attaching an identical tag or (key,value) pair is a no-op reported in the result. " +
@@ -204,6 +205,7 @@ const queryInputSchema = `{
   "additionalProperties": false,
   "properties": {
     "text":           {"type": "string", "description": "query payload; empty or absent is browse"},
+    "intent":         {"type": "string", "description": "the underlying natural-language question this query serves; pass it verbatim on fresh queries (required), omit with cursor"},
     "mode":           {"type": "string", "enum": ["browse", "lexical", "semantic", "hybrid"], "description": "retrieval mode; ignored when text is absent"},
     "source":         {"type": "string", "description": "restrict to items from this source"},
     "scope":          {"type": "string", "description": "restrict to items in this scope"},
@@ -278,6 +280,7 @@ type queryEntryArg struct {
 // validation error; absence takes the core default).
 type queryArgs struct {
 	Text         string           `json:"text,omitempty"`
+	Intent       string           `json:"intent,omitempty"`
 	Mode         string           `json:"mode,omitempty"`
 	Source       string           `json:"source,omitempty"`
 	Scope        string           `json:"scope,omitempty"`
@@ -326,6 +329,9 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 		if args.Text != "" {
 			offenders = append(offenders, "text")
 		}
+		if args.Intent != "" {
+			offenders = append(offenders, "intent")
+		}
 		if args.Mode != "" {
 			offenders = append(offenders, "mode")
 		}
@@ -361,6 +367,12 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 				"recall_query: cursor is exclusive with fresh-query parameters; remove: %s",
 				strings.Join(offenders, ", "))), nil
 		}
+	} else if strings.TrimSpace(args.Intent) == "" {
+		// SR-5.2: intent is required on every fresh query (no cursor).
+		// The schema cannot express this conditional requiredness on a
+		// flat object, so enforce it here — BEFORE QueryFunc, so no
+		// query runs and no query_log row is written (SR-3.1).
+		return toolError("recall_query: intent is required on fresh queries; pass the underlying natural-language question verbatim"), nil
 	}
 
 	// Numeric-surface validation (SR-5.1 / SR-5.3). Mirrors the CLI
@@ -429,12 +441,27 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 		K:            kVal,
 		KHasValue:    kHasValue,
 		Text:         args.Text,
+		Intent:       args.Intent,
 		Mode:         coretype.RetrievalMode(args.Mode),
 		MaxTotal:     maxTotal,
 		Cursor:       args.Cursor,
 		HalfLifeDays: halfLifeDays,
 	})
 	if qerr != nil {
+		// SR-2.3 query-refusal: the reason text stays byte-identical and
+		// the request id rides ADJACENT to it — a newline-separated
+		// request_id line appended to the SAME TextContent, never a
+		// second content block. Empty id (refused continuation of a
+		// pre-feature cursor) → no line, payload byte-identical to today.
+		// Non-refusal errors keep flowing through reshapeQueryError.
+		var refusal *core.QueryRefusalError
+		if errors.As(qerr, &refusal) {
+			msg := refusal.Reason
+			if refusal.RequestID != "" {
+				msg += "\nrequest_id: " + refusal.RequestID
+			}
+			return toolError(msg), nil
+		}
 		return toolError(reshapeQueryError(qerr)), nil
 	}
 	return renderPage(page)
@@ -562,17 +589,11 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // is identical: the caller should not have to grep source to learn
 // which input to fix.
 func reshapeQueryError(err error) string {
-	// SR-8 query-refusal gate: return the bare reason string with NO
-	// "recall_query:" wrap so the tool error text carries the reason
-	// CONSTANT verbatim. The identity property is on the constant
-	// (availability.ReasonXxx / FormatUpgradeReason output), not the
-	// full surface payload — REST wraps it in JSON
-	// {"error":"<reason>"}, CLI writes it to stderr, MCP returns it
-	// bare; all three read the same constant.
-	var refusal *core.QueryRefusalError
-	if errors.As(err, &refusal) {
-		return refusal.Reason
-	}
+	// SR-8 query-refusal (QueryRefusalError) is handled at the call site
+	// in handleQuery, not here: the refusal carries a request id that
+	// must ride adjacent to the bare reason constant, so the seam that
+	// emits it lives where the typed error is still in hand. This
+	// function shapes only the remaining non-refusal query errors.
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return "recall_query: cursor: " + cerr.Error()

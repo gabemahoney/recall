@@ -22,9 +22,10 @@ import (
 func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
 	t.Helper()
 	var page struct {
-		Results []map[string]any `json:"results"`
-		HasMore bool             `json:"has_more"`
-		Cursor  *string          `json:"cursor,omitempty"`
+		Results   []map[string]any `json:"results"`
+		HasMore   bool             `json:"has_more"`
+		Cursor    *string          `json:"cursor,omitempty"`
+		RequestID *string          `json:"request_id,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &page); err != nil {
 		t.Fatalf("query --json parse: %v (%q)", err, stdout)
@@ -37,6 +38,43 @@ func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
 		t.Fatalf("query --json: missing or null results key (%q)", stdout)
 	}
 	return page.Results
+}
+
+// queryPageRequestID is the CENTRALIZED sibling accessor for the SR-2.2
+// request_id echoed on the `recall query --json` page (core.Page.RequestID,
+// `json:"request_id,omitempty"`). It decodes the same page envelope as
+// unmarshalQueryPage but returns the request_id under the absent-not-empty
+// pin: present==true only when the key exists in the wire JSON (a nil
+// pointer after decode, or a total key absence, both yield present==false).
+// Every CLI-tier request_id assertion routes through this — no per-test
+// ad-hoc structs — so the wire key stays in one place. `id` is the decoded
+// value when present; callers assert well-formedness via
+// testkit.WellFormedRequestID.
+func queryPageRequestID(t testing.TB, stdout string) (id string, present bool) {
+	t.Helper()
+	// Two-pass: the typed decode gives the value under omitempty semantics;
+	// a generic-map pass distinguishes "key absent" (pre-feature
+	// continuation) from "key present" so the omission contract is testable
+	// at the CLI tier, matching the JSON path's absent-not-empty design pin.
+	var typed struct {
+		RequestID *string `json:"request_id,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &typed); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("query --json raw parse: %v (%q)", err, stdout)
+	}
+	if _, keyPresent := raw["request_id"]; !keyPresent {
+		return "", false
+	}
+	if typed.RequestID == nil {
+		// Key present but null — a wire-shape bug (the design pin is
+		// absent-not-null). Fail loudly rather than report a phantom value.
+		t.Fatalf("query --json: request_id key present but null (%q)", stdout)
+	}
+	return *typed.RequestID, true
 }
 
 // queryPageResultsRaw returns the raw JSON bytes of the results array
@@ -79,6 +117,13 @@ func isolate(t *testing.T) {
 	t.Setenv(config.StateDirEnvVar, "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("HOME", t.TempDir())
+	// Pin the SR-3 query-log switch to its unset-equivalent so a value in
+	// the developer's shell can't flip existing CLI tests (empty==unset
+	// ruling — config.ResolveQueryLogging treats "" as the enabled
+	// default). t.Setenv can only SET, not unset, so "" is the strongest
+	// hermetic pin available. Tests exercising the switch override this
+	// with a later t.Setenv (later Setenv wins).
+	t.Setenv(config.QueryLogEnvVar, "")
 	// Prime the fake tier — see the file-header rationale.
 	path, err := testkit.EnsureFakeConceptTablePath()
 	if err != nil {

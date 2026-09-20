@@ -35,6 +35,7 @@ package acceptance
 // reuse it.
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -244,6 +245,182 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 	// A third cursor-fed call on the terminal cursor is not defined;
 	// the client should walk to has_more=false and stop, which is
 	// exactly what this test does.
+}
+
+// intentRequiredSubstr is the SR-5.2 fresh-query intent-required refusal
+// substring the handler emits BEFORE QueryFunc when a cursorless
+// recall_query arrives with an absent, empty, or whitespace-only intent.
+// Pinned as a substring (not full-string equality) so a future suffix
+// tweak to the guidance does not break these tests while the contract —
+// the message NAMES intent and says it is required on fresh queries —
+// stays asserted.
+const intentRequiredSubstr = "intent is required on fresh queries"
+
+// cursorExclusiveSubstr is the SR-5.4 cursor-exclusivity refusal prefix;
+// the offender list follows. intentOffenderToken is the token intent
+// contributes to that list when supplied alongside a cursor.
+const (
+	cursorExclusiveSubstr = "cursor is exclusive with fresh-query parameters"
+	intentOffenderToken   = "intent"
+)
+
+// TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery pins the
+// SR-5.2 breaking change on the MCP surface: a FRESH (cursorless)
+// recall_query whose intent is absent, empty, or whitespace-only is
+// refused with IsError=true and a message naming intent — and the refusal
+// happens BEFORE QueryFunc, so no query runs and no query_log row is
+// written. The three cases use callRecallQueryRaw so the harness does NOT
+// substitute the default intent on their behalf (the opt-out seam); each
+// asserts no query_log row was persisted for the (never minted) request.
+//
+// "No QueryFunc invoked" is proven structurally: the refusal is emitted
+// by the handler ahead of the query closure (a fresh row is written only
+// inside QueryFunc), so a surviving-and-empty query_log after the refusal
+// is the witness that the closure never ran. The subprocess must also
+// stay live — a following defaulted call still succeeds.
+func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) {
+	mt := startMCPServe(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			// intent key entirely absent from the fresh args.
+			name: "absent",
+			args: map[string]any{"mode": "browse", "source": testkit.SourceSlackfake, "scope": testkit.ChannelSecTriageRing},
+		},
+		{
+			// intent present but empty string.
+			name: "empty",
+			args: map[string]any{"mode": "browse", "source": testkit.SourceSlackfake, "scope": testkit.ChannelSecTriageRing, "intent": ""},
+		},
+		{
+			// intent present but only whitespace (trimmed-empty).
+			name: "whitespace",
+			args: map[string]any{"mode": "browse", "source": testkit.SourceSlackfake, "scope": testkit.ChannelSecTriageRing, "intent": "   \t  "},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			res := callRecallQueryRaw(t, mt, tc.args)
+			if !res.IsError {
+				t.Fatalf("fresh recall_query with %s intent: IsError=false; want a refusal (payload=%s)",
+					tc.name, textOf(res))
+			}
+			body := textOf(res)
+			if !strings.Contains(body, intentRequiredSubstr) {
+				t.Errorf("refusal text = %q; want it to name intent via %q", body, intentRequiredSubstr)
+			}
+		})
+	}
+
+	// No QueryFunc ran on any of the three refusals: the shared query_log
+	// carries no row. Reading the whole table (this is a fresh state dir
+	// dedicated to this test) and finding it empty proves the refusals
+	// fired ahead of the query closure — the closure is the sole writer of
+	// a fresh row (SR-3.1).
+	rows, err := testkit.ReadQueryLogStateDir(ctx, mt.StateDir)
+	if err != nil {
+		t.Fatalf("ReadQueryLogStateDir: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Errorf("query_log has %d row(s) after intent-required refusals; want 0 "+
+			"(refusal must precede QueryFunc, the sole fresh-row writer)", len(rows))
+	}
+
+	// Proof of life: a defaulted fresh call (intent supplied by the
+	// harness seam) still succeeds after the three refusals.
+	survivor := decodePage(t, callRecallQuery(t, mt, map[string]any{
+		"mode":   "browse",
+		"source": testkit.SourceSlackfake,
+		"scope":  testkit.ChannelSecTriageRing,
+	}))
+	if len(survivor.Results) == 0 {
+		t.Fatalf("survivor browse returned 0 results; session appears wedged after refusals")
+	}
+}
+
+// TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender pins
+// that supplying intent alongside a cursor joins the SR-5.4
+// cursor-exclusivity offender list (intent is a fresh-query parameter,
+// forbidden on a continuation). The refusal is the exclusivity shape and
+// the offender list names intent. Uses callRecallQueryRaw so the harness
+// does not strip/insert intent — the test controls both cursor and
+// intent explicitly.
+func TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender(t *testing.T) {
+	mt := startMCPServe(t)
+
+	res := callRecallQueryRaw(t, mt, map[string]any{
+		"cursor": "not-a-real-cursor",
+		"intent": "why is this here",
+	})
+	if !res.IsError {
+		t.Fatalf("intent+cursor: IsError=false; want the cursor-exclusivity refusal (payload=%s)", textOf(res))
+	}
+	body := textOf(res)
+	if !strings.Contains(body, cursorExclusiveSubstr) {
+		t.Errorf("refusal text = %q; want the cursor-exclusivity shape %q", body, cursorExclusiveSubstr)
+	}
+	if !strings.Contains(body, intentOffenderToken) {
+		t.Errorf("refusal text = %q; want intent named in the offender list", body)
+	}
+}
+
+// TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed pins the SR-5.2
+// happy path on the MCP surface: a fresh recall_query carrying an
+// explicit, whitespace-PADDED intent succeeds, and the EXACT trimmed
+// intent lands in query_log.intent — located by the request_id the page
+// echoed and read back through the typed testkit reader against the
+// harness state dir. Whitespace padding proves the core trims before
+// persisting (SR-5.1).
+//
+// The intent string is authored inline (not a corpus/testkit literal) —
+// it is a fresh diagnostic question, disjoint from the corpus, so it is
+// not subject to the SR-10.1 corpus-literal deny-set and (unlike
+// testkit.DefaultMCPIntent) is not a testkit-authored constant. Choosing
+// a value distinct from DefaultMCPIntent also proves the caller's
+// explicit intent wins over the harness default.
+func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
+	mt := startMCPServe(t)
+	ctx := context.Background()
+
+	const (
+		intentTrimmed = "which service owns the triage ring rotation"
+		intentPadded  = "  \t" + intentTrimmed + "  \n"
+	)
+
+	res := callRecallQueryRaw(t, mt, map[string]any{
+		"mode":   "browse",
+		"source": testkit.SourceSlackfake,
+		"scope":  testkit.ChannelSecTriageRing,
+		"intent": intentPadded,
+	})
+	page := decodePage(t, res)
+	if page.RequestID == nil {
+		t.Fatalf("fresh query response carries no request_id; a fresh query mints one (SR-2.1)")
+	}
+	requestID := *page.RequestID
+
+	row, found, err := testkit.ReadQueryLogByRequestIDStateDir(ctx, mt.StateDir, requestID)
+	if err != nil {
+		t.Fatalf("ReadQueryLogByRequestIDStateDir: %v", err)
+	}
+	if !found {
+		t.Fatalf("no query_log row carries the echoed request_id %q", requestID)
+	}
+	if !row.Intent.Valid {
+		t.Fatalf("row intent = NULL; want the trimmed intent %q persisted (SR-5.1)", intentTrimmed)
+	}
+	if row.Intent.String != intentTrimmed {
+		t.Errorf("row intent = %q; want padded intent stored TRIMMED as %q", row.Intent.String, intentTrimmed)
+	}
+	// Sanity: the persisted value carries no leading/trailing whitespace.
+	if strings.TrimSpace(row.Intent.String) != row.Intent.String {
+		t.Errorf("row intent = %q retains surrounding whitespace; want trimmed", row.Intent.String)
+	}
 }
 
 // scopeItemIDs enumerates the internal item IDs of every corpus item

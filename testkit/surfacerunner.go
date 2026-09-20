@@ -49,6 +49,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -58,6 +59,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/rest"
@@ -91,7 +93,7 @@ const (
 //
 //   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--after/
 //     --before/--filter/--k/--max-total/--cursor/--half-life-days/
-//     --mode/--json).
+//     --mode/--intent/--json).
 //   - REST: internal/rest.queryRequest JSON body.
 //   - MCP:  internal/mcp.queryArgs JSON body.
 //
@@ -123,6 +125,18 @@ type SurfaceRequest struct {
 	// K is the requested page size. Nil means "flag omitted" (core
 	// default applies); a non-nil zero is a surface validation error.
 	K *int
+
+	// Intent is the SR-5.2/SR-5.3 fresh-query diagnostic string (the
+	// underlying natural-language question, recorded only in
+	// query_log.intent). Explicit-absent discipline matches K: an empty
+	// Intent means "caller did not supply one". CLI/REST pass an empty
+	// Intent through as absent (both surfaces treat it as optional). The
+	// MCP surface REQUIRES a non-empty intent on a fresh (cursorless)
+	// recall_query and rejects intent alongside a cursor, so RunMCP
+	// substitutes DefaultMCPIntent on a fresh request that lacks an
+	// explicit one — see RunMCP. An explicit Intent always wins on every
+	// surface; a continuation request (Cursor set) never carries intent.
+	Intent string
 
 	// MaxTotal is the SR-5.4 cumulative delivery cap. Zero means
 	// omit; non-zero flows through to every surface identically.
@@ -308,11 +322,12 @@ func PickFreePort() (int, error) {
 // returned to the caller.
 //
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
-// RECALL_LLM_ENDPOINT, and RECALL_FAKE_CONCEPT_TABLE are stripped from
-// the parent env before opts.Env is appended. This prevents a stray
-// value on the developer's shell from steering the subprocess into an
-// unreachable backend; a suite that WANTS a specific embedder tier
-// passes the env vars via opts.Env.
+// RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
+// (config.QueryLogEnvVar) are stripped from the parent env before
+// opts.Env is appended. This prevents a stray value on the developer's
+// shell from steering the subprocess into an unreachable backend or the
+// wrong query-log posture; a suite that WANTS a specific embedder tier
+// or query-log posture passes the env vars via opts.Env.
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	if opts.StateDir == "" {
@@ -497,6 +512,9 @@ func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
 	if req.HalfLifeDays != nil {
 		args = append(args, "--half-life-days", strconvFloat(*req.HalfLifeDays))
 	}
+	if req.Intent != "" {
+		args = append(args, "--intent", req.Intent)
+	}
 	if req.K != nil {
 		args = append(args, "--k", fmt.Sprintf("%d", *req.K))
 	}
@@ -601,6 +619,9 @@ func restBody(req SurfaceRequest) map[string]any {
 	if req.HalfLifeDays != nil {
 		out["half_life_days"] = *req.HalfLifeDays
 	}
+	if req.Intent != "" {
+		out["intent"] = req.Intent
+	}
 	if req.K != nil {
 		out["k"] = *req.K
 	}
@@ -619,6 +640,17 @@ func restBody(req SurfaceRequest) map[string]any {
 // only within a session and the runner has no reason to share one
 // across surfaces. Session teardown is deferred so a caller that
 // fails midway does not leak the session.
+//
+// Default-intent seam: the MCP recall_query handler REQUIRES a non-empty
+// intent on a fresh (cursorless) call and rejects intent alongside a
+// cursor (SR-5.2 breaking change; see internal/mcp/server.go handleQuery).
+// So RunMCP substitutes DefaultMCPIntent on a fresh request (empty Cursor)
+// that carries no explicit Intent, keeping the acceptance suite green
+// across the breaking change WITHOUT any test typing an intent literal.
+// An explicit Intent always wins; a continuation request (Cursor set)
+// never receives the default — mcpArgs already drops every fresh-query
+// field, including intent, when Cursor is present. RunCLI/RunREST do NOT
+// default, mirroring the CLI/REST surfaces where intent stays optional.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
@@ -629,6 +661,12 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	}
 	defer func() { _ = session.Close() }()
 
+	// Apply the fresh-query default intent before building mcpArgs. Fresh
+	// = empty Cursor; a cursorless request lacking an explicit Intent gets
+	// DefaultMCPIntent so the handler's required-on-fresh gate passes.
+	if req.Cursor == "" && req.Intent == "" {
+		req.Intent = DefaultMCPIntent
+	}
 	args := mcpArgs(req)
 	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
 	defer cancel()
@@ -696,6 +734,9 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 	if req.HalfLifeDays != nil {
 		out["half_life_days"] = *req.HalfLifeDays
 	}
+	if req.Intent != "" {
+		out["intent"] = req.Intent
+	}
 	if req.K != nil {
 		out["k"] = *req.K
 	}
@@ -743,6 +784,27 @@ func mcpTextOf(res *sdk.CallToolResult) string {
 	return out.String()
 }
 
+// requestIDPattern matches a canonical lowercase RFC 4122 version-4
+// UUID in 8-4-4-4-12 form: the version nibble is fixed to 4 and the
+// variant nibble to one of 8/9/a/b, exactly the shape core.newRequestID
+// mints (see internal/core/requestid.go). Anchored so a longer string
+// that merely CONTAINS a UUID is rejected. Compiled once at package
+// init — the acceptance suite calls WellFormedRequestID per page per
+// surface and a recompile-per-call would show up in the hot path.
+var requestIDPattern = regexp.MustCompile(
+	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// WellFormedRequestID reports whether s is a canonical lowercase v4
+// UUID as minted by core.newRequestID (SR-2.1). It is the single shared
+// well-formedness predicate for the acceptance suite: acceptance files
+// assert request-id shape through this helper rather than hand-rolling
+// the regex per file (mcp_stdio_test.go carried its own copy before this
+// export). Uppercase hex, a wrong version/variant nibble, surrounding
+// whitespace, or a substring match all return false.
+func WellFormedRequestID(s string) bool {
+	return requestIDPattern.MatchString(s)
+}
+
 // CheckEquivalence returns nil when every page in pages agrees on:
 //
 //   - result count and per-envelope constituent item IDs, in order
@@ -754,17 +816,33 @@ func mcpTextOf(res *sdk.CallToolResult) string {
 //     than the SR-10.2 requirement and would flake on codec micro-
 //     changes)
 //
-// The returned error is a multi-line diagnostic naming the diverging
-// surface and rank. Callers use it directly in t.Errorf or wrap it.
+// Additionally, EVERY page (baseline included) must carry a request_id
+// that is present and a well-formed canonical lowercase v4 UUID
+// (WellFormedRequestID). This is a per-page shape assertion, NOT a
+// cross-surface comparison: request_id values are deliberately never
+// compared across surfaces because each surface run in the equivalence
+// suite is a distinct fresh query and so legitimately mints a DISTINCT
+// id (SR-2.1, SR-7.2). Comparing ids would flake on that by-design
+// distinctness; omitting the shape check would silently pass a surface
+// that dropped the field. Cross-surface DISTINCTNESS is asserted only in
+// the equivalence acceptance test, never here. The assertion is
+// unconditional and holds at every call site, including continuation
+// call sites — a continuation page carries its own chain's id, which is
+// still a valid fresh-query id. Because the check requires a present,
+// well-formed id, a pre-feature-cursor page (which carries NO request_id
+// by design) must NEVER be routed through CheckEquivalence; the cursor
+// acceptance test asserts key absence directly per surface instead.
 //
-// One-entry maps pass trivially. Zero-entry maps return an error
-// (there is nothing to compare — a caller bug).
+// The returned error is a multi-line diagnostic naming the diverging
+// (or malformed-id) surface and rank. Callers use it directly in
+// t.Errorf or wrap it.
+//
+// One-entry maps do NOT pass trivially: the single page is still
+// shape-checked for a present, well-formed request_id. Zero-entry maps
+// return an error (there is nothing to compare — a caller bug).
 func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 	if len(pages) == 0 {
 		return errors.New("testkit.CheckEquivalence: no pages supplied")
-	}
-	if len(pages) == 1 {
-		return nil
 	}
 	// Pick a stable baseline surface for the diff messages. Sorted
 	// name order so the diagnostic is deterministic across runs.
@@ -773,13 +851,34 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 		names = append(names, name)
 	}
 	sortStrings(names)
+
+	var lines []string
+	// Per-page request_id shape check, EVERY surface including the
+	// baseline. Present + well-formed lowercase v4 UUID; values are
+	// never compared (see the function comment). A missing or malformed
+	// id names the offending surface in the same multi-line diagnostic.
+	for _, name := range names {
+		p := pages[name]
+		if p == nil {
+			continue // nil pages are reported by the comparison loop below
+		}
+		if p.RequestID == nil {
+			lines = append(lines, fmt.Sprintf(
+				"surface %q: request_id absent (SR-2.1 mints one on every fresh query)", name))
+			continue
+		}
+		if !WellFormedRequestID(*p.RequestID) {
+			lines = append(lines, fmt.Sprintf(
+				"surface %q: request_id %q is not a canonical lowercase v4 UUID", name, *p.RequestID))
+		}
+	}
+
 	baseName := names[0]
 	base := pages[baseName]
 	if base == nil {
 		return fmt.Errorf("testkit.CheckEquivalence: surface %q returned nil page", baseName)
 	}
 
-	var lines []string
 	for _, name := range names[1:] {
 		other := pages[name]
 		if other == nil {
@@ -877,7 +976,9 @@ func sortStrings(s []string) {
 //
 //   - Strip: a stray RECALL_EMBEDDER / RECALL_TEI_ENDPOINT /
 //     RECALL_LLM_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE on the developer's
-//     shell can't steer the subprocess into an unreachable backend.
+//     shell can't steer the subprocess into an unreachable backend, and a
+//     stray RECALL_QUERY_LOG (config.QueryLogEnvVar) can't flip the SR-3
+//     capture posture or hard-fail serve startup on an invalid value.
 //   - Prime: E14 t2.o7w.kh.33's SR-8 status wiring introduced a
 //     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
 //     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
@@ -906,6 +1007,14 @@ func sanitisedServeEnv() []string {
 		"RECALL_TEI_ENDPOINT":       {},
 		"RECALL_LLM_ENDPOINT":       {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
+		// A stray RECALL_QUERY_LOG on the developer's shell would leak into
+		// every harness subprocess (serve + every RunCLI leg), silently
+		// steering the SR-3 capture posture out from under a test — and
+		// hard-failing serve startup entirely on an invalid value. Strip it
+		// here so the child env is neutral; a suite that WANTS a specific
+		// posture passes config.QueryLogEnvVar=... via ServeOptions.Env
+		// (last-wins over this sanitised base).
+		config.QueryLogEnvVar: {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+2)

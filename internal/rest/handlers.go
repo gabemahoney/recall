@@ -116,6 +116,9 @@ func newQueryHandler(fn QueryFunc) http.Handler {
 			if req.HalfLifeDays != nil {
 				offenders = append(offenders, "half_life_days")
 			}
+			if req.Intent != "" {
+				offenders = append(offenders, "intent")
+			}
 			if len(offenders) > 0 {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
 					"query: cursor is exclusive with fresh-query parameters; remove: %s",
@@ -210,8 +213,22 @@ func newQueryHandler(fn QueryFunc) http.Handler {
 			MaxTotal:     maxTotal,
 			Cursor:       req.Cursor,
 			HalfLifeDays: halfLifeDays,
+			// Forwarded raw — trim and empty⇒NULL are the core's job.
+			Intent: req.Intent,
 		})
 		if qerr != nil {
+			// SR-8 query-refusal (SR-2.3): 503 with the byte-identical
+			// reason plus a request_id SIBLING key next to "error" in the
+			// same JSON object — the id is never embedded in the reason.
+			// Empty id (refused continuation of a pre-feature cursor) →
+			// sibling key omitted, body byte-identical to today. Detected
+			// here so the typed error (carrying the id) is still in hand;
+			// classifyQueryError handles only the non-refusal errors.
+			var refusal *core.QueryRefusalError
+			if errors.As(qerr, &refusal) {
+				writeJSONRefusal(w, http.StatusServiceUnavailable, refusal.Reason, refusal.RequestID)
+				return
+			}
 			status, msg := classifyQueryError(qerr)
 			writeJSONError(w, status, msg)
 			return
@@ -371,19 +388,11 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 // UnknownModeError) surface as 400 with a prefix naming the offending
 // field; anything else is a 500.
 func classifyQueryError(err error) (int, string) {
-	// SR-8 query-refusal gate: the availability aggregator closed the
-	// query path. Per D2/ticket jc, REST answers 503 Service Unavailable
-	// with the operator-facing reason string as the message payload —
-	// the reason CONSTANT (availability.ReasonXxx, or a
-	// FormatUpgradeReason string) is what's byte-identical across CLI,
-	// REST, and MCP. Wrap differs per surface (REST emits it inside the
-	// JSON envelope {"error":"<reason>"}, MCP returns bare text, CLI
-	// writes it to stderr); the identity property is on the constant,
-	// not the whole payload. No "query:" prefix here.
-	var refusal *core.QueryRefusalError
-	if errors.As(err, &refusal) {
-		return http.StatusServiceUnavailable, refusal.Reason
-	}
+	// SR-8 query-refusal (QueryRefusalError) is handled at the handler
+	// call site in newQueryHandler, not here: the refusal carries a
+	// request id emitted as a sibling key alongside the byte-identical
+	// reason, so the write site needs the typed error in hand. This
+	// function classifies only the remaining non-refusal query errors.
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return http.StatusBadRequest, "query: cursor: " + cerr.Error()

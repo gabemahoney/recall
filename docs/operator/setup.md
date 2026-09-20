@@ -416,3 +416,83 @@ Observed runtimes:
 
 `make release-validate` exiting 0 is the authoritative gate: every
 release-tagged test passed and the deployment is valid to ship.
+
+---
+
+## 11. Query log (`RECALL_QUERY_LOG`)
+
+`recall` records every executed query — and every fresh-query refusal — to the
+state-directory database (`recall.db`, §1). The log lets feedback and eval
+tooling attribute a result back to the request that produced it, and lets an
+operator audit what was searched.
+
+Two tables hold the log:
+
+- `query_log` — one row per executed query or fresh refusal: `request_id`,
+  `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`), the query `text`,
+  the `intent` (the caller's natural-language question; SQL NULL when absent),
+  `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
+  `latency_ms`, `result_count`, and `has_more`.
+- `query_results` — one row per delivered result envelope, keyed to its
+  `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
+  smallest constituent item ID), and the final delivered `score`.
+
+**Privacy implication.** The raw query and intent text is persisted in the state
+directory in cleartext, and `query_results` rows outlive the items they reference
+(deleting or forgetting an item does not purge log rows). On a shared box, a
+privacy-sensitive corpus, or an ephemeral debugging run, treat the state
+directory as containing a durable record of every search.
+
+### The switch
+
+| `RECALL_QUERY_LOG` value | Effect |
+|--------------------------|--------|
+| unset, empty, or `on` | Capture enabled (**default**). |
+| `off` | Capture disabled: zero rows are written. |
+
+The value is trimmed and case-folded, so `ON`, ` off `, and `On` are all
+accepted. There is no CLI flag; the environment variable is the only knob.
+
+With `off`, the query still runs and returns a byte-identical response — the
+page-level `request_id` is still minted — only the durable log rows are
+withheld.
+
+Any other value is a hard configuration error naming the variable and both
+accepted values:
+
+```
+RECALL_QUERY_LOG="maybe": unknown value (want "on" or "off")
+```
+
+`recall serve` fails this at startup and exits non-zero; a one-shot
+`recall query` fails it at invocation. In neither case does the query path
+proceed with a misconfigured audit knob.
+
+A log-write failure never affects a query response: the served page and error
+are returned unchanged, and at most one diagnostic line is written to the
+`recall serve` log (or the `recall query` stderr) per failed write.
+
+### Inspecting the log
+
+`sqlite3` against `recall.db` is the supported access path. Stop `recall serve`
+first if you need a consistent read of a WAL database (§1). Example — the 10
+most recent queries with their delivered result counts:
+
+```
+sqlite3 "$RECALL_STATE_DIR/recall.db" \
+  "SELECT datetime(timestamp,'unixepoch') AS ts, surface, mode, text, result_count
+     FROM query_log
+     ORDER BY id DESC
+     LIMIT 10;"
+```
+
+To see the per-result ranks and scores for one request:
+
+```
+sqlite3 "$RECALL_STATE_DIR/recall.db" \
+  "SELECT r.rank, r.item_id, r.score
+     FROM query_results r
+     JOIN query_log q ON q.id = r.query_log_id
+    WHERE q.request_id = '<uuid>'
+    ORDER BY r.rank;"
+```

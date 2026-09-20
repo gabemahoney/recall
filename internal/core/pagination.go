@@ -90,6 +90,18 @@ type PageRequest struct {
 	// so resumed pages decay against the same half-life the fresh
 	// query captured.
 	HalfLifeDays float64
+
+	// Intent is the SR-5.1 fresh-query diagnostic parameter: the
+	// natural-language question behind the query, recorded ONLY in
+	// query_log.intent. It is whitespace-trimmed at the core (empty
+	// after trim ⇒ SQL NULL) and has NO effect on validation, ranking,
+	// dispatch, or the served response. It is deliberately NOT carried
+	// in the cursor (not a field of NormalizedQuery/CursorPayload), so
+	// the cursor v1 wire shape is unchanged: continuations update the
+	// originating row where the fresh query's intent already lives.
+	// Only the two FRESH-row writes (the executed-query row and the
+	// SR-3.2 refused fresh-query row) consume it.
+	Intent string
 }
 
 // KeysetPosition is the deterministic resume anchor. SortKey is the
@@ -131,11 +143,17 @@ type KeysetPosition struct {
 //   - Delivered: running count of envelopes delivered across all
 //     previous pages of THIS cursor chain. Used to compute the
 //     remaining max_total quota.
+//   - RequestID: the SR-2.1 request-id minted when the chain's fresh
+//     query ran (SR-2.2). Round-tripped verbatim so every continuation
+//     echoes the originating id. omitempty tagged: this is an ADDITIVE
+//     v1 extension (cursor.go's version-byte rule) — pre-feature cursors
+//     omit it and decode to the empty string with no version bump.
 type CursorPayload struct {
 	Query         NormalizedQuery
 	ReferenceTime time.Time
 	Position      KeysetPosition
 	Delivered     int
+	RequestID     string `json:",omitempty"`
 }
 
 // NormalizedQuery is the frozen shape of the fresh-query parameters
@@ -179,9 +197,18 @@ type NormalizedQuery struct {
 // have no recency-truncation to signal — ranking already runs over the
 // entire filtered population). nil == "not a browse response". A browse
 // response over an empty population carries a non-nil *0.
+//
+// RequestID is the SR-2.1 request-id echoed on every page of a chain
+// (SR-2.2), the SINGLE serialization source for all three surfaces. It
+// is a POINTER with omitempty following the SAME absent-not-empty pin
+// as NextCursor/TotalMatching: nil (key ENTIRELY ABSENT in JSON) when
+// the chain has no id — the pre-feature-cursor continuation case —
+// non-nil holding the id otherwise. The final page still carries it;
+// absence signals "no id", never "final page".
 type Page struct {
 	Results       []coretype.Envelope `json:"results"`
 	HasMore       bool                `json:"has_more"`
 	NextCursor    *string             `json:"cursor,omitempty"`
 	TotalMatching *int64              `json:"total_matching,omitempty"`
+	RequestID     *string             `json:"request_id,omitempty"`
 }

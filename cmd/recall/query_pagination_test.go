@@ -29,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -423,6 +424,124 @@ func TestQueryPagination_GoldenPathTwoPageWalk_P(t *testing.T) {
 		if _, want := wantIDs[id]; !want {
 			t.Errorf("union unexpected page 2 item id=%d (outside target scope)", id)
 		}
+	}
+}
+
+// TestQueryPagination_ContinuationEchoesPage1RequestID_P pins SR-2.2 at
+// the CLI JSON tier: a continuation via the CURRENT cursor echoes the
+// exact request_id minted on page 1 (the chain id rides the cursor
+// verbatim). Both ids route through the centralized queryPageRequestID
+// accessor — no ad-hoc struct — and page 1's must be a well-formed v4
+// UUID so a "continuation mints a fresh id" regression trips here.
+func TestQueryPagination_ContinuationEchoesPage1RequestID_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// Page 1: a multi-page fresh query (the sec-triage channel has 7 items, k=4).
+	code1, out1, err1 := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--source", string(testkit.SourceSlackfake),
+		"--scope", testkit.ChannelSecTriageRing,
+		"--k", "4",
+		"--json",
+	)
+	if code1 != 0 {
+		t.Fatalf("page 1: exit %d. stderr=%q", code1, err1)
+	}
+	page1ID, present := queryPageRequestID(t, out1)
+	if !present {
+		t.Fatalf("page 1 must carry request_id; got %q", out1)
+	}
+	if !testkit.WellFormedRequestID(page1ID) {
+		t.Fatalf("page 1 request_id %q is not a canonical lowercase v4 UUID", page1ID)
+	}
+	var page1 struct {
+		Cursor *string `json:"cursor,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(out1), &page1); err != nil {
+		t.Fatalf("page 1 parse: %v (%q)", err, out1)
+	}
+	if page1.Cursor == nil {
+		t.Fatalf("page 1 must issue a resume cursor (7 items > k=4)")
+	}
+
+	// Page 2: resume via the current cursor.
+	code2, out2, err2 := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--cursor", *page1.Cursor,
+		"--json",
+	)
+	if code2 != 0 {
+		t.Fatalf("page 2: exit %d. stderr=%q", code2, err2)
+	}
+	page2ID, present2 := queryPageRequestID(t, out2)
+	if !present2 {
+		t.Fatalf("continuation must echo the chain's request_id; got %q", out2)
+	}
+	if page2ID != page1ID {
+		t.Fatalf("continuation request_id = %q, want page 1's %q (chain id must ride the cursor)", page2ID, page1ID)
+	}
+}
+
+// TestQueryPagination_PreFeatureCursorOmitsRequestID_P pins the SR-2.2
+// backward-compat contract at the CLI tier: continuing a PRE-FEATURE-shaped
+// cursor (a chain minted before request_id existed) yields a page whose
+// --json OMITS the request_id key entirely and whose human table prints NO
+// request_id footer. The pre-feature cursor is constructed via the
+// internal/core codec per existing package convention (see
+// TestQueryPage_PreFeatureCursor_ServesWithoutRequestID): mint a real
+// page-1 cursor through the CLI, decode it, blank RequestID (json:",omitempty"
+// makes the re-encoded token byte-shaped like a pre-feature token), re-encode.
+func TestQueryPagination_PreFeatureCursorOmitsRequestID_P(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+
+	// Mint a genuine page-1 continuation cursor (real keyset anchor).
+	freshCursor := mintCursorP(t, h.StateDir)
+	payload, err := core.DecodeCursor(freshCursor)
+	if err != nil {
+		t.Fatalf("decode fresh cursor: %v", err)
+	}
+	if payload.RequestID == "" {
+		t.Fatalf("precondition: fresh page-1 cursor unexpectedly has no RequestID")
+	}
+	payload.RequestID = "" // strip → pre-feature shape (omitempty elides the key)
+	preFeature, err := core.EncodeCursor(payload)
+	if err != nil {
+		t.Fatalf("re-encode pre-feature cursor: %v", err)
+	}
+
+	// --json continuation: the request_id key must be ABSENT entirely.
+	codeJ, outJ, errJ := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--cursor", preFeature,
+		"--json",
+	)
+	if codeJ != 0 {
+		t.Fatalf("pre-feature --json continuation: exit %d. stderr=%q", codeJ, errJ)
+	}
+	if _, present := queryPageRequestID(t, outJ); present {
+		t.Fatalf("pre-feature continuation --json must OMIT request_id key entirely; got %q", outJ)
+	}
+	// Raw-byte guard against a whitespace/casing false-negative.
+	if strings.Contains(outJ, "request_id") {
+		t.Fatalf("pre-feature continuation --json must not contain request_id anywhere: %q", outJ)
+	}
+
+	// Table continuation: NO request_id footer line.
+	codeT, outT, errT := runP(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--cursor", preFeature,
+	)
+	if codeT != 0 {
+		t.Fatalf("pre-feature table continuation: exit %d. stderr=%q", codeT, errT)
+	}
+	if strings.Contains(outT, "--- request_id:") {
+		t.Fatalf("pre-feature continuation table must print NO request_id footer; output:\n%s", outT)
 	}
 }
 

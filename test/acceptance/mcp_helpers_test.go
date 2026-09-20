@@ -180,11 +180,54 @@ func dialMCPHTTP(t *testing.T, baseURL string) (*sdk.ClientSession, error) {
 	return testkit.DialMCPHTTP(ctx, baseURL)
 }
 
+// withDefaultMCPIntent returns args with the SR-5.2 fresh-query intent
+// filled in from testkit.DefaultMCPIntent when — and only when — the map
+// carries NEITHER an explicit intent NOR a cursor. The MCP recall_query
+// handler REQUIRES a non-empty intent on every fresh (cursorless) call
+// and REJECTS intent alongside a cursor, so this seam supplies one for
+// the many raw-args acceptance callers that issue a fresh query without
+// caring about the intent value, while leaving continuation calls (which
+// carry a cursor) untouched. It never overwrites a caller-supplied
+// intent, so the round-trip and rejection tests that set intent
+// explicitly (including empty-string) keep full control. The default is
+// the exported constant, so no test file types an intent literal
+// (SR-10.1). Returns a fresh map so the caller's argument literal is not
+// mutated in place.
+func withDefaultMCPIntent(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		out[k] = v
+	}
+	_, hasIntent := out["intent"]
+	_, hasCursor := out["cursor"]
+	if !hasIntent && !hasCursor {
+		out["intent"] = testkit.DefaultMCPIntent
+	}
+	return out
+}
+
 // callRecallQuery invokes the recall_query tool with the given
 // argument map and returns the raw CallToolResult. Callers that
 // expect success typically pass it through decodePage; error-flow
 // callers assert on Result.IsError + Content directly.
+//
+// A fresh (cursorless) call that carries no explicit intent has
+// testkit.DefaultMCPIntent substituted via withDefaultMCPIntent, since
+// the handler requires intent on every fresh query (SR-5.2). Tests that
+// need to drive the intent-required rejection path — a truly-absent,
+// empty, or whitespace-only intent on a fresh query — call
+// callRecallQueryRaw instead, which bypasses the substitution.
 func callRecallQuery(t *testing.T, mt *mcpTest, args map[string]any) *sdk.CallToolResult {
+	t.Helper()
+	return callRecallQueryRaw(t, mt, withDefaultMCPIntent(args))
+}
+
+// callRecallQueryRaw is callRecallQuery WITHOUT the default-intent
+// substitution: it sends exactly the args map given. The SR-5.2
+// intent-rejection cases (absent/empty/whitespace intent on a fresh
+// query) must reach the handler with no intent supplied on their behalf,
+// so they use this opt-out directly.
+func callRecallQueryRaw(t *testing.T, mt *mcpTest, args map[string]any) *sdk.CallToolResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

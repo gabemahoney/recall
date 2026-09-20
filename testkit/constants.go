@@ -718,3 +718,30 @@ const (
 // AllSurfaceLabels enumerates every valid issuing/resuming surface
 // label. Loader validation uses it.
 var AllSurfaceLabels = []string{SurfaceCLI, SurfaceREST, SurfaceMCP}
+
+// DefaultMCPIntent is the fresh-query intent RunMCP substitutes when an
+// acceptance SurfaceRequest reaches the MCP surface without an explicit
+// Intent (SR-5.2). The MCP recall_query handler requires a non-empty
+// intent on every fresh (cursorless) call — a deliberate breaking change
+// for existing clients — so this constant is the single place the runner
+// supplies one on the suite's behalf. It exists ONLY so the cross-surface
+// acceptance suite stays green across that breaking change without any
+// test file typing an intent literal: CLI/REST leave intent absent (both
+// surfaces keep it optional), and RunMCP fills THIS value in for the MCP
+// leg. The string is deliberately a generic, corpus-disjoint sentinel so
+// it never collides with a query_log.intent assertion or an SR-10.1
+// deny-set fragment. Registered in the lint deny-set (see
+// AllSurfaceIntentLiterals) so a test file that hand-types it fails the
+// same "use a constant" lint as a corpus literal.
+const DefaultMCPIntent = "acceptance harness default intent"
+
+// AllSurfaceIntentLiterals enumerates the testkit-authored intent
+// literals a test file might type verbatim. The SR-10.1 lint deny-set
+// includes this set so a test file outside testkit that hand-typed the
+// default intent fails the lint with the same "use a constant" guidance
+// as a corpus literal. Kept as a slice (mirroring
+// AllAnnotationTagLiterals) so a future second intent literal joins here
+// rather than in the lint's builder.
+var AllSurfaceIntentLiterals = []string{
+	DefaultMCPIntent,
+}

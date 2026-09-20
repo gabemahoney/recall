@@ -100,6 +100,13 @@ type queryRequest struct {
 	// carried per SR-7.2. When non-empty, it is exclusive with every
 	// fresh-query parameter above.
 	Cursor string `json:"cursor,omitempty"`
+	// Intent is the SR-5.4 fresh-query diagnostic parameter (optional;
+	// empty behaves as absent; diagnostic-log-only). It is forwarded
+	// raw to core.PageRequest.Intent — trim and empty⇒NULL are the
+	// core's job — and recorded ONLY in query_log.intent, with no
+	// ranking effect. A non-empty value is exclusive with cursor like
+	// every other fresh-query parameter.
+	Intent string `json:"intent,omitempty"`
 }
 
 // annotateEntryReq is one entry of the annotate request's entries[]

@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -183,12 +185,24 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 		// needs no embedder — the fake-tier default is healthy here, but
 		// lexical avoids any KNN dependency so the parity is on the FTS
 		// path alone. TokenSolo lands in exactly one corpus item.
-		args := map[string]any{
+		args := withDefaultMCPIntent(map[string]any{
 			"mode": string(coretype.RetrievalModeLexical),
 			"text": testkit.TokenSolo,
-		}
+		})
 		httpPage := decodePage(t, callTool(t, http, toolQuery, args))
 		bridgePage := decodePage(t, callTool(t, bridge, toolQuery, args))
+		// SR-2.1: each fresh query mints its own unique v4 request-id, so
+		// the HTTP and bridge calls (two independent fresh queries against
+		// one resident) legitimately carry DISTINCT request_ids. Everything
+		// else on the page must still be byte-identical. First strengthen
+		// the parity check by asserting BOTH transports surface a
+		// well-formed request-id (shape-check the field the equality
+		// comparison is about to drop), then normalise it away so the
+		// strict equality below still catches any OTHER divergence.
+		assertWellFormedRequestID(t, "recall_query page (HTTP)", httpPage)
+		assertWellFormedRequestID(t, "recall_query page (stdio bridge)", bridgePage)
+		httpPage.RequestID = nil
+		bridgePage.RequestID = nil
 		assertJSONEqual(t, "recall_query page", httpPage, bridgePage)
 	})
 
@@ -231,33 +245,32 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 	http, bridge := startBackendDownParityHarness(t)
 
-	refusing := []struct {
-		name string
-		tool string
-		args map[string]any
-	}{
-		{
-			name: "recall_query",
-			tool: toolQuery,
-			args: map[string]any{"mode": string(coretype.RetrievalModeSemantic), "text": testkit.TokenSolo},
-		},
-		{
-			name: "recall_annotate",
-			tool: toolAnnotate,
-			args: map[string]any{
-				"source":      testkit.SourceSlackfake,
-				"external_id": testkit.ItemInfraOncallBoot,
-			},
-		},
-	}
-	for _, tc := range refusing {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			httpRes := callTool(t, http, tc.tool, tc.args)
-			bridgeRes := callTool(t, bridge, tc.tool, tc.args)
-			assertErrorParity(t, tc.name+" (backend down)", httpRes, bridgeRes)
-		})
-	}
+	// recall_query is a REFUSING tool that ALSO mints a per-fresh-query
+	// SR-2.3 request-id: the refusal payload is `<reason>\nrequest_id:
+	// <uuid>`, and the two transports run independent fresh queries so
+	// they legitimately carry DISTINCT ids. Exact-text parity would flake
+	// on that by-design distinctness, so recall_query is asserted with a
+	// reason-line-pinning parity check that shape-checks both ids and
+	// tolerates the value difference (mirrors the HTTP/stdio id-distinct
+	// handling in the healthy-parity recall_query case above). recall_
+	// annotate is a REFUSING tool with NO id (IngestRefusalError is out of
+	// SR-2.3 scope), so it stays a byte-identical exact-text parity check.
+	t.Run("recall_query", func(t *testing.T) {
+		args := withDefaultMCPIntent(map[string]any{"mode": string(coretype.RetrievalModeSemantic), "text": testkit.TokenSolo})
+		httpRes := callTool(t, http, toolQuery, args)
+		bridgeRes := callTool(t, bridge, toolQuery, args)
+		assertRefusalReasonParityDistinctID(t, "recall_query (backend down)", httpRes, bridgeRes)
+	})
+
+	t.Run("recall_annotate", func(t *testing.T) {
+		args := map[string]any{
+			"source":      testkit.SourceSlackfake,
+			"external_id": testkit.ItemInfraOncallBoot,
+		}
+		httpRes := callTool(t, http, toolAnnotate, args)
+		bridgeRes := callTool(t, bridge, toolAnnotate, args)
+		assertErrorParity(t, "recall_annotate (backend down)", httpRes, bridgeRes)
+	})
 
 	t.Run("recall_status", func(t *testing.T) {
 		// Reporting tool: succeeds on both transports and reports the
@@ -355,6 +368,23 @@ func assertJSONEqual(t *testing.T, what string, httpVal, bridgeVal any) {
 	}
 }
 
+// assertWellFormedRequestID pins that a recall_query page carries a
+// non-nil request_id (SR-2.1: minted on every fresh query) whose value is
+// a canonical lowercase v4 UUID. Called on BOTH transports before the
+// per-request id is normalised out of the cross-transport equality check:
+// the two transports run independent fresh queries and so legitimately
+// mint DISTINCT ids, but each must still be a valid id, and stripping it
+// must not silently pass a page that never carried one.
+func assertWellFormedRequestID(t *testing.T, what string, page *core.Page) {
+	t.Helper()
+	if page.RequestID == nil {
+		t.Fatalf("%s: request_id absent; SR-2.1 mints one on every fresh query", what)
+	}
+	if !testkit.WellFormedRequestID(*page.RequestID) {
+		t.Errorf("%s: request_id %q is not a canonical lowercase v4 UUID", what, *page.RequestID)
+	}
+}
+
 // assertErrorParity pins that a tool refused identically on both
 // transports: same IsError, byte-identical concatenated TextContent. Uses
 // the textOf-style helper (mcp_helpers_test.go) so the error string is
@@ -377,6 +407,56 @@ func assertErrorParity(t *testing.T, what string, httpRes, bridgeRes *sdk.CallTo
 		t.Errorf("%s: error text diverges across transports\n--- HTTP ---\n%q\n--- stdio bridge ---\n%q",
 			what, httpText, bridgeText)
 	}
+}
+
+// refusalIDLineSep is the SR-2.3 MCP adjacency separator: a refusal's
+// reason and its request_id line share one TextContent, newline-joined
+// (internal/mcp/server.go).
+const refusalIDLineSep = "\nrequest_id: "
+
+// assertRefusalReasonParityDistinctID pins cross-transport parity for a
+// REFUSING tool that mints a per-fresh-query SR-2.3 request-id. Both
+// transports must return IsError=true; the REASON line (everything before
+// the adjacent `\nrequest_id: <uuid>` line) must be BYTE-IDENTICAL across
+// transports; and BOTH ids must be well-formed v4 UUIDs — but their
+// VALUES are allowed to differ, because each transport runs an
+// independent fresh query and so legitimately mints a distinct id
+// (SR-2.1). This is the refusal-path analogue of the healthy-parity
+// recall_query handling (assertWellFormedRequestID + id normalisation).
+func assertRefusalReasonParityDistinctID(t *testing.T, what string, httpRes, bridgeRes *sdk.CallToolResult) {
+	t.Helper()
+	if !httpRes.IsError {
+		t.Fatalf("%s: HTTP transport returned success; expected IsError=true. text=%q", what, textOf(httpRes))
+	}
+	if !bridgeRes.IsError {
+		t.Fatalf("%s: stdio bridge returned success; expected IsError=true. text=%q", what, textOf(bridgeRes))
+	}
+	httpReason, httpID := splitRefusalID(t, what+" (HTTP)", textOf(httpRes))
+	bridgeReason, bridgeID := splitRefusalID(t, what+" (stdio bridge)", textOf(bridgeRes))
+	if httpReason != bridgeReason {
+		t.Errorf("%s: reason line diverges across transports\n--- HTTP ---\n%q\n--- stdio bridge ---\n%q",
+			what, httpReason, bridgeReason)
+	}
+	if !testkit.WellFormedRequestID(httpID) {
+		t.Errorf("%s: HTTP request_id %q is not a canonical lowercase v4 UUID", what, httpID)
+	}
+	if !testkit.WellFormedRequestID(bridgeID) {
+		t.Errorf("%s: stdio bridge request_id %q is not a canonical lowercase v4 UUID", what, bridgeID)
+	}
+	// The ids are ALLOWED to differ (independent fresh queries); we do not
+	// assert equality. The shape checks above are the parity contract.
+}
+
+// splitRefusalID splits a refusal payload into its reason line and the
+// adjacent request_id value, fatalling if the SR-2.3 `\nrequest_id: `
+// separator is absent (a fresh-query refusal always carries one).
+func splitRefusalID(t *testing.T, what, text string) (reason, id string) {
+	t.Helper()
+	idx := strings.LastIndex(text, refusalIDLineSep)
+	if idx < 0 {
+		t.Fatalf("%s: refusal text %q missing adjacent %q line (SR-2.3)", what, text, refusalIDLineSep)
+	}
+	return text[:idx], text[idx+len(refusalIDLineSep):]
 }
 
 // decodeStatus decodes a recall_status result's TextContent JSON into an

@@ -216,6 +216,169 @@ func TestQueryRefusalError_ErrorStringIncludesReason(t *testing.T) {
 	}
 }
 
+// --- SR-2.3 request-id on refusals (t3.vfd.1g.27.54) --------------------
+//
+// QueryPage stamps QueryRefusalError.RequestID after its Query call
+// returns a refusal: the freshly minted id on a fresh query, the decoded
+// cursor id (possibly empty) on a continuation. checkAvailabilityGate /
+// bare core.Query never populate it. The id is ADJACENT metadata —
+// Reason stays byte-identical and Error() never renders the id. These
+// tests pin all four of those facts; the pre-existing refusal tests above
+// remain the byte-identity-across-modes acceptance witness and are left
+// untouched.
+
+// asRefusal unwraps err to *core.QueryRefusalError, failing the test if
+// the error is not a refusal or does not unwrap to ErrQueryRefused.
+func asRefusal(t *testing.T, err error) *core.QueryRefusalError {
+	t.Helper()
+	var refusal *core.QueryRefusalError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("expected *core.QueryRefusalError, got %T (%v)", err, err)
+	}
+	if !errors.Is(err, core.ErrQueryRefused) {
+		t.Fatalf("refusal must unwrap to ErrQueryRefused")
+	}
+	return refusal
+}
+
+// TestQueryRefusal_FreshQueryPageStampsRequestID drives a FRESH query
+// through QueryPage (not bare Query) with a refusing gate. The returned
+// refusal must carry a well-formed lowercase v4 UUID request id, its
+// Reason must be byte-identical to the seeded constant, it must still
+// unwrap to ErrQueryRefused, and Error() must NOT contain the id. A nil
+// store is safe: the gate refuses before mode dispatch touches it.
+func TestQueryRefusal_FreshQueryPageStampsRequestID(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
+	req := core.PageRequest{K: 3, KHasValue: true, Mode: coretype.RetrievalModeBrowse}
+
+	_, err := core.QueryPage(context.Background(), nil, req, core.WithAvailability(stub))
+	refusal := asRefusal(t, err)
+
+	if !testkit.WellFormedRequestID(refusal.RequestID) {
+		t.Fatalf("fresh QueryPage refusal: RequestID = %q, want lowercase v4 UUID", refusal.RequestID)
+	}
+	if refusal.Reason != availability.ReasonEmbedderDown {
+		t.Fatalf("fresh QueryPage refusal: Reason = %q, want %q (byte-identical)",
+			refusal.Reason, availability.ReasonEmbedderDown)
+	}
+	if containsQR(refusal.Error(), refusal.RequestID) {
+		t.Fatalf("Error()=%q must NOT contain request id %q", refusal.Error(), refusal.RequestID)
+	}
+	if !containsQR(refusal.Error(), availability.ReasonEmbedderDown) {
+		t.Fatalf("Error()=%q must still contain the reason", refusal.Error())
+	}
+}
+
+// TestQueryRefusal_BareQueryLeavesRequestIDEmpty pins that stamping is
+// QueryPage's job alone: a refusal surfacing from bare core.Query carries
+// an EMPTY RequestID, with Reason still byte-identical and the shape
+// intact. This is the negative complement to the fresh-QueryPage test.
+func TestQueryRefusal_BareQueryLeavesRequestIDEmpty(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubAvailability{reason: availability.ReasonDatabaseUnavailable, refuse: true}
+	_, err := core.Query(context.Background(), nil,
+		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse},
+		core.WithAvailability(stub))
+	refusal := asRefusal(t, err)
+
+	if refusal.RequestID != "" {
+		t.Fatalf("bare Query refusal: RequestID = %q, want empty (population is QueryPage's job)",
+			refusal.RequestID)
+	}
+	if refusal.Reason != availability.ReasonDatabaseUnavailable {
+		t.Fatalf("bare Query refusal: Reason = %q, want %q", refusal.Reason, availability.ReasonDatabaseUnavailable)
+	}
+}
+
+// TestQueryRefusal_ContinuationEchoesCursorRequestID is the deterministic
+// echo case (PM ruling: exact, not best-effort). A fresh QueryPage with
+// the gate UP yields a cursor stamping the chain's minted id; flipping the
+// stub to refusing and continuing must surface a refusal whose RequestID
+// is that SAME id VERBATIM — no fresh mint. The store is the fixture
+// corpus so the fresh page actually paginates; MaxTotal is set below k so
+// HasMore is guaranteed and a cursor is emitted.
+func TestQueryRefusal_ContinuationEchoesCursorRequestID(t *testing.T) {
+	t.Parallel()
+	h := testkit.Load(t)
+
+	gate := &stubAvailability{refuse: false}
+	page1, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{
+		K: 1, KHasValue: true, Mode: coretype.RetrievalModeBrowse, MaxTotal: 5,
+	}, core.WithAvailability(gate))
+	if err != nil {
+		t.Fatalf("fresh page under operational gate: unexpected err %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("fresh page: want HasMore with a cursor to continue; HasMore=%v cursor_nil=%v",
+			page1.HasMore, page1.NextCursor == nil)
+	}
+	if page1.RequestID == nil || !testkit.WellFormedRequestID(*page1.RequestID) {
+		t.Fatalf("fresh page: RequestID must be a non-nil v4 UUID, got %v", page1.RequestID)
+	}
+	wantID := *page1.RequestID
+
+	// Flip the SAME gate to refusing and continue the chain.
+	gate.reason = availability.ReasonEmbedderDown
+	gate.refuse = true
+	_, err = core.QueryPage(context.Background(), h.Store,
+		core.PageRequest{Cursor: *page1.NextCursor},
+		core.WithAvailability(gate))
+	refusal := asRefusal(t, err)
+
+	if refusal.RequestID != wantID {
+		t.Fatalf("continuation refusal: RequestID = %q, want cursor's id %q VERBATIM (no re-mint)",
+			refusal.RequestID, wantID)
+	}
+	if refusal.Reason != availability.ReasonEmbedderDown {
+		t.Fatalf("continuation refusal: Reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
+	}
+	if containsQR(refusal.Error(), refusal.RequestID) {
+		t.Fatalf("continuation Error()=%q must NOT contain request id", refusal.Error())
+	}
+}
+
+// TestQueryRefusal_PreFeatureCursorContinuationEmptyID covers a cursor
+// minted BEFORE the request-id feature: it decodes to an empty RequestID,
+// so a refused continuation of it carries an empty RequestID (never a
+// fresh mint). The cursor is hand-built via EncodeCursor with no
+// RequestID — the omitempty additive-extension contract. A nil store is
+// safe: the gate refuses before the resumed page touches it.
+func TestQueryRefusal_PreFeatureCursorContinuationEmptyID(t *testing.T) {
+	t.Parallel()
+
+	// A well-formed pre-feature cursor: valid normalized query, no
+	// RequestID field (pre-feature cursors omit it and decode to "").
+	preFeature, err := core.EncodeCursor(&core.CursorPayload{
+		Query: core.NormalizedQuery{
+			Mode:     coretype.RetrievalModeBrowse,
+			K:        3,
+			MaxTotal: 30,
+		},
+		Position:  core.KeysetPosition{ItemID: 1},
+		Delivered: 3,
+	})
+	if err != nil {
+		t.Fatalf("encode pre-feature cursor: %v", err)
+	}
+
+	stub := &stubAvailability{reason: availability.ReasonTailDown, refuse: true}
+	_, err = core.QueryPage(context.Background(), nil,
+		core.PageRequest{Cursor: preFeature},
+		core.WithAvailability(stub))
+	refusal := asRefusal(t, err)
+
+	if refusal.RequestID != "" {
+		t.Fatalf("pre-feature cursor continuation refusal: RequestID = %q, want empty", refusal.RequestID)
+	}
+	if refusal.Reason != availability.ReasonTailDown {
+		t.Fatalf("pre-feature cursor continuation refusal: Reason = %q, want %q",
+			refusal.Reason, availability.ReasonTailDown)
+	}
+}
+
 // containsQR is a tiny substring helper local to this file. Kept
 // name-suffixed so it does not collide with pagination_engine_test.go's
 // own `contains` helper in the same package_test.

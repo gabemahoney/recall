@@ -17,5 +17,8 @@ type Plan struct {
 	// HalfLifeDays holds the --half-life-days value verbatim (a float
 	// as authored); empty means the flag was absent.
 	HalfLifeDays string `json:"half_life_days,omitempty"`
-	Rationale    string `json:"rationale,omitempty"`
+	// Intent holds the --intent value verbatim (a free-form string, the
+	// question text as authored); empty means the flag was absent.
+	Intent    string `json:"intent,omitempty"`
+	Rationale string `json:"rationale,omitempty"`
 }

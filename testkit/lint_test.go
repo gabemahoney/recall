@@ -149,6 +149,14 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllAnnotationTagLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-5.2: the testkit-authored default MCP intent (RunMCP substitutes
+	// it on a fresh MCP request lacking an explicit one). Testkit-authored,
+	// so the "derive from corpus" path can't reach it; extend the deny-set
+	// explicitly so a test file hand-typing the default intent fails the
+	// lint just like a corpus literal.
+	for _, s := range AllSurfaceIntentLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,
