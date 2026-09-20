@@ -57,18 +57,33 @@ For each question in `questions`, decide which `recall query ...` invocation bes
 
 Every question ID in the input must have exactly one final designation in your output. Do not omit any ID and do not designate the same ID more than once.
 
-### Choosing browse vs. a text-bearing ranked query
+### Choosing the query shape
 
-A query with NO text resolves to browse mode: newest-first, no ranking, capped at `--k`. Browse therefore shows only the newest k matches and silently omits any older item, no matter how on-topic. (Browse output reports "showing newest N of TOTAL" — if TOTAL greatly exceeds N, you are seeing a small recent slice of a much larger population.) A query WITH text runs a ranked mode (semantic / lexical / hybrid). Ranked modes are filter-first: `--author`, `--scope`, and every other filter narrow the candidate set first, and ranking then spans that population's ENTIRE history — there is no recency window. Confirm this against `recall query --help`; do not assume flag shapes from memory.
+Three mechanisms drive every choice below. Confirm them against `recall query --help`; do not assume flag shapes from memory.
 
-Decide by what the question asks, not by whether it names a person:
+- **No text means browse.** A query with NO text always resolves to browse mode: newest-first, no ranking, capped at `--k`. Browse shows only the newest k matches and silently omits any older item, no matter how on-topic. (Browse output reports "showing newest N of TOTAL" — if TOTAL greatly exceeds N, you are seeing a small recent slice of a much larger population.)
+- **Ranked modes are filter-first and span all history.** A query WITH text runs a ranked mode (semantic / lexical / hybrid). `--author`, `--scope`, and every other filter narrow the candidate set FIRST, and ranking then spans that population's ENTIRE history — there is no recency window, and anything a filter excludes is excluded silently.
+- **Every query word competes in the ranking.** Lexical matching scores across ALL the query tokens, and hybrid's semantic leg additionally matches by overall meaning. Padding the text with extra descriptive words dilutes an exact token's signal, and broader modes pull in items that are merely near the topic. More words and broader modes raise recall and LOWER precision — choose per question which of the two the answer actually needs.
 
-- "Most recent N …" / "latest …" / "what did X post recently" — the answer IS the newest items, so bare browse is correct. Example (good): `recall query --author <AUTHOR_ID> --k 20`.
-- Topical or persona questions — "what does X talk about", "describe X", "summarize X's interests", "what are the main themes in <scope>" — the answer may live anywhere in history, so browse's newest-k window will miss older evidence. Use a text-bearing ranked query, and prefer `--mode hybrid` (its lexical leg reliably catches must-match terms while the semantic leg catches paraphrase).
-  - Bad (silently truncates — older on-topic evidence never seen): `recall query --author <AUTHOR_ID> --k 30`
-  - Good (ranks over the author's whole history): `recall query "<topical seed words>" --author <AUTHOR_ID> --mode hybrid --k 30`
+Decide by what the question asks for, not by whether it names a person:
 
-Persona questions carry no obvious topical seed. Use the two-step you are already encouraged to do while exploring: first browse or run a broad query to DISCOVER the author's recurring topics, then author a text-bearing ranked query whose text names those topics and DESIGNATE that ranked query as the final invocation. Do not designate the bare browse you used only to explore.
+1. **Exact-token / identifier lookups** — error codes, literal strings, distinctive names ("who hit error XYZ123", "the thread quoting `<literal>`"). The answer is the few items containing the token, so precision dominates: use `--mode lexical` with the identifying token(s) only.
+   - Good: `recall query "XYZ123" --mode lexical --k 5`
+   - Bad (padding dilutes the exact token's lexical signal): `recall query "XYZ123 build failure compile error" --mode lexical --k 5`
+   - Bad (hybrid's semantic leg buries the literal hit under near-topic items): `recall query "XYZ123" --mode hybrid --k 10`
+2. **Enumeration questions** — "every mention of X", "all the times Y came up". The answer is a complete set, so you need the exact term AND full coverage: use `--mode lexical` with the term itself, and do NOT add `--scope` unless the question names a channel — filter-first means an invented scope silently drops every mention outside it.
+   - Good: `recall query "kubernetes" --mode lexical --k 15`
+   - Bad (invented scope silently loses mentions in other channels; hybrid adds non-mentions): `recall query "kubernetes" --scope <CHANNEL_ID> --mode hybrid --k 15`
+3. **Topical / persona questions** — "what does X talk about", "describe X", "summarize the themes in <scope>". The answer may live anywhere in history, so browse's newest-k window misses older evidence, and recall dominates: use a text-bearing ranked query, and here — and only here — prefer `--mode hybrid` (its lexical leg reliably catches must-match terms while the semantic leg catches paraphrase).
+   - Good (ranks over the author's whole history): `recall query "<topical seed words>" --author <AUTHOR_ID> --mode hybrid --k 30`
+   - Bad (silently truncates — older on-topic evidence never seen): `recall query --author <AUTHOR_ID> --k 30`
+   - Persona questions carry no obvious topical seed. Use the two-step you are already encouraged to do while exploring: first browse or run a broad query to DISCOVER the author's recurring topics, then author a text-bearing ranked query whose text names those topics and DESIGNATE that ranked query as the final invocation. Do not designate the bare browse you used only to explore.
+4. **Recency questions** — "most recent N …", "latest …", "what did X post recently". The answer IS the newest items, so bare no-text browse is exactly right; adding text would switch to a ranked mode, where relevance replaces recency as the sort order and "latest" is no longer guaranteed.
+   - Good: `recall query --author <AUTHOR_ID> --k 20`
+   - Bad (ranked order is relevance, not recency): `recall query "<topic>" --author <AUTHOR_ID> --mode hybrid --k 20`
+   - Mixed recency + topic ("the latest about <topic> in <channel>"): either browse the named scope with a small `--k`, or use a ranked query with the recency-bias flag documented in `--help` — but only when the question genuinely combines both axes.
+
+The hybrid preference in (3) does not generalize. Hybrid is the right default ONLY when the question is topical and recall-dominated; for exact-token, enumeration, and recency questions, hybrid, padded seed text, and invented scopes actively hurt.
 
 ## Step 4: Write the output file
 

@@ -102,6 +102,9 @@ func (e *Executor) Args(p Plan) ([]string, error) {
 	if p.K > 0 {
 		args = append(args, "--k", fmt.Sprintf("%d", p.K))
 	}
+	if p.HalfLifeDays != "" {
+		args = append(args, "--half-life-days", p.HalfLifeDays)
+	}
 	args = append(args, "--json")
 	return args, nil
 }

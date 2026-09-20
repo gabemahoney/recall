@@ -224,8 +224,11 @@ eval-live-build:
 # dials Claude. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and
 # ANTHROPIC_MODEL are UNSET in the child env via `env -u` so SR-2.3
 # (subscription auth path, default endpoint + model) is exercised
-# deterministically regardless of the caller's shell state.
+# deterministically regardless of the caller's shell state. -count=1
+# defeats go test result caching: without it a repeat run with no
+# source changes silently replays the previous run's log instead of
+# dialing Claude, which makes variance/baseline reruns meaningless.
 eval-live-run:
 	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT); ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
 	@env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL \
-	 go test -tags eval_live -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)
+	 go test -tags eval_live -count=1 -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)

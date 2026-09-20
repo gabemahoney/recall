@@ -106,9 +106,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
 			"No text = browse = newest-first truncation at k: browse returns only the newest --k matches and does NOT rank, " +
 			"so on-topic evidence older than the newest k is silently omitted. Browse output reports \"showing newest N of TOTAL\" " +
-			"(the JSON envelope carries total_matching) so you can see the magnitude; when TOTAL exceeds N, ADD QUERY TEXT to rank " +
-			"over the full history. For topical or persona questions about an author (\"what does X talk about\", \"describe X\"), " +
-			"pass query text and prefer --mode hybrid — bare browse is correct ONLY for \"most recent N\" questions. " +
+			"(the JSON envelope carries total_matching) so you can see the magnitude; when TOTAL exceeds N and the question is topical, " +
+			"ADD QUERY TEXT to rank over the full history. Match the mode to the question: exact-token or identifier lookups " +
+			"(error codes, literal strings) want --mode lexical with the token alone — extra query words dilute the match, and " +
+			"hybrid's semantic leg buries the literal hit under near-topic items; enumeration questions (\"every mention of X\") " +
+			"want --mode lexical with the term itself and no scope filter the question didn't name (filters exclude silently); " +
+			"topical or persona questions about an author (\"what does X talk about\", \"describe X\") want query text with " +
+			"--mode hybrid; \"most recent N\" questions want bare browse — ranked order is relevance, not recency. " +
 			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (SR-5.1 default). " +
 			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
 			"With --mode hybrid, results are the reciprocal-rank fusion of the semantic and lexical legs " +

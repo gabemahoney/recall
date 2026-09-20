@@ -35,6 +35,36 @@ MCP surface's stdio and HTTP transports are not secondary access paths; both
 expose the shared core tool set (`recall_query`, `recall_annotate`,
 `recall_status`) through that same core package.
 
+### Guidance parity: query-shape advice lives in FOUR places
+
+Parity applies to agent-facing *guidance text*, not just signatures. The
+query-shape/mode advice (when to use browse vs. lexical vs. hybrid, good/bad
+example pairs, "match the mode to the question") is duplicated across four
+locations that must be kept consistent:
+
+1. `.claude/skills/eval-planner/SKILL.md` — the eval planner's skill
+   instructions.
+2. [docs/reference/surfaces.md](../reference/surfaces.md) — both the CLI
+   `recall query` section and the REST `/v1/query` browse-guidance paragraph.
+3. The CLI `--help` long text in `cmd/recall/query.go`.
+4. The MCP tool description (`queryToolDescription`) in
+   `internal/mcp/server.go`.
+
+**Failure mode this note prevents (observed 2026-09-20):** after rebalancing
+the guidance, only `surfaces.md` was slated for the fix — but the live eval
+planner never reads `surfaces.md`. Its own skill instructions tell it to learn
+the CLI surface *only* from `recall query --help`, so the stale one-sided
+wording in `query.go` would have kept steering it, and a baseline eval re-run
+would have measured the old guidance while everyone believed the fix had
+landed. The edit "landed" in docs while the behavior-bearing copy stayed
+stale.
+
+**Rule:** whenever query-mode/type guidance changes — a new query type, a new
+good/bad example, a changed mode recommendation — update all four locations in
+the same change, and before considering the change complete, grep the repo for
+the guidance's key phrases (e.g. the old recommendation's distinctive wording)
+to confirm no stale copy remains.
+
 ---
 
 ## Dead & obsolete code

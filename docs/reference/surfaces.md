@@ -113,11 +113,18 @@ newest `k` is silently omitted. Add query text to rank over the full history:
 ranked modes are filter-first — `--author` (and every other filter) narrows the
 candidate set *before* ranking, and ranking then spans that filtered
 population's entire history, with no recency window (recency decay is opt-in via
-`--half-life-days`). Bare browse is correct only for "most recent N" questions;
-for topical or persona questions about an author ("what does X talk about",
-"describe X"), pass query text and prefer `--mode hybrid`. Browse responses
-carry a [`total_matching`](#browse-total_matching) count so a caller can see the
-magnitude of what the newest-`k` window omitted.
+`--half-life-days`). Match the mode to the question rather than defaulting to
+one: exact-token or identifier lookups (error codes, literal strings) want
+`--mode lexical` with the token alone — extra query words dilute the match, and
+hybrid's semantic leg buries the literal hit under near-topic items;
+enumeration questions ("every mention of X") want `--mode lexical` with the
+term itself and no scope filter the question didn't name, because filters
+exclude silently; topical or persona questions ("what does X talk about",
+"describe X") want query text with `--mode hybrid`, whose lexical leg catches
+must-match terms while the semantic leg catches paraphrase; "most recent N"
+questions want bare browse — ranked order is relevance, not recency. Browse
+responses carry a [`total_matching`](#browse-total_matching) count so a caller
+can see the magnitude of what the newest-`k` window omitted.
 
 #### Positional argument
 
@@ -538,10 +545,14 @@ truncated at `k`, no ranking — so on-topic evidence older than the newest `k` 
 silently omitted. Add `text` to rank over the full history (ranked modes are
 filter-first — every filter narrows the candidate set before ranking, which then
 spans the entire filtered history with no recency window; recency decay is
-opt-in via `half_life_days`). Bare browse is correct only for "most recent N"
-questions; for topical or persona questions about an author, send `text` and
-prefer `"mode": "hybrid"`. Read `total_matching` to see the magnitude of what
-the newest-`k` window omitted.
+opt-in via `half_life_days`). Match the mode to the question: exact-token or
+identifier lookups want `"mode": "lexical"` with the token alone (extra words
+dilute the match; hybrid buries literal hits under near-topic items);
+enumeration questions ("every mention of X") want `"mode": "lexical"` with the
+term itself and no filters the question didn't name; topical or persona
+questions about an author want `text` with `"mode": "hybrid"`; "most recent N"
+questions want bare browse — ranked order is relevance, not recency. Read
+`total_matching` to see the magnitude of what the newest-`k` window omitted.
 
 ### `POST /v1/annotate`
 

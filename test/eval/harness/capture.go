@@ -6,9 +6,12 @@ package harness
 // programmatically distinguishable outcomes:
 //
 //   - CaptureOK: a Plan, ready to feed Executor.Run.
-//   - CaptureUnmappedFlag: one of the five unmapped-by-design flags
-//     (--filter, --source, --half-life-days, --max-total, --cursor)
-//     appeared; the grading path scores this "F by design" (SR-4.3).
+//   - CaptureUnmappedFlag: one of the four unmapped-by-design flags
+//     (--filter, --source, --max-total, --cursor) appeared; the
+//     grading path scores this "F by design" (SR-4.3). --half-life-days
+//     left this set on 2026-09-20 (b.b81 follow-up): it is a retrieval-
+//     strategy knob the planner is now legitimately steered toward,
+//     unlike the remaining four, which are pagination/source plumbing.
 //   - CaptureParseError: unparseable argv, unknown flag, missing flag
 //     value, a stray --state-dir, a second positional, non-integer --k,
 //     unsupported shell syntax, or a non-`recall query` command
@@ -55,11 +58,10 @@ type CaptureResult struct {
 // the grading path can distinguish "agent used a real recall flag we
 // don't score" from "agent typed garbage".
 var unmappedByDesign = map[string]struct{}{
-	"--filter":         {},
-	"--source":         {},
-	"--half-life-days": {},
-	"--max-total":      {},
-	"--cursor":         {},
+	"--filter":    {},
+	"--source":    {},
+	"--max-total": {},
+	"--cursor":    {},
 }
 
 // ParseInvocation is the pinned seam contract consumed by the batch
@@ -91,8 +93,10 @@ func ParseInvocation(cmdline string) CaptureResult {
 //   - --after VAL     -> Plan.After verbatim
 //   - --before VAL    -> Plan.Before verbatim
 //   - --k VAL         -> Plan.K (must be integer; no range check)
+//   - --half-life-days VAL -> Plan.HalfLifeDays verbatim (must parse
+//     as a float; range checks are the CLI's job, mirroring --k)
 //   - --json          -> silently stripped (never an error)
-//   - --filter/--source/--half-life-days/--max-total/--cursor
+//   - --filter/--source/--max-total/--cursor
 //     -> CaptureUnmappedFlag naming the flag
 //   - both `--flag value` and `--flag=value` spellings parse
 //   - any other flag (including --state-dir), missing value, or a
@@ -172,7 +176,8 @@ func MapArgv(argv []string) CaptureResult {
 
 		// Mapped flags. All require a value.
 		switch flag {
-		case "--mode", "--scope", "--author", "--after", "--before", "--k":
+		case "--mode", "--scope", "--author", "--after", "--before", "--k",
+			"--half-life-days":
 			if !haveValue {
 				if i+1 >= len(argv) {
 					return CaptureResult{
@@ -203,6 +208,14 @@ func MapArgv(argv []string) CaptureResult {
 					}
 				}
 				plan.K = n
+			case "--half-life-days":
+				if _, err := strconv.ParseFloat(value, 64); err != nil {
+					return CaptureResult{
+						Class: CaptureParseError,
+						Err:   fmt.Sprintf("--half-life-days value %q is not a number", value),
+					}
+				}
+				plan.HalfLifeDays = value
 			}
 		default:
 			return CaptureResult{

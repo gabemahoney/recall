@@ -35,35 +35,38 @@ func TestCaptureFullFlagMapping(t *testing.T) {
 	u := pickUser(t, m)
 	cmd := "recall query \"error budget\" --mode hybrid --scope " + c.ID +
 		" --author " + u.ID +
-		" --after 2026-09-01T00:00:00Z --before 2026-09-30T00:00:00Z --k 12"
+		" --after 2026-09-01T00:00:00Z --before 2026-09-30T00:00:00Z --k 12" +
+		" --half-life-days 7"
 	got := ParseInvocation(cmd)
 	if got.Class != CaptureOK {
 		t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
 	}
 	want := Plan{
-		Mode:    "hybrid",
-		Text:    "error budget",
-		Channel: c.ID,
-		Author:  u.ID,
-		After:   "2026-09-01T00:00:00Z",
-		Before:  "2026-09-30T00:00:00Z",
-		K:       12,
+		Mode:         "hybrid",
+		Text:         "error budget",
+		Channel:      c.ID,
+		Author:       u.ID,
+		After:        "2026-09-01T00:00:00Z",
+		Before:       "2026-09-30T00:00:00Z",
+		K:            12,
+		HalfLifeDays: "7",
 	}
 	if got.Plan != want {
 		t.Fatalf("plan = %+v\nwant %+v", got.Plan, want)
 	}
 }
 
-// TestCaptureUnmappedByDesignFlags — each of the five SR-4.3 flags
+// TestCaptureUnmappedByDesignFlags — each of the four SR-4.3 flags
 // yields CaptureUnmappedFlag with UnmappedFlag set (never a parse
 // error). Both spellings — space-separated and `=` — are exercised.
+// (--half-life-days left this set 2026-09-20 and is now mapped; see
+// TestCaptureHalfLifeDays.)
 func TestCaptureUnmappedByDesignFlags(t *testing.T) {
 	cases := []struct {
 		flag string
 	}{
 		{"--filter"},
 		{"--source"},
-		{"--half-life-days"},
 		{"--max-total"},
 		{"--cursor"},
 	}
@@ -212,6 +215,53 @@ func TestCaptureExplicitInvalidModePassesVerbatim(t *testing.T) {
 	if got.Plan.Mode != "telepathy" {
 		t.Fatalf("Plan.Mode = %q, want %q", got.Plan.Mode, "telepathy")
 	}
+}
+
+// TestCaptureHalfLifeDays — --half-life-days is a mapped flag
+// (2026-09-20, b.b81 follow-up): a numeric value lands on
+// Plan.HalfLifeDays verbatim (fractional accepted; range checks are
+// the CLI's job, mirroring --k), and it round-trips through
+// Executor.Args. A non-numeric value is a parse error, never
+// CaptureUnmappedFlag.
+func TestCaptureHalfLifeDays(t *testing.T) {
+	t.Run("numeric-verbatim", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --half-life-days 7")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+		}
+		if got.Plan.HalfLifeDays != "7" {
+			t.Fatalf("Plan.HalfLifeDays = %q, want %q", got.Plan.HalfLifeDays, "7")
+		}
+	})
+	t.Run("fractional-equals-spelling", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --half-life-days=0.5")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+		}
+		if got.Plan.HalfLifeDays != "0.5" {
+			t.Fatalf("Plan.HalfLifeDays = %q, want %q", got.Plan.HalfLifeDays, "0.5")
+		}
+	})
+	t.Run("round-trips-through-args", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --mode hybrid --half-life-days 7")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		joined := strings.Join(argv, " ")
+		if !strings.Contains(joined, "--half-life-days 7") {
+			t.Fatalf("Args did not render --half-life-days: %v", argv)
+		}
+	})
+	t.Run("non-numeric-is-parse-error", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --half-life-days soon")
+		if got.Class != CaptureParseError {
+			t.Fatalf("class = %v, want CaptureParseError; err=%q", got.Class, got.Err)
+		}
+	})
 }
 
 // TestCaptureKOutOfRangeStillIntegerParses — --k 80 exceeds the
