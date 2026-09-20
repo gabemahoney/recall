@@ -63,7 +63,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/gabemahoney/recall/internal/rest"
+	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -148,7 +148,7 @@ func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
 	// Actionable stderr substance (assert substance, not full prose): it
 	// names the unreachable endpoint (host:port) and points at the fix.
 	errText := stderr.String()
-	target := rest.LoopbackHost + ":" + strconv.Itoa(port)
+	target := mcp.LoopbackHost + ":" + strconv.Itoa(port)
 	if !strings.Contains(errText, target) {
 		t.Errorf("stderr should name the unreachable endpoint %q; got:\n%s", target, errText)
 	}

@@ -607,7 +607,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			rest.LoopbackHost, DefaultRESTPort))
 	f.IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
 		fmt.Sprintf("loopback TCP port for the MCP Streamable HTTP surface (bind host hard-coded to %s; default %d)",
-			rest.LoopbackHost, DefaultMCPPort))
+			mcp.LoopbackHost, DefaultMCPPort))
 	f.StringVar(&logLevel, "log-level", "info",
 		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
 	return cmd
