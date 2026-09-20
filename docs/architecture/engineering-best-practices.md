@@ -139,6 +139,31 @@ review checklist in [docs/guides/test-review-guide.md](../guides/test-review-gui
 
 ---
 
+## Formatting
+
+**Rule:** All committed Go code must be gofmt-clean **repo-wide** at all times.
+A formatting check must never be scoped to the files a single change touched:
+diff-scoped checks cannot see repo-wide drift, since a file left unformatted
+outside the current diff is invisible to a check that only looks at that diff.
+
+Enforcement — two independent mechanisms, both reading the same `gofmt -l .`
+signal over the whole tree:
+
+- A repo-wide gofmt test runs on every untagged `go test ./...`, so the
+  standard verification command (`go build ./... && go vet ./... && go test
+  ./...`) reports formatting drift. `go vet` does not check formatting, so this
+  test is what closes that gap. Caveat: Go's test cache can serve a stale
+  `(cached)` PASS — the gofmt subprocess's file reads are invisible to the
+  cache, so drift in a file the testkit package doesn't compile does not
+  invalidate a cached result. Fresh checkouts, CI, and `-count=1` runs catch
+  the drift; `make fmt-check` below is the always-fresh authoritative gate.
+- The standalone `make fmt-check` target runs `gofmt -l .` repo-wide, fails
+  non-zero, and names the offending files. It is read-only (never `gofmt -w`):
+  the fix is a deliberate `gofmt -w .`, not a silent in-place rewrite mid-
+  verification.
+
+---
+
 ## Review prioritization
 
 Not all findings are equal. Review passes report in this order:
@@ -149,4 +174,5 @@ Not all findings are equal. Review passes report in this order:
 4. Missing tests — add before merge
 5. Architecture problems — address in current work if feasible
 6. Code quality — address if touched, don't go hunting
-7. Style nits — let `gofmt`/`go vet` handle it
+7. Style nits — let `gofmt`/`go vet` handle it; gofmt cleanliness is enforced
+   repo-wide by the gate (see Formatting above), so don't hand-flag it
