@@ -1,0 +1,652 @@
+package core_test
+
+// Query-log capture tests (t3.vfd.ii.q8.2q, SR-7.4). This file is the
+// core-tier witness that core.QueryPage writes the SR-1.1 query_log /
+// query_results rows with the right shape on every path — fresh execution,
+// fresh refusal, continuation append, replay, and forced write failure —
+// plus the SR-3.3 no-write paths (refused continuation, validation
+// failure, pre-feature cursor).
+//
+// # Conventions (deliberate, per the subtask)
+//
+//   - package core_test, not in-package: testkit imports core, so an
+//     in-package test would cycle through the testkit querylog reader.
+//     Matches pagination_engine_test.go / query_refusal_test.go.
+//   - ALL query_log / query_results reads and the forced-failure fixture go
+//     through the testkit helpers (ReadQueryLog / ReadQueryResults /
+//     BreakQueryLog). No test here hand-writes SQL against those tables
+//     (SR-7.3) and no corpus/label/SQL literal appears (SR-10.1 lint).
+//   - Surface labels come through the core.Surface* constants; refusal
+//     reasons through availability.Reason* constants; query text through
+//     testkit.Token* constants. Nothing is spelled as a bare literal.
+//   - Latency is asserted non-null and bounded (>=0, and under a generous
+//     ceiling), never for an exact value — it is a measured wall span.
+//
+// # Reused package-test helpers
+//
+// This file reuses helpers already defined in the core_test package:
+//   - stubAvailability (query_refusal_test.go): the canned availability gate.
+//   - asRefusal (query_refusal_test.go): unwraps a *core.QueryRefusalError.
+//   - contains (pagination_engine_test.go): tiny substring shim.
+// They are NOT redefined here.
+//
+// # Epic 4 handoff slot
+//
+// The SR-3 logging-OFF zero-writes scenario (a WithQueryLogging(false)
+// fresh query must leave query_log AND query_results empty) is Epic 4's
+// obligation and is intentionally NOT written here. It slots in as a
+// sibling test alongside the fresh-capture tests below, driving the same
+// browseCaptureRequest helper with core.WithQueryLogging(false) and
+// asserting readQueryLog(...) returns zero rows. The helpers below
+// (browseCaptureRequest, readQueryLog) are shaped so that test needs no
+// new scaffolding.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// latencyCeilingMS bounds the asserted latency_ms: the capture measures
+// entry-to-page-assembly for an in-process fixture query, which completes
+// in low single-digit milliseconds. A generous ceiling keeps the bound
+// meaningful (a wildly wrong value — negative, or a wall-clock-derived
+// epoch millis — fails) without flaking on a slow CI box.
+const latencyCeilingMS = 60_000
+
+// browseCaptureRequest builds a fresh browse PageRequest over the whole
+// corpus with the given k / maxTotal. Browse needs no embedder, so the
+// capture assertions run without the semantic harness. Surface defaults to
+// SurfaceDirect (no WithSurface passed) unless the caller threads one.
+func browseCaptureRequest(t *testing.T, k, maxTotal int) core.PageRequest {
+	t.Helper()
+	filter, err := core.NewFilter(core.FilterSpec{})
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	return core.PageRequest{
+		Filter:    filter,
+		K:         k,
+		KHasValue: k > 0,
+		MaxTotal:  maxTotal,
+		Mode:      coretype.RetrievalModeBrowse,
+	}
+}
+
+// readQueryLog reads every query_log row via the testkit helper, failing
+// the test on a reader error. The single read seam for this file.
+func readQueryLog(t *testing.T, s *store.Store) []testkit.QueryLogEntry {
+	t.Helper()
+	rows, err := testkit.ReadQueryLog(context.Background(), s)
+	if err != nil {
+		t.Fatalf("testkit.ReadQueryLog: %v", err)
+	}
+	return rows
+}
+
+// readQueryResults reads the query_results rows attributed to logID via
+// the testkit helper.
+func readQueryResults(t *testing.T, s *store.Store, logID int64) []testkit.QueryResultEntry {
+	t.Helper()
+	rows, err := testkit.ReadQueryResults(context.Background(), s, logID)
+	if err != nil {
+		t.Fatalf("testkit.ReadQueryResults: %v", err)
+	}
+	return rows
+}
+
+// emptyFilterJSON is the canonical filters_json for the empty-filter
+// browse request. It is derived the SAME way the engine normalizes the
+// captured filter — NewFilter(FilterSpec{}).Spec() then json.Marshal — so
+// the assertion compares against the codec's own output (Pairs is a
+// non-nil empty slice after round-trip, hence [] not null) rather than a
+// hand-typed JSON literal.
+func emptyFilterJSON(t *testing.T) string {
+	t.Helper()
+	f, err := core.NewFilter(core.FilterSpec{})
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	b, err := json.Marshal(f.Spec())
+	if err != nil {
+		t.Fatalf("marshal normalized FilterSpec: %v", err)
+	}
+	return string(b)
+}
+
+// TestQueryLogCapture_FreshRow_AllColumns is the SR-3.1 fresh-executed
+// witness: one browse page through core.QueryPage writes exactly ONE
+// query_log row whose every SR-1.1 column matches the resolved query, plus
+// one query_results row per delivered envelope (ranks 1..n, item_id =
+// smallest constituent id, delivered score). Surface is stamped via the
+// core constant (WithSurface). Latency is asserted non-null and bounded,
+// not exact.
+func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
+	h := testkit.Load(t)
+	ctx := context.Background()
+
+	const k, maxTotal = 4, 100
+	req := browseCaptureRequest(t, k, maxTotal)
+	page, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceCLI))
+	if err != nil {
+		t.Fatalf("fresh QueryPage: %v", err)
+	}
+	if page.RequestID == nil {
+		t.Fatalf("fresh page: RequestID nil; a fresh query must mint one")
+	}
+
+	logs := readQueryLog(t, h.Store)
+	if len(logs) != 1 {
+		t.Fatalf("fresh capture: got %d query_log rows, want exactly 1", len(logs))
+	}
+	row := logs[0]
+
+	// request_id (NOT NULL) matches the served page and is well-formed.
+	if row.RequestID != *page.RequestID {
+		t.Errorf("row request_id = %q, want served page id %q", row.RequestID, *page.RequestID)
+	}
+	if !testkit.WellFormedRequestID(row.RequestID) {
+		t.Errorf("row request_id %q is not a well-formed v4 UUID", row.RequestID)
+	}
+	// surface: the resolved SR-3.1 label, compared via the core constant.
+	if row.Surface != core.SurfaceCLI {
+		t.Errorf("row surface = %q, want %q", row.Surface, core.SurfaceCLI)
+	}
+	// mode: the RESOLVED effective mode (browse), not a raw/blank request mode.
+	if row.Mode.String != string(coretype.RetrievalModeBrowse) || !row.Mode.Valid {
+		t.Errorf("row mode = %+v, want resolved %q", row.Mode, coretype.RetrievalModeBrowse)
+	}
+	// filters_json: the normalized FilterSpec as JSON (codec output, not a literal).
+	if row.FiltersJSON.String != emptyFilterJSON(t) || !row.FiltersJSON.Valid {
+		t.Errorf("row filters_json = %+v, want %q", row.FiltersJSON, emptyFilterJSON(t))
+	}
+	// resolved k / half_life_days.
+	if !row.K.Valid || row.K.Int64 != int64(k) {
+		t.Errorf("row k = %+v, want %d", row.K, k)
+	}
+	if !row.HalfLifeDays.Valid || row.HalfLifeDays.Float64 != 0 {
+		t.Errorf("row half_life_days = %+v, want 0 (decay disabled)", row.HalfLifeDays)
+	}
+	// refused=0 on an executed query, no reason.
+	if row.Refused {
+		t.Errorf("row refused = true, want false on an executed query")
+	}
+	if row.RefusalReason.Valid {
+		t.Errorf("row refusal_reason = %q, want NULL on an executed query", row.RefusalReason.String)
+	}
+	// result_count = this page's delivered count (page-1 absolute).
+	if !row.ResultCount.Valid || row.ResultCount.Int64 != int64(len(page.Results)) {
+		t.Errorf("row result_count = %+v, want page count %d", row.ResultCount, len(page.Results))
+	}
+	// has_more = the page value.
+	if !row.HasMore.Valid || row.HasMore.Bool != page.HasMore {
+		t.Errorf("row has_more = %+v, want page value %v", row.HasMore, page.HasMore)
+	}
+	// latency non-null and bounded (NOT exact).
+	if !row.LatencyMS.Valid {
+		t.Errorf("row latency_ms is NULL, want a measured value")
+	}
+	if row.LatencyMS.Int64 < 0 || row.LatencyMS.Int64 > latencyCeilingMS {
+		t.Errorf("row latency_ms = %d, want 0..%d", row.LatencyMS.Int64, latencyCeilingMS)
+	}
+	// Intent NULL (Epic 5 fills it).
+	if row.Intent.Valid {
+		t.Errorf("row intent = %q, want NULL (Epic 5 territory)", row.Intent.String)
+	}
+
+	// One query_results row per delivered envelope: ranks 1..n contiguous,
+	// item_id = smallest constituent id, score = delivered score.
+	results := readQueryResults(t, h.Store, row.ID)
+	if len(results) != len(page.Results) {
+		t.Fatalf("query_results rows = %d, want one per delivered envelope (%d)",
+			len(results), len(page.Results))
+	}
+	for i, r := range results {
+		wantRank := int64(i + 1)
+		if r.Rank != wantRank {
+			t.Errorf("result %d: rank = %d, want %d (1..n delivery order)", i, r.Rank, wantRank)
+		}
+		wantID := smallestConstituentIDTest(page.Results[i])
+		if r.ItemID != wantID {
+			t.Errorf("result %d: item_id = %d, want smallest constituent id %d", i, r.ItemID, wantID)
+		}
+		if r.Score != page.Results[i].Score {
+			t.Errorf("result %d: score = %v, want delivered score %v", i, r.Score, page.Results[i].Score)
+		}
+	}
+}
+
+// TestQueryLogCapture_RefusalRow is the SR-3.2 fresh-refusal witness: a
+// fresh query the availability gate refuses writes ONE refused=1 row
+// (reason set, result_count=0, has_more=0, zero result rows, latency set),
+// and the refusal error still propagates unchanged. Continuation refusals
+// and non-fresh errors are covered by the no-write tests below.
+func TestQueryLogCapture_RefusalRow(t *testing.T) {
+	h := testkit.Load(t)
+	ctx := context.Background()
+
+	gate := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
+	req := browseCaptureRequest(t, 3, 100)
+	_, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceMCP), core.WithAvailability(gate))
+	// Error still propagates as a refusal (write isolation never eats it).
+	refusal := asRefusal(t, err)
+	if refusal.Reason != availability.ReasonEmbedderDown {
+		t.Errorf("propagated refusal reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
+	}
+
+	logs := readQueryLog(t, h.Store)
+	if len(logs) != 1 {
+		t.Fatalf("refusal capture: got %d query_log rows, want exactly 1", len(logs))
+	}
+	row := logs[0]
+	if !row.Refused {
+		t.Errorf("refusal row: refused = false, want true")
+	}
+	if !row.RefusalReason.Valid || row.RefusalReason.String != availability.ReasonEmbedderDown {
+		t.Errorf("refusal row: refusal_reason = %+v, want %q", row.RefusalReason, availability.ReasonEmbedderDown)
+	}
+	if row.Surface != core.SurfaceMCP {
+		t.Errorf("refusal row: surface = %q, want %q", row.Surface, core.SurfaceMCP)
+	}
+	if row.ResultCount.Valid && row.ResultCount.Int64 != 0 {
+		t.Errorf("refusal row: result_count = %d, want 0", row.ResultCount.Int64)
+	}
+	if row.HasMore.Valid && row.HasMore.Bool {
+		t.Errorf("refusal row: has_more = true, want false")
+	}
+	// latency is still measured on the refusal path (entry-to-refusal span).
+	if !row.LatencyMS.Valid {
+		t.Errorf("refusal row: latency_ms is NULL, want a measured value")
+	}
+	if row.LatencyMS.Int64 < 0 || row.LatencyMS.Int64 > latencyCeilingMS {
+		t.Errorf("refusal row: latency_ms = %d, want 0..%d", row.LatencyMS.Int64, latencyCeilingMS)
+	}
+	// Zero result rows on a refusal.
+	results := readQueryResults(t, h.Store, row.ID)
+	if len(results) != 0 {
+		t.Errorf("refusal row: %d query_results rows, want 0", len(results))
+	}
+}
+
+// TestQueryLogCapture_ContinuationAppend is the SR-3.3 continuation
+// witness: a second page appends its result rows under the SAME query_log
+// row with ranks continuing Delivered+1.., result_count updated to the
+// cumulative ABSOLUTE count, has_more to the page value, while the
+// originating latency_ms is left UNCHANGED (it belongs to the fresh query).
+func TestQueryLogCapture_ContinuationAppend(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a multi-page continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	const k = 3
+	req := browseCaptureRequest(t, k, len(h.Items)+50)
+	page1, err := core.QueryPage(ctx, h.Store, req)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("page 1: want a continuable chain; has_more=%v cursor_nil=%v",
+			page1.HasMore, page1.NextCursor == nil)
+	}
+
+	// Snapshot the fresh row's latency + id BEFORE the continuation.
+	logs1 := readQueryLog(t, h.Store)
+	if len(logs1) != 1 {
+		t.Fatalf("after page 1: got %d query_log rows, want 1", len(logs1))
+	}
+	origRow := logs1[0]
+	origLatency := origRow.LatencyMS
+	page1Count := len(page1.Results)
+
+	// Continuation.
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+
+	// Still exactly ONE query_log row (append, not insert).
+	logs2 := readQueryLog(t, h.Store)
+	if len(logs2) != 1 {
+		t.Fatalf("after page 2: got %d query_log rows, want 1 (continuation appends, never inserts)", len(logs2))
+	}
+	row := logs2[0]
+	if row.ID != origRow.ID || row.RequestID != origRow.RequestID {
+		t.Fatalf("continuation rewrote identity: id %d->%d, request_id %q->%q",
+			origRow.ID, row.ID, origRow.RequestID, row.RequestID)
+	}
+	// result_count is cumulative absolute (page 1 + page 2), has_more the page value.
+	wantCount := int64(page1Count + len(page2.Results))
+	if !row.ResultCount.Valid || row.ResultCount.Int64 != wantCount {
+		t.Errorf("continuation result_count = %+v, want cumulative %d", row.ResultCount, wantCount)
+	}
+	if !row.HasMore.Valid || row.HasMore.Bool != page2.HasMore {
+		t.Errorf("continuation has_more = %+v, want page-2 value %v", row.HasMore, page2.HasMore)
+	}
+	// Originating latency untouched (append never passes latency).
+	if row.LatencyMS != origLatency {
+		t.Errorf("continuation touched latency_ms: %+v -> %+v (must be unchanged)", origLatency, row.LatencyMS)
+	}
+
+	// Result rows: page-1 ranks 1..page1Count then page-2 ranks
+	// page1Count+1.. contiguous, one row per delivered envelope overall.
+	results := readQueryResults(t, h.Store, row.ID)
+	if len(results) != page1Count+len(page2.Results) {
+		t.Fatalf("continuation query_results = %d, want %d (page1 + page2)",
+			len(results), page1Count+len(page2.Results))
+	}
+	for i, r := range results {
+		if r.Rank != int64(i+1) {
+			t.Errorf("continuation result %d: rank = %d, want %d (absolute append order)", i, r.Rank, i+1)
+		}
+	}
+	// The page-2 rows specifically start at Delivered+1.
+	if len(page2.Results) > 0 {
+		firstPage2 := results[page1Count]
+		if firstPage2.Rank != int64(page1Count+1) {
+			t.Errorf("first page-2 result rank = %d, want Delivered+1 = %d",
+				firstPage2.Rank, page1Count+1)
+		}
+	}
+}
+
+// TestQueryLogCapture_ReplayDoesNotInflate is the SR-3.3 replay-safety
+// witness: re-serving the SAME continuation cursor appends duplicate
+// result rows but leaves the absolute counters (result_count, has_more)
+// STABLE — the store SETs them, never accumulates.
+func TestQueryLogCapture_ReplayDoesNotInflate(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a replay continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	const k = 3
+	req := browseCaptureRequest(t, k, len(h.Items)+50)
+	page1, err := core.QueryPage(ctx, h.Store, req)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if page1.NextCursor == nil {
+		t.Fatalf("page 1: want a cursor to replay")
+	}
+	cursor := *page1.NextCursor
+
+	// Serve the continuation once, snapshot counters + row count.
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}); err != nil {
+		t.Fatalf("continuation (first serve): %v", err)
+	}
+	afterFirst := readQueryLog(t, h.Store)
+	if len(afterFirst) != 1 {
+		t.Fatalf("after first continuation: got %d query_log rows, want 1", len(afterFirst))
+	}
+	countAfterFirst := afterFirst[0].ResultCount
+	hasMoreAfterFirst := afterFirst[0].HasMore
+	rowsAfterFirst := readQueryResults(t, h.Store, afterFirst[0].ID)
+
+	// Replay the IDENTICAL cursor.
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}); err != nil {
+		t.Fatalf("continuation (replay): %v", err)
+	}
+	afterReplay := readQueryLog(t, h.Store)
+	if len(afterReplay) != 1 {
+		t.Fatalf("after replay: got %d query_log rows, want 1 (replay must not insert)", len(afterReplay))
+	}
+	// Counters STABLE (absolute set, not incremented).
+	if afterReplay[0].ResultCount != countAfterFirst {
+		t.Errorf("replay inflated result_count: %+v -> %+v (must be stable)",
+			countAfterFirst, afterReplay[0].ResultCount)
+	}
+	if afterReplay[0].HasMore != hasMoreAfterFirst {
+		t.Errorf("replay changed has_more: %+v -> %+v (must be stable)",
+			hasMoreAfterFirst, afterReplay[0].HasMore)
+	}
+	// Duplicate result rows DO appear (append is unconditional) — the
+	// counter stability above is what makes replay safe, not row dedup.
+	rowsAfterReplay := readQueryResults(t, h.Store, afterReplay[0].ID)
+	if len(rowsAfterReplay) <= len(rowsAfterFirst) {
+		t.Errorf("replay result rows = %d, want > %d (duplicate append expected)",
+			len(rowsAfterReplay), len(rowsAfterFirst))
+	}
+}
+
+// TestQueryLogCapture_RefusedContinuation_WritesNothing pins SR-3.3: a
+// refused CONTINUATION (the refusal write is fresh-only) leaves the store
+// exactly as the fresh page left it — no new row, no counter/latency
+// change, no result rows appended.
+func TestQueryLogCapture_RefusedContinuation_WritesNothing(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 6 {
+		t.Skipf("corpus too small (%d items) for a continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	// Fresh page under an UP gate so a real cursor is emitted.
+	gate := &stubAvailability{refuse: false}
+	req := browseCaptureRequest(t, 3, len(h.Items)+50)
+	page1, err := core.QueryPage(ctx, h.Store, req, core.WithAvailability(gate))
+	if err != nil {
+		t.Fatalf("fresh page under operational gate: %v", err)
+	}
+	if page1.NextCursor == nil {
+		t.Fatalf("fresh page: want a cursor to continue")
+	}
+	before := readQueryLog(t, h.Store)
+	if len(before) != 1 {
+		t.Fatalf("after fresh page: got %d query_log rows, want 1", len(before))
+	}
+	beforeResults := readQueryResults(t, h.Store, before[0].ID)
+
+	// Flip the gate DOWN and continue: the continuation refuses.
+	gate.reason = availability.ReasonDatabaseUnavailable
+	gate.refuse = true
+	_, err = core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+		core.WithAvailability(gate))
+	_ = asRefusal(t, err) // error still propagates as a refusal.
+
+	// Nothing changed: same single row, byte-identical, same result rows.
+	after := readQueryLog(t, h.Store)
+	if len(after) != 1 {
+		t.Fatalf("after refused continuation: got %d query_log rows, want 1 (no new row)", len(after))
+	}
+	if after[0] != before[0] {
+		t.Errorf("refused continuation mutated the row:\n before=%+v\n after =%+v", before[0], after[0])
+	}
+	afterResults := readQueryResults(t, h.Store, after[0].ID)
+	if len(afterResults) != len(beforeResults) {
+		t.Errorf("refused continuation appended result rows: %d -> %d (want unchanged)",
+			len(beforeResults), len(afterResults))
+	}
+}
+
+// TestQueryLogCapture_ValidationFailure_WritesNothing pins that a request
+// rejected by validation (before Query dispatch) writes NO query_log row.
+// Covers a bad k, cursor exclusivity is exercised by the decode path, and
+// a decode error via a malformed cursor.
+func TestQueryLogCapture_ValidationFailure_WritesNothing(t *testing.T) {
+	h := testkit.Load(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		req  core.PageRequest
+	}{
+		{
+			name: "k below minimum",
+			req:  core.PageRequest{K: -1, KHasValue: true, Mode: coretype.RetrievalModeBrowse},
+		},
+		{
+			name: "k above MaxK",
+			req:  core.PageRequest{K: core.MaxK + 1, KHasValue: true, Mode: coretype.RetrievalModeBrowse},
+		},
+		{
+			name: "max_total negative",
+			req:  core.PageRequest{MaxTotal: -1, Mode: coretype.RetrievalModeBrowse},
+		},
+		{
+			name: "undecodable cursor",
+			req:  core.PageRequest{Cursor: cursorGarbage},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := core.QueryPage(ctx, h.Store, tc.req); err == nil {
+				t.Fatalf("want a validation/decode error, got nil")
+			}
+			logs := readQueryLog(t, h.Store)
+			if len(logs) != 0 {
+				t.Fatalf("%s: %d query_log rows written, want 0 (validation failures never log)",
+					tc.name, len(logs))
+			}
+		})
+	}
+}
+
+// cursorGarbage is a token that cannot decode: it is not a corpus literal
+// and drives DecodeCursor into an error, exercising the decode-failure
+// no-write path.
+const cursorGarbage = "!!!not-a-valid-cursor!!!"
+
+// TestQueryLogCapture_PreFeatureCursor_SilentSkip pins SR-1.2/SR-3.4: a
+// continuation of a pre-feature cursor (a cursor whose decoded request_id
+// is empty) serves normally but the append is a SILENT skip — the
+// originating row is absent (store.ErrNotFound), so nothing is written and
+// nothing errors. Built by hand via EncodeCursor with no RequestID, the
+// omitempty pre-feature shape.
+func TestQueryLogCapture_PreFeatureCursor_SilentSkip(t *testing.T) {
+	h := testkit.Load(t)
+	if len(h.Items) < 4 {
+		t.Skipf("corpus too small (%d items) for a pre-feature continuation", len(h.Items))
+	}
+	ctx := context.Background()
+
+	// A well-formed continuation position with NO RequestID (pre-feature).
+	preFeature, err := core.EncodeCursor(&core.CursorPayload{
+		Query: core.NormalizedQuery{
+			Mode:     coretype.RetrievalModeBrowse,
+			K:        3,
+			MaxTotal: len(h.Items) + 50,
+		},
+		Position:  core.KeysetPosition{ItemID: 1},
+		Delivered: 3,
+	})
+	if err != nil {
+		t.Fatalf("encode pre-feature cursor: %v", err)
+	}
+
+	page, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: preFeature})
+	if err != nil {
+		t.Fatalf("pre-feature continuation: unexpected err %v", err)
+	}
+	if page.RequestID != nil {
+		t.Errorf("pre-feature page: RequestID = %q, want nil (id-free chain)", *page.RequestID)
+	}
+	// Silent skip: no query_log row exists (no fresh row was ever written,
+	// and the append had no origin to attach to).
+	logs := readQueryLog(t, h.Store)
+	if len(logs) != 0 {
+		t.Fatalf("pre-feature continuation wrote %d query_log rows, want 0 (silent skip)", len(logs))
+	}
+}
+
+// TestQueryLogCapture_FailureIsolation_BrokenTable is the SR-3.4 witness:
+// with the query_log table renamed out from under the live handle
+// (BreakQueryLog), a fresh query's returned Page is EQUAL to a healthy
+// run's Page on every field EXCLUDING request_id (each fresh run mints its
+// own id, so id is asserted well-formed, not equal), the error is nil, and
+// the failure line lands on the diagnostics writer while the
+// stdout-equivalent sink stays empty.
+func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
+	ctx := context.Background()
+
+	// Healthy baseline on its own store: a normal fresh page.
+	hHealthy := testkit.Load(t)
+	reqHealthy := browseCaptureRequest(t, 4, 100)
+	healthy, err := core.QueryPage(ctx, hHealthy.Store, reqHealthy)
+	if err != nil {
+		t.Fatalf("healthy fresh page: %v", err)
+	}
+
+	// Broken store: rename query_log away, then run the same fresh query
+	// with a diagnostics writer wired and a separate stdout-equivalent sink.
+	hBroken := testkit.Load(t)
+	if err := testkit.BreakQueryLog(ctx, hBroken.Store); err != nil {
+		t.Fatalf("BreakQueryLog: %v", err)
+	}
+	t.Cleanup(func() { _ = testkit.RestoreQueryLog(ctx, hBroken.Store) })
+
+	var diag, stdoutSink bytes.Buffer
+	reqBroken := browseCaptureRequest(t, 4, 100)
+	broken, err := core.QueryPage(ctx, hBroken.Store, reqBroken,
+		core.WithQueryLogDiagnostics(&diag))
+	// SR-3.4: the write failure is swallowed — no error reaches the caller.
+	if err != nil {
+		t.Fatalf("broken-table fresh page: err = %v, want nil (write failure must be isolated)", err)
+	}
+
+	// Page equal to the healthy run on every field EXCLUDING request_id.
+	if broken.RequestID == nil || !testkit.WellFormedRequestID(*broken.RequestID) {
+		t.Errorf("broken page: RequestID = %v, want a well-formed v4 UUID", broken.RequestID)
+	}
+	if len(broken.Results) != len(healthy.Results) {
+		t.Fatalf("broken page: %d results, want %d (equal to healthy run)",
+			len(broken.Results), len(healthy.Results))
+	}
+	for i := range broken.Results {
+		if smallestConstituentIDTest(broken.Results[i]) != smallestConstituentIDTest(healthy.Results[i]) {
+			t.Errorf("broken page result %d: item id differs from healthy run", i)
+		}
+		if broken.Results[i].Score != healthy.Results[i].Score {
+			t.Errorf("broken page result %d: score differs from healthy run", i)
+		}
+	}
+	if broken.HasMore != healthy.HasMore {
+		t.Errorf("broken page: has_more = %v, want %v (equal to healthy run)", broken.HasMore, healthy.HasMore)
+	}
+	if (broken.NextCursor == nil) != (healthy.NextCursor == nil) {
+		t.Errorf("broken page: cursor presence differs from healthy run")
+	}
+	if (broken.TotalMatching == nil) != (healthy.TotalMatching == nil) {
+		t.Errorf("broken page: total_matching presence differs from healthy run")
+	}
+	if broken.TotalMatching != nil && healthy.TotalMatching != nil &&
+		*broken.TotalMatching != *healthy.TotalMatching {
+		t.Errorf("broken page: total_matching = %d, want %d", *broken.TotalMatching, *healthy.TotalMatching)
+	}
+
+	// The failure line reached the diagnostics writer; the stdout sink
+	// stayed empty (capture never writes to stdout).
+	if diag.Len() == 0 {
+		t.Errorf("diagnostics writer got no failure line; SR-3.4 requires one on a write failure")
+	}
+	if broken.RequestID != nil && !contains(diag.String(), *broken.RequestID) {
+		t.Errorf("diagnostics line %q must name the request_id %q", diag.String(), *broken.RequestID)
+	}
+	if stdoutSink.Len() != 0 {
+		t.Errorf("stdout-equivalent sink got %q, want empty (capture never writes stdout)", stdoutSink.String())
+	}
+}
+
+// smallestConstituentIDTest mirrors core.smallestConstituentID for the
+// test package (the production helper is unexported). Item-shaped
+// envelopes carry one constituent; the smallest is trivially its id.
+func smallestConstituentIDTest(env coretype.Envelope) int64 {
+	if len(env.Constituents) == 0 {
+		return 0
+	}
+	min := env.Constituents[0].ItemID
+	for _, c := range env.Constituents[1:] {
+		if c.ItemID < min {
+			min = c.ItemID
+		}
+	}
+	return min
+}

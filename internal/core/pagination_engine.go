@@ -55,20 +55,37 @@ import (
 // is nil on the final page so JSON serialization omits the key
 // entirely (design pin: cursor field ABSENT, not present-but-empty).
 func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...QueryOption) (*Page, error) {
+	// Monotonic entry instant for the SR-1.1 latency_ms measurement,
+	// captured BEFORE validation so a fresh-gate refusal's latency also
+	// covers the full entry-to-refusal span. time.Since reads the
+	// monotonic clock, so latency is immune to wall-clock adjustments and
+	// is independent of the frozen refTime (which is the log ROW timestamp,
+	// not the latency origin).
+	entry := time.Now()
+
 	k, maxTotal, err := validatePageRequest(req)
 	if err != nil {
 		return nil, err
 	}
 
-	// Resolve the SR-3.1 surface label ONCE from the caller's opts,
-	// defaulting to SurfaceDirect when no binding passed WithSurface. This
-	// is the single resolution seam the query-log capture stage (SR-3,
-	// Task 2) reads; it is positioned here — before the fresh/resume
-	// branch and the Query dispatch — so the capture write can name the
-	// surface on every returned Page (fresh, resumed, refused, or quota-
-	// exhausted). Carried but otherwise unused pending Task 2.
-	surface := resolveSurface(opts)
-	_ = surface
+	// Resolve the SR-3 capture config ONCE from the caller's opts: the
+	// SR-3.1 surface label (defaulting to SurfaceDirect when no binding
+	// passed WithSurface), the SR-3.4 diagnostics sink (nil = silent), and
+	// the logging-enabled gate (DEFAULT ENABLED). This is the single
+	// resolution seam the query-log capture stage reads; it is positioned
+	// here — before the fresh/resume branch and the Query dispatch — so the
+	// capture write can name the surface on every returned Page (fresh,
+	// resumed, refused, or quota-exhausted).
+	var logCfg queryConfig
+	for _, o := range opts {
+		o(&logCfg)
+	}
+	surface := logCfg.surface
+	if surface == "" {
+		surface = SurfaceDirect
+	}
+	logEnabled := logCfg.queryLoggingEnabled()
+	logDiag := logCfg.queryLogDiag
 
 	// Fresh-vs-resume branching. On resume, we take the normalized
 	// query, delivered count, position, and reference time from the
@@ -206,6 +223,21 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// fetch runs on this path, so the total always comes from COUNT(*).
 	quota := maxTotal - delivered
 	if quota <= 0 {
+		// SR-3.3 ruling (final): the quota-exhausted early return is a
+		// SERVED continuation slice (an empty page, no cursor), so it
+		// performs the SAME absolute append as any other continuation page:
+		// zero result rows, result_count = cursor Delivered, has_more =
+		// false. Absolute counters make this replay-safe — a re-served
+		// exhausted page re-sets the row to the identical values without
+		// inflating anything. Only when logging is enabled and the cursor
+		// carried a request_id (non-pre-feature); store.ErrNotFound is
+		// silent, latency is never touched (append API omits it), and the
+		// returned Page is untouched regardless of write outcome. quota<=0
+		// only arises on a continuation (a fresh query has delivered=0 and
+		// a validated maxTotal>=1), so no fresh-insert path is reachable here.
+		if logEnabled && requestID != "" {
+			swallowAppendQueryResults(ctx, s, logDiag, requestID, nil, int64(delivered), false)
+		}
 		return attachBrowseTotal(stampRequestID(&Page{Results: make([]coretype.Envelope, 0), HasMore: false}))
 	}
 	pageSize := k
@@ -265,6 +297,32 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		var refusal *QueryRefusalError
 		if errors.As(err, &refusal) {
 			refusal.RequestID = requestID
+			// SR-3.2 fresh-gate refusal capture: a FRESH query refused by
+			// the availability gate writes ONE refused=1 row (reason, zero
+			// result rows, result_count=0, has_more=0, latency entry-to-
+			// refusal). Continuation refusals write NOTHING — the refusal
+			// write is fresh-only (SR-3.3) — and a disabled logger writes
+			// nothing. Non-refusal Query errors and all validation failures
+			// fall outside this errors.As branch, so they write nothing;
+			// the propagated error is untouched regardless.
+			if logEnabled && req.Cursor == "" {
+				rec := buildQueryLogRecord(queryLogInputs{
+					requestID:     requestID,
+					timestamp:     refTime.Unix(),
+					surface:       surface,
+					text:          norm.Text,
+					mode:          mode,
+					filterSpec:    norm.Filter,
+					k:             norm.K,
+					halfLifeDays:  norm.HalfLifeDays,
+					refused:       true,
+					refusalReason: refusal.Reason,
+					latencyMS:     time.Since(entry).Milliseconds(),
+					resultCount:   0,
+					hasMore:       false,
+				})
+				swallowInsertQueryLog(ctx, s, logDiag, rec, nil)
+			}
 		}
 		return nil, err
 	}
@@ -314,6 +372,50 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 			return nil, fmt.Errorf("core.QueryPage: encode cursor: %w", err)
 		}
 		page.NextCursor = &tok
+	}
+
+	// SR-3.1/3.3 capture of an executed page. The page is fully assembled
+	// above (Results, HasMore, TotalMatching, NextCursor); latency is
+	// measured HERE so it covers entry-to-page-assembly but EXCLUDES the
+	// write itself (the wrappers below are pure side effects). Two shapes:
+	//
+	//   - Fresh (req.Cursor == ""): InsertQueryLog writes ONE query_log row
+	//     + n query_results rows in one transaction. result_count is the
+	//     page's delivered count (page-1 absolute); ranks are 1..n; has_more
+	//     is the page value; latency is the measured span.
+	//   - Continuation (non-empty decoded request_id): AppendQueryResults
+	//     appends this page's rows under the originating row, ranks
+	//     continuing Delivered+1..Delivered+n, with ABSOLUTE result_count =
+	//     cursor Delivered + page count and has_more = page value. latency
+	//     is NEVER passed to the append API (it belongs to the fresh query).
+	//     A pre-feature cursor (empty decoded request_id) skips entirely.
+	//     store.ErrNotFound is silent; other failures hit logDiag only.
+	//
+	// Both wrappers are failure-swallowing (SR-3.4): the returned Page and
+	// error are untouched regardless of write outcome. A disabled logger
+	// writes nothing on either path.
+	if logEnabled {
+		if req.Cursor == "" {
+			rec := buildQueryLogRecord(queryLogInputs{
+				requestID:    requestID,
+				timestamp:    refTime.Unix(),
+				surface:      surface,
+				text:         norm.Text,
+				mode:         mode,
+				filterSpec:   norm.Filter,
+				k:            norm.K,
+				halfLifeDays: norm.HalfLifeDays,
+				refused:      false,
+				latencyMS:    time.Since(entry).Milliseconds(),
+				resultCount:  int64(len(pageEnvs)),
+				hasMore:      hasMore,
+			})
+			rows := buildQueryResultRows(pageEnvs, 1)
+			swallowInsertQueryLog(ctx, s, logDiag, rec, rows)
+		} else if requestID != "" {
+			rows := buildQueryResultRows(pageEnvs, int64(delivered)+1)
+			swallowAppendQueryResults(ctx, s, logDiag, requestID, rows, int64(newDelivered), hasMore)
+		}
 	}
 	return page, nil
 }

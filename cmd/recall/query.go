@@ -273,6 +273,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithSurface(core.SurfaceCLI),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
+				// SR-3.4 query-log diagnostics on the command's stderr —
+				// NEVER stdout (stdout carries the query result payload).
+				// Logging stays at its default (enabled); Epic 4 wires
+				// RECALL_QUERY_LOG.
+				core.WithQueryLogDiagnostics(stderr),
 			)
 			if err != nil {
 				// SR-8 query-refusal gate: the availability aggregator

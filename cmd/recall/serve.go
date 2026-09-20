@@ -421,8 +421,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				rest.New(restPort, buildRESTDeps(rt, availProbes)),
-				mcp.New(mcpPort, buildMCPDeps(rt, availProbes)),
+				rest.New(restPort, buildRESTDeps(rt, availProbes, stderr)),
+				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr)),
 			)
 
 			runDone := make(chan error, 1)
@@ -620,11 +620,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // where SR-3.1 attaches the surface label so no label logic leaks into
 // the surface packages. The store handle lives on the Runtime and
 // reaches the handlers through closure capture.
-func buildQueryClosure(rt *serve.Runtime, surface core.Surface) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 		opts := []core.QueryOption{core.WithSurface(surface)}
 		if rt.Embedder != nil {
 			opts = append(opts, core.WithEmbedder(rt.Embedder))
+		}
+		// SR-3.4 query-log diagnostics: the serve process's log stream
+		// (stderr) receives at most one line when a query-log write fails.
+		// Logging itself stays at its default (enabled); Epic 4 wires
+		// RECALL_QUERY_LOG. No other logging logic lives in serve wiring.
+		if diag != nil {
+			opts = append(opts, core.WithQueryLogDiagnostics(diag))
 		}
 		// SR-4.2 pre-dispatch refusal gate. Passed at every query
 		// call site so no mode (semantic, lexical, hybrid, browse)
@@ -663,9 +670,9 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // neither depends on the other); the shared builders above keep the
 // wiring DRY without dragging a shared package into existence for two
 // functions.
-func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
+func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer) mcp.Deps {
 	return mcp.Deps{
-		Query:    buildQueryClosure(rt, core.SurfaceMCP),
+		Query:    buildQueryClosure(rt, core.SurfaceMCP, diag),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}
@@ -673,9 +680,9 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider) mcp.Deps {
 
 // buildRESTDeps assembles the REST surface's Deps from the shared
 // closures. See buildMCPDeps for the DRY / duplication rationale.
-func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider) rest.Deps {
+func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer) rest.Deps {
 	return rest.Deps{
-		Query:    buildQueryClosure(rt, core.SurfaceREST),
+		Query:    buildQueryClosure(rt, core.SurfaceREST, diag),
 		Annotate: buildAnnotateClosure(rt),
 		Status:   buildStatusClosure(prov),
 	}
