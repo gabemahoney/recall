@@ -25,7 +25,7 @@ type QueryResult struct {
 	// RawInvocation is the verbatim `recall query ...` command string as
 	// the skill authored it (pre-resolution: IDs or names as written)
 	// — SR-9 additive field. Populated for EVERY designated question,
-	// including those grading F on parse-error or unmapped-flag.
+	// including those grading F on parse-error.
 	// Coexists with the post-resolution Argv below.
 	RawInvocation string   `json:"raw_invocation,omitempty"`
 	Argv          []string `json:"argv,omitempty"`
@@ -122,7 +122,7 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 		Expected: q.Expected,
 	}
 	// raw_invocation is recorded whenever the seam preserved one — this
-	// covers OK plans AND parse-error/unmapped-flag F rows (SR-9).
+	// covers OK plans AND parse-error F rows (SR-9).
 	res.RawInvocation = outcome.RawInvocation
 	if !outcome.OK {
 		res.Grade, res.Error = "F", outcome.Err

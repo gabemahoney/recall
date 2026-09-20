@@ -4,11 +4,12 @@ package harness
 // SR-13.5). Every positive-case scope/author value comes from the SAME
 // entry of the loaded corpus manifest, so ID and name cannot drift and
 // no Slack literals appear in this file. All tests are hermetic — no
-// binary build, no network, no subprocess — and cover the three
-// mutually-distinguishable outcome classes: CaptureOK,
-// CaptureUnmappedFlag, and CaptureParseError.
+// binary build, no network, no subprocess — and cover the two
+// mutually-distinguishable outcome classes: CaptureOK and
+// CaptureParseError.
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -51,45 +52,174 @@ func TestCaptureFullFlagMapping(t *testing.T) {
 		K:            12,
 		HalfLifeDays: "7",
 	}
-	if got.Plan != want {
+	if !reflect.DeepEqual(got.Plan, want) {
 		t.Fatalf("plan = %+v\nwant %+v", got.Plan, want)
 	}
 }
 
-// TestCaptureUnmappedByDesignFlags — each of the four SR-4.3 flags
-// yields CaptureUnmappedFlag with UnmappedFlag set (never a parse
-// error). Both spellings — space-separated and `=` — are exercised.
-// (--half-life-days left this set 2026-09-20 and is now mapped; see
-// TestCaptureHalfLifeDays.)
-func TestCaptureUnmappedByDesignFlags(t *testing.T) {
+// TestCaptureFourFlagsNowMapped — b.uez regression guard. The four
+// flags --filter, --source, --max-total, --cursor were once "unmapped
+// by design": any invocation carrying one classified CaptureUnmappedFlag
+// and was auto-F'd. They are real, registered `recall query` flags, so
+// the harness now maps them to the Plan. Each lands on its Plan field
+// (never a parse error) in BOTH the space-separated and `=` spellings.
+// The pre-fix failing case is `recall query hello --filter x`: it used
+// to be CaptureUnmappedFlag; it now MUST be CaptureOK with
+// Plan.Filter == ["x"].
+func TestCaptureFourFlagsNowMapped(t *testing.T) {
 	cases := []struct {
-		flag string
+		name  string
+		flag  string
+		value string
+		check func(t *testing.T, p Plan)
 	}{
-		{"--filter"},
-		{"--source"},
-		{"--max-total"},
-		{"--cursor"},
+		{"filter", "--filter", "starred", func(t *testing.T, p Plan) {
+			if len(p.Filter) != 1 || p.Filter[0] != "starred" {
+				t.Fatalf("Plan.Filter = %v, want [starred]", p.Filter)
+			}
+		}},
+		{"source", "--source", "slack", func(t *testing.T, p Plan) {
+			if p.Source != "slack" {
+				t.Fatalf("Plan.Source = %q, want %q", p.Source, "slack")
+			}
+		}},
+		{"max-total", "--max-total", "50", func(t *testing.T, p Plan) {
+			if p.MaxTotal != 50 {
+				t.Fatalf("Plan.MaxTotal = %d, want 50", p.MaxTotal)
+			}
+		}},
+		{"cursor", "--cursor", "abc123", func(t *testing.T, p Plan) {
+			if p.Cursor != "abc123" {
+				t.Fatalf("Plan.Cursor = %q, want %q", p.Cursor, "abc123")
+			}
+		}},
 	}
 	for _, tc := range cases {
-		t.Run(tc.flag+"-space", func(t *testing.T) {
-			got := ParseInvocation("recall query hello " + tc.flag + " somevalue")
-			if got.Class != CaptureUnmappedFlag {
-				t.Fatalf("class = %v, want CaptureUnmappedFlag (err=%q)", got.Class, got.Err)
+		t.Run(tc.name+"-space", func(t *testing.T) {
+			got := ParseInvocation("recall query hello " + tc.flag + " " + tc.value)
+			if got.Class != CaptureOK {
+				t.Fatalf("class = %v, want CaptureOK (err=%q)", got.Class, got.Err)
 			}
-			if got.UnmappedFlag != tc.flag {
-				t.Fatalf("UnmappedFlag = %q, want %q", got.UnmappedFlag, tc.flag)
-			}
+			tc.check(t, got.Plan)
 		})
-		t.Run(tc.flag+"-equals", func(t *testing.T) {
-			got := ParseInvocation("recall query hello " + tc.flag + "=somevalue")
-			if got.Class != CaptureUnmappedFlag {
-				t.Fatalf("class = %v, want CaptureUnmappedFlag (err=%q)", got.Class, got.Err)
+		t.Run(tc.name+"-equals", func(t *testing.T) {
+			got := ParseInvocation("recall query hello " + tc.flag + "=" + tc.value)
+			if got.Class != CaptureOK {
+				t.Fatalf("class = %v, want CaptureOK (err=%q)", got.Class, got.Err)
 			}
-			if got.UnmappedFlag != tc.flag {
-				t.Fatalf("UnmappedFlag = %q, want %q", got.UnmappedFlag, tc.flag)
+			tc.check(t, got.Plan)
+		})
+	}
+}
+
+// TestCaptureFilterRepeatable — --filter is REPEATABLE (mirrors the
+// CLI's StringArrayVar): each occurrence appends one element and order
+// is preserved. Mixed spellings (`--filter a --filter=b`) must produce
+// Plan.Filter == ["a", "b"].
+func TestCaptureFilterRepeatable(t *testing.T) {
+	got := ParseInvocation("recall query hello --filter a --filter=b --filter c")
+	if got.Class != CaptureOK {
+		t.Fatalf("class = %v, want CaptureOK (err=%q)", got.Class, got.Err)
+	}
+	want := []string{"a", "b", "c"}
+	if !reflect.DeepEqual(got.Plan.Filter, want) {
+		t.Fatalf("Plan.Filter = %v, want %v (order-preserving append)", got.Plan.Filter, want)
+	}
+}
+
+// TestCaptureMaxTotalNonIntegerIsParseError — --max-total parses like
+// --k: a non-integer value is a parse error, never CaptureOK.
+func TestCaptureMaxTotalNonIntegerIsParseError(t *testing.T) {
+	got := ParseInvocation("recall query hello --max-total fifty")
+	if got.Class != CaptureParseError {
+		t.Fatalf("class = %v, want CaptureParseError; err=%q", got.Class, got.Err)
+	}
+}
+
+// TestCaptureFourFlagsMissingValueIsParseError — each of the four flags
+// requires a value; a trailing occurrence with none is a parse error.
+func TestCaptureFourFlagsMissingValueIsParseError(t *testing.T) {
+	for _, flag := range []string{"--filter", "--source", "--max-total", "--cursor"} {
+		t.Run(flag, func(t *testing.T) {
+			got := ParseInvocation("recall query hello " + flag)
+			if got.Class != CaptureParseError {
+				t.Fatalf("class = %v, want CaptureParseError; err=%q", got.Class, got.Err)
 			}
 		})
 	}
+}
+
+// TestCaptureFourFlagsRoundTripThroughArgs — a Plan carrying all four
+// flags re-renders through Executor.Args: one `--filter <v>` per element
+// in order, --source, --max-total, and --cursor. This mirrors the
+// --half-life-days / --intent Args precedent. --max-total at 0 is
+// omitted (asserted in a subtest).
+func TestCaptureFourFlagsRoundTripThroughArgs(t *testing.T) {
+	t.Run("all-four-rendered", func(t *testing.T) {
+		cmd := "recall query hello --filter a --filter b --source slack" +
+			" --max-total 25 --cursor pg2"
+		got := ParseInvocation(cmd)
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		// Repeated --filter re-emitted once per element, in order.
+		var filters []string
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--filter" {
+				filters = append(filters, argv[i+1])
+			}
+		}
+		if !reflect.DeepEqual(filters, []string{"a", "b"}) {
+			t.Fatalf("Args --filter emissions = %v, want [a b]", filters)
+		}
+		joined := strings.Join(argv, " ")
+		for _, want := range []string{"--source slack", "--max-total 25", "--cursor pg2"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("Args missing %q: %v", want, argv)
+			}
+		}
+	})
+	t.Run("max-total-negative-rendered", func(t *testing.T) {
+		// A negative authored value re-renders so it reaches the CLI and
+		// fails there (must be >= 1), rather than being silently dropped
+		// and graded on results the real invocation would never produce.
+		got := ParseInvocation("recall query hello --max-total -5")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.MaxTotal != -5 {
+			t.Fatalf("Plan.MaxTotal = %d, want -5", got.Plan.MaxTotal)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		if joined := strings.Join(argv, " "); !strings.Contains(joined, "--max-total -5") {
+			t.Fatalf("Args missing %q: %v", "--max-total -5", argv)
+		}
+	})
+	t.Run("max-total-zero-omitted", func(t *testing.T) {
+		got := ParseInvocation("recall query hello --source slack")
+		if got.Class != CaptureOK {
+			t.Fatalf("class = %v err=%q", got.Class, got.Err)
+		}
+		if got.Plan.MaxTotal != 0 {
+			t.Fatalf("Plan.MaxTotal = %d, want 0", got.Plan.MaxTotal)
+		}
+		argv, err := identityExecutor().Args(got.Plan)
+		if err != nil {
+			t.Fatalf("Args: %v", err)
+		}
+		for _, a := range argv {
+			if a == "--max-total" {
+				t.Fatalf("Args emitted --max-total for MaxTotal==0: %v", argv)
+			}
+		}
+	})
 }
 
 // TestCaptureJSONStripped — `--json` present is silently dropped; the
@@ -221,8 +351,7 @@ func TestCaptureExplicitInvalidModePassesVerbatim(t *testing.T) {
 // (2026-09-20, b.b81 follow-up): a numeric value lands on
 // Plan.HalfLifeDays verbatim (fractional accepted; range checks are
 // the CLI's job, mirroring --k), and it round-trips through
-// Executor.Args. A non-numeric value is a parse error, never
-// CaptureUnmappedFlag.
+// Executor.Args. A non-numeric value is a parse error.
 func TestCaptureHalfLifeDays(t *testing.T) {
 	t.Run("numeric-verbatim", func(t *testing.T) {
 		got := ParseInvocation("recall query hello --mode hybrid --half-life-days 7")
@@ -267,9 +396,9 @@ func TestCaptureHalfLifeDays(t *testing.T) {
 // TestCaptureIntent — --intent is a mapped flag (b.vfd): a free-form
 // value (spaces included) lands on Plan.Intent verbatim with no
 // validation, mirroring --mode/--author. Both spellings parse, it
-// round-trips through Executor.Args verbatim, and it is never
-// CaptureUnmappedFlag or CaptureParseError. Absent --intent leaves
-// Plan.Intent empty and re-renders argv without the flag.
+// round-trips through Executor.Args verbatim, and it is never a
+// CaptureParseError. Absent --intent leaves Plan.Intent empty and
+// re-renders argv without the flag.
 func TestCaptureIntent(t *testing.T) {
 	const phrase = "find the on-call rotation policy"
 
@@ -332,11 +461,8 @@ func TestCaptureIntent(t *testing.T) {
 			}
 		}
 	})
-	t.Run("never-unmapped-or-parse-error", func(t *testing.T) {
+	t.Run("never-parse-error", func(t *testing.T) {
 		got := ParseInvocation("recall query hello --intent \"" + phrase + "\"")
-		if got.Class == CaptureUnmappedFlag {
-			t.Fatalf("--intent classified CaptureUnmappedFlag (flag=%q)", got.UnmappedFlag)
-		}
 		if got.Class == CaptureParseError {
 			t.Fatalf("--intent classified CaptureParseError: %q", got.Err)
 		}
@@ -370,7 +496,7 @@ func TestCaptureKNonIntegerIsParseError(t *testing.T) {
 }
 
 // TestCaptureUnknownFlagIsParseError — a flag the parser does not know
-// (and is not on the unmapped-by-design list) is a parse error.
+// is a parse error.
 func TestCaptureUnknownFlagIsParseError(t *testing.T) {
 	got := ParseInvocation("recall query hello --nope")
 	if got.Class != CaptureParseError {
@@ -413,8 +539,8 @@ func TestCaptureTokenizerRejections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ParseInvocation(tc.cmd)
 			if got.Class != CaptureParseError {
-				t.Fatalf("class = %v want CaptureParseError; err=%q; plan=%+v; flag=%q",
-					got.Class, got.Err, got.Plan, got.UnmappedFlag)
+				t.Fatalf("class = %v want CaptureParseError; err=%q; plan=%+v",
+					got.Class, got.Err, got.Plan)
 			}
 		})
 	}
@@ -453,36 +579,33 @@ func TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs(t *testing.T) {
 	}
 }
 
-// TestCaptureThreeClassesMutuallyDistinguishable — one representative
-// per class must arrive with a different Class discriminator, so
-// downstream callers can branch on Class alone.
-func TestCaptureThreeClassesMutuallyDistinguishable(t *testing.T) {
-	ok := ParseInvocation("recall query hello")
-	unmapped := ParseInvocation("recall query hello --filter x")
+// TestCaptureTwoClassesMutuallyDistinguishable — one representative per
+// class must arrive with a different Class discriminator, so downstream
+// callers can branch on Class alone. Since b.uez there are exactly two
+// classes: CaptureOK and CaptureParseError. The former `--filter` case
+// (once CaptureUnmappedFlag) is now CaptureOK.
+func TestCaptureTwoClassesMutuallyDistinguishable(t *testing.T) {
+	ok := ParseInvocation("recall query hello --filter x")
 	parseErr := ParseInvocation("recall query hello --nope")
 
 	if ok.Class != CaptureOK {
 		t.Fatalf("ok class = %v", ok.Class)
 	}
-	if unmapped.Class != CaptureUnmappedFlag {
-		t.Fatalf("unmapped class = %v", unmapped.Class)
+	if len(ok.Plan.Filter) != 1 || ok.Plan.Filter[0] != "x" {
+		t.Fatalf("ok Plan.Filter = %v, want [x]", ok.Plan.Filter)
 	}
 	if parseErr.Class != CaptureParseError {
 		t.Fatalf("parseErr class = %v", parseErr.Class)
 	}
-	if ok.Class == unmapped.Class || ok.Class == parseErr.Class || unmapped.Class == parseErr.Class {
-		t.Fatalf("classes collide: ok=%v unmapped=%v parseErr=%v",
-			ok.Class, unmapped.Class, parseErr.Class)
+	if ok.Class == parseErr.Class {
+		t.Fatalf("classes collide: ok=%v parseErr=%v", ok.Class, parseErr.Class)
 	}
-	// The unmapped result carries the flag name; the parse-error
-	// result carries a non-empty Err; the OK result carries neither.
-	if unmapped.UnmappedFlag == "" {
-		t.Fatal("unmapped result missing UnmappedFlag")
-	}
+	// The parse-error result carries a non-empty Err; the OK result
+	// carries none.
 	if parseErr.Err == "" {
 		t.Fatal("parse-error result missing Err")
 	}
-	if ok.UnmappedFlag != "" || ok.Err != "" {
-		t.Fatalf("ok result has stray fields: %+v", ok)
+	if ok.Err != "" {
+		t.Fatalf("ok result has stray Err: %+v", ok)
 	}
 }

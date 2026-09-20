@@ -2,16 +2,10 @@ package harness
 
 // Capture parser: turns a designated `recall query ...` invocation —
 // recorded AS THE AGENT AUTHORED IT, one verbatim command-line string
-// per query ID (SR-1.5) — into the existing Plan struct with three
+// per query ID (SR-1.5) — into the existing Plan struct with two
 // programmatically distinguishable outcomes:
 //
 //   - CaptureOK: a Plan, ready to feed Executor.Run.
-//   - CaptureUnmappedFlag: one of the four unmapped-by-design flags
-//     (--filter, --source, --max-total, --cursor) appeared; the
-//     grading path scores this "F by design" (SR-4.3). --half-life-days
-//     left this set on 2026-09-20 (b.b81 follow-up): it is a retrieval-
-//     strategy knob the planner is now legitimately steered toward,
-//     unlike the remaining four, which are pagination/source plumbing.
 //   - CaptureParseError: unparseable argv, unknown flag, missing flag
 //     value, a stray --state-dir, a second positional, non-integer --k,
 //     unsupported shell syntax, or a non-`recall query` command
@@ -34,9 +28,6 @@ type CaptureClass int
 const (
 	// CaptureOK: the argv parsed cleanly and Plan is populated.
 	CaptureOK CaptureClass = iota
-	// CaptureUnmappedFlag: one of the SR-4.3 unmapped-by-design flags
-	// was present. Grading path scores F by design.
-	CaptureUnmappedFlag
 	// CaptureParseError: the string / argv could not be mapped to a
 	// Plan. Grading path scores F for the question, never aborts.
 	CaptureParseError
@@ -44,29 +35,17 @@ const (
 
 // CaptureResult carries the outcome of parsing one designated
 // invocation. Exactly one of Plan / Err is meaningful depending on
-// Class; UnmappedFlag names the offending flag when Class ==
-// CaptureUnmappedFlag.
+// Class.
 type CaptureResult struct {
-	Class        CaptureClass
-	Plan         Plan
-	UnmappedFlag string
-	Err          string
-}
-
-// unmappedByDesign is the SR-4.3 set: these flags belong to the CLI
-// but the harness intentionally does not project them onto Plan, so
-// the grading path can distinguish "agent used a real recall flag we
-// don't score" from "agent typed garbage".
-var unmappedByDesign = map[string]struct{}{
-	"--filter":    {},
-	"--source":    {},
-	"--max-total": {},
-	"--cursor":    {},
+	Class CaptureClass
+	Plan  Plan
+	Err   string
 }
 
 // ParseInvocation is the pinned seam contract consumed by the batch
 // seam Epic (t1.ou8.1a): one verbatim command-line string in, one
-// classified CaptureResult out. Callers must not tokenize.
+// classified CaptureResult out (two classes: OK / parse error).
+// Callers must not tokenize.
 func ParseInvocation(cmdline string) CaptureResult {
 	argv, err := tokenize(cmdline)
 	if err != nil {
@@ -97,9 +76,14 @@ func ParseInvocation(cmdline string) CaptureResult {
 //     as a float; range checks are the CLI's job, mirroring --k)
 //   - --intent VAL    -> Plan.Intent verbatim (free-form string, no
 //     validation, mirroring --mode/--author)
+//   - --filter VAL    -> APPENDED to Plan.Filter verbatim (repeatable;
+//     each occurrence adds one element, mirroring the CLI's
+//     StringArrayVar)
+//   - --source VAL    -> Plan.Source verbatim
+//   - --max-total VAL -> Plan.MaxTotal (must be integer; no range
+//     check, mirroring --k)
+//   - --cursor VAL    -> Plan.Cursor verbatim
 //   - --json          -> silently stripped (never an error)
-//   - --filter/--source/--max-total/--cursor
-//     -> CaptureUnmappedFlag naming the flag
 //   - both `--flag value` and `--flag=value` spellings parse
 //   - any other flag (including --state-dir), missing value, or a
 //     bare `-x` short option -> CaptureParseError
@@ -156,30 +140,11 @@ func MapArgv(argv []string) CaptureResult {
 			continue
 		}
 
-		// Unmapped-by-design: still consume the value if it's in a
-		// following token, so we return the F-by-design classification
-		// (not a parse error) naming this flag.
-		if _, ok := unmappedByDesign[flag]; ok {
-			if !haveValue {
-				if i+1 >= len(argv) {
-					return CaptureResult{
-						Class: CaptureParseError,
-						Err:   fmt.Sprintf("flag %s missing value", flag),
-					}
-				}
-				i++
-			}
-			return CaptureResult{
-				Class:        CaptureUnmappedFlag,
-				UnmappedFlag: flag,
-				Err:          fmt.Sprintf("unmapped-by-design flag: %s", flag),
-			}
-		}
-
 		// Mapped flags. All require a value.
 		switch flag {
 		case "--mode", "--scope", "--author", "--after", "--before", "--k",
-			"--half-life-days", "--intent":
+			"--half-life-days", "--intent", "--filter", "--source",
+			"--max-total", "--cursor":
 			if !haveValue {
 				if i+1 >= len(argv) {
 					return CaptureResult{
@@ -220,6 +185,21 @@ func MapArgv(argv []string) CaptureResult {
 				plan.HalfLifeDays = value
 			case "--intent":
 				plan.Intent = value
+			case "--filter":
+				plan.Filter = append(plan.Filter, value)
+			case "--source":
+				plan.Source = value
+			case "--max-total":
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					return CaptureResult{
+						Class: CaptureParseError,
+						Err:   fmt.Sprintf("--max-total value %q is not an integer", value),
+					}
+				}
+				plan.MaxTotal = n
+			case "--cursor":
+				plan.Cursor = value
 			}
 		default:
 			return CaptureResult{

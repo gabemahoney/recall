@@ -202,10 +202,9 @@ func TestLiveClaudeSmoke(t *testing.T) {
 	// a designation. In seam terms: every row EXCEPT the SR-6
 	// per-question failure classes whose failure precedes designation
 	// (missing-entry, no-designation, duplicate-designation). Parse-
-	// error and unmapped-flag rows still carry RawInvocation. We
-	// approximate this by checking that any row whose grade is
-	// non-F, OR whose error prefix indicates parse-error / unmapped-
-	// flag, has a non-empty RawInvocation.
+	// error rows still carry RawInvocation. We approximate this by
+	// checking that any row whose grade is non-F, OR whose error prefix
+	// indicates parse-error, has a non-empty RawInvocation.
 	// Also: track grades for the liveness assertion below.
 	nonF := 0
 	var gradeLines []string

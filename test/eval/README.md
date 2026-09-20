@@ -80,8 +80,7 @@ loudly with the fix printed.
    context, runs the `eval-planner` skill once via `claude -p`, and reads
    back ONE output JSON file that designates exactly one `recall query`
    command string per question ID (see "The batch planner" below). Each
-   designated command string is parsed into a plan (`mode`, `text`,
-   `channel`, `author`, `after`/`before`, `k`), executed as
+   designated command string is parsed into a plan, executed as
    `recall query … --json` (transport: **CLI**) with the fake embedder
    tier pinned, and the returned envelope constituents are mapped back to
    corpus ts values via permalink. The `-query id` flag filters which
@@ -193,8 +192,12 @@ There are two failure tiers:
 - **Per-question failures** grade that question F with a distinguishable
   error string and the run **continues** — a bad plan shows up in the
   matrix rather than aborting. The classes (`harness/batch.go`) are
-  `missing-entry`, `no-designation`, `duplicate-designation`,
-  `parse-error`, and `unmapped-flag`, each with a stable error prefix.
+  `missing-entry`, `no-designation`, `duplicate-designation`, and
+  `parse-error`, each with a stable error prefix. Capture classification
+  is two-way: a designated string either parses cleanly (OK) or is a
+  `parse-error` — every flag `recall query --help` advertises is
+  executed and graded on its results, so there is no separate "used a
+  real flag we don't score" class.
 - **Whole-batch aborts** stop the run with a distinct sentinel error and
   no report — invoker error, timeout (the ~15-min whole-batch deadline),
   output file missing, output unparseable, or **zero designated
@@ -205,6 +208,30 @@ There are two failure tiers:
   proves nothing — a missing/empty output file is what surfaces a broken
   permission model, skill wiring, or wrapper PATH.
 
+### Designations must be self-contained
+
+Every flag `recall query --help` advertises is legitimate in a
+designated invocation — `--filter`, `--source`, `--max-total`, and
+`--cursor` all round-trip through the harness, execute, and are graded
+on their results. (One edge case does not round-trip: an explicit
+`--max-total 0` cannot be represented, because 0 is the absent sentinel
+for that field — the harness omits `--max-total` entirely when the value
+is zero.) The one planner-facing restriction is a methodology
+constraint, not a flag ban: **a designated invocation must be
+self-contained.** In particular, the skill is told not to designate an
+invocation carrying `--cursor`.
+
+The rationale: a cursor is a resume token minted by a PRIOR page of a
+query. The harness replays exactly one command line per question, so a
+designated `--cursor` invocation depends on state that lives outside the
+designation — the earlier page that minted the token. Its results
+therefore cover only that later page, and cannot represent the full
+answer to the question. Using `--cursor` during Step-3 exploration is
+fine and unpenalized; the harness executes it (no automatic F), but the
+grade will reflect only
+what that single page returns. This restriction is stated in the
+eval-planner skill so compliance is possible; it is not a hidden trap.
+
 ## Interpreting the grade
 
 The rollup (`A/B/C/D/F` counts) is the headline. Per query, the JSON
@@ -213,7 +240,7 @@ report (`results/last-run.json`) carries two views of the invocation:
 - `raw_invocation` — the verbatim command string the **skill authored**
   (IDs or names exactly as it typed them, pre-resolution). Recorded for
   every question that had a designation, including F rows from
-  `parse-error` / `unmapped-flag`.
+  `parse-error`.
 - `argv` — the **harness-rendered** argument vector actually executed
   (the plan resolved to channel/author IDs, embedder tier pinned).
 

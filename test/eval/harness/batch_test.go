@@ -72,7 +72,7 @@ func batchQueries() []Query {
 			Expected: Expected{Kind: "content_check", MustContain: []string{"x"}}},
 		{ID: "q-parse", Question: "malformed shell string case", Category: "browse",
 			Expected: Expected{Kind: "content_check", MustContain: []string{"x"}}},
-		{ID: "q-unmapped", Question: "unmapped flag case", Category: "browse",
+		{ID: "q-filter", Question: "filter flag case", Category: "browse",
 			Expected: Expected{Kind: "content_check", MustContain: []string{"x"}}},
 	}
 }
@@ -276,16 +276,20 @@ func TestBatchQueryFilterOneQuestion(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // TestBatchPerQuestionFailureClassesAllDistinguishable drives every
-// SR-6 per-question F class in one Acquire call together with one OK
-// row. The OK row proves the run continues; each F row's error string
-// prefix is pairwise-distinct from all others; the OK row's Plan is
-// populated exactly as ParseInvocation would emit.
+// SR-6 per-question F class in one Acquire call together with two OK
+// rows. The OK rows prove the run continues; each F row's error string
+// prefix is pairwise-distinct from all others; the OK rows' Plans are
+// populated exactly as ParseInvocation would emit. The q-filter row is a
+// b.uez regression guard at the seam layer: a --filter invocation that
+// once classified BatchFailUnmappedFlag now grades OK with the filter on
+// the Plan and the raw preserved.
 func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 	m := testManifest()
 	stateDir, inputPath, outputPath, conceptsPath := batchTempPaths(t)
 
 	okInv := wellFormedBrowseInvocation(t, m, stateDir, "pork", "food", "")
 	dupInv := wellFormedBrowseInvocation(t, m, stateDir, "chops", "food", "")
+	filterInv := filterFlagInvocation(t, m, "food")
 
 	queries := batchQueries()
 	// q-missing gets NO entry at all; the seam classifies as missing-entry.
@@ -296,7 +300,7 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 		designatedEntry("q-dup", dupInv),
 		designatedEntry("q-dup", dupInv), // duplicate: exactly-one violation
 		designatedEntry("q-parse", malformedInvocation()),
-		designatedEntry("q-unmapped", unmappedFlagInvocation(t, m, "", "food")),
+		designatedEntry("q-filter", filterInv),
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
@@ -317,13 +321,20 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 		t.Errorf("q-ok outcome bad: %+v", o)
 	}
 
+	// b.uez regression guard: the --filter row grades OK (was auto-F'd as
+	// unmapped-flag), carries the filter on its Plan, and keeps its raw.
+	if o := byID["q-filter"]; !o.OK || o.FailClass != BatchFailNone || o.RawInvocation != filterInv {
+		t.Errorf("q-filter outcome bad (must be OK, was once auto-F unmapped-flag): %+v", o)
+	} else if len(o.Plan.Filter) != 1 || o.Plan.Filter[0] != "starred" {
+		t.Errorf("q-filter Plan.Filter = %v, want [starred]", o.Plan.Filter)
+	}
+
 	// Each F row: not-OK, correct FailClass, non-empty Err.
 	wantClass := map[string]BatchFailClass{
-		"q-missing":  BatchFailMissingEntry,
-		"q-no-des":   BatchFailNoDesignation,
-		"q-dup":      BatchFailDuplicateDesignation,
-		"q-parse":    BatchFailParseError,
-		"q-unmapped": BatchFailUnmappedFlag,
+		"q-missing": BatchFailMissingEntry,
+		"q-no-des":  BatchFailNoDesignation,
+		"q-dup":     BatchFailDuplicateDesignation,
+		"q-parse":   BatchFailParseError,
 	}
 	seenErrs := map[string]string{}
 	for id, wc := range wantClass {
@@ -361,13 +372,10 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 		seen[p] = id
 	}
 
-	// RawInvocation IS populated on designated-but-F rows (parse-error,
-	// unmapped-flag) but empty on non-designation and missing rows.
+	// RawInvocation IS populated on designated-but-F rows (parse-error)
+	// but empty on non-designation and missing rows.
 	if got := byID["q-parse"].RawInvocation; got != malformedInvocation() {
 		t.Errorf("q-parse RawInvocation = %q, want verbatim malformed string", got)
-	}
-	if got := byID["q-unmapped"].RawInvocation; got == "" {
-		t.Errorf("q-unmapped RawInvocation empty; must be recorded verbatim for post-mortem")
 	}
 	if got := byID["q-missing"].RawInvocation; got != "" {
 		t.Errorf("q-missing RawInvocation = %q, want empty (no designation existed)", got)

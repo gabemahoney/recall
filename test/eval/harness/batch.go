@@ -236,15 +236,14 @@ type BatchInvoker interface {
 // Err carries the distinguishable error string.
 //
 // RawInvocation is recorded verbatim for EVERY question that had a
-// designation, INCLUDING those graded F on parse-error or
-// unmapped-flag (pinned: raw_invocation coexists with the resolved
-// argv for post-mortem inspection).
+// designation, INCLUDING those graded F on parse-error (pinned:
+// raw_invocation coexists with the resolved argv for post-mortem
+// inspection).
 type BatchOutcome struct {
 	QueryID       string
 	OK            bool
 	Plan          Plan
 	RawInvocation string
-	UnmappedFlag  string
 	FailClass     BatchFailClass
 	Err           string
 }
@@ -269,9 +268,6 @@ const (
 	// BatchFailParseError: the capture parser rejected the designated
 	// string (CaptureParseError).
 	BatchFailParseError BatchFailClass = "parse-error"
-	// BatchFailUnmappedFlag: the designated string used one of the
-	// SR-4.3 unmapped-by-design flags (CaptureUnmappedFlag).
-	BatchFailUnmappedFlag BatchFailClass = "unmapped-flag"
 )
 
 // Per-question error string prefixes — stable so tests and Task B can
@@ -281,7 +277,6 @@ const (
 	errPrefixNoDesignation        = "batch: no designation for query id"
 	errPrefixDuplicateDesignation = "batch: duplicate designation for query id"
 	errPrefixParseError           = "batch: parse error for query id"
-	errPrefixUnmappedFlag         = "batch: unmapped-by-design flag for query id"
 )
 
 // -----------------------------------------------------------------------------
@@ -455,7 +450,6 @@ func deadlineFired(ctx context.Context) bool {
 //     byte-for-byte to ParseInvocation and route on its class:
 //     CaptureOK           → BatchOutcome{OK:true, Plan, RawInvocation}
 //     CaptureParseError   → BatchFailParseError (RawInvocation kept)
-//     CaptureUnmappedFlag → BatchFailUnmappedFlag (RawInvocation kept)
 //
 // Output IDs that match no input query are ignored and noted via
 // s.Log (never fatal — SR-12.1).
@@ -522,14 +516,6 @@ func classifyOne(queryID string, entries []BatchOutputEntry) BatchOutcome {
 			OK:            true,
 			Plan:          cr.Plan,
 			RawInvocation: e.Invocation,
-		}
-	case CaptureUnmappedFlag:
-		return BatchOutcome{
-			QueryID:       queryID,
-			RawInvocation: e.Invocation,
-			UnmappedFlag:  cr.UnmappedFlag,
-			FailClass:     BatchFailUnmappedFlag,
-			Err:           fmt.Sprintf("%s %q: %s", errPrefixUnmappedFlag, queryID, cr.UnmappedFlag),
 		}
 	default: // CaptureParseError
 		return BatchOutcome{

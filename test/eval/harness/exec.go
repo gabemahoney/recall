@@ -108,6 +108,23 @@ func (e *Executor) Args(p Plan) ([]string, error) {
 	if p.Intent != "" {
 		args = append(args, "--intent", p.Intent)
 	}
+	for _, f := range p.Filter {
+		args = append(args, "--filter", f)
+	}
+	if p.Source != "" {
+		args = append(args, "--source", p.Source)
+	}
+	// Emit --max-total whenever it is non-zero so authored negatives reach
+	// the CLI and fail there (must be >= 1), rather than being silently
+	// dropped and graded on results the real invocation would never
+	// produce. An explicit --max-total 0 stays unrepresentable because 0 is
+	// the absent sentinel (see Plan.MaxTotal in planner.go).
+	if p.MaxTotal != 0 {
+		args = append(args, "--max-total", fmt.Sprintf("%d", p.MaxTotal))
+	}
+	if p.Cursor != "" {
+		args = append(args, "--cursor", p.Cursor)
+	}
 	args = append(args, "--json")
 	return args, nil
 }
