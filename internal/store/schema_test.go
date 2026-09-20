@@ -2,12 +2,17 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
@@ -365,5 +370,381 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 	}
 	if v3 != v1 {
 		t.Errorf("user_version drifted on third open: got %d want %d", v3, v1)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 005 (query_log / query_results) — SR-1.1.
+//
+// These are schema-level assertions on the raw DB handle: no typed
+// query-log API exists yet (Task 2), so every check runs through
+// s.DB() with raw SQL. They cover fresh-migrate table presence and
+// user_version, upgrade-from-004 + reopen idempotence, the exact
+// column sets, the SRD-pinned constraints (UNIQUE request_id, NOT NULL
+// surface, refused default 0), the query_results index, FK enforcement
+// on query_log_id, and the deliberate absence of an item_id FK.
+// ---------------------------------------------------------------------
+
+// latestMigrationVersion returns the highest embedded migration version,
+// so assertions on user_version track the migration set rather than a
+// hard-coded literal that drifts when a later migration lands.
+func latestMigrationVersion(t *testing.T) int {
+	t.Helper()
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	if len(ms) == 0 {
+		t.Fatalf("no embedded migrations found")
+	}
+	max := 0
+	for _, m := range ms {
+		if m.version > max {
+			max = m.version
+		}
+	}
+	return max
+}
+
+// rawOpenMigratedTo opens a raw *sql.DB at the store's on-disk path using
+// the same driver + pragmas store.Open applies, then drives the
+// in-package migration loader/applier to advance the schema up to (and
+// including) stopVersion, leaving user_version pinned there. It exists so
+// the upgrade test can materialize a pre-005 database without hand-writing
+// v1–v4 SQL. The returned handle is closed on cleanup.
+func rawOpenMigratedTo(t *testing.T, dir string, stopVersion int) *sql.DB {
+	t.Helper()
+	dbPath := config.DBPath(dir)
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Set("_txlock", "immediate")
+	db, err := sql.Open(DriverName, "file:"+dbPath+"?"+q.Encode())
+	if err != nil {
+		t.Fatalf("raw sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	sort.Slice(ms, func(i, j int) bool { return ms[i].version < ms[j].version })
+	ctx := context.Background()
+	for _, m := range ms {
+		if m.version > stopVersion {
+			break
+		}
+		if err := applyMigration(ctx, db, m); err != nil {
+			t.Fatalf("applyMigration %03d: %v", m.version, err)
+		}
+	}
+	return db
+}
+
+// tableExists reports whether a table with the given name is present in
+// sqlite_master.
+func tableExists(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var got string
+	err := db.QueryRowContext(context.Background(),
+		`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name,
+	).Scan(&got)
+	switch {
+	case err == sql.ErrNoRows:
+		return false
+	case err != nil:
+		t.Fatalf("sqlite_master lookup for %q: %v", name, err)
+	}
+	return got == name
+}
+
+// columnNames returns the column names of a table via PRAGMA
+// table_info, sorted for order-independent comparison.
+func columnNames(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(),
+		fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dflt       sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &primaryKey); err != nil {
+			t.Fatalf("scan table_info(%s): %v", table, err)
+		}
+		cols = append(cols, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate table_info(%s): %v", table, err)
+	}
+	sort.Strings(cols)
+	return cols
+}
+
+// insertQueryLog inserts a minimal query_log row (only the NOT NULL
+// columns without defaults) and returns its assigned id.
+func insertQueryLog(t *testing.T, db *sql.DB, requestID, surface string) int64 {
+	t.Helper()
+	res, err := db.ExecContext(context.Background(),
+		`INSERT INTO query_log (request_id, timestamp, surface) VALUES (?, ?, ?)`,
+		requestID, int64(1_700_000_000), surface)
+	if err != nil {
+		t.Fatalf("insert query_log (%s): %v", requestID, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId: %v", err)
+	}
+	return id
+}
+
+// TestSchema005_FreshMigrateCreatesTables covers fresh migrate: opening
+// a store on an empty dir yields both query_log and query_results and
+// leaves user_version at the latest embedded migration version.
+func TestSchema005_FreshMigrateCreatesTables(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+
+	for _, tbl := range []string{"query_log", "query_results"} {
+		if !tableExists(t, s.DB(), tbl) {
+			t.Errorf("expected table %q to exist after fresh migrate", tbl)
+		}
+	}
+
+	var v int
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if want := latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema005_UpgradeFrom004ThenReopen covers the upgrade path: a store
+// migrated only through 004 lacks the 005 tables; opening it via
+// store.Open advances it to 005 (tables appear, user_version bumps), and
+// a subsequent reopen is a no-op with previously written query_log data
+// intact — mirroring TestSchema_MigrationIdempotent.
+func TestSchema005_UpgradeFrom004ThenReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Materialize a v4 database (pre-005) via the in-package loader.
+	pre := rawOpenMigratedTo(t, dir, 4)
+	var vPre int
+	if err := pre.QueryRowContext(ctx, "PRAGMA user_version").Scan(&vPre); err != nil {
+		t.Fatalf("read user_version at v4: %v", err)
+	}
+	if vPre != 4 {
+		t.Fatalf("precondition: expected user_version 4, got %d", vPre)
+	}
+	if tableExists(t, pre, "query_log") || tableExists(t, pre, "query_results") {
+		t.Fatalf("precondition: 005 tables must not exist at v4")
+	}
+	if err := pre.Close(); err != nil {
+		t.Fatalf("close pre-005 db: %v", err)
+	}
+
+	// Open via store.Open — this runs the 004→005 upgrade.
+	s1 := openStoreBAt(t, dir)
+	for _, tbl := range []string{"query_log", "query_results"} {
+		if !tableExists(t, s1.DB(), tbl) {
+			t.Errorf("expected table %q after upgrade to 005", tbl)
+		}
+	}
+	want := latestMigrationVersion(t)
+	var v1 int
+	if err := s1.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v1); err != nil {
+		t.Fatalf("read user_version after upgrade: %v", err)
+	}
+	if v1 != want {
+		t.Errorf("user_version after upgrade: got %d want %d", v1, want)
+	}
+
+	// Write a query_log row, then close.
+	logID := insertQueryLog(t, s1.DB(), "req-upgrade-1", "cli")
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	// Reopen: no-op, user_version stable, data intact.
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	var v2 int
+	if err := s2.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v2); err != nil {
+		t.Fatalf("read user_version after reopen: %v", err)
+	}
+	if v2 != v1 {
+		t.Errorf("user_version changed across reopen: got %d want %d", v2, v1)
+	}
+	var gotReq string
+	if err := s2.DB().QueryRowContext(ctx,
+		`SELECT request_id FROM query_log WHERE id = ?`, logID,
+	).Scan(&gotReq); err != nil {
+		t.Fatalf("query_log row lost across reopen: %v", err)
+	}
+	if gotReq != "req-upgrade-1" {
+		t.Errorf("request_id mismatch across reopen: got %q want %q", gotReq, "req-upgrade-1")
+	}
+}
+
+// TestSchema005_QueryLogColumns asserts the exact SR-1.1 column-name set
+// on query_log. Type affinities are intentionally not asserted beyond the
+// pinned constraints checked in the sibling tests.
+func TestSchema005_QueryLogColumns(t *testing.T) {
+	s := openStoreB(t)
+	want := []string{
+		"filters_json", "half_life_days", "has_more", "id", "intent",
+		"k", "latency_ms", "mode", "refusal_reason", "refused",
+		"request_id", "result_count", "surface", "text", "timestamp",
+	}
+	sort.Strings(want)
+	got := columnNames(t, s.DB(), "query_log")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("query_log columns mismatch\n got:  %v\n want: %v", got, want)
+	}
+}
+
+// TestSchema005_QueryResultsColumns asserts the exact column-name set on
+// query_results.
+func TestSchema005_QueryResultsColumns(t *testing.T) {
+	s := openStoreB(t)
+	want := []string{"item_id", "query_log_id", "rank", "score"}
+	got := columnNames(t, s.DB(), "query_results")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("query_results columns mismatch\n got:  %v\n want: %v", got, want)
+	}
+}
+
+// TestSchema005_QueryLogConstraints covers the SRD-pinned constraints on
+// query_log: UNIQUE(request_id), NOT NULL surface, and refused DEFAULT 0.
+func TestSchema005_QueryLogConstraints(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	// UNIQUE request_id: a duplicate insert fails.
+	id := insertQueryLog(t, db, "req-uniq", "cli")
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_log (request_id, timestamp, surface) VALUES (?, ?, ?)`,
+		"req-uniq", int64(1_700_000_001), "mcp"); err == nil {
+		t.Errorf("expected UNIQUE(request_id) violation on duplicate insert, got nil")
+	}
+
+	// NOT NULL surface: a NULL surface insert fails.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_log (request_id, timestamp, surface) VALUES (?, ?, ?)`,
+		"req-nullsurface", int64(1_700_000_002), nil); err == nil {
+		t.Errorf("expected NOT NULL(surface) violation on NULL insert, got nil")
+	}
+
+	// refused DEFAULT 0: an insert that omits refused reads back as 0.
+	var refused int
+	if err := db.QueryRowContext(ctx,
+		`SELECT refused FROM query_log WHERE id = ?`, id,
+	).Scan(&refused); err != nil {
+		t.Fatalf("read refused default: %v", err)
+	}
+	if refused != 0 {
+		t.Errorf("refused default: got %d want 0", refused)
+	}
+}
+
+// TestSchema005_QueryResultsIndex asserts the query_results(query_log_id)
+// index is present via sqlite_master introspection.
+func TestSchema005_QueryResultsIndex(t *testing.T) {
+	s := openStoreB(t)
+	var name string
+	err := s.DB().QueryRowContext(context.Background(),
+		`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='query_results' AND name='query_results_by_log'`,
+	).Scan(&name)
+	if err == sql.ErrNoRows {
+		t.Fatalf("expected index query_results_by_log on query_results, none found")
+	}
+	if err != nil {
+		t.Fatalf("index lookup: %v", err)
+	}
+	if name != "query_results_by_log" {
+		t.Errorf("index name: got %q want %q", name, "query_results_by_log")
+	}
+}
+
+// TestSchema005_QueryLogIDForeignKeyEnforced covers the enforced FK:
+// inserting a query_results row referencing a nonexistent query_log id
+// fails, while referencing a real row succeeds.
+func TestSchema005_QueryLogIDForeignKeyEnforced(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	// Dangling query_log_id: FK violation.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, ?, ?, ?)`,
+		999999, 1, 1, 0.5); err == nil {
+		t.Errorf("expected FK violation for dangling query_log_id, got nil")
+	}
+
+	// Real query_log_id: succeeds.
+	logID := insertQueryLog(t, db, "req-fk-ok", "cli")
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, ?, ?, ?)`,
+		logID, 1, 1, 0.5); err != nil {
+		t.Errorf("insert query_results with valid query_log_id: %v", err)
+	}
+}
+
+// TestSchema005_ItemIDHasNoForeignKey covers the deliberately-unenforced
+// item_id reference: a query_results row whose item_id matches no items
+// row inserts successfully, and deleting a real item does not cascade to
+// or invalidate an existing query_results row that referenced it.
+func TestSchema005_ItemIDHasNoForeignKey(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	logID := insertQueryLog(t, db, "req-noitemfk", "cli")
+
+	// Dangling item_id (no such items row) inserts fine.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, ?, ?, ?)`,
+		logID, 1, 424242, 0.9); err != nil {
+		t.Errorf("insert query_results with dangling item_id should succeed: %v", err)
+	}
+
+	// Insert a real item, reference it, then delete it. The query_results
+	// row must survive (no cascade, no FK failure on delete).
+	item, err := s.InsertItem(ctx, makeItemB("ext-noitemfk-1", "referenced"))
+	if err != nil {
+		t.Fatalf("InsertItem: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, ?, ?, ?)`,
+		logID, 2, item.ID, 0.8); err != nil {
+		t.Fatalf("insert query_results referencing real item: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, item.ID); err != nil {
+		t.Fatalf("delete referenced item (should not be blocked by FK): %v", err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM query_results WHERE query_log_id = ? AND item_id = ?`,
+		logID, item.ID,
+	).Scan(&count); err != nil {
+		t.Fatalf("count surviving query_results: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("query_results row did not survive item deletion (no-cascade): got %d rows want 1", count)
 	}
 }
