@@ -325,7 +325,7 @@ func cliRequestIDLineValue(stderr []byte) (string, bool) {
 // callRefusalMCPQuery calls recall_query with a fresh-query text.
 func callRefusalMCPQuery(t *testing.T, ctx context.Context, h *testkit.ServeHarness, text string) *sdk.CallToolResult {
 	t.Helper()
-	return callRefusalMCP(t, ctx, h, map[string]any{"text": text})
+	return callRefusalMCP(t, ctx, h, withDefaultMCPIntent(map[string]any{"text": text}))
 }
 
 // callRefusalMCPQueryCursor calls recall_query resuming a cursor.

@@ -192,10 +192,10 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 		// needs no embedder — the fake-tier default is healthy here, but
 		// lexical avoids any KNN dependency so the parity is on the FTS
 		// path alone. TokenSolo lands in exactly one corpus item.
-		args := map[string]any{
+		args := withDefaultMCPIntent(map[string]any{
 			"mode": string(coretype.RetrievalModeLexical),
 			"text": testkit.TokenSolo,
-		}
+		})
 		httpPage := decodePage(t, callTool(t, http, toolQuery, args))
 		bridgePage := decodePage(t, callTool(t, bridge, toolQuery, args))
 		// SR-2.1: each fresh query mints its own unique v4 request-id, so
@@ -263,7 +263,7 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 	// annotate is a REFUSING tool with NO id (IngestRefusalError is out of
 	// SR-2.3 scope), so it stays a byte-identical exact-text parity check.
 	t.Run("recall_query", func(t *testing.T) {
-		args := map[string]any{"mode": string(coretype.RetrievalModeSemantic), "text": testkit.TokenSolo}
+		args := withDefaultMCPIntent(map[string]any{"mode": string(coretype.RetrievalModeSemantic), "text": testkit.TokenSolo})
 		httpRes := callTool(t, http, toolQuery, args)
 		bridgeRes := callTool(t, bridge, toolQuery, args)
 		assertRefusalReasonParityDistinctID(t, "recall_query (backend down)", httpRes, bridgeRes)

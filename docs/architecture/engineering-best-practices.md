@@ -27,6 +27,25 @@ Concretely:
   for destructive-operation safety) must be documented with rationale in
   [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
 
+### Recorded deviation: query `intent` requiredness
+
+The `intent` query parameter is present on all three surfaces with identical
+semantics (diagnostics-only, whitespace-trimmed, stored in `query_log.intent`,
+no ranking effect, cursor-exclusive), but its **requiredness deliberately
+differs**: `intent` is **required on fresh MCP `recall_query` calls** and
+**optional on the CLI and REST**.
+
+Rationale: only the MCP surface has a machine-read parameter schema that an agent
+reliably fills, so requiring `intent` there captures the underlying
+natural-language question without depending on a human to supply it. The CLI and
+REST are driven by callers (humans, scripts) for whom a hard requirement would be
+friction with no reliable capture guarantee, so `intent` stays optional there.
+
+This is the one sanctioned per-surface signature difference for `intent`; the
+per-surface requiredness, the cursor-exclusivity behavior, and the MCP
+breaking-change callout are documented in
+[docs/reference/surfaces.md](../reference/surfaces.md#recall_query).
+
 This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI, MCP, and REST
 share one core implementation — query, annotate, and status execute through

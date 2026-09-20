@@ -93,7 +93,7 @@ const (
 //
 //   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--after/
 //     --before/--filter/--k/--max-total/--cursor/--half-life-days/
-//     --mode/--json).
+//     --mode/--intent/--json).
 //   - REST: internal/rest.queryRequest JSON body.
 //   - MCP:  internal/mcp.queryArgs JSON body.
 //
@@ -125,6 +125,18 @@ type SurfaceRequest struct {
 	// K is the requested page size. Nil means "flag omitted" (core
 	// default applies); a non-nil zero is a surface validation error.
 	K *int
+
+	// Intent is the SR-5.2/SR-5.3 fresh-query diagnostic string (the
+	// underlying natural-language question, recorded only in
+	// query_log.intent). Explicit-absent discipline matches K: an empty
+	// Intent means "caller did not supply one". CLI/REST pass an empty
+	// Intent through as absent (both surfaces treat it as optional). The
+	// MCP surface REQUIRES a non-empty intent on a fresh (cursorless)
+	// recall_query and rejects intent alongside a cursor, so RunMCP
+	// substitutes DefaultMCPIntent on a fresh request that lacks an
+	// explicit one — see RunMCP. An explicit Intent always wins on every
+	// surface; a continuation request (Cursor set) never carries intent.
+	Intent string
 
 	// MaxTotal is the SR-5.4 cumulative delivery cap. Zero means
 	// omit; non-zero flows through to every surface identically.
@@ -500,6 +512,9 @@ func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
 	if req.HalfLifeDays != nil {
 		args = append(args, "--half-life-days", strconvFloat(*req.HalfLifeDays))
 	}
+	if req.Intent != "" {
+		args = append(args, "--intent", req.Intent)
+	}
 	if req.K != nil {
 		args = append(args, "--k", fmt.Sprintf("%d", *req.K))
 	}
@@ -604,6 +619,9 @@ func restBody(req SurfaceRequest) map[string]any {
 	if req.HalfLifeDays != nil {
 		out["half_life_days"] = *req.HalfLifeDays
 	}
+	if req.Intent != "" {
+		out["intent"] = req.Intent
+	}
 	if req.K != nil {
 		out["k"] = *req.K
 	}
@@ -622,6 +640,17 @@ func restBody(req SurfaceRequest) map[string]any {
 // only within a session and the runner has no reason to share one
 // across surfaces. Session teardown is deferred so a caller that
 // fails midway does not leak the session.
+//
+// Default-intent seam: the MCP recall_query handler REQUIRES a non-empty
+// intent on a fresh (cursorless) call and rejects intent alongside a
+// cursor (SR-5.2 breaking change; see internal/mcp/server.go handleQuery).
+// So RunMCP substitutes DefaultMCPIntent on a fresh request (empty Cursor)
+// that carries no explicit Intent, keeping the acceptance suite green
+// across the breaking change WITHOUT any test typing an intent literal.
+// An explicit Intent always wins; a continuation request (Cursor set)
+// never receives the default — mcpArgs already drops every fresh-query
+// field, including intent, when Cursor is present. RunCLI/RunREST do NOT
+// default, mirroring the CLI/REST surfaces where intent stays optional.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
@@ -632,6 +661,12 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	}
 	defer func() { _ = session.Close() }()
 
+	// Apply the fresh-query default intent before building mcpArgs. Fresh
+	// = empty Cursor; a cursorless request lacking an explicit Intent gets
+	// DefaultMCPIntent so the handler's required-on-fresh gate passes.
+	if req.Cursor == "" && req.Intent == "" {
+		req.Intent = DefaultMCPIntent
+	}
 	args := mcpArgs(req)
 	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
 	defer cancel()
@@ -698,6 +733,9 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 	}
 	if req.HalfLifeDays != nil {
 		out["half_life_days"] = *req.HalfLifeDays
+	}
+	if req.Intent != "" {
+		out["intent"] = req.Intent
 	}
 	if req.K != nil {
 		out["k"] = *req.K

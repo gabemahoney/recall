@@ -351,7 +351,7 @@ func assertMidWindowRESTAnnotate503(t *testing.T, ctx context.Context, h *testki
 // exact-equality check because IngestRefusalError is out of SR-2.3 scope.)
 func assertMidWindowMCPQueryRefused(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
 	t.Helper()
-	res := callMCPTool(t, ctx, h, "recall_query", map[string]any{"text": "any text"})
+	res := callMCPTool(t, ctx, h, "recall_query", withDefaultMCPIntent(map[string]any{"text": "any text"}))
 	if !res.IsError {
 		t.Errorf("mid-window MCP recall_query: IsError = false; want true (text=%q)", mcpText(res))
 	}
@@ -478,7 +478,7 @@ func assertPostCompletionRESTQueryOK(t *testing.T, ctx context.Context, h *testk
 // IsError=false.
 func assertPostCompletionMCPQueryOK(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
 	t.Helper()
-	res := callMCPTool(t, ctx, h, "recall_query", map[string]any{"mode": "browse", "k": 3})
+	res := callMCPTool(t, ctx, h, "recall_query", withDefaultMCPIntent(map[string]any{"mode": "browse", "k": 3}))
 	if res.IsError {
 		t.Errorf("post-completion MCP recall_query: IsError = true; text=%q", mcpText(res))
 	}

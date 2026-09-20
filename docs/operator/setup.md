@@ -430,14 +430,15 @@ Two tables hold the log:
 
 - `query_log` — one row per executed query or fresh refusal: `request_id`,
   `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`), the query `text`,
+  the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
   `latency_ms`, `result_count`, and `has_more`.
 - `query_results` — one row per delivered result envelope, keyed to its
   `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
   smallest constituent item ID), and the final delivered `score`.
 
-**Privacy implication.** The raw query text is persisted in the state directory
-in cleartext, and `query_results` rows outlive the items they reference
+**Privacy implication.** The raw query and intent text is persisted in the state
+directory in cleartext, and `query_results` rows outlive the items they reference
 (deleting or forgetting an item does not purge log rows). On a shared box, a
 privacy-sensitive corpus, or an ephemeral debugging run, treat the state
 directory as containing a durable record of every search.
