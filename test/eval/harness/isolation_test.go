@@ -29,10 +29,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,66 +43,94 @@ import (
 
 const isolationCmdTimeout = 60 * time.Second
 
-// isolationFixture bundles the built binary, drained eval state, and
-// materialized wrapper so each subtest can exec the wrapper directly.
-type isolationFixture struct {
-	tempRoot     string
+// isolationShared is the heavy, immutable half of the isolation fixture:
+// the built binary, the drained eval state, the materialized wrapper, and
+// the manifest-derived lookups. All of it is a pure function of fixed
+// on-disk inputs (corpus, concepts, manifest), so it is identical across
+// every TestIsolation* run and safe to build exactly once per `go test`
+// invocation and share across all subtests.
+//
+// Reuse safety: the tests only run read-only queries against the eval
+// state; TestIsolationDecoyStateDirStripped already reuses one state dir
+// across four wrapper invocations, so cross-test reuse asserts the same
+// read-only property. The wrapper and binary are pure build artifacts.
+//
+// Deliberately NOT shared (see setupIsolationFixture): the sentinel escape
+// hatches and the decoy paths. Those are the exact things a *failing*
+// wrapper would create/write, and they must be per-test so a leak in one
+// test can never mask or contaminate attribution in another.
+type isolationShared struct {
 	binPath      string
 	state        *State
 	conceptsPath string
 	wrapperPath  string
 	pathEnv      string
 	manifest     *corpusfmt.Manifest
-	// Sentinel paths pinned into every wrapper-driven child env; asserted
-	// non-existent after every invocation.
-	xdgSentinel   string
-	homeSentinel  string
-	stateSentinel string
 	// A hit token guaranteed to appear in at least one query result page
 	// (derived from the eval fixtures, not hardcoded).
 	hitScopeID string
 }
 
-func setupIsolationFixture(t *testing.T) *isolationFixture {
-	t.Helper()
-	ctx := context.Background()
+// ensureIsolationShared builds the immutable isolation artifacts (binary +
+// drained state + wrapper + lookups) exactly once per `go test` run and
+// returns the same result to every caller. Mirrors the sync.Once triple in
+// testkit/surfacerunner.go's EnsureRecallBinary: the build output lives in
+// an os.MkdirTemp tree that is intentionally NOT registered for test
+// cleanup — sync.Once means there is no single owning test to attach a
+// Cleanup to, so the tree lives under $TMPDIR and is reaped by the OS.
+var (
+	isolationSharedOnce   sync.Once
+	isolationSharedResult *isolationShared
+	isolationSharedErr    error
+)
 
+func ensureIsolationShared(ctx context.Context) (*isolationShared, error) {
+	isolationSharedOnce.Do(func() {
+		isolationSharedResult, isolationSharedErr = buildIsolationShared(ctx)
+	})
+	return isolationSharedResult, isolationSharedErr
+}
+
+func buildIsolationShared(ctx context.Context) (*isolationShared, error) {
 	m, err := corpusfmt.LoadManifest("../corpus/manifest.yaml")
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	recs, err := corpusfmt.ReadCorpus("../corpus/corpus.jsonl")
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	conceptsPath, err := absPath(t, "../concepts/concepts.json")
+	conceptsPath, err := filepath.Abs("../concepts/concepts.json")
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 
-	tempRoot := t.TempDir()
-	binDir := filepath.Join(tempRoot, "bin")
+	root, err := os.MkdirTemp("", "recall-isolation-shared-")
+	if err != nil {
+		return nil, fmt.Errorf("mkdir shared root: %w", err)
+	}
+	binDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	stateDir := filepath.Join(tempRoot, "eval-state")
+	stateDir := filepath.Join(root, "eval-state")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	wrapperDir := filepath.Join(tempRoot, "wrapper")
+	wrapperDir := filepath.Join(root, "wrapper")
 
 	bin, err := BuildRecallBinary(ctx, binDir)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	state, err := BuildState(ctx, recs, conceptsPath, stateDir)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	// Sanity-check BuildState produced the store file at the canonical
-	// location the CLI opens — the (a) assertion below hangs on this.
+	// location the CLI opens — the (a) assertion in tests hangs on this.
 	if _, err := os.Stat(filepath.Join(state.StateDir, "recall.db")); err != nil {
-		t.Fatalf("eval state dir missing recall.db: %v", err)
+		return nil, fmt.Errorf("eval state dir missing recall.db: %w", err)
 	}
 
 	wrapperPath, pathEnv, err := MaterializeWrapper(WrapperSpec{
@@ -110,28 +140,63 @@ func setupIsolationFixture(t *testing.T) *isolationFixture {
 		Dir:          wrapperDir,
 	})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 
 	// Pick a scope ID from the loaded manifest to steer at least one
 	// query at a channel we know exists in the drained state.
 	devHelp, ok := m.ChannelByKey("dev-help")
 	if !ok {
-		t.Fatal("manifest missing dev-help channel")
+		return nil, fmt.Errorf("manifest missing dev-help channel")
 	}
 
+	return &isolationShared{
+		binPath:      bin,
+		state:        state,
+		conceptsPath: conceptsPath,
+		wrapperPath:  wrapperPath,
+		pathEnv:      pathEnv,
+		manifest:     m,
+		hitScopeID:   devHelp.ID,
+	}, nil
+}
+
+// isolationFixture bundles the shared, immutable build artifacts with the
+// per-test paths a failing wrapper could touch (sentinels + decoy root).
+// The heavy half (*isolationShared) is built once and shared; the sentinel
+// and tempRoot fields below are fresh per test so an isolation failure in
+// one test can never leak into another's attribution.
+type isolationFixture struct {
+	*isolationShared
+	// tempRoot is a fresh per-test t.TempDir(); decoy paths land here so a
+	// shared-dir leak can never mask or cross-contaminate a decoy check.
+	tempRoot string
+	// Sentinel paths pinned into every wrapper-driven child env; asserted
+	// non-existent after every invocation. Per-test so one test's
+	// isolation failure can't contaminate attribution in a later test.
+	xdgSentinel   string
+	homeSentinel  string
+	stateSentinel string
+}
+
+func setupIsolationFixture(t *testing.T) *isolationFixture {
+	t.Helper()
+
+	shared, err := ensureIsolationShared(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Per-test: sentinels and the decoy root live in a fresh t.TempDir so a
+	// failing wrapper's writes are attributed to exactly one test.
+	tempRoot := t.TempDir()
+
 	return &isolationFixture{
-		tempRoot:      tempRoot,
-		binPath:       bin,
-		state:         state,
-		conceptsPath:  conceptsPath,
-		wrapperPath:   wrapperPath,
-		pathEnv:       pathEnv,
-		manifest:      m,
-		xdgSentinel:   filepath.Join(tempRoot, "sentinel-xdg"),
-		homeSentinel:  filepath.Join(tempRoot, "sentinel-home"),
-		stateSentinel: filepath.Join(tempRoot, "sentinel-recall-state"),
-		hitScopeID:    devHelp.ID,
+		isolationShared: shared,
+		tempRoot:        tempRoot,
+		xdgSentinel:     filepath.Join(tempRoot, "sentinel-xdg"),
+		homeSentinel:    filepath.Join(tempRoot, "sentinel-home"),
+		stateSentinel:   filepath.Join(tempRoot, "sentinel-recall-state"),
 	}
 }
 
