@@ -321,8 +321,8 @@ type QueryEntry struct {
 
 	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). Fault names the
 	// fault mode the runner injects (via a testkit FaultMode constant);
-	// ExpectedStatus pins the SR-8 status triple asserted across CLI,
-	// MCP, and REST after injection; ExpectedQueryError is the reason
+	// ExpectedStatus pins the SR-8 status triple asserted across CLI
+	// and MCP after injection; ExpectedQueryError is the reason
 	// substring the runner must find in a refused-query error (empty
 	// when the query path stays operational, in which case the entry's
 	// Expected block describes a successful query). All three are the
@@ -380,7 +380,7 @@ type QueryEntry struct {
 
 	// IssuingSurface / ResumingSurface annotate paginated round-trip
 	// entries with the surface names cross-surface acceptance tests
-	// resume through (SR-10.4 CLI→REST and REST→CLI). At the unit tier
+	// resume through (SR-10.4 CLI→MCP and MCP→CLI). At the unit tier
 	// both legs execute via core.QueryPage — the acceptance-tier
 	// cross_surface_cursor_test.go pins byte-parity across surfaces
 	// independently. Loader validates against AllSurfaceLabels.

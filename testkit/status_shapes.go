@@ -1,13 +1,12 @@
 package testkit
 
-// SR-8 status-serialization shape surface (t2.o7w.kh.33). The three
-// binding surfaces — CLI `recall status`, REST GET /v1/status, MCP
-// recall_status — all serialize one shared availability.Status struct;
-// its JSON shape IS the cross-surface contract. Every field name,
-// every enum value, and every expected key set has a named constant
-// here so tests reference the shape by name and a future field rename
-// / drop / add breaks one line of the deny-set rather than silently
-// drifting across three surfaces.
+// SR-8 status-serialization shape surface (t2.o7w.kh.33). The binding
+// surfaces — CLI `recall status` and MCP recall_status — both
+// serialize one shared availability.Status struct; its JSON shape IS
+// the cross-surface contract. Every field name, every enum value, and
+// every expected key set has a named constant here so tests reference
+// the shape by name and a future field rename / drop / add breaks one
+// line of the deny-set rather than silently drifting across surfaces.
 //
 // Nothing outside testkit should type these JSON key strings as
 // literals — SR-10.1's "no literals outside testkit" convention

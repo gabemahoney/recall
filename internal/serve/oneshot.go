@@ -4,7 +4,7 @@ package serve
 // t2.o7w.kh.33 Task 1). Two callers today:
 //
 //   - `recall status` (cmd/recall/status.go) — renders the SR-8 status
-//     shared struct on all three surfaces; the one-shot CLI variant
+//     shared struct on both surfaces; the one-shot CLI variant
 //     builds its provider here, then calls core.Status through it.
 //   - `recall query`  (cmd/recall/query.go)  — the pre-dispatch
 //     query-refusal gate (SR-4.2) must hold in every process that
@@ -36,9 +36,9 @@ package serve
 // running in this process. It never triggers query refusal (D5 splits
 // query vs ingest; tail-down is an ingest signal). If a resident
 // `recall serve` is running against the same state directory, its
-// SR-8 status is the one an operator queries via GET /v1/status or
-// the MCP tool — and that surface DOES see the live tail signals via
-// the resident-process wiring in cmd/recall/serve.go.
+// SR-8 status is the one an operator queries via `recall status` or
+// the MCP recall_status tool — and that surface DOES see the live tail
+// signals via the resident-process wiring in cmd/recall/serve.go.
 
 import (
 	"context"

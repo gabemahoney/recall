@@ -16,12 +16,12 @@ package testkit
 //   - starts the recall binary against the temp state dir with the
 //     release-tier env (RECALL_EMBEDDER=tei, both endpoint vars) so the
 //     subprocess resolves the real backends;
-//   - polls all three surfaces' status until every reachable check
+//   - polls the surviving surfaces' status until every reachable check
 //     agrees on "operational" (bounded by ReleaseHarnessOptions.
 //     ReadinessTimeout);
-//   - REST binds a random ephemeral loopback port propagated through the
-//     harness handle so parallel release runs (e.g. developer + CI) do
-//     not collide;
+//   - the MCP surface binds a random ephemeral loopback port propagated
+//     through the harness handle so parallel release runs (e.g. developer
+//     + CI) do not collide;
 //   - teardown kills the recall subprocess (inherited from ServeHarness.
 //     Close) AND removes the temp state dir (a Cleanup this file
 //     registers).
@@ -58,7 +58,7 @@ var ReleaseEndpointEnvVars = []string{
 }
 
 // DefaultReleaseReadinessTimeout bounds the wait for BOTH the resident
-// process's REST + MCP loopback surfaces to answer at the HTTP level
+// process's MCP loopback surface to answer at the HTTP level
 // AND the release harness's model-config probe to return. Real TEI
 // cold-start can take a few seconds; a generous ceiling keeps flakes
 // off the release gate.

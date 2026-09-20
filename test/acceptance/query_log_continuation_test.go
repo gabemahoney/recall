@@ -24,12 +24,10 @@ package acceptance
 //
 // # Chain direction
 //
-// The primary chain is REST page 1 → CLI page 2 (b.256, which proposes REST
-// removal, is NOT landed, so REST is still a live surface). The originating
-// surface is therefore REST: the single query_log row must carry
-// core.SurfaceREST even though page 2 was fetched over the CLI. Were REST
-// removed, the chain would substitute MCP page 1 → CLI page 2; that
-// substitution is noted here for the future reader but is not active today.
+// The chain is MCP page 1 → CLI page 2. The originating surface is therefore
+// MCP: the single query_log row must carry core.SurfaceMCP even though page 2
+// was fetched over the CLI — the continuation must not re-stamp the surface
+// with the resuming binding.
 
 import (
 	"context"
@@ -45,16 +43,16 @@ import (
 // file's cursorKPageSize without coupling to it.
 const continuationKPageSize = 4
 
-// TestQueryLogContinuation_CrossSurfaceAttribution drives REST page 1 → CLI
+// TestQueryLogContinuation_CrossSurfaceAttribution drives MCP page 1 → CLI
 // page 2 and asserts the query_log persistence invariants for the chain,
 // keyed by page 1's minted request_id:
 //
 //	after page 1 (snapshot): result_count = page-1 count, has_more = true,
-//	  latency_ms captured (non-NULL), surface = originating (REST).
+//	  latency_ms captured (non-NULL), surface = originating (MCP).
 //	after page 2 on the OTHER surface: still EXACTLY one row for the chain
 //	  (no second row minted); result_count updated to the cumulative full
 //	  total; has_more = false; latency_ms BYTE-IDENTICAL to the snapshot;
-//	  surface column UNCHANGED (still REST); the query_results ranks run
+//	  surface column UNCHANGED (still MCP); the query_results ranks run
 //	  contiguously 1..7 with item_ids matching both pages' delivered
 //	  envelopes; and page 2's echoed request_id equals page 1's.
 func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
@@ -69,23 +67,23 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 		K:      &k,
 	}
 
-	// --- Page 1 over REST (the originating surface). ---
-	restP1, err := testkit.RunREST(ctx, h, freshReq)
+	// --- Page 1 over MCP (the originating surface). ---
+	mcpP1, err := testkit.RunMCP(ctx, h, freshReq)
 	if err != nil {
-		t.Fatalf("REST page 1: %v", err)
+		t.Fatalf("MCP page 1: %v", err)
 	}
-	if restP1.RequestID == nil || !testkit.WellFormedRequestID(*restP1.RequestID) {
-		t.Fatalf("REST page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
+	if mcpP1.RequestID == nil || !testkit.WellFormedRequestID(*mcpP1.RequestID) {
+		t.Fatalf("MCP page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
 	}
-	if !restP1.HasMore {
-		t.Fatalf("REST page 1 has_more=false; scope must span >1 page at k=%d "+
-			"(page delivered %d envelope(s))", k, len(restP1.Results))
+	if !mcpP1.HasMore {
+		t.Fatalf("MCP page 1 has_more=false; scope must span >1 page at k=%d "+
+			"(page delivered %d envelope(s))", k, len(mcpP1.Results))
 	}
-	if restP1.NextCursor == nil || *restP1.NextCursor == "" {
-		t.Fatalf("REST page 1 NextCursor missing; want a non-empty resume token")
+	if mcpP1.NextCursor == nil || *mcpP1.NextCursor == "" {
+		t.Fatalf("MCP page 1 NextCursor missing; want a non-empty resume token")
 	}
-	chainID := *restP1.RequestID
-	page1Count := len(restP1.Results)
+	chainID := *mcpP1.RequestID
+	page1Count := len(mcpP1.Results)
 
 	// Snapshot the freshly-inserted row keyed by the chain id.
 	snap, found, err := testkit.ReadQueryLogByRequestIDStateDir(ctx, h.StateDir, chainID)
@@ -95,9 +93,9 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	if !found {
 		t.Fatalf("no query_log row for chain %q after page 1; a fresh query inserts one (SR-1.1)", chainID)
 	}
-	if snap.Surface != core.SurfaceREST {
-		t.Errorf("page-1 row surface = %q, want originating surface %q (core.SurfaceREST)",
-			snap.Surface, core.SurfaceREST)
+	if snap.Surface != core.SurfaceMCP {
+		t.Errorf("page-1 row surface = %q, want originating surface %q (core.SurfaceMCP)",
+			snap.Surface, core.SurfaceMCP)
 	}
 	if !snap.ResultCount.Valid || snap.ResultCount.Int64 != int64(page1Count) {
 		t.Errorf("page-1 row result_count = %v, want page-1 count %d",
@@ -111,9 +109,9 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	}
 
 	// --- Page 2 over the CLI (the OTHER surface). ---
-	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{Cursor: *restP1.NextCursor})
+	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{Cursor: *mcpP1.NextCursor})
 	if err != nil {
-		t.Fatalf("CLI resume from REST cursor: %v", err)
+		t.Fatalf("CLI resume from MCP cursor: %v", err)
 	}
 	// Page 2 is the terminal page (4 + 3 over seven items at k=4).
 	if cliP2.HasMore {
@@ -179,10 +177,10 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 
 	// Surface column preserved: still the ORIGINATING surface even though
 	// page 2 arrived over the CLI.
-	if after.Surface != core.SurfaceREST {
-		t.Errorf("post-continuation surface = %q, want originating %q (core.SurfaceREST); "+
+	if after.Surface != core.SurfaceMCP {
+		t.Errorf("post-continuation surface = %q, want originating %q (core.SurfaceMCP); "+
 			"a continuation must not re-stamp the surface with the resuming binding",
-			after.Surface, core.SurfaceREST)
+			after.Surface, core.SurfaceMCP)
 	}
 
 	// query_results: ranks contiguous 1..total, item_ids matching the
@@ -194,7 +192,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	if len(results) != total {
 		t.Fatalf("query_results has %d rows for the chain, want cumulative total %d", len(results), total)
 	}
-	wantItemIDs := append(deliveredItemIDs(restP1), deliveredItemIDs(cliP2)...)
+	wantItemIDs := append(deliveredItemIDs(mcpP1), deliveredItemIDs(cliP2)...)
 	for i, r := range results {
 		wantRank := int64(i + 1)
 		if r.Rank != wantRank {
@@ -218,4 +216,3 @@ func deliveredItemIDs(p *core.Page) []int64 {
 	}
 	return out
 }
-

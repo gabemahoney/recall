@@ -12,8 +12,8 @@ package acceptance
 //     config.QueryLogEnvVar=config.QueryLogOff carried into serve via
 //     testkit.ServeOptions.Env (and replayed into the CLI leg via
 //     ServeHarness.Env), a fresh query AND its cross-surface continuation
-//     run to completion on every live surface (MCP, REST while b.256 is
-//     unlanded, harness CLI), return a well-formed request_id echoed across
+//     run to completion on every live surface (MCP, harness CLI),
+//     return a well-formed request_id echoed across
 //     the chain, yet write ZERO query_log rows — on BOTH the fresh and the
 //     continuation path. The OFF response is schema-identical to an ENABLED
 //     baseline apart from the row absence: same result count / order /
@@ -78,7 +78,7 @@ const queryLogBogusValue = "maybe"
 
 // startOffSwitchHarness launches ONE serve subprocess with the query-log
 // capture posture forced OFF via ServeOptions.Env. The off value flows into
-// the resident REST + MCP surfaces AND (via ServeHarness.Env, replayed by
+// the resident MCP surface AND (via ServeHarness.Env, replayed by
 // RunCLI) into the CLI leg, so every surface shares one byte-identical capture
 // posture. The browse path needs no embedder, so the state dir is loaded
 // unembedded exactly as the cursor/continuation harnesses do.
@@ -121,13 +121,10 @@ func startBaselineOnHarness(t *testing.T) *testkit.ServeHarness {
 }
 
 // offSwitchLeg names a live surface and the executor that drives a query
-// through it. Table-driven so the REST leg self-skips in one place if the
-// b.256 REST removal ever lands (it has NOT) without disturbing the CLI/MCP
-// legs.
+// through it. Table-driven so the CLI and MCP legs share one assertion body.
 type offSwitchLeg struct {
-	name    string
-	run     func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
-	restLeg bool
+	name string
+	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
 // TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation is the SR-3 OFF-posture
@@ -149,16 +146,12 @@ func TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation(t *testing.T) {
 
 	legs := []offSwitchLeg{
 		{name: "cli", run: testkit.RunCLI},
-		{name: "rest", run: testkit.RunREST, restLeg: true},
 		{name: "mcp", run: testkit.RunMCP},
 	}
 
 	for _, leg := range legs {
 		leg := leg
 		t.Run(leg.name, func(t *testing.T) {
-			if leg.restLeg {
-				skipIfRESTRemoved(ctx, t, offH)
-			}
 			assertOffSwitchSurface(ctx, t, offH, baseH, leg)
 		})
 	}
@@ -292,7 +285,6 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 // obscure the exit-code/output assertions.
 func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
-	restPort := pickFreePort(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout)
 	defer cancel()
@@ -301,7 +293,7 @@ func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	// bogus value LAST so os/exec's KEY=VALUE last-wins rule guarantees the
 	// subprocess resolves it (SR-4 hard-fail), regardless of the developer
 	// shell's own posture.
-	cmd, buf, mcpPort, _ := startServe(t, ctx, stateDir, restPort,
+	cmd, buf, mcpPort, _ := startServe(t, ctx, stateDir,
 		config.QueryLogEnvVar+"="+queryLogBogusValue)
 	defer func() {
 		if cmd.ProcessState == nil {

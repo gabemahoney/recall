@@ -6,8 +6,8 @@ package testkit
 //
 // # Shape and forward compatibility
 //
-// The runner has one dispatch site: core.Query. Bindings (CLI, MCP,
-// REST) execute the same core.Query, so E10's cross-surface equivalence
+// The runner has one dispatch site: core.Query. Bindings (CLI, MCP)
+// execute the same core.Query, so E10's cross-surface equivalence
 // harness adds surface executors as alternate implementations of a
 // single Executor interface — never a rewrite of this file. E2 ships
 // the core executor only.
@@ -19,19 +19,18 @@ package testkit
 // runner failure therefore points at core, not at the harness.
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/rest"
+	"github.com/gabemahoney/recall/internal/mcp"
 )
 
 // RunOption tunes one runner invocation. Variadic-option shape mirrors
@@ -1050,22 +1049,30 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 
 // runErrorCaseEntry proves the surface-tier runtime rejection contract
 // for an invalid raw_half_life_days by dispatching the entry through
-// an IN-PROCESS REST /v1/query handler. Core.QueryPage itself does not
+// the IN-PROCESS MCP recall_query binding (mcp.NewInProcess over the
+// SDK's in-memory transport pair). Core.QueryPage itself does not
 // validate half_life_days at runtime (silently no-ops on <=0); the
-// validation lives at surface layer (rest / mcp / cli). Routing
-// through the REST handler here is the closest queries-tier proof
+// validation lives at surface layer (mcp / cli). Routing
+// through the MCP handler here is the closest queries-tier proof
 // that the runtime rejection actually fires end-to-end without
-// spinning up a subprocess.
+// spinning up a subprocess or binding a TCP listener.
 //
-// The handler receives:
+// The tool call receives:
 //   - text / mode / k / max_total copied from the entry;
 //   - half_life_days = entry.RawHalfLifeDays (the unsanitised value the
 //     loader deliberately preserved);
 //   - filter fields from entry.FilterSpec.
 //
-// Success predicate: response status != 200 AND the response body
-// contains entry.ExpectedErrorSubstring (substring match — the exact
-// wording is surface-owned).
+// Stub ownership: the MCP seam takes a full mcp.Deps; the runner
+// supplies the non-nil Annotate/Status stubs here (mcp never defaults
+// them), and the Query closure re-dispatches to core.QueryPage so a
+// hypothetical FUTURE core-tier runtime rejection also fires from this
+// call site (belt-and-braces).
+//
+// Success predicate: an error-shaped MCP tool result (IsError=true, via
+// the handler's toolError) whose text contains entry.ExpectedErrorSubstring
+// (substring match — the exact wording is surface-owned). There is no
+// HTTP-status equivalent on this surface.
 func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
 	fail := func(msg string) RunResult {
 		return RunResult{
@@ -1074,62 +1081,77 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		}
 	}
 
-	// Assemble the REST body from the entry. The filter/spec fields are
-	// forwarded verbatim; the REST handler applies its own validation
-	// so a mis-authored filter surfaces there rather than at load time.
-	body := map[string]any{
+	// Assemble the recall_query arguments from the entry. The filter/spec
+	// fields are forwarded verbatim; the MCP handler applies its own
+	// validation so a mis-authored filter surfaces there rather than at
+	// load time.
+	args := map[string]any{
 		"half_life_days": *entry.RawHalfLifeDays,
+		// intent is required on fresh (cursorless) MCP queries (SR-5.2);
+		// supply the runner default so the call reaches half_life_days
+		// validation rather than tripping the intent gate first.
+		"intent": DefaultMCPIntent,
 	}
 	if entry.Text != "" {
-		body["text"] = entry.Text
+		args["text"] = entry.Text
 	}
 	if entry.Mode != "" {
-		body["mode"] = string(entry.Mode)
+		args["mode"] = string(entry.Mode)
 	}
 	if entry.K != 0 {
-		body["k"] = entry.K
+		args["k"] = entry.K
 	}
 	if entry.MaxTotal != 0 {
-		body["max_total"] = entry.MaxTotal
+		args["max_total"] = entry.MaxTotal
 	}
 	if s := entry.FilterSpec.Source; s != "" {
-		body["source"] = s
+		args["source"] = s
 	}
 	if s := entry.FilterSpec.Scope; s != "" {
-		body["scope"] = s
+		args["scope"] = s
 	}
 	if s := entry.FilterSpec.Author; s != "" {
-		body["author"] = s
-	}
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return fail(fmt.Sprintf("error_case: marshal REST body: %v", err))
+		args["author"] = s
 	}
 
-	// The QueryFunc closure below re-dispatches to core.QueryPage so a
-	// hypothetical FUTURE core-tier runtime rejection also fires from
-	// this call site (belt-and-braces).
-	handler := rest.InProcessQueryHandler(func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
-		return core.QueryPage(qctx, h.Store, req, queryOpts...)
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rest.QueryPath, bytes.NewReader(buf))
+	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
+	// the Annotate/Status stubs are non-nil (the seam never defaults them)
+	// but are never invoked by the recall_query path exercised here.
+	deps := mcp.Deps{
+		Query: func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
+			return core.QueryPage(qctx, h.Store, req, queryOpts...)
+		},
+		Annotate: func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
+			return core.AnnotateResult{}, nil
+		},
+		Status: func(context.Context) availability.Status {
+			return availability.Status{}
+		},
+	}
+	session, closeFn, err := mcp.NewInProcess(ctx, deps)
 	if err != nil {
-		return fail(fmt.Sprintf("error_case: build request: %v", err))
+		return fail(fmt.Sprintf("error_case: MCP in-process connect: %v", err))
 	}
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code == http.StatusOK {
-		return fail(fmt.Sprintf(
-			"error_case: REST handler returned 200 on raw_half_life_days=%v; "+
-				"want non-2xx status with body containing %q\n  body: %s",
-			*entry.RawHalfLifeDays, entry.ExpectedErrorSubstring, rec.Body.String()))
+	defer closeFn()
+
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{
+		Name:      MCPQueryToolName,
+		Arguments: args,
+	})
+	if err != nil {
+		return fail(fmt.Sprintf("error_case: recall_query CallTool: %v", err))
 	}
-	if !strings.Contains(rec.Body.String(), entry.ExpectedErrorSubstring) {
+	body := mcpTextOf(res)
+	if !res.IsError {
 		return fail(fmt.Sprintf(
-			"error_case: response body %q does not contain expected substring %q "+
-				"(status=%d)",
-			rec.Body.String(), entry.ExpectedErrorSubstring, rec.Code))
+			"error_case: recall_query returned a non-error result on raw_half_life_days=%v; "+
+				"want IsError=true with text containing %q\n  body: %s",
+			*entry.RawHalfLifeDays, entry.ExpectedErrorSubstring, body))
+	}
+	if !strings.Contains(body, entry.ExpectedErrorSubstring) {
+		return fail(fmt.Sprintf(
+			"error_case: tool-error text %q does not contain expected substring %q",
+			body, entry.ExpectedErrorSubstring))
 	}
 	return RunResult{Entry: entry, Passed: true}
 }

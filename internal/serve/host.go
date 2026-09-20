@@ -11,16 +11,16 @@ package serve
 //  2. Steady state: block until the caller's context is cancelled
 //     or any server exits early. A steady-state exit is treated as
 //     a fatal error for the whole host — one surface disappearing
-//     violates the "MCP and REST are up together or neither is"
+//     violates the "all registered surfaces up together or none"
 //     property (SR-7.2), so we stop the peers and return the
 //     causal error.
 //  3. Shutdown: fan Shutdown out to every server in parallel with a
 //     bounded per-server timeout, wait for all Start goroutines to
 //     return, then Run returns.
 //
-// The coordinator never imports internal/rest or internal/mcp —
-// the Server interface is the entire coupling. This lets a test
-// exercise Host with fake servers that record the ready/shutdown
+// The coordinator never imports internal/mcp (or any binding
+// package) — the Server interface is the entire coupling. This lets
+// a test exercise Host with fake servers that record the ready/shutdown
 // call sequence without any protocol machinery.
 
 import (

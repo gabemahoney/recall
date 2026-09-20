@@ -9,7 +9,7 @@ doc-writing agents and by /doc-review as review criteria.
 |----------|----------|----------|
 | Users/operators, first contact | `README.md` | What recall is, how to run it, release validation entry point |
 | Operators | `docs/operator/` | Setup, upgrade, runbooks |
-| Callers of the surfaces | `docs/reference/` | CLI/MCP/REST reference, contracts (pagination, filters) |
+| Callers of the surfaces | `docs/reference/` | CLI/MCP reference, contracts (pagination, filters) |
 | Engineers | `docs/architecture/` | Design, guidelines, invariants |
 | Engineers/agents | `docs/guides/` | How-to-work-here guides (this file, test guides) |
 
@@ -32,8 +32,8 @@ file only when no existing doc's scope fits.
   change updates README/operator/reference docs; an internal design
   change updates the relevant architecture doc. /doc-review checks this.
 - **Surface parity applies to docs.** When a capability's docs are
-  updated, cover all surfaces it exists on (CLI flag, MCP parameter, REST
-  field) with consistent naming; deliberate surface exceptions are
+  updated, cover all surfaces it exists on (CLI flag, MCP parameter)
+  with consistent naming; deliberate surface exceptions are
   documented with rationale in docs/reference/surfaces.md.
 - **The README does not link to extended docs.** No docs index, no
   "see docs/... for more" pointers — readers find extended docs on their

@@ -23,7 +23,7 @@ database and enters upgrade mode when they differ.
 During the upgrade window, both the query path and the ingest path are
 `not_operational`. All queries and ingest calls are refused with the reason
 `upgrade in progress: re-embedded X of Y`. The Slack tail disconnects for the
-duration. Progress is visible via `recall status` or `GET /v1/status`.
+duration. Progress is visible via `recall status` (CLI) or `recall_status` (MCP).
 
 ### Preconditions
 
@@ -70,7 +70,7 @@ On startup:
    ```
    recall serve: startup routing: upgrade required (old="<old>", new="<new>"); will run upgrade engine concurrently with host
    ```
-5. The REST and MCP surfaces start immediately and respond to status queries
+5. The MCP surface starts immediately and responds to status queries
    while the upgrade runs in the background.
 
 ### During the upgrade window
@@ -78,18 +78,15 @@ On startup:
 While the upgrade is running:
 
 - Both paths report `not_operational`.
-- **Queries** on all three surfaces (CLI, MCP, REST) are refused with the
+- **Queries** on both surfaces (CLI, MCP) are refused with the
   reason: `upgrade in progress: re-embedded X of Y`
-- **Ingest calls** (annotate) on all three surfaces are refused with the same
+- **Ingest calls** (annotate) on both surfaces are refused with the same
   reason string.
-- **Status** always answers regardless of path state. Monitor via:
+- **Status** always answers regardless of path state. Monitor via the CLI:
   ```
   recall status [--state-dir <path>]
   ```
-  or:
-  ```
-  GET http://127.0.0.1:7317/v1/status
-  ```
+  or the equivalent `recall_status` MCP tool against a running `recall serve`.
   Progress is shown as `upgrade: re-embedded X of Y`.
 - **Standalone CLI** — a `recall query` or `recall annotate` launched in
   a separate terminal while `recall serve` is running the upgrade in another
@@ -182,7 +179,7 @@ status and behavior are always consistent.
 
 ### Status is always responsive
 
-`GET /v1/status`, `recall_status`, and `recall status` always answer,
+`recall status` (CLI) and `recall_status` (MCP) always answer,
 including throughout an upgrade and including when both paths are
 `not_operational`. A down path is data reported by status, not an error in
 status.
@@ -224,7 +221,7 @@ The exact reason strings emitted are:
 | Upgrade in progress (no count yet) | `upgrade in progress` |
 | Upgrade in progress (with count) | `upgrade in progress: re-embedded X of Y` |
 
-These strings are identical across all three surfaces (CLI, MCP, REST). The
+These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so
 `recall query` exits with the same reason string that `recall status` shows.
 

@@ -1,7 +1,7 @@
 # recall
 
 `recall` is a local semantic-search service. `recall serve` runs the resident
-process that hosts the REST and MCP surfaces and drives the ingest workers.
+process that hosts the MCP surface and drives the ingest workers.
 
 ## Install and run
 
@@ -37,10 +37,9 @@ Start the service:
 ./recall serve
 ```
 
-The REST surface comes up on `127.0.0.1:7317` (loopback only), alongside the
-MCP Streamable HTTP surface on `127.0.0.1:7318`. Stdio MCP clients attach to a
-running `recall serve` via `recall mcp-stdio`. Stop it with Ctrl-C; shutdown
-is graceful. Check health and query at any time:
+The MCP Streamable HTTP surface comes up on `127.0.0.1:7318` (loopback only).
+Stdio MCP clients attach to a running `recall serve` via `recall mcp-stdio`.
+Stop it with Ctrl-C; shutdown is graceful. Check health and query at any time:
 
 ```
 ./recall status
@@ -68,8 +67,8 @@ acceptance suite. Exit code zero means every release-tagged test passed.
 
 > **These values are advisory only.** The `recall` service never applies
 > recency bias automatically. Decay is applied only when the caller
-> explicitly passes `--half-life-days` (CLI) or `half_life_days` (MCP /
-> REST). No per-source value is ever read or injected by the service
+> explicitly passes `--half-life-days` (CLI) or `half_life_days` (MCP).
+> No per-source value is ever read or injected by the service
 > itself.
 
 | Source | Suggested starting half-life | Rationale |

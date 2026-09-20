@@ -1,9 +1,9 @@
 package availability_test
 
-// Shared status-struct serialization tests (t3.o7w.kh.33.k4). The three
-// binding surfaces (CLI `recall status`, REST GET /v1/status, MCP
-// recall_status) share ONE availability.Status struct; its JSON shape
-// IS the cross-surface contract. This file exercises every documented
+// Shared status-struct serialization tests (t3.o7w.kh.33.k4). The two
+// binding surfaces (CLI `recall status`, MCP recall_status) share ONE
+// availability.Status struct; its JSON shape IS the cross-surface
+// contract. This file exercises every documented
 // state combination through the standard library json.Marshal path and
 // pins:
 //
@@ -18,7 +18,7 @@ package availability_test
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
 // contract changes, the diff lives in one place (testkit/status_shapes.go)
-// rather than across three binding test files.
+// rather than across each binding surface's own test files.
 
 import (
 	"encoding/json"

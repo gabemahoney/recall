@@ -1,14 +1,23 @@
 # Surface Reference
 
-Complete caller-facing reference for the three `recall` surfaces: CLI, MCP
-tools, and REST endpoints. All three surfaces share one implementation
-(SR-7.1): query, annotate, and status execute through one core package; the
-bindings only parse arguments and render results.
+Complete caller-facing reference for the two `recall` surfaces: the CLI and the
+MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
+Both surfaces share one implementation (SR-7.1): query, annotate, and status
+execute through one core package; the bindings only parse arguments and render
+results.
 
 recall is designed to be used by LLM agents, via a skill: agents call the MCP
 tools directly, or invoke the CLI from a skill's shell commands. The REST
-endpoints exist today but are not how agents are expected to interact with the
-service (removal is proposed in idea bee b.256).
+endpoints that once existed have been removed; the two surfaces above are the
+only ones real clients use.
+
+> **Amendment note.** The original three-surface requirement set (SR-7.x) —
+> defined by historical SRD t1.iib.mv and plan b.o7w — is amended to two
+> surfaces by idea b.256, which removed the REST surface. b.256 cites the
+> b.ext/b.8ym Unix-socket retirement as the same "keep only the surfaces real
+> clients use" precedent, and points to SRD t1.256.jq as the forward-looking
+> normative statement of the two-surface contract. SRD t1.iib.mv and plan
+> b.o7w remain byte-untouched historical records; t1.256.jq governs.
 
 Pagination and cursor semantics are described once in the
 [Shared pagination contract](#shared-pagination-contract) section and cross-
@@ -39,16 +48,15 @@ the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
 ### `recall serve`
 
 ```
-recall serve [--state-dir <path>] [--rest-port <port>] [--mcp-port <port>] [--log-level <level>]
+recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 ```
 
-Starts the resident process: MCP surface, REST surface, Slack ingest tail, and
-background chunk/embed workers.
+Starts the resident process: MCP surface, Slack ingest tail, and background
+chunk/embed workers.
 
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--state-dir` | See operator setup guide | Overrides `RECALL_STATE_DIR` |
-| `--rest-port` | `7317` | TCP port for the REST surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--mcp-port` | `7318` | TCP port for the MCP Streamable HTTP surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
 
@@ -222,8 +230,8 @@ NULL. `--intent` is a fresh-query flag: it is mutually exclusive with `--cursor`
 and, when supplied alongside `--cursor`, is named in the offender list of the
 cursor-exclusivity error (see [Cursor exclusivity](#cursor-exclusivity)).
 
-Requiredness differs by surface: `--intent` is **optional** on the CLI and REST,
-but **required on fresh MCP `recall_query` calls** (see
+Requiredness differs by surface: `--intent` is **optional** on the CLI, but
+**required on fresh MCP `recall_query` calls** (see
 [`recall_query`](#recall_query)). This deliberate parity deviation is recorded
 in the [engineering best practices Surface parity
 section](../architecture/engineering-best-practices.md#surface-parity).
@@ -251,7 +259,7 @@ score. On a browse response the table is followed by a trailer line —
 to rank over the full history)` — surfacing the [`total_matching`](#browse-total_matching)
 magnitude; the trailer is absent on ranked responses. JSON: the shared
 `*core.Page` struct — `{results, has_more, cursor?, total_matching?, request_id?}` —
-byte-identical to the MCP and REST responses.
+byte-identical to the MCP responses.
 
 `request_id` is a page-level field (not a per-result field): an RFC 4122 v4
 UUID minted when a fresh query runs and echoed unchanged on every continuation
@@ -260,7 +268,7 @@ present holding the id whenever the chain has one, and omitted entirely (absent
 key, never an empty string) on a continuation from a pre-feature cursor that
 carries no id. The final page still carries it; absence signals "no id", never
 "final page". This is the canonical statement of the field's semantics; the MCP
-and REST sections reference it. In the human table `request_id` renders as a
+section references it. In the human table `request_id` renders as a
 footer line — `--- request_id: <uuid>` — printed last in the trailer block
 (after any pagination marker), and omitted when the id is empty.
 
@@ -274,8 +282,6 @@ per the surface's shape:
   `request_id: <uuid>`.
 - **MCP** — a newline-separated `request_id: <uuid>` line appended after the
   reason text in the same `TextContent` (not a second content block).
-- **REST** — a sibling `request_id` key in the error object:
-  `{"error": "<reason>", "request_id": "<uuid>"}`.
 
 On every surface the id is omitted entirely when it is empty, leaving the
 refusal payload byte-identical to the pre-id shape. Refusal reason strings and
@@ -486,8 +492,8 @@ synchronously; exits only after the full delete cascade (FTS, embeddings,
 annotations) completes. Exits non-zero when the channel yields zero items.
 
 **Rationale for CLI-only surface:** `recall serve` and any agent process it
-hosts share the same Unix user. Exposing this destructive operation on MCP or
-REST would allow an agent to trigger it accidentally. No authentication model
+hosts share the same Unix user. Exposing this destructive operation on MCP
+would allow an agent to trigger it accidentally. No authentication model
 exists in v1 to close that risk.
 
 This command is intended for use after adding a channel to the disallow list;
@@ -579,120 +585,9 @@ a separate tool.
 
 ---
 
-## REST endpoints
-
-The REST surface binds `127.0.0.1:<--rest-port>` (default port `7317`). Binding
-to any non-loopback address is structurally impossible. All responses use
-`Content-Type: application/json`. Non-2xx responses carry `{"error": "<msg>"}`.
-
-On a refused query (`503`, query path unavailable) the REST error object carries
-a sibling `request_id` key — `{"error": "<reason>", "request_id": "<uuid>"}` —
-described, with the CLI and MCP placements, in the CLI [Query-refusal request
-id](#query-refusal-request-id) section.
-
-### `POST /v1/query`
-
-Request body (JSON):
-
-```json
-{
-  "text": "...",
-  "mode": "semantic",
-  "source": "...",
-  "scope": "...",
-  "author": "...",
-  "after": "2026-01-01T00:00:00Z",
-  "before": "2026-12-31T23:59:59Z",
-  "filters": [
-    {"key": "urgent"},
-    {"key": "priority", "value": "high"}
-  ],
-  "half_life_days": 7.0,
-  "intent": "why did the deploy fail last night",
-  "k": 10,
-  "max_total": 50,
-  "cursor": "..."
-}
-```
-
-All fields are optional. `cursor` is body-carried (not a URL parameter) and is
-exclusive with all fresh-query fields (see
-[Shared pagination contract](#shared-pagination-contract)).
-
-`intent` is the optional natural-language question behind the query. It is
-diagnostics-only: whitespace-trimmed and stored in `query_log.intent`, with no
-ranking effect; empty-after-trim = SQL NULL. It is a fresh-query field, so it is
-mutually exclusive with `cursor` and is named in the cursor-exclusivity offender
-list when both are supplied. Unlike the MCP `recall_query` tool, `intent` is
-**optional** on REST (parity deviation recorded in the [engineering best
-practices Surface parity
-section](../architecture/engineering-best-practices.md#surface-parity)).
-
-Response: `{results, has_more, cursor?, total_matching?, request_id?}` — the
-shared `*core.Page` struct, byte-identical to the MCP and CLI `--json` output.
-Browse responses add [`total_matching`](#browse-total_matching); it is absent on
-ranked responses. `request_id` is the page-level id described in the CLI
-[`recall query` Output](#output) section (mint-on-fresh-query,
-echoed-unchanged-on-continuation, absent-not-empty). Each element of `results` is an envelope described in
-[Result envelope shape](#result-envelope-shape) — see that section for
-chunk vs. singleton discrimination (`timestamp_range`) and
-`matched_constituents` semantics.
-
-REST has no per-request description field, so its browse-truncation guidance
-lives here: a request with no `text` resolves to browse — newest-first,
-truncated at `k`, no ranking — so on-topic evidence older than the newest `k` is
-silently omitted. Add `text` to rank over the full history (ranked modes are
-filter-first — every filter narrows the candidate set before ranking, which then
-spans the entire filtered history with no recency window; recency decay is
-opt-in via `half_life_days`). Match the mode to the question: exact-token or
-identifier lookups want `"mode": "lexical"` with the token alone (extra words
-dilute the match; hybrid buries literal hits under near-topic items);
-enumeration questions ("every mention of X") want `"mode": "lexical"` with the
-term itself and no filters the question didn't name; topical or persona
-questions about an author want `text` with `"mode": "hybrid"`; "most recent N"
-questions want bare browse — ranked order is relevance, not recency. Read
-`total_matching` to see the magnitude of what the newest-`k` window omitted.
-
-### `POST /v1/annotate`
-
-Request body (JSON):
-
-```json
-{
-  "item_id": 42,
-  "tags": ["urgent"],
-  "entries": [{"key": "priority", "value": "high"}]
-}
-```
-
-Or using source + external_id:
-
-```json
-{
-  "source": "slack",
-  "external_id": "C0123ABCD/1234567890.123456",
-  "tags": ["urgent"]
-}
-```
-
-`item_id` and `source`/`external_id` are mutually exclusive. `item_id` is a
-pointer field; explicit `0` is rejected (must be `> 0`).
-
-Response: `core.AnnotateResult` JSON.
-
-### `GET /v1/status`
-
-No request body. Returns the `availability.Status` JSON struct.
-
-Wrong verb on any route (e.g. `GET /v1/query`) returns `405 Method Not Allowed`
-with `Allow: POST` (or `Allow: GET` for the status route) and a JSON error
-body.
-
----
-
 ## Shared pagination contract
 
-This section applies identically to all three surfaces.
+This section applies identically to both surfaces.
 
 ### Pagination unit
 
@@ -709,7 +604,7 @@ all pages of a cursor chain.
 | `k` | `8` | `50` | Non-positive or > 50 → validation error |
 | `max_total` | `100` | — (caller-controlled) | Non-positive → validation error |
 
-`max_total` defaults to `100` across all three surfaces. It is documented here
+`max_total` defaults to `100` across both surfaces. It is documented here
 in the shared section to avoid duplication; every surface section above also
 states the default.
 
@@ -720,8 +615,8 @@ normalized query (mode, text, filters, k, max_total, half-life), the frozen
 reference time used for recency scoring, the keyset position of the last
 delivered result, and the running count of results delivered so far.
 
-The cursor is cross-surface: a cursor obtained from a REST response can be
-resumed on the CLI (`--cursor`) or via the MCP `recall_query` tool.
+The cursor is cross-surface: a cursor obtained from a CLI response can be
+resumed via the MCP `recall_query` tool, and vice versa.
 
 The cursor survives service restarts (no server-side session).
 
@@ -734,7 +629,7 @@ at the surface. Offending parameters are named in the error message:
 --cursor is exclusive with fresh-query parameters; remove: --mode, --k
 ```
 
-(CLI phrasing; MCP and REST use equivalent field-name wording.)
+(CLI phrasing; MCP uses equivalent field-name wording.)
 
 The `--json` flag and `--state-dir` are presentation and environment — they
 are allowed alongside `--cursor`.
@@ -779,8 +674,8 @@ The field is present only on browse responses. Ranked modes
 (`semantic`/`lexical`/`hybrid`) omit it entirely (nil pointer, `omitempty`):
 their ranking already spans the full filtered population, so there is no
 recency-truncation to signal. A browse response over an empty population carries
-`total_matching: 0`. It lands identically on all three surfaces (CLI `--json`,
-MCP, REST), because all three marshal the same `*core.Page` struct verbatim; the
+`total_matching: 0`. It lands identically on both surfaces (CLI `--json` and
+MCP), because both marshal the same `*core.Page` struct verbatim; the
 CLI human table additionally renders it as the `showing newest N of TOTAL`
 trailer line.
 

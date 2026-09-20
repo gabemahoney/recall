@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-2.3 acceptance: refusal request-id PLACEMENT across all three
+// SR-2.3 acceptance: refusal request-id PLACEMENT across both
 // surfaces (Task t2.vfd.1g.fw, subtask t3.vfd.1g.fw.eo).
 //
 // # Contract under test
@@ -13,9 +13,6 @@ package acceptance
 //     (cobra renders "Error: <reason>"), PLUS a SEPARATE stderr line
 //     `request_id: <uuid>`. The id is NOT embedded in the reason line.
 //     Empty id → no request_id line at all.
-//   - REST (live shape; b.256 removal not landed): HTTP 503 with a JSON
-//     body carrying the reason verbatim under "error" and a SIBLING
-//     "request_id" key. Empty id → the key is omitted entirely.
 //   - MCP: a single IsError=true TextContent whose text is the bare
 //     reason followed by a newline-separated `request_id: <uuid>` line
 //     in the SAME content block. Empty id → payload byte-identical to
@@ -27,7 +24,7 @@ package acceptance
 // serve` subprocess (startStatusHarness) wired to a FakeTEIServer.
 // SetHealthy(false) makes the embedder tier probe genuinely fail, so
 // the SR-8 pre-dispatch gate refuses every query with
-// availability.ReasonEmbedderDown across all three surfaces. Reason
+// availability.ReasonEmbedderDown across both surfaces. Reason
 // bytes are pinned exactly against the availability constant; the id is
 // asserted for placement (adjacency) and shape (testkit UUID helper),
 // never for a specific value.
@@ -43,15 +40,12 @@ package acceptance
 // it against the down embedder. The SR-8 gate refuses the continuation
 // BEFORE any retrieval runs, and the refusal echoes the cursor's id —
 // empty — so every surface must OMIT the id: CLI emits no request_id
-// stderr line, MCP's payload is byte-identical to the bare reason, REST
-// omits the request_id key. Absence is asserted explicitly.
+// stderr line, MCP's payload is byte-identical to the bare reason.
+// Absence is asserted explicitly.
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +56,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -75,9 +68,6 @@ const (
 
 	// refusalIDPlacementMCPTimeout bounds a single MCP round-trip.
 	refusalIDPlacementMCPTimeout = 10 * time.Second
-
-	// refusalIDPlacementRESTTimeout bounds a single REST round-trip.
-	refusalIDPlacementRESTTimeout = 10 * time.Second
 
 	// refusalIDPlacementCLITimeout bounds a single CLI subprocess.
 	refusalIDPlacementCLITimeout = 20 * time.Second
@@ -94,7 +84,7 @@ const (
 )
 
 // TestRefusalRequestID_Placement_AllSurfaces drives a genuine
-// embedder-down refusal on every surface and pins the SR-2.3 id
+// embedder-down refusal on both surfaces and pins the SR-2.3 id
 // placement contract, then the empty-id omission case.
 func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 	tei := testkit.StartFakeTEIServer(t)
@@ -136,13 +126,6 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			res := callRefusalMCPQuery(t, runCtx, h, refusalIDPlacementQueryText)
 			assertMCPRefusalReasonAndAdjacentID(t, res, wantReason)
 		})
-
-		t.Run("rest", func(t *testing.T) {
-			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementRESTTimeout)
-			defer runCancel()
-			status, body := rawRESTQuery(t, runCtx, h, map[string]any{"text": refusalIDPlacementQueryText})
-			assertREST503RefusalReasonAndSiblingID(t, status, body, wantReason)
-		})
 	})
 
 	// -----------------------------------------------------------------
@@ -168,13 +151,6 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			defer runCancel()
 			res := callRefusalMCPQueryCursor(t, runCtx, h, preFeatureCursor)
 			assertMCPRefusalBareReasonNoID(t, res, wantReason)
-		})
-
-		t.Run("rest", func(t *testing.T) {
-			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementRESTTimeout)
-			defer runCancel()
-			status, body := rawRESTQuery(t, runCtx, h, map[string]any{"cursor": preFeatureCursor})
-			assertREST503RefusalReasonNoIDKey(t, status, body, wantReason)
 		})
 	})
 }
@@ -392,95 +368,5 @@ func assertMCPRefusalBareReasonNoID(t *testing.T, res *sdk.CallToolResult, wantR
 	}
 	if got := mcpText(res); got != wantReason {
 		t.Errorf("MCP empty-id refusal text = %q; want bare reason %q byte-identical (no id line)", got, wantReason)
-	}
-}
-
-// -----------------------------------------------------------------------
-// REST runners + assertions
-// -----------------------------------------------------------------------
-
-// rawRESTQuery posts a JSON body to /v1/query and returns the raw status
-// and body — the two signals the REST placement contract pins.
-func rawRESTQuery(t *testing.T, ctx context.Context, h *testkit.ServeHarness, body map[string]any) (int, []byte) {
-	t.Helper()
-	buf, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal REST body: %v", err)
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, refusalIDPlacementRESTTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(buf))
-	if err != nil {
-		t.Fatalf("build REST request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: refusalIDPlacementRESTTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST %s: %v", rest.QueryPath, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read REST body: %v", err)
-	}
-	return resp.StatusCode, respBody
-}
-
-// restRefusalBody is the JSON shape of a REST refusal
-// (writeJSONRefusal): reason under "error", id under the SIBLING
-// "request_id" key (omitempty). A pointer distinguishes an ABSENT key
-// (nil) from a present-empty one.
-type restRefusalBody struct {
-	Error     string  `json:"error"`
-	RequestID *string `json:"request_id"`
-}
-
-// assertREST503RefusalReasonAndSiblingID pins the SR-2.3 REST placement:
-// HTTP 503, reason verbatim under "error", a well-formed sibling
-// request_id key, and the id NOT embedded in the reason string.
-func assertREST503RefusalReasonAndSiblingID(t *testing.T, status int, body []byte, wantReason string) {
-	t.Helper()
-	if status != http.StatusServiceUnavailable {
-		t.Errorf("REST refusal status = %d; want 503\n--- body ---\n%s", status, body)
-	}
-	var parsed restRefusalBody
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		t.Fatalf("decode REST refusal body: %v\n--- body ---\n%s", err, body)
-	}
-	if parsed.Error != wantReason {
-		t.Errorf("REST refusal error = %q; want reason %q byte-identical", parsed.Error, wantReason)
-	}
-	if parsed.RequestID == nil {
-		t.Fatalf("REST refusal missing sibling request_id key (SR-2.3)\n--- body ---\n%s", body)
-	}
-	if !testkit.WellFormedRequestID(*parsed.RequestID) {
-		t.Errorf("REST request_id %q is not a well-formed v4 UUID", *parsed.RequestID)
-	}
-	if strings.Contains(parsed.Error, *parsed.RequestID) {
-		t.Errorf("REST id %q embedded in the error reason %q; SR-2.3 requires a sibling key", *parsed.RequestID, parsed.Error)
-	}
-}
-
-// assertREST503RefusalReasonNoIDKey pins the empty-id omission: HTTP 503,
-// reason under "error", and NO request_id key at all (omitempty).
-func assertREST503RefusalReasonNoIDKey(t *testing.T, status int, body []byte, wantReason string) {
-	t.Helper()
-	if status != http.StatusServiceUnavailable {
-		t.Errorf("REST empty-id refusal status = %d; want 503\n--- body ---\n%s", status, body)
-	}
-	var parsed restRefusalBody
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		t.Fatalf("decode REST refusal body: %v\n--- body ---\n%s", err, body)
-	}
-	if parsed.Error != wantReason {
-		t.Errorf("REST empty-id refusal error = %q; want reason %q byte-identical", parsed.Error, wantReason)
-	}
-	if parsed.RequestID != nil {
-		t.Errorf("REST empty-id refusal carries request_id %q; SR-2.3 requires the key be omitted", *parsed.RequestID)
-	}
-	// Belt-and-braces: the raw bytes must not contain the key either.
-	if bytes.Contains(body, []byte(`"request_id"`)) {
-		t.Errorf("REST empty-id refusal raw body carries a request_id key; want it omitted\n--- body ---\n%s", body)
 	}
 }

@@ -26,7 +26,7 @@ Satisfying entries:
 - `semantic/filter_positive.jsonl`, `semantic/filter_negative.jsonl` — semantic + filter interactions
 
 Ordering is `set` per the tier-portability rule in `testkit/queries.go`;
-runner asserts top-k set membership across three surfaces via
+runner asserts top-k set membership across both surfaces via
 `testkit/surfacerunner.go`.
 
 ### 2. Pure lexical — PRESENT
@@ -93,7 +93,7 @@ already exercisable against the existing corpus.
 ### 9. Cross-surface equivalence — PRESENT
 
 Every queries entry is dispatched through `testkit/surfacerunner.go`, which
-runs the identical entry on the CLI (JSON mode), MCP, and REST surfaces
+runs the identical entry on the CLI (JSON mode) and MCP surfaces
 and asserts identical IDs, order, and scores. `test/acceptance/cross_surface_equivalence_test.go`
 holds the harness-level assertion. Coverage is therefore automatic on
 every entry present in this document.
@@ -106,7 +106,7 @@ Paginated entries (`pagination/browse_two_pages.jsonl`,
 `chunking/dedup_cross_page.jsonl`) drive cursor issuance on one surface
 and resume on another via `testkit/surfacerunner.go`'s cross-surface
 walk. `test/acceptance/cross_surface_cursor_test.go` locks the
-CLI→REST and REST→CLI equivalence explicitly.
+CLI→MCP and MCP→CLI equivalence explicitly.
 
 ### 11. Cursor rejection on malformed / version-mismatched token — PRESENT
 
@@ -168,18 +168,19 @@ codec round-trip as well.
 
 Satisfying entries: `contract/half_life_validation.jsonl` —
 
-- `half-life-zero-rest-reject` — `raw_half_life_days=0`, asserts REST
-  handler's `half_life_days must be` rejection body.
-- `half-life-negative-rest-reject` — `raw_half_life_days=-1.5`, same.
+- `half-life-zero-mcp-reject` — `raw_half_life_days=0`, asserts the MCP
+  `recall_query` handler's `half_life_days must be` rejection text.
+- `half-life-negative-mcp-reject` — `raw_half_life_days=-1.5`, same.
 
-The runner's `runErrorCaseEntry` dispatches each entry through
-`rest.InProcessQueryHandler` (an exported testing seam added on this
-subtask) against `httptest.NewRecorder`, threading
-`raw_half_life_days` verbatim from disk. The handler's byte-identical
-`"half_life_days must be"` phrasing (shared with MCP:
-`internal/mcp/server.go:387`) is asserted as a substring in the
-response body — surface-agnostic, so a hypothetical future MCP-tier
-dispatch would land against the same substring.
+The runner's `runErrorCaseEntry` dispatches each entry through the
+in-process MCP `recall_query` binding (`mcp.NewInProcess` over the
+SDK's in-memory transport pair, feeding the real `handleQuery`
+validation — an exported testing seam added on this subtask),
+threading `raw_half_life_days` verbatim from disk. The handler's
+`"half_life_days must be"` phrasing (`internal/mcp/server.go:464-468`)
+is asserted as a substring of the error-shaped tool result
+(`IsError=true`) — substring match, so the exact surface-owned wording
+can change without re-authoring the fixture.
 
 **Documented exception (NaN / ±Inf).** JSONL cannot express these
 tokens (RFC 8259 §6). Coverage stays at:
@@ -187,8 +188,8 @@ tokens (RFC 8259 §6). Coverage stays at:
 - CLI parse layer — `cmd/recall/query_recency_flags_test.go`.
 - Loader layer — `testkit/queries.go:validateAndResolve` +
   `testkit/queries_test.go` (rejects at load time).
-- REST / MCP handlers — the `IsNaN` / `IsInf` branches in
-  `internal/rest/handlers.go:144` and `internal/mcp/server.go:386`.
+- MCP handler — the `IsNaN` / `IsInf` branch in
+  `internal/mcp/server.go:386`.
 
 The RawHalfLifeDays field is a `*float64` so the loader deliberately
 does not sanitise it — a future JSON encoding that supported NaN
@@ -196,7 +197,7 @@ sentinels could author a NaN entry without a schema change.
 
 Also note: `core.QueryPage` does NOT reject invalid half-life at the
 core seam (silently no-ops on `<=0`); the runtime rejection is a
-surface-layer contract. The runner dispatches through REST for that
+surface-layer contract. The runner dispatches through MCP for that
 reason.
 
 ### 15. Recency no-op under explicit time range — PRESENT
@@ -242,7 +243,7 @@ schema + shipped entries lives in
 
 Task-2 (`t2.o7w.yr.sc` runner wiring) is responsible for driving
 these entries end-to-end: inject-fault → assert triple across CLI /
-MCP / REST → execute query (refusal-with-reason OR success) →
+MCP → execute query (refusal-with-reason OR success) →
 remove-fault. Per design decision D4, execution happens inside the
 main one-command release-validation suite; per D6, no re-
 architecture of the runner surface is required — the failure-matrix
@@ -354,7 +355,7 @@ today per the note above).
 | 7 | Filter dimensions (source/time/author/metadata/annotation) | PRESENT                        |
 | 8 | Pagination overlap/omission                  | PRESENT                        |
 | 9 | Cross-surface equivalence                    | PRESENT                        |
-| 10 | Cursor round-trip across surfaces           | PRESENT (plus queries-tier `pagination/cursor_roundtrip.jsonl` naming CLI↔REST issuing/resuming surfaces on-disk) |
+| 10 | Cursor round-trip across surfaces           | PRESENT (plus queries-tier `pagination/cursor_roundtrip.jsonl` naming MCP issuing/resuming surfaces on-disk) |
 | 11 | Cursor rejection malformed/version-mismatched | PRESENT with documented exception (empty-cursor Kind unreachable at core.QueryPage; unit tier only) |
 | 12 | Default max_total cap of 100                 | PRESENT (contract/max_total_default_cap.jsonl over opt-in bulk fixture) |
 | 13 | Per-request max_total override               | PRESENT (contract/max_total_override.jsonl) |

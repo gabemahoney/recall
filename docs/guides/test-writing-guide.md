@@ -32,10 +32,11 @@ llama-server sidecars carry the `release` build tag and run only through
 - **Coverage through cases, not count.** Cover positive, negative
   (expected-error), and edge/empty cases. Don't multiply near-identical
   happy-path tests.
-- **Surface parity is testable.** A capability change that touches CLI,
-  MCP, or REST behavior should be exercised through the shared runners
-  (`testkit` query/status/surface runners) so all surfaces are asserted
-  equivalent, not through one surface only (see
+- **Surface parity is testable.** A capability change that touches CLI
+  or MCP behavior should be exercised through the shared runners
+  (`testkit`'s `RunCLI`/`RunMCP` query and `RunCLIStatus`/`RunMCPStatus`
+  status runners) so both surfaces are asserted equivalent, not through
+  one surface only (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
 
 ## Repo-specific contracts

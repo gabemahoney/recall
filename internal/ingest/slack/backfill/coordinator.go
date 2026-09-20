@@ -10,7 +10,7 @@ package backfill
 // cmd/recall/serve.go builds one during cold-start wiring (behind
 // serve.Runtime.MaybeColdStartBackfill so no store import leaks into
 // cmd/) and calls Run once. No other surface — CLI subcommand, MCP
-// tool, REST route — reaches the coordinator, by design; the ticket's
+// tool — reaches the coordinator, by design; the ticket's
 // acceptance criterion is explicit that no runtime backfill API exists.
 //
 // # Seams (why every dependency is an interface / function)

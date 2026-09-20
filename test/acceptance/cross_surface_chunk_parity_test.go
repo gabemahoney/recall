@@ -2,13 +2,13 @@ package acceptance
 
 // Cross-surface chunk parity acceptance (b.dog scope 1 acceptance gate).
 //
-// Proves that chunk retrieval is surface-neutral: CLI, MCP, and REST
-// return IDENTICAL envelope streams — including multi-constituent chunk
+// Proves that chunk retrieval is surface-neutral: CLI and MCP return
+// IDENTICAL envelope streams — including multi-constituent chunk
 // envelopes, dedup, and cursor continuation — for the same query.
 //
 // # Setup
 //
-// A chunk-drained state dir is shared by all three surfaces through a
+// A chunk-drained state dir is shared by both surfaces through a
 // single `recall serve` subprocess. The chunk drain runs through
 // testkit.DrainChunkQueue BEFORE the handle is closed, so the SQLite
 // file carries chunk rows when the subprocess opens it (WAL journal mode
@@ -19,31 +19,31 @@ package acceptance
 // Five cases exercise the b.dog acceptance criteria:
 //
 //  1. chunk_page1 — lexical query that returns a chunk envelope on page
-//     1. Assert all three surfaces agree on the full page (IDs, order,
+//     1. Assert both surfaces agree on the full page (IDs, order,
 //     scores, has_more, cursor presence) AND that the page contains at
 //     least one chunk envelope (TimestampRange non-nil).
 //
 //  2. chunk_cursor_page2 — resume each surface's page-2 using the cursor
-//     from case 1. Assert all three surfaces agree on the resumed page.
+//     from case 1. Assert both surfaces agree on the resumed page.
 //     Together with case 1 this pins the b.dog requirement "at least one
 //     chunk hit and a cursor continuation" with cross-surface parity.
 //
 //  3. chunk_and_singleton — a k=10 query over the full standup scope
-//     that returns the chunk envelope PLUS both singletons. Assert all
-//     three surfaces agree. This covers dedup: the constituents of the
+//     that returns the chunk envelope PLUS both singletons. Assert both
+//     surfaces agree. This covers dedup: the constituents of the
 //     chunk envelope must not also appear as separate singleton envelopes
 //     on the same page.
 //
 //  4. chunk_dedup_across_pages — two-page walk (k=2) using TokenChunkable
 //     where singletons land on page 1 and the chunk on page 2. Assert
-//     both pages agree across surfaces AND that no constituent of the
+//     both pages agree across both surfaces AND that no constituent of the
 //     chunk reappears as a singleton anywhere in the union (cross-page
 //     dedup SR-5.4).
 //
 //  5. chunk_dedup_constituent_first_cross_surface — mirror of case 4
 //     with an explicit ordering assertion: the chunk must appear strictly
 //     after at least one singleton in the two-page union. Covers the
-//     constituent-first dedup direction across all three surfaces.
+//     constituent-first dedup direction across both surfaces.
 
 import (
 	"context"
@@ -100,7 +100,7 @@ func startChunkParityHarness(t *testing.T) *testkit.ServeHarness {
 
 // chunkParityEpsilon is the per-score tolerance for chunk parity
 // comparisons. Chunk scores from FTS/BM25 are computed deterministically
-// from the stored index; the three surfaces call the same core engine
+// from the stored index; both surfaces call the same core engine
 // against the same SQLite DB, so scores must be byte-identical. A tiny
 // epsilon protects against a future JSON float-codec swap.
 const chunkParityEpsilon = 1e-9
@@ -112,7 +112,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	h := startChunkParityHarness(t)
 	ctx := context.Background()
 
-	all := []string{"cli", "rest", "mcp"}
+	all := []string{"cli", "mcp"}
 	kOne := 1
 	kTwo := 2
 	kTen := 10
@@ -170,11 +170,12 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 
 	// ----------------------------------------------------------------
 	// Case 2: chunk_cursor_page2
-	// Resume page 2 via the cursor from case 1 on all three surfaces.
+	// Resume page 2 via the cursor from case 1 on both surfaces.
 	// ----------------------------------------------------------------
 	t.Run("chunk_cursor_page2", func(t *testing.T) {
-		// Re-issue page 1 on REST to get the cursor (we need one
-		// surface's fresh cursor; REST is chosen for determinism).
+		// Re-issue page 1 on CLI to get the cursor (we need one
+		// surface's fresh cursor; CLI is chosen for determinism — every
+		// surface routes the same core engine against the same DB).
 		// Uses TokenChunkPeak so the chunk ranks first (same token as
 		// chunk_page1; keeps the two cases coupled).
 		req := testkit.SurfaceRequest{
@@ -184,12 +185,9 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			Scope:  testkit.ChannelRecallStandup,
 			K:      &kOne,
 		}
-		p1, err := testkit.RunREST(ctx, h, req)
-		if err != nil {
-			t.Fatalf("REST page 1 for cursor: %v", err)
-		}
+		p1 := runSurface(ctx, t, "cli", h, req)
 		if p1.NextCursor == nil || *p1.NextCursor == "" {
-			t.Fatalf("REST page 1 NextCursor missing; cursor resume requires it")
+			t.Fatalf("CLI page 1 NextCursor missing; cursor resume requires it")
 		}
 		cursor := *p1.NextCursor
 
@@ -208,12 +206,9 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		}
 		// No constituent of the chunk envelope from page 1 should appear
 		// as a singleton on page 2 (cross-page dedup SR-5.4).
-		// Re-issue page 1 via REST to get the chunk envelope for the
+		// Re-issue page 1 via CLI to get the chunk envelope for the
 		// dedup check (req is the same TokenChunkPeak page-1 request).
-		p1check, err := testkit.RunREST(ctx, h, req)
-		if err != nil {
-			t.Fatalf("chunk_cursor_page2: re-fetch page 1 for SR-5.4 dedup check: %v", err)
-		}
+		p1check := runSurface(ctx, t, "cli", h, req)
 		// Build chunk-constituent ID set from page 1.
 		chunkConstituentIDs := map[int64]struct{}{}
 		for _, e := range p1check.Results {
@@ -239,7 +234,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// ----------------------------------------------------------------
 	// Case 3: chunk_and_singleton
 	// k=10 returns all three envelopes (chunk + SingleAlpha + SingleBeta).
-	// Assert all three surfaces agree and that no constituent of the
+	// Assert both surfaces agree and that no constituent of the
 	// chunk appears as a co-present singleton (within-page dedup SR-5.4).
 	// ----------------------------------------------------------------
 	t.Run("chunk_and_singleton", func(t *testing.T) {
@@ -315,7 +310,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// in queries_chunking_behavioral_test.go for the single-surface pin.
 	//
 	// This subtest asserts the cross-surface mirror:
-	//   1. All three surfaces agree on both pages.
+	//   1. Both surfaces agree on both pages.
 	//   2. The union carries no constituent of the chunk envelope as a
 	//      co-present singleton (SR-5.4 cross-page dedup).
 	// ----------------------------------------------------------------
@@ -395,7 +390,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// ----------------------------------------------------------------
 	// Case 5: chunk_dedup_constituent_first_cross_surface
 	// Mirror of TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst
-	// but across all three surfaces. TokenChunkable + k=2: singletons
+	// but across both surfaces. TokenChunkable + k=2: singletons
 	// rank first (page 1), chunk envelope on page 2. Assert cross-surface
 	// parity on both pages AND that no chunk constituent appears as a
 	// singleton in the union (SR-5.4 cross-page dedup, constituent-first
@@ -416,7 +411,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			K:      &kTwo,
 		}
 
-		// Walk both pages on all three surfaces.
+		// Walk both pages on both surfaces.
 		type surfaceWalk struct {
 			page1 *core.Page
 			page2 *core.Page

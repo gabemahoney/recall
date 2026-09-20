@@ -56,7 +56,7 @@ package main
 // # Dependency charter (SR-2.5)
 //
 // Bridge code lives under cmd/recall only. Imports are limited to the
-// go-sdk client/stdio transport API, internal/rest (LoopbackHost),
+// go-sdk client/stdio transport API, internal/mcp (loopback constant),
 // cobra, and the standard library. All diagnostics go to stderr —
 // stdout belongs exclusively to the stdio MCP transport.
 
@@ -71,7 +71,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
-	"github.com/gabemahoney/recall/internal/rest"
+	"github.com/gabemahoney/recall/internal/mcp"
 )
 
 // newMCPStdioCmd registers the `mcp-stdio` subcommand.
@@ -116,7 +116,7 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd.SetContext(context.Background())
 	cmd.Flags().IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
 		fmt.Sprintf("loopback TCP port of the running recall serve MCP surface to attach to (%s:<port>, default %d)",
-			rest.LoopbackHost, DefaultMCPPort))
+			mcp.LoopbackHost, DefaultMCPPort))
 	return cmd
 }
 
@@ -125,7 +125,7 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // the endpoint is the bare loopback base URL with no path suffix
 // (matching internal/mcp's root mount).
 func loopbackMCPEndpoint(port int) string {
-	return "http://" + net.JoinHostPort(rest.LoopbackHost, strconv.Itoa(port))
+	return "http://" + net.JoinHostPort(mcp.LoopbackHost, strconv.Itoa(port))
 }
 
 // runMCPStdio dials the resident MCP surface, mirrors its tool set,

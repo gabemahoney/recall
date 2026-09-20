@@ -8,7 +8,8 @@ package acceptance
 //     chunker is down — SR-8 evaluates chunker/tail independently on the
 //     ingest path only (D5).
 //   - Ingest path NOT_OPERATIONAL with availability.ReasonChunkerDown
-//     across all three surfaces; parity honoured (byte-identical reason).
+//     across all surfaces (CLI, MCP); parity honoured (byte-identical
+//     reason).
 //   - Events accepted during the outage remain in the pending-work queue
 //     (durable enqueue per SR-1.7, nothing dropped) — proven by a
 //     store-side count that no chunk row is lost between enqueue and
@@ -91,7 +92,6 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 	}
 	for _, surface := range []string{
 		testkit.StatusSurfaceCLI,
-		testkit.StatusSurfaceREST,
 		testkit.StatusSurfaceMCP,
 	} {
 		s, ok := statuses[surface]
@@ -116,9 +116,10 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 		}
 	}
 
-	// (2) All four query modes succeed on every surface — chunker is an
-	// ingest-only signal, so browse/lexical/semantic/hybrid must ALL
-	// return a decoded page (empty or not — success is the property).
+	// (2) All four query modes succeed on every surface (CLI, MCP) —
+	// chunker is an ingest-only signal, so browse/lexical/semantic/hybrid
+	// must ALL return a decoded page (empty or not — success is the
+	// property).
 	modes := []struct {
 		name string
 		req  testkit.SurfaceRequest
@@ -136,13 +137,6 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 			if _, err := testkit.RunCLI(runCtx, h, m.req); err != nil {
 				t.Fatalf("CLI %s failed while chunker down (query path should be operational): %v",
 					m.name, err)
-			}
-		})
-		t.Run("rest_"+m.name, func(t *testing.T) {
-			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer runCancel()
-			if _, err := testkit.RunREST(runCtx, h, m.req); err != nil {
-				t.Fatalf("REST %s failed while chunker down: %v", m.name, err)
 			}
 		})
 		t.Run("mcp_"+m.name, func(t *testing.T) {
@@ -277,8 +271,8 @@ func itoa(n int) string {
 // pollUntilChunkerSignalCleared polls the CLI status surface until
 // availability.Status.Ingest.Reason no longer equals
 // ReasonChunkerDown, or the context deadline elapses. The CLI is the
-// polling probe because its subprocess overhead is the highest of
-// the three — if CLI sees the transition, REST and MCP have too.
+// polling probe because its subprocess overhead is the higher of
+// the two — if CLI sees the transition, MCP has too.
 //
 // Full ingest=operational would additionally require the tail to be
 // up; the tail is intentionally not wired in this subprocess harness

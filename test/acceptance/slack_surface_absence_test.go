@@ -10,8 +10,7 @@ package acceptance
 //
 //   - a CLI subcommand named "backfill" anywhere in the recall command
 //     tree (at any depth);
-//   - an MCP tool exposing backfill on the resident MCP HTTP server;
-//   - a REST route exposing backfill on the loopback listener.
+//   - an MCP tool exposing backfill on the resident MCP HTTP server.
 //
 // # Why this file is structured for extension
 //
@@ -40,25 +39,17 @@ package acceptance
 //     pin — the ticket bans EXPOSING backfill as a runtime operation,
 //     not merely naming it.
 //
-//   - REST: probe /v1/<banned> under both POST and GET verbs and
-//     expect a 404 (mux miss). A 405 would signal that the route
-//     EXISTS but only accepts a different verb, which is not the
-//     intended state and should fail this test.
-//
 // # Sharing subprocesses across subtests
 //
-// startRESTServe / startMCPServe each cost ~15s cold (binary build +
-// worker startup + readiness handshake). Running one subprocess per
-// banned substring per surface would compound that cost. Instead we
-// spin up ONE subprocess per surface and iterate the substring set
-// inside — the trade-off is that a failing subtest doesn't stop later
-// subtests, which is desirable here for full-signal reporting.
+// startMCPServe costs ~15s cold (binary build + worker startup +
+// readiness handshake). Running one subprocess per banned substring
+// per surface would compound that cost. Instead we spin up ONE
+// subprocess per surface and iterate the substring set inside — the
+// trade-off is that a failing subtest doesn't stop later subtests,
+// which is desirable here for full-signal reporting.
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"net/http"
 	"os/exec"
 	"strings"
 	"testing"
@@ -68,25 +59,25 @@ import (
 )
 
 // bannedSurfaceSubstrings is the source-of-truth list of substrings
-// forbidden on the RUNTIME surfaces — the resident `recall serve`'s
-// MCP tool manifest and REST route table. Both "backfill" (E1 cold-
-// start; runtime-only, no operator surface) and "forget" (E12
-// operator prune; CLI-only, no runtime surface) share this pin.
+// forbidden on the RUNTIME surface — the resident `recall serve`'s
+// MCP tool manifest. Both "backfill" (E1 cold-start; runtime-only, no
+// operator surface) and "forget" (E12 operator prune; CLI-only, no
+// runtime surface) share this pin.
 //
 // # Why the CLI has its own list
 //
 // The forget command DOES exist on the CLI — the ticket registers it
 // as `recall ingest slack forget <channel-id>` — so the CLI-tree walk
-// must NOT flag "forget" as a substring hit. Only the runtime
-// surfaces (MCP, REST) hold the "no forget anywhere" invariant. The
-// CLI's separate list therefore continues to ban "backfill" alone:
-// the E1 pin that there is no CLI subcommand named `backfill` (its
-// cold-start hook is unreachable from the operator command tree).
+// must NOT flag "forget" as a substring hit. Only the runtime surface
+// (MCP) holds the "no forget anywhere" invariant. The CLI's separate
+// list therefore continues to ban "backfill" alone: the E1 pin that
+// there is no CLI subcommand named `backfill` (its cold-start hook is
+// unreachable from the operator command tree).
 //
-// Concretely: this file's TestSlackSurfaceAbsence_MCP and
-// TestSlackSurfaceAbsence_REST iterate bannedSurfaceSubstrings;
-// TestSlackSurfaceAbsence_CLI iterates bannedCLISubstrings — the
-// intentional carve-out for the forget CLI leaf.
+// Concretely: this file's TestSlackSurfaceAbsence_MCP iterates
+// bannedSurfaceSubstrings; TestSlackSurfaceAbsence_CLI iterates
+// bannedCLISubstrings — the intentional carve-out for the forget CLI
+// leaf.
 var bannedSurfaceSubstrings = []string{
 	"backfill",
 	"forget",
@@ -283,41 +274,32 @@ func TestSlackSurfaceAbsence_MCP(t *testing.T) {
 	}
 }
 
-// TestSlackSurfaceAbsence_REST probes /v1/<banned> under two verbs
-// and asserts a 404 (route absent) rather than a 405 (route present
-// but wrong verb) or 200 (route present). A 404 is the exact signal
-// that http.ServeMux did not register the path.
-func TestSlackSurfaceAbsence_REST(t *testing.T) {
-	rt := startRESTServe(t)
-
-	verbs := []string{http.MethodPost, http.MethodGet}
-	for _, banned := range bannedSurfaceSubstrings {
-		banned := banned
-		for _, verb := range verbs {
-			verb := verb
-			t.Run(fmt.Sprintf("no_route/%s/%s", banned, strings.ToLower(verb)), func(t *testing.T) {
-				path := "/v1/" + banned
-				resp := restRaw(t, rt, verb, path, nil, "")
-				if resp.Status != http.StatusNotFound {
-					t.Errorf("%s %s: status = %d; want 404 (route must not exist)\n--- body ---\n%s",
-						verb, path, resp.Status, string(resp.Body))
-				}
-			})
-		}
-	}
-}
-
-// Compile-time sanity so an accidental removal of either substring
-// list does not silently pass every subtest with a zero iteration
-// count. bannedCLISubstrings must also stay a strict SUBSET of
-// bannedSurfaceSubstrings — the CLI carve-out is "some runtime-banned
-// substrings are also banned on the CLI", never the reverse.
-var _ = func() error {
+// TestSlackSurfaceAbsence_GuardNonTriviality is the executable guard
+// that keeps the two-surface pins meaningful. Before the REST leg was
+// removed this check was a package-level `var _ = func() error {...}` whose
+// result was discarded — it never executed, so emptying either banned
+// list would have zeroed the iteration counts of every other subtest
+// while this suite still reported green. Running it here means:
+//
+//   - an empty bannedSurfaceSubstrings (which would make the MCP legs
+//     iterate zero times and trivially pass) fails HERE;
+//   - an empty bannedCLISubstrings (same trap for the CLI legs) fails
+//     HERE;
+//   - bannedCLISubstrings must stay a strict SUBSET of
+//     bannedSurfaceSubstrings — the CLI carve-out is "some
+//     runtime-banned substrings are also banned on the CLI", never the
+//     reverse.
+//
+// The MCP and CLI Test* functions above supply the complementary half
+// of non-triviality: they t.Fatal if the probed surface returns an
+// empty manifest / empty command tree, so a substring list that is
+// non-empty but checked against a non-responding surface still fails.
+func TestSlackSurfaceAbsence_GuardNonTriviality(t *testing.T) {
 	if len(bannedSurfaceSubstrings) == 0 {
-		return errors.New("bannedSurfaceSubstrings is empty — MCP/REST checks would trivially pass")
+		t.Fatal("bannedSurfaceSubstrings is empty — MCP checks would trivially pass")
 	}
 	if len(bannedCLISubstrings) == 0 {
-		return errors.New("bannedCLISubstrings is empty — CLI checks would trivially pass")
+		t.Fatal("bannedCLISubstrings is empty — CLI checks would trivially pass")
 	}
 	runtimeSet := map[string]struct{}{}
 	for _, s := range bannedSurfaceSubstrings {
@@ -325,8 +307,7 @@ var _ = func() error {
 	}
 	for _, s := range bannedCLISubstrings {
 		if _, ok := runtimeSet[s]; !ok {
-			return fmt.Errorf("bannedCLISubstrings contains %q but bannedSurfaceSubstrings does not — the CLI list must be a subset of the runtime list", s)
+			t.Fatalf("bannedCLISubstrings contains %q but bannedSurfaceSubstrings does not — the CLI list must be a subset of the runtime list", s)
 		}
 	}
-	return nil
 }

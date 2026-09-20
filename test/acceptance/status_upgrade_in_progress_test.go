@@ -7,10 +7,10 @@ package acceptance
 //
 //   - Both paths NOT_OPERATIONAL with the upgrade reason
 //     (availability.FormatUpgradeReason of the seeded row) on every
-//     surface. Byte-identical reason across CLI / REST / MCP.
+//     surface. Byte-identical reason across CLI / MCP.
 //   - Status.Upgrade carries the seeded (Done, Total) counters.
 //   - All four query modes fail with the upgrade reason on every
-//     surface. REST responds 503 with the reason in the body (D2).
+//     surface.
 //   - Re-seeding the durable row mid-test with different counters is
 //     reflected on the next Status poll — no stale caching (per-probe
 //     read, no reader-side memoization).
@@ -22,22 +22,17 @@ package acceptance
 // D5's aggregator gives upgrade precedence over every other signal,
 // so this row exercises the aggregator's TOP branch and the
 // UpgradeStateReader's live durable read on every Status fan-out.
-// Subprocess mode lets us prove all three binding surfaces read the
-// same reason string end-to-end without wiring an in-process fake.
+// Subprocess mode lets us prove all binding surfaces read the same
+// reason string end-to-end without wiring an in-process fake.
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -57,7 +52,7 @@ const (
 )
 
 // TestStatus_UpgradeInProgress_Row exercises the SR-8 upgrade row:
-// status + progress on all three surfaces, per-mode refusal, and the
+// status + progress on all surfaces, per-mode refusal, and the
 // no-stale-caching property after a mid-test re-seed.
 func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 	h := prepareUpgradeSeededHarness(t, upgradeSeedDone1, upgradeSeedTotal1)
@@ -82,7 +77,6 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 	}
 	for _, surface := range []string{
 		testkit.StatusSurfaceCLI,
-		testkit.StatusSurfaceREST,
 		testkit.StatusSurfaceMCP,
 	} {
 		s, ok := statuses[surface]
@@ -117,19 +111,6 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 			_, err := testkit.RunMCP(runCtx, h, m.req)
 			assertRefusedWithUpgradeReason(t, testkit.StatusSurfaceMCP, m.name, err, wantReason1)
 		})
-		t.Run("rest_"+m.name, func(t *testing.T) {
-			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer runCancel()
-			status, body := postRawRESTQueryUpgrade(t, runCtx, h, m.req)
-			if status != http.StatusServiceUnavailable {
-				t.Errorf("REST mode %q: status = %d; want %d (D2 503 for refused query)\n--- body ---\n%s",
-					m.name, status, http.StatusServiceUnavailable, string(body))
-			}
-			if !bytes.Contains(body, []byte(wantReason1)) {
-				t.Errorf("REST mode %q: body %q does not contain reason %q",
-					m.name, string(body), wantReason1)
-			}
-		})
 	}
 
 	// (3) No-stale-caching: re-seed with different (done, total). WAL
@@ -162,7 +143,6 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 	}
 	for _, surface := range []string{
 		testkit.StatusSurfaceCLI,
-		testkit.StatusSurfaceREST,
 		testkit.StatusSurfaceMCP,
 	} {
 		s := statuses2[surface]
@@ -172,7 +152,7 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 
 // prepareUpgradeSeededHarness builds the shared testkit state dir,
 // starts the resident subprocess through the normal (match-model)
-// routing so the REST/MCP surfaces come up, then seeds the canonical
+// routing so the MCP surface comes up, then seeds the canonical
 // upgrade_state row directly via WAL. This exercises the SR-8
 // aggregator's upgrade precedence branch against the SAME durable
 // row shape the E15 engine writes at runtime — but without invoking
@@ -299,41 +279,4 @@ func assertRefusedWithUpgradeReason(t *testing.T, surface, mode string, err erro
 		t.Errorf("surface %q mode %q: error %q does not contain reason %q",
 			surface, mode, err.Error(), wantReason)
 	}
-}
-
-// postRawRESTQueryUpgrade is a task-#5-scoped variant of the raw REST
-// query helper — same shape as status_embedder_down_test.go's
-// postRawRESTQuery, kept as its own function so a package-level
-// refactor of either file does not silently entangle the other. The
-// duplication is deliberate per the E10-charter light-duplication
-// convention for surface-shaped helpers.
-func postRawRESTQueryUpgrade(t *testing.T, ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (int, []byte) {
-	t.Helper()
-	body := map[string]any{}
-	if req.Text != "" {
-		body["text"] = req.Text
-	}
-	if req.Mode != "" {
-		body["mode"] = req.Mode
-	}
-	buf, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal REST body: %v", err)
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+rest.QueryPath, bytes.NewReader(buf))
-	if err != nil {
-		t.Fatalf("build REST request: %v", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		t.Fatalf("POST %s: %v", rest.QueryPath, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read REST body: %v", err)
-	}
-	return resp.StatusCode, respBody
 }

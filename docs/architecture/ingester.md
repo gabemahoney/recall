@@ -132,11 +132,12 @@ pins `socket_mode_enabled: true` and declares only bot scopes.
 
 The reasons, in order of weight:
 
-1. **No public inbound endpoint.** `recall serve` binds REST on
-   `127.0.0.1` only ([`internal/rest`](../../internal/rest) hard-codes
-   the loopback host). A webhook mode would force us to open an inbound
-   HTTPS surface for Slack to reach; Socket Mode lets a fully-loopback
-   deployment stay fully loopback.
+1. **No public inbound endpoint.** `recall serve`'s only listener is the
+   MCP Streamable HTTP transport, which binds `127.0.0.1` only
+   ([`internal/mcp`](../../internal/mcp/transport.go) hard-codes the bind
+   to the `LoopbackHost` constant). A webhook mode would force us to open
+   an inbound HTTPS surface for Slack to reach; Socket Mode lets a
+   fully-loopback deployment stay fully loopback.
 2. **Runs behind NAT / on a laptop.** Development boxes and on-box
    deployments have no reachable public URL. Socket Mode dials out
    and needs nothing but egress 443.
@@ -506,7 +507,7 @@ constitutes an operator alert — none of which is E13's job. Keeping
 the ingester at "one interface, three booleans" is what lets E14
 build whatever surface it wants without re-touching E13.
 
-Explicitly out of scope in this package: any status surface, any REST
+Explicitly out of scope in this package: any status surface, any CLI
 / MCP / metrics wiring, any aggregation across sources.
 
 ### Serve posture: gap-repair wiring is fail-fast

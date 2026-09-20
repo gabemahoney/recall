@@ -16,7 +16,7 @@ package acceptance
 //
 // Failure-matrix subtests (files under failure_matrix/): the entry's
 // named FaultMode is injected BEFORE the entry runs, the SR-8 status
-// triple is asserted across CLI / MCP / REST, the entry runs (a
+// triple is asserted across CLI / MCP, the entry runs (a
 // query-down mode short-circuits into a refusal-substring check via
 // entry.ExpectedQueryError; a query-up mode runs the normal expected
 // block), the fault is cleared, and a teardown-verify Status call

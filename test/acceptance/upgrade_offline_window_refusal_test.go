@@ -8,13 +8,11 @@ package acceptance
 // During the E15 upgrade window a resident `recall serve` process
 // MUST:
 //
-//   - keep REST + MCP + CLI-status responsive (D4 concurrent
+//   - keep MCP + CLI-status responsive (D4 concurrent
 //     host-up-with-gates — E15 Task-1 wiring);
 //   - refuse every query and every annotate/ingest entry point on
-//     ALL three surfaces with the byte-identical "upgrade in
+//     BOTH surfaces with the byte-identical "upgrade in
 //     progress" reason string (D4 shared gate);
-//   - answer REST /v1/query with HTTP 503 and the bare reason in
-//     the error body (E14 D2 refusal contract);
 //   - answer MCP recall_query / recall_annotate CallTool with
 //     IsError=true and the bare reason as the tool text;
 //   - answer CLI query / annotate subprocesses with a non-zero exit
@@ -43,17 +41,14 @@ package acceptance
 // Every surface's reason string is compared against the SAME
 // availability.FormatUpgradeReason output derived from the durable
 // row read via testkit.ReadUpgradeStateRow. That row is the D3
-// single source of truth all four surfaces render from; a wording
+// single source of truth every surface renders from; a wording
 // drift on any surface fails this test in exactly one place.
 
 import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -64,7 +59,6 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/embed/fake"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -86,9 +80,6 @@ const (
 
 	// offlineRefusalMCPTimeout bounds each MCP CallTool round-trip.
 	offlineRefusalMCPTimeout = 5 * time.Second
-
-	// offlineRefusalRESTTimeout bounds each REST round-trip.
-	offlineRefusalRESTTimeout = 5 * time.Second
 
 	// offlineRefusalDummyExternalID is the external-ID we hand to
 	// the annotate surfaces during the window — the gate refuses
@@ -141,7 +132,7 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 
 	// Start serve. Per E15 Task-1 wiring (host.Run runs in a
 	// goroutine alongside upgrade.Run) StartServe returns after
-	// REST+MCP readiness — which happens DURING the paused upgrade
+	// MCP readiness — which happens DURING the paused upgrade
 	// window.
 	h, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:         dir,
@@ -178,8 +169,6 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 	// -----------------------------------------------------------------
 	t.Run("mid_window_refusal_all_surfaces", func(t *testing.T) {
 		assertMidWindowCLIStatus(t, rootCtx, h, wantReason, pausedRow)
-		assertMidWindowRESTQuery503(t, rootCtx, h, wantReason)
-		assertMidWindowRESTAnnotate503(t, rootCtx, h, wantReason)
 		assertMidWindowMCPQueryRefused(t, rootCtx, h, wantReason)
 		assertMidWindowMCPAnnotateRefused(t, rootCtx, h, wantReason)
 		assertMidWindowStandaloneCLIQueryRefused(t, rootCtx, dir, baseEnv, wantReason)
@@ -201,7 +190,6 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 	// -----------------------------------------------------------------
 	t.Run("post_completion_all_surfaces_normal", func(t *testing.T) {
 		assertPostCompletionCLIStatus(t, rootCtx, h)
-		assertPostCompletionRESTQueryOK(t, rootCtx, h)
 		assertPostCompletionMCPQueryOK(t, rootCtx, h)
 		assertPostCompletionStandaloneCLIQueryOK(t, rootCtx, dir, baseEnv)
 	})
@@ -269,8 +257,8 @@ func waitForUpgradeCompletion(t *testing.T, ctx context.Context, db *sql.DB, buf
 // Mid-window assertions
 // -----------------------------------------------------------------------
 
-// assertMidWindowCLIStatus fans the three-surface status runner
-// (Status equivalence check) so all three surfaces agree AND their
+// assertMidWindowCLIStatus fans the cross-surface status runner
+// (Status equivalence check) so both surfaces agree AND their
 // Upgrade block reports the paused row. This one call proves
 // cross-surface parity for the status endpoint AND that the reason
 // string on Query+Ingest is byte-identical to wantReason.
@@ -283,7 +271,7 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 	}
 	// Assert the CLI surface (canonical baseline) against the
 	// paused row. Because Status() already asserted cross-surface
-	// field-identical, all three carry the same values.
+	// field-identical, both carry the same values.
 	cli := statuses[testkit.StatusSurfaceCLI]
 	if cli.Upgrade == nil || !cli.Upgrade.InProgress {
 		t.Fatalf("mid-window CLI status: Upgrade block absent or InProgress=false: %+v", cli.Upgrade)
@@ -305,38 +293,6 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 	}
 	if cli.Ingest.Reason != wantReason {
 		t.Errorf("mid-window CLI status: Ingest.Reason = %q; want %q", cli.Ingest.Reason, wantReason)
-	}
-}
-
-// assertMidWindowRESTQuery503 asserts POST /v1/query returns HTTP
-// 503 with the bare reason as the error body.
-func assertMidWindowRESTQuery503(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
-	t.Helper()
-	body := map[string]any{"text": "any text"}
-	code, respBody := doREST(t, ctx, h.BaseURL+rest.QueryPath, body)
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("mid-window REST /v1/query: status = %d; want 503\nbody=%s", code, respBody)
-	}
-	if !bodyContainsReason(respBody, wantReason) {
-		t.Errorf("mid-window REST /v1/query body = %q; want to carry reason %q", respBody, wantReason)
-	}
-}
-
-// assertMidWindowRESTAnnotate503 asserts POST /v1/annotate returns
-// HTTP 503 with the bare reason as the error body.
-func assertMidWindowRESTAnnotate503(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
-	t.Helper()
-	body := map[string]any{
-		"source":      testkit.SourceSlackfake,
-		"external_id": offlineRefusalDummyExternalID,
-		"tags":        []string{offlineRefusalDummyTag},
-	}
-	code, respBody := doREST(t, ctx, h.BaseURL+rest.AnnotatePath, body)
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("mid-window REST /v1/annotate: status = %d; want 503\nbody=%s", code, respBody)
-	}
-	if !bodyContainsReason(respBody, wantReason) {
-		t.Errorf("mid-window REST /v1/annotate body = %q; want to carry reason %q", respBody, wantReason)
 	}
 }
 
@@ -435,9 +391,9 @@ func assertMidWindowStandaloneCLIAnnotateRefused(t *testing.T, ctx context.Conte
 // Post-completion assertions
 // -----------------------------------------------------------------------
 
-// assertPostCompletionCLIStatus asserts the three-surface status
+// assertPostCompletionCLIStatus asserts the cross-surface status
 // runner reports Upgrade absent (or InProgress=false) on every
-// surface and Query is operational on all three.
+// surface and Query is operational on both.
 func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
 	t.Helper()
 	statuses, err := testkit.Status(ctx, h)
@@ -460,17 +416,6 @@ func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit
 	// leaking through.
 	if strings.Contains(cli.Ingest.Reason, availability.ReasonUpgradeInProgress) {
 		t.Errorf("post-completion CLI status: Ingest.Reason still carries upgrade text: %q", cli.Ingest.Reason)
-	}
-}
-
-// assertPostCompletionRESTQueryOK asserts POST /v1/query returns 200
-// (a page shape, possibly empty).
-func assertPostCompletionRESTQueryOK(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
-	t.Helper()
-	body := map[string]any{"mode": "browse", "k": 3}
-	code, respBody := doREST(t, ctx, h.BaseURL+rest.QueryPath, body)
-	if code != http.StatusOK {
-		t.Errorf("post-completion REST /v1/query: status = %d; want 200\nbody=%s", code, respBody)
 	}
 }
 
@@ -504,35 +449,6 @@ func assertPostCompletionStandaloneCLIQueryOK(t *testing.T, ctx context.Context,
 // -----------------------------------------------------------------------
 // Small utilities
 // -----------------------------------------------------------------------
-
-// doREST posts a JSON body and returns (status, body). Uses a short
-// per-request timeout separate from the ambient ctx so a
-// misbehaving handler cannot stall the harness.
-func doREST(t *testing.T, ctx context.Context, url string, body any) (int, []byte) {
-	t.Helper()
-	buf, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal REST body: %v", err)
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, offlineRefusalRESTTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(buf))
-	if err != nil {
-		t.Fatalf("build REST request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: offlineRefusalRESTTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("do REST %s: %v", url, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read REST body: %v", err)
-	}
-	return resp.StatusCode, respBody
-}
 
 // callMCPTool dials the MCP HTTP endpoint, calls the tool with args,
 // and returns the raw result. A transport-level error is a hard
@@ -574,16 +490,8 @@ func mcpText(res *sdk.CallToolResult) string {
 	return out.String()
 }
 
-// bodyContainsReason returns true when the raw REST body (JSON
-// wrapper — {"error":"<reason>"}) carries the reason string. We do
-// a substring check on the raw bytes rather than JSON-parsing so
-// the assertion also catches a bare-text body (belt and braces).
-func bodyContainsReason(body []byte, reason string) bool {
-	return bytes.Contains(body, []byte(reason))
-}
-
-// containsReasonBytes is the standalone-CLI variant — mirror of
-// bodyContainsReason for a []byte returned from SpawnStandaloneCLI.
+// containsReasonBytes reports whether the []byte returned from
+// SpawnStandaloneCLI carries the reason string.
 func containsReasonBytes(out []byte, reason string) bool {
 	return bytes.Contains(out, []byte(reason))
 }

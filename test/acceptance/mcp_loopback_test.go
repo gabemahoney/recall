@@ -1,15 +1,15 @@
 package acceptance
 
 // Loopback-only enforcement tests for the MCP Streamable HTTP binding
-// surface (SR-1.2 / SR-8.3, E10 Task 3 subtask bp). Mirrors the
-// discipline in rest_loopback_test.go for the MCP HTTP listener wired
-// inside the resident `recall serve` process: the transport binds a
-// single TCP listener at a hard-coded 127.0.0.1:<--mcp-port> and no
-// configuration path can move it off loopback. This file lands BOTH a
-// behavioral and a structural half, reusing the package-scope helpers
+// surface (SR-1.2 / SR-8.3, E10 Task 3 subtask bp). This is now the
+// sole loopback-enforcement suite in the package: the MCP HTTP listener
+// wired inside the resident `recall serve` process binds a single TCP
+// listener at a hard-coded 127.0.0.1:<--mcp-port> and no configuration
+// path can move it off loopback. This file lands BOTH a behavioral and
+// a structural half, and owns the package-scope loopback helpers
 // (nonLoopbackUnicastIPs, assertProcNetTCPLoopbackOnly,
-// readGoNonTestSources, pickFreePort, startServe, waitForReadiness)
-// so the two loopback suites stay in lockstep.
+// readGoNonTestSources — defined at the foot of this file) plus
+// pickFreePort, startServe, waitForReadiness from serve_lifecycle.
 //
 // # Behavioral (TestMCPLoopback_Behavioral)
 //
@@ -51,28 +51,30 @@ package acceptance
 //     (loopbackHost / the literal "127.0.0.1"), and ZERO
 //     net.Listen("unix", ...) sites (no local listener file that
 //     would sidestep the loopback pin).
-//
-// # cmd/recall bind-flag ban lives in rest_loopback_test.go (dedupe)
-//
-// PM required exactly ONE cmd/recall bind-flag ban in this package.
-// rest_loopback_test.go's TestRESTLoopback_Structural already scans
-// ALL of cmd/recall non-test sources banning bind/host/addr/address/
-// interface flag names across every command (serve registers both
-// --rest-port and --mcp-port there, so that scan already covers the
-// MCP command surface). We deliberately do NOT land a second divergent
-// copy of that regex here. This file keeps only the internal/mcp-
-// specific pins, so deleting the REST test never silently drops the
-// MCP structural enforcement.
+//   - Source-grep proof over cmd/recall/*.go non-test files: no cobra
+//     Flag registration whose --name matches bind|host|addr (case-
+//     insensitive) appears anywhere. This is the codebase's single
+//     cmd/recall bind-flag ban (rehomed here when the REST loopback
+//     suite was deleted). serve registers --mcp-port there; any future
+//     maintainer who adds --bind-host has to delete this test
+//     explicitly. We deliberately grep the source with a narrow regex
+//     rather than AST-parse it: the guarantee is the string a
+//     maintainer types, not the AST node it becomes, and the regex is
+//     robust to gofmt reflows (it matches the flag registration form
+//     cobra actually accepts).
 
 import (
 	"context"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/mcp"
 )
@@ -84,16 +86,22 @@ import (
 // earlier than any runtime probe could.
 var _ func(int, mcp.Deps) *mcp.Server = mcp.New
 
+// nonLoopbackDialTimeout is the deadline for each off-host dial
+// attempt. Long enough that a real accept round-trip on a slow CI
+// runner would come back in time, short enough that a filtered-drop
+// stack (unlikely on our loopback probe target, but possible) still
+// fails the assertion within a bounded budget.
+const nonLoopbackDialTimeout = 500 * time.Millisecond
+
 // TestMCPLoopback_Behavioral pins the runtime half of the guarantee:
 // serve holds 127.0.0.1:<mcp-port> and only 127.0.0.1:<mcp-port>.
 func TestMCPLoopback_Behavioral(t *testing.T) {
 	stateDir := prepareStateDir(t)
-	restPort := pickFreePort(t)
 
 	// Detached ctx; teardown is driven via SIGTERM in a deferred
 	// cleanup so the assertion path doesn't race the parent-ctx cancel
 	// wiring startServe registers.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, restPort)
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
 	defer func() {
 		if cmd.ProcessState != nil {
 			return
@@ -102,7 +110,7 @@ func TestMCPLoopback_Behavioral(t *testing.T) {
 		_ = waitWithTimeout(t, cmd, serveShutdownTimeout)
 	}()
 
-	if err := waitForReadiness(restPort, mcpURL, serveReadinessTimeout); err != nil {
+	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
 		t.Fatalf("readiness: %v\n--- subprocess output ---\n%s", err, buf.String())
 	}
 
@@ -155,10 +163,10 @@ func TestMCPLoopback_Behavioral(t *testing.T) {
 }
 
 // TestMCPLoopback_Structural pins the compile-time / source-grep half
-// of the guarantee for internal/mcp: exactly one loopback-fed
-// net.Listen("tcp") and zero unix listens. The cmd/recall bind-flag
-// ban is NOT repeated here — see the file docstring; it lives in
-// rest_loopback_test.go's TestRESTLoopback_Structural.
+// of the guarantee: exactly one loopback-fed net.Listen("tcp") and
+// zero unix listens in internal/mcp, plus the codebase's single
+// cmd/recall bind-flag ban (rehomed here from the deleted REST loopback
+// suite — see the file docstring).
 func TestMCPLoopback_Structural(t *testing.T) {
 	mcpSources := readGoNonTestSources(t, "../../internal/mcp")
 
@@ -203,4 +211,184 @@ func TestMCPLoopback_Structural(t *testing.T) {
 	if unixCalls != 0 {
 		t.Errorf("internal/mcp: found %d net.Listen(\"unix\", ...) call(s); expected zero — a unix listener would sidestep the loopback pin", unixCalls)
 	}
+
+	// cmd/recall/*.go non-test sources: no flag whose name is
+	// bind / host / addr / address / interface. cobra flag
+	// registrations in this codebase take three shapes, all of which
+	// end in a `.<Kind>Var(&x, "flag-name", ...)` call:
+	//   - on a `*pflag.FlagSet` receiver named `f` (query.go, annotate.go,
+	//     serve.go): `f.StringVar(...)`, `f.IntVar(...)`, etc.
+	//   - via `cmd.Flags().<Kind>Var(...)` (status.go, mcpstdio.go).
+	//   - via `root.PersistentFlags().<Kind>Var(...)` (main.go).
+	// The regex below matches the trailing `.<Kind>Var(` call in all
+	// three: an `f.`, `.Flags().`, or `.PersistentFlags().` chain, then
+	// the flag name — the first string literal argument — which we test
+	// with a case-insensitive substring match. serve registers
+	// --mcp-port here, so this scan covers the MCP command surface. Any
+	// future maintainer who adds --bind-host has to delete this assertion
+	// explicitly.
+	cmdSources := readGoNonTestSources(t, "../../cmd/recall")
+	flagNameRe := regexp.MustCompile(`(?:\bf\.|\.Flags\(\)\.|\.PersistentFlags\(\)\.)[A-Za-z0-9]*(?:Var|VarP|VarPF)\s*\([^)]*?"([a-zA-Z0-9_.\-]+)"`)
+	banned := regexp.MustCompile(`(?i)(^|[-_])(bind|host|addr|address|interface)([-_]|$)`)
+	for path, src := range cmdSources {
+		for _, m := range flagNameRe.FindAllStringSubmatch(src, -1) {
+			name := m[1]
+			if banned.MatchString(name) {
+				t.Errorf("cmd/recall %s registers forbidden flag %q — loopback bind must not be configurable",
+					filepath.Base(path), name)
+			}
+		}
+	}
+}
+
+// nonLoopbackUnicastIPs returns the host's non-loopback, non-link-local
+// unicast addresses (IPv4 and IPv6). Docker bridge networks, host
+// LAN NICs, and cloud VM primary NICs all surface here; the loopback
+// interface itself, link-local (169.254/16, fe80::/10) and multicast
+// addresses are filtered.
+//
+// t.Skip is NEVER called — the caller falls back to a /proc probe if
+// this returns empty rather than skipping the enforcement test.
+func nonLoopbackUnicastIPs(t *testing.T) []net.IP {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("net.InterfaceAddrs: %v", err)
+	}
+	var out []net.IP
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		default:
+			continue
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
+			ip.IsUnspecified() {
+			continue
+		}
+		// IPv6 addresses that require a zone (e.g., link-local) are
+		// filtered by IsLinkLocalUnicast above; globally-routable v6
+		// is fine to probe.
+		out = append(out, ip)
+	}
+	return out
+}
+
+// assertProcNetTCPLoopbackOnly is the fallback strong probe used when
+// the host exposes no non-loopback IP. It reads /proc/net/tcp and
+// /proc/net/tcp6, finds any listening (state 0A) entry on port,
+// and asserts every such entry's local-address is loopback. If no
+// listener is found at all, the test fails — that would mean the
+// baseline dial passed but the kernel disagrees, which is a genuine
+// bug worth surfacing rather than a skip.
+func assertProcNetTCPLoopbackOnly(t *testing.T, port int) {
+	t.Helper()
+	portHex := fmt.Sprintf("%04X", port)
+	entries := readProcNetTCPListeners(t, portHex)
+	if len(entries) == 0 {
+		t.Fatalf("no listening entry for port %d found in /proc/net/tcp*; kernel disagrees with dial", port)
+	}
+	for _, e := range entries {
+		if !isLoopbackHexAddr(e.localAddr) {
+			t.Errorf("/proc/net/tcp listener for port %d bound to non-loopback local_address %q",
+				port, e.localAddr)
+		}
+	}
+}
+
+// procNetTCPEntry is one row of interest from /proc/net/tcp{,6}. Only
+// the local address field is retained — the assertion is address-only.
+type procNetTCPEntry struct{ localAddr string }
+
+// readProcNetTCPListeners scans /proc/net/tcp and /proc/net/tcp6 for
+// listening sockets (state 0A) on portHex. A missing file (rare, but
+// possible in stripped containers) is not fatal — the file that IS
+// present carries the truth; only "both files absent AND no entries
+// found" is a hard failure, and that surfaces upstream.
+func readProcNetTCPListeners(t *testing.T, portHex string) []procNetTCPEntry {
+	t.Helper()
+	var out []procNetTCPEntry
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		for i, ln := range lines {
+			if i == 0 { // header
+				continue
+			}
+			fields := strings.Fields(ln)
+			if len(fields) < 4 {
+				continue
+			}
+			local := fields[1] // "0100007F:1234"
+			state := fields[3] // "0A" for LISTEN
+			if state != "0A" {
+				continue
+			}
+			colon := strings.LastIndex(local, ":")
+			if colon < 0 {
+				continue
+			}
+			if !strings.EqualFold(local[colon+1:], portHex) {
+				continue
+			}
+			out = append(out, procNetTCPEntry{localAddr: local[:colon]})
+		}
+	}
+	return out
+}
+
+// isLoopbackHexAddr reports whether the /proc/net/tcp local-address
+// hex is a loopback address. IPv4 encoding is little-endian per the
+// kernel, so 127.0.0.1 → "0100007F". IPv6 loopback ::1 is encoded as
+// 16 little-endian bytes → the first 15 groups zero and the last
+// byte 01: "00000000000000000000000001000000".
+func isLoopbackHexAddr(hex string) bool {
+	if strings.EqualFold(hex, "0100007F") {
+		return true
+	}
+	if strings.EqualFold(hex, "00000000000000000000000001000000") {
+		return true
+	}
+	return false
+}
+
+// readGoNonTestSources reads every *.go file in dir excluding _test.go
+// files and returns a map of path → contents. A dir with zero matching
+// files is a fatal error — the assertions above would silently pass on
+// an empty map. Paths are joined with dir so failure messages point at
+// the file that tripped the assertion.
+func readGoNonTestSources(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir %s: %v", dir, err)
+	}
+	out := map[string]string{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", full, err)
+		}
+		out[full] = string(data)
+	}
+	if len(out) == 0 {
+		t.Fatalf("no non-test .go files found in %s; assertion would be vacuous", dir)
+	}
+	return out
 }

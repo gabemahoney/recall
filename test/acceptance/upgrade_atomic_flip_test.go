@@ -110,10 +110,6 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	// release the engine.
 	gatePath := fmt.Sprintf("%s/pause-before-flip.gate", dir)
 
-	port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("PickFreePort: %v", err)
-	}
 	baseEnv := []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
@@ -122,7 +118,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), atomicFlipCompleteBudget)
 	defer runCancel()
-	cmd, buf, _, _ := startServe(t, runCtx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, runCtx, dir, baseEnv...)
 	subprocessDone := make(chan error, 1)
 	go func() { subprocessDone <- cmd.Wait() }()
 	t.Cleanup(func() {
@@ -294,7 +290,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 
 	// -----------------------------------------------------------------
 	// Phase G: immediate live query succeeds against new vectors.
-	// The subprocess opened its REST/MCP surfaces after the flip.
+	// The subprocess opened its MCP surface after the flip.
 	// The one-shot CLI `recall query` uses the same core.QueryPage
 	// path the resident surfaces route through — spawning it here
 	// against the state dir verifies the SR-1.4 KNN filter serves

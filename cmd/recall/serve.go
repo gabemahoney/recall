@@ -4,27 +4,26 @@ package main
 // is pure wiring: parse the lifecycle-relevant flags, resolve the
 // state directory through the shared root-flag helper, hand off to
 // internal/serve to assemble the store + background workers, register
-// the two lifecycle-level server skeletons (REST + MCP) with the
-// surface-agnostic host coordinator, and translate SIGINT/SIGTERM
-// into ordered graceful shutdown.
+// the MCP lifecycle-level server skeleton with the surface-agnostic
+// host coordinator, and translate SIGINT/SIGTERM into ordered
+// graceful shutdown.
 //
 // # No store or worker imports
 //
 // cmd/recall/main.go's file-header rule: "No package under cmd/
 // may import a store package directly." That rule extends in spirit
 // to the resident-process world: this file imports internal/serve
-// (the coordinator/runtime assembler), internal/rest, and
-// internal/mcp. It never mentions internal/store or internal/worker
-// — the store is opened inside serve.OpenRuntime and reaches
-// bindings only as a *store.Store field on the Runtime.
+// (the coordinator/runtime assembler) and internal/mcp. It never
+// mentions internal/store or internal/worker — the store is opened
+// inside serve.OpenRuntime and reaches bindings only as a
+// *store.Store field on the Runtime.
 //
 // # Flag surface
 //
-// --rest-port, --mcp-port, and --log-level. The state directory
-// reuses the global --state-dir (main.go). There is no bind-address
-// flag anywhere: loopback is structural in internal/rest.LoopbackHost
-// (REST) and the internal/mcp loopback constant (MCP), not a
-// configurable default.
+// --mcp-port and --log-level. The state directory reuses the global
+// --state-dir (main.go). There is no bind-address flag anywhere:
+// loopback is structural in the internal/mcp loopback constant
+// (mcp.LoopbackHost), not a configurable default.
 //
 // # Signal semantics
 //
@@ -56,7 +55,6 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/ingest/slack/backfill"
 	"github.com/gabemahoney/recall/internal/mcp"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/startup"
 	"github.com/gabemahoney/recall/internal/upgrade"
@@ -92,17 +90,8 @@ func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error)
 	return p.ModelID, p.Dim, nil
 }
 
-// DefaultRESTPort is the loopback TCP port the REST surface binds
-// when --rest-port is omitted. Chosen to sit outside the well-known
-// ranges TEI (8080) and llama-server (8081) already occupy in the
-// recall on-box topology; a distinct four-digit port keeps
-// operator-visible `ss -ltnp` output readable without inviting a
-// collision.
-const DefaultRESTPort = 7317
-
 // DefaultMCPPort is the loopback TCP port the MCP Streamable HTTP
-// surface binds when --mcp-port is omitted. Sits adjacent to the REST
-// default (7317) for operator-visible readability and clears the
+// surface binds when --mcp-port is omitted. Chosen to clear the
 // well-known on-box ports TEI (8080) and llama-server (8081) already
 // occupy in the recall topology; a distinct four-digit port keeps
 // `ss -ltnp` output collision-free.
@@ -138,10 +127,6 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 //
 // Flag surface (t3.o7w.w7.8u.hk):
 //
-//	--rest-port   loopback TCP port for the REST surface. The bind
-//	              host is hard-coded to 127.0.0.1 inside
-//	              internal/rest, so this flag names the port ONLY —
-//	              no non-loopback bind is expressible.
 //	--mcp-port    loopback TCP port for the MCP Streamable HTTP
 //	              surface. The bind host is hard-coded to 127.0.0.1
 //	              inside internal/mcp, so this flag names the port
@@ -153,17 +138,16 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 // The global --state-dir flag is inherited from the root command.
 func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
-		restPort int
 		mcpPort  int
 		logLevel string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Run the recall service (MCP + REST) as a resident process",
-		Long: "Run the recall service as a resident process hosting the loopback REST endpoint and the loopback MCP Streamable HTTP transport against the state directory. " +
+		Short: "Run the recall service as a resident process",
+		Long: "Run the recall service as a resident process hosting the loopback MCP Streamable HTTP transport against the state directory. " +
 			"State directory resolution reuses the global --state-dir flag (env: RECALL_STATE_DIR). " +
-			"The REST surface binds 127.0.0.1:<--rest-port> and the MCP surface binds 127.0.0.1:<--mcp-port> — the loopback host is structural on both (not a configurable default). " +
+			"The MCP surface binds 127.0.0.1:<--mcp-port> — the loopback host is structural (not a configurable default). " +
 			"SIGINT/SIGTERM initiate an ordered graceful shutdown (stop accepting, drain in-flight, stop workers, close store); a second signal or a bounded drain timeout forces exit.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
@@ -194,7 +178,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// command here (SR-4): a misconfigured audit knob must not
 			// silently fall through to the default. The resolved
 			// boolean threads into every surface's query closure below
-			// so REST and MCP inherit the same capture setting.
+			// so every binding inherits the same capture setting.
 			queryLoggingEnabled, err := config.ResolveQueryLogging()
 			if err != nil {
 				return err
@@ -272,8 +256,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// E15 Task 3 (t3.o7w.zn.yg.e1) concurrent-host restructure.
 			//
 			// The pre-Task-3 shape ran upgrade.Run() synchronously
-			// BEFORE host.Run, so REST/MCP were not responsive during
-			// the upgrade window. SR-4.2 + this task's acceptance
+			// BEFORE host.Run, so the MCP surface was not responsive
+			// during the upgrade window. SR-4.2 + this task's acceptance
 			// criteria require the OPPOSITE: the surfaces MUST be up
 			// during the window so a caller (operator, dashboard, MCP
 			// client) receives the SR-8 status (live done/total) and
@@ -294,10 +278,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//      it never dials Slack during the window.
 			//   3. Build availability probes, bind rt.Availability +
 			//      rt.SetSinkAvailability. This yields byte-identical
-			//      refusal reasons on all three surfaces (SR-4.2 D4)
+			//      refusal reasons on both surfaces (SR-4.2 D4)
 			//      including on the durable canonical record (live
 			//      done/total via UpgradeStateReader on every Status()).
-			//   4. Launch host.Run in a goroutine (REST + MCP up).
+			//   4. Launch host.Run in a goroutine (MCP surface up).
 			//   5. If upgrade path: launch upgrade.Run in a goroutine.
 			//      On success, call tail.Reconnect() so E13's
 			//      OnConnect gap-repair pass fires (D5 "restart tail
@@ -416,7 +400,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// Query gate wiring (SR-4.2): the serve path's query
 			// closure passes the same provider through
-			// core.WithAvailability so every query — via REST or MCP —
+			// core.WithAvailability so every query — on any binding —
 			// inherits the pre-dispatch refusal gate.
 			rt.Availability = availProbes
 
@@ -433,7 +417,6 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				rest.New(restPort, buildRESTDeps(rt, availProbes, stderr, queryLoggingEnabled)),
 				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled)),
 			)
 
@@ -602,12 +585,9 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.IntVar(&restPort, "rest-port", DefaultRESTPort,
-		fmt.Sprintf("loopback TCP port for the REST surface (bind host hard-coded to %s; default %d)",
-			rest.LoopbackHost, DefaultRESTPort))
 	f.IntVar(&mcpPort, "mcp-port", DefaultMCPPort,
 		fmt.Sprintf("loopback TCP port for the MCP Streamable HTTP surface (bind host hard-coded to %s; default %d)",
-			rest.LoopbackHost, DefaultMCPPort))
+			mcp.LoopbackHost, DefaultMCPPort))
 	f.StringVar(&logLevel, "log-level", "info",
 		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
 	return cmd
@@ -615,10 +595,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 // buildQueryClosure binds the Runtime's store handle + resolved
 // embedder into a core.QueryPage closure. It is parameterized by
-// surface (SR-3.1): buildMCPDeps and buildRESTDeps each call it with
-// their own core.Surface constant, so the two closures are identical
-// EXCEPT for the surface label they attach via core.WithSurface — one
-// closure per surface differing only in that label. The embedder is
+// surface (SR-3.1): buildMCPDeps calls it with its own core.Surface
+// constant, so each surface's closure is identical EXCEPT for the
+// surface label it attaches via core.WithSurface — one closure per
+// surface differing only in that label. The embedder is
 // attached via core.WithEmbedder only when it resolved cleanly at
 // startup (a nil Embedder means semantic / hybrid modes will get the
 // core's own "embedder required" error at request time, which is the
@@ -626,11 +606,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // workers).
 //
 // Keeping this closure construction in cmd/recall — not inside
-// internal/mcp or internal/rest — preserves the E10 binding
-// constraint that both surface packages import only core + coretype
-// + config + serve + stdlib (+ the MCP SDK for internal/mcp), and is
-// where SR-3.1 attaches the surface label so no label logic leaks into
-// the surface packages. The store handle lives on the Runtime and
+// internal/mcp — preserves the E10 binding constraint that a surface
+// package imports only core + coretype + config + serve + stdlib
+// (+ the MCP SDK for internal/mcp), and is where SR-3.1 attaches the
+// surface label so no label logic leaks into the surface package. The
+// store handle lives on the Runtime and
 // reaches the handlers through closure capture.
 func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, queryLoggingEnabled bool) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
@@ -660,15 +640,15 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 }
 
 // buildAnnotateClosure binds the Runtime's store handle into the
-// core.Annotate closure both binding surfaces reuse. Same rationale
+// core.Annotate closure every binding surface reuses. Same rationale
 // as buildQueryClosure: keeping construction here means the surface
-// packages don't need to import internal/store.
+// package doesn't need to import internal/store.
 //
 // The SR-8 ingest-refusal gate (E15 D4) is threaded through
 // core.WithIngestAvailability whenever the Runtime has an availability
-// provider bound — so both REST /v1/annotate and MCP recall_annotate
-// refuse with the SAME reason string the query gate returns during an
-// upgrade window (byte-identical "upgrade in progress" text). A nil
+// provider bound — so the MCP recall_annotate tool refuses with the
+// SAME reason string the query gate returns during an upgrade window
+// (byte-identical "upgrade in progress" text). A nil
 // provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
@@ -681,11 +661,9 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 }
 
 // buildMCPDeps assembles the MCP surface's Deps from the shared
-// closures. The MCP and REST Deps types are structurally identical
-// but distinct (each surface owns its own function-type aliases so
-// neither depends on the other); the shared builders above keep the
-// wiring DRY without dragging a shared package into existence for two
-// functions.
+// closures. The surface owns its own function-type aliases; the shared
+// builders above keep the wiring DRY without dragging a shared package
+// into existence.
 func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool) mcp.Deps {
 	return mcp.Deps{
 		Query:    buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
@@ -694,18 +672,8 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 	}
 }
 
-// buildRESTDeps assembles the REST surface's Deps from the shared
-// closures. See buildMCPDeps for the DRY / duplication rationale.
-func buildRESTDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool) rest.Deps {
-	return rest.Deps{
-		Query:    buildQueryClosure(rt, core.SurfaceREST, diag, queryLoggingEnabled),
-		Annotate: buildAnnotateClosure(rt),
-		Status:   buildStatusClosure(prov),
-	}
-}
-
 // buildStatusClosure binds the SR-8 provider into the shared
-// core.Status closure both binding surfaces reuse. Kept alongside the
+// core.Status closure the MCP surface consumes. Kept alongside the
 // query / annotate closure builders so the surface Deps types stay
 // symmetric and the provider is threaded through a single seam.
 func buildStatusClosure(prov core.StatusProvider) func(ctx context.Context) availability.Status {

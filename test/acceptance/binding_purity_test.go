@@ -5,12 +5,26 @@ package acceptance
 // packages and proves the analyzer's negative sensitivity via a
 // synthetic fixture whose sole production import is a forbidden path.
 //
+// Two-binding positive coverage & recorded SRD-4.1 deviation:
+//
+//   SRD SR-4.1 literally says the positive gate must analyze exactly
+//   internal/mcp and cmd/recall. That is unimplementable as one Analyze
+//   call under DefaultBindingForbidden: cmd/recall is the composition
+//   root and LEGITIMATELY imports internal/embed/{tei,fake} in
+//   production code (cmd/recall/query.go) to wire the backends, which
+//   DefaultBindingForbidden forbids. This deviation was decided at
+//   hatching and PM-verified. The two-binding positive coverage is
+//   therefore split across two tests: TestBindingPurity_RealBindings
+//   analyzes internal/mcp under DefaultBindingForbidden (scenario (a));
+//   TestBindingPurity_CmdRecallNoStore covers cmd/recall with a bespoke
+//   store-exclusion rule that permits its legitimate embed imports while
+//   still forbidding a direct internal/store import (scenario (c)).
+//
 // Scenarios:
 //
-//   (a) Positive gate — Analyze(internal/mcp + internal/rest,
-//       DefaultBindingForbidden) returns zero violations. A regression
-//       here signals a real SR-7.1 breach: a binding acquired a
-//       forbidden below-core import.
+//   (a) Positive gate — Analyze(internal/mcp, DefaultBindingForbidden)
+//       returns zero violations. A regression here signals a real
+//       SR-7.1 breach: a binding acquired a forbidden below-core import.
 //
 //   (b) Negative sensitivity — a fixture package written under
 //       t.TempDir(), whose only production import is
@@ -39,7 +53,6 @@ func TestBindingPurity_RealBindings(t *testing.T) {
 	cfg := audit.Config{
 		Targets: []audit.Target{
 			{ImportPath: "github.com/gabemahoney/recall/internal/mcp"},
-			{ImportPath: "github.com/gabemahoney/recall/internal/rest"},
 		},
 		Forbidden: audit.DefaultBindingForbidden,
 	}

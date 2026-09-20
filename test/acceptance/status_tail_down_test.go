@@ -16,22 +16,19 @@ package acceptance
 //   - After SetGapRepairComplete(true), ingest transitions to
 //     OPERATIONAL.
 //
-// # Tri-surface observation
+// # Two-surface observation
 //
 // The epic acceptance criterion pins that each dependency's SR-8
-// matrix outcome is observable on all three surfaces. This file uses
-// the shared startInProcessStatusHarness (defined in
+// matrix outcome is observable on both surfaces. This file uses the
+// shared startInProcessStatusHarness (defined in
 // status_sqlite_down_and_hang_test.go) which wires ONE statusFn into
-// rest.New, mcp.New, and a direct-render "CLI-equivalent" path — every
-// transition is asserted against all three surfaces at the same
-// moment, closing the epic-level gap a probes.Status-only observation
-// would leave.
+// mcp.New and a direct-render "CLI-equivalent" path — every transition
+// is asserted against both surfaces at the same moment, closing the
+// epic-level gap a probes.Status-only observation would leave.
 
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
 	"testing"
 	"time"
 
@@ -40,7 +37,6 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	"github.com/gabemahoney/recall/internal/rest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -50,8 +46,8 @@ import (
 const tailDownQueryText = "hello"
 
 // TestStatus_TailDown_TwoStepRecovery exercises the SR-8 tail row plus
-// the two-step recovery transition, observed via all three surfaces
-// (REST + MCP + direct statusFn) at each phase.
+// the two-step recovery transition, observed via both surfaces
+// (MCP + direct statusFn) at each phase.
 func TestStatus_TailDown_TwoStepRecovery(t *testing.T) {
 	h := startInProcessStatusHarness(t)
 
@@ -99,32 +95,18 @@ func TestStatus_TailDown_TwoStepRecovery(t *testing.T) {
 		availability.ReasonTailDown)
 }
 
-// assertTailPhaseAcrossSurfaces fetches the SR-8 status through all
-// three surfaces (direct statusFn = CLI-equivalent JSON, REST
-// /v1/status, MCP recall_status) and asserts each returns the same
-// (query state, ingest state, ingest reason) triple. Query.Reason is
-// implicitly empty on operational and unconstrained on non-operational
-// (tail row never touches the query path per D5).
+// assertTailPhaseAcrossSurfaces fetches the SR-8 status through both
+// surfaces (direct statusFn = CLI-equivalent JSON, MCP recall_status)
+// and asserts each returns the same (query state, ingest state, ingest
+// reason) triple. Query.Reason is implicitly empty on operational and
+// unconstrained on non-operational (tail row never touches the query
+// path per D5).
 func assertTailPhaseAcrossSurfaces(t *testing.T, ctx context.Context, h *inProcessStatusHarness, phase string, wantQueryState, wantIngestState availability.PathState, wantIngestReason string) {
 	t.Helper()
 
 	// Direct = CLI-equivalent (renderStatusJSON on the same struct).
 	h.probes.DB = h.dbFault.DB()
 	direct := h.probes.Status(ctx)
-
-	// REST — must be HTTP 200 per D2; decode the body.
-	restStatus, restBody, err := getRESTStatus(ctx, h)
-	if err != nil {
-		t.Fatalf("phase %q: REST /v1/status: %v", phase, err)
-	}
-	if restStatus != http.StatusOK {
-		t.Fatalf("phase %q: REST /v1/status returned %d; D2 requires 200\nbody=%s",
-			phase, restStatus, string(restBody))
-	}
-	var restDecoded availability.Status
-	if err := json.Unmarshal(restBody, &restDecoded); err != nil {
-		t.Fatalf("phase %q: decode REST body: %v", phase, err)
-	}
 
 	// MCP — must return a decoded body without IsError.
 	mcpDecoded, err := getMCPStatus(ctx, h)
@@ -137,7 +119,6 @@ func assertTailPhaseAcrossSurfaces(t *testing.T, ctx context.Context, h *inProce
 		got     availability.Status
 	}{
 		{"cli(direct)", direct},
-		{"rest", restDecoded},
 		{"mcp", mcpDecoded},
 	} {
 		if tuple.got.Query.State != wantQueryState {
@@ -153,27 +134,6 @@ func assertTailPhaseAcrossSurfaces(t *testing.T, ctx context.Context, h *inProce
 				phase, tuple.surface, tuple.got.Ingest.Reason, wantIngestReason)
 		}
 	}
-}
-
-// getRESTStatus issues an ad-hoc GET /v1/status against the harness's
-// in-process REST server and returns (status, body, err). Unbounded
-// on the harness side; the caller passes a bounded ctx.
-func getRESTStatus(ctx context.Context, h *inProcessStatusHarness) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.restURL+rest.StatusPath, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, body, nil
 }
 
 // getMCPStatus opens a fresh MCP session against the harness's MCP

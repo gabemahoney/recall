@@ -9,21 +9,20 @@ package acceptance
 // end-to-end to the response the caller received via the echoed request_id
 // (SR-2.1 → SR-1.1). For each surface we run ONE fresh browse query, take
 // the request_id the response echoed, locate the SINGLE query_log row that
-// carries that id (never by table index or total-row count — several
+// carries that id (never by table index or total-row count — both
 // surfaces write into the same shared table under one resident serve
 // process, so index order is meaningless), and assert:
 //
 //   - exactly one query_log row exists for that request_id;
 //   - its surface column equals the corresponding core.Surface* constant
-//     (the CLI one-shot labels cli, the serve REST closure rest, the serve
-//     MCP closure mcp) — asserted through the constant, never a label
-//     literal;
+//     (the CLI one-shot labels cli, the serve MCP closure mcp) — asserted
+//     through the constant, never a label literal;
 //   - its query_results rows match the delivered envelopes: one row per
 //     envelope, ranks 1..n contiguous, item_id = smallest constituent id,
 //     score = delivered score;
 //   - its result_count / has_more match the served page.
 //
-// This is persisted-attribution proof, NOT response equivalence: the three
+// This is persisted-attribution proof, NOT response equivalence: the two
 // surfaces are independent fresh queries that legitimately mint DISTINCT
 // ids and are asserted independently. Cross-surface response equivalence
 // lives in cross_surface_equivalence_test.go and is out of scope here.
@@ -57,7 +56,6 @@ package acceptance
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
@@ -73,38 +71,29 @@ const surfaceLogKPageSize = 4
 
 // surfaceLegCase names a live surface, its expected core.Surface constant,
 // and the executor that drives one fresh query through it. Table-driven so
-// the REST leg can be skipped in one place if the b.256 REST removal ever
-// lands (it has NOT — see the sub-test) without disturbing the CLI/MCP legs.
+// the CLI and MCP legs share one assertion body.
 type surfaceLegCase struct {
-	name    string
-	want    core.Surface
-	run     func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
-	restLeg bool
+	name string
+	want core.Surface
+	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
 // TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage is the SR-3.1
 // acceptance witness: one fresh browse query on each live surface produces
 // exactly one query_log row, located by the echoed request_id, carrying the
-// correct core surface constant and matching query_results rows. The REST
-// leg is conditional on the b.256 REST removal NOT having landed; b.256 is
-// not landed, so the leg runs (a live REST POST that fails to reach the
-// surface would be a real regression, not a skip).
+// correct core surface constant and matching query_results rows.
 func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
 	legs := []surfaceLegCase{
 		{name: "cli", want: core.SurfaceCLI, run: testkit.RunCLI},
-		{name: "rest", want: core.SurfaceREST, run: testkit.RunREST, restLeg: true},
 		{name: "mcp", want: core.SurfaceMCP, run: testkit.RunMCP},
 	}
 
 	for _, leg := range legs {
 		leg := leg
 		t.Run(leg.name, func(t *testing.T) {
-			if leg.restLeg {
-				skipIfRESTRemoved(ctx, t, h)
-			}
 			assertSurfaceLogAttribution(ctx, t, h, leg)
 		})
 	}
@@ -193,54 +182,3 @@ func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.S
 		}
 	}
 }
-
-// skipIfRESTRemoved is the SINGLE shared REST-leg gate for the query-log
-// acceptance suite (used by both query_log_surfaces_test.go and
-// query_log_off_switch_test.go). It probes whether the harness's REST
-// surface still answers a fresh browse query and then acts on the SHAPE of
-// the failure, not merely its presence:
-//
-//   - nil error: the REST surface is live (b.256 has NOT landed) — return
-//     and let the caller run the REST leg.
-//   - a POSITIVE removal signal (connection refused, or a 404 route-absent
-//     status): the surface is genuinely gone, so t.Skip the leg — this is
-//     the only condition that legitimately skips.
-//   - ANY other error (a 500, a decode failure, a timeout, a wrong-status
-//     body): a real regression the earlier per-file probes masked by
-//     skipping on ANY error — so t.Fatal loudly instead of hiding it.
-//
-// b.256 is not landed today, so under a healthy harness this returns without
-// skipping and the REST leg runs — the regression-masking hole the review
-// flagged is closed.
-func skipIfRESTRemoved(ctx context.Context, t *testing.T, h *testkit.ServeHarness) {
-	t.Helper()
-	k := surfaceLogKPageSize
-	_, err := testkit.RunREST(ctx, h, testkit.SurfaceRequest{
-		Mode:   "browse",
-		Source: testkit.SourceSlackfake,
-		Scope:  testkit.ChannelSecTriageRing,
-		K:      &k,
-	})
-	if err == nil {
-		return
-	}
-	if restRemovalSignal(err) {
-		t.Skipf("b.256 REST removal landed (%v); REST leg not applicable", err)
-	}
-	t.Fatalf("REST probe failed with a non-removal error (a live REST surface must answer; "+
-		"b.256 has not landed): %v", err)
-}
-
-// restRemovalSignal reports whether err looks like the REST route being
-// GONE (surface removed) rather than a live-surface regression. A removed
-// surface manifests as either a transport-level connection refusal (nothing
-// listening / route unbound) or an HTTP 404 (router has no handler for the
-// query path). RunREST wraps a non-200 as "REST status <code>: <body>", so
-// a 404 shows up as the "status 404" substring. Every other failure (500,
-// decode error, timeout) is deliberately NOT a removal signal.
-func restRemovalSignal(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "status 404")
-}
-

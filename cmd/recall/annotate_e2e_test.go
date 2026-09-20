@@ -520,7 +520,7 @@ func TestAnnotateE2E_TextOutputContract(t *testing.T) {
 // shape. core.AnnotateResult / AnnotateEntry carry snake_case json tags
 // matching coretype.Envelope's convention (item_id, new_tags,
 // existing_tags, new_entries, existing_entries; entry {key,value}) so
-// the E10 MCP/REST parity surface inherits the same wire shape. If a
+// the E10 MCP parity surface inherits the same wire shape. If a
 // future edit renames a field, this test fails and the mirror surface
 // is renegotiated deliberately.
 func TestAnnotateE2E_JSONEnvelopeShape(t *testing.T) {

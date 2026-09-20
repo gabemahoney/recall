@@ -185,7 +185,7 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 	if err != nil {
 		t.Fatalf("EnsureRecallBinary: %v", err)
 	}
-	restPort, err := testkit.PickFreePort()
+	mcpPort, err := testkit.PickFreePort()
 	if err != nil {
 		t.Fatalf("PickFreePort: %v", err)
 	}
@@ -195,7 +195,7 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 	cmd := exec.CommandContext(ctx, bin,
 		"--state-dir", stateDir,
 		"serve",
-		"--rest-port", fmt.Sprintf("%d", restPort),
+		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = append(serveEnv(), extraEnv...)
 	var buf safeBuffer

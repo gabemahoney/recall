@@ -2,8 +2,7 @@
 // the recall serve process (SR-7.1, SR-7.2). This file wires the
 // SDK server built in server.go onto a loopback-only TCP listener
 // serving the MCP Streamable HTTP transport under the surface-
-// agnostic serve.Server lifecycle contract, mirroring
-// internal/rest/server.go:
+// agnostic serve.Server lifecycle contract:
 //
 //   - bind a single TCP listener at LoopbackHost:port — the bind
 //     host is hard-coded to 127.0.0.1, so no operator flag, config
@@ -32,11 +31,12 @@
 // # Loopback discipline is structural
 //
 // The constructor takes ONLY a port; the bind host is hard-coded to
-// 127.0.0.1 (loopbackHost). A grep for net.Listen in this package
+// 127.0.0.1 (LoopbackHost). A grep for net.Listen in this package
 // must return exactly one call, and it must hard-code the loopback
-// host. Mirrors internal/rest.LoopbackHost, but the constant is
-// package-local — importing internal/rest would broaden this
-// package's import charter.
+// host. Changing the bind host is a design-review event, not a
+// routine edit — LoopbackHost is the single source of truth and no
+// operator flag, config file, or environment variable can move the
+// listener off-host.
 //
 // # Binding constraint
 //
@@ -64,12 +64,12 @@ import (
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
-// loopbackHost is the ONLY host this package will ever bind. Kept
-// package-local (rather than importing internal/rest.LoopbackHost)
-// so this package's import charter stays core/coretype/config/serve/
-// availability/stdlib + MCP SDK; changing it is a design-review
-// event, not a routine edit.
-const loopbackHost = "127.0.0.1"
+// LoopbackHost is the ONLY host this package will ever bind, and the
+// canonical loopback-host source for MCP-related consumers. The
+// package's import charter stays core/coretype/config/serve/
+// availability/stdlib + MCP SDK; changing this value is a
+// design-review event, not a routine edit.
+const LoopbackHost = "127.0.0.1"
 
 // DefaultReadHeaderTimeout bounds the header-read phase of an
 // incoming request. An http.Server that never times out a slow
@@ -87,8 +87,8 @@ const DefaultShutdownDrainTimeout = 10 * time.Second
 
 // Server is the MCP transport's lifecycle handle. Construct via
 // [New]; the zero value is not usable. Server satisfies
-// [serve.Server] so a [serve.Host] can drive it alongside the REST
-// surface without either package knowing about the other.
+// [serve.Server] so a [serve.Host] can drive it through the same
+// lifecycle abstraction without either package knowing about the other.
 type Server struct {
 	port int
 
@@ -110,7 +110,7 @@ type Server struct {
 // Server contract.
 var _ serve.Server = (*Server)(nil)
 
-// New constructs an MCP transport Server bound to loopbackHost:port
+// New constructs an MCP transport Server bound to LoopbackHost:port
 // whose SDK server exposes the three recall tools (recall_query,
 // recall_annotate, recall_status) implemented against deps. Port 0
 // is a legitimate "pick an ephemeral port" value that tests use; the
@@ -120,7 +120,7 @@ var _ serve.Server = (*Server)(nil)
 // deps.Query, deps.Annotate, and deps.Status must be non-nil — the
 // underlying registration panics otherwise; a wiring bug should fail
 // loud at construction rather than mid-request. The bind host stays
-// hard-coded to loopbackHost — no configuration path can move the
+// hard-coded to LoopbackHost — no configuration path can move the
 // bind off loopback.
 func New(port int, deps Deps) *Server {
 	return &Server{
@@ -143,14 +143,17 @@ func (s *Server) Addr() string {
 	return s.addr
 }
 
-// Start binds loopbackHost:port, closes readyCh, and serves the MCP
+// Start binds LoopbackHost:port, closes readyCh, and serves the MCP
 // Streamable HTTP handler until Shutdown is called or ctx is
 // cancelled. Every HTTP session is dispatched to the shared SDK
 // server via NewStreamableHTTPHandler mounted at the root path.
 // Returns nil on graceful shutdown (http.ErrServerClosed absorbed);
 // any other error is a genuine bind or serve failure.
 func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
-	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(s.port))
+	// The sole net.Listen in this package, fed by the hard-coded
+	// loopback host LoopbackHost (the literal "127.0.0.1"); no
+	// configuration path can move the bind off loopback.
+	addr := net.JoinHostPort(LoopbackHost, strconv.Itoa(s.port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("mcp: bind %s: %w", addr, err)

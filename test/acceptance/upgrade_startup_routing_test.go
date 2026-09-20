@@ -133,7 +133,7 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 // instantly (total=0 → straight to flip) — status would race the
 // flip. We seed a small corpus AND arm the pre-flip pause seam so
 // the engine parks at (Done=Total, InProgress=true) after the
-// re-embed pass. StatusSnapshot via the resident REST/MCP can't
+// re-embed pass. StatusSnapshot via the resident MCP surface can't
 // answer during the pause (Host.Run has not started), so this
 // variant reads the durable row directly via test-side WAL and
 // exercises the one-shot `recall status --json` binding for the
@@ -160,17 +160,13 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	// parks until t.Cleanup cancels the subprocess.
 	gatePath := fmt.Sprintf("%s/mismatch-pause.gate", dir)
 
-	port, err := testkit.PickFreePort()
-	if err != nil {
-		t.Fatalf("PickFreePort: %v", err)
-	}
 	baseEnv := []string{
 		fake.EnvFakeModelID + "=" + configModelID,
 		upgrade.PauseBeforeFlipEnvVar + "=" + gatePath,
 	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), upgradeRoutingReadinessTimeout)
 	defer runCancel()
-	cmd, buf, _, _ := startServe(t, runCtx, dir, port, baseEnv...)
+	cmd, buf, _, _ := startServe(t, runCtx, dir, baseEnv...)
 	subprocessDone := make(chan error, 1)
 	go func() { subprocessDone <- cmd.Wait() }()
 	t.Cleanup(func() {
@@ -331,7 +327,7 @@ func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureRecallBinary: %v", err)
 	}
-	port, err := testkit.PickFreePort()
+	mcpPort, err := testkit.PickFreePort()
 	if err != nil {
 		t.Fatalf("PickFreePort: %v", err)
 	}
@@ -341,7 +337,7 @@ func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
 	cmd := exec.CommandContext(ctx, bin,
 		"--state-dir", dir,
 		"serve",
-		"--rest-port", fmt.Sprintf("%d", port),
+		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = append(serveEnv(),
 		fake.EnvFakeModelID+"="+configModelID,

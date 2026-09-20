@@ -1,11 +1,11 @@
 package acceptance
 
 // Cross-surface total_matching parity (b.b81). The browse-only
-// total_matching magnitude hint must land IDENTICALLY on all three
-// co-equal surfaces (CLI, REST, MCP) — per engineering-best-practices,
-// an envelope change is not done until every surface carries it. The
-// generic CheckEquivalence does not compare total_matching (it predates
-// the field), so this file pins the field's cross-surface behaviour
+// total_matching magnitude hint must land IDENTICALLY on both co-equal
+// surfaces (CLI, MCP) — per engineering-best-practices, an envelope
+// change is not done until every surface carries it. The generic
+// CheckEquivalence does not compare total_matching (it predates the
+// field), so this file pins the field's cross-surface behaviour
 // directly:
 //
 //   - Browse: every surface reports the SAME non-nil total, equal to the
@@ -24,12 +24,12 @@ import (
 )
 
 // TestCrossSurfaceTotalMatching_BrowseAndRankedParity pins that browse
-// total_matching is present-and-equal across CLI/REST/MCP, and absent
-// across all three in a ranked mode.
+// total_matching is present-and-equal across CLI/MCP, and absent across
+// both in a ranked mode.
 func TestCrossSurfaceTotalMatching_BrowseAndRankedParity(t *testing.T) {
 	h := startEquivalenceHarness(t)
 	ctx := context.Background()
-	all := []string{"cli", "rest", "mcp"}
+	all := []string{"cli", "mcp"}
 
 	t.Run("browse_present_and_equal", func(t *testing.T) {
 		k := 3

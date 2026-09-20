@@ -2,7 +2,7 @@
 
 This guide walks a net-new operator through provisioning `recall` from scratch.
 After completing every step you will have a running `recall serve` that ingests
-Slack, serves the REST and MCP surfaces, and passes release validation.
+Slack, serves the CLI and MCP surfaces, and passes release validation.
 
 All concrete values — ports, env vars, file names, error strings — are taken
 directly from the shipped implementation.
@@ -78,7 +78,7 @@ when the backend responds definitively.
 - **slackdump cold-start backfill** — one-shot export of channel history run on first
   startup when the store contains no Slack items (see §7).
 
-There is no CLI command, REST endpoint, MCP tool, or configuration file to load
+There is no CLI command, MCP tool, or configuration file to load
 arbitrary text into recall. Loading a non-Slack corpus is only possible through
 internal Go packages (`internal/ingest/testingester`, `core.NewIngestSink`, and a
 worker drain), the same path used by the eval suite under `test/eval/harness/state.go`.
@@ -179,8 +179,8 @@ offline without a GPU. It is not intended for production deployments.
 
 The chunker is a background pipeline worker that produces chunk rows (FTS and
 vector) from ingested items. Those chunk rows are used by the query path for
-direct chunk retrieval (FTS and KNN on chunk text/embeddings) across all three
-surfaces (CLI, MCP, REST). The sidecar itself is never called during retrieval
+direct chunk retrieval (FTS and KNN on chunk text/embeddings) across both
+surfaces (CLI, MCP). The sidecar itself is never called during retrieval
 — it is called at ingest time to build the chunk rows that retrieval then reads.
 
 If the sidecar is unavailable, the query path stays operational (chunk rows
@@ -339,7 +339,7 @@ annotations), and resets the channel's backfill high-water mark so a
 subsequent re-add re-ingests from origin.
 
 The rationale for CLI-only: `recall serve` and any agent process it hosts
-share the same Unix user. Exposing a destructive operation on the MCP or REST
+share the same Unix user. Exposing a destructive operation on the MCP
 surface would allow an agent to trigger it accidentally. Restricting it to the
 CLI sidesteps that risk without requiring an authentication model.
 
@@ -351,17 +351,16 @@ For architecture details on the ingester, see
 ## 9. Starting `recall serve`
 
 ```
-recall serve [--state-dir <path>] [--rest-port <port>] [--mcp-port <port>] [--log-level <level>]
+recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 ```
 
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--state-dir` | See §1 | Overrides `RECALL_STATE_DIR` |
-| `--rest-port` | `7317` | REST surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
 | `--mcp-port` | `7318` | MCP Streamable HTTP surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
 | `--log-level` | `info` | Accepted for interface stability; structured logger wired in a later task |
 
-The REST surface binds `127.0.0.1:<--rest-port>`. No flag, config file, or
+The MCP surface binds `127.0.0.1:<--mcp-port>`. No flag, config file, or
 environment variable can move it off the loopback interface.
 
 On first startup with a fresh state directory:
@@ -371,7 +370,7 @@ On first startup with a fresh state directory:
 3. A cold-start Slack backfill runs (if `slackdump` is configured and no
    Slack items exist).
 4. The Socket Mode tail starts (if credentials are configured).
-5. REST (`127.0.0.1:7317`) and MCP (`127.0.0.1:7318`) surfaces become ready.
+5. The MCP surface (`127.0.0.1:7318`) becomes ready.
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
@@ -429,7 +428,9 @@ operator audit what was searched.
 Two tables hold the log:
 
 - `query_log` — one row per executed query or fresh refusal: `request_id`,
-  `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`), the query `text`,
+  `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
+  on historical rows recorded before the REST surface was removed — idea b.256),
+  the query `text`,
   the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
   `latency_ms`, `result_count`, and `has_more`.

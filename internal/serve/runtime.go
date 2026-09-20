@@ -7,8 +7,8 @@ package serve
 // to core.QueryPage/core.Annotate"). This file DOES import
 // internal/store and internal/worker; that is allowed because the
 // serve package is the process host, not a binding surface. The
-// binding constraint the E10 charter pins is that internal/rest
-// and internal/mcp may only reach the store through the *store.Store
+// binding constraint the E10 charter pins is that a binding surface
+// (e.g. internal/mcp) may only reach the store through the *store.Store
 // handle this Runtime exposes.
 //
 // # Why here and not cmd/recall
@@ -104,14 +104,14 @@ type Runtime struct {
 	// live tail signals. Binding surfaces read it: buildQueryClosure
 	// passes it to core.WithAvailability so every query on the
 	// resident-process path inherits the pre-dispatch refusal gate
-	// (SR-4.2); the REST /v1/status and MCP recall_status closures
-	// call its Status method (via core.Status).
+	// (SR-4.2); the MCP recall_status closure calls its Status method
+	// (via core.Status).
 	Availability core.StatusProvider
 
 	// Embedder is the resolved semantic embedder — set only when the
 	// env-var seam produced a usable backend at OpenRuntime time.
-	// Binding surfaces (the MCP recall_query tool, the REST query
-	// endpoint) forward this handle to core.QueryPage via
+	// Binding surfaces (the MCP recall_query tool) forward this handle
+	// to core.QueryPage via
 	// core.WithEmbedder when non-nil so semantic / hybrid modes can
 	// reach the vector backend without a per-request resolve. Lexical
 	// and browse queries never touch it, so a nil Embedder still
@@ -394,7 +394,7 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 }
 
 // BuildAvailabilityProbes assembles the SR-8 status provider for the
-// resident-process REST + MCP surfaces. The five signals come from:
+// resident-process surfaces. The five signals come from:
 //
 //   - DB: rt.Store.DB() — always present once OpenRuntime returned.
 //   - Embedder: a TEI health seam resolved from the same env-var
@@ -412,7 +412,7 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 // treated as io.Discard.
 //
 // The returned *availability.Probes satisfies core.StatusProvider —
-// callers pass it to both the /v1/status body handler (via
+// callers pass it to both the MCP recall_status closure (via
 // core.Status) and core.WithAvailability (via the query call site).
 func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSink io.Writer) *availability.Probes {
 	if logSink == nil {

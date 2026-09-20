@@ -3,7 +3,7 @@ package availability_test
 // Tests: SR-8 aggregator matrix (t3.o7w.kh.r3.jo).
 //
 // The aggregator is the safety-critical junction of E14 — every
-// surface (CLI /status, MCP recall_status, REST /status, and the
+// surface (CLI /status, MCP recall_status, and the
 // query-refusal gate) serializes what this pure function computes. The
 // tests here pin the complete SR-8 matrix table-driven, plus the D5
 // precedence rules for multi-fault combinations, plus the

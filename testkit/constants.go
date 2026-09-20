@@ -692,12 +692,18 @@ const InvalidCursorMalformed = "not*valid*base64!"
 const InvalidCursorEmpty = ""
 
 // HalfLifeErrorSubstring names the substring the SR-10.4 error_case
-// runner asserts is present in the REST-tier rejection body when
-// raw_half_life_days carries an invalid value. Both the REST handler
-// (internal/rest/handlers.go) and the MCP handler (internal/mcp/server.go)
-// use the same "half_life_days must be" wording; asserting the
-// substring keeps the entry surface-agnostic.
+// runner asserts is present in the rejection body when raw_half_life_days
+// carries an invalid value. The MCP handler (internal/mcp/server.go) uses
+// the "half_life_days must be" wording; asserting the substring keeps the
+// entry surface-agnostic.
 const HalfLifeErrorSubstring = "half_life_days must be"
+
+// MCPQueryToolName is the wire spelling of the recall_query MCP tool
+// (see internal/mcp/server.go queryToolName). Kept as a package-local
+// constant — mirroring mcpStatusToolName — so a spelling change on the
+// server side surfaces here as a test-visible failure rather than a
+// silent drift, and no runner inlines the literal (SR-10.3).
+const MCPQueryToolName = "recall_query"
 
 // SR-10.4 per-request max_total override target. Chosen well under the
 // bulk fixture's 110-item pool AND under the DefaultMaxTotal=100 so the
@@ -710,14 +716,13 @@ const MaxTotalOverride = 37
 // the acceptance-tier cross-surface parity is asserted by
 // cross_surface_cursor_test.go).
 const (
-	SurfaceCLI  = "cli"
-	SurfaceREST = "rest"
-	SurfaceMCP  = "mcp"
+	SurfaceCLI = "cli"
+	SurfaceMCP = "mcp"
 )
 
 // AllSurfaceLabels enumerates every valid issuing/resuming surface
 // label. Loader validation uses it.
-var AllSurfaceLabels = []string{SurfaceCLI, SurfaceREST, SurfaceMCP}
+var AllSurfaceLabels = []string{SurfaceCLI, SurfaceMCP}
 
 // DefaultMCPIntent is the fresh-query intent RunMCP substitutes when an
 // acceptance SurfaceRequest reaches the MCP surface without an explicit
@@ -726,8 +731,8 @@ var AllSurfaceLabels = []string{SurfaceCLI, SurfaceREST, SurfaceMCP}
 // for existing clients — so this constant is the single place the runner
 // supplies one on the suite's behalf. It exists ONLY so the cross-surface
 // acceptance suite stays green across that breaking change without any
-// test file typing an intent literal: CLI/REST leave intent absent (both
-// surfaces keep it optional), and RunMCP fills THIS value in for the MCP
+// test file typing an intent literal: the CLI leaves intent absent (the
+// surface keeps it optional), and RunMCP fills THIS value in for the MCP
 // leg. The string is deliberately a generic, corpus-disjoint sentinel so
 // it never collides with a query_log.intent assertion or an SR-10.1
 // deny-set fragment. Registered in the lint deny-set (see

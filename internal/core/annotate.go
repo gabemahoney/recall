@@ -1,10 +1,9 @@
 package core
 
 // Annotate operation (SR-6 + SR-7.1). This file is THE single core
-// implementation of annotate; the CLI binds it today and E10's
-// recall_annotate / POST /v1/annotate bindings map onto the same
-// entry point, sharing the reference union, validation errors, and
-// result type.
+// implementation of annotate; the CLI binds it today and the
+// recall_annotate MCP tool maps onto the same entry point, sharing
+// the reference union, validation errors, and result type.
 //
 // # Discipline
 //
@@ -34,7 +33,7 @@ import (
 
 // ItemRefKind discriminates the two ways an item can be named on the
 // annotate boundary. Shaped as a small enum so E10's structured
-// bindings (MCP tool arg, REST payload) map onto it directly without a
+// bindings (MCP tool arg, CLI flag) map onto it directly without a
 // second translation layer.
 type ItemRefKind string
 
@@ -184,7 +183,7 @@ var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 
 // AnnotateOption tunes one Annotate invocation. Variadic-option shape
 // so pre-E15 callers (test entry points, in-process invocations) keep
-// the two-argument call site while surface bindings (CLI, REST, MCP)
+// the two-argument call site while surface bindings (CLI, MCP)
 // thread the SR-8 ingest-refusal gate through WithIngestAvailability.
 type AnnotateOption func(*annotateConfig)
 

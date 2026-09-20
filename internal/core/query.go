@@ -152,7 +152,7 @@ type queryConfig struct {
 	// validation, or response behavior reads it. The zero value is the
 	// empty string; QueryPage resolves it to SurfaceDirect when the caller
 	// omitted WithSurface (see resolveSurface). Set via WithSurface by each
-	// cmd/recall binding's closure (cli/rest/mcp); omitted by in-process
+	// cmd/recall binding's closure (cli/mcp); omitted by in-process
 	// and test entry points, which inherit SurfaceDirect.
 	surface Surface
 	// browseTotalSink, when non-nil, requests the browse dispatch to
@@ -201,7 +201,9 @@ func WithEmbedder(e Embedder) QueryOption {
 }
 
 // WithSurface labels a query with the logical binding it entered through
-// (SR-3.1) — SurfaceCLI, SurfaceREST, or SurfaceMCP. The consumer is the
+// (SR-3.1) — SurfaceCLI or SurfaceMCP for the live surfaces (the
+// retained SurfaceREST value is historical, stamped by no binding). The
+// consumer is the
 // query-log capture stage (SR-3, Task 2); the label never affects dispatch,
 // validation, or the response. Omitting this option leaves the config's
 // zero value, which QueryPage resolves to the reserved SurfaceDirect

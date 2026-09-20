@@ -24,7 +24,7 @@ package slack
 //
 //   - Aggregate across sources.
 //   - Render human-facing reason strings.
-//   - Wire a REST / MCP / metrics surface.
+//   - Wire an MCP / metrics surface.
 //   - Decide when a signal transition constitutes an operator alert.
 //
 // Those are E14's job. Keeping health at "one interface, three

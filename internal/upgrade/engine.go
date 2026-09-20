@@ -10,7 +10,7 @@ package upgrade
 //
 // This is the "engine" from the epic's title (t2.o7w.zn.r4
 // "Re-embed engine"). It does not know about the surrounding process
-// (workers, REST/MCP hosts, availability provider) — the caller
+// (workers, MCP host, availability provider) — the caller
 // gives it a store handle, an embedder bound to the incoming model,
 // the durable state accessors, the two model IDs, and a log sink for
 // operator diagnostics.

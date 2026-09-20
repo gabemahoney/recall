@@ -8,7 +8,7 @@ import (
 
 // QueryLogEnvVar is the environment variable that gates the SR-3
 // query-log capture stage across every surface (CLI one-shot, and the
-// resident REST + MCP surfaces under `recall serve`). It is the single
+// resident MCP surface under `recall serve`). It is the single
 // operator knob for the feature — no CLI flag exists, matching the
 // EmbedderEnvVar precedent in tei.go where backend selection is
 // env-var-only.

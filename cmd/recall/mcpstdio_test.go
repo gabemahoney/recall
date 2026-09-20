@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/rest"
+	"github.com/gabemahoney/recall/internal/mcp"
 )
 
 // pickClosedLoopbackPort binds a loopback TCP port, records it, then
@@ -36,7 +36,7 @@ import (
 // out any connect timeout.
 func pickClosedLoopbackPort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", net.JoinHostPort(rest.LoopbackHost, "0"))
+	l, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
 	if err != nil {
 		t.Fatalf("pick loopback port: %v", err)
 	}
@@ -106,14 +106,14 @@ func TestMCPStdio_DefaultPortInEndpoint(t *testing.T) {
 	// the dial would SUCCEED and the assertions below would read as a fake
 	// regression. A fast pre-dial detects that and skips with an
 	// explanatory message rather than emitting a misleading failure.
-	target := net.JoinHostPort(rest.LoopbackHost, strconv.Itoa(DefaultMCPPort))
+	target := net.JoinHostPort(mcp.LoopbackHost, strconv.Itoa(DefaultMCPPort))
 	if c, err := net.DialTimeout("tcp", target, 200*time.Millisecond); err == nil {
 		_ = c.Close()
 		t.Skipf("environmental: something is listening on %s (e.g. a local `recall serve`); "+
 			"this test needs the default MCP port free to observe the fail-fast dial", target)
 	}
 
-	want := fmt.Sprintf("%s:%d", rest.LoopbackHost, DefaultMCPPort)
+	want := fmt.Sprintf("%s:%d", mcp.LoopbackHost, DefaultMCPPort)
 	code, stdout, stderr := runBounded(t, "mcp-stdio")
 
 	if code == 0 {
@@ -142,7 +142,7 @@ func TestMCPStdio_UnreachableTarget(t *testing.T) {
 	isolate(t)
 
 	port := pickClosedLoopbackPort(t)
-	want := fmt.Sprintf("%s:%d", rest.LoopbackHost, port)
+	want := fmt.Sprintf("%s:%d", mcp.LoopbackHost, port)
 
 	code, stdout, stderr := runBounded(t, "mcp-stdio", "--mcp-port", fmt.Sprintf("%d", port))
 
