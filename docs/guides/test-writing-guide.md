@@ -64,6 +64,15 @@ llama-server sidecars carry the `release` build tag and run only through
   a new one.
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
+- **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes
+  it (`t.Cleanup`, a package `TestMain` after `m.Run()`, or `defer`); for
+  `sync.Once`-style build artifacts, use the testkit stable-build-dir helpers
+  (`testkit.StableBuildDir` / `testkit.BuildIntoStableDir`) instead of a fresh
+  random dir per run. The environment fact behind this (no `$TMPDIR` reaper),
+  the mechanism details, and the rest of the rules (eval-output retention,
+  `/tmp` scratch hygiene, and the pre-flight disk check before long suites)
+  live in
+  [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
 
 ## Running
 
@@ -77,3 +86,8 @@ make release-validate  # release-tagged suite; requires real TEI + llama-server
 standalone always-fresh gate. See
 [engineering-best-practices.md — Formatting](../architecture/engineering-best-practices.md)
 for how the two mechanisms work and the test-cache caveat.
+
+Before a long suite (acceptance or eval), check free space first — `df -h
+"$HOME"`. Below ~8 GB free, clean your own stale `recall-*` scratch or
+stop and escalate rather than running; see
+[engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).

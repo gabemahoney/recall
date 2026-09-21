@@ -256,15 +256,28 @@ var (
 // typically pass it via StartServe which converts the error into a tb
 // diagnostic.
 //
-// The output lives in an os.MkdirTemp directory that is intentionally
-// not registered for cleanup — sync.Once means we don't know which test
-// to attach a Cleanup to. The whole tree lives under $TMPDIR and is
-// reaped by the OS.
+// The output lives in a STABLE, reused directory (StableBuildDir) rather
+// than a fresh os.MkdirTemp tree per test process. This is deliberate: the
+// old code minted a random dir per `go test` invocation and never removed
+// it, on the assumption that "$TMPDIR is reaped by the OS" — false on the
+// shared VM this repo is developed on, where os.TempDir() lands on the
+// home filesystem with no reaper (b.r1z; 394 leaked dirs, 8.19 GB). A
+// single reused location is self-limiting at one directory.
+//
+// os.UserCacheDir() is shared across every worktree and parallel `go test`
+// process (all bots run as user `horde`), so the rebuild must not corrupt a
+// binary another process is currently exec'ing. Two guards: (1) the build
+// runs under EnsureStableArtifact, which holds LOCK_EX for the build then
+// keeps LOCK_SH for the life of THIS process — a concurrent rebuilder's
+// LOCK_EX blocks until every reader exits; and (2) `go build` writes to a
+// temp path and we atomically os.Rename it into place, so a reader either
+// sees the old inode or the new one, never a half-written binary. `go
+// build`'s own up-to-date check makes the common case a no-op.
 func EnsureRecallBinary() (string, error) {
 	surfaceBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "recall-testkit-surface-")
+		dir, err := StableBuildDir("surface-bin")
 		if err != nil {
-			surfaceBinErr = fmt.Errorf("mkdir: %w", err)
+			surfaceBinErr = err
 			return
 		}
 		surfaceBinPath = filepath.Join(dir, "recall")
@@ -273,13 +286,25 @@ func EnsureRecallBinary() (string, error) {
 			surfaceBinErr = fmt.Errorf("locate module root: %w", err)
 			return
 		}
-		cmd := exec.Command("go", "build", "-o", surfaceBinPath, "./cmd/recall")
-		cmd.Dir = root
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			surfaceBinErr = fmt.Errorf("go build ./cmd/recall: %v\n%s", err, out)
-			return
-		}
+		surfaceBinErr = EnsureStableArtifact(dir, func(dir string) error {
+			// Build to a temp path in the same dir, then atomically rename
+			// into surfaceBinPath so a concurrent reader (another test
+			// process exec'ing the shared binary) never observes a partially
+			// written file. `go build`'s up-to-date check keeps this cheap.
+			tmpBin := filepath.Join(dir, ".recall.build-tmp")
+			cmd := exec.Command("go", "build", "-o", tmpBin, "./cmd/recall")
+			cmd.Dir = root
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				_ = os.Remove(tmpBin)
+				return fmt.Errorf("go build ./cmd/recall: %v\n%s", err, out)
+			}
+			if err := os.Rename(tmpBin, surfaceBinPath); err != nil {
+				_ = os.Remove(tmpBin)
+				return fmt.Errorf("rename recall binary into place: %w", err)
+			}
+			return nil
+		})
 	})
 	if surfaceBinErr != nil {
 		return "", surfaceBinErr
