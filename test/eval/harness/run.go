@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
 
@@ -43,14 +44,31 @@ type QueryResult struct {
 
 // Report is the JSON written to results/last-run.json.
 type Report struct {
-	RanAt          time.Time      `json:"ran_at"`
-	PlannerBackend string         `json:"planner_backend"`
-	Transport      string         `json:"transport"`
-	StateDir       string         `json:"state_dir"`
-	CorpusMessages int            `json:"corpus_messages"`
-	SkippedDM      int            `json:"skipped_dm"`
-	Results        []QueryResult  `json:"results"`
-	Rollup         map[string]int `json:"rollup"`
+	RanAt          time.Time     `json:"ran_at"`
+	PlannerBackend string        `json:"planner_backend"`
+	Transport      string        `json:"transport"`
+	StateDir       string        `json:"state_dir"`
+	CorpusMessages int           `json:"corpus_messages"`
+	SkippedDM      int           `json:"skipped_dm"`
+	Results        []QueryResult `json:"results"`
+
+	// ForcedMaxTotal records the operator's -force-max-total override
+	// (Runner.ForceMaxTotal) when active, so a sweep artifact states its
+	// own conditions rather than looking like an ordinary planner-driven
+	// run. 0/omitted means no override was in effect. When set, EVERY
+	// QueryResult.Plan.MaxTotal and QueryResult.Argv in this report reflect
+	// this value (the planner's original per-query choice, if any, is not
+	// separately preserved — the whole-run planner-conflict abort in RunAll
+	// guarantees the planner never silently disagreed with it, so nothing
+	// is lost by not recording it).
+	ForcedMaxTotal int `json:"forced_max_total,omitempty"`
+	// GradedHead records the fixed head size the grader consumed when the
+	// override was active (forcedGradeHead). 0/omitted means the grader
+	// consumed the full delivery (no override). See runOne for why grading
+	// a fixed head is required under force.
+	GradedHead int `json:"graded_head,omitempty"`
+
+	Rollup map[string]int `json:"rollup"`
 }
 
 // Runner wires the pieces together. The Planner field of the previous
@@ -68,7 +86,52 @@ type Runner struct {
 	// them; the runner only reads/writes at these locations.
 	InputPath  string
 	OutputPath string
+
+	// ForceMaxTotal, when >= 1, pins the recall --max-total delivery
+	// budget onto EVERY invocation in the run, overriding the eval-planner's
+	// per-query Plan.MaxTotal. 0 means off (matching the Plan.MaxTotal
+	// absent sentinel). It exists so an operator can run the graded depth
+	// sweep the b.wxp evidence gate requires (PRD t1.wxp.7o), which the
+	// planner-chosen budget makes impossible.
+	//
+	// Semantics are DELIBERATELY mechanical: this forces the delivery budget
+	// (--max-total), NOT a "depth". Pre-b.wxp, budget and depth are the same
+	// knob (retrieval depth == maxTotal+1 — see internal/core/pagination_engine.go
+	// "retrievalLimit := maxTotal + 1"), so forcing the budget is currently the
+	// ONLY way to reach a given depth. Post-b.wxp, once depth and budget are
+	// separable, a depth override gets its OWN flag (e.g. -force-depth); this
+	// field's meaning ("every invocation runs with exactly this --max-total")
+	// stays stable across that change and is never re-interpreted as depth.
+	//
+	// Validation (value >= 1 when provided; negatives rejected; 0 == off)
+	// lives at the flag boundary in cmd/eval/main.go, mirroring the
+	// Plan.MaxTotal sentinel convention.
+	ForceMaxTotal int
 }
+
+// forcedGradeHead is the fixed number of leading result envelopes the grader
+// consumes when Runner.ForceMaxTotal is active. It is pinned to recall's
+// core.DefaultMaxTotal (internal/core/pagination.go: `const DefaultMaxTotal =
+// 100`, the SR-5.4 default delivery budget) so each deep sweep point is graded
+// as the best pre-change emulation of a POST-change run at floor=forced,
+// budget=100: the delivered head over a depth-(forced+1) ranked pool. Deriving
+// it from the exported constant (rather than a literal) makes drift impossible
+// if the product default ever changes.
+//
+// Rationale for truncating: GradeItemSet penalizes extras (symmetric-
+// difference grading, see grade.go), so grading the full delivery at a deep
+// forced budget (e.g. 500) would collapse grades at every deep sweep point
+// regardless of ranking quality — the depth deltas the sweep exists to measure
+// would be swamped by the extras penalty. Grading a fixed core.DefaultMaxTotal-
+// envelope head holds the graded window constant across sweep points so the
+// deltas are attributable to ranking depth, not to how many results were
+// delivered.
+//
+// In practice the recall CLI's `query` command delivers only a single page of
+// min(--k, --max-total) envelopes (default --k is core.DefaultK = 8) and the
+// harness reads exactly that one page, so this head cap rarely binds; it is the
+// correct upper bound for the case where the planner authored a large --k.
+const forcedGradeHead = core.DefaultMaxTotal
 
 // RunAll acquires all plans in one batch seam call, then executes and
 // grades each ID-matched outcome. SR-6 per-question failures grade F
@@ -80,6 +143,53 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 	if err != nil {
 		return nil, err
 	}
+
+	// Apply the -force-max-total override AFTER acquisition, BEFORE any
+	// execution. When active, mutate every OK outcome's Plan.MaxTotal so both
+	// QueryResult.Plan and the rendered Argv reflect what actually ran. First,
+	// though, fail loudly on any planner conflict: if the planner authored a
+	// non-zero Plan.MaxTotal that DIFFERS from the forced value, abort the
+	// WHOLE run (SR-7 style: error, no report) naming every conflicting query
+	// ID and both values. A silent override would make a sweep artifact look
+	// valid while the planner was fighting the forced value, and a per-query F
+	// would pollute rollups differently at each sweep point, making the depth
+	// deltas uninterpretable. A planner value EQUAL to the forced value is not
+	// a conflict; a planner omission (0) lets the force apply cleanly.
+	if r.ForceMaxTotal >= 1 {
+		var conflicts []string
+		for _, o := range outcomes {
+			if !o.OK {
+				continue
+			}
+			// A cursor-bearing plan is its OWN conflict, distinct from a
+			// value mismatch. If we let the force apply, exec.go renders
+			// --max-total onto an argv that already carries --cursor, and
+			// cmd/recall/query.go rejects that combination (--max-total is
+			// on cursorConflictFlags there — cmd/recall/query.go:48), so the
+			// query grades F. That per-query F is exactly the rollup
+			// pollution the whole-run abort exists to prevent, so treat a
+			// non-empty Plan.Cursor as an abort-worthy conflict up front.
+			if o.Plan.Cursor != "" {
+				conflicts = append(conflicts,
+					fmt.Sprintf("%s (cursor set; --cursor is exclusive with --max-total, forced=%d)", o.QueryID, r.ForceMaxTotal))
+				continue
+			}
+			if o.Plan.MaxTotal != 0 && o.Plan.MaxTotal != r.ForceMaxTotal {
+				conflicts = append(conflicts,
+					fmt.Sprintf("%s (planner=%d, forced=%d)", o.QueryID, o.Plan.MaxTotal, r.ForceMaxTotal))
+			}
+		}
+		if len(conflicts) > 0 {
+			return nil, fmt.Errorf("harness: -force-max-total=%d conflicts with planner-chosen plans on %d quer%s: %s",
+				r.ForceMaxTotal, len(conflicts), plural(len(conflicts)), strings.Join(conflicts, "; "))
+		}
+		for i := range outcomes {
+			if outcomes[i].OK {
+				outcomes[i].Plan.MaxTotal = r.ForceMaxTotal
+			}
+		}
+	}
+
 	rep := &Report{
 		RanAt:          time.Now().UTC(),
 		PlannerBackend: r.Batch.PlannerName(),
@@ -87,6 +197,11 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 		StateDir:       r.State.StateDir,
 		CorpusMessages: r.State.Ingested,
 		SkippedDM:      r.State.SkippedDM,
+	}
+	// Record the run's own conditions so a sweep artifact is self-describing.
+	if r.ForceMaxTotal >= 1 {
+		rep.ForcedMaxTotal = r.ForceMaxTotal
+		rep.GradedHead = forcedGradeHead
 	}
 	// Index outcomes by ID. Acquire guarantees one entry per input
 	// query in queries order, but ID lookup keeps the runner
@@ -138,19 +253,44 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 		res.Reasoning = "query execution error"
 		return res
 	}
+	// Envelopes records the FULL delivered count (kept for latency/behavior
+	// visibility at each sweep point), independent of any grading-head
+	// truncation below. ReturnedItemIDs is likewise recovered from the full
+	// delivery so the report shows everything the invocation actually
+	// returned; grading operates on a possibly-truncated head (see below).
 	res.Envelopes = len(envs)
 	res.ReturnedItemIDs = r.itemIDsOf(envs)
 
+	// Under -force-max-total, grade only a fixed forcedGradeHead-envelope head
+	// (both item_set and content_check paths) so each sweep point is graded
+	// over a constant-size window — see the forcedGradeHead doc. The full
+	// delivery is still surfaced via Envelopes/ReturnedItemIDs above; only the
+	// grader's view is truncated. Without the override, grade the full delivery
+	// exactly as before.
+	gradeEnvs := envs
+	if r.ForceMaxTotal >= 1 && len(gradeEnvs) > forcedGradeHead {
+		gradeEnvs = gradeEnvs[:forcedGradeHead]
+	}
+
 	switch q.Expected.Kind {
 	case "item_set":
-		g := GradeItemSet(q.Expected.ItemIDs, res.ReturnedItemIDs, q.Expected.Tolerance)
+		g := GradeItemSet(q.Expected.ItemIDs, r.itemIDsOf(gradeEnvs), q.Expected.Tolerance)
 		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
 	case "content_check":
 		g := GradeContentCheck(q.Expected.MustContain, q.Expected.ShouldContain,
-			r.haystackOf(envs), q.Expected.GradeThresholds)
+			r.haystackOf(gradeEnvs), q.Expected.GradeThresholds)
 		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
 	}
 	return res
+}
+
+// plural returns "y" for n==1 and "ies" otherwise — a tiny helper for the
+// conflict-abort message's "quer{y,ies}" grammar.
+func plural(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
 }
 
 // itemIDsOf recovers corpus ts values from envelope constituents via

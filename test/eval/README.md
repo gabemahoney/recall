@@ -95,6 +95,64 @@ loudly with the fix printed.
    `results/last-run.json` (query, plan, argv, returned ids, grade,
    reasoning).
 
+## Forcing `--max-total` for a depth sweep
+
+    go run ./test/eval/cmd/eval -force-max-total 500
+
+`-force-max-total N` (0 = off, the default) pins the recall `--max-total`
+**delivery budget** onto every invocation in the run, overriding the
+planner's per-query choice. It exists so an operator can run the graded
+depth sweep the b.wxp evidence gate requires (PRD t1.wxp.7o); without it
+the planner, not the operator, picks `--max-total`, so no sweep is
+possible. `N` must be `>= 1` when provided; a negative value is rejected.
+
+The override is deliberately a **budget** force, not a "depth" knob.
+Today retrieval depth `== maxTotal + 1`, so forcing the budget is the only
+way to reach a given depth; once depth and budget are separable (post-b.wxp)
+a depth override gets its own flag, and this one keeps meaning exactly
+"every invocation runs with this `--max-total`".
+
+**Planner conflict aborts the whole run.** Two kinds of plan conflict with an
+active force, and either one stops the run with an error naming every
+offending query id (and writes no report — a silent override would make a
+sweep artifact look valid while the planner was fighting it): (1) a query whose
+planner-authored `--max-total` *differs* from `N` (named as
+`planner=<M>, forced=<N>`), and (2) a query carrying `--cursor`, because recall
+rejects `--cursor` together with `--max-total`, so forcing onto a cursor plan
+would grade that query F rather than override cleanly (named as
+`cursor set; --cursor is exclusive with --max-total, forced=<N>`). The wrapper
+message reports `conflicts with planner-chosen plans on <count> quer(y|ies)`. A
+planner value equal to `N`, or no planner `--max-total` at all (and no
+`--cursor`), is not a conflict.
+
+**Grading uses a fixed 100-envelope head.** When the override is active the
+grader consumes only the first 100 delivered envelopes (pinned to recall's
+`DefaultMaxTotal = 100`) for both `item_set` and `content_check`. Item-set
+grading penalizes extras, so grading a deep delivery (e.g. 500 results)
+would collapse grades at every sweep point regardless of ranking quality;
+a constant head holds the graded window fixed so grade deltas are
+attributable to ranking depth. The full delivered count is still surfaced
+per query (`envelopes`, `returned_item_ids`) — only the grader's view is
+truncated. In practice the `query` command delivers one page of
+`min(--k, --max-total)` envelopes (default `--k` is 8) and the harness
+reads that one page, so forcing `--max-total` mostly changes the ranking
+depth behind that small head; the 100-envelope ceiling binds only when the
+planner authored a large `--k`.
+
+The report records the run's own conditions so a sweep artifact is
+self-describing: `forced_max_total` (the value forced, omitted when off)
+and `graded_head` (the head size the grader consumed, omitted when off).
+
+**Running a sweep.** Loop over the depth-emulating budget values and write
+one report per value:
+
+    for n in 101 250 500 5000; do
+      go run ./test/eval/cmd/eval -force-max-total "$n" \
+        -out "test/eval/results/sweep-$n.json"
+    done
+
+Compare the `rollup` across the resulting reports.
+
 ## The batch planner
 
 The eval-planner skill (`.claude/skills/eval-planner/SKILL.md`) is the

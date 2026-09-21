@@ -406,6 +406,12 @@ full-corpus}` and compare grade rollups and the SR-10.4 trio pin — the
 harness already exists, and `test/eval/cmd/loadstate` (added with this
 research) makes ad-hoc depth probes one command.
 
+> Update (2026-09-21, b.vo2): the batch harness gained a
+> `-force-max-total N` override that pins `--max-total` onto every
+> invocation, so the *graded* sweep (grade rollups per depth value) is now
+> runnable — previously the planner, not the operator, chose `--max-total`,
+> so only ad-hoc CLI probes were possible. See `test/eval/README.md`.
+
 ### Option C — relative score cutoff (autocut/largest-gap), per leg
 
 Draw the line by score structure instead of count: cut each leg's list at the

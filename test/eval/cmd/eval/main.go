@@ -9,6 +9,20 @@
 //
 //	go run ./test/eval/cmd/eval [-root test/eval]
 //	                            [-state-dir DIR] [-query id] [-out FILE]
+//	                            [-force-max-total N]
+//
+// -force-max-total N pins the recall --max-total delivery budget onto EVERY
+// invocation in the run, overriding the eval-planner's per-query choice. It
+// exists so an operator can run the graded depth sweep the b.wxp evidence gate
+// requires (PRD t1.wxp.7o); without it the planner, not the operator, sets
+// --max-total, so no depth sweep is possible. The override forces the delivery
+// budget MECHANICALLY — it is NOT a "depth" knob (pre-b.wxp, retrieval depth ==
+// maxTotal+1, so forcing the budget is currently the only way to reach a depth;
+// post-b.wxp a depth override would get its own flag). If the planner also set
+// a DIFFERENT --max-total on any query, the whole run aborts with an error
+// naming the conflicts (no silent override). When active, the grader consumes
+// only a fixed 100-envelope head (see harness.forcedGradeHead) and the report
+// records forced_max_total / graded_head so the artifact is self-describing.
 //
 // Planning (documented in test/eval/README.md): a single `claude -p`
 // invocation per run drives the repo-local eval-planner skill for the
@@ -77,7 +91,17 @@ func run() error {
 	stateDir := flag.String("state-dir", "", "recall state directory (default: a fresh temp dir, removed on exit)")
 	only := flag.String("query", "", "run only the query with this id")
 	out := flag.String("out", "", "report path (default <root>/results/last-run.json)")
+	// -force-max-total pins recall --max-total onto every invocation (0 = off,
+	// matching the Plan.MaxTotal absent sentinel). Validated below: value >= 1
+	// when provided; 0 is off; negatives are rejected — mirroring Plan.MaxTotal,
+	// where an explicit 0 is unrepresentable and negatives are illegal. See the
+	// package doc comment and harness.Runner.ForceMaxTotal for semantics.
+	forceMaxTotal := flag.Int("force-max-total", 0, "pin recall --max-total onto every invocation for a depth sweep (>=1; 0 = off; overrides the planner's per-query choice, aborts on planner conflict)")
 	flag.Parse()
+
+	if *forceMaxTotal < 0 {
+		return fmt.Errorf("-force-max-total: must be >= 1 (got %d); use 0 or omit to disable", *forceMaxTotal)
+	}
 
 	ctx := context.Background()
 
@@ -222,12 +246,13 @@ func run() error {
 	fmt.Printf("planner: %s\n", seam.PlannerName())
 
 	runner := &harness.Runner{
-		Manifest:   m,
-		State:      state,
-		Batch:      seam,
-		Exec:       exec,
-		InputPath:  inputPath,
-		OutputPath: outputPath,
+		Manifest:      m,
+		State:         state,
+		Batch:         seam,
+		Exec:          exec,
+		InputPath:     inputPath,
+		OutputPath:    outputPath,
+		ForceMaxTotal: *forceMaxTotal,
 	}
 	fmt.Printf("running %d queries ...\n", len(queries))
 	rep, err := runner.RunAll(ctx, queries, os.Stdout)
