@@ -1,0 +1,371 @@
+package acceptance
+
+// MCP invocation-log row acceptance over the real Streamable HTTP wire
+// (SRD t1.pss.22 SR-8.2; Bee b.d9w Epic t1.d9w.ph subtask t3.d9w.ph.s7.1p).
+// This file proves, against a REAL logging-on `recall serve` subprocess and the
+// actual on-disk SQLite invocation_log, that the five rejected recall_query
+// shapes that reach the recorder each write EXACTLY ONE row of the right class
+// with the verbatim raw arguments and an error_text byte-equal to the wire
+// tool-error text the client saw — while the two failing core paths that do NOT
+// reach the recorder write ZERO invocation_log rows (and the refusal path still
+// writes its query_log row).
+//
+// # What each half pins, and why the seams are what they are
+//
+//   - Recorded rejections (the user-facing AC and its siblings). Rows are read
+//     back through testkit.ReadInvocationLogStateDir and asserted with the core
+//     constants (core.RejectionMCPSchema / core.RejectionMCPHandler,
+//     core.SurfaceMCP) — no hand-written SQL, no enum-label literals. Each case
+//     runs against its OWN fresh state dir (one startMCPServeEnv per case), so
+//     the "exactly one row" claim reads the whole table and needs no cumulative
+//     bookkeeping across sequential calls: a fresh table with one row is the
+//     tightest possible witness. The two schema shapes an SDK client CAN emit
+//     (an out-of-enum mode value and a wrong-typed field) plus the unknown-
+//     property shape land as mcp_schema; the two conditional-requiredness shapes
+//     the flat schema cannot express (missing intent on a fresh query, cursor
+//     exclusivity) land as mcp_handler. The user-facing AC is the mode="lexcal"
+//     mcp_schema row: its error_text must equal the exact wire tool-error text,
+//     and its raw_input must be the verbatim bytes the client sent.
+//
+//   - Missing-intent uses callRecallQueryRaw so the harness does NOT substitute
+//     testkit.DefaultMCPIntent on the call's behalf (withDefaultMCPIntent would
+//     otherwise fill it in) — the row only appears if the truly-absent intent
+//     reaches the handler.
+//
+//   - error_text == wire tool-error text. A schema/handler rejection returns an
+//     IsError CallToolResult (not a JSON-RPC error object), and the recorder
+//     stamps error_text with the SAME msg string it hands to toolError — so the
+//     row's error_text equals textOf(res) verbatim. These are IsError results,
+//     so callRecallQueryRaw (which fatals only on a TRANSPORT error) returns the
+//     result and textOf reads the wire text.
+//
+//   - Zero-row negatives (the two failing core paths). Both reach the injected
+//     QueryFunc and fail POST-closure, where the MCP no-record set (SR-5.3,
+//     defined by closure RETURN VALUES) leaves them unrecorded:
+//       * an unhealthy embedder drives a FRESH semantic query into the SR-8
+//         refusal gate (a core.QueryRefusalError → toolError, no record). The
+//         refusal STILL writes its query_log row (the fresh-query closure runs
+//         far enough to mint and persist a refusal row), asserted via
+//         testkit.ReadQueryLogStateDir — so this case proves invocation_log
+//         stays empty WHILE query_log gains its refusal row.
+//       * a malformed cursor value reaches the core and fails as a non-refusal
+//         query error (reshapeQueryError → toolError, no record). A continuation
+//         is not a fresh query, so it writes NO query_log row either; the only
+//         claim here is the empty invocation_log.
+//
+//   - Responses unchanged vs a logging-off control. For every rejection shape,
+//     the tool-error ARTIFACT (IsError + concatenated TextContent) must be
+//     identical to the same call against a logging-OFF control serve. The
+//     comparison is scoped to that content per SR-8.3's principle — recording is
+//     a pure side effect — and deliberately excludes session/SSE/HTTP framing
+//     (these rejections are IsError results, not JSON-RPC error objects, so
+//     there is no error-object framing to compare). One shared logging-off
+//     control server answers every shape.
+//
+// # Placement
+//
+// A sibling of mcp_query_test.go (the recall_query behavior suite) and of the
+// invocation_log_{dispatch,predispatch}_test.go row suites: those pin the
+// dispatch (unknown-tool) row and the pre-dispatch zero-row framing faults; this
+// file pins the schema/handler ROWS and the post-closure ZERO-row core paths —
+// the remaining SR-8.2 shapes. It reuses the package-shared MCP seams
+// (startMCPServeEnv, callRecallQueryRaw, callToolRaw, textOf) and the testkit
+// state-dir readers; it hand-rolls no serve launch, no HTTP client, and no SQL.
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// invocationLoggingOnEnv is the single KEY=VALUE the recorder-bearing hooks ride:
+// RECALL_QUERY_LOG=on installs both the query-log capture and (gated on the same
+// SR-7 switch) the invocation-log recorder, so a rejection that reaches a hook
+// site writes its row. Named once here so every logging-on launch in this file
+// shares one spelling.
+func invocationLoggingOnEnv() []string {
+	return []string{config.QueryLogEnvVar + "=" + config.QueryLogOn}
+}
+
+// invocationLoggingOffEnv is the logging-off control posture: with a nil
+// recorder no hook site records, so the control server answers the SAME
+// client-visible tool error while writing nothing. Used only for the
+// response-identity comparison.
+func invocationLoggingOffEnv() []string {
+	return []string{config.QueryLogEnvVar + "=" + config.QueryLogOff}
+}
+
+// recordedRejectionCase is one recall_query rejection that reaches a recorder
+// hook and therefore writes exactly one invocation_log row. wantClass is the
+// core rejection-class constant the row must carry; the surface is always
+// core.SurfaceMCP. rawViaCallRaw selects the intent-substitution posture:
+// the missing-intent case MUST go through callRecallQueryRaw so the harness does
+// not fill in a default intent, while the others are indifferent (their args
+// already trip a rejection before the intent gate) and use the same raw path for
+// a uniform "verbatim args" byte-equality claim.
+type recordedRejectionCase struct {
+	name      string
+	args      map[string]any
+	wantClass core.RejectionClass
+}
+
+// recordedRejectionCases enumerates the five SR-8.2 recorded shapes. The mode
+// value "lexcal" is the user-facing AC's canonical typo (a near-miss of
+// "lexical") — a value outside the retrieval-mode enum, rejected at the schema
+// boundary as mcp_schema. The wrong-type case sends k as a string, which the
+// schema's integer type rejects before the handler decodes it. None of the
+// argument values name anything in the corpus fixture, so the SR-10.1 no-corpus-
+// literals lint does not apply; the enum/type-tripping tokens are surface
+// contract, not fixture text.
+func recordedRejectionCases() []recordedRejectionCase {
+	return []recordedRejectionCase{
+		{
+			// USER-FACING AC: an out-of-enum mode value ("lexcal") is rejected
+			// at the schema boundary → exactly one mcp_schema row.
+			name:      "mode_lexcal_schema",
+			args:      map[string]any{"mode": "lexcal", "intent": "find the deploy rollback thread"},
+			wantClass: core.RejectionMCPSchema,
+		},
+		{
+			// Unknown property (a misspelled field) → mcp_schema. The stray key
+			// names nothing in the fixture.
+			name:      "unknown_property_schema",
+			args:      map[string]any{"txet": "deploy rollback", "intent": "find the deploy rollback thread"},
+			wantClass: core.RejectionMCPSchema,
+		},
+		{
+			// Wrong type: k declared integer in the schema, sent as a string →
+			// mcp_schema (type violation caught before the handler decodes k).
+			name:      "wrong_type_schema",
+			args:      map[string]any{"mode": "browse", "k": "not-an-int", "intent": "browse the triage ring"},
+			wantClass: core.RejectionMCPSchema,
+		},
+		{
+			// Missing intent on a FRESH (cursorless) query → mcp_handler. The
+			// flat schema cannot express this conditional requiredness, so the
+			// handler enforces it before QueryFunc. callRecallQueryRaw keeps the
+			// harness from substituting a default intent.
+			name:      "missing_intent_handler",
+			args:      map[string]any{"mode": "browse", "source": testkit.SourceSlackfake, "scope": testkit.ChannelSecTriageRing},
+			wantClass: core.RejectionMCPHandler,
+		},
+		{
+			// Cursor supplied alongside a fresh-query parameter (intent) → the
+			// mcp_handler cursor-exclusivity rejection.
+			name:      "cursor_conflict_handler",
+			args:      map[string]any{"cursor": "not-a-real-cursor", "intent": "why is this here"},
+			wantClass: core.RejectionMCPHandler,
+		},
+	}
+}
+
+// expectedRawInput is the JSON the recorder stamps as raw_input for a call: the
+// verbatim bytes the SDK marshalled from the arguments map. encoding/json sorts
+// map keys deterministically, so json.Marshal of the SAME map reproduces the
+// exact recorded bytes — building the expectation from the case's own map (not a
+// hand-typed literal) keeps the byte-equality assertion honest if a case's args
+// ever change. Mirrors dispatchExpectedRawInput in invocation_log_dispatch_test.go.
+func expectedRawInput(t *testing.T, args map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal case args: %v", err)
+	}
+	return string(b)
+}
+
+// TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow is the SR-8.2 recorded-
+// shape witness (user-facing AC included). Each rejection runs against its OWN
+// fresh logging-on serve subprocess, so the invocation_log holds exactly the one
+// row that call produced. Every row is checked (via the testkit reader and core
+// constants — no SQL) for: surface mcp, the expected class, verbatim raw_input,
+// and error_text byte-equal to the exact wire tool-error text the client saw.
+func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range recordedRejectionCases() {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			mt := startMCPServeEnv(t, invocationLoggingOnEnv())
+
+			// callRecallQueryRaw sends the args verbatim (no default-intent
+			// substitution) and returns the IsError result; a schema/handler
+			// rejection is an IsError result, not a transport error, so this
+			// does not fatal. textOf(res) is the exact wire tool-error text.
+			res := callRecallQueryRaw(t, mt, tc.args)
+			if !res.IsError {
+				t.Fatalf("%s: recall_query returned IsError=false; want a rejection (payload=%s)",
+					tc.name, textOf(res))
+			}
+			wireText := textOf(res)
+			if wireText == "" {
+				t.Fatalf("%s: rejection carried empty TextContent; want the wire tool-error text", tc.name)
+			}
+
+			rows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
+			if err != nil {
+				t.Fatalf("%s: ReadInvocationLogStateDir: %v", tc.name, err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("%s: invocation_log has %d row(s), want exactly 1 for one rejection", tc.name, len(rows))
+			}
+			row := rows[0]
+
+			if row.Surface != core.SurfaceMCP {
+				t.Errorf("%s: row surface = %q, want %q", tc.name, row.Surface, core.SurfaceMCP)
+			}
+			if row.RejectionClass != tc.wantClass {
+				t.Errorf("%s: row rejection_class = %q, want %q", tc.name, row.RejectionClass, tc.wantClass)
+			}
+			// The tool name is the recall_query surface constant for every case.
+			if !row.ToolName.Valid || row.ToolName.String != toolQuery {
+				t.Errorf("%s: row tool_name = %#v, want valid %q", tc.name, row.ToolName, toolQuery)
+			}
+			if want := expectedRawInput(t, tc.args); row.RawInput != want {
+				t.Errorf("%s: row raw_input not verbatim-equal to the client's arguments\n--- got  ---\n%s\n--- want ---\n%s",
+					tc.name, row.RawInput, want)
+			}
+			// User-AC linchpin (asserted for every case): error_text equals the
+			// exact wire tool-error text — the recorder stamps the SAME msg it
+			// hands to toolError, so there is no second spelling.
+			if row.ErrorText != wireText {
+				t.Errorf("%s: row error_text does not equal the wire tool-error text\n--- error_text ---\n%q\n--- wire text ---\n%q",
+					tc.name, row.ErrorText, wireText)
+			}
+		})
+	}
+}
+
+// TestInvocationLogMCP_FailingCorePathsWriteZeroRows is the SR-8.2 zero-row
+// witness for the two failing core paths that do NOT reach a recorder hook. Both
+// run against a fresh logging-on serve (where a row WOULD be written if the path
+// recorded), and both must leave invocation_log empty. The refusal case
+// additionally asserts its query_log refusal row still appears — proving the
+// query_log capture is untouched while the invocation_log stays empty.
+func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("embedder_down_refusal_writes_query_log_not_invocation_log", func(t *testing.T) {
+		// A down fake TEI makes the query-refusal gate fire on a FRESH semantic
+		// query: the SR-8 gate sits before mode dispatch, so the query refuses
+		// with availability.ReasonEmbedderDown. The refusal is post-closure
+		// (core.QueryRefusalError → toolError, no invocation_log record), but the
+		// fresh-query closure still persists a query_log refusal row.
+		tei := testkit.StartFakeTEIServer(t)
+		tei.SetHealthy(false)
+		llama := testkit.StartFakeLlamaServer(t)
+
+		// Force the TEI tier (clear the serveEnv fake-tier default) and point the
+		// embedder probe at the down fake; keep the chunker probe healthy so the
+		// down signal is unambiguously the embedder. Logging stays ON so the
+		// zero-row claim has teeth.
+		env := append(invocationLoggingOnEnv(),
+			config.EmbedderEnvVar+"=",
+			config.TEIEndpointEnvVar+"="+tei.URL,
+			config.LLMEndpointEnvVar+"="+llama.URL,
+		)
+		mt := startMCPServeEnv(t, env)
+
+		res := callRecallQueryRaw(t, mt, map[string]any{
+			"mode":   "semantic",
+			"text":   "any question",
+			"intent": "any question",
+		})
+		if !res.IsError {
+			t.Fatalf("semantic query with embedder down: IsError=false; want the SR-8 refusal (payload=%s)", textOf(res))
+		}
+		// Sanity: the refusal names the embedder reason — this is the refusal
+		// gate, not some other rejection shape.
+		if body := textOf(res); !strings.Contains(body, availability.ReasonEmbedderDown) {
+			t.Errorf("refusal text = %q; want it to name reason %q", body, availability.ReasonEmbedderDown)
+		}
+
+		// invocation_log: ZERO rows — the refusal is a post-closure core path,
+		// not a recorded pre-core rejection.
+		invRows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
+		if err != nil {
+			t.Fatalf("ReadInvocationLogStateDir: %v", err)
+		}
+		if len(invRows) != 0 {
+			t.Errorf("invocation_log has %d row(s), want 0; a core-path refusal must not be recorded there", len(invRows))
+		}
+
+		// query_log: the refusal row STILL appears (the fresh-query closure ran
+		// far enough to mint and persist it). Exactly one refused row is the
+		// witness that the query_log capture is untouched by the invocation-log
+		// feature.
+		qRows, err := testkit.ReadQueryLogStateDir(ctx, mt.StateDir)
+		if err != nil {
+			t.Fatalf("ReadQueryLogStateDir: %v", err)
+		}
+		refused := 0
+		for _, r := range qRows {
+			if r.Refused {
+				refused++
+			}
+		}
+		if refused != 1 {
+			t.Errorf("query_log has %d refused row(s), want exactly 1; the refusal must still be captured", refused)
+		}
+	})
+
+	t.Run("malformed_cursor_execution_error_writes_no_rows", func(t *testing.T) {
+		// A malformed cursor value passes handler validation (cursor-only, no
+		// fresh-query offenders) and fails INSIDE the core as a non-refusal query
+		// error (reshapeQueryError → toolError, no record). A continuation is not
+		// a fresh query, so it writes no query_log row either.
+		mt := startMCPServeEnv(t, invocationLoggingOnEnv())
+
+		res := callRecallQueryRaw(t, mt, map[string]any{"cursor": "not-a-real-cursor"})
+		if !res.IsError {
+			t.Fatalf("malformed cursor: IsError=false; want a core execution error (payload=%s)", textOf(res))
+		}
+
+		invRows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
+		if err != nil {
+			t.Fatalf("ReadInvocationLogStateDir: %v", err)
+		}
+		if len(invRows) != 0 {
+			t.Errorf("invocation_log has %d row(s), want 0; a post-closure execution error is not a recorded rejection", len(invRows))
+		}
+	})
+}
+
+// TestInvocationLogMCP_ResponsesUnchangedVsLoggingOff pins that turning logging
+// ON is a pure side effect on the client-visible response: for every recorded
+// rejection shape, the tool-error ARTIFACT (IsError + concatenated TextContent)
+// is byte-identical to the same call against a logging-OFF control serve. The
+// comparison is scoped to the tool-error content (SR-8.3 principle) and excludes
+// session/SSE/HTTP framing — these are IsError results, not JSON-RPC error
+// objects, so there is no error-object framing in play. One shared control
+// server answers every shape; each logging-on shape gets its own fresh server so
+// this test composes cleanly with the row-count assertions above.
+func TestInvocationLogMCP_ResponsesUnchangedVsLoggingOff(t *testing.T) {
+	offMT := startMCPServeEnv(t, invocationLoggingOffEnv())
+
+	for _, tc := range recordedRejectionCases() {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			onMT := startMCPServeEnv(t, invocationLoggingOnEnv())
+
+			onRes := callRecallQueryRaw(t, onMT, tc.args)
+			offRes := callRecallQueryRaw(t, offMT, tc.args)
+
+			if onRes.IsError != offRes.IsError {
+				t.Fatalf("%s: IsError diverges logging on (%v) vs off (%v)", tc.name, onRes.IsError, offRes.IsError)
+			}
+			if !onRes.IsError {
+				t.Fatalf("%s: expected an IsError rejection on both servers; got success", tc.name)
+			}
+			if onText, offText := textOf(onRes), textOf(offRes); onText != offText {
+				t.Errorf("%s: tool-error TextContent diverges logging on vs off (recording must be a pure side effect)\n--- on ---\n%q\n--- off ---\n%q",
+					tc.name, onText, offText)
+			}
+		})
+	}
+}

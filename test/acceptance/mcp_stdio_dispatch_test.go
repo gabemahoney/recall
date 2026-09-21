@@ -34,12 +34,17 @@ package acceptance
 // deterministic: a shared resident would accumulate rows across the
 // identity subtest's HTTP + bridge calls and defeat the count.
 //
+// Case 3 (TestMCPStdioDispatch_SchemaViolationRowInResidentLog) closes the
+// mcp_schema-row half of the SR-4.4 / SR-8.3 proof that Epic t1.d9w.72
+// deferred to this epic (t1.d9w.ph): the resident's schema validator now
+// stamps an mcp_schema row (internal/mcp/server.go), and the bridge does NO
+// local schema validation (SR-4.4), so a schema-violating registered-tool
+// call driven through the bridge reaches the resident and records upstream
+// (SR-8.3). That case asserts BOTH the resident's single mcp_schema row AND
+// cross-transport RESPONSE non-suppression (the upstream tool-error still
+// reaches the stdio client, in parity with HTTP).
+//
 // Deliberately NOT asserted here:
-//   - the mcp_schema ROW for a registered-tool schema violation. Case 3
-//     below drives a schema-violating registered-tool call through the
-//     bridge and asserts only RESPONSE non-suppression (the upstream
-//     tool-error still reaches the stdio client, in parity with HTTP). The
-//     mcp_schema row assertion is explicitly deferred to epic t1.d9w.ph.
 //   - transport frames, _meta propagation, retry counts, or JSON-RPC
 //     session-ID / error-framing envelope fields.
 
@@ -199,21 +204,37 @@ func TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn(t *testing.T) {
 	assertSingleDispatchRow(ctx, t, "stdio bridge leg", bridgeStateDir)
 }
 
-// TestMCPStdioDispatch_SchemaViolationResponseNotSuppressed drives a
-// REGISTERED tool (recall_query) with a schema-violating argument through
-// the stdio BRIDGE and asserts the upstream tool-error still reaches the
-// stdio client — a tool-error CallToolResult (IsError=true) with the same
-// message the HTTP transport surfaces, i.e. the bridge does NOT suppress or
-// reshape the schema rejection.
+// TestMCPStdioDispatch_SchemaViolationRowInResidentLog drives a REGISTERED
+// tool (recall_query) with a schema-violating argument through the stdio
+// BRIDGE and makes the two assertions that together close the mcp_schema
+// half of the SR-4.4 / SR-8.3 dispatch-capture proof deferred to this epic
+// (t1.d9w.ph) by t2.d9w.72.ys / t3.d9w.72.ys.ar:
 //
-// This asserts RESPONSE non-suppression ONLY. The mcp_schema ROW assertion
-// for a schema-violating registered-tool call is DEFERRED to epic
-// t1.d9w.ph and is deliberately not made here. A schema violation surfaces
-// as a tool-error RESULT (IsError=true), not a transport-level JSON-RPC
-// error, so this uses the fatal-on-transport-error callTool and compares
-// the decoded error text across transports (parity with the HTTP path).
-func TestMCPStdioDispatch_SchemaViolationResponseNotSuppressed(t *testing.T) {
-	httpSession, bridgeSession, _ := startLoggingOnBridgeLeg(t)
+//  1. RESPONSE non-suppression (parity): the upstream tool-error still
+//     reaches the stdio client — a tool-error CallToolResult (IsError=true)
+//     with the SAME message the HTTP transport surfaces — so the bridge does
+//     not suppress or reshape the schema rejection.
+//  2. RESIDENT ROW: the resident behind the BRIDGE leg records EXACTLY ONE
+//     invocation_log row for the forwarded call — class mcp_schema, the
+//     recall_query tool name, the verbatim raw arguments (byte-equal to the
+//     marshaled args), and error_text equal to the tool-error text the stdio
+//     client observed. This is the forwarding-happened proof: the bridge
+//     performs NO local schema validation (SR-4.4), so the violating call
+//     reaches the resident and records upstream (SR-8.3). A bridge-local
+//     rejection would leave the resident's log empty.
+//
+// Per-leg residents keep the row count deterministic: the HTTP leg and the
+// bridge leg each run their OWN logging-on resident with a fresh state dir
+// (mirroring the identity test above), so the bridge resident's log holds
+// exactly the one row this test drives — a shared resident would also carry
+// the HTTP leg's schema row and defeat the "exactly one" count. A schema
+// violation surfaces as a tool-error RESULT (IsError=true), not a
+// transport-level JSON-RPC error, so this uses the fatal-on-transport-error
+// callTool and compares the decoded error text across transports.
+func TestMCPStdioDispatch_SchemaViolationRowInResidentLog(t *testing.T) {
+	httpSession, _, _ := startLoggingOnBridgeLeg(t)
+	_, bridgeSession, bridgeStateDir := startLoggingOnBridgeLeg(t)
+	ctx := context.Background()
 
 	// A mode outside the schema enum is rejected at the MCP schema boundary
 	// (additionalProperties/enum enforcement, b.sa4) and reshaped to the
@@ -229,6 +250,54 @@ func TestMCPStdioDispatch_SchemaViolationResponseNotSuppressed(t *testing.T) {
 	// identical concatenated TextContent. This is the non-suppression proof
 	// — the schema rejection is forwarded to the stdio client verbatim.
 	assertErrorParity(t, "recall_query schema violation (bridge non-suppression)", httpRes, bridgeRes)
+
+	// The exact tool-error text the stdio client observed, extracted the same
+	// way assertErrorParity compares it. The resident stamps error_text with
+	// the SAME msg string it hands the client (internal/mcp/server.go), so
+	// this must byte-equal the row's error_text below.
+	observedErrorText := textOf(bridgeRes)
+
+	// The bridge leg's resident must carry exactly one mcp_schema row for the
+	// forwarded call — no bridge-local suppression.
+	rows, err := testkit.ReadInvocationLogStateDir(ctx, bridgeStateDir)
+	if err != nil {
+		t.Fatalf("ReadInvocationLogStateDir: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("bridge resident invocation_log has %d row(s), want exactly 1 mcp_schema row for the forwarded schema violation", len(rows))
+	}
+
+	row := rows[0]
+	if row.Surface != core.SurfaceMCP {
+		t.Errorf("row surface = %q, want %q", row.Surface, core.SurfaceMCP)
+	}
+	if row.RejectionClass != core.RejectionMCPSchema {
+		t.Errorf("row rejection_class = %q, want %q (registered-tool schema rejection)", row.RejectionClass, core.RejectionMCPSchema)
+	}
+	if !row.ToolName.Valid || row.ToolName.String != toolQuery {
+		t.Errorf("row tool_name = %+v, want the registered tool %q", row.ToolName, toolQuery)
+	}
+	// Verbatim raw arguments round-trip byte-for-byte: the row's raw_input is
+	// the MCP call's argument object serialised by the SDK with encoding/json
+	// (deterministic key sort) and recorded untouched by the schema
+	// validator, so json.Marshal of the same args map reproduces the exact
+	// recorded bytes. Mirrors the byte-equality assertion in the unknown-tool
+	// case above.
+	wantRawInput, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal args for expected raw_input: %v", err)
+	}
+	if row.RawInput != string(wantRawInput) {
+		t.Errorf("row raw_input not verbatim-equal to the client's arguments\n--- got  ---\n%s\n--- want ---\n%s",
+			row.RawInput, wantRawInput)
+	}
+	// error_text is the resident's single spelling of the rejection: the SAME
+	// string the stdio client observed as the tool-error text. No second
+	// spelling, no re-extraction — byte-equal to what the client saw.
+	if row.ErrorText != observedErrorText {
+		t.Errorf("row error_text not equal to the tool-error text the stdio client observed\n--- got  ---\n%q\n--- want ---\n%q",
+			row.ErrorText, observedErrorText)
+	}
 }
 
 // assertSingleDispatchRow reads the resident's invocation_log at stateDir
