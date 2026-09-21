@@ -151,12 +151,12 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			pinExactText: true,
 		},
 		{
-			// k above core.MaxK (50): the schema has no maximum, so the ceiling
+			// k above core.MaxK (1000): the schema has no maximum, so the ceiling
 			// is a handler check.
 			name:         "query/k-over-max",
 			tool:         queryToolName,
-			raw:          json.RawMessage(`{"intent":"q","k":51}`),
-			wantMsg:      "recall_query: k must be <= 50 (got 51)",
+			raw:          json.RawMessage(`{"intent":"q","k":1001}`),
+			wantMsg:      "recall_query: k must be <= 1000 (got 1001)",
 			pinExactText: true,
 		},
 		{
