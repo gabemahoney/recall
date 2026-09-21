@@ -242,7 +242,7 @@ b.rgh: the biggest search engine in the industry made the same trade.
   scores in a narrow band (OpenAI ada-002's famous ~0.68 floor for unrelated
   text, <https://community.openai.com/t/why-cosine-similarity-between-embedding-vectors-is-always-above-68/661144>),
   so a threshold that separates signal from noise for one model/query is
-  wrong for the next. Recall has an explicit model-upgrade path (SR-6), so
+  wrong for the next. Recall has an explicit model-upgrade path (SR-4.2), so
   any absolute threshold would silently invalidate on every model swap.
 - **BM25 scores are not comparable across queries** (IDF- and length-
   dependent, unbounded) — even *the same query* can score differently in
@@ -268,7 +268,7 @@ b.rgh: the biggest search engine in the industry made the same trade.
 **Verdict for recall: an absolute score threshold is the one option the
 evidence rules out.** Our two score sources (negated L2 distance from vec0,
 negated BM25 from FTS5) are exactly the uncalibrated, mutually-incomparable
-kinds the literature warns about, and SR-6 model upgrades would reset any
+kinds the literature warns about, and SR-4.2 model upgrades would reset any
 tuned constant.
 
 ### Relative cutoffs and dynamic k: promising, but needs score structure
@@ -428,7 +428,7 @@ from.
 ### Option D — absolute score thresholds
 
 Ruled out by the evidence in §3: uncalibrated cosine/L2, per-query BM25
-scales, and SR-6 model upgrades resetting any tuned constant. Every vendor
+scales, and SR-4.2 model upgrades resetting any tuned constant. Every vendor
 that ships one caveats it into near-uselessness for our setup. Listed only
 for completeness.
 
