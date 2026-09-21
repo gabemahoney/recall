@@ -38,6 +38,46 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
+// SR-3.2 classification determination (durable anchor; empirically pinned on
+// cobra v1.10.2 by cmd/recall/parse_shape_probe_test.go — read that file's
+// docstring and table first, it is the source of truth). The discriminator
+// classifying a parse/validation outcome applies these rules IN ORDER:
+//
+//  1. err == nil                          => no row emitted.
+//  2. flag-error hook (SetFlagErrorFunc) stamped => cli_parse.
+//  3. err != nil AND root PersistentPreRun marker UNSET => cli_parse
+//     (cobra never reached execution).
+//  4. err != nil AND marker SET => classify ONLY by typed-error stamp:
+//     cli_validation when stamped; unstamped => no row.
+//
+// Which discriminator half observes each real shape this CLI can produce:
+//   - Flag-error hook: pflag ParseFlags failures — unknown flag, missing flag
+//     value, invalid int value (--k IntVar), invalid float value
+//     (--half-life-days Float64Var).
+//   - Unset-marker rule (marker stays unset because these fire BEFORE the root
+//     PersistentPreRun loop on v1.10.2): unknown command (rejected in
+//     Find/legacyArgs before Command.execute) AND every Args-validator
+//     rejection — cobra.NoArgs (status, serve, mcp-stdio), ExactArgs(1) on the
+//     `ingest slack forget <channel-id>` LEAF (too-few and too-many), and
+//     cobra.MaximumNArgs(1) (query, annotate). ValidateArgs runs after
+//     ParseFlags (flag hook never sees it) but before the PersistentPreRun
+//     loop (marker stays unset) — the ordering is asserted by
+//     TestParseShapeProbe_ArgsRejectionBeforePersistentPreRun as a canary.
+//
+// No-error paths that return a nil error and so CANNOT misfire the marker rule
+// (rule 1 short-circuits before the marker is consulted): bare recall, --help,
+// help, help <badtopic> (help's Run prints "Unknown help topic" but returns
+// nil), completion, completion <badshell> (resolves to the non-runnable
+// completion parent, prints usage, returns nil), __complete, and bare
+// non-runnable grouping commands (e.g. `ingest`).
+//
+// Hazard pin: the marker mechanism is guarded by the SRD option (a) approach —
+// a root PersistentPreRun guard (see persistentprerun_guard_test.go) — chosen
+// over EnableTraverseRunHooks, which is process-global and would leak across
+// invocations.
+//
+// Task t2.d9w.4i.eg carries this determination to the mechanism site.
+//
 // isUsageError reports whether err came from cobra's subcommand resolver
 // (unknown command). Flag-parsing errors already emit their own usage
 // block via pflag, so we only augment the cases where cobra stays silent.
