@@ -79,6 +79,28 @@ type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.Anno
 // assembler owns provider construction; the tool renders.
 type StatusFunc func(ctx context.Context) availability.Status
 
+// RejectionRecorderFunc is the pre-core rejection-capture closure the
+// resident-process assembler binds at construction (SR-5.1). Same seam
+// discipline as QueryFunc: a named function type kept free of
+// internal/store — the store handle and capability are captured inside
+// the serve-built closure, not passed through this package.
+//
+// The class parameter is core.RejectionClass so a single member serves
+// every hook site: the dispatch middleware stamps RejectionMCPDispatch,
+// and the later schema/handler hooks (epic t1.d9w.ph) reuse this same
+// member with RejectionMCPSchema / RejectionMCPHandler — no further Deps
+// change. attempted is the tool name the caller named; rawArgs is the
+// verbatim argument bytes (json.RawMessage so both the middleware and
+// schemaValidator.validate can pass the untouched payload); errText is
+// the tool-error message shown to the caller.
+//
+// The signature carries NO timestamp and NO store handle by design: the
+// serve-built closure stamps the time and the surface (surface=mcp) and
+// captures the store/capability, and it SWALLOWS any write failure
+// (SR-1.3) so internal/mcp never observes a logging error — recording is
+// best-effort and off the request's critical path.
+type RejectionRecorderFunc func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string)
+
 // Deps is the dependency-injection bundle the assembler hands to
 // [New]. Every closure must be non-nil; New validates that so a
 // mis-wired call surfaces at construction rather than mid-request.
@@ -92,6 +114,15 @@ type Deps struct {
 	// Status invokes core.Status against the assembled availability
 	// provider. Must not be nil.
 	Status StatusFunc
+	// RecordRejection captures a pre-core rejection for the invocation
+	// log (SR-5.1). Unlike the three closures above, nil is PERMITTED and
+	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
+	// RecordRejection, the dispatch middleware is never registered, and
+	// every hook site skips recording. A Deps with a nil RecordRejection
+	// therefore yields a server that is bit-for-bit the pre-feature
+	// server — logging is off, not merely quiet. Non-nil installs the
+	// middleware and arms the hook sites.
+	RecordRejection RejectionRecorderFunc
 }
 
 // implName + implVersion identify the MCP server in the tool
@@ -105,18 +136,55 @@ const (
 
 // queryToolName and annotateToolName are the wire names agents call.
 // Snake_case matches the SDK's docs conventions and the SRD's
-// tool-manifest examples.
+// tool-manifest examples. These are the spellings; toolNames (below) is
+// the canonical set — a tool name has no standing in this package until
+// it is a member of that collection.
 const (
 	queryToolName    = "recall_query"
 	annotateToolName = "recall_annotate"
 	statusToolName   = "recall_status"
 )
 
+// toolNames is the SINGLE canonical collection of registered MCP tool
+// names for this package (SR-4.1) — the SOLE source for BOTH the
+// registration path (newSDKServer iterates it, so a tool cannot be
+// registered without being listed here) and the membership check
+// (isRegisteredTool, consulted by the dispatch middleware). There is no
+// second spelling of the tool-name set anywhere in internal/mcp: drift
+// is impossible by construction, not by convention. The order fixes the
+// AddTool sequence and thus the tool-manifest ordering.
+var toolNames = []string{
+	queryToolName,
+	annotateToolName,
+	statusToolName,
+}
+
+// isRegisteredTool reports whether name is a member of the canonical
+// tool collection — the in-package membership predicate the dispatch
+// middleware (next subtask) consults as data to tell a known tool from a
+// hallucinated one. It reads toolNames, the same collection the
+// registration path iterates, so the answer can never disagree with what
+// was actually registered.
+func isRegisteredTool(name string) bool {
+	for _, n := range toolNames {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
 // newSDKServer builds an *sdk.Server with the two recall tools
 // registered against deps. The caller owns the returned handle.
 // This function panics only if deps is invalid — that is a
 // programmer error (wiring bug) surfaced at construction, not a
 // runtime condition an operator can hit.
+// A nil deps.RecordRejection is deliberately NOT guarded here: unlike
+// the three closures above it is optional, and nil means NOT INSTALLED
+// (see the field doc). When it is nil the dispatch middleware is never
+// registered and the hook sites skip recording, so the returned server
+// is bit-for-bit the pre-feature server — the logging-off path is the
+// original path, not a special case layered on top.
 func newSDKServer(deps Deps) *sdk.Server {
 	if deps.Query == nil {
 		panic("mcp.newSDKServer: Deps.Query is nil")
@@ -153,38 +221,100 @@ func newSDKServer(deps Deps) *sdk.Server {
 		Version: implVersion,
 	}, nil)
 
-	s.AddTool(&sdk.Tool{
-		Name:        queryToolName,
-		Description: queryToolDescription,
-		InputSchema: json.RawMessage(queryInputSchema),
-	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-		if res := queryValidator.validate(req.Params.Arguments); res != nil {
-			return res, nil
-		}
-		return handleQuery(ctx, req, deps.Query)
-	})
+	// Each registrable tool's SDK descriptor + handler, keyed by wire
+	// name. This map holds the per-tool wiring; the canonical toolNames
+	// collection (below) drives WHICH of them are registered and in what
+	// order — so a tool cannot be registered without being a member of
+	// the collection, and adding a name to the collection without an
+	// entry here fails loudly at construction rather than silently
+	// skipping a tool.
+	registrations := map[string]struct {
+		tool    *sdk.Tool
+		handler sdk.ToolHandler
+	}{
+		queryToolName: {
+			tool: &sdk.Tool{
+				Name:        queryToolName,
+				Description: queryToolDescription,
+				InputSchema: json.RawMessage(queryInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := queryValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handleQuery(ctx, req, deps.Query)
+			},
+		},
+		annotateToolName: {
+			tool: &sdk.Tool{
+				Name:        annotateToolName,
+				Description: annotateToolDescription,
+				InputSchema: json.RawMessage(annotateInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := annotateValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handleAnnotate(ctx, req, deps.Annotate)
+			},
+		},
+		statusToolName: {
+			tool: &sdk.Tool{
+				Name:        statusToolName,
+				Description: statusToolDescription,
+				InputSchema: json.RawMessage(statusInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := statusValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handleStatus(ctx, req, deps.Status)
+			},
+		},
+	}
 
-	s.AddTool(&sdk.Tool{
-		Name:        annotateToolName,
-		Description: annotateToolDescription,
-		InputSchema: json.RawMessage(annotateInputSchema),
-	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-		if res := annotateValidator.validate(req.Params.Arguments); res != nil {
-			return res, nil
+	// Register by iterating the canonical collection: membership in
+	// toolNames is the necessary and sufficient condition for a tool to
+	// be registered. A name listed in toolNames with no registrations
+	// entry is a programmer error in this package's own constants, so we
+	// panic — same spirit as the schema/nil-deps panics above.
+	//
+	// SR-4.3 invariant (1): every handler above returns its validation and
+	// execution failures as an IsError CallToolResult with a NIL Go error
+	// (see handleQuery/handleAnnotate/handleStatus and schemaValidator.
+	// validate — they call toolError(...) and return (res, nil), never a
+	// non-nil error). Consequently no recall-made failure for a REGISTERED
+	// tool ever surfaces to the dispatch middleware as a Go error; the only
+	// Go errors it can observe for a registered name come from the SDK's own
+	// machinery, which is exactly why discrimination is positive on the
+	// attempted name and never inferred from the presence of a Go error.
+	//
+	// SR-4.3 invariant (2): nothing in internal/mcp emits an InputRequest
+	// (elicitation / sampling round-trip). If a handler ever did, the SDK's
+	// multi-round-trip middleware — which recall's dispatch middleware wraps
+	// OUTSIDE (AddReceivingMiddleware runs after sdk.NewServer installed the
+	// SDK's own) — could surface a Go error for a registered name mid
+	// round-trip. Positive name discrimination already suppresses recording
+	// for any registered name, so this invariant is a documented guard, not
+	// a correctness dependency; keep it true so the row condition stays a
+	// pure "hallucinated name" signal.
+	for _, name := range toolNames {
+		reg, ok := registrations[name]
+		if !ok {
+			panic(fmt.Sprintf("mcp.newSDKServer: tool %q is in toolNames but has no registration", name))
 		}
-		return handleAnnotate(ctx, req, deps.Annotate)
-	})
+		s.AddTool(reg.tool, reg.handler)
+	}
 
-	s.AddTool(&sdk.Tool{
-		Name:        statusToolName,
-		Description: statusToolDescription,
-		InputSchema: json.RawMessage(statusInputSchema),
-	}, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
-		if res := statusValidator.validate(req.Params.Arguments); res != nil {
-			return res, nil
-		}
-		return handleStatus(ctx, req, deps.Status)
-	})
+	// Install the dispatch-rejection middleware ONLY when a recorder is
+	// wired (SR-5.1 NOT INSTALLED pin): a nil recorder registers no
+	// middleware at all, leaving the server bit-for-bit the pre-feature
+	// server. Registered after AddTool so it wraps OUTSIDE the SDK's own
+	// receiving middleware (see dispatchRejectionMiddleware for why that
+	// placement is load-bearing).
+	if deps.RecordRejection != nil {
+		s.AddReceivingMiddleware(dispatchRejectionMiddleware(deps.RecordRejection))
+	}
 
 	return s
 }
