@@ -748,3 +748,165 @@ func TestSchema005_ItemIDHasNoForeignKey(t *testing.T) {
 		t.Errorf("query_results row did not survive item deletion (no-cascade): got %d rows want 1", count)
 	}
 }
+
+// ---------------------------------------------------------------------
+// Migration 006 (invocation_log) — SR-1.1.
+//
+// Schema-level assertions on the raw DB handle mirroring the Schema005
+// group: fresh-migrate table presence + user_version, upgrade-from-005 +
+// reopen idempotence, the exact SR-1.1 column set (with an explicit
+// assertion that no request_id column exists), and the deliberate absence
+// of foreign keys. Behavioral write-path assertions (InsertInvocationLog,
+// cap eviction) live in invocationlog_test.go, not here.
+// ---------------------------------------------------------------------
+
+// insertInvocationLog inserts a minimal invocation_log row (the NOT NULL
+// columns) directly via raw SQL and returns its assigned id. Used by the
+// upgrade test to prove data survives a reopen; behavioral coverage of the
+// production write path lives in invocationlog_test.go.
+func insertInvocationLog(t *testing.T, db *sql.DB, surface, errorText string) int64 {
+	t.Helper()
+	res, err := db.ExecContext(context.Background(),
+		`INSERT INTO invocation_log (timestamp, surface, rejection_class, raw_input, error_text) VALUES (?, ?, ?, ?, ?)`,
+		int64(1_700_000_000), surface, "cli_parse", "[]", errorText)
+	if err != nil {
+		t.Fatalf("insert invocation_log (%s): %v", errorText, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId: %v", err)
+	}
+	return id
+}
+
+// TestSchema006_FreshMigrateCreatesTable covers fresh migrate: opening a
+// store on an empty dir yields invocation_log and leaves user_version at
+// the latest embedded migration version.
+func TestSchema006_FreshMigrateCreatesTable(t *testing.T) {
+	s := openStoreB(t)
+	ctx := context.Background()
+
+	if !tableExists(t, s.DB(), "invocation_log") {
+		t.Errorf("expected table %q to exist after fresh migrate", "invocation_log")
+	}
+
+	var v int
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if want := latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema006_UpgradeFrom005ThenReopen covers the upgrade path: a store
+// migrated only through 005 lacks invocation_log; opening it via
+// store.Open advances it to 006 (table appears, user_version bumps), and a
+// subsequent reopen is a no-op with previously written invocation_log data
+// intact — mirroring TestSchema005_UpgradeFrom004ThenReopen.
+func TestSchema006_UpgradeFrom005ThenReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Materialize a v5 database (pre-006) via the in-package loader.
+	pre := rawOpenMigratedTo(t, dir, 5)
+	var vPre int
+	if err := pre.QueryRowContext(ctx, "PRAGMA user_version").Scan(&vPre); err != nil {
+		t.Fatalf("read user_version at v5: %v", err)
+	}
+	if vPre != 5 {
+		t.Fatalf("precondition: expected user_version 5, got %d", vPre)
+	}
+	if tableExists(t, pre, "invocation_log") {
+		t.Fatalf("precondition: invocation_log must not exist at v5")
+	}
+	if err := pre.Close(); err != nil {
+		t.Fatalf("close pre-006 db: %v", err)
+	}
+
+	// Open via store.Open — this runs the 005→006 upgrade.
+	s1 := openStoreBAt(t, dir)
+	if !tableExists(t, s1.DB(), "invocation_log") {
+		t.Errorf("expected table %q after upgrade to 006", "invocation_log")
+	}
+	want := latestMigrationVersion(t)
+	var v1 int
+	if err := s1.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v1); err != nil {
+		t.Fatalf("read user_version after upgrade: %v", err)
+	}
+	if v1 != want {
+		t.Errorf("user_version after upgrade: got %d want %d", v1, want)
+	}
+
+	// Write an invocation_log row, then close.
+	logID := insertInvocationLog(t, s1.DB(), "cli", "boom-upgrade")
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	// Reopen: no-op, user_version stable, data intact.
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	var v2 int
+	if err := s2.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v2); err != nil {
+		t.Fatalf("read user_version after reopen: %v", err)
+	}
+	if v2 != v1 {
+		t.Errorf("user_version changed across reopen: got %d want %d", v2, v1)
+	}
+	var gotErr string
+	if err := s2.DB().QueryRowContext(ctx,
+		`SELECT error_text FROM invocation_log WHERE id = ?`, logID,
+	).Scan(&gotErr); err != nil {
+		t.Fatalf("invocation_log row lost across reopen: %v", err)
+	}
+	if gotErr != "boom-upgrade" {
+		t.Errorf("error_text mismatch across reopen: got %q want %q", gotErr, "boom-upgrade")
+	}
+}
+
+// TestSchema006_InvocationLogColumns asserts the exact SR-1.1 column-name
+// set on invocation_log — the seven names and nothing else — and includes
+// an explicit assertion that no request_id column exists (the table is
+// separate from query_log by construction: a rejected invocation never
+// minted a request_id).
+func TestSchema006_InvocationLogColumns(t *testing.T) {
+	s := openStoreB(t)
+	want := []string{
+		"error_text", "id", "raw_input", "rejection_class",
+		"surface", "timestamp", "tool_name",
+	}
+	sort.Strings(want)
+	got := columnNames(t, s.DB(), "invocation_log")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("invocation_log columns mismatch\n got:  %v\n want: %v", got, want)
+	}
+
+	// Explicit deliberate-absence assertion: no request_id column.
+	for _, c := range got {
+		if c == "request_id" {
+			t.Errorf("invocation_log must not have a request_id column; a rejected invocation never minted one")
+		}
+	}
+}
+
+// TestSchema006_InvocationLogHasNoForeignKey covers the
+// deliberately-unenforced references: invocation_log carries no foreign
+// keys, so PRAGMA foreign_key_list reports none. Mirrors
+// TestSchema005_ItemIDHasNoForeignKey's intent (deliberate absence of a
+// reference) at the schema level.
+func TestSchema006_InvocationLogHasNoForeignKey(t *testing.T) {
+	s := openStoreB(t)
+	rows, err := s.DB().QueryContext(context.Background(),
+		"PRAGMA foreign_key_list(invocation_log)")
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_list(invocation_log): %v", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Errorf("invocation_log must have no foreign keys; a rejected invocation references nothing")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate foreign_key_list: %v", err)
+	}
+}
