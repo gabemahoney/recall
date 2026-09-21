@@ -216,6 +216,15 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// violations fall through to the generic "invalid arguments" shape.
 	queryValidator.reshape = reshapeQuerySchemaError
 
+	// Arm the schema-boundary recorder on all three validators (SR-5.2). The
+	// recorder is nil when logging is off, in which case validate skips
+	// recording and the validators are bit-for-bit the pre-feature ones
+	// (SR-5.1). One assignment per tool, no per-tool stamping logic: the
+	// single reject funnel inside validate does the recording.
+	queryValidator.record = deps.RecordRejection
+	annotateValidator.record = deps.RecordRejection
+	statusValidator.record = deps.RecordRejection
+
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
 		Version: implVersion,
@@ -242,7 +251,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := queryValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleQuery(ctx, req, deps.Query)
+				return handleQuery(ctx, req, deps.Query, deps.RecordRejection)
 			},
 		},
 		annotateToolName: {
@@ -255,7 +264,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := annotateValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleAnnotate(ctx, req, deps.Annotate)
+				return handleAnnotate(ctx, req, deps.Annotate, deps.RecordRejection)
 			},
 		},
 		statusToolName: {
@@ -268,7 +277,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := statusValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleStatus(ctx, req, deps.Status)
+				return handleStatus(ctx, req, deps.Status, deps.RecordRejection)
 			},
 		},
 	}
@@ -334,6 +343,15 @@ type schemaValidator struct {
 	// text, an empty return falls through to the generic "invalid
 	// arguments" message. Left nil for tools with no such special case.
 	reshape func(instance map[string]any, err error) string
+	// record, when non-nil, captures each schema-boundary rejection as an
+	// mcp_schema row (SR-5.2). Threaded from Deps.RecordRejection at
+	// construction so the single toolError funnel inside validate stamps
+	// exactly one row per rejection with the verbatim raw arguments and the
+	// SAME message string it hands to the caller — no second spelling, no
+	// re-extraction from the CallToolResult. Nil means NOT INSTALLED: validate
+	// skips recording and behaves bit-for-bit as the pre-feature validator
+	// (SR-5.1).
+	record RejectionRecorderFunc
 }
 
 // mustResolveSchema unmarshals a hand-written JSON schema string and
@@ -361,19 +379,36 @@ func mustResolveSchema(toolName, schema string) schemaValidator {
 // unknown property an LLM caller misspelled — so the caller can self-
 // correct. A nil return means "valid, proceed to the handler".
 func (v schemaValidator) validate(args json.RawMessage) *sdk.CallToolResult {
+	// reject is the single mcp_schema stamp-and-return funnel for all three
+	// raise sites below (arguments-decode failure, reshaped violation,
+	// generic violation). It records exactly one row per rejection — class
+	// mcp_schema, this tool's name, the VERBATIM raw arguments (args
+	// unmodified; no {} normalization here — the core rejection builder owns
+	// that), and error_text equal to the SAME msg string it hands to
+	// toolError — then returns the tool-error result. A nil recorder skips
+	// recording (SR-5.1: bit-for-bit the pre-feature validator). Funnelling
+	// through one point means no raise site can drift the recorded text from
+	// the returned text or skip stamping.
+	reject := func(msg string) *sdk.CallToolResult {
+		if v.record != nil {
+			v.record(core.RejectionMCPSchema, v.toolName, args, msg)
+		}
+		return toolError(msg)
+	}
+
 	instance := make(map[string]any)
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &instance); err != nil {
-			return toolError(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
+			return reject(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
 		}
 	}
 	if err := v.resolved.Validate(instance); err != nil {
 		if v.reshape != nil {
 			if msg := v.reshape(instance, err); msg != "" {
-				return toolError(msg)
+				return reject(msg)
 			}
 		}
-		return toolError(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
+		return reject(fmt.Sprintf("%s: invalid arguments: %v", v.toolName, err))
 	}
 	return nil
 }
@@ -611,6 +646,43 @@ type annotateArgs struct {
 	Entries    []queryEntryArg `json:"entries,omitempty"`
 }
 
+// handlerRejection is the structural mcp_handler stamp-and-return funnel
+// (SR-5.3) shared by all three handlers. Every PRE-CLOSURE tool-error raise
+// site returns handlerRejection(...) so a future site cannot silently skip
+// stamping: it records exactly one row — class mcp_handler, the attempted
+// tool name, the VERBATIM raw arguments (rawArgs pass-through; no
+// normalization — the core rejection builder owns {}), and error_text equal
+// to the SAME msg string it hands to toolError — then returns the
+// (result, nil) pair the handler surfaces to the client. A nil recorder skips
+// recording (SR-5.1: pre-feature behavior). The tool-error result shape and
+// bytes are byte-identical to a bare toolError(msg) call, so wrapping a site
+// in this helper never changes the client response.
+//
+// The MCP no-record set is defined by CLOSURE RETURN VALUES, not core calls
+// (SR-5.3, PM-pinned): only the pre-closure raise sites route through here.
+// Post-closure error branches (refusals, reshapeQueryError/reshapeAnnotateError)
+// call toolError directly and record nothing.
+func handlerRejection(record RejectionRecorderFunc, tool string, rawArgs json.RawMessage, msg string) (*sdk.CallToolResult, error) {
+	if record != nil {
+		record(core.RejectionMCPHandler, tool, rawArgs, msg)
+	}
+	return toolError(msg), nil
+}
+
+// recorderFrom collapses a handler's trailing variadic recorder to a single
+// value: the registration wrapper passes exactly one (deps.RecordRejection,
+// itself possibly nil); direct callers that predate handler stamping pass none
+// and get the nil-recorder path (SR-5.1). The variadic exists solely to keep
+// those older three-argument call sites compiling unchanged; the wrappers
+// always pass one, so a nil return here means "logging off", never "wired but
+// omitted".
+func recorderFrom(rec []RejectionRecorderFunc) RejectionRecorderFunc {
+	if len(rec) == 0 {
+		return nil
+	}
+	return rec[0]
+}
+
 // handleQuery decodes recall_query arguments, mirrors the CLI's
 // surface validation, and calls the injected QueryFunc. Errors from
 // argument parsing or validation surface as tool errors (IsError=
@@ -620,11 +692,15 @@ type annotateArgs struct {
 // the schema's retrieval-mode enum is enforced at the registration
 // boundary (schemaValidator + reshapeQuerySchemaError), which restates
 // it in the shared "mode %q: not a valid retrieval mode …" wording.
-func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*sdk.CallToolResult, error) {
+func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	// rawArgs is the verbatim argument payload every pre-closure rejection
+	// stamps (json.RawMessage pass-through, no normalization).
+	rawArgs := req.Params.Arguments
 	var args queryArgs
-	if len(req.Params.Arguments) > 0 {
-		if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
-			return toolError("recall_query: invalid arguments: " + err.Error()), nil
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, queryToolName, rawArgs, "recall_query: invalid arguments: "+err.Error())
 		}
 	}
 
@@ -672,16 +748,16 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 			offenders = append(offenders, "half_life_days")
 		}
 		if len(offenders) > 0 {
-			return toolError(fmt.Sprintf(
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf(
 				"recall_query: cursor is exclusive with fresh-query parameters; remove: %s",
-				strings.Join(offenders, ", "))), nil
+				strings.Join(offenders, ", ")))
 		}
 	} else if strings.TrimSpace(args.Intent) == "" {
 		// SR-5.2: intent is required on every fresh query (no cursor).
 		// The schema cannot express this conditional requiredness on a
 		// flat object, so enforce it here — BEFORE QueryFunc, so no
 		// query runs and no query_log row is written (SR-3.1).
-		return toolError("recall_query: intent is required on fresh queries; pass the underlying natural-language question verbatim"), nil
+		return handlerRejection(record, queryToolName, rawArgs, "recall_query: intent is required on fresh queries; pass the underlying natural-language question verbatim")
 	}
 
 	// Numeric-surface validation (SR-5.1 / SR-5.3). Mirrors the CLI
@@ -693,17 +769,17 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 	if kHasValue {
 		kVal = *args.K
 		if kVal <= 0 {
-			return toolError(fmt.Sprintf("recall_query: k must be >= 1 (got %d)", kVal)), nil
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf("recall_query: k must be >= 1 (got %d)", kVal))
 		}
 		if kVal > core.MaxK {
-			return toolError(fmt.Sprintf("recall_query: k must be <= %d (got %d)", core.MaxK, kVal)), nil
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf("recall_query: k must be <= %d (got %d)", core.MaxK, kVal))
 		}
 	}
 	maxTotal := 0
 	if args.MaxTotal != nil {
 		maxTotal = *args.MaxTotal
 		if maxTotal <= 0 {
-			return toolError(fmt.Sprintf("recall_query: max_total must be >= 1 (got %d)", maxTotal)), nil
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf("recall_query: max_total must be >= 1 (got %d)", maxTotal))
 		}
 	}
 	halfLifeDays := 0.0
@@ -711,26 +787,26 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 		halfLifeDays = *args.HalfLifeDays
 		switch {
 		case math.IsNaN(halfLifeDays):
-			return toolError("recall_query: half_life_days must be a positive finite number (got NaN)"), nil
+			return handlerRejection(record, queryToolName, rawArgs, "recall_query: half_life_days must be a positive finite number (got NaN)")
 		case math.IsInf(halfLifeDays, 0):
-			return toolError(fmt.Sprintf("recall_query: half_life_days must be a positive finite number (got %v)", halfLifeDays)), nil
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf("recall_query: half_life_days must be a positive finite number (got %v)", halfLifeDays))
 		case halfLifeDays <= 0:
-			return toolError(fmt.Sprintf("recall_query: half_life_days must be > 0 (got %v)", halfLifeDays)), nil
+			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf("recall_query: half_life_days must be > 0 (got %v)", halfLifeDays))
 		}
 	}
 
 	afterT, err := parseRFC3339("after", args.After)
 	if err != nil {
-		return toolError("recall_query: " + err.Error()), nil
+		return handlerRejection(record, queryToolName, rawArgs, "recall_query: "+err.Error())
 	}
 	beforeT, err := parseRFC3339("before", args.Before)
 	if err != nil {
-		return toolError("recall_query: " + err.Error()), nil
+		return handlerRejection(record, queryToolName, rawArgs, "recall_query: "+err.Error())
 	}
 
 	pairs, perr := buildKVPairs(args.Filters)
 	if perr != nil {
-		return toolError("recall_query: " + perr.Error()), nil
+		return handlerRejection(record, queryToolName, rawArgs, "recall_query: "+perr.Error())
 	}
 
 	filter, ferr := core.NewFilter(core.FilterSpec{
@@ -742,7 +818,16 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 		Pairs:  pairs,
 	})
 	if ferr != nil {
-		return toolError("recall_query: " + ferr.Error()), nil
+		// Pre-closure per the SR-5.3 boundary rule: the MCP no-record set is
+		// defined by CLOSURE RETURN VALUES, not core calls, so this
+		// core.NewFilter error stamps mcp_handler. This is the deliberate
+		// asymmetry with the CLI's SR-3.3 "core call" rule (cmd/recall leaves
+		// its NewFilter unwrapped). Unobservable in practice: buildKVPairs
+		// above shadows NewFilter's only error (an empty pair key), so this
+		// branch is unreachable today — stamped via the uniform helper anyway
+		// so the site can never silently skip recording if the shadowing
+		// changes.
+		return handlerRejection(record, queryToolName, rawArgs, "recall_query: "+ferr.Error())
 	}
 
 	page, qerr := fn(ctx, core.PageRequest{
@@ -782,17 +867,23 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc) (*
 // tag/key, item-not-found) surface as tool errors with their own
 // error strings — those messages already identify the offending
 // input; naming the MCP parameter would duplicate the reference.
-func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFunc) (*sdk.CallToolResult, error) {
+func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	// rawArgs is the verbatim argument payload every pre-closure rejection
+	// stamps (json.RawMessage pass-through, no normalization).
+	rawArgs := req.Params.Arguments
 	var args annotateArgs
-	if len(req.Params.Arguments) > 0 {
-		if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
-			return toolError("recall_annotate: invalid arguments: " + err.Error()), nil
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, annotateToolName, rawArgs, "recall_annotate: invalid arguments: "+err.Error())
 		}
 	}
 
 	ref, rerr := buildItemRef(args)
 	if rerr != nil {
-		return toolError("recall_annotate: " + rerr.Error()), nil
+		// Single raise site funnelling all four buildItemRef rejections (both
+		// forms; neither; item_id <= 0; unpaired source/external_id).
+		return handlerRejection(record, annotateToolName, rawArgs, "recall_annotate: "+rerr.Error())
 	}
 
 	entries := make([]core.AnnotateEntry, 0, len(args.Entries))
@@ -922,18 +1013,25 @@ func reshapeQueryError(err error) string {
 // registration wrapper (schemaValidator.validate) before this runs; the
 // probe below is retained as defense in depth for any client the wrapper
 // somehow bypasses.
-func handleStatus(ctx context.Context, req *sdk.CallToolRequest, fn StatusFunc) (*sdk.CallToolResult, error) {
-	if len(req.Params.Arguments) > 0 {
+// The recorder is a trailing variadic so the registration wrapper threads
+// deps.RecordRejection while direct callers that predate handler-level
+// stamping (the in-package render tests) invoke the three-argument form and
+// get the nil-recorder path — SR-5.1 pre-feature behavior — unchanged. At
+// most one recorder is passed; recorderFrom collapses the slice.
+func handleStatus(ctx context.Context, req *sdk.CallToolRequest, fn StatusFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	if len(rawArgs) > 0 {
 		// Defense in depth: schemaValidator.validate already rejects a
 		// non-empty object upstream (additionalProperties=false). If a
 		// caller somehow reaches here with a non-"{}" body, name the
 		// constraint rather than pretend to render.
 		var probe map[string]any
-		if err := json.Unmarshal(req.Params.Arguments, &probe); err != nil {
-			return toolError("recall_status: invalid arguments: " + err.Error()), nil
+		if err := json.Unmarshal(rawArgs, &probe); err != nil {
+			return handlerRejection(record, statusToolName, rawArgs, "recall_status: invalid arguments: "+err.Error())
 		}
 		if len(probe) > 0 {
-			return toolError("recall_status: takes no arguments"), nil
+			return handlerRejection(record, statusToolName, rawArgs, "recall_status: takes no arguments")
 		}
 	}
 	return renderStatus(fn(ctx))
