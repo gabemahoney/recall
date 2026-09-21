@@ -38,6 +38,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -184,6 +185,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// SR-6.1 invocation-log retention cap, resolved ONCE per
+			// process at startup beside the query-log switch and BEFORE
+			// the store opens. Like RECALL_QUERY_LOG this is an
+			// UNCONDITIONAL hard-fail: a malformed RECALL_INVOCATION_LOG_CAP
+			// refuses to start even when logging is off — a misconfigured
+			// retention knob must not silently fall through to the default.
+			// The resolver owns the variable name and the default; no local
+			// spelling of either lives here.
+			invocationLogCap, err := config.ResolveInvocationLogCap()
+			if err != nil {
+				return err
+			}
+
 			mcProber, err := resolveEmbedder()
 			if err != nil {
 				return fmt.Errorf("resolve embedder for model_config probe: %w", err)
@@ -227,6 +241,39 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// Close is idempotent; ensure we never leak the store
 			// even if a panic escapes the coordinator.
 			defer func() { _ = rt.Close() }()
+
+			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
+			// switch as the query log: the recorder is built ONLY when
+			// logging is enabled and stays nil otherwise, so with logging
+			// off no invocation-log machinery is constructed and the MCP
+			// server is bit-for-bit the pre-feature server (mcp.Deps treats
+			// a nil RecordRejection as NOT INSTALLED). Construction lives
+			// here — not in internal/mcp — for the same reason as
+			// buildQueryClosure: the store handle (rt.Store), the resolved
+			// retention cap, and stderr as the diagnostics writer are all
+			// captured by closure so no store/label logic leaks into the
+			// surface package. The closure stamps the surface (mcp) and the
+			// timestamp (unix seconds, at call time — the frozen-refTime
+			// query-log precedent where the store never calls time.Now())
+			// and passes the middleware-supplied raw arguments through
+			// verbatim, relying on the core builder's {} normalization for
+			// an empty payload. core.RecordRejection swallows every write
+			// failure (SR-1.3) so a bad record never disturbs the served
+			// invocation.
+			var recordRejection mcp.RejectionRecorderFunc
+			if queryLoggingEnabled {
+				recordRejection = func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
+					core.RecordRejection(runCtx, rt.Store, stderr, core.InvocationLogInputs{
+						Surface:        core.SurfaceMCP,
+						RejectionClass: class,
+						ToolName:       attempted,
+						RawInput:       string(rawArgs),
+						ErrorText:      errText,
+						Timestamp:      time.Now().Unix(),
+						Cap:            invocationLogCap,
+					})
+				}
+			}
 
 			// E15 t3.o7w.zn.3b.kc: startup routing. Now that the DB
 			// is open, compare the operator-declared config model
@@ -417,7 +464,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
-				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled)),
+				mcp.New(mcpPort, buildMCPDeps(rt, availProbes, stderr, queryLoggingEnabled, recordRejection)),
 			)
 
 			runDone := make(chan error, 1)
@@ -664,11 +711,18 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // closures. The surface owns its own function-type aliases; the shared
 // builders above keep the wiring DRY without dragging a shared package
 // into existence.
-func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool) mcp.Deps {
+// The rejection recorder is passed through pre-built (constructed in
+// RunE over rt.Store, the resolved cap, and stderr) rather than
+// assembled here: unlike the query/annotate/status closures it depends
+// on the resolved retention cap and the RECALL_QUERY_LOG gate, both of
+// which live in RunE. A nil recorder (logging off) threads straight into
+// mcp.Deps, where nil means NOT INSTALLED.
+func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool, recordRejection mcp.RejectionRecorderFunc) mcp.Deps {
 	return mcp.Deps{
-		Query:    buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
-		Annotate: buildAnnotateClosure(rt),
-		Status:   buildStatusClosure(prov),
+		Query:           buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
+		Annotate:        buildAnnotateClosure(rt),
+		Status:          buildStatusClosure(prov),
+		RecordRejection: recordRejection,
 	}
 }
 
