@@ -1,0 +1,187 @@
+package main
+
+// SR-3.2 classification-table pin. This file exercises the package-internal
+// `execute` seam (main.go) — the entry point that runs the REAL ExecuteC path
+// and returns the exit code PLUS the classification outcome — and asserts the
+// three-way SR-3.2 rule end to end at the funnel:
+//
+//   - cli_parse for pflag ParseFlags failures (unknown flag, missing flag
+//     value, invalid int value) AND for the unset-marker shapes (unknown
+//     command, positional-Args rejection);
+//   - cli_validation for run-phase, pre-core input-validation rejections
+//     stamped inside query.go and annotate.go;
+//   - NO classification (present==false) for an unstamped run-phase error
+//     (environment resolution failing on a state-dir that is a regular file,
+//     unwrapped per SR-3.3) and for every exit-0 path.
+//
+// Every class assertion compares against internal/core typed constants
+// (core.RejectionCLIParse / core.RejectionCLIValidation), NEVER a string
+// literal or error prose (SR-2.1). For each error row the test asserts exit
+// code 1 and that requesting the classification through `execute` produces
+// byte-identical stdout/stderr to the exit-code-only `Execute` wrapper on the
+// same argv (classification must never perturb output).
+//
+// NOT in scope (owned elsewhere — do not duplicate here):
+//   - the cobra parse-shape probes (parse_shape_probe_test.go), which pin the
+//     empirical cobra ordering the marker rule depends on;
+//   - the root PersistentPreRun guard (persistentprerun_guard_test.go), which
+//     forbids any non-root PersistentPreRun.
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/core"
+)
+
+// runExecute drives the package-internal `execute` seam in-process, returning
+// the exit code, captured stdout/stderr, and the SR-3.2 classification. It is
+// the classification-aware sibling of main_test.go's run helper (which routes
+// through the exit-code-only Execute wrapper).
+func runExecute(t *testing.T, args ...string) (int, string, string, classification) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code, cls := execute(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String(), cls
+}
+
+// TestExecute_ClassificationTable pins the full SR-3.2 classification table at
+// the execute funnel: each error row names its expected class via a core
+// constant, and the no-class rows assert present==false.
+func TestExecute_ClassificationTable(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		// want is the expected class; wantPresent gates whether a class is
+		// expected at all (present==false rows leave want at its zero value).
+		want        core.RejectionClass
+		wantPresent bool
+	}{
+		// --- cli_parse: unset-marker shapes (unknown command, Args rejection) ---
+		{
+			name:        "cli_parse/unknown_command",
+			args:        []string{"nosuchcmd"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/positional_rejection_status_noargs",
+			args:        []string{"status", "extra-arg"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/positional_rejection_ingest_forget_exactargs",
+			args:        []string{"ingest", "slack", "forget"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		// --- cli_parse: pflag ParseFlags failures (flag-error hook) ---
+		{
+			name:        "cli_parse/unknown_flag",
+			args:        []string{"query", "--no-such-flag"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/missing_flag_value",
+			args:        []string{"query", "--k"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/invalid_flag_value",
+			args:        []string{"query", "--k", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		// --- cli_validation: run-phase, pre-core input validation ---
+		{
+			name:        "cli_validation/query_k_zero",
+			args:        []string{"query", "--k", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			// Pre-core annotate validation stamped inside parseSetEntries
+			// (--set with no '='). The "neither --tag nor --set" case is a
+			// POST-core EmptyAnnotateError (unstamped by design, SR-3.3), so
+			// it is deliberately NOT the row exercised here.
+			name:        "cli_validation/annotate_set_missing_equals",
+			args:        []string{"annotate", "1", "--set", "novalue"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		// --- no classification: exit-0 path never classifies ---
+		{
+			name:        "no_class/help_flag_exit_zero",
+			args:        []string{"--help"},
+			want:        "",
+			wantPresent: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+
+			code, stdout, stderr, cls := runExecute(t, tc.args...)
+
+			// Exit-0 rows must exit 0 and carry no class; error rows exit 1.
+			if !tc.wantPresent {
+				if code != 0 {
+					t.Fatalf("exit-0 row exited %d, want 0. stderr=%q", code, stderr)
+				}
+			} else if code != 1 {
+				t.Fatalf("error row exited %d, want 1. stderr=%q", code, stderr)
+			}
+
+			if cls.present != tc.wantPresent {
+				t.Fatalf("classification present = %v, want %v (class=%q)", cls.present, tc.wantPresent, cls.class)
+			}
+			if tc.wantPresent && cls.class != tc.want {
+				t.Fatalf("classification class = %q, want %q", cls.class, tc.want)
+			}
+
+			// The classification outcome must never alter the operator-visible
+			// output relative to the exit-code-only Execute wrapper on the same
+			// argv. Re-run through Execute and compare byte-for-byte.
+			var eStdout, eStderr bytes.Buffer
+			eCode := Execute(tc.args, &eStdout, &eStderr)
+			if eCode != code {
+				t.Fatalf("Execute exit %d != execute exit %d", eCode, code)
+			}
+			if eStdout.String() != stdout {
+				t.Fatalf("Execute stdout differs from execute:\n Execute=%q\n execute=%q", eStdout.String(), stdout)
+			}
+			if eStderr.String() != stderr {
+				t.Fatalf("Execute stderr differs from execute:\n Execute=%q\n execute=%q", eStderr.String(), stderr)
+			}
+		})
+	}
+}
+
+// TestExecute_UnstampedRunPhaseErrorNoClass pins the SR-3.3 default-deny edge
+// separately because it needs on-disk setup: a --state-dir pointing at a
+// regular file. Environment resolution (resolveStateDir) fails in the run
+// phase AFTER the marker is set, and the error is left UNWRAPPED, so the
+// marker-set-but-unstamped branch of classifyOutcome yields no class.
+func TestExecute_UnstampedRunPhaseErrorNoClass(t *testing.T) {
+	isolate(t)
+
+	// A regular file where a directory is expected makes ResolveStateDir fail.
+	bad := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(bad, []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed regular file: %v", err)
+	}
+
+	code, _, stderr, cls := runExecute(t, "--state-dir", bad, "query")
+	if code != 1 {
+		t.Fatalf("unstamped run-phase error exited %d, want 1. stderr=%q", code, stderr)
+	}
+	if cls.present {
+		t.Fatalf("unstamped run-phase error must yield no class, got %q", cls.class)
+	}
+}

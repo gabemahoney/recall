@@ -900,6 +900,14 @@ func sanitisedServeEnv() []string {
 		// posture passes config.QueryLogEnvVar=... via ServeOptions.Env
 		// (last-wins over this sanitised base).
 		config.QueryLogEnvVar: {},
+		// A stray RECALL_INVOCATION_LOG_CAP (config.InvocationLogCapEnvVar) is
+		// stripped for the same reason: a bogus value on the developer's shell
+		// would hard-fail serve startup (the SR-6.1 resolver rejects any
+		// non-positive-integer), and even a valid override would silently
+		// reshape the retention bound out from under a test. A suite that WANTS
+		// a specific cap passes config.InvocationLogCapEnvVar=... via
+		// ServeOptions.Env (last-wins over this sanitised base).
+		config.InvocationLogCapEnvVar: {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+2)

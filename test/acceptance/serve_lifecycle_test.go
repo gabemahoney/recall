@@ -72,6 +72,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -191,6 +192,20 @@ func serveEnv() []string {
 		"RECALL_TEI_ENDPOINT":       {},
 		"RECALL_LLM_ENDPOINT":       {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
+		// A stray RECALL_QUERY_LOG (config.QueryLogEnvVar) on the developer's
+		// shell would flip the SR-3 capture posture — and by extension the
+		// SR-7 invocation-log recorder, which rides the same gate — out from
+		// under a subprocess, or hard-fail serve startup on an invalid value.
+		// Strip it so the child env is neutral; a scenario that WANTS a
+		// posture appends config.QueryLogEnvVar=... via startServe's extraEnv
+		// (os/exec KEY=VALUE last-wins). Mirrors testkit.sanitisedServeEnv.
+		config.QueryLogEnvVar: {},
+		// Likewise strip RECALL_INVOCATION_LOG_CAP (config.InvocationLogCapEnvVar):
+		// a bogus shell value would hard-fail serve startup (SR-6.1 resolver),
+		// and even a valid one would reshape the retention bound out from under
+		// a test. The malformed-cap startup case appends its own value via
+		// extraEnv.
+		config.InvocationLogCapEnvVar: {},
 	}
 	for _, kv := range os.Environ() {
 		for k := range strip {

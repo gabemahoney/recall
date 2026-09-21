@@ -45,6 +45,26 @@ schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
 the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
 
+The same gate governs rejection logging: caller-error rejections on both
+surfaces are recorded to the `invocation_log` table under `RECALL_QUERY_LOG`,
+and `off` suppresses those rows too. The two surfaces are at parity here:
+
+- **Non-fatality is identical.** A failed or suppressed log write never changes
+  the caller-visible outcome — the same error text, exit code, and response
+  bytes are returned whether or not the row was written.
+- **Row content is identical in shape.** Each row carries a timestamp, the
+  surface, the rejection class, the verbatim raw input, and the exact
+  caller-facing error text. Tool name is present on MCP rows only.
+- **Some classes are single-surface, by design.** `cli_parse` and
+  `cli_validation` exist only on the CLI; the missing-intent rejection is an MCP
+  handler-validation class only. These are deliberate surface differences under
+  the parity rule — each names a gate that has no counterpart on the other
+  surface — not gaps.
+
+The `invocation_log` row schema, the closed set of rejection classes, and the
+per-surface column semantics are the
+[evidence contract in the operator setup guide](../operator/setup.md#the-invocation-log--evidence-contract).
+
 ### `recall serve`
 
 ```

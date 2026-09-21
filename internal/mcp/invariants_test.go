@@ -1,0 +1,328 @@
+package mcp
+
+// SR-4.3 invariant-guard tests. This file pins the two handler invariants
+// that the dispatch-rejection middleware (middleware.go) documents at the
+// tool registrations in server.go and treats as load-bearing for
+// mcp_dispatch classification:
+//
+//   (1) No handler for a registered tool ever returns a non-nil Go error —
+//       validation and execution failures surface as an IsError
+//       CallToolResult with a nil Go error (toolError + (res, nil)).
+//   (2) No handler emits an InputRequest (elicitation / sampling
+//       round-trip), so res.InputRequests is always empty.
+//
+// Because recording keys positively on the attempted name being ABSENT from
+// the canonical tool collection, both invariants are documented guards
+// rather than correctness dependencies — but a regression that broke either
+// (a handler returning a Go error, or opening a round-trip) would let an
+// SDK-internal Go error surface for a REGISTERED name and corrupt the
+// "hallucinated tool name" signal. This file fails loudly if either drifts.
+//
+// For EACH registered tool we assert the invariants across three shapes:
+//
+//   - Validation rejection (handler-level bad args): nil Go error,
+//     IsError=true, no InputRequests, and — via the capturing recorder —
+//     zero mcp_dispatch rows. The zero-row assertion here is CLASS-SCOPED
+//     (mcp_dispatch only), NOT zero-total: epic t1.d9w.ph will add
+//     mcp_schema / mcp_handler rows through this same recorder for
+//     registered-tool validation rejections, and a total-zero assertion
+//     would go red and force .ph to rewrite this test. Execution-failure
+//     and success cases assert zero rows of ANY class (true forever per
+//     SR-2.2: rows are only ever written for unregistered names).
+//
+//   - Execution failure (a failing Query / Annotate closure): nil Go error,
+//     IsError=true, no InputRequests, zero rows of any class. recall_status
+//     has no execution-failure case by design — StatusFunc returns
+//     availability.Status with no error in its signature, so the status
+//     handler cannot fail past validation; that exception is documented on
+//     the table entry rather than faked.
+//
+//   - Success path (valid arguments to completion): nil Go error,
+//     IsError=false, no InputRequests, zero rows of any class. This
+//     assertion is NORMATIVE, not a bonus: a rejection-only guard passes
+//     vacuously because the SDK's multi-round-trip machinery (the only
+//     place an InputRequest or a mid-round-trip Go error could arise) lives
+//     on the success path. Exercising a real completion is what proves the
+//     no-InputRequests / nil-Go-error invariants hold where they could
+//     actually break.
+//
+// Every session is built through the REAL server (NewInProcess) with the
+// capturing recorder wired, so "no row" is a positive assertion on captured
+// state, not the absence of a recorder. Scope boundary: enforcement_test.go
+// owns the schema-boundary accept/reject decision and the "which handler
+// ran" short-circuit assertions; this file does not restate those — it
+// asserts only the SR-4.3 Go-error / InputRequests / dispatch-row
+// invariants, including on the success path enforcement_test.go does not
+// cover.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+)
+
+// invariantDeps builds a capturing Deps whose handler closures are supplied
+// per-case, so an execution-failure case can inject a Query / Annotate that
+// returns an error while the success case injects one that returns a valid
+// value. The rejection recorder is always wired (non-nil), arming the
+// dispatch middleware and hook sites so "no row" is a positive assertion on
+// captured state. Any closure left nil falls back to a benign success stub
+// (a well-formed empty page / result / operational status) so a case only
+// has to override the seam it exercises.
+type invariantDeps struct {
+	query    QueryFunc
+	annotate AnnotateFunc
+	status   StatusFunc
+
+	rejections []rejectionRecord
+}
+
+func (d *invariantDeps) deps() Deps {
+	q := d.query
+	if q == nil {
+		q = func(context.Context, core.PageRequest) (*core.Page, error) {
+			return &core.Page{Results: []coretype.Envelope{}}, nil
+		}
+	}
+	a := d.annotate
+	if a == nil {
+		a = func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
+			return core.AnnotateResult{}, nil
+		}
+	}
+	s := d.status
+	if s == nil {
+		s = func(context.Context) availability.Status {
+			return availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateOperational},
+			}
+		}
+	}
+	return Deps{
+		Query:    q,
+		Annotate: a,
+		Status:   s,
+		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
+			d.rejections = append(d.rejections, rejectionRecord{
+				class:     class,
+				attempted: attempted,
+				rawArgs:   rawArgs,
+				errText:   errText,
+			})
+		},
+	}
+}
+
+// newInvariantSession wires NewInProcess with rec's capturing Deps through
+// the real server and registers cleanup. rec.rejections holds any captured
+// rows after a call.
+func newInvariantSession(t *testing.T, rec *invariantDeps) *InProcessSession {
+	t.Helper()
+	session, closeFn, err := NewInProcess(context.Background(), rec.deps())
+	if err != nil {
+		t.Fatalf("NewInProcess: %v", err)
+	}
+	t.Cleanup(closeFn)
+	return session
+}
+
+// callToolRaw drives one tool call and returns BOTH the result and the Go
+// error, unlike enforcement_test.go's callTool which fatals on any transport
+// error. SR-4.3 invariant (1) is precisely that this Go error is nil for a
+// registered tool on every path, so the invariant tests must inspect it
+// rather than fatal on it.
+func callToolRaw(t *testing.T, session *InProcessSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return session.CallTool(ctx, &sdk.CallToolParams{
+		Name:      name,
+		Arguments: args,
+	})
+}
+
+// countClass returns how many captured rows carry the given class.
+func countClass(rows []rejectionRecord, class core.RejectionClass) int {
+	n := 0
+	for _, r := range rows {
+		if r.class == class {
+			n++
+		}
+	}
+	return n
+}
+
+// assertInvariants asserts the three SR-4.3 invariants shared by every case:
+// (a) nil Go error, (b) the expected IsError, (c) empty InputRequests. The
+// zero-row rule differs per case shape and is asserted by the caller.
+func assertInvariants(t *testing.T, tool string, res *sdk.CallToolResult, err error, wantIsError bool) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: CallTool returned a non-nil Go error: %v; SR-4.3 invariant (1) requires handlers surface failures as an IsError result with a nil Go error", tool, err)
+	}
+	if res == nil {
+		t.Fatalf("%s: nil result with nil error", tool)
+	}
+	if res.IsError != wantIsError {
+		t.Fatalf("%s: IsError=%v, want %v; payload=%s", tool, res.IsError, wantIsError, textOfResult(res))
+	}
+	if len(res.InputRequests) != 0 {
+		t.Fatalf("%s: res.InputRequests has %d entr(y/ies), want 0; SR-4.3 invariant (2) forbids handlers opening an elicitation/sampling round-trip", tool, len(res.InputRequests))
+	}
+}
+
+// TestSR43Invariants_ValidationRejection covers the handler-level validation
+// rejection path for each registered tool. Each case sends arguments that
+// pass the schema boundary but fail a handler-level check (so the failure is
+// a handler decision, distinct from enforcement_test.go's schema-boundary
+// rejections). Invariants: nil Go error, IsError=true, no InputRequests, and
+// zero mcp_dispatch rows — CLASS-SCOPED, because epic t1.d9w.ph will later
+// write mcp_schema / mcp_handler rows for these same registered-tool
+// rejections through this recorder.
+func TestSR43Invariants_ValidationRejection(t *testing.T) {
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{
+			// Fresh query with no intent: SR-5.2 handler-level reject
+			// (the schema cannot express conditional requiredness).
+			name: "recall_query/missing-intent",
+			tool: queryToolName,
+			args: map[string]any{"text": "deploy rollback"},
+		},
+		{
+			// Neither item_id nor source/external_id: buildItemRef reject.
+			name: "recall_annotate/no-item-reference",
+			tool: annotateToolName,
+			args: map[string]any{"tags": []any{"x"}},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &invariantDeps{}
+			session := newInvariantSession(t, rec)
+			res, err := callToolRaw(t, session, tc.tool, tc.args)
+			assertInvariants(t, tc.tool, res, err, true)
+			// Class-scoped zero-row rule: no mcp_dispatch row for a
+			// registered-tool validation rejection. NOT a zero-total
+			// assertion — see the file docstring and t1.d9w.ph.
+			if got := countClass(rec.rejections, core.RejectionMCPDispatch); got != 0 {
+				t.Fatalf("%s validation rejection recorded %d mcp_dispatch row(s), want 0 (class-scoped): %+v",
+					tc.tool, got, rec.rejections)
+			}
+		})
+	}
+}
+
+// TestSR43Invariants_ExecutionFailure covers a failing core closure for each
+// tool whose core seam can fail by signature. recall_status is EXCLUDED by
+// design: StatusFunc returns availability.Status with no error component, so
+// the status handler cannot fail past validation — there is no execution
+// failure to force. Invariants: nil Go error, IsError=true, no
+// InputRequests, and zero rows of ANY class (an execution failure is never a
+// dispatch/schema/handler rejection — the row conditions are unrelated to a
+// core error, true forever per SR-2.2).
+func TestSR43Invariants_ExecutionFailure(t *testing.T) {
+	execErr := errors.New("core exploded")
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+		rec  func() *invariantDeps
+	}{
+		{
+			name: "recall_query/query-fails",
+			tool: queryToolName,
+			args: map[string]any{"text": "deploy rollback", "intent": "find deploy rollback discussion"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					query: func(context.Context, core.PageRequest) (*core.Page, error) {
+						return nil, execErr
+					},
+				}
+			},
+		},
+		{
+			name: "recall_annotate/annotate-fails",
+			tool: annotateToolName,
+			args: map[string]any{"item_id": 1, "tags": []any{"x"}},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					annotate: func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
+						return core.AnnotateResult{}, execErr
+					},
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			rec := tc.rec()
+			session := newInvariantSession(t, rec)
+			res, err := callToolRaw(t, session, tc.tool, tc.args)
+			assertInvariants(t, tc.tool, res, err, true)
+			// Zero rows of ANY class: an execution failure is not a
+			// rejection of any kind.
+			if len(rec.rejections) != 0 {
+				t.Fatalf("%s execution failure recorded %d rejection row(s), want 0 of any class: %+v",
+					tc.tool, len(rec.rejections), rec.rejections)
+			}
+		})
+	}
+}
+
+// TestSR43Invariants_Success covers the success path for each registered
+// tool with valid arguments driven to completion. This assertion is
+// NORMATIVE: the SDK's multi-round-trip machinery — the only place an
+// InputRequest or a mid-round-trip Go error could arise — lives on the
+// success path, so a rejection-only guard passes vacuously. Invariants: nil
+// Go error, IsError=false, no InputRequests, and zero rows of ANY class.
+func TestSR43Invariants_Success(t *testing.T) {
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{
+			name: "recall_query/browse",
+			tool: queryToolName,
+			args: map[string]any{"mode": "browse", "intent": "list newest items"},
+		},
+		{
+			name: "recall_annotate/tag",
+			tool: annotateToolName,
+			args: map[string]any{"item_id": 1, "tags": []any{"x"}},
+		},
+		{
+			name: "recall_status/empty",
+			tool: statusToolName,
+			args: map[string]any{},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &invariantDeps{}
+			session := newInvariantSession(t, rec)
+			res, err := callToolRaw(t, session, tc.tool, tc.args)
+			assertInvariants(t, tc.tool, res, err, false)
+			if len(rec.rejections) != 0 {
+				t.Fatalf("%s success recorded %d rejection row(s), want 0 of any class: %+v",
+					tc.tool, len(rec.rejections), rec.rejections)
+			}
+		})
+	}
+}

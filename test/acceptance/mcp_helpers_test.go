@@ -38,8 +38,11 @@ package acceptance
 // exactly the code path the E10 Task 2 tickets pin.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -101,6 +104,21 @@ const mcpSubprocessShutdown = 15 * time.Second
 // prepareStateDir helper.
 func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 	t.Helper()
+	return startMCPServeEnv(t, nil, opts...)
+}
+
+// startMCPServeEnv is startMCPServe with extra KEY=VALUE env strings threaded
+// through startServe into the `recall serve` subprocess (os/exec last-wins, so
+// each entry overrides any same-key value in the sanitised serveEnv base). The
+// invocation-log suites use it to launch a LOGGING-ON server
+// (config.QueryLogEnvVar=config.QueryLogOn — the recorder rides the SR-7 query-
+// log gate, so the pre-dispatch middleware is only installed when logging is
+// on) and to set the SR-6.1 retention cap (config.InvocationLogCapEnvVar). Both
+// are stripped from the base env by serveEnv(), so the value the caller passes
+// is the only one the subprocess sees. Everything else — corpus load, readiness
+// wait, SDK dial, and t.Cleanup teardown — is identical to startMCPServe.
+func startMCPServeEnv(t *testing.T, extraEnv []string, opts ...testkit.Options) *mcpTest {
+	t.Helper()
 	h := testkit.Load(t, opts...)
 	if err := h.Close(); err != nil {
 		t.Fatalf("testkit.Handle.Close: %v", err)
@@ -110,7 +128,7 @@ func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 	// Detached ctx: we drive shutdown deterministically in t.Cleanup
 	// via SIGTERM rather than by parent-ctx cancel — the ctx-cancel
 	// path in startServe would race the CallTool sequences.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, extraEnv...)
 
 	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
 		_ = cmd.Process.Kill()
@@ -240,6 +258,27 @@ func callRecallQueryRaw(t *testing.T, mt *mcpTest, args map[string]any) *sdk.Cal
 	return res
 }
 
+// callToolRaw invokes a named tool on a session and returns the raw
+// result AND the transport-level error WITHOUT fatalling — the
+// SR-9.4 counterpart to mcp_stdio_test.go's fatal-on-error callTool.
+// It takes any *sdk.ClientSession (not an *mcpTest) so the one helper
+// drives both the Streamable HTTP session and the stdio-bridge session,
+// which is what the SR-8.3 cross-transport unknown-tool case needs. By
+// surfacing the error rather than fatalling, callers can errors.As it
+// into a *jsonrpc.Error and assert on the JSON-RPC code/message — the
+// path a raw CallTool for an arbitrary (unregistered) tool name takes.
+// First consumer is the epic t1.d9w.36 transparency test; epic
+// t1.d9w.72 reuses it for the row-assertion tests.
+func callToolRaw(t *testing.T, session *sdk.ClientSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
+	defer cancel()
+	return session.CallTool(ctx, &sdk.CallToolParams{
+		Name:      name,
+		Arguments: args,
+	})
+}
+
 // decodePage extracts the JSON page envelope from a successful
 // recall_query result. Reads the (first) TextContent block — the
 // server renders StructuredContent and TextContent from the same
@@ -274,4 +313,90 @@ func textOf(res *sdk.CallToolResult) string {
 		}
 	}
 	return out
+}
+
+// rawFramePOST (SR-9.4) sends caller-supplied JSON-RPC frame bytes to the MCP
+// Streamable HTTP endpoint verbatim and returns the HTTP status code and the
+// full response body. The SDK client will not emit a malformed frame, so the
+// pre-dispatch rejection shapes (missing id, missing params, unknown method,
+// unmarshalable tools/call params) can only be exercised through this raw path.
+// The Accept header carries both JSON and SSE per the Streamable HTTP contract
+// the readiness probe already uses, so the handler answers rather than 406-ing
+// on content negotiation. Consumed by the pre-dispatch, dispatch, and
+// wire-control subtasks so no MCP acceptance file hand-rolls an http.Client for
+// raw frames.
+func rawFramePOST(t *testing.T, baseURL string, frame []byte) (int, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL, bytes.NewReader(frame))
+	if err != nil {
+		t.Fatalf("rawFramePOST: build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("rawFramePOST %q: %v", baseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("rawFramePOST: read body: %v", err)
+	}
+	return resp.StatusCode, body
+}
+
+// jsonRPCError is the JSON-RPC error object (code/message/data) extracted from a
+// response body by extractJSONRPCError. Data is left as raw JSON so a caller
+// that cares about the error's structured payload can decode it against its own
+// shape, while the common code/message assertions need no further unmarshalling.
+type jsonRPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+}
+
+// extractJSONRPCError (SR-9.4) pulls the JSON-RPC error object out of a response
+// body and reports whether one was present. It parses both framings the
+// Streamable HTTP transport may use: a bare JSON-RPC response object, and a
+// text/event-stream body whose data: lines each carry one JSON-RPC frame (the
+// SDK answers a POST with an SSE stream when the client accepts one). found is
+// false when the body carries no error member — a successful result, or a body
+// that is neither shape — so a caller can assert "no error object" without
+// distinguishing the two. The dispatch and wire-control subtasks compare error
+// objects (code/message/data) across a logging-on and a logging-off server
+// through this one extractor rather than re-deriving the framing per file.
+func extractJSONRPCError(t *testing.T, body []byte) (jsonRPCError, bool) {
+	t.Helper()
+	// envelope models just the error member of a JSON-RPC response frame; the
+	// result/id members are irrelevant to error extraction.
+	type envelope struct {
+		Error *jsonRPCError `json:"error"`
+	}
+	tryParse := func(b []byte) (jsonRPCError, bool) {
+		var env envelope
+		if err := json.Unmarshal(b, &env); err != nil || env.Error == nil {
+			return jsonRPCError{}, false
+		}
+		return *env.Error, true
+	}
+	// Bare JSON-RPC object first.
+	if e, ok := tryParse(body); ok {
+		return e, true
+	}
+	// SSE framing: scan data: lines, each a JSON-RPC frame. Return the first
+	// carrying an error member.
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		const dataPrefix = "data:"
+		if !bytes.HasPrefix(line, []byte(dataPrefix)) {
+			continue
+		}
+		payload := bytes.TrimSpace(line[len(dataPrefix):])
+		if e, ok := tryParse(payload); ok {
+			return e, true
+		}
+	}
+	return jsonRPCError{}, false
 }

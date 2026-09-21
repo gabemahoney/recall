@@ -1,6 +1,8 @@
 package mcp
 
-// Schema-enforcement tests for the MCP tool boundary (b.sa4).
+// Schema-enforcement tests for the MCP tool boundary (b.sa4), plus the
+// shared rejection-recorder capture fixture consumed across internal/mcp
+// test files (b.d9w, SR-9.4).
 //
 // Scope: proves that the hand-written input schemas' "additionalProperties":
 // false declaration is now ENFORCED at the tool-call boundary, not merely
@@ -25,9 +27,27 @@ package mcp
 // (those live in status_test.go and the acceptance suites); it asserts only
 // the accept/reject decision at the schema boundary and that valid calls are
 // untouched.
+//
+// # Shared rejection-recorder fixture (SR-9.4)
+//
+// enforcementDeps additionally captures every RecordRejection call so
+// in-package tests can assert pre-core rejection recording without a real
+// store: rejectionCalls counts them and rejections holds the full row
+// (class, tool name, verbatim raw arguments, error text — matching the
+// Deps.RecordRejection signature). Two session-construction shapes are
+// exported to sibling test files (middleware, toolset, invariant):
+//
+//   - newEnforcementSession — the nil-recorder control shape (SR-5.1): the
+//     server is bit-for-bit the pre-feature server, RecordRejection off.
+//   - newEnforcementSessionRecording — the capturing shape: Deps carries a
+//     recorder closure that appends to the recorder's captured rows.
+//
+// Class/tool comparisons in consumers use internal/core (RejectionClass)
+// and the queryToolName/… constants, never string literals.
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +59,17 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
+// rejectionRecord is one captured Deps.RecordRejection call, holding every
+// argument the RejectionRecorderFunc signature carries. rawArgs is the
+// verbatim payload (json.RawMessage) as handed to the recorder — kept
+// unparsed so a consumer can assert on the exact bytes the hook captured.
+type rejectionRecord struct {
+	class     core.RejectionClass
+	attempted string
+	rawArgs   json.RawMessage
+	errText   string
+}
+
 // enforcementDeps returns a Deps bundle whose Query closure records whether
 // it was invoked. The bug's signature is that a violating recall_query
 // reaches QueryFunc and returns a browse success; a recorder proves the
@@ -46,13 +77,25 @@ import (
 // Annotate and Status closures are trivial non-nil stubs (newSDKServer
 // requires all three non-nil); their invocation is tracked too so the
 // annotate/status enforcement cases can assert the same short-circuit.
+//
+// It also captures every Deps.RecordRejection call (SR-9.4): rejectionCalls
+// counts them and rejections holds the full row. These fields are populated
+// only through depsRecording()/newEnforcementSessionRecording — the plain
+// deps()/newEnforcementSession path leaves RecordRejection nil (the SR-5.1
+// control shape), so rejectionCalls stays 0 there.
 type enforcementDeps struct {
 	queryCalls    int
 	annotateCalls int
 	statusCalls   int
+
+	rejectionCalls int
+	rejections     []rejectionRecord
 }
 
-func (d *enforcementDeps) deps() Deps {
+// baseDeps builds the three always-non-nil handler closures shared by both
+// the nil-recorder and capturing construction shapes. RecordRejection is
+// left unset by the caller (deps) or set by depsRecording.
+func (d *enforcementDeps) baseDeps() Deps {
 	return Deps{
 		Query: func(context.Context, core.PageRequest) (*core.Page, error) {
 			d.queryCalls++
@@ -74,6 +117,30 @@ func (d *enforcementDeps) deps() Deps {
 	}
 }
 
+// deps is the SR-5.1 control shape: RecordRejection is nil, so newSDKServer
+// leaves the dispatch middleware unregistered and the server is bit-for-bit
+// the pre-feature server. The schema-enforcement tests below use this shape.
+func (d *enforcementDeps) deps() Deps {
+	return d.baseDeps()
+}
+
+// depsRecording is the capturing shape: RecordRejection appends the full
+// row to d.rejections and bumps d.rejectionCalls. Installing a non-nil
+// RecordRejection arms the middleware and hook sites (per server.go).
+func (d *enforcementDeps) depsRecording() Deps {
+	deps := d.baseDeps()
+	deps.RecordRejection = func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
+		d.rejectionCalls++
+		d.rejections = append(d.rejections, rejectionRecord{
+			class:     class,
+			attempted: attempted,
+			rawArgs:   rawArgs,
+			errText:   errText,
+		})
+	}
+	return deps
+}
+
 // callTool drives one tool call through the in-process registration wiring
 // and returns the result. args is the argument object as a generic map so
 // the test does not import the server-side arg structs; a nil map sends an
@@ -92,12 +159,30 @@ func callTool(t *testing.T, session *InProcessSession, name string, args map[str
 	return res
 }
 
-// newEnforcementSession wires NewInProcess with a fresh recorder and
-// registers cleanup. Returns the live session and the recorder.
+// newEnforcementSession wires NewInProcess with a fresh recorder in the
+// nil-recorder control shape (SR-5.1): RecordRejection is off, so no
+// rejection rows are captured. Returns the live session and the recorder;
+// registers cleanup.
 func newEnforcementSession(t *testing.T) (*InProcessSession, *enforcementDeps) {
 	t.Helper()
 	rec := &enforcementDeps{}
 	session, closeFn, err := NewInProcess(context.Background(), rec.deps())
+	if err != nil {
+		t.Fatalf("NewInProcess: %v", err)
+	}
+	t.Cleanup(closeFn)
+	return session, rec
+}
+
+// newEnforcementSessionRecording wires NewInProcess with a fresh recorder in
+// the capturing shape (SR-9.4): Deps carries the rejection-recorder closure,
+// arming the dispatch middleware and hook sites. After a call that rejects
+// pre-core, rec.rejectionCalls and rec.rejections hold the captured rows.
+// Returns the live session and the recorder; registers cleanup.
+func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforcementDeps) {
+	t.Helper()
+	rec := &enforcementDeps{}
+	session, closeFn, err := NewInProcess(context.Background(), rec.depsRecording())
 	if err != nil {
 		t.Fatalf("NewInProcess: %v", err)
 	}

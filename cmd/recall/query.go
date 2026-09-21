@@ -171,9 +171,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					}
 				}
 				if len(offenders) > 0 {
-					return fmt.Errorf(
+					// Placement rule (shared with annotate.go/ingest.go per
+					// t2.d9w.4i.7z): stamp cli_validation at the point the
+					// validation error value is CONSTRUCTED. Inline checks with
+					// no helper (here, --k, --max-total, --half-life-days) are
+					// stamped at their RunE raise site; parse helpers
+					// (parseTimeFlag, parseFilterPairs) own every error they
+					// return and stamp inside the helper. Error() byte-identity
+					// keeps stderr/exit code unchanged.
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
 						"--cursor is exclusive with fresh-query parameters; remove: %s",
-						strings.Join(offenders, ", "))
+						strings.Join(offenders, ", "))}
 				}
 			}
 
@@ -184,14 +192,14 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// silent default of an explicit value).
 			if kChanged {
 				if k <= 0 {
-					return fmt.Errorf("--k: must be >= 1 (got %d)", k)
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--k: must be >= 1 (got %d)", k)}
 				}
 				if k > core.MaxK {
-					return fmt.Errorf("--k: must be <= %d (got %d)", core.MaxK, k)
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--k: must be <= %d (got %d)", core.MaxK, k)}
 				}
 			}
 			if f.Changed("max-total") && maxTotal <= 0 {
-				return fmt.Errorf("--max-total: must be >= 1 (got %d)", maxTotal)
+				return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--max-total: must be >= 1 (got %d)", maxTotal)}
 			}
 
 			// --half-life-days surface validation (SR-5.3). Reject at
@@ -205,11 +213,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if f.Changed("half-life-days") {
 				switch {
 				case math.IsNaN(halfLifeDays):
-					return fmt.Errorf("--half-life-days: must be a positive finite number (got NaN)")
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--half-life-days: must be a positive finite number (got NaN)")}
 				case math.IsInf(halfLifeDays, 0):
-					return fmt.Errorf("--half-life-days: must be a positive finite number (got %v)", halfLifeDays)
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--half-life-days: must be a positive finite number (got %v)", halfLifeDays)}
 				case halfLifeDays <= 0:
-					return fmt.Errorf("--half-life-days: must be > 0 (got %v)", halfLifeDays)
+					return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--half-life-days: must be > 0 (got %v)", halfLifeDays)}
 				}
 			}
 
@@ -303,6 +311,16 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithQueryLogging(queryLoggingEnabled),
 			)
 			if err != nil {
+				// BOUNDARY (t2.d9w.4i.7z): everything below arrives FROM the
+				// core.QueryPageStateDir call — it is post-core and is NOT
+				// stamped cli_validation. QueryRefusalError, CursorError, and
+				// UnknownModeError read like input validation but originate in
+				// the core, so they stay UNWRAPPED (SR-2.2 default-deny: no
+				// stamp => no row). Likewise unstamped above this line:
+				// resolveStateDir/resolveEmbedder/config.ResolveQueryLogging/
+				// serve.OpenOneshotAvailability (environment resolution) and
+				// core.NewFilter (a core call; its only rejection is shadowed
+				// by parseFilterPairs).
 				// SR-8 query-refusal gate: the availability aggregator
 				// closed the query path. Surface the BARE reason
 				// string so CLI stderr carries the reason CONSTANT
@@ -425,7 +443,10 @@ func parseTimeFlag(name, raw string) (time.Time, error) {
 	}
 	t, err := time.Parse(time.RFC3339, raw)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%s: not a valid RFC3339 timestamp: %w", name, err)
+		// Stamped cli_validation inside the helper (placement rule in the
+		// RunE cursor-exclusivity comment): this is the only error the
+		// helper returns and it is pre-core input validation.
+		return time.Time{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("%s: not a valid RFC3339 timestamp: %w", name, err)}
 	}
 	return t, nil
 }
@@ -445,7 +466,9 @@ func parseFilterPairs(raw []string) ([]core.KV, error) {
 		idx := strings.IndexByte(s, '=')
 		if idx < 0 {
 			if s == "" {
-				return nil, fmt.Errorf("--filter %q: empty key", s)
+				// Stamped cli_validation inside the helper (placement rule
+				// in the RunE cursor-exclusivity comment).
+				return nil, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--filter %q: empty key", s)}
 			}
 			out = append(out, core.KV{Key: s})
 			continue
@@ -453,7 +476,7 @@ func parseFilterPairs(raw []string) ([]core.KV, error) {
 		key := s[:idx]
 		val := s[idx+1:]
 		if key == "" {
-			return nil, fmt.Errorf("--filter %q: empty key", s)
+			return nil, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--filter %q: empty key", s)}
 		}
 		out = append(out, core.KV{Key: key, Value: val, ValueSet: true})
 	}

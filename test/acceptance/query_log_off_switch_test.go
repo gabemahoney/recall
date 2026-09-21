@@ -289,10 +289,10 @@ func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout)
 	defer cancel()
 
-	// serveEnv() strips nothing named RECALL_QUERY_LOG, and we append the
-	// bogus value LAST so os/exec's KEY=VALUE last-wins rule guarantees the
-	// subprocess resolves it (SR-4 hard-fail), regardless of the developer
-	// shell's own posture.
+	// serveEnv() strips any RECALL_QUERY_LOG on the developer's shell so the
+	// child env is neutral, and we append the bogus value LAST via extraEnv so
+	// os/exec's KEY=VALUE last-wins rule guarantees the subprocess resolves it
+	// (SR-4 hard-fail), regardless of the developer shell's own posture.
 	cmd, buf, mcpPort, _ := startServe(t, ctx, stateDir,
 		config.QueryLogEnvVar+"="+queryLogBogusValue)
 	defer func() {

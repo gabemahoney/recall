@@ -32,6 +32,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
@@ -89,7 +90,13 @@ func newIngestSlackForgetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.
 		RunE: func(cmd *cobra.Command, args []string) error {
 			channelID := args[0]
 			if channelID == "" {
-				return errors.New("channel ID is required")
+				// Pre-core input validation: ExactArgs(1) admits an empty
+				// string, so this is a genuine cli_validation rejection.
+				// Stamped at the RunE raise site (placement rule in
+				// query.go/annotate.go per t2.d9w.4i.7z). The ErrForgetNoItems
+				// reshape below is execution-time (from serve.ForgetSlackChannel)
+				// and resolveStateDir is environment resolution — both UNWRAPPED.
+				return &rejectionError{class: core.RejectionCLIValidation, err: errors.New("channel ID is required")}
 			}
 			stateDir, err := resolveStateDir(flags)
 			if err != nil {
