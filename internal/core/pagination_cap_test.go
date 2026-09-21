@@ -239,6 +239,15 @@ func TestQueryPage_QuotaExhaustedResume_ReturnsEmpty(t *testing.T) {
 	if page.HasMore {
 		t.Errorf("quota-exhausted resume: HasMore=true, want false")
 	}
+	// b.rgh: the quota<=0 early-return path runs no fetch, so it cannot
+	// compute the truncation boolean itself and is consciously left
+	// signal-free (MoreBeyondBudget=false, pagination_engine.go:~234). Not
+	// a lie — the page that actually exhausted the budget already flipped
+	// the boolean true at the boundary. If a future change starts asserting
+	// truncation on this dead path, this assertion catches it.
+	if page.MoreBeyondBudget {
+		t.Errorf("quota<=0 early-return page is consciously signal-free; MoreBeyondBudget must be false, got true")
+	}
 	assertCursorFieldAbsent(t, page)
 }
 

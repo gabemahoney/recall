@@ -5,9 +5,10 @@ package mcp
 //
 //   - recall_query    — thin wrapper around core.QueryPage; the
 //                       structured result is the same *core.Page JSON
-//                       shape (`{results, has_more, cursor}`) the CLI
-//                       emits, so an MCP-speaking agent sees byte-
-//                       identical page fields to a --json CLI caller.
+//                       shape (`{results, has_more, more_beyond_budget,
+//                       cursor}`) the CLI emits, so an MCP-speaking agent
+//                       sees byte-identical page fields to a --json CLI
+//                       caller.
 //   - recall_annotate — thin wrapper around core.Annotate; the
 //                       structured result is a verbatim
 //                       core.AnnotateResult so SR-5.5's single
@@ -344,7 +345,8 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"with the token alone (extra words dilute the match); enumerations (\"every mention of X\") -> lexical, no unrequested filters; " +
 	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse (ranked order is relevance, not recency). " +
 	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
-	"Results are the shared paginated envelope: {results, has_more, cursor}; browse responses add total_matching. " +
+	"Results are the shared paginated envelope: {results, has_more, more_beyond_budget, cursor}; browse responses add total_matching. " +
+	"more_beyond_budget is false on every page until a budget-exhausted terminal page flips it true: it means you delivered max_total but more matching items exist — raise max_total to get them. " +
 	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters. " +
 	"On a fresh query (no cursor) the intent parameter is REQUIRED: pass the underlying natural-language question verbatim; it is forbidden alongside a cursor."
 

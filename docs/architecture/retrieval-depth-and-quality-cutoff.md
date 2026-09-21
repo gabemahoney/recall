@@ -108,8 +108,10 @@ population is **163 envelopes**. Commands in the appendix.
 
 Browse order is `timestamp DESC, id DESC`; depth doesn't affect ordering, and
 `total_matching` already reports the true population (b.b81). The cap is
-purely a delivery budget, and its dishonest exhaustion signal is b.rgh's
-territory (the 186→100 enumeration repro lives in b.h7s). Nothing new here.
+purely a delivery budget; its exhaustion is announced truthfully on every
+mode by the `more_beyond_budget` boolean (b.rgh — the 186→100 enumeration repro
+lives in b.h7s). The exact remaining/total count on ranked modes remains this
+document's open territory (b.wxp). Nothing new here.
 
 ### Lexical — bites only on broad queries; recoverable
 

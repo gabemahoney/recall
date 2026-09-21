@@ -222,6 +222,13 @@ func TestQueryPage_CleanBoundary_MaxTotalAtPageEnd(t *testing.T) {
 		t.Errorf("page 2: NextCursor=%v; clean-boundary requires nil (design pin: absent)",
 			*page2.NextCursor)
 	}
+	// b.rgh: this is a budget-exhausted terminal page — delivered==max_total
+	// (8) while the corpus still has candidates (N>=9). The chain stopped on
+	// the delivery budget, not genuine exhaustion, so the truthful-truncation
+	// boolean must be true.
+	if !page2.MoreBeyondBudget {
+		t.Errorf("page 2: MoreBeyondBudget=false; budget exhausted at page end with candidates remaining must carry true (b.rgh)")
+	}
 }
 
 // TestQueryPage_MidPageCap_TruncatesPage pins the mid-page truncation

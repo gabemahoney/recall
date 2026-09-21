@@ -258,7 +258,7 @@ score. On a browse response the table is followed by a trailer line —
 `--- showing newest N of TOTAL matching (browse is newest-first; add query text
 to rank over the full history)` — surfacing the [`total_matching`](#browse-total_matching)
 magnitude; the trailer is absent on ranked responses. JSON: the shared
-`*core.Page` struct — `{results, has_more, cursor?, total_matching?, request_id?}` —
+`*core.Page` struct — `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?}` —
 byte-identical to the MCP responses.
 
 `request_id` is a page-level field (not a per-result field): an RFC 4122 v4
@@ -547,8 +547,11 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
 
-Response: the shared `{results, has_more, cursor?, total_matching?, request_id?}`
-JSON envelope. Browse responses add [`total_matching`](#browse-total_matching); it
+Response: the shared `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?}`
+JSON envelope, including the `more_beyond_budget` truncation-honesty flag (see
+[more_beyond_budget](#more_beyond_budget)), which lands identically on both
+surfaces. Browse responses add
+[`total_matching`](#browse-total_matching); it
 is absent on ranked responses. `request_id` is the page-level id described in the
 CLI [`recall query` Output](#output) section (mint-on-fresh-query,
 echoed-unchanged-on-continuation, absent-not-empty); on a refused query it rides
@@ -678,16 +681,47 @@ Every page response carries a boolean `has_more` field. When `has_more` is
 empty value). A caller should not attempt to resume after receiving
 `has_more: false`.
 
-Pagination stops at `max_total` even if more candidates exist:
-
-```json
-{"results": [...], "has_more": false}
-```
-
 `has_more` signals only that a next page exists under the current cursor chain;
 it does not convey how much of the matching population remains uncovered. On
 browse responses that magnitude is carried separately by
 [`total_matching`](#browse-total_matching).
+
+### more_beyond_budget
+
+Every page response also carries a plain boolean `more_beyond_budget` field
+(present on every page, not omitted). It is `false` on every page except the
+terminal page of a chain that stopped because the delivery budget (`max_total`)
+was exhausted while matching candidates remained, where it is `true`. It means:
+**"you were delivered `max_total` results; more matching items exist; raise
+`--max-total` / `max_total` to retrieve them."** No count is provided.
+
+`more_beyond_budget` is mutually exclusive with `has_more`: `has_more: true`
+implies the budget was not exhausted, so `more_beyond_budget` is `true` only on
+a terminal, cursorless page. It resolves the ambiguity a caller paginating to the
+end would otherwise face — a budget-exhausted terminal page is `has_more: false`
+with no cursor, byte-shape-identical to genuine completion:
+
+```json
+{"results": [...], "has_more": false, "more_beyond_budget": true}
+```
+
+versus a genuinely complete chain (the caller has everything):
+
+```json
+{"results": [...], "has_more": false, "more_beyond_budget": false}
+```
+
+The field lands identically on both surfaces (CLI `--json` and MCP), because
+both marshal the same `*core.Page` struct verbatim. In the CLI human table a
+budget-exhausted terminal page prints a truthful trailer line —
+`--- delivery budget (max-total) reached; more matching results exist — raise
+--max-total to retrieve them` — where genuine completion prints
+`--- (no more results)`.
+
+`more_beyond_budget` carries only the boolean signal, not a magnitude. The exact
+remaining/total count on ranked modes (`semantic`/`lexical`/`hybrid`) is deferred
+(idea bee b.wxp); today no such count is emitted. On browse the population
+magnitude is available separately via [`total_matching`](#browse-total_matching).
 
 ### Browse total_matching
 
