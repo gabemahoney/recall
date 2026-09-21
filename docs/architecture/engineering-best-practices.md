@@ -164,6 +164,114 @@ signal over the whole tree:
 
 ---
 
+## Test artifact & disk hygiene
+
+**Rule:** Every artifact a test run or an Apiary run writes must have a named
+owner that removes it, or must live in a single reused location that cannot
+accumulate. The development host's home filesystem is finite and shared by
+other bots; test scratch that assumes a cleaner that isn't there fills it and
+takes down unrelated work. (The incident that motivated this rule: a 49 GB home
+filesystem shared by seven bots, filled by leaked temp dirs.)
+
+### The environment fact this section exists for
+
+`os.TempDir()` / `$TMPDIR` on our hosts does **not** resolve to a
+reboot-cleared tmpfs. It resolves onto the **home filesystem** (`/tmp` and
+`~/.horde-tmp` are the same directory here) with **no reaper** — nothing ever
+deletes what lands there. Any code or habit that assumes "$TMPDIR is reaped by
+the OS" is wrong on this machine and leaks until the disk is full.
+
+### Temp dirs in test code
+
+- **Never assume `$TMPDIR` is reaped.** It is not (see above).
+- **Every `os.MkdirTemp` must have an owner that removes it** — `t.Cleanup`,
+  a package `TestMain` that removes after `m.Run()`, or a `defer`. A
+  per-invocation random dir with no remover is a leak, full stop.
+- **For process-lifetime build artifacts** (a compiled `recall` binary built
+  once behind `sync.Once`, where there is no single test to attach a cleanup
+  to), do **not** mint a fresh random dir per run. Use the testkit
+  stable-build-dir mechanism: `testkit.StableBuildDir(name)` returns a
+  deterministic reused directory under `<cache base>/recall-testkit/<name>`,
+  and `testkit.EnsureStableArtifact(dir, build)` runs the build under a
+  cross-process flock so parallel `go test` processes can't interleave writes.
+  One reused dir replaces N random ones — there is nothing random left behind
+  to leak. This is the sanctioned pattern; copy it, don't reinvent a fresh
+  `os.MkdirTemp` build helper.
+- **The stable-dir cache base is fixed at package init, not per call.**
+  `StableBuildDir` resolves its `<cache base>` (`os.UserCacheDir()`, falling
+  back to `os.TempDir()`) once when the `testkit` package initializes — before
+  any test body runs — and holds it for the process. A test that later swaps
+  `$HOME` or `$XDG_CACHE_HOME` (e.g. `cmd/recall`'s `isolate()`, which does
+  `t.Setenv("HOME", t.TempDir())`) does **not** redirect the stable dir, and
+  must not assume it does: the path is the process-launch cache base, not the
+  per-test one. A hermetic test that needs the stable dir under its own
+  location overrides the `stableCacheBase` package var for the test's duration
+  (see `testkit/tempdirs_test.go`) — setting `XDG_CACHE_HOME` inside the test
+  is a no-op against the already-resolved base. That override seam is
+  testkit-internal: `stableCacheBase` is unexported, so only tests inside
+  package `testkit` can swap it. Tests in other packages have no such override
+  and must not depend on the stable dir's location.
+
+### Requirement A — delete test artifacts once no longer needed
+
+Artifacts that orchestrators and workers generate during Apiary work are in
+scope too, not just the Go suites' temp trees.
+
+- **Ad-hoc scratch outside the repo.** Probe output, dispatch prompts, and
+  analysis files written to `/tmp` during grooming/implementation runs must be
+  deleted once the run that produced them is done. They accumulate silently
+  and no skill otherwise removes them.
+- **`/tmp/claude-1000` is live session state for all bots and must NEVER be
+  touched by any sweep.** It is not scratch — it is running-session state.
+  Exclude it explicitly from every cleanup command.
+- **Sweeps target only exact self-created prefixes.** `/tmp` (=
+  `~/.horde-tmp`) is shared by seven bots. Other repos own `postinstall-test-*`,
+  `config-test-*`, `archive-test-*`, and `~/.cache/go-build` — never sweep
+  those. Match the specific prefix your own run created and nothing broader.
+
+### Eval-output retention rule
+
+Eval JSON under `test/eval/results/` is committed by convention, so it grows
+monotonically unless pruned. The rule:
+
+- **Evidence stays.** An eval run tied to a ticket's argument — cited in the
+  ticket as the basis for a conclusion — stays in git as a durable artifact.
+- **Transient runs are deleted** after their conclusion is recorded in the
+  ticket. Once the number in the ticket says what the run was for, the raw
+  JSON is no longer load-bearing; remove it in the same change that records
+  the conclusion.
+- This is **forward-looking.** Do not retroactively delete existing runs that
+  are cited as evidence (e.g. the `b.h7s-groom-*` runs) — they are the record
+  a ticket's argument rests on.
+
+### Abandoned worktrees
+
+`teardown_worktree` is the only thing that removes a `/do-bee` worktree, and
+it is skipped whenever a run is killed or interrupted — so orphans persist.
+
+- **The orchestrator that spawned a run owns its orphans.** During its next
+  session on a given repo, it checks for and removes worktrees it created that
+  no longer have a live run.
+- **Confirm with the owner before removing,** and **never delete a worktree
+  with uncommitted work without surfacing it first** — a killed run may have
+  left in-progress edits worth recovering (deliberately preserved worktrees
+  exist for exactly this reason).
+
+### Requirement B — pre-flight disk check before a long suite
+
+Before launching a long test suite (acceptance or eval), check free space —
+`df -h "$HOME"` (or equivalent). If free space is below a sensible floor
+(**~8 GB**), first clean your own stale `recall-*` scratch; if that doesn't
+clear it, **stop and escalate rather than running.** A full acceptance/eval
+run can consume a meaningful fraction of the remaining headroom, and a
+disk-full failure mid-run cascades into unrelated bots' work.
+
+With the leak fixed (stable reused build dir), steady-state consumption is
+near zero, so this is a cheap safety net — not a routine necessity, and not a
+substitute for the stable-dir pattern above.
+
+---
+
 ## Review prioritization
 
 Not all findings are equal. Review passes report in this order:

@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 const isolationCmdTimeout = 60 * time.Second
@@ -73,11 +74,30 @@ type isolationShared struct {
 
 // ensureIsolationShared builds the immutable isolation artifacts (binary +
 // drained state + wrapper + lookups) exactly once per `go test` run and
-// returns the same result to every caller. Mirrors the sync.Once triple in
-// testkit/surfacerunner.go's EnsureRecallBinary: the build output lives in
-// an os.MkdirTemp tree that is intentionally NOT registered for test
-// cleanup — sync.Once means there is no single owning test to attach a
-// Cleanup to, so the tree lives under $TMPDIR and is reaped by the OS.
+// returns the same result to every caller.
+//
+// The build output lives in a STABLE, reused directory
+// (testkit.StableBuildDir) under the OS cache dir, NOT a fresh os.MkdirTemp
+// tree per test process. The old code minted a random
+// "recall-isolation-shared-" dir per invocation and never removed it, on
+// the false premise that "$TMPDIR is reaped by the OS" — untrue on the
+// shared VM this repo is developed on, where os.TempDir() lands on the home
+// filesystem with no reaper (b.r1z; 13 leaked dirs, ~72 MB each — the
+// largest per-directory footprint of the leak). A single reused location is
+// self-limiting at exactly one directory.
+//
+// Unlike the pure build-a-binary helpers, this dir holds POPULATED SQLite
+// state: BuildState opens a store and ingests the corpus, which is not
+// idempotent against a pre-existing recall.db (it would double-ingest and
+// corrupt attribution). So the build closure clears the reused dir's own
+// children before repopulating — a clean slate every run, still one stable
+// dir. EnsureStableArtifact serialises the clear+rebuild behind a per-dir
+// LOCK_EX and then DOWNGRADES to a shared lock that it holds for the LIFE OF
+// THE PROCESS. That shared lock covers not just the build but the read-only
+// query phase that follows: no other `go test` process can take LOCK_EX to
+// clear or rebuild this dir while this process is still querying the state,
+// so the populated recall.db cannot be pulled out from under an in-flight
+// TestIsolation* subtest.
 var (
 	isolationSharedOnce   sync.Once
 	isolationSharedResult *isolationShared
@@ -105,26 +125,43 @@ func buildIsolationShared(ctx context.Context) (*isolationShared, error) {
 		return nil, err
 	}
 
-	root, err := os.MkdirTemp("", "recall-isolation-shared-")
+	root, err := testkit.StableBuildDir("isolation-shared")
 	if err != nil {
-		return nil, fmt.Errorf("mkdir shared root: %w", err)
+		return nil, fmt.Errorf("stable shared root: %w", err)
 	}
 	binDir := filepath.Join(root, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return nil, err
-	}
 	stateDir := filepath.Join(root, "eval-state")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return nil, err
-	}
 	wrapperDir := filepath.Join(root, "wrapper")
 
-	bin, err := BuildRecallBinary(ctx, binDir)
-	if err != nil {
-		return nil, err
-	}
-	state, err := BuildState(ctx, recs, conceptsPath, stateDir)
-	if err != nil {
+	var (
+		bin   string
+		state *State
+	)
+	if err := testkit.EnsureStableArtifact(root, func(root string) error {
+		// Rebuild in place: clear only the children WE created under our
+		// own stable dir (never the temp root, never anything we didn't
+		// make), so BuildState always ingests into a fresh recall.db.
+		for _, sub := range []string{binDir, stateDir, wrapperDir} {
+			if err := os.RemoveAll(sub); err != nil {
+				return fmt.Errorf("clear %q: %w", sub, err)
+			}
+		}
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			return err
+		}
+		bin, err = BuildRecallBinary(ctx, binDir)
+		if err != nil {
+			return err
+		}
+		state, err = BuildState(ctx, recs, conceptsPath, stateDir)
+		if err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	// Sanity-check BuildState produced the store file at the canonical

@@ -88,47 +88,28 @@ const serveReadinessTimeout = 15 * time.Second
 // exit within a few hundred ms.
 const serveShutdownTimeout = 20 * time.Second
 
-// binOnce guards a single `go build` per test invocation so the four
-// scenarios share one binary. Placed at package scope because Go's
-// -run filter may skip earlier tests; the first to call requireRecallBin
-// pays the build cost.
-var (
-	binOnce sync.Once
-	binPath string
-	binErr  error
-)
-
-// requireRecallBin builds the recall binary once per `go test`
-// invocation and returns the absolute path. Errors are fatal — no
-// subprocess test can proceed without a binary. The binary is placed
-// in an os.MkdirTemp directory that is intentionally NOT cleaned up
-// per test (sync.Once means we don't know which test to attach the
-// cleanup to); the whole tree lives under $TMPDIR and is reaped by
-// the OS.
+// requireRecallBin returns the absolute path of the recall binary,
+// building it once per `go test` invocation. Errors are fatal — no
+// subprocess test can proceed without a binary.
+//
+// This delegates to testkit.EnsureRecallBinary rather than building its
+// own copy: both compile the identical ./cmd/recall main package, so the
+// old private sync.Once + `go build` here was a duplicate of the testkit
+// helper. Deduping also inherits the b.r1z leak fix: the binary now lives
+// in testkit's STABLE, reused build dir (StableBuildDir) instead of a
+// fresh os.MkdirTemp tree per test process. The old code minted a random
+// "recall-serve-lifecycle-" dir per invocation and never removed it, on
+// the false premise that "$TMPDIR is reaped by the OS" — untrue on the
+// shared VM this repo is developed on, where os.TempDir() lands on the
+// home filesystem with no reaper (b.r1z; 227 leaked dirs, 4.72 GB). A
+// single reused location is self-limiting at one directory.
 func requireRecallBin(t *testing.T) string {
 	t.Helper()
-	binOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "recall-serve-lifecycle-")
-		if err != nil {
-			binErr = fmt.Errorf("mkdir: %w", err)
-			return
-		}
-		binPath = filepath.Join(dir, "recall")
-		// Test working directory is test/acceptance/; module root is
-		// two levels up. Building the ./cmd/recall main package
-		// yields the same binary an operator's `go install` would.
-		cmd := exec.Command("go", "build", "-o", binPath, "./cmd/recall")
-		cmd.Dir = "../.."
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			binErr = fmt.Errorf("go build recall: %v\n%s", err, out)
-			return
-		}
-	})
-	if binErr != nil {
-		t.Fatalf("build recall: %v", binErr)
+	bin, err := testkit.EnsureRecallBinary()
+	if err != nil {
+		t.Fatalf("build recall: %v", err)
 	}
-	return binPath
+	return bin
 }
 
 // pickFreePort binds :0 on loopback, reads the resolved port, closes

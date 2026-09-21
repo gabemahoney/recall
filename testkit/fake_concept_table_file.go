@@ -62,10 +62,22 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 }
 
 // Process-wide fake concept table cache. Written once per `go test`
-// invocation into an os.MkdirTemp directory that is intentionally not
-// registered for cleanup — sync.Once means we don't know which test
-// to attach a Cleanup to. Same discipline as EnsureRecallBinary; the
-// whole tree lives under $TMPDIR and is reaped by the OS.
+// invocation into a STABLE, reused directory (StableBuildDir) rather than
+// a fresh os.MkdirTemp tree per test process. The old code minted a random
+// dir per invocation and never removed it, assuming "$TMPDIR is reaped by
+// the OS" — false on the shared VM this repo is developed on (b.r1z; 560
+// leaked dirs — tiny at 8 KB each, but the clearest proof the leak pattern
+// propagates by copy-paste). A single reused location is self-limiting at
+// one directory. Same discipline as EnsureRecallBinary.
+//
+// The stable dir is shared across every worktree and parallel `go test`
+// process (all bots run as user `horde`). The old plain os.WriteFile
+// truncated the shared JSON in place, so a parallel reader could observe an
+// empty or partial file inside the truncate-write window. Two guards, same
+// as EnsureRecallBinary: EnsureStableArtifact holds LOCK_SH for the life of
+// this process (blocking any concurrent rebuilder's LOCK_EX until we exit),
+// and WriteFileAtomic writes to a temp name + os.Rename so a reader sees
+// either the old or the new file, never a truncated one.
 var (
 	sharedFakeConceptTableOnce sync.Once
 	sharedFakeConceptTablePath string
@@ -97,16 +109,18 @@ func EnsureFakeConceptTablePath() (string, error) {
 			sharedFakeConceptTableErr = fmt.Errorf("marshal concept table: %w", err)
 			return
 		}
-		dir, err := os.MkdirTemp("", "recall-testkit-fake-tier-")
+		dir, err := StableBuildDir("fake-concept-table")
 		if err != nil {
-			sharedFakeConceptTableErr = fmt.Errorf("mkdir: %w", err)
+			sharedFakeConceptTableErr = err
 			return
 		}
 		sharedFakeConceptTablePath = filepath.Join(dir, FakeConceptTableFilename)
-		if err := os.WriteFile(sharedFakeConceptTablePath, blob, 0o600); err != nil {
-			sharedFakeConceptTableErr = fmt.Errorf("write %q: %w", sharedFakeConceptTablePath, err)
-			return
-		}
+		sharedFakeConceptTableErr = EnsureStableArtifact(dir, func(string) error {
+			if err := WriteFileAtomic(sharedFakeConceptTablePath, blob, 0o600); err != nil {
+				return fmt.Errorf("write %q: %w", sharedFakeConceptTablePath, err)
+			}
+			return nil
+		})
 	})
 	if sharedFakeConceptTableErr != nil {
 		return "", sharedFakeConceptTableErr
