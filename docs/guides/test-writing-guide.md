@@ -67,8 +67,10 @@ llama-server sidecars carry the `release` build tag and run only through
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes
   it (`t.Cleanup`, a package `TestMain` after `m.Run()`, or `defer`); for
   `sync.Once`-style build artifacts, use the testkit stable-build-dir helpers
-  (`testkit.StableBuildDir` / `testkit.BuildIntoStableDir`) instead of a fresh
-  random dir per run. The environment fact behind this (no `$TMPDIR` reaper),
+  (`testkit.StableBuildDir` / `testkit.EnsureStableArtifact`) instead of a fresh
+  random dir per run. Note the stable dir's cache base is fixed at `testkit`
+  package init, so a test that swaps `$HOME`/`$XDG_CACHE_HOME` does not
+  redirect it. The environment fact behind this (no `$TMPDIR` reaper),
   the mechanism details, and the rest of the rules (eval-output retention,
   `/tmp` scratch hygiene, and the pre-flight disk check before long suites)
   live in

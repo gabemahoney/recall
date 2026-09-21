@@ -63,22 +63,63 @@ import (
 // tooling owns.
 const stableRootName = "recall-testkit"
 
+// stableCacheBase is the resolved cache base directory under which the
+// stable root lives. It is resolved EAGERLY at package initialization
+// (resolveCacheBase, below) — deliberately NOT lazily inside StableBuildDir —
+// so that tests which mutate $HOME / $XDG_CACHE_HOME (e.g. cmd/recall's
+// isolate() helper, which does t.Setenv("HOME", t.TempDir())) cannot bake a
+// per-test, soon-to-be-deleted directory into the shared stable path.
+//
+// # Why eager, not lazy (b.r1z reopened)
+//
+// The original b.r1z fix resolved os.UserCacheDir() lazily, the first time
+// StableBuildDir ran, behind the caller's process-wide sync.Once. On this
+// repo that first call happens from inside cmd/recall's isolate(), AFTER it
+// has already done t.Setenv("HOME", t.TempDir()). os.UserCacheDir() reads
+// $HOME, so the first test's ephemeral temp HOME got frozen into the cached
+// stable path. When that test finished, Go deleted its TempDir, and every
+// later test read a fake-concept-table path that no longer existed — 56
+// failures in cmd/recall. Package init runs before any test body (Go
+// guarantees package-level var/init() initialization completes before
+// TestMain and before any Test runs), so resolving here captures the real,
+// process-launch $HOME once and is immune to later per-test env swaps.
+//
+// It is a var (not a const) so the hermetic tests in tempdirs_test.go can
+// override it directly for the duration of a test, exercising path resolution
+// against a known base without touching process env.
+var stableCacheBase = resolveCacheBase()
+
+// resolveCacheBase computes the cache base directory from the current
+// environment. Called once at package init to seed stableCacheBase. The
+// hermetic tests inject a base by overriding stableCacheBase directly;
+// TestResolveCacheBase_FallsBackToTempDir calls this instead, pinning env only
+// to force the os.UserCacheDir() error path and verify the os.TempDir()
+// fallback.
+func resolveCacheBase() string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return base
+}
+
 // StableBuildDir returns the absolute path of a deterministic, reused
 // scratch directory named `name` under the testkit stable root, creating
 // it if absent. Unlike os.MkdirTemp it does NOT mint a fresh random dir per
 // call: every process in every `go test` invocation resolves the SAME path,
 // so nothing accumulates. Callers rebuild their artifact in place.
 //
+// The base directory is resolved EAGERLY at package init (stableCacheBase),
+// not on this call, so a test that has swapped $HOME / $XDG_CACHE_HOME before
+// the first StableBuildDir cannot poison the shared path — see the
+// stableCacheBase doc comment for the b.r1z-reopened failure this prevents.
+//
 // The directory is intentionally NOT registered for cleanup and that is
 // correct here (unlike the old leaking helpers): it is a single fixed,
 // reused location, not one-random-dir-per-run, so it is self-limiting at
 // exactly one directory regardless of how many test runs occur.
 func StableBuildDir(name string) (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil || base == "" {
-		base = os.TempDir()
-	}
-	dir := filepath.Join(base, stableRootName, name)
+	dir := filepath.Join(stableCacheBase, stableRootName, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("create stable build dir %q: %w", dir, err)
 	}

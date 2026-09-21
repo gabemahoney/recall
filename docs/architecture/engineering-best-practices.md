@@ -191,12 +191,26 @@ the OS" is wrong on this machine and leaks until the disk is full.
   once behind `sync.Once`, where there is no single test to attach a cleanup
   to), do **not** mint a fresh random dir per run. Use the testkit
   stable-build-dir mechanism: `testkit.StableBuildDir(name)` returns a
-  deterministic reused directory under `os.UserCacheDir()/recall-testkit/<name>`,
-  and `testkit.BuildIntoStableDir(dir, build)` runs the build under a
+  deterministic reused directory under `<cache base>/recall-testkit/<name>`,
+  and `testkit.EnsureStableArtifact(dir, build)` runs the build under a
   cross-process flock so parallel `go test` processes can't interleave writes.
   One reused dir replaces N random ones — there is nothing random left behind
   to leak. This is the sanctioned pattern; copy it, don't reinvent a fresh
   `os.MkdirTemp` build helper.
+- **The stable-dir cache base is fixed at package init, not per call.**
+  `StableBuildDir` resolves its `<cache base>` (`os.UserCacheDir()`, falling
+  back to `os.TempDir()`) once when the `testkit` package initializes — before
+  any test body runs — and holds it for the process. A test that later swaps
+  `$HOME` or `$XDG_CACHE_HOME` (e.g. `cmd/recall`'s `isolate()`, which does
+  `t.Setenv("HOME", t.TempDir())`) does **not** redirect the stable dir, and
+  must not assume it does: the path is the process-launch cache base, not the
+  per-test one. A hermetic test that needs the stable dir under its own
+  location overrides the `stableCacheBase` package var for the test's duration
+  (see `testkit/tempdirs_test.go`) — setting `XDG_CACHE_HOME` inside the test
+  is a no-op against the already-resolved base. That override seam is
+  testkit-internal: `stableCacheBase` is unexported, so only tests inside
+  package `testkit` can swap it. Tests in other packages have no such override
+  and must not depend on the stable dir's location.
 
 ### Requirement A — delete test artifacts once no longer needed
 
