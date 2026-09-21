@@ -425,7 +425,8 @@ state-directory database (`recall.db`, §1). The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
 
-Two tables hold the log:
+Three tables hold the log — the two query tables below, plus `invocation_log`
+for rejected invocations (documented under the evidence contract further down):
 
 - `query_log` — one row per executed query or fresh refusal: `request_id`,
   `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
@@ -500,7 +501,7 @@ sqlite3 "$RECALL_STATE_DIR/recall.db" \
 
 ### The invocation log — evidence contract
 
-`RECALL_QUERY_LOG` gates a second table under the same switch: `invocation_log`
+`RECALL_QUERY_LOG` gates a further table under the same switch: `invocation_log`
 records CLI and MCP invocations that `recall` *rejected* before they ever became
 a query — parse failures, validation failures, and MCP dispatch/schema/handler
 rejections. A rejected invocation never minted a `request_id` and produced no
@@ -537,11 +538,13 @@ value exists and no class is ever derived from error prose:
 - `mcp_handler` — a handler-level validation rejection, after schema validation
   but before the core call.
 
-**Two pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame and a
+**Three pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
 call to an unknown JSON-RPC method (a method name the server does not implement,
 e.g. `no/such/method` — the well-known methods `initialize`, `tools/list`, and
-`tools/call` are all served normally) are turned away before the dispatch hook
-observes them, so neither writes an `invocation_log` row.
+`tools/call` are all served normally), and a `tools/call` whose params fail to
+unmarshal (the SDK screens the request shape before the receiving middleware, and
+the stdio bridge rejects it locally without forwarding) are turned away before the
+dispatch hook observes them, so none writes an `invocation_log` row.
 
 **Absence is ambiguous.** A rejection that produced no row can mean any of three
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
