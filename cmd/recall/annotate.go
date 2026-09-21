@@ -162,30 +162,35 @@ func parseAnnotateRef(args []string, source, externalID string) (core.ItemRef, e
 	haveExternalID := externalID != ""
 	haveExternalForm := haveSource || haveExternalID
 
+	// Placement rule (shared with query.go/ingest.go per t2.d9w.4i.7z):
+	// stamp cli_validation at the point the validation error value is
+	// CONSTRUCTED. This helper owns every error it returns and they are all
+	// pre-core input validation, so each is stamped inside the helper.
+	// Error() byte-identity keeps stderr/exit code unchanged.
 	if havePositional && haveExternalForm {
-		return core.ItemRef{}, fmt.Errorf(
-			"item reference: positional <item-id> and --source/--external-id are mutually exclusive; supply exactly one form")
+		return core.ItemRef{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
+			"item reference: positional <item-id> and --source/--external-id are mutually exclusive; supply exactly one form")}
 	}
 	if !havePositional && !haveExternalForm {
-		return core.ItemRef{}, fmt.Errorf(
-			"item reference: supply either a positional <item-id> or both --source and --external-id")
+		return core.ItemRef{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
+			"item reference: supply either a positional <item-id> or both --source and --external-id")}
 	}
 	if havePositional {
 		id, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
 		if err != nil {
-			return core.ItemRef{}, fmt.Errorf(
-				"item reference: positional <item-id> %q: not a valid integer: %w", args[0], err)
+			return core.ItemRef{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
+				"item reference: positional <item-id> %q: not a valid integer: %w", args[0], err)}
 		}
 		if id <= 0 {
-			return core.ItemRef{}, fmt.Errorf(
-				"item reference: positional <item-id> %q: must be > 0", args[0])
+			return core.ItemRef{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
+				"item reference: positional <item-id> %q: must be > 0", args[0])}
 		}
 		return core.ItemRefByID(id), nil
 	}
 	if !haveSource || !haveExternalID {
-		return core.ItemRef{}, fmt.Errorf(
+		return core.ItemRef{}, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf(
 			"item reference: --source and --external-id must be supplied together (got --source=%q, --external-id=%q)",
-			source, externalID)
+			source, externalID)}
 	}
 	return core.ItemRefByExternal(source, externalID), nil
 }
@@ -202,12 +207,15 @@ func parseSetEntries(raw []string) ([]core.AnnotateEntry, error) {
 	for _, s := range raw {
 		idx := strings.IndexByte(s, '=')
 		if idx < 0 {
-			return nil, fmt.Errorf("--set %q: expected key=value", s)
+			// Stamped cli_validation inside the helper (placement rule in
+			// parseAnnotateRef): both errors here are pre-core input
+			// validation.
+			return nil, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--set %q: expected key=value", s)}
 		}
 		key := s[:idx]
 		val := s[idx+1:]
 		if key == "" {
-			return nil, fmt.Errorf("--set %q: empty key", s)
+			return nil, &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--set %q: empty key", s)}
 		}
 		out = append(out, core.AnnotateEntry{Key: key, Value: val})
 	}
@@ -218,6 +226,14 @@ func parseSetEntries(raw []string) ([]core.AnnotateEntry, error) {
 // operator-facing messages. The core error strings are already
 // informative; reshape only where the flag/argument name delivers a
 // better signpost than the internal wording.
+//
+// BOUNDARY (t2.d9w.4i.7z): every error this function produces arrives FROM
+// the core.AnnotateStateDir call — EmptyAnnotateError and
+// InvalidAnnotationInputError originate in the core, so their reshapes are
+// post-core and are NOT stamped cli_validation (SR-2.2 default-deny: no
+// stamp => no row). The IngestRefusalError bare-reason return and the
+// environment-resolution errors (resolveStateDir, OpenOneshotAvailability)
+// in the RunE closure are likewise left unstamped.
 func reshapeAnnotateError(err error) error {
 	var empty *core.EmptyAnnotateError
 	if errors.As(err, &empty) {
