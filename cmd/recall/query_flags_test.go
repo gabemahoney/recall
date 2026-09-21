@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
@@ -75,7 +77,9 @@ func TestQueryFlags_InvalidTimestampsRejected_B(t *testing.T) {
 }
 
 // TestQueryFlags_KBoundaries_B pins the --k default/reject envelope
-// (default 8; k must be in [1, 50]).
+// (default core.DefaultK=25; k must be in [1, core.MaxK=1000]). k=51 —
+// previously rejected as > the old MaxK=50 — is now ACCEPTED under the
+// b.h7s product decision that the caller controls page size.
 func TestQueryFlags_KBoundaries_B(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -83,8 +87,9 @@ func TestQueryFlags_KBoundaries_B(t *testing.T) {
 		wantReject bool
 	}{
 		{"k=1 valid boundary", "1", false},
-		{"k=50 valid boundary", "50", false},
-		{"k=51 rejected as > max", "51", true},
+		{"k=51 now accepted (was rejected under old MaxK=50)", "51", false},
+		{"k=MaxK valid upper boundary", strconv.Itoa(core.MaxK), false},
+		{"k=MaxK+1 rejected as > max", strconv.Itoa(core.MaxK + 1), true},
 		{"k=-1 rejected as < 1", "-1", true},
 	}
 	for _, tc := range cases {
@@ -374,24 +379,70 @@ func TestQueryFlags_DefaultModeIsSemantic_M(t *testing.T) {
 }
 
 // TestQueryFlags_KDefaultVsExplicit_B pins that --k with no value falls
-// back to the DefaultK=8 cap (observable end-to-end via the corpus).
+// back to the DefaultK=25 cap (observable end-to-end via the corpus) and
+// contrasts it against an explicit --k override on the SAME scope.
+// eng-infra carries 15 items — below DefaultK=25 — so it can no longer
+// witness the default truncation; the opt-in bulk channel (110 items,
+// testkit.ChannelBulkNoiseFanout, mirroring
+// TestQueryPagination_KAbsentDefaultsToDefaultK_P) is used instead so the
+// default cap is again observable. The contrast: an absent --k truncates
+// the 110-item scope to exactly DefaultK results, while an explicit
+// --k below DefaultK truncates to that smaller value — proving the
+// default is a real product-decided cap, not the whole scope. Both
+// expectations are derived with core constants so the test tracks the
+// product-decided default rather than a stale literal.
 func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {
 	isolate(t)
-	h := testkit.Load(t)
+	h := testkit.Load(t, testkit.Options{
+		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
+	})
 
-	// eng-infra has 10 items — more than default k=8.
+	// The bulk scope must exceed DefaultK for the default cap to be
+	// observable (110 > 25); otherwise this test would silently degrade
+	// to "returns the whole scope" like the sub-DefaultK eng-infra case.
+	wantDefault := expectedBrowseIDsB(h, testkit.ChannelBulkNoiseFanout, time.Time{}, core.DefaultK)
+	if len(wantDefault) != core.DefaultK {
+		t.Fatalf("test-setup: scope %q yielded %d items at the DefaultK cap, want %d "+
+			"(the bulk fixture must exceed DefaultK for the default cap to be observable)",
+			testkit.ChannelBulkNoiseFanout, len(wantDefault), core.DefaultK)
+	}
+
+	// Absent --k → the DefaultK cap truncates the 110-item scope.
 	code, stdout, stderr := runFlagsB(t,
 		"--state-dir", h.StateDir,
 		"query",
-		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--scope", testkit.ChannelBulkNoiseFanout,
 		"--json",
 	)
 	if code != 0 {
 		t.Fatalf("default k query: exit %d. stderr=%q", code, stderr)
 	}
 	envs := unmarshalQueryPage(t, stdout)
-	if len(envs) != 8 {
-		t.Fatalf("default --k should cap at 8, got %d", len(envs))
+	if len(envs) != core.DefaultK {
+		t.Fatalf("default --k (%d) page size = %d, want %d", core.DefaultK, len(envs), core.DefaultK)
+	}
+
+	// Explicit --k below DefaultK → the smaller cap wins on the same
+	// scope. This is the default-vs-explicit contrast the test name
+	// promises: the override truncates further than the default.
+	const explicitK = 4
+	if explicitK >= core.DefaultK {
+		t.Fatalf("test-setup: explicitK=%d must be < DefaultK=%d to prove override wins",
+			explicitK, core.DefaultK)
+	}
+	codeX, stdoutX, stderrX := runFlagsB(t,
+		"--state-dir", h.StateDir,
+		"query",
+		"--scope", testkit.ChannelBulkNoiseFanout,
+		"--k", strconv.Itoa(explicitK),
+		"--json",
+	)
+	if codeX != 0 {
+		t.Fatalf("explicit k query: exit %d. stderr=%q", codeX, stderrX)
+	}
+	envsX := unmarshalQueryPage(t, stdoutX)
+	if len(envsX) != explicitK {
+		t.Fatalf("explicit --k %d page size = %d, want %d", explicitK, len(envsX), explicitK)
 	}
 }
 

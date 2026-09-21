@@ -9,7 +9,8 @@ package core
 //  1. Guard the "requires embedder" precondition (hybrid's semantic
 //     leg needs one; without it we surface the same
 //     ErrEmbedderNotConfigured a bare semantic query would).
-//  2. Validate k against the SR-5.1 bounds (default 8, max 50).
+//  2. Validate k against the SR-5.1 bounds (default 25, max 1000; the
+//     max was raised 50 -> 1000 under b.h7s).
 //  3. Invoke both legs with the SAME QueryRequest. The shared
 //     req.Filter is what enforces SR-5.2's "one pre-filtered candidate
 //     population per query" contract: each leg resolves the filtered

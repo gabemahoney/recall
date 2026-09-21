@@ -59,8 +59,8 @@ func browsePageBT(t *testing.T, h *testkit.Handle, filter core.Filter, k int) *c
 
 // TestQueryPage_BrowseTotalMatching_ExceedsPage is the DESIGNATED
 // REGRESSION test for b.b81. It loads the opt-in bulk channel — a
-// single-author, single-scope population of BulkNoiseItemCount (110) items,
-// well above MaxK (50) — and browses it with a small k. The delivered page
+// single-author, single-scope population of BulkNoiseItemCount (110) items
+// — and browses it with a small k. The delivered page
 // is only k rows, but the response must report the FULL matching count so a
 // caller learns how much the newest-k window omitted.
 //

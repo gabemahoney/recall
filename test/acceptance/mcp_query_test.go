@@ -41,6 +41,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -113,8 +114,13 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 			wantSub: "not a valid retrieval mode",
 		},
 		{
+			// core.MaxK+1 is symbolic (matching the CLI-side convention in
+			// query_pagination_test.go), so this over-cap case tracks the
+			// product-decided MaxK rather than a stale literal. Under the old
+			// MaxK=50 a literal 999 tripped this; MaxK is now 1000, so 999 is
+			// legal and only core.MaxK+1 exceeds the cap.
 			name:    "k-over-cap",
-			args:    map[string]any{"mode": "browse", "k": 999},
+			args:    map[string]any{"mode": "browse", "k": core.MaxK + 1},
 			wantSub: "k must be <=",
 		},
 		{
@@ -155,6 +161,36 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 	page := decodePage(t, survivor)
 	if len(page.Results) == 0 {
 		t.Fatalf("survivor browse returned 0 results; session appears wedged")
+	}
+}
+
+// TestMCPQuery_KAtNewCapAccepted is the accepted-side regression pin for
+// the MaxK 50→1000 raise on the MCP surface. It is the fails-before /
+// passes-after twin of the CLI-side pin, so the decision is pinned on
+// BOTH co-equal surfaces per the surface-parity rule
+// (docs/architecture/engineering-best-practices.md): a browse at
+// k=core.MaxK (=1000) now succeeds with IsError=false and returns a
+// well-formed page. Under the OLD MaxK=50 this exact call would have been
+// rejected with IsError=true ("k must be <=") — so the assertion below
+// witnesses the raise. (The value is symbolic: it tracks core.MaxK, not a
+// literal 1000, so it stays correct if the cap moves again.)
+func TestMCPQuery_KAtNewCapAccepted(t *testing.T) {
+	mt := startMCPServe(t)
+
+	res := callRecallQuery(t, mt, map[string]any{
+		"mode":   "browse",
+		"source": testkit.SourceSlackfake,
+		"scope":  testkit.ChannelSecTriageRing,
+		"k":      core.MaxK,
+	})
+	if res.IsError {
+		t.Fatalf("browse at k=core.MaxK (%d) returned IsError=true; want acceptance "+
+			"under the raised cap (old MaxK=50 would have rejected this). payload=%s",
+			core.MaxK, textOf(res))
+	}
+	page := decodePage(t, res)
+	if len(page.Results) == 0 {
+		t.Fatalf("browse at k=core.MaxK returned 0 results; expected the scope population")
 	}
 }
 

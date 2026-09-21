@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -153,11 +154,15 @@ func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
 		t.Fatalf("parse after: %v", err)
 	}
 
-	// Default --k (8). eng-infra has 10 items — cap is observable.
-	wantExtIDs := expectedBrowseIDsB(h, scope, after, 8)
-	if len(wantExtIDs) != 8 {
-		t.Fatalf("test-setup: expected 8 items in scope %q after %s, got %d",
-			scope, testkit.TimestampBeforeAll, len(wantExtIDs))
+	// Default --k (core.DefaultK). eng-infra has 15 items, which is below
+	// DefaultK=25, so the default no longer truncates this scope: all
+	// matching items come back newest-first. Deriving the expectation with
+	// DefaultK as the cap keeps this test tracking the product-decided
+	// default rather than a stale literal.
+	wantExtIDs := expectedBrowseIDsB(h, scope, after, core.DefaultK)
+	if len(wantExtIDs) == 0 {
+		t.Fatalf("test-setup: expected items in scope %q after %s, got 0",
+			scope, testkit.TimestampBeforeAll)
 	}
 	wantIDs := extIDToInternalB(h, wantExtIDs)
 
@@ -173,8 +178,8 @@ func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
 	}
 
 	envs := unmarshalQueryPage(t, stdout)
-	if len(envs) != 8 {
-		t.Fatalf("--k default should cap at 8, got %d", len(envs))
+	if len(envs) != len(wantIDs) {
+		t.Fatalf("--k default (%d) page size = %d, want %d", core.DefaultK, len(envs), len(wantIDs))
 	}
 
 	gotIDs := idsFromEnvsB(envs)
@@ -195,7 +200,7 @@ func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
 	h := testkit.Load(t)
 	scope := testkit.ChannelEngInfraEmberwatch
 
-	wantExtIDs := expectedBrowseIDsB(h, scope, time.Time{}, 8)
+	wantExtIDs := expectedBrowseIDsB(h, scope, time.Time{}, core.DefaultK)
 	if len(wantExtIDs) == 0 {
 		t.Fatalf("test-setup: no items in scope %q", scope)
 	}
@@ -478,7 +483,7 @@ func TestQuery_IntentPersistsToQueryLog_B(t *testing.T) {
 
 			// Page output is unaffected by --intent: identity+order match
 			// the same browse expectation regardless of the flag.
-			wantExtIDs := expectedBrowseIDsB(h, testkit.ChannelEngInfraEmberwatch, time.Time{}, 8)
+			wantExtIDs := expectedBrowseIDsB(h, testkit.ChannelEngInfraEmberwatch, time.Time{}, core.DefaultK)
 			wantIDs := extIDToInternalB(h, wantExtIDs)
 			envs := unmarshalQueryPage(t, stdout)
 			gotIDs := idsFromEnvsB(envs)
