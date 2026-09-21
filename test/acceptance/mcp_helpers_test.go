@@ -240,6 +240,27 @@ func callRecallQueryRaw(t *testing.T, mt *mcpTest, args map[string]any) *sdk.Cal
 	return res
 }
 
+// callToolRaw invokes a named tool on a session and returns the raw
+// result AND the transport-level error WITHOUT fatalling — the
+// SR-9.4 counterpart to mcp_stdio_test.go's fatal-on-error callTool.
+// It takes any *sdk.ClientSession (not an *mcpTest) so the one helper
+// drives both the Streamable HTTP session and the stdio-bridge session,
+// which is what the SR-8.3 cross-transport unknown-tool case needs. By
+// surfacing the error rather than fatalling, callers can errors.As it
+// into a *jsonrpc.Error and assert on the JSON-RPC code/message — the
+// path a raw CallTool for an arbitrary (unregistered) tool name takes.
+// First consumer is the epic t1.d9w.36 transparency test; epic
+// t1.d9w.72 reuses it for the row-assertion tests.
+func callToolRaw(t *testing.T, session *sdk.ClientSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
+	defer cancel()
+	return session.CallTool(ctx, &sdk.CallToolParams{
+		Name:      name,
+		Arguments: args,
+	})
+}
+
 // decodePage extracts the JSON page envelope from a successful
 // recall_query result. Reads the (first) TextContent block — the
 // server renders StructuredContent and TextContent from the same

@@ -11,14 +11,28 @@ package main
 // # No tool logic here
 //
 // This bridge carries no recall tool logic (SR-2.2). The upstream
-// resident process is the sole authority on the tool set: at attach
+// resident process is the sole authority on the tool set. At attach
 // time we call tools/list once and mirror each tool verbatim (name,
-// description, input/output schemas) into a local SDK Server, wired
-// to ONE generic forwarding handler that relays every call-tool
-// request upstream and returns the result unchanged. There is no
-// per-tool code, no hardcoded tool-name list, and no raw JSON-RPC
-// frame pumping — the SDK client/server pair owns the wire on both
-// sides.
+// description, input/output schemas) into a local SDK Server. Those
+// mirrored registrations answer ONLY the initialize handshake and
+// tools/list; they never gate tools/call.
+//
+// tools/call is forwarded by a receiving middleware on the local
+// server (AddReceivingMiddleware), NOT by the per-tool handler. The
+// middleware intercepts every tools/call OUTERMOST — before the SDK's
+// per-method dispatch and before the local Server.callTool "unknown
+// tool" rejection — and relays the attempted Name and verbatim raw
+// Arguments upstream over the existing client session, returning the
+// upstream result unchanged. Consequently a hallucinated tool name is
+// forwarded to the resident process (which owns the authoritative
+// unknown-tool error, SR-4.4) rather than being rejected bridge-local,
+// and no local schema validation runs for tools/call. The shapes the
+// bridge still rejects locally without forwarding are exactly the
+// pre-dispatch shapes the SDK screens before the middleware runs:
+// malformed frames, unknown JSON-RPC methods, tools/call params that
+// fail to unmarshal, and calls before initialize. There is no
+// hardcoded tool-name list and no raw JSON-RPC frame pumping — the SDK
+// client/server pair owns the wire on both sides.
 //
 // # Accepted deviations (SR-5)
 //
@@ -29,7 +43,7 @@ package main
 //     local mirrored server, so serverInfo/capabilities are the
 //     bridge's, not upstream's (SR-5.1). Parity binds tool results
 //     only.
-//   - the forwarding handler drops req.Params.Meta (the inbound
+//   - the forwarding middleware drops req.Params.Meta (the inbound
 //     stdio _meta) when relaying tools/call upstream; only Name and
 //     Arguments cross. The go-sdk v1.8.0 stateful HTTP server rejects
 //     a tools/call whose _meta carries a protocolVersion >= 2026-07-28
@@ -62,12 +76,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
@@ -241,8 +257,10 @@ func connectUpstream(ctx context.Context, endpoint string) (*sdk.ClientSession, 
 }
 
 // mirrorServer builds a local SDK Server whose tool set is a verbatim
-// mirror of the resident process's tools/list, each tool wired to one
-// shared generic forwarding handler.
+// mirror of the resident process's tools/list. The mirrored tools
+// answer only initialize and tools/list; tools/call is forwarded by a
+// receiving middleware registered on the server (see
+// forwardCallToolMiddleware), not by the per-tool handler.
 func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server, error) {
 	// Attach is not complete until tools/list returns, so this step is
 	// part of bounded connection establishment (SR-2.3): bound it with
@@ -268,17 +286,89 @@ func mirrorServer(ctx context.Context, upstream *sdk.ClientSession) (*sdk.Server
 		// re-inference), preserving byte-parity of tools/list.
 		local.AddTool(tool, handler)
 	}
+
+	// Register the tools/call forwarding middleware AFTER construction so
+	// it wraps the SDK's own receiving middleware and thus runs OUTERMOST
+	// in handleReceive — before per-method dispatch and before the local
+	// Server.callTool "unknown tool" rejection. This is what lets a
+	// hallucinated tool name reach the resident process instead of being
+	// rejected bridge-local (SR-4.4).
+	local.AddReceivingMiddleware(forwardCallToolMiddleware(upstream))
+
 	return local, nil
 }
 
-// forwardingHandler is the single generic handler shared by every
-// mirrored tool. It relays the inbound call-tool request upstream by
-// forwarding Name and Arguments only, and passes the resident
-// process's result back unchanged (SR-2.2: no per-tool code, no local
-// tool logic). Raw arguments (json.RawMessage) forward verbatim.
-// req.Params.Meta is deliberately NOT forwarded — see "Accepted
-// deviations" in this file's header for why the inbound stdio _meta is
-// dropped.
+// forwardCallToolMiddleware returns a receiving middleware for the local
+// bridge server that forwards every tools/call upstream and lets all
+// other methods (initialize, tools/list, …) fall through to the local
+// handler chain untouched.
+//
+// It runs OUTERMOST in the receiving chain (registered after the SDK's
+// own middleware), so tools/call is intercepted before the SDK dispatches
+// to Server.callTool — the method that would otherwise reject any name
+// absent from the mirrored set with a bridge-local "unknown tool" error.
+// Relaying here means the resident process is the sole authority on the
+// tool set for calls as well as for listing: hallucinated names, argument
+// schemas, and result content all round-trip through upstream unchanged
+// (SR-2.2, SR-4.4). No local schema validation runs for tools/call.
+//
+// The receiving-side params arrive as *sdk.CallToolParamsRaw; only Name
+// and the verbatim raw Arguments cross upstream. req.Params.Meta is
+// dropped per this file's "Accepted deviations" header.
+func forwardCallToolMiddleware(upstream *sdk.ClientSession) sdk.Middleware {
+	return func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			// The SDK's method constant (methodCallTool) is unexported;
+			// compare against the wire literal.
+			if method != "tools/call" {
+				return next(ctx, method, req)
+			}
+
+			params, ok := req.GetParams().(*sdk.CallToolParamsRaw)
+			if !ok {
+				// Shape screened before dispatch by the SDK; defensively
+				// fall through rather than mis-handle an unexpected type.
+				return next(ctx, method, req)
+			}
+
+			res, err := upstream.CallTool(ctx, &sdk.CallToolParams{
+				Name:      params.Name,
+				Arguments: params.Arguments,
+			})
+			if err != nil {
+				// The client session's CallTool wraps an upstream JSON-RPC
+				// error as fmt.Errorf("calling %q: %w", ...). Returning that
+				// wrapper as-is would make the local outbound toWireError
+				// synthesize a FRESH wire error: the "calling \"tools/call\":"
+				// prefix would bake into Message and Data would be dropped
+				// (toWireError only recovers Code via errors.As). Unwrap to
+				// the bare *jsonrpc.Error (the exported alias of the jsonrpc2
+				// WireError) so local serialization passes Code/Message/Data
+				// through untouched and the stdio client sees the resident's
+				// error object byte-identical to the Streamable HTTP path.
+				// Non-JSON-RPC failures (context deadline, closed connection
+				// — wrapped with %v, so errors.As does not match) return as-is.
+				var wire *jsonrpc.Error
+				if errors.As(err, &wire) {
+					return nil, wire
+				}
+				return nil, err
+			}
+			return res, nil
+		}
+	}
+}
+
+// forwardingHandler is the non-nil handler each mirrored AddTool
+// registration requires: AddTool panics on a nil input schema, and a
+// nil handler would nil-panic if any future path reached it. It is
+// UNREACHABLE for tools/call in normal operation — the receiving
+// middleware (forwardCallToolMiddleware) intercepts tools/call
+// outermost, before the SDK dispatches to the registered per-tool
+// handler — and is retained solely to satisfy the SDK registration
+// constraint. Its body still forwards Name and Arguments upstream (Meta
+// dropped) so that, were it ever reached, behavior would match the
+// middleware.
 func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 		return upstream.CallTool(ctx, &sdk.CallToolParams{
