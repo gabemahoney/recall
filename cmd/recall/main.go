@@ -6,11 +6,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -82,28 +85,44 @@ type invocationMarker struct {
 
 // Execute builds the root command with the given I/O and runs it against
 // args. It returns a process exit code. Tests drive the CLI in-process
-// through this entry point; main() is a thin wrapper. Execute is itself a thin
-// wrapper over execute, the package-internal seam that also yields the SR-3.2
-// classification outcome.
+// through this entry point; main() is a thin wrapper. Execute is the PUBLIC
+// funnel and the SOLE CLI invocation-log write site (SR-3.4/SR-7): after the
+// package-internal seam has run and printed, and INDEPENDENTLY of that print,
+// it records a classified rejection through the core state-dir seam. The write
+// never changes the exit code, stdout, or stderr on any path.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	code, _ := execute(args, stdout, stderr)
+	code, cls, errText, stateDirFlag := executeWithDetails(args, stdout, stderr)
+	recordCLIRejection(args, cls, errText, stateDirFlag)
 	return code
 }
 
-// execute is the package-internal seam: it runs the REAL ExecuteC path with
-// the per-invocation marker and flag-error hook installed and returns the exit
-// code PLUS the SR-3.2 classification outcome. Execute wraps it for callers
-// that only want the exit code; same-package tests observe classification
-// here; epic t1.d9w.i8 attaches its funnel write here (it needs the class, the
-// verbatim argv, and the printed error text — all reachable at this seam).
+// execute is the package-internal classification seam: it returns the exit
+// code PLUS the SR-3.2 classification outcome and nothing else. It stays
+// write-free so same-package classification tests (rejection_classify_test.go)
+// need no store. It is a thin wrapper over executeWithDetails; Execute uses the
+// extended seam directly for the funnel write.
 func execute(args []string, stdout, stderr io.Writer) (int, classification) {
-	root, marker := buildRootCmd(stdout, stderr)
+	code, cls, _, _ := executeWithDetails(args, stdout, stderr)
+	return code, cls
+}
+
+// executeWithDetails is the extended package-internal seam: it runs the REAL
+// ExecuteC path with the per-invocation marker and flag-error hook installed
+// and returns the exit code, the SR-3.2 classification outcome, the exact
+// printed error text (the message after the "recall: " prefix — the typed
+// stamp's Error() is byte-identical to the wrapped text), and the raw parsed
+// --state-dir flag value (threaded out of buildRootCmd's per-invocation
+// rootFlags, never process-global). It stays write-free; the funnel write
+// lives in the PUBLIC Execute wrapper. On the no-error path errText is "" and
+// the state-dir value is still returned (unused when there is no class).
+func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, string) {
+	root, marker, flags := buildRootCmd(stdout, stderr)
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	cmd, err := root.ExecuteC()
 	if err == nil {
-		return 0, classification{}
+		return 0, classification{}, "", flags.stateDir
 	}
 	fmt.Fprintln(stderr, "recall:", err)
 	// Cobra only prints usage automatically for RunE errors (and to stdout).
@@ -119,7 +138,64 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 	if usageAugmentPrefix(err) {
 		fmt.Fprint(stderr, cmd.UsageString())
 	}
-	return 1, classifyOutcome(marker, err)
+	// err.Error() is exactly the text printed after the "recall: " prefix
+	// above (fmt.Fprintln adds only the prefix and trailing newline); the typed
+	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1).
+	return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir
+}
+
+// recordCLIRejection is the funnel write: the SOLE CLI invocation-log write
+// site. It runs AFTER and INDEPENDENTLY of the stderr print in Execute and
+// adds zero bytes to any stream on every path — it takes a NIL diagnostics
+// writer, so the core seam swallows every failure (store open, write, close)
+// silently (SR-1.3). Each gating step below is a SILENT skip on failure: no
+// output, no exit-code change. Only a present class is a candidate; SR-2.2
+// default-deny (no class) never records.
+//
+// Implementer note: RECALL_QUERY_LOG defaults to enabled and
+// config.ResolveStateDir creates the directory if missing, so a rejection under
+// the default env may create a state dir/DB where none existed. Byte-identity
+// still holds (the write touches no stream), and this is the same posture as
+// the query path, which also creates the state dir on a one-shot run.
+func recordCLIRejection(args []string, cls classification, errText, stateDirFlag string) {
+	if !cls.present {
+		return // SR-2.2 default-deny: no class, no row.
+	}
+	// (1) Query-log switch, resolved per invocation exactly as query.go does.
+	// Disabled OR a resolution error => skip entirely; no store is opened.
+	enabled, err := config.ResolveQueryLogging()
+	if err != nil || !enabled {
+		return
+	}
+	// (2) Retention cap. A malformed RECALL_INVOCATION_LOG_CAP => skip the
+	// write SILENTLY. This deliberately CONTRASTS with serve.go, which
+	// hard-fails startup on the same malformed value: the one-shot CLI never
+	// lets a bad cap disturb the rejection it is already reporting.
+	cap, err := config.ResolveInvocationLogCap()
+	if err != nil {
+		return
+	}
+	// (3) State dir, resolved from the raw parsed --state-dir via the existing
+	// resolveStateDir path. Unresolvable (including a bad --state-dir being
+	// ITSELF the rejection being recorded) => skip silently.
+	stateDir, err := resolveStateDir(&rootFlags{stateDir: stateDirFlag})
+	if err != nil {
+		return
+	}
+	// argv serialized to a JSON array AT THE FUNNEL: the core seam takes raw
+	// input as a string and its {} normalization is the MCP empty-arguments
+	// rule. Empty argv marshals to "[]" (non-empty), so the {} normalization
+	// can never fire on a CLI row. Marshaling a []string cannot error.
+	rawInput, _ := json.Marshal(args)
+	core.RecordRejectionStateDir(context.Background(), stateDir, nil, core.InvocationLogInputs{
+		Surface:        core.SurfaceCLI,
+		RejectionClass: cls.class,
+		// ToolName stays empty ⇒ SQL NULL tool_name (CLI rows carry no tool).
+		RawInput:  string(rawInput),
+		ErrorText: errText,
+		Timestamp: time.Now().Unix(),
+		Cap:       cap,
+	})
 }
 
 // classifyOutcome implements the SR-3.2 three-way rule as data-driven reads —
@@ -207,16 +283,17 @@ type rootFlags struct {
 // registered here; sibling subcommands (status, serve, ingest ...) slot in
 // without restructuring.
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
-	root, _ := buildRootCmd(stdout, stderr)
+	root, _, _ := buildRootCmd(stdout, stderr)
 	return root
 }
 
 // buildRootCmd wires the root command AND returns the per-invocation marker it
-// installs, so the execute seam can read execution-reached state after
-// ExecuteC. The marker and hook are threaded through the same construction
-// path that threads stdout/stderr — never process-global — so repeated
-// in-process invocations stay independent.
-func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker) {
+// installs plus the per-invocation rootFlags it binds, so the execute seam can
+// read execution-reached state AND the raw parsed --state-dir value after
+// ExecuteC. The marker, hook, and flags are threaded through the same
+// construction path that threads stdout/stderr — never process-global — so
+// repeated in-process invocations stay independent.
+func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, *rootFlags) {
 	flags := &rootFlags{}
 	marker := &invocationMarker{}
 
@@ -252,7 +329,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker) 
 	root.AddCommand(newIngestCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
-	return root, marker
+	return root, marker, flags
 }
 
 // resolveStateDir is the single call site binding packages use to turn the
