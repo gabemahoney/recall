@@ -226,11 +226,22 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		return page, nil
 	}
 
-	// Quota exhausted (including the clean-boundary case where the cap
-	// was reached exactly at the end of the previous page): empty page
-	// with no cursor. A browse response still carries total_matching so
-	// field presence reliably signals browse mode on every page. No page
-	// fetch runs on this path, so the total always comes from COUNT(*).
+	// Quota exhausted: empty page with no cursor. A browse response still
+	// carries total_matching so field presence reliably signals browse
+	// mode on every page. No page fetch runs on this path, so the total
+	// always comes from COUNT(*).
+	//
+	// b.rgh edge case (MoreBeyondBudget): this path runs NO fetch, so it
+	// cannot compute the truthful "there are more" signal itself. It is
+	// left false (the Page zero value) as a CONSCIOUS choice, because the
+	// path is unreachable in practice: a cursor is emitted only when
+	// hasMore is true, and hasMore requires newDelivered < maxTotal, so
+	// every cursor carries Delivered < maxTotal and every continuation
+	// therefore has quota = maxTotal - delivered >= 1. The page that DID
+	// exhaust the budget already flipped MoreBeyondBudget true and emitted
+	// no cursor, so the caller was told the truth at the boundary; this
+	// defensive early return, if ever reached, is a signal-free empty
+	// page rather than a lie. No cursor plumbing is added for a dead path.
 	quota := maxTotal - delivered
 	if quota <= 0 {
 		// SR-3.3 ruling (final): the quota-exhausted early return is a
@@ -352,12 +363,26 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	}
 
 	newDelivered := delivered + len(pageEnvs)
-	// has_more requires BOTH more candidates AND remaining quota after
-	// this page. Quota-exhaustion mid-corpus is a legitimate stop
-	// signal even when the store has more items.
+	// has_more governs cursor emission: a NEXT page in this chain exists
+	// only when there are more candidates AND the delivery quota still
+	// permits another page. When the quota is exhausted mid-corpus we
+	// emit no cursor (the chain stops), but that stop is NOT the same as
+	// genuine completion — see moreBeyondBudget below, which carries the
+	// truthful "delivered N, there are more" signal (b.rgh). The engine
+	// already knows this for free: the retrievalLimit := maxTotal + 1
+	// probe above makes moreCandidates true whenever a surviving
+	// probe item exists beyond what this page delivered.
 	hasMore := moreCandidates && newDelivered < maxTotal
+	// moreBeyondBudget is TRUE exactly when the chain stops HERE because
+	// the delivery budget is exhausted (newDelivered >= maxTotal) while
+	// matching candidates remain (moreCandidates). It is the b.rgh
+	// reversal of the old "quota exhaustion is a legitimate silent stop"
+	// contract: truncation must announce itself. It is mutually exclusive
+	// with hasMore (hasMore implies newDelivered < maxTotal), so it can
+	// only be true on a terminal, cursorless page.
+	moreBeyondBudget := moreCandidates && newDelivered >= maxTotal
 
-	page := stampRequestID(&Page{Results: pageEnvs, HasMore: hasMore})
+	page := stampRequestID(&Page{Results: pageEnvs, HasMore: hasMore, MoreBeyondBudget: moreBeyondBudget})
 
 	// Browse-only total_matching (b.b81). Browse silently truncates to
 	// newest-k; attaching the full matching count lets any caller SEE the

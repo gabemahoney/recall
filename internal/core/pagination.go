@@ -205,10 +205,26 @@ type NormalizedQuery struct {
 // the chain has no id — the pre-feature-cursor continuation case —
 // non-nil holding the id otherwise. The final page still carries it;
 // absence signals "no id", never "final page".
+//
+// MoreBeyondBudget is the b.rgh truthful truncation signal. It is TRUE
+// exactly when this page is the last page of the chain (HasMore=false,
+// no cursor) BECAUSE the delivery quota (max_total) was exhausted while
+// the store still had matching candidates — i.e. "delivered N, there
+// are more". It is FALSE when the chain ends because the matching set
+// was genuinely exhausted (the caller has everything). This lets a
+// caller paginating to the end distinguish "you have everything" from
+// "you hit your delivery budget and there is more". It is a plain bool
+// (NOT omitempty): the field is present on EVERY page as `false` until
+// the budget-exhausted terminal page flips it true, so a caller never
+// has to infer completion from an absent key. Raising --max-total (or,
+// per b.h7s, a larger page budget) on a fresh chain retrieves the rest.
+// The exact remaining/total count on ranked modes is deferred to b.wxp;
+// this field is the boolean half only.
 type Page struct {
-	Results       []coretype.Envelope `json:"results"`
-	HasMore       bool                `json:"has_more"`
-	NextCursor    *string             `json:"cursor,omitempty"`
-	TotalMatching *int64              `json:"total_matching,omitempty"`
-	RequestID     *string             `json:"request_id,omitempty"`
+	Results          []coretype.Envelope `json:"results"`
+	HasMore          bool                `json:"has_more"`
+	MoreBeyondBudget bool                `json:"more_beyond_budget"`
+	NextCursor       *string             `json:"cursor,omitempty"`
+	TotalMatching    *int64              `json:"total_matching,omitempty"`
+	RequestID        *string             `json:"request_id,omitempty"`
 }

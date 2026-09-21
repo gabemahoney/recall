@@ -33,7 +33,7 @@ import (
 const textPreviewLimit = 80
 
 // renderJSON writes the page as a JSON object with the SR-5.4 page
-// shape: `{ "results": [...], "has_more": bool, "cursor": "..." }`.
+// shape: `{ "results": [...], "has_more": bool, "more_beyond_budget": bool, "cursor": "..." }`.
 // The cursor field is ABSENT on the final page (design pin: omitempty
 // on a nil pointer, never present-but-empty). Results is always a
 // non-nil slice so it serializes as `[]` for empty pages.
@@ -115,6 +115,15 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	// contract.
 	if page.HasMore && page.NextCursor != nil {
 		if _, err := fmt.Fprintf(w, "\n--- more results available; resume with --cursor %s\n", *page.NextCursor); err != nil {
+			return err
+		}
+	} else if page.MoreBeyondBudget {
+		// b.rgh: the chain stopped because the delivery budget (max_total)
+		// was exhausted while matching items remain — NOT genuine
+		// completion. The old "(no more results)" marker lied here; say so
+		// truthfully so an operator knows raising --max-total retrieves the
+		// rest. (Exact remaining count on ranked modes is deferred to b.wxp.)
+		if _, err := fmt.Fprintln(w, "\n--- delivery budget (max-total) reached; more matching results exist — raise --max-total to retrieve them"); err != nil {
 			return err
 		}
 	} else {
