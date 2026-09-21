@@ -79,7 +79,7 @@ var cursorConflictFlags = []string{
 //	--before          RFC3339 timestamp, upper bound (inclusive)
 //	--author          single string, author predicate
 //	--filter <key>[=<value>]  repeatable metadata-or-annotation predicate
-//	--k               page size (absent → 8; must be in 1..50)
+//	--k               page size (absent → core.DefaultK; must be in 1..core.MaxK)
 //	--max-total       cumulative delivery cap (default 100, must be >= 1)
 //	--cursor          resume token from a prior page; exclusive with
 //	                  every fresh-query flag above (naming the

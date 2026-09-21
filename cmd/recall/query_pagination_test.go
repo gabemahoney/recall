@@ -8,12 +8,12 @@ package main
 //     --after, --before, --author, --filter, --k, --max-total)
 //     combined with --cursor must yield a non-zero exit whose stderr
 //     names the offending parameter. No combination silently succeeds.
-//   - --max-total <=0 and explicit --k 0 / --k 51 rejected BEFORE any
-//     DB access (a bogus state-dir path is used so a "reached the
-//     store" bug would surface as a state-dir error, not a k/max-total
-//     error).
+//   - --max-total <=0 and explicit --k 0 / --k above core.MaxK rejected
+//     BEFORE any DB access (a bogus state-dir path is used so a "reached
+//     the store" bug would surface as a state-dir error, not a
+//     k/max-total error).
 //   - Malformed cursor → re-issue error, non-zero exit.
-//   - k absent → default 8 observable in page size.
+//   - k absent → default core.DefaultK observable in page size.
 //   - Golden-path pagination: multi-page fresh query emits
 //     has_more:true + cursor; resume yields the next page with no
 //     overlap; the final page omits the cursor key ENTIRELY (assert
@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -207,8 +208,8 @@ func TestQueryPagination_ExplicitKZeroRejected_P(t *testing.T) {
 }
 
 // TestQueryPagination_KOverMaxRejected_P pins that --k above core.MaxK
-// (=50) is rejected before any DB access. Complements the k=51 case
-// in query_flags_test.go by verifying the bogus-state-dir preflight
+// (=1000) is rejected before any DB access. Complements the k=MaxK+1
+// case in query_flags_test.go by verifying the bogus-state-dir preflight
 // path (i.e., the store is never touched).
 func TestQueryPagination_KOverMaxRejected_P(t *testing.T) {
 	isolate(t)
@@ -216,10 +217,10 @@ func TestQueryPagination_KOverMaxRejected_P(t *testing.T) {
 	code, _, stderr := runP(t,
 		"--state-dir", bogus,
 		"query",
-		"--k", "51",
+		"--k", strconv.Itoa(core.MaxK+1),
 	)
 	if code == 0 {
-		t.Fatalf("--k 51 must exit non-zero")
+		t.Fatalf("--k %d (> MaxK) must exit non-zero", core.MaxK+1)
 	}
 	if !strings.Contains(stderr, "--k") {
 		t.Fatalf("stderr must name --k; got %q", stderr)
@@ -254,30 +255,31 @@ func TestQueryPagination_MalformedCursorRejected_P(t *testing.T) {
 	}
 }
 
-// TestQueryPagination_KAbsentDefaultsToEight_P is the observable form
-// of "k defaults to 8": a fresh query with no --k against a scope
-// containing > 8 items must return exactly 8 results (and has_more:
-// true since more remain under the DefaultMaxTotal quota).
-func TestQueryPagination_KAbsentDefaultsToEight_P(t *testing.T) {
+// TestQueryPagination_KAbsentDefaultsToDefaultK_P is the observable form
+// of "k defaults to core.DefaultK=25": a fresh query with no --k against a
+// scope containing > DefaultK items must return exactly DefaultK results
+// (and has_more: true since more remain under the DefaultMaxTotal quota).
+// eng-infra (15 items) is now BELOW DefaultK, so it can no longer show the
+// cap; the opt-in bulk channel (110 items) is used instead so the default
+// truncation stays observable.
+func TestQueryPagination_KAbsentDefaultsToDefaultK_P(t *testing.T) {
 	isolate(t)
-	h := testkit.Load(t)
+	h := testkit.Load(t, testkit.Options{
+		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
+	})
 
-	// ChannelEngInfraEmberwatch carries 15 items; the default k=8
-	// caps page 1 there. Using --scope keeps the observation
-	// contained to a single channel without depending on the total
-	// corpus size.
 	code, stdout, stderr := runP(t,
 		"--state-dir", h.StateDir,
 		"query",
-		"--scope", testkit.ChannelEngInfraEmberwatch,
+		"--scope", testkit.ChannelBulkNoiseFanout,
 		"--json",
 	)
 	if code != 0 {
 		t.Fatalf("default-k query: exit %d. stderr=%q", code, stderr)
 	}
 	envs := unmarshalQueryPage(t, stdout)
-	if len(envs) != 8 {
-		t.Fatalf("default --k page size = %d, want 8 (DefaultK)", len(envs))
+	if len(envs) != core.DefaultK {
+		t.Fatalf("default --k page size = %d, want %d (DefaultK)", len(envs), core.DefaultK)
 	}
 }
 

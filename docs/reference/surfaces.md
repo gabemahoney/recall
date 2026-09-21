@@ -240,7 +240,7 @@ section](../architecture/engineering-best-practices.md#surface-parity).
 
 | Flag | Default | Max | Notes |
 |------|---------|-----|-------|
-| `--k <n>` | `8` | `50` | Page size. Non-positive or > 50 is rejected. |
+| `--k <n>` | `25` | `1000` | Page size. Non-positive or > 1000 is rejected. |
 | `--max-total <n>` | `100` | — | Cumulative cap across the cursor chain. Non-positive is rejected. |
 | `--cursor <token>` | — | — | Resume token from a prior page. Exclusive with all fresh-query flags and positional text. |
 
@@ -543,7 +543,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `filters` | array of `{key, value?}` | — | Metadata-or-annotation predicates. Absent `value` = any-value key-exists; present `value` (including `""`) = strict equality. |
 | `half_life_days` | number | Disabled | Recency-bias half-life in days. Same validation as CLI. |
 | `intent` | string | **required on fresh queries** | The underlying natural-language question this query serves; pass it verbatim. **Required on every fresh query (no cursor)** — a fresh call that omits it or supplies only whitespace is rejected (see the breaking-change callout above). **Forbidden with `cursor`**: supplying both names `intent` in the cursor-exclusivity offender list. Diagnostics-only — whitespace-trimmed, stored in `query_log.intent`, no ranking effect; empty-after-trim = SQL NULL. |
-| `k` | integer | `8` | Page size (max `50`). |
+| `k` | integer | `25` | Page size (max `1000`). |
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
 
@@ -632,7 +632,7 @@ all pages of a cursor chain.
 
 | Parameter | Default | Maximum | Rejection rule |
 |-----------|---------|---------|----------------|
-| `k` | `8` | `50` | Non-positive or > 50 → validation error |
+| `k` | `25` | `1000` | Non-positive or > 1000 → validation error |
 | `max_total` | `100` | — (caller-controlled) | Non-positive → validation error |
 
 `max_total` defaults to `100` across both surfaces. It is documented here

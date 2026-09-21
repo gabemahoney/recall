@@ -594,10 +594,12 @@ var itemChannelPrefix = []struct {
 // the default max_total cap of 100 proves the cap fires (SR-5.4).
 //
 // Kept separate from the default corpus so the pre-E16 suite of unit
-// tests that implicitly assume a sub-MaxK corpus stays untouched: a
+// tests that implicitly assume a small corpus stays untouched: a
 // test that does not opt in sees the pre-E16 corpus population, and a
 // test that DOES opt in (the SR-10.4 contract acceptance) is by
-// definition designed to reason about a >MaxK candidate pool.
+// definition designed to reason about a candidate pool that exceeds
+// DefaultK (25) and DefaultMaxTotal (100) — the 110-item channel
+// forces the default max_total cap to fire across multiple pages.
 // -----------------------------------------------------------------------
 
 // ChannelBulkNoiseFanout is the opt-in bulk channel. Not in AllChannels

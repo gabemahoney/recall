@@ -402,7 +402,7 @@ const queryInputSchema = `{
       }
     },
     "half_life_days": {"type": "number", "description": "recency-bias half-life in days (SR-5.3); positive finite. Absent or 0 disables decay."},
-    "k":              {"type": "integer", "description": "page size; absent → core default (8), max 50"},
+    "k":              {"type": "integer", "description": "page size; absent → core default (25), max 1000"},
     "max_total":      {"type": "integer", "description": "cumulative delivery cap across the cursor chain; absent → core default"},
     "cursor":         {"type": "string", "description": "opaque resume token from a prior page; exclusive with every fresh-query parameter"}
   }

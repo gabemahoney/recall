@@ -18,7 +18,7 @@ package core
 //     Documented direction: `ORDER BY timestamp DESC, id DESC`. For
 //     two items with equal timestamps, the higher (later-inserted) ID
 //     sorts first. Tests pin this direction.
-//   - k semantics: default 8; k>50 rejected with a validation error;
+//   - k semantics: default 25; k>MaxK (1000) rejected with a validation error;
 //     empty candidate sets return an empty (non-nil) slice; smaller
 //     candidate sets return all matches without padding.
 
@@ -36,9 +36,11 @@ import (
 
 const (
 	// DefaultK is the browse cap when the caller does not specify k.
-	DefaultK = 8
-	// MaxK is the hard upper bound (SR-5.1: k > 50 is rejected).
-	MaxK = 50
+	DefaultK = 25
+	// MaxK is the hard upper bound (SR-5.1: k > MaxK is rejected; the
+	// bound was raised 50 -> 1000 under b.h7s as a sanity ceiling, since
+	// max_total governs the real cost budget).
+	MaxK = 1000
 )
 
 // QueryRequest is the (Filter, k) shape every later mode extends. K==0

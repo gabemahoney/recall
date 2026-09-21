@@ -90,7 +90,7 @@ func expectedNewestFirstKa(h *testkit.Handle) []coretype.Item {
 }
 
 // TestBrowse_UnfilteredNewestFirstDefaultK pins the SR-5.1 baseline:
-// empty filter + default K yields DefaultK (8) envelopes, strictly
+// empty filter + default K yields DefaultK (25) envelopes, strictly
 // newest-first with ID-DESC tiebreak, and never nil.
 func TestBrowse_UnfilteredNewestFirstDefaultK(t *testing.T) {
 	h := testkit.Load(t)

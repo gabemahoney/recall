@@ -354,7 +354,7 @@ func TestSemantic_KAboveCandidatesNoPadding(t *testing.T) {
 	// than pinning a literal count — future corpus additions to
 	// ChannelSearchQualityBeta (e.g. E4's ItemBetaHybridLexical) then
 	// don't silently invalidate the pin. The population stays well below
-	// MaxK (50) by the corpus contract.
+	// MaxK (1000) by the corpus contract.
 	inScope := 0
 	for _, it := range h.Items {
 		if it.Scope == testkit.ChannelSearchQualityBeta {
