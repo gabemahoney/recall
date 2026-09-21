@@ -554,3 +554,55 @@ row as proof an invocation was accepted.
 `error_text` (the JSON-RPC error message) is persisted; the numeric error code
 and any structured `data` are not. The wire stability of the code and data is
 covered by the MCP wire tests, not by this log.
+
+### The invocation log — operator knobs
+
+The invocation log records CLI and MCP invocations `recall` rejected before they
+became a query — an unknown flag on `recall query`, a hallucinated MCP tool name,
+arguments that failed schema validation. Because a rejected invocation never
+minted a `request_id`, it cannot appear in `query_log`; this table is the only
+durable evidence that the rejection happened. The row shape, the five rejection
+classes, and the caveats are the evidence contract above.
+
+**Gate.** The invocation log is gated by the same `RECALL_QUERY_LOG` switch that
+gates `query_log` — see [The switch](#the-switch). There is no separate knob:
+`off` withholds `invocation_log` rows just as it withholds `query_log` rows.
+
+**Privacy implication.** Each row stores the caller's raw input verbatim in
+cleartext in the state directory: the post-binary argv for a CLI rejection, and
+the raw tool-call arguments for an MCP rejection, alongside the exact rejection
+`error_text`. As with the query log, treat the state directory as a durable
+cleartext record — on a shared box or a privacy-sensitive deployment, argv and
+tool arguments (which may carry query text or filter values) persist here even
+though the invocation was turned away.
+
+**Retention cap (`RECALL_INVOCATION_LOG_CAP`).** The table is bounded by a fixed
+row cap, evicting oldest-first once a write would exceed it. The default is
+`10000` rows; unset or empty keeps the default, and a positive decimal integer
+overrides it. There is no CLI flag; the environment variable is the only knob.
+
+A malformed value — non-integer, zero, or negative — is handled differently on
+each surface, and the contrast is deliberate:
+
+| Surface | Malformed `RECALL_INVOCATION_LOG_CAP` |
+|---------|----------------------------------------|
+| `recall serve` | Refuses to start and exits non-zero, even when logging is `off` — a misconfigured retention knob must not fall through to the default. |
+| `recall` one-shot CLI rejection path | Skips the invocation-log write silently. The command's output and exit code are byte-identical to a run with the write disabled; the bad cap never disturbs the rejection already being reported. |
+
+**Non-fatality.** A log-write failure never changes a command's outcome. On the
+CLI rejection path this is stronger than the query log's at-most-one-diagnostic-line
+posture: the write adds **zero** additional bytes to any stream on every path, so
+a failed invocation-log write produces no diagnostic line at all and leaves the
+command's output byte-identical.
+
+To read the log, `sqlite3` against `recall.db` is the supported access path; stop
+`recall serve` first for a consistent read of a WAL database (§1). Example — the
+20 most recent rejections, newest-first:
+
+```
+sqlite3 "$RECALL_STATE_DIR/recall.db" \
+  "SELECT datetime(timestamp,'unixepoch') AS ts, surface, rejection_class, error_text
+     FROM invocation_log
+     ORDER BY id DESC
+     LIMIT 20;"
+```
