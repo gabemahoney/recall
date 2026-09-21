@@ -154,8 +154,9 @@ func expectedRawInputCLI(t *testing.T, stateDir string, argv []string) string {
 // assertOneCLIRow reads the invocation_log for a single-row expectation and
 // asserts the full CLI row shape: surface cli, the given class, tool_name SQL
 // NULL, raw_input == the verbatim argv JSON array, and error_text == the
-// message derived from this run's stderr. Shared by the table-driven cases and
-// the user-AC test.
+// message derived from this run's stderr. Shared by the parse-shape and
+// conflict cases (the user AC rides the parse table as the
+// invalid_int_flag_value_user_ac row).
 func assertOneCLIRow(t *testing.T, stateDir string, argv []string, res recallCLIResult, wantClass core.RejectionClass) {
 	t.Helper()
 	ctx := context.Background()
@@ -221,8 +222,11 @@ func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 		},
 		{
 			// Invalid flag value: non-integer --k (IntVar strconv failure).
-			name: "invalid_int_flag_value",
-			argv: []string{"query", "--k", "abc"},
+			// This row IS the user acceptance criterion witness verbatim —
+			// argv `query --k banana` — so the AC lives as a named table case
+			// rather than a standalone duplicate test.
+			name: "invalid_int_flag_value_user_ac",
+			argv: []string{"query", "--k", "banana"},
 		},
 		{
 			// Positional-arg rejection: query is MaximumNArgs(1); a third
@@ -293,23 +297,4 @@ func TestInvocationLogCLI_SuccessWritesZeroRows(t *testing.T) {
 	if len(rows) != 0 {
 		t.Errorf("invocation_log has %d row(s), want 0; a successful command records nothing", len(rows))
 	}
-}
-
-// TestInvocationLogCLI_UserACQueryKBanana pins the user acceptance criterion
-// verbatim: argv exactly `query --k banana` writes ONE cli_parse row (the
-// non-integer --k value is a pflag IntVar parse failure), and the run exits
-// non-zero with non-empty stderr. Kept as its own test (not folded into the
-// parse table) so the user-facing AC is a named, self-contained witness.
-func TestInvocationLogCLI_UserACQueryKBanana(t *testing.T) {
-	stateDir := prepareStateDir(t)
-	argv := []string{"query", "--k", "banana"}
-	res := runRecallCLI(t, stateDir, argv)
-
-	if res.exitCode == 0 {
-		t.Fatalf("exit code = 0; want non-zero for `query --k banana`\n--- stderr ---\n%s", res.stderr)
-	}
-	if res.stderr == "" {
-		t.Fatalf("stderr empty; `query --k banana` must print the recall: line")
-	}
-	assertOneCLIRow(t, stateDir, argv, res, core.RejectionCLIParse)
 }

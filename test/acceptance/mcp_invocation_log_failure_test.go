@@ -20,7 +20,12 @@ package acceptance
 // (there is none) or the session / SSE transport framing (excluded by
 // construction: we compare only the decoded result, never the wire envelope).
 //
-// # Forced write failure (TestInvocationLogForcedWriteFailure_*)
+// The two negative postures share one test
+// (TestInvocationLogForcedWriteFailureAndLoggingOff): both drive the identical
+// broken-vs-off tool-error snapshot comparison over the same rejection cases, so
+// folding them together answers each rejection on two residents instead of four.
+//
+// # Forced write failure (the logging-on-broken half)
 //
 // A LOGGING-ON resident subprocess has the recorder-bearing middleware
 // installed (it rides the SR-7 RECALL_QUERY_LOG gate — config.QueryLogOn), so a
@@ -47,7 +52,7 @@ package acceptance
 // tool error. The server keeps serving (a well-formed browse still succeeds),
 // and zero rows persist from the broken window.
 //
-// # Logging-off run (TestInvocationLogLoggingOff_*)
+// # Logging-off run (the nil-recorder control half)
 //
 // A resident with RECALL_QUERY_LOG off (config.QueryLogOff via env passthrough)
 // installs a nil recorder, so no row is ever written for the same two calls.
@@ -230,16 +235,22 @@ func assertServerServes(t *testing.T, label string, mt *mcpTest) {
 	}
 }
 
-// TestInvocationLogForcedWriteFailure_ResponsesIdenticalToLoggingOff is the
-// SR-8.4 forced-write-failure witness. Against a LOGGING-ON resident whose
-// invocation_log table has been renamed away (so every recorder write fails and
-// is swallowed per SR-1.3), each of the two rejection calls returns a
-// tool-error result identical — scoped to IsError + TextContent bytes (SR-8.3
-// principle applied to tool-error content) — to the SAME call against a
-// LOGGING-OFF control resident. The broken server keeps serving, and zero rows
-// persist from the broken window (the table is restored in cleanup before the
-// final read, which therefore sees the empty original table).
-func TestInvocationLogForcedWriteFailure_ResponsesIdenticalToLoggingOff(t *testing.T) {
+// TestInvocationLogForcedWriteFailureAndLoggingOff is the combined SR-8.4 /
+// SR-5.1 negative witness. Two residents answer the SAME two rejection calls: a
+// LOGGING-ON resident whose invocation_log table has been renamed away (so every
+// recorder write fails and is swallowed per SR-1.3), and a LOGGING-OFF control
+// resident whose nil recorder never writes. For each rejection, the two
+// tool-error results must be identical — scoped to IsError + TextContent bytes
+// (SR-8.3 principle applied to tool-error content). Both servers keep serving
+// after the rejections, and BOTH persist zero rows: the logging-off run because
+// the nil recorder writes nothing, and the broken run because its writes
+// targeted the absent invocation_log name (the table is restored in cleanup
+// before the final read, which therefore sees the empty original table). Row
+// absence is the only difference between the two postures. Merging the former
+// forced-write-failure and logging-off witnesses into one test halves the serve
+// launches (two residents instead of four) since both proofs drive the identical
+// broken-vs-off snapshot comparison.
+func TestInvocationLogForcedWriteFailureAndLoggingOff(t *testing.T) {
 	brokenMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
 	offMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOff})
 
@@ -270,8 +281,14 @@ func TestInvocationLogForcedWriteFailure_ResponsesIdenticalToLoggingOff(t *testi
 		})
 	}
 
-	// The broken server must still be serving after both rejections.
+	// Both servers must still be serving after both rejections.
 	assertServerServes(t, "broken", brokenMT)
+	assertServerServes(t, "logging-off", offMT)
+
+	// Logging-off run persisted nothing: the nil recorder writes no rows for
+	// either rejection. The off state dir's table is intact, so the testkit
+	// reader sees it and counts zero.
+	assertNoInvocationRows(t, "logging-off", offMT.StateDir)
 
 	// Zero rows persist from the broken window: restore the renamed table and
 	// read it. BreakInvocationLog RENAMES (not drops) the original table, so the
@@ -281,42 +298,4 @@ func TestInvocationLogForcedWriteFailure_ResponsesIdenticalToLoggingOff(t *testi
 	// restore then no-ops) so the read runs on a live invocation_log.
 	broken.restore(t)
 	assertNoInvocationRows(t, "forced-failure broken window", brokenMT.StateDir)
-}
-
-// TestInvocationLogLoggingOff_ZeroRowsAndResponsesUnchanged is the SR-5.1
-// logging-off witness: a resident with RECALL_QUERY_LOG off installs a nil
-// recorder, so the two rejection calls write ZERO invocation_log rows, and
-// their tool-error responses are identical — scoped to IsError + TextContent
-// bytes — to the SAME calls against a LOGGING-ON resident whose recorder write
-// is forced to fail (row absence is the only difference between the postures).
-func TestInvocationLogLoggingOff_ZeroRowsAndResponsesUnchanged(t *testing.T) {
-	offMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOff})
-	brokenMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
-	breakResidentInvocationLog(t, brokenMT.StateDir)
-
-	for _, tc := range invocationRejectionCases() {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			off := snapshotToolError(t, "logging-off", callRecallQuery(t, offMT, tc.args))
-			broken := snapshotToolError(t, "logging-on broken", callRecallQuery(t, brokenMT, tc.args))
-
-			if off.isError != broken.isError {
-				t.Errorf("%s (%s): IsError diverges between logging-off and logging-on-broken: off=%v broken=%v",
-					tc.name, tc.class, off.isError, broken.isError)
-			}
-			if off.text != broken.text {
-				t.Errorf("%s (%s): tool-error text not identical between logging-off and logging-on-broken\n--- off ---\n%q\n--- broken ---\n%q",
-					tc.name, tc.class, off.text, broken.text)
-			}
-		})
-	}
-
-	// Logging-off run persisted nothing: the nil recorder writes no rows for
-	// either rejection. The off state dir's table is intact, so the testkit
-	// reader sees it and counts zero.
-	assertNoInvocationRows(t, "logging-off", offMT.StateDir)
-
-	// Both servers keep serving after the rejections.
-	assertServerServes(t, "logging-off", offMT)
-	assertServerServes(t, "logging-on broken", brokenMT)
 }

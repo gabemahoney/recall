@@ -112,97 +112,119 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		tool    string
 		raw     json.RawMessage
 		wantMsg string
+		// pinExactText selects the assertion posture for the tool-error text.
+		// When true (the default for product-owned wording), the client-facing
+		// text and the row errText are pinned byte-equal to wantMsg. When false,
+		// wantMsg is left empty and the load-bearing SR-5.3 property — the row
+		// errText byte-equals the tool-error text the caller saw — is asserted
+		// against textOfResult(res) instead, so cases whose message embeds
+		// Go-stdlib error prose (time.Parse / encoding/json wording, fragile
+		// across Go releases) are not pinned to that prose verbatim.
+		pinExactText bool
 	}{
 		{
 			// Fresh query with no cursor and no intent: SR-5.2 conditional
 			// requiredness the flat schema cannot express, enforced in-handler.
-			name:    "query/missing-intent",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"text":"deploy rollback"}`),
-			wantMsg: "recall_query: intent is required on fresh queries; pass the underlying natural-language question verbatim",
+			name:         "query/missing-intent",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"text":"deploy rollback"}`),
+			wantMsg:      "recall_query: intent is required on fresh queries; pass the underlying natural-language question verbatim",
+			pinExactText: true,
 		},
 		{
 			// Cursor exclusivity (SR-5.4): the offender is named so the caller
 			// drops exactly the wrong parameter.
-			name:    "query/cursor-exclusivity",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"cursor":"opaque","text":"x"}`),
-			wantMsg: "recall_query: cursor is exclusive with fresh-query parameters; remove: text",
+			name:         "query/cursor-exclusivity",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","text":"x"}`),
+			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: text",
+			pinExactText: true,
 		},
 		{
 			// Non-positive k: explicit 0 is a surface error (absence would take
 			// the core default). Integer type passes the schema; the bound is
 			// a handler check.
-			name:    "query/k-non-positive",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","k":0}`),
-			wantMsg: "recall_query: k must be >= 1 (got 0)",
+			name:         "query/k-non-positive",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","k":0}`),
+			wantMsg:      "recall_query: k must be >= 1 (got 0)",
+			pinExactText: true,
 		},
 		{
 			// k above core.MaxK (50): the schema has no maximum, so the ceiling
 			// is a handler check.
-			name:    "query/k-over-max",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","k":51}`),
-			wantMsg: "recall_query: k must be <= 50 (got 51)",
+			name:         "query/k-over-max",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","k":51}`),
+			wantMsg:      "recall_query: k must be <= 50 (got 51)",
+			pinExactText: true,
 		},
 		{
-			name:    "query/max-total-non-positive",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","max_total":0}`),
-			wantMsg: "recall_query: max_total must be >= 1 (got 0)",
+			name:         "query/max-total-non-positive",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","max_total":0}`),
+			wantMsg:      "recall_query: max_total must be >= 1 (got 0)",
+			pinExactText: true,
 		},
 		{
 			// half_life_days non-positive: the reachable bad shape (NaN / +Inf
 			// are not expressible as JSON numbers, so they cannot arrive here).
-			name:    "query/half-life-non-positive",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","half_life_days":-1.5}`),
-			wantMsg: "recall_query: half_life_days must be > 0 (got -1.5)",
+			name:         "query/half-life-non-positive",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","half_life_days":-1.5}`),
+			wantMsg:      "recall_query: half_life_days must be > 0 (got -1.5)",
+			pinExactText: true,
 		},
 		{
 			// Malformed RFC3339 after: string type passes the schema; the parse
-			// is a handler check. The offending field ("after") is signposted.
-			name:    "query/after-malformed",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","after":"nope"}`),
-			wantMsg: `recall_query: after: not a valid RFC3339 timestamp: parsing time "nope" as "2006-01-02T15:04:05Z07:00": cannot parse "nope" as "2006"`,
+			// is a handler check. The message embeds time.Parse's stdlib prose
+			// (fragile across Go releases), so the exact text is NOT pinned — only
+			// the SR-5.3 property (row errText == the tool-error text the caller
+			// saw) is asserted for this case.
+			name: "query/after-malformed",
+			tool: queryToolName,
+			raw:  json.RawMessage(`{"intent":"q","after":"nope"}`),
 		},
 		{
 			// Malformed RFC3339 before: the sibling field, to pin that both
 			// bounds funnel through the same handler raise site with their own
-			// field name.
-			name:    "query/before-malformed",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","before":"nope"}`),
-			wantMsg: `recall_query: before: not a valid RFC3339 timestamp: parsing time "nope" as "2006-01-02T15:04:05Z07:00": cannot parse "nope" as "2006"`,
+			// field name. Same stdlib-prose fragility as after-malformed, so the
+			// exact text is not pinned — only the SR-5.3 errText == wire-text
+			// property is asserted.
+			name: "query/before-malformed",
+			tool: queryToolName,
+			raw:  json.RawMessage(`{"intent":"q","before":"nope"}`),
 		},
 		{
 			// Empty filter key: the schema requires the "key" property to be
 			// present, but an empty string satisfies it — buildKVPairs rejects
 			// the empty value in the handler, naming the entry position.
-			name:    "query/empty-filter-key",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","filters":[{"key":""}]}`),
-			wantMsg: "recall_query: filters[0]: empty key",
+			name:         "query/empty-filter-key",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","filters":[{"key":""}]}`),
+			wantMsg:      "recall_query: filters[0]: empty key",
+			pinExactText: true,
 		},
 		{
 			// Typed-struct unmarshal failure: an integer within the schema's
 			// "integer" type but overflowing Go int. The schema map-decode
 			// accepts it; the handler's json.Unmarshal into queryArgs.k fails,
-			// funnelling through the same mcp_handler raise site.
-			name:    "query/args-unmarshal-failure",
-			tool:    queryToolName,
-			raw:     json.RawMessage(`{"intent":"q","k":99999999999999999999}`),
-			wantMsg: "recall_query: invalid arguments: json: cannot unmarshal number 99999999999999999999 into Go struct field queryArgs.k of type int",
+			// funnelling through the same mcp_handler raise site. The message
+			// embeds encoding/json's stdlib prose (fragile across Go releases), so
+			// the exact text is not pinned — only the SR-5.3 errText == wire-text
+			// property is asserted.
+			name: "query/args-unmarshal-failure",
+			tool: queryToolName,
+			raw:  json.RawMessage(`{"intent":"q","k":99999999999999999999}`),
 		},
 		{
 			// Annotate item-reference conflict: both item_id and
 			// source/external_id supplied (buildItemRef rejects "both").
-			name:    "annotate/item-reference-conflict",
-			tool:    annotateToolName,
-			raw:     json.RawMessage(`{"item_id":1,"source":"s","external_id":"e","tags":["x"]}`),
-			wantMsg: "recall_annotate: item reference: item_id and source/external_id are mutually exclusive; supply exactly one form",
+			name:         "annotate/item-reference-conflict",
+			tool:         annotateToolName,
+			raw:          json.RawMessage(`{"item_id":1,"source":"s","external_id":"e","tags":["x"]}`),
+			wantMsg:      "recall_annotate: item reference: item_id and source/external_id are mutually exclusive; supply exactly one form",
+			pinExactText: true,
 		},
 	}
 	for _, tc := range cases {
@@ -210,12 +232,17 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			res, rec := callRawRecording(t, tc.tool, tc.raw)
 
-			// Client-facing tool error: IsError with the exact message.
+			// Client-facing tool error: IsError. When the message is product-
+			// owned wording (pinExactText), the exact text is pinned to wantMsg;
+			// otherwise the wire text carries stdlib prose and is not pinned here.
 			if !res.IsError {
 				t.Fatalf("%s: IsError=false; want a handler rejection. payload=%s", tc.tool, textOfResult(res))
 			}
-			if got := textOfResult(res); got != tc.wantMsg {
-				t.Fatalf("%s: tool-error text = %q; want %q", tc.tool, got, tc.wantMsg)
+			wireText := textOfResult(res)
+			if tc.pinExactText {
+				if wireText != tc.wantMsg {
+					t.Fatalf("%s: tool-error text = %q; want %q", tc.tool, wireText, tc.wantMsg)
+				}
 			}
 
 			// Exactly one recorded row.
@@ -232,10 +259,13 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			if !bytesEqual(row.rawArgs, tc.raw) {
 				t.Errorf("%s: row rawArgs = %s, want verbatim %s", tc.tool, row.rawArgs, tc.raw)
 			}
-			// error_text is the SAME string handed to the caller: no second
-			// spelling, no re-extraction from the CallToolResult.
-			if row.errText != tc.wantMsg {
-				t.Errorf("%s: row errText = %q, want %q (equal to the tool-error text)", tc.tool, row.errText, tc.wantMsg)
+			// The load-bearing SR-5.3 property (asserted for EVERY case): the row
+			// error_text is byte-equal to the tool-error text the caller saw — the
+			// recorder stamps the SAME string handed to the caller, with no second
+			// spelling or re-extraction. This holds regardless of whether the text
+			// is product-owned wording or embeds stdlib error prose.
+			if row.errText != wireText {
+				t.Errorf("%s: row errText = %q, want %q (equal to the wire tool-error text)", tc.tool, row.errText, wireText)
 			}
 
 			// The discriminator's pre-closure direction: NO core closure ran.

@@ -150,6 +150,12 @@ func TestParseShapeProbe_ClassificationTable(t *testing.T) {
 		// AFTER ParseFlags (so the flag hook never sees it) but BEFORE the
 		// PersistentPreRun loop (so the marker stays unset). Unset-marker
 		// rule owns every one -> cli_parse.
+		//
+		// noargs_status is ALSO the SR-3.2 ordering canary: wantPreRun=false on
+		// a NoArgs rejection pins that the Args validator fires BEFORE any root
+		// PersistentPreRun. A future cobra that reversed this ordering would set
+		// the marker at rejection time, flip preRun to true, and misclassify the
+		// shape as cli_validation — this row fails loudly if that happens.
 		{"noargs_status", []string{"status", "extra"}, false, false, true, "cli_parse"},      // cobra.NoArgs
 		{"noargs_serve", []string{"serve", "extra"}, false, false, true, "cli_parse"},        // cobra.NoArgs
 		{"noargs_mcpstdio", []string{"mcp-stdio", "extra"}, false, false, true, "cli_parse"}, // cobra.NoArgs
@@ -228,35 +234,5 @@ func TestParseShapeProbe_ClassificationTable(t *testing.T) {
 					cls, tc.wantClass, got.flagHookSaw, got.preRunRan, got.err)
 			}
 		})
-	}
-}
-
-// TestParseShapeProbe_ArgsRejectionBeforePersistentPreRun demonstrates the
-// SRD SR-3.2 ordering claim explicitly on v1.10.2: an Args-validator rejection
-// (here cobra.NoArgs on `status`) fires BEFORE any root PersistentPreRun. If a
-// future cobra reversed this ordering, the marker would be SET at rejection
-// time and the shape would misclassify as cli_validation — this test is the
-// canary for that regression.
-func TestParseShapeProbe_ArgsRejectionBeforePersistentPreRun(t *testing.T) {
-	isolate(t)
-
-	var preRunRan bool
-	var sink bytes.Buffer
-
-	root := newRootCmd(io.Discard, io.Discard)
-	root.SetArgs([]string{"status", "unexpected-positional"})
-	root.SetOut(&sink)
-	root.SetErr(&sink)
-	root.PersistentPreRun = func(_ *cobra.Command, _ []string) {
-		preRunRan = true
-	}
-
-	_, err := root.ExecuteC()
-	if err == nil {
-		t.Fatalf("expected NoArgs rejection on `status extra`, got nil error")
-	}
-	if preRunRan {
-		t.Fatalf("root PersistentPreRun ran before an Args-validator rejection; " +
-			"SR-3.2 unset-marker rule would misclassify this shape as cli_validation")
 	}
 }

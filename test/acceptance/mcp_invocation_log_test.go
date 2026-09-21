@@ -186,8 +186,25 @@ func expectedRawInput(t *testing.T, args map[string]any) string {
 // row that call produced. Every row is checked (via the testkit reader and core
 // constants — no SQL) for: surface mcp, the expected class, verbatim raw_input,
 // and error_text byte-equal to the exact wire tool-error text the client saw.
+//
+// It ALSO folds in the SR-8.3 responses-unchanged pin: turning logging ON is a
+// pure side effect on the client-visible response, so for every shape the wire
+// tool-error text (already captured here as wireText) must byte-equal the SAME
+// call against one shared logging-OFF control serve. The comparison is scoped to
+// the tool-error TextContent (SR-8.3 principle) and excludes session/SSE/HTTP
+// framing — these are IsError results, not JSON-RPC error objects, so there is
+// no error-object framing in play. Folding the off comparison here (rather than
+// standing up a second per-case logging-on server elsewhere) reuses wireText and
+// spends only one extra serve launch total.
 func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
 	ctx := context.Background()
+
+	// One shared logging-off control answers every shape for the responses-
+	// unchanged comparison. Recording is a pure side effect, so it never writes
+	// and can be reused across cases without cross-contaminating the per-case
+	// logging-on row reads.
+	offMT := startMCPServeEnv(t, invocationLoggingOffEnv())
+
 	for _, tc := range recordedRejectionCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,6 +222,19 @@ func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
 			wireText := textOf(res)
 			if wireText == "" {
 				t.Fatalf("%s: rejection carried empty TextContent; want the wire tool-error text", tc.name)
+			}
+
+			// Responses-unchanged (SR-8.3): the SAME call against the shared
+			// logging-off control must yield a byte-identical tool-error artifact
+			// (IsError + TextContent). Recording must not perturb the response.
+			offRes := callRecallQueryRaw(t, offMT, tc.args)
+			if !offRes.IsError {
+				t.Fatalf("%s: logging-off control returned IsError=false; want the same rejection (payload=%s)",
+					tc.name, textOf(offRes))
+			}
+			if offText := textOf(offRes); offText != wireText {
+				t.Errorf("%s: tool-error TextContent diverges logging on vs off (recording must be a pure side effect)\n--- on ---\n%q\n--- off ---\n%q",
+					tc.name, wireText, offText)
 			}
 
 			rows, err := testkit.ReadInvocationLogStateDir(ctx, mt.StateDir)
@@ -334,38 +364,4 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 			t.Errorf("invocation_log has %d row(s), want 0; a post-closure execution error is not a recorded rejection", len(invRows))
 		}
 	})
-}
-
-// TestInvocationLogMCP_ResponsesUnchangedVsLoggingOff pins that turning logging
-// ON is a pure side effect on the client-visible response: for every recorded
-// rejection shape, the tool-error ARTIFACT (IsError + concatenated TextContent)
-// is byte-identical to the same call against a logging-OFF control serve. The
-// comparison is scoped to the tool-error content (SR-8.3 principle) and excludes
-// session/SSE/HTTP framing — these are IsError results, not JSON-RPC error
-// objects, so there is no error-object framing in play. One shared control
-// server answers every shape; each logging-on shape gets its own fresh server so
-// this test composes cleanly with the row-count assertions above.
-func TestInvocationLogMCP_ResponsesUnchangedVsLoggingOff(t *testing.T) {
-	offMT := startMCPServeEnv(t, invocationLoggingOffEnv())
-
-	for _, tc := range recordedRejectionCases() {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			onMT := startMCPServeEnv(t, invocationLoggingOnEnv())
-
-			onRes := callRecallQueryRaw(t, onMT, tc.args)
-			offRes := callRecallQueryRaw(t, offMT, tc.args)
-
-			if onRes.IsError != offRes.IsError {
-				t.Fatalf("%s: IsError diverges logging on (%v) vs off (%v)", tc.name, onRes.IsError, offRes.IsError)
-			}
-			if !onRes.IsError {
-				t.Fatalf("%s: expected an IsError rejection on both servers; got success", tc.name)
-			}
-			if onText, offText := textOf(onRes), textOf(offRes); onText != offText {
-				t.Errorf("%s: tool-error TextContent diverges logging on vs off (recording must be a pure side effect)\n--- on ---\n%q\n--- off ---\n%q",
-					tc.name, onText, offText)
-			}
-		})
-	}
 }

@@ -141,8 +141,18 @@ func TestMiddlewareObserverIdentity(t *testing.T) {
 		{
 			// Non-tools/call passthrough: method filtered out => zero
 			// observation, identity held even with an unknown name + error.
-			name:     "non-tools-call/passthrough",
+			name:     "non-tools-call/passthrough/tools-list",
 			method:   "tools/list",
+			toolName: "definitely_not_a_registered_tool",
+			wantErr:  wrappedErr,
+			wantRows: 0,
+		},
+		{
+			// A SECOND non-tools/call method, to prove the filter keys on the
+			// method NOT being tools/call (not on a single literal): resources/list
+			// with an unknown name + error is still zero observation, identity held.
+			name:     "non-tools-call/passthrough/resources-list",
+			method:   "resources/list",
 			toolName: "definitely_not_a_registered_tool",
 			wantErr:  wrappedErr,
 			wantRows: 0,
@@ -182,29 +192,6 @@ func TestMiddlewareObserverIdentity(t *testing.T) {
 				t.Fatalf("recorder invoked %d times, want %d", len(rec.rows), tc.wantRows)
 			}
 		})
-	}
-}
-
-// TestMiddlewareMethodFilter pins that a non-tools/call method passes through
-// the stub with ZERO recorder invocations and identical return values, even
-// when the (irrelevant) name is unknown and the wrapped handler errors. This is
-// the method filter in isolation: the middleware must not observe anything on a
-// method it does not handle.
-func TestMiddlewareMethodFilter(t *testing.T) {
-	wantRes := newStubResult()
-	wantErr := errors.New("error on a non-tools/call method")
-	req := rawArgsRequest("definitely_not_a_registered_tool", json.RawMessage(`{"x":1}`))
-
-	rec, gotRes, gotErr := stubMiddlewareCall("resources/list", req, wantRes, wantErr)
-
-	if len(rec.rows) != 0 {
-		t.Fatalf("recorder invoked %d times on a non-tools/call method; want 0", len(rec.rows))
-	}
-	if gotRes != sdk.Result(wantRes) {
-		t.Errorf("result identity broken on method filter: got %p, want %p", gotRes, wantRes)
-	}
-	if !errors.Is(gotErr, wantErr) || gotErr != wantErr {
-		t.Errorf("error identity broken on method filter: got %v, want %v", gotErr, wantErr)
 	}
 }
 
