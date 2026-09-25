@@ -16,13 +16,21 @@ type Query struct {
 	Expected Expected `yaml:"expected" json:"expected"`
 }
 
-// Expected is the hand-labeled ground truth. Kind selects which half
-// of the struct applies:
+// Expected is the hand-labeled ground truth. Kind selects which fields
+// of the struct apply:
 //
 //   - item_set: ItemIDs (message ts values) graded against the
 //     returned constituent set with Tolerance.
 //   - content_check: MustContain / ShouldContain keyword presence in
 //     the returned envelopes, graded with GradeThresholds.
+//   - current_decision: ItemIDs / ItemRefs hold the CURRENT set (the
+//     messages stating the decision now in force) and StaleItemIDs /
+//     StaleItemRefs hold the STALE set (messages stating a superseded
+//     version as if it were in force). Graded by envelope rank of the
+//     best current versus best stale item; neutral extras are not
+//     penalized. Tolerance, MustContain, ShouldContain and
+//     GradeThresholds are not allowed, and the Stale* fields are
+//     allowed on no other kind.
 type Expected struct {
 	Kind string `yaml:"kind" json:"kind"`
 
@@ -38,6 +46,14 @@ type Expected struct {
 	MustContain     []string          `yaml:"must_contain,omitempty" json:"must_contain,omitempty"`
 	ShouldContain   []string          `yaml:"should_contain,omitempty" json:"should_contain,omitempty"`
 	GradeThresholds map[string]string `yaml:"grade_thresholds,omitempty" json:"grade_thresholds,omitempty"`
+
+	// StaleItemIDs are corpus message ts values of superseded
+	// statements (current_decision only). May be empty only for an
+	// evergreen control; must not overlap ItemIDs.
+	StaleItemIDs []string `yaml:"stale_item_ids,omitempty" json:"stale_item_ids,omitempty"`
+	// StaleItemRefs are the symbolic storyline refs StaleItemIDs were
+	// labeled from (current_decision only), mirroring ItemRefs.
+	StaleItemRefs []string `yaml:"stale_item_refs,omitempty" json:"stale_item_refs,omitempty"`
 }
 
 // Tolerance maps set-difference sizes to grades for item_set queries.
@@ -76,9 +92,19 @@ func LoadQueries(path string) ([]Query, error) {
 			if len(q.Expected.ItemIDs) == 0 {
 				return nil, fmt.Errorf("harness: query %q: item_set needs item_ids", q.ID)
 			}
+			if err := rejectStaleFields(q); err != nil {
+				return nil, err
+			}
 		case "content_check":
 			if len(q.Expected.MustContain) == 0 {
 				return nil, fmt.Errorf("harness: query %q: content_check needs must_contain", q.ID)
+			}
+			if err := rejectStaleFields(q); err != nil {
+				return nil, err
+			}
+		case "current_decision":
+			if err := validateCurrentDecision(q); err != nil {
+				return nil, err
 			}
 		default:
 			return nil, fmt.Errorf("harness: query %q: unknown expected.kind %q", q.ID, q.Expected.Kind)
@@ -88,6 +114,52 @@ func LoadQueries(path string) ([]Query, error) {
 		return nil, fmt.Errorf("harness: %s: no queries", path)
 	}
 	return qs, nil
+}
+
+// rejectStaleFields keeps the stale-answer penalty out of kinds that do
+// not declare it: stale_item_ids / stale_item_refs are current_decision
+// only.
+func rejectStaleFields(q Query) error {
+	if len(q.Expected.StaleItemIDs) > 0 {
+		return fmt.Errorf("harness: query %q: %s does not allow stale_item_ids (current_decision only)", q.ID, q.Expected.Kind)
+	}
+	if len(q.Expected.StaleItemRefs) > 0 {
+		return fmt.Errorf("harness: query %q: %s does not allow stale_item_refs (current_decision only)", q.ID, q.Expected.Kind)
+	}
+	return nil
+}
+
+// validateCurrentDecision enforces the current_decision label shape:
+// a non-empty CURRENT set, no id in both CURRENT and STALE, and none of
+// the other kinds' grading fields. An empty STALE set is accepted (the
+// evergreen control).
+func validateCurrentDecision(q Query) error {
+	e := q.Expected
+	if len(e.ItemIDs) == 0 {
+		return fmt.Errorf("harness: query %q: current_decision needs item_ids", q.ID)
+	}
+	if e.Tolerance != nil {
+		return fmt.Errorf("harness: query %q: current_decision does not allow tolerance", q.ID)
+	}
+	if len(e.MustContain) > 0 {
+		return fmt.Errorf("harness: query %q: current_decision does not allow must_contain", q.ID)
+	}
+	if len(e.ShouldContain) > 0 {
+		return fmt.Errorf("harness: query %q: current_decision does not allow should_contain", q.ID)
+	}
+	if len(e.GradeThresholds) > 0 {
+		return fmt.Errorf("harness: query %q: current_decision does not allow grade_thresholds", q.ID)
+	}
+	current := make(map[string]struct{}, len(e.ItemIDs))
+	for _, id := range e.ItemIDs {
+		current[id] = struct{}{}
+	}
+	for _, id := range e.StaleItemIDs {
+		if _, both := current[id]; both {
+			return fmt.Errorf("harness: query %q: current_decision id %q is in both item_ids and stale_item_ids", q.ID, id)
+		}
+	}
+	return nil
 }
 
 // parsePercent turns "100%", ">=80%", "<50%" into a 0..1 threshold

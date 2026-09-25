@@ -40,6 +40,17 @@ type QueryResult struct {
 	Error           string      `json:"error,omitempty"`
 	Envelopes       int         `json:"envelopes"`
 	Elapsed         json.Number `json:"elapsed_seconds"`
+
+	// CurrentRank / StaleRank are set only for current_decision rows: the
+	// 1-based ENVELOPE rank (over the graded envelopes, i.e. the
+	// forcedGradeHead head under -force-max-total) of the best-ranked
+	// CURRENT (Expected.ItemIDs) / STALE (Expected.StaleItemIDs) item, from
+	// the same MinEnvelopeRank the grade uses. 0/omitted means not surfaced
+	// (RankNotDelivered) or not applicable (other kinds, or an F from a
+	// batch-planner / execution failure). Lets an F be split into
+	// stale-only (StaleRank > 0) versus a miss.
+	CurrentRank int `json:"current_rank,omitempty"`
+	StaleRank   int `json:"stale_rank,omitempty"`
 }
 
 // Report is the JSON written to results/last-run.json.
@@ -69,6 +80,14 @@ type Report struct {
 	GradedHead int `json:"graded_head,omitempty"`
 
 	Rollup map[string]int `json:"rollup"`
+
+	// CategoryRollup is Rollup applied per QueryResult.Category (category ->
+	// grade -> count, every GradeOrder grade present). Additive: Rollup keeps
+	// its meaning (all graded queries in the run). Compare historical
+	// 20-query rollups only with the subtotal of the pre-existing categories
+	// here, never with the all-queries Rollup. Omitted when there are no
+	// results (and absent from reports written before it existed).
+	CategoryRollup map[string]map[string]int `json:"category_rollup,omitempty"`
 }
 
 // Runner wires the pieces together. The Planner field of the previous
@@ -128,9 +147,10 @@ type Runner struct {
 // delivered.
 //
 // In practice the recall CLI's `query` command delivers only a single page of
-// min(--k, --max-total) envelopes (default --k is core.DefaultK = 8) and the
-// harness reads exactly that one page, so this head cap rarely binds; it is the
-// correct upper bound for the case where the planner authored a large --k.
+// min(--k, --max-total) envelopes (default --k is core.DefaultK, see
+// internal/core/query.go) and the harness reads exactly that one page, so this
+// head cap rarely binds; it is the correct upper bound for the case where the
+// planner authored a large --k.
 const forcedGradeHead = core.DefaultMaxTotal
 
 // RunAll acquires all plans in one batch seam call, then executes and
@@ -222,6 +242,7 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 		grades = append(grades, res.Grade)
 	}
 	rep.Rollup = Rollup(grades)
+	rep.CategoryRollup = categoryRollup(rep.Results)
 	return rep, nil
 }
 
@@ -280,6 +301,13 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 		g := GradeContentCheck(q.Expected.MustContain, q.Expected.ShouldContain,
 			r.haystackOf(gradeEnvs), q.Expected.GradeThresholds)
 		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
+	case "current_decision":
+		// current_decision grades the same gradeEnvs head, ranked by envelope.
+		envTs := r.envelopeItemIDsPerEnvelope(gradeEnvs)
+		g := GradeCurrentDecision(q.Expected.ItemIDs, q.Expected.StaleItemIDs, envTs)
+		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
+		res.CurrentRank = MinEnvelopeRank(q.Expected.ItemIDs, envTs)
+		res.StaleRank = MinEnvelopeRank(q.Expected.StaleItemIDs, envTs)
 	}
 	return res
 }
@@ -294,7 +322,8 @@ func plural(n int) string {
 }
 
 // itemIDsOf recovers corpus ts values from envelope constituents via
-// the permalink lookup, deduped in result order.
+// the permalink lookup, deduped in result order. Per-envelope constituent
+// selection lives in envelopeItemIDs.
 //
 // For chunk envelopes (b.dog): prefer MatchedConstituents when non-empty
 // so that item_set graders see only the precision-filtered subset of
@@ -306,33 +335,55 @@ func (r *Runner) itemIDsOf(envs []Envelope) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, e := range envs {
-		// Choose the constituent list: prefer MatchedConstituents
-		// (set by chunk legs) when non-empty, else fall back to the
-		// full Constituents list (singleton / legacy path).
-		constits := e.Constituents
-		if len(e.MatchedConstituents) > 0 {
-			// Re-alias as the same underlying type via a conversion
-			// loop so we don't need a shared struct definition.
-			type cons = struct {
-				ItemID    int64  `json:"item_id"`
-				SourceRef string `json:"source_ref"`
-			}
-			constits = make([]cons, len(e.MatchedConstituents))
-			for i, mc := range e.MatchedConstituents {
-				constits[i] = mc
-			}
-		}
-		for _, c := range constits {
-			ts, ok := r.State.ByPermalink[c.SourceRef]
-			if !ok {
-				continue
-			}
+		for _, ts := range r.envelopeItemIDs(e) {
 			if _, dup := seen[ts]; dup {
 				continue
 			}
 			seen[ts] = struct{}{}
 			out = append(out, ts)
 		}
+	}
+	return out
+}
+
+// envelopeItemIDs is the single per-envelope constituent selection shared
+// by itemIDsOf and envelopeItemIDsPerEnvelope, so current_decision ranks
+// and returned_item_ids can never disagree. It returns one envelope's corpus
+// ts values in constituent order, NOT deduped (itemIDsOf dedupes across the
+// whole result list):
+//   - prefer MatchedConstituents (set by chunk legs) when non-empty, else
+//     fall back to the full Constituents list (singleton / legacy path);
+//   - map each constituent's permalink (source_ref) to its corpus ts via
+//     State.ByPermalink;
+//   - skip permalinks the corpus index doesn't know.
+func (r *Runner) envelopeItemIDs(e Envelope) []string {
+	constits := e.Constituents
+	if len(e.MatchedConstituents) > 0 {
+		// Constituents and MatchedConstituents share an identical
+		// anonymous element type, so the slices are directly assignable.
+		constits = e.MatchedConstituents
+	}
+	var out []string
+	for _, c := range constits {
+		ts, ok := r.State.ByPermalink[c.SourceRef]
+		if !ok {
+			continue
+		}
+		out = append(out, ts)
+	}
+	return out
+}
+
+// envelopeItemIDsPerEnvelope returns one entry per envelope, in delivery
+// order, holding that envelope's corpus ts values (envelopeItemIDs). An
+// envelope that resolves to nothing still gets an (empty) entry so that
+// positions count ENVELOPES: entry i-1 is envelope rank i, the shape
+// MinEnvelopeRank and GradeCurrentDecision consume. len(result) ==
+// len(envs) always.
+func (r *Runner) envelopeItemIDsPerEnvelope(envs []Envelope) [][]string {
+	out := make([][]string, len(envs))
+	for i, e := range envs {
+		out[i] = r.envelopeItemIDs(e)
 	}
 	return out
 }
@@ -414,6 +465,32 @@ func PrintReport(w io.Writer, rep *Report) {
 		fmt.Fprintf(w, "  %s=%d", g, rep.Rollup[g])
 	}
 	fmt.Fprintln(w)
+	// One line per category, sorted, same spacing as the rollup: line so
+	// the lines grep alike. None when CategoryRollup is empty/nil.
+	for _, cat := range sortedKeys(rep.CategoryRollup) {
+		fmt.Fprintf(w, "rollup[%s]:", cat)
+		for _, g := range GradeOrder {
+			fmt.Fprintf(w, "  %s=%d", g, rep.CategoryRollup[cat][g])
+		}
+		fmt.Fprintln(w)
+	}
+}
+
+// categoryRollup applies Rollup per result category. It returns nil when
+// there are no results, so the report's category_rollup is omitted.
+func categoryRollup(results []QueryResult) map[string]map[string]int {
+	if len(results) == 0 {
+		return nil
+	}
+	byCat := map[string][]string{}
+	for _, res := range results {
+		byCat[res.Category] = append(byCat[res.Category], res.Grade)
+	}
+	out := make(map[string]map[string]int, len(byCat))
+	for cat, grades := range byCat {
+		out[cat] = Rollup(grades)
+	}
+	return out
 }
 
 // SortResults orders results by category then id (stable report).

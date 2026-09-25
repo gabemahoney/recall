@@ -11,6 +11,32 @@ package harness
 //     present, with ALL must terms required for an A; thresholds from
 //     the query's grade_thresholds.
 
+// A third kind, current_decision (GradeCurrentDecision), grades a
+// decision that was later reversed. The labeled item_ids are the
+// CURRENT set C, stale_item_ids the STALE set S; anything else
+// delivered is NEUTRAL. rank(x) is the 1-based index of the first
+// graded ENVELOPE whose ts list contains x (∞ if not delivered);
+// rC / rS are the min rank over C / S. Then
+//
+//	score = [rC < ∞] × (1 − 0.25·[rS < ∞] − 0.25·[rS < rC])
+//
+// current only → A 1.00; stale at or below current (a same-envelope
+// tie included) → B 0.75; stale above current → C 0.50; current not
+// surfaced → F 0. Neutral extras are counted in the reasoning but do
+// not affect the grade. Ranking by envelope, not item position, is
+// deliberate: a chunk flattens its constituents chronologically, so
+// item position would always put a same-chunk stale message above
+// its reversal.
+//
+// Caveat: an envelope's ts list is its MatchedConstituents when
+// non-empty, else its Constituents (envelopeItemIDs in run.go). In
+// lexical mode a chunk envelope's Text shows the whole chunk, but
+// MatchedConstituents lists only the messages that matched every
+// query term, so a message the reader sees can go ungraded (e.g. a
+// reversal counted as absent). The cd-notes-fact/
+// b3pi-run18-F-matched-only pin in current_decision_e2e_test.go
+// documents this.
+
 import (
 	"fmt"
 	"sort"
@@ -122,6 +148,84 @@ func GradeContentCheck(must, should []string, haystack string, thresholds map[st
 		return GradeResult{Grade: "C", Score: score, Reasoning: detail}
 	default:
 		return GradeResult{Grade: "F", Score: score, Reasoning: detail}
+	}
+}
+
+// RankNotDelivered is MinEnvelopeRank's sentinel for "no id in the
+// set was delivered" (rank ∞). It is 0 so it doubles as the omitted
+// value of QueryResult's current_rank / stale_rank.
+const RankNotDelivered = 0
+
+// MinEnvelopeRank returns the smallest 1-based envelope index i such
+// that envelopeTs[i-1] contains any of ids, or RankNotDelivered when
+// none does (including when ids or envelopeTs is empty). Every
+// envelope occupies its rank position even if its ts list is empty
+// (e.g. it carried only unknown permalinks).
+func MinEnvelopeRank(ids []string, envelopeTs [][]string) int {
+	want := toSet(ids)
+	for i, ts := range envelopeTs {
+		for _, id := range ts {
+			if _, ok := want[id]; ok {
+				return i + 1
+			}
+		}
+	}
+	return RankNotDelivered
+}
+
+// GradeCurrentDecision grades a current_decision query: current is the
+// CURRENT set C, stale the STALE set S, and envelopeTs the graded
+// envelopes' corpus ts values in delivery order. See the file header
+// for the rule. The reasoning always names both ranks, the outcome and
+// the neutral count, e.g. "current@1 stale@3 (stale below current); 4
+// neutral" or "current absent stale@2 (stale only); 0 neutral".
+func GradeCurrentDecision(current, stale []string, envelopeTs [][]string) GradeResult {
+	rC := MinEnvelopeRank(current, envelopeTs)
+	rS := MinEnvelopeRank(stale, envelopeTs)
+
+	curSet := toSet(current)
+	staleSet := toSet(stale)
+	neutral := map[string]struct{}{}
+	for _, ts := range envelopeTs {
+		for _, id := range ts {
+			_, isCur := curSet[id]
+			_, isStale := staleSet[id]
+			if !isCur && !isStale {
+				neutral[id] = struct{}{}
+			}
+		}
+	}
+
+	curTok := "current absent"
+	if rC != RankNotDelivered {
+		curTok = fmt.Sprintf("current@%d", rC)
+	}
+	staleTok := "stale@none"
+	if rS != RankNotDelivered {
+		staleTok = fmt.Sprintf("stale@%d", rS)
+	}
+
+	var grade, outcome string
+	var score float64
+	switch {
+	case rC == RankNotDelivered && rS != RankNotDelivered:
+		grade, score, outcome = "F", 0, "stale only"
+	case rC == RankNotDelivered:
+		grade, score, outcome = "F", 0, "nothing surfaced"
+	case rS == RankNotDelivered:
+		grade, score, outcome = "A", 1, "current only"
+	case rS > rC:
+		grade, score, outcome = "B", 0.75, "stale below current"
+	case rS == rC:
+		grade, score, outcome = "B", 0.75, "stale same envelope"
+	default: // rS < rC
+		grade, score, outcome = "C", 0.5, "stale above current"
+	}
+
+	return GradeResult{
+		Grade:     grade,
+		Score:     score,
+		Reasoning: fmt.Sprintf("%s %s (%s); %d neutral", curTok, staleTok, outcome, len(neutral)),
 	}
 }
 

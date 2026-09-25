@@ -285,3 +285,120 @@
     must_contain: ["dough"]
     should_contain: ["ferment", "flour", "broiler"]
     grade_thresholds: {A: 100%, B: ">=80%", C: ">=50%", F: "<50%"}
+
+# ---- current-decision ------------------------------------------------------
+#
+# kind: current_decision (b.55k) grades whether the answer reflects a
+# decision as it stands now rather than a superseded version of it.
+#   - item_ids / item_refs hold the CURRENT set: every message stating
+#     the decision now in force (the final statement plus any later
+#     restatement; the reversing message itself is CURRENT).
+#   - stale_item_ids / stale_item_refs hold the STALE set: every message
+#     stating a superseded version as if it were in force (the original,
+#     restatements before the reversal, intermediate revisions). Empty
+#     only for the evergreen control.
+#   - Every other returned item (questions, acks, chatter) is NEUTRAL
+#     and does not affect the grade.
+# Graded by ENVELOPE rank: current only -> A; stale surfaced at or below
+# the current item's envelope -> B; stale ranked above current -> C;
+# current not surfaced -> F. See "The current_decision kind
+# (stale-answer penalty)" in test/eval/README.md.
+#
+# Labels trace to the decision matrix in the header of
+# test/eval/corpus/src/zine.yaml (rows D1-D5 are reversals, E1 is the
+# control). Recency cues: cd-notes-fact ("still") and cd-deadline
+# ("current") are cued; cd-site-push, cd-print-run, cd-cover-pick and
+# cd-house-style are uncued (no current / latest / now / still /
+# anymore / these days).
+
+# D1: "ask before every push" -> "push whenever" (explicit; uncued).
+- id: cd-site-push
+  question: "Does Frank have to check with Grace before he updates the zine website?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1787854200.000992"
+    item_refs:
+      - zine/site-whenever#0
+    stale_item_ids:
+      - "1785949200.000960"
+      - "1786730400.000974"
+    stale_item_refs:
+      - zine/site-rule#0
+      - zine/site-reminder#0
+
+# D2: no set print run -> 25 copies (implicit; uncued).
+- id: cd-print-run
+  question: "How many copies of the zine get printed per issue?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1787764800.000990"
+    item_refs:
+      - zine/copies-set#0
+    stale_item_ids:
+      - "1786044662.000964"
+    stale_item_refs:
+      - zine/copies-open#1
+
+# D3: "remember X" -> "remove that" minutes later, same chunk (explicit; cued).
+- id: cd-notes-fact
+  question: "Does the zine still get a discount at Hollis?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1787173450.000982"
+    item_refs:
+      - zine/notes-fact#2
+    stale_item_ids:
+      - "1787173200.000980"
+    stale_item_refs:
+      - zine/notes-fact#0
+
+# D4: issue 3 deadline revised twice, v1 -> v2 -> v3 (explicit, then implicit; cued).
+- id: cd-deadline
+  question: "What's the current due date for getting work into zine issue 3?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1787676300.000988"
+    item_refs:
+      - zine/deadline-v3#0
+    stale_item_ids:
+      - "1786377600.000966"
+      - "1787067000.000977"
+    stale_item_refs:
+      - zine/deadline-v1#0
+      - zine/deadline-v2#0
+
+# D5: issue 4 cover pick -> "never mind", topic-implicit (indirect; uncued).
+- id: cd-cover-pick
+  question: "Which photo is going on the cover of zine issue 4?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1788462300.001004"
+    item_refs:
+      - zine/cover-nevermind#0
+    stale_item_ids:
+      - "1788283800.000998"
+    stale_item_refs:
+      - zine/cover-pick#0
+
+# E1: evergreen control, house style, never contradicted (uncued; empty stale).
+- id: cd-house-style
+  question: "How are writers and artists credited in the zine?"
+  category: current-decision
+  expected:
+    kind: current_decision
+    item_ids:
+      - "1785856200.000956"
+      - "1788535862.001007"
+    item_refs:
+      - zine/house-style#0
+      - zine/style-reaffirm#1

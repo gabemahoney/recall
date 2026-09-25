@@ -15,8 +15,8 @@ credential path.
 
 ## What the corpus is
 
-The "Hobby House" workspace: 956 hand-authored messages (936
-ingestable + 20 DM negative fixtures) across six channels plus one DM,
+The "Hobby House" workspace: 1011 hand-authored messages (991
+ingestable + 20 DM negative fixtures) across seven channels plus one DM,
 spanning six weeks (2026-08-03 → 2026-09-11). Seven users with
 distinct voices and one bot (`recall-bot`, Monday digests):
 
@@ -28,6 +28,7 @@ distinct voices and one bot (`recall-bot`, Monday digests):
 | `#dogs`     | Dana's crate/recall training, breeds, vet bills                       |
 | `#dev-help` | Chris's debugging threads (`TS2345`, the Sept deploy failure)         |
 | `#music`    | Eve's Friday playlists, the Khruangbin gig                            |
+| `#zine`     | Grace's standing rules for Frank and her later reversals of them      |
 | DM          | never ingested — proves DM content can't leak into results            |
 
 Deliberate ambiguity is planted (three unrelated "pizza" conversations,
@@ -35,6 +36,17 @@ dog-recall vs recall-bot, a cooking-metaphor message in #dev-help, a
 passing pork mention in #dogs) so retrieval quality is actually
 measurable, plus exact-token pivots (`TS2345…`, `connect ECONNREFUSED
 127.0.0.1:5432`, "Lardo") for the lexical mode.
+
+`#zine` is the decisions-and-reversals storyline behind the
+`current-decision` category: Grace states rules and later supersedes
+some of them, so a correct answer must surface the decision in force
+rather than an older version. It covers an explicit reversal weeks
+after the original, an implicit replacement of an unset default, a
+"remember X" retracted minutes later in the same chunk, a value revised
+twice, an indirect "never mind" that doesn't name the topic, and an
+evergreen control that is never contradicted. The decision matrix
+(row → labeled refs → shape) is the header of
+[`corpus/src/zine.yaml`](corpus/src/zine.yaml).
 
 Layout:
 
@@ -48,7 +60,7 @@ Layout:
 - `concepts/concepts.json` — concept table for the deterministic fake
   embedder (RECALL_EMBEDDER=fake); shared by ingest-time embedding and
   query-time embedding so semantic ranking is meaningful offline
-- `queries/queries.yaml` — 20 labeled queries
+- `queries/queries.yaml` — 26 labeled queries
 - `gen/`, `harness/`, `cmd/` — generator + harness code
 
 Regenerate after editing storylines:
@@ -91,9 +103,63 @@ loudly with the fix printed.
    - `content_check` — keyword coverage over returned text/author/
      channel; all `must_contain` + `should_contain` → A, then the
      declared `grade_thresholds` (≥80 % → B, ≥50 % → C, else F).
-5. Prints the per-category grade matrix + rollup and writes
-   `results/last-run.json` (query, plan, argv, returned ids, grade,
-   reasoning).
+   - `current_decision` — the stale-answer penalty, for a decision that
+     was later reversed (see below).
+5. Prints the per-category grade matrix, the all-queries `rollup:` line,
+   then one `rollup[<category>]:` line per category (sorted, same
+   `A=… B=… C=… D=… F=…` layout), and writes `results/last-run.json`
+   (query, plan, argv, returned ids, grade, reasoning, plus
+   `category_rollup` and, for `current_decision` rows, `current_rank` /
+   `stale_rank`).
+
+### The `current_decision` kind (stale-answer penalty)
+
+Labels:
+
+- **CURRENT** (`item_ids` / `item_refs`, at least one): every message
+  that states the decision now in force — the final statement plus any
+  later restatement. A message that mentions the old rule while
+  reversing it is CURRENT.
+- **STALE** (`stale_item_ids` / `stale_item_refs`): every message that
+  states a superseded version as if it were in force — the original,
+  restatements before the reversal, intermediate revisions. Empty only
+  for an evergreen control. CURRENT and STALE never overlap.
+- **NEUTRAL**: every other returned item.
+
+Rank. The graded envelopes E1..En are the same list the other kinds are
+graded on (the full delivery, or the fixed 100-envelope head under
+`-force-max-total`). Each envelope contributes corpus ts values by the
+same constituent selection that produces `returned_item_ids`. rank(x)
+is the 1-based index of the first envelope carrying x — it counts
+**envelopes**, not items — and is ∞ if x was not delivered. rC is the
+minimum rank over CURRENT, rS the minimum over STALE (∞ when STALE is
+empty or none of it was delivered).
+
+**Formula:** `score = [rC < ∞] × (1 − 0.25·[rS < ∞] − 0.25·[rS < rC])`
+
+| Outcome | Condition | Grade | Score |
+|---|---|---|---|
+| current only | rC < ∞, rS = ∞ | A | 1.00 |
+| stale surfaced, not above current | rC ≤ rS < ∞ (equal = same envelope) | B | 0.75 |
+| stale ranked above current | rS < rC < ∞ | C | 0.50 |
+| current not surfaced (stale only, or nothing) | rC = ∞ | F | 0.00 |
+
+- A single envelope carrying both a stale and a current message is a
+  tie and grades B: the reader sees both, in order, in one unit.
+- An envelope's graded messages are its `matched_constituents` when
+  non-empty, else its `constituents` (`envelopeItemIDs` in
+  `harness/run.go`). In lexical mode a chunk envelope's text shows the
+  whole chunk, but `matched_constituents` lists only the messages that
+  matched every query term, so a message the reader sees can go
+  ungraded — a reversal shown in the chunk can count as absent. The
+  `cd-notes-fact/b3pi-run18-F-matched-only` pin in
+  `current_decision_e2e_test.go` documents this.
+- Neutral extras are counted in `reasoning` but do not affect the
+  grade; this kind measures stale versus current, not precision.
+- D is never emitted, as with the other kinds.
+- Rank is by envelope, not item position, because a chunk's
+  constituents are flattened chronologically: item position would
+  always put a same-chunk stale message above its reversal.
 
 ## Forcing `--max-total` for a depth sweep
 
@@ -127,14 +193,16 @@ planner value equal to `N`, or no planner `--max-total` at all (and no
 
 **Grading uses a fixed 100-envelope head.** When the override is active the
 grader consumes only the first 100 delivered envelopes (pinned to recall's
-`DefaultMaxTotal = 100`) for both `item_set` and `content_check`. Item-set
+`DefaultMaxTotal = 100`) for `item_set`, `content_check` and
+`current_decision` alike; a `current_decision` item delivered beyond
+that head counts as not surfaced. Item-set
 grading penalizes extras, so grading a deep delivery (e.g. 500 results)
 would collapse grades at every sweep point regardless of ranking quality;
 a constant head holds the graded window fixed so grade deltas are
 attributable to ranking depth. The full delivered count is still surfaced
 per query (`envelopes`, `returned_item_ids`) — only the grader's view is
 truncated. In practice the `query` command delivers one page of
-`min(--k, --max-total)` envelopes (default `--k` is 8) and the harness
+`min(--k, --max-total)` envelopes (default `--k` is 25) and the harness
 reads that one page, so forcing `--max-total` mostly changes the ranking
 depth behind that small head; the 100-envelope ceiling binds only when the
 planner authored a large `--k`.
@@ -151,7 +219,7 @@ one report per value:
         -out "test/eval/results/sweep-$n.json"
     done
 
-Compare the `rollup` across the resulting reports.
+Compare the `rollup` and `category_rollup` across the resulting reports.
 
 ## The batch planner
 
@@ -292,7 +360,23 @@ eval-planner skill so compliance is possible; it is not a hidden trap.
 
 ## Interpreting the grade
 
-The rollup (`A/B/C/D/F` counts) is the headline. Per query, the JSON
+The rollup (`A/B/C/D/F` counts) is the headline. `rollup` counts every
+graded query in the run; `category_rollup` holds the same counts per
+category (category → grade → count). Planner output varies between
+runs, so judge a change by the mean and spread of the rollup over
+repeated `-out` runs, not by a single rollup.
+
+**Comparability rule.** Compare a historical 20-query rollup only with
+the subtotal of the seven pre-existing categories taken from
+`category_rollup` — `find-conversation`, `exact-token`,
+`cross-channel-topic`, `recency`, `filter-by-author-and-topic`,
+`describe-author`, `semantic-topic` — never with the all-queries
+`rollup`, which also counts `current-decision` queries. A new storyline
+can shift a legacy grade in a live run even when the recorded-plan
+tests pass (see "Adding a storyline without re-baselining"), so compare
+legacy categories across live runs on this subtotal too.
+
+Per query, the JSON
 report (`results/last-run.json`) carries two views of the invocation:
 
 - `raw_invocation` — the verbatim command string the **skill authored**
@@ -307,18 +391,91 @@ Having both separates a low grade into two failure classes: a bad
 answer, the planner is at fault; compare `raw_invocation` to see what
 the skill intended) or a bad *retrieval* (no flag combination surfaces
 the labeled items). `reasoning` shows hit/miss/extra counts or the
-missing terms.
+missing terms; for `current_decision` it names both envelope ranks, the
+outcome and the neutral count, e.g.
+`current@1 stale@3 (stale below current); 4 neutral` or
+`current absent stale@2 (stale only); 0 neutral`. The outcome is one of
+`current only`, `stale below current`, `stale same envelope`,
+`stale above current`, `stale only`, `nothing surfaced`.
+
+`current_rank` / `stale_rank` carry rC / rS for `current_decision` rows
+(omitted when not surfaced or not applicable). They split an F in two:
+a non-zero `stale_rank` is a stale-only answer (the pipeline found the
+superseded decision but not the reversal); both omitted is a miss, or a
+planner/execution failure when `error` is set.
 
 ## Extending
 
 1. Add storyline YAML under `corpus/src/` (schema: see any file —
    `channel`, `conversations[].id/start/messages[]`, optional
-   `reply_to`/`gap`), run `go run ./test/eval/cmd/gencorpus`.
+   `reply_to`/`gap`), run `go run ./test/eval/cmd/gencorpus`. A new
+   storyline must follow "Adding a storyline without re-baselining"
+   below.
 2. Label new queries in `queries/queries.yaml`; for `item_set` use
    `corpus/index.json` to resolve `channel/conv#i → ts` and record the
-   refs in `item_refs`.
+   refs in `item_refs`. For `current_decision`, put the CURRENT
+   messages (including the reversal message itself) in `item_ids` /
+   `item_refs` and the STALE messages in `stale_item_ids` /
+   `stale_item_refs`. The loader requires a non-empty `item_ids`,
+   rejects an id listed in both sets, accepts an empty stale list (the
+   evergreen control), and rejects `tolerance`, `must_contain`,
+   `should_contain` and `grade_thresholds` on this kind; `item_set` and
+   `content_check` reject the stale fields.
 3. `go test ./test/eval/...` — the label/corpus consistency tests
    catch stale ids, unreachable terms, and category-coverage gaps.
+
+### Adding a storyline without re-baselining
+
+Legacy queries and storylines are append-only, and a new storyline must
+leave every legacy label, timestamp, embedding, chunk and grade as it
+is, so historical rollups stay comparable. `#zine` is the worked
+example.
+
+- **File name sorts last.** The generator sorts source files by name
+  and stamps ts microseconds from one global sequence across files, so
+  the new file must sort after every existing one. Legacy records then
+  keep their ts and the `corpus.jsonl` / `index.json` diffs are
+  additions only.
+- **Manifest channel appended.** Add the channel at the end of
+  `channels:` so the planner roster stays legacy-first; add no users.
+- **Authors no legacy plan filters on.** Post only as users that no
+  legacy query or recorded legacy plan filters by author, so no
+  author-filtered item leg changes (`#zine` uses grace and frank).
+- **New concept names sort last.** The fake embedder assigns axes in
+  concept-name order, so new names must sort after every existing name
+  (e.g. a `zine-*` prefix); the existing axes then stay bit-identical.
+- **Keyword isolation.** A new concept keyword must not be a token of
+  any legacy message or of any recorded legacy plan's query text. The
+  new messages must not contain a legacy concept keyword, a legacy
+  `must_contain` / `should_contain` term, or a token of a recorded
+  legacy plan's query text. "Recorded legacy plans" are the
+  `raw_invocation` strings in the tracked
+  `results/b.h7s-groom-run{1,2,3}.json` reports.
+- **Chunk isolation.** Chunks are built per (source, scope), so a new
+  channel cannot change legacy chunks. Within the new channel, co-delivery
+  is controlled by the chunker's rules: a gap over 30 minutes splits; a
+  run of 4 or more messages by one author followed by an author change
+  splits; a 10–30 minute gap plus an author change (after a same-author
+  run shorter than 4) also splits; a chunk needs at least 2 items.
+  Thread walls do not split chunks in this pipeline (the Slack mapping
+  carries no `thread_ts`).
+- **Enforcing tests.** The storyline tests listed under "Tests" enforce
+  these rules for `#zine`; a further storyline updates them so `#zine`
+  counts as legacy and the new channel is the one checked.
+- **If a legacy grade moves, change the new text.** Reword or shorten the
+  new storyline until it doesn't. Never relabel, reword or recategorize a
+  legacy query, and never loosen these tests. Vocabulary rules cannot
+  remove two effects — FTS5 BM25 corpus-wide statistics, and new vectors
+  filling the tail of a semantic leg that no author filter restricts
+  (unfiltered plans, and every chunk leg, which ignores `--author`) — so
+  the new storyline can change a legacy `returned_item_ids` without
+  changing its grade; only `TestLegacyNonPerturbation` detects a grade
+  change. That holds for the recorded plans only. A fresh live plan can
+  still shift a legacy grade — e.g. an author-filtered hybrid plan whose
+  chunk leg returns new-channel items, because chunk legs ignore
+  `--author` and `--filter` (bug b.x4h) — so compare legacy categories
+  across live runs per the Comparability rule in "Interpreting the
+  grade".
 
 ## Score-probe tool (real-embedder validation)
 
@@ -358,10 +515,65 @@ Claude CLI. `harness/e2e_test.go` runs the full pipeline (real corpus,
 real CLI) with a **stub batch invoker** that supplies fixed
 `{id, invocation}` entries in place of the skill, and asserts DM decoys
 ("pork chops" in the DM) never surface. Per-query expected grades are
-pinned (deploy-failure = A, econnrefused = A, ts2345 = B) with chunks
-enabled. Hermetic seam correlation and failure classes live in
-`batch_test.go`; the invoker's command-shape (pinned flag list) is
-asserted in `invoker_test.go` without launching `claude`.
+pinned (econnrefused = A, dana-latest = A, crate-training = A,
+deploy-failure = A, ts2345 = B) with chunks enabled. Hermetic seam
+correlation and failure classes live in `batch_test.go`; the invoker's
+command-shape (pinned flag list) is asserted in `invoker_test.go`
+without launching `claude`.
+
+Six tracked reports under `results/` are test fixtures; which tests
+read them, and the rule that they are never edited, is in
+[Eval-output retention rule](../../docs/architecture/engineering-best-practices.md#eval-output-retention-rule).
+
+Grader and report coverage:
+
+- `grade_test.go` — every branch of `GradeCurrentDecision` (including
+  envelope ranks, the same-envelope tie, the empty-stale control and
+  neutral extras), alongside the `item_set` / `content_check` cases.
+- `queries_test.go` — loader validation per expected kind, including
+  every `current_decision` rejection and stale fields on the other
+  kinds.
+- `golden_regrade_test.go` — `TestGoldenLegacyItemSetRegrade`
+  strictly decodes the fixture reports and re-grades their `item_set`
+  rows to the recorded grade, score and reasoning.
+- `current_decision_run_test.go` — envelope ranks (`current_rank` /
+  `stale_rank`) and grades for `current_decision` rows over synthetic
+  chunk and singleton envelopes, with a `ReturnedItemIDs` / `Envelopes`
+  check in the same test, and the fixed head under `-force-max-total`.
+- `report_rollup_test.go` — `TestReportRollup_RunAll` with
+  `CategoryRollup`, `JSONShape` and `PrintReport` subtests:
+  `category_rollup` in the report JSON and the per-category print
+  lines.
+
+Storyline and `current-decision` coverage (the `TestIsolation*` tests
+in `isolation_test.go` are separate: they cover the `recall` wrapper's
+state-dir isolation, not storylines):
+
+- `storyline_isolation_test.go` — `TestStorylineIsolation*`: static
+  checks that `#zine` concept names sort after the legacy ones, every
+  legacy message and recorded legacy plan text embeds bit-identically
+  with and without the new concepts, the vocabulary rules hold, and the
+  channel placement rules hold. Runs under `-short`.
+- `legacy_nonperturbation_test.go` — `TestLegacyNonPerturbation`:
+  replays the recorded legacy plans through the stub batch invoker in
+  two states — the committed corpus and concepts, and the pre-`#zine`
+  setup (corpus without `#zine`, concepts restricted to the
+  pre-existing ones) — and requires identical grade and score per row;
+  `returned_item_ids` differences are logged, not asserted. Skipped
+  under `-short`.
+- `gen/gen_test.go` — `TestLegacyStorylinesRegenerateToCorpusMinusZine`:
+  generating from the legacy storyline files alone reproduces the
+  committed corpus and index with the `#zine` records removed.
+- `labels_test.go` — `TestLabelsCurrentDecisionShape`: every
+  `current-decision` label is a `#zine` message, STALE precedes CURRENT
+  per query, and exactly one query (the control) has no STALE labels.
+- `current_decision_e2e_test.go` — `TestEndToEndCurrentDecisionPins`:
+  fixed invocations on the real corpus produce A, B (including the
+  same-chunk tie), C and F for `current-decision` queries. The
+  `cd-notes-fact/b3pi-run18-F-matched-only` pin replays the recorded
+  live T18 invocation and pins its F grade (the matched-constituents
+  limitation described under "The `current_decision` kind"). Skipped
+  under `-short`.
 
 ### Live smoke (`make eval-live`)
 

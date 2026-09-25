@@ -1,10 +1,17 @@
+// Tests for the eval corpus generator against the committed corpus:
+// byte-identical regeneration, structural shape invariants, and that
+// the legacy storylines alone regenerate to the committed corpus minus
+// the #zine channel (b.55k append-only storyline contract).
 package gen
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
@@ -14,6 +21,10 @@ const (
 	srcDir       = "../corpus/src"
 	corpusPath   = "../corpus/corpus.jsonl"
 	indexPath    = "../corpus/index.json"
+
+	// appendedChannelKey is the manifest key of the channel whose
+	// storyline was appended after the legacy corpus (b.55k).
+	appendedChannelKey = "zine"
 )
 
 // TestGeneratorMatchesCommittedCorpus regenerates from the storyline
@@ -155,4 +166,115 @@ func TestCorpusShape(t *testing.T) {
 		t.Fatalf("threaded replies = %d, want a substantially threaded corpus", threaded)
 	}
 	t.Logf("corpus: %d ingestable, %d dm, %d threaded", ingestable, dm, threaded)
+}
+
+// TestLegacyStorylinesRegenerateToCorpusMinusZine regenerates from
+// only the legacy storyline files (every source not declaring the
+// #zine channel) and asserts the output equals the committed corpus
+// with #zine records removed (same order, all fields) and the
+// committed index without its #zine refs. This is the "corpus minus
+// #zine equals the pre-b.3pi corpus" premise of the legacy
+// non-perturbation test: it fails if the #zine source sorted before
+// any legacy file (shifting the global ts sequence) or if any legacy
+// record or ts moved.
+func TestLegacyStorylinesRegenerateToCorpusMinusZine(t *testing.T) {
+	assertLegacyRegenerates(t, manifestPath, srcDir, corpusPath, indexPath)
+}
+
+func assertLegacyRegenerates(t *testing.T, manifest, src, corpus, index string) {
+	t.Helper()
+	m, err := corpusfmt.LoadManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zine, ok := m.ChannelByKey(appendedChannelKey)
+	if !ok || zine.Key != appendedChannelKey {
+		t.Fatalf("manifest has no channel with key %q", appendedChannelKey)
+	}
+
+	// Copy every storyline file except the one(s) declaring #zine.
+	legacyDir := t.TempDir()
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var zineFiles, legacyFiles int
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(src, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sf SourceFile
+		if err := yaml.Unmarshal(raw, &sf); err != nil {
+			t.Fatalf("decode %s: %v", e.Name(), err)
+		}
+		if ch, ok := m.ChannelByKey(sf.Channel); ok && ch.Key == appendedChannelKey {
+			zineFiles++
+			continue
+		}
+		legacyFiles++
+		if err := os.WriteFile(filepath.Join(legacyDir, e.Name()), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if zineFiles != 1 || legacyFiles == 0 {
+		t.Fatalf("storyline files: %d declaring #%s (want 1), %d legacy (want >0)", zineFiles, zine.Name, legacyFiles)
+	}
+
+	gotRecs, gotIdx, err := Generate(manifest, legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	committed, err := corpusfmt.ReadCorpus(corpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantRecs []corpusfmt.Record
+	for _, r := range committed {
+		if r.ChannelID != zine.ID {
+			wantRecs = append(wantRecs, r)
+		}
+	}
+	if len(wantRecs) == len(committed) {
+		t.Fatalf("committed corpus has no #%s (%s) records", zine.Name, zine.ID)
+	}
+	if len(gotRecs) != len(wantRecs) {
+		t.Fatalf("legacy-only regeneration: %d records, committed corpus minus #%s: %d", len(gotRecs), zine.Name, len(wantRecs))
+	}
+	for i := range wantRecs {
+		if gotRecs[i] != wantRecs[i] {
+			t.Fatalf("record %d differs from committed corpus minus #%s:\n got  %+v\n want %+v", i, zine.Name, gotRecs[i], wantRecs[i])
+		}
+	}
+
+	committedIdx, err := corpusfmt.ReadIndex(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIdx := corpusfmt.Index{}
+	for ref, ts := range committedIdx {
+		if !strings.HasPrefix(ref, zine.Name+"/") {
+			wantIdx[ref] = ts
+		}
+	}
+	if len(wantIdx) == len(committedIdx) {
+		t.Fatalf("committed index has no %s/ refs", zine.Name)
+	}
+	if len(gotIdx) != len(wantIdx) {
+		t.Errorf("legacy-only index: %d refs, committed index minus %s/: %d", len(gotIdx), zine.Name, len(wantIdx))
+	}
+	for ref, want := range wantIdx {
+		if got, ok := gotIdx[ref]; !ok || got != want {
+			t.Errorf("index ref %s: legacy-only regeneration %q, committed %q", ref, got, want)
+		}
+	}
+	for ref := range gotIdx {
+		if _, ok := wantIdx[ref]; !ok {
+			t.Errorf("index ref %s: produced by legacy-only regeneration but absent from committed index", ref)
+		}
+	}
 }

@@ -243,6 +243,21 @@ monotonically unless pruned. The rule:
 - This is **forward-looking.** Do not retroactively delete existing runs that
   are cited as evidence (e.g. the `b.h7s-groom-*` runs) — they are the record
   a ticket's argument rests on.
+- **Six reports are test fixtures.** `test/eval/results/b.h7s-groom-run{1,2,3}.json`
+  and `test/eval/results/b.dog-7b-chunks-run{1,2,3}.json` are inputs to
+  untagged tests, which read them in place. `TestGoldenLegacyItemSetRegrade`
+  (`test/eval/harness/golden_regrade_test.go`) re-grades their 48 `item_set`
+  rows and asserts each recorded grade, score and reasoning — the proof that
+  legacy grades stay comparable — after strictly decoding each report into
+  the extended report, proving legacy reports still decode. The
+  three `b.h7s-groom` reports are also the recorded legacy plans for
+  `TestStorylineIsolation*` (`test/eval/harness/storyline_isolation_test.go`),
+  which reads their plan query text, and `TestLegacyNonPerturbation`
+  (`test/eval/harness/legacy_nonperturbation_test.go`), which replays
+  their 60 `raw_invocation` strings verbatim; those recorded invocations
+  must stay exactly as they are. Never
+  delete, move, regenerate or hand-edit these six files: any change breaks
+  `go test ./...`. No other JSON under `test/eval/results/` is a test input.
 
 ### Abandoned worktrees
 
