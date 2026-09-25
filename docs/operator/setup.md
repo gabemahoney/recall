@@ -376,6 +376,33 @@ Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
 second signal or a 30-second drain timeout forces an exit.
 
+**Fault containment.** A panic while serving one MCP tool call fails only that
+call — the caller gets the generic
+[internal-error tool result](../reference/surfaces.md#internal-errors) — and
+the process keeps running. The panic value and stack go to `recall serve`'s
+stderr as one entry:
+
+```
+recall mcp: recovered panic in tool <tool>: <panic value>
+<goroutine stack>
+```
+
+A panic in the recorder that writes a rejected call's
+[`invocation_log` row](#the-invocation-log--evidence-contract) does not fail
+the call: that row is dropped, the request proceeds, and the entry reads:
+
+```
+recall mcp: recovered panic in rejection recorder (class <class>, tool "<tool>"): <panic value>
+<goroutine stack>
+```
+
+A panicking availability probe is contained the same way (see
+[Status is always responsive](upgrade-and-availability.md#status-is-always-responsive)).
+A panic anywhere else — startup and `model_config.yaml` checks, the ingest and
+background workers, the cold-start backfill, the Slack tail and gap repair, the
+upgrade engine — deliberately crashes the process with Go's panic trace on
+stderr and a non-zero exit.
+
 ---
 
 ## 10. Release validation

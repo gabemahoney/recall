@@ -690,6 +690,33 @@ the MCP boundary, before the handler runs. This holds for all three tools:
 - **Type and `required` constraints are enforced here** as generic
   `<tool>: invalid arguments: …` tool errors.
 
+### Internal errors
+
+An unexpected server fault (a panic) while serving one tool call fails only
+that call. The caller cannot assume the call wrote nothing: a fault can land
+after a durable write (`recall_annotate` commits the annotation before it
+renders the response), so the call's effects are unknown. The failure is
+returned as a tool error (an `isError` result, not a protocol error) with
+fixed, generic text after the usual tool-name prefix:
+
+```
+recall_query: internal error: unexpected server fault; the request failed and its effects are unknown (details are in the server log)
+```
+
+The fault's details never reach the caller; `recall serve` logs them, with a
+stack, to its stderr (see the
+[operator setup guide](../operator/setup.md#9-starting-recall-serve)). The
+resident process keeps serving every other call. An internal error is not a
+rejection and writes no `invocation_log` row.
+
+The CLI has no counterpart text, by design: each CLI invocation is its own
+process, so a fault there already fails only that invocation (Go's panic trace
+on stderr, non-zero exit). The one exception is the availability probes that
+one-shot `recall query`, `recall annotate` and `recall status` run: a probe
+panic is recovered, not a crash — the dependency is reported down and a
+`recall availability: recovered panic …` entry goes to stderr (see
+[Status is always responsive](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+
 ---
 
 ## Shared pagination contract

@@ -114,6 +114,28 @@ actionable.
 - Error messages tell the operator what went wrong and what to do about it
   (the Makefile's "fail fast naming the missing backend" is the house style —
   keep it).
+- Recover panics only on the resident process's per-request path: the MCP
+  tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
+  availability probe goroutines (`internal/availability/probes.go`), which
+  also run in the one-shot CLI commands. A recovered panic is contained to
+  its own request (a tool handler returns an `isError` result, never a Go
+  error; a recorder panic is dropped; a probe reports its dependency down), is
+  logged once with its stack, and never exposes panic detail to the caller.
+  New MCP tools inherit recovery from the registration loop. A handler's
+  `recover` does not reach goroutines it spawns, so any goroutine on the
+  request path that runs code that can panic must recover for itself. The
+  `Status` fan-out goroutines deliberately have none: every dependency call
+  they make runs inside a recovering probe goroutine.
+- Everything else crashes by design: startup and model-config checks, runtime
+  open, ingest and background workers, cold-start backfill, the Slack tail,
+  dispatcher and gap repair, the upgrade engine and orphan cleanup, the serve
+  host and the transport shutdown watcher. Do not add `recover` there: a panic
+  in those paths is a process-level fault, and crashing is the intended
+  posture. The one overlap is the ingest availability gate: every ingest
+  `Emit` calls `Status` (via `IngestRefusalReason`), so probe recovery covers
+  that call too. After a recovered probe panic, ingest proceeds, exactly as
+  after a probe read error or timeout — the gate refuses only on a successful
+  read of an upgrade in progress. A panic in ingest's own code still crashes.
 
 ---
 

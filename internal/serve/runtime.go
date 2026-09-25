@@ -408,7 +408,8 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //
 // Sidecar client constructor failures (mis-configured endpoint) log a
 // one-line warning to logSink and leave the seam nil so the probe
-// reports down with the standard reason string. logSink==nil is
+// reports down with the standard reason string. logSink also receives
+// one entry per recovered probe panic (Probes.Log). logSink==nil is
 // treated as io.Discard.
 //
 // The returned *availability.Probes satisfies core.StatusProvider —
@@ -444,6 +445,7 @@ func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSin
 		Chunker:  chunkHealth,
 		Tail:     tail,
 		Upgrade:  availability.NewUpgradeStateReader(db),
+		Log:      logSink,
 	}
 }
 

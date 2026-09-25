@@ -184,6 +184,17 @@ including throughout an upgrade and including when both paths are
 `not_operational`. A down path is data reported by status, not an error in
 status.
 
+This holds when a dependency probe itself faults. A probe that panics is
+reported down with that dependency's usual reason string (a panicking upgrade
+probe reads as no upgrade in progress), and the panic is written with a stack
+to stderr — `recall serve`'s, or the one-shot command's — as
+`recall availability: recovered panic in <probe> probe: <value>`, where
+`<probe>` is `database`, `embedder`, `chunker`, `tail`, or `upgrade`. A down
+reason whose dependency is actually healthy is worth checking stderr for. The
+ingest availability gate runs the same probes before every ingest write, so a
+probe panic there does not stop ingest: it proceeds, as it does after a probe
+read error or timeout.
+
 ### All query modes fail together
 
 When the query path is down, every retrieval mode returns the same refusal

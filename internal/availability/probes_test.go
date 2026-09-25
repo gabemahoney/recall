@@ -15,6 +15,15 @@ package availability_test
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
+//   - Panic recovery   — (b.f74) a dependency call that panics inside
+//                        each probe's supervised goroutine. A bool probe
+//                        reports down with its usual reason, and the
+//                        upgrade probe reports an Err. Each writes one
+//                        entry, with a stack, to Probes.Log, and a nil Log
+//                        is safe. With every dependency panicking at once,
+//                        Status still returns: the upgrade signal is not
+//                        read as in progress, and the five concurrent
+//                        entries arrive as five whole Writes.
 //
 // Deadline-based hang verification: every timeout case configures a
 // small per-probe deadline and runs the probe under a bounded
@@ -29,8 +38,11 @@ package availability_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -567,5 +579,251 @@ func TestProbeUpgrade_TimeoutBounded(t *testing.T) {
 		}
 	case <-outer.Done():
 		t.Fatal("upgrade probe exceeded outer test deadline")
+	}
+}
+
+// -----------------------------------------------------------------------
+// Panic recovery (b.f74)
+// -----------------------------------------------------------------------
+
+// injectedProbePanic is the value every panicking dependency panics with.
+// A regression that stops recovering crashes the test binary, and this
+// value in the crash output names the cause.
+const injectedProbePanic = "b.f74: injected probe panic"
+
+// probePanicFrame is how raiseProbePanic appears in a goroutine stack. A
+// logged entry must contain it: it shows the stack was taken while the
+// panicking frames were still live.
+const probePanicFrame = "availability_test.raiseProbePanic("
+
+// raiseProbePanic is the named frame every injected probe panic comes from.
+func raiseProbePanic() { panic(injectedProbePanic) }
+
+// panicHC is a health seam whose check panics.
+var panicHC = hcFunc(func(context.Context) error { raiseProbePanic(); return nil })
+
+// panicTail is a tail signal source whose reads panic.
+type panicTail struct{}
+
+func (panicTail) TailConnected() bool     { raiseProbePanic(); return false }
+func (panicTail) GapRepairComplete() bool { raiseProbePanic(); return false }
+
+// panicConnector is a database driver whose every connection attempt
+// panics. It stands in for a driver that panics mid-call, which ProbeDB
+// (Ping) and ProbeUpgrade (Read) both reach through the *sql.DB they hold.
+type panicConnector struct{}
+
+func (panicConnector) Connect(context.Context) (driver.Conn, error) {
+	raiseProbePanic()
+	return nil, nil
+}
+
+func (c panicConnector) Driver() driver.Driver { return c }
+
+func (panicConnector) Open(string) (driver.Conn, error) { raiseProbePanic(); return nil, nil }
+
+// openPanicDB returns a *sql.DB whose every connection attempt panics.
+func openPanicDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db := sql.OpenDB(panicConnector{})
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// probeLog is a race-safe Probes.Log that keeps each Write call as a
+// separate entry, so a test can assert that one recovered panic is one
+// whole Write even when probes panic concurrently.
+type probeLog struct {
+	mu     sync.Mutex
+	writes []string
+}
+
+func (l *probeLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writes = append(l.writes, string(p))
+	return len(p), nil
+}
+
+func (l *probeLog) entries() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.writes...)
+}
+
+// assertProbePanicEntry asserts entry names probe in its header line and
+// carries the panic value and a stack reaching the panic site.
+func assertProbePanicEntry(t *testing.T, entry, probe string) {
+	t.Helper()
+	header, _, _ := strings.Cut(entry, "\n")
+	if !strings.Contains(header, probe) {
+		t.Errorf("entry header %q does not name the %s probe", header, probe)
+	}
+	if !strings.Contains(header, injectedProbePanic) {
+		t.Errorf("entry header %q does not carry the panic value %q", header, injectedProbePanic)
+	}
+	if !strings.Contains(entry, probePanicFrame) {
+		t.Errorf("%s entry stack does not reach the panic site %q:\n%s", probe, probePanicFrame, entry)
+	}
+}
+
+// TestProbes_PanicReportsDownWithUsualReason pins recovery in the four
+// bool probes. A panicking dependency reports the probe down with the same
+// reason a failed check gives (not a timeout-suffixed one, so the result
+// comes from the recovery, not the deadline), and logs one entry with a
+// stack. A nil Log still contains the panic.
+func TestProbes_PanicReportsDownWithUsualReason(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		probe      string
+		probes     func(t *testing.T) availability.Probes
+		run        func(availability.Probes, context.Context) availability.ProbeResult
+		wantReason string
+		nilLog     bool
+	}{
+		{
+			name:       "database",
+			probe:      "database",
+			probes:     func(t *testing.T) availability.Probes { return availability.Probes{DB: openPanicDB(t)} },
+			run:        availability.Probes.ProbeDB,
+			wantReason: availability.ReasonDatabaseUnavailable,
+		},
+		{
+			name:       "embedder",
+			probe:      "embedder",
+			probes:     func(*testing.T) availability.Probes { return availability.Probes{Embedder: panicHC} },
+			run:        availability.Probes.ProbeEmbedder,
+			wantReason: availability.ReasonEmbedderDown,
+		},
+		{
+			name:       "chunker",
+			probe:      "chunker",
+			probes:     func(*testing.T) availability.Probes { return availability.Probes{Chunker: panicHC} },
+			run:        availability.Probes.ProbeChunker,
+			wantReason: availability.ReasonChunkerDown,
+		},
+		{
+			name:       "tail",
+			probe:      "tail",
+			probes:     func(*testing.T) availability.Probes { return availability.Probes{Tail: panicTail{}} },
+			run:        availability.Probes.ProbeTail,
+			wantReason: availability.ReasonTailDown,
+		},
+		{
+			name:       "embedder with nil Log",
+			probe:      "embedder",
+			probes:     func(*testing.T) availability.Probes { return availability.Probes{Embedder: panicHC} },
+			run:        availability.Probes.ProbeEmbedder,
+			wantReason: availability.ReasonEmbedderDown,
+			nilLog:     true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			log := &probeLog{}
+			p := tc.probes(t)
+			if !tc.nilLog {
+				p.Log = log
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			defer cancel()
+
+			got := tc.run(p, ctx)
+			if got.Up {
+				t.Fatalf("panicking %s: probe reported up", tc.probe)
+			}
+			if got.Reason != tc.wantReason {
+				t.Fatalf("panicking %s: reason = %q, want %q", tc.probe, got.Reason, tc.wantReason)
+			}
+			if tc.nilLog {
+				return
+			}
+			entries := log.entries()
+			if len(entries) != 1 {
+				t.Fatalf("panicking %s: Log got %d writes, want exactly 1 entry: %q", tc.probe, len(entries), entries)
+			}
+			assertProbePanicEntry(t, entries[0], tc.probe)
+		})
+	}
+}
+
+// TestProbeUpgrade_PanicReportsErr pins recovery in the upgrade probe. A
+// reader that panics yields a probe error and a zero (not in progress) row,
+// and one entry with a stack. The aggregator treats a probe error as "no
+// upgrade in progress" (UpgradeProbeResult).
+func TestProbeUpgrade_PanicReportsErr(t *testing.T) {
+	t.Parallel()
+	log := &probeLog{}
+	p := availability.Probes{Upgrade: availability.NewUpgradeStateReader(openPanicDB(t)), Log: log}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+
+	got := p.ProbeUpgrade(ctx)
+	if got.Err == nil {
+		t.Fatal("panicking upgrade reader: Err is nil, want a probe error")
+	}
+	if !strings.Contains(got.Err.Error(), "panic") {
+		t.Errorf("panicking upgrade reader: Err = %v, want the recovered-panic error, not a timeout or read error", got.Err)
+	}
+	if got.Row != (availability.UpgradeStateRow{}) {
+		t.Errorf("panicking upgrade reader: Row = %+v, want the zero row", got.Row)
+	}
+	entries := log.entries()
+	if len(entries) != 1 {
+		t.Fatalf("panicking upgrade reader: Log got %d writes, want exactly 1 entry: %q", len(entries), entries)
+	}
+	assertProbePanicEntry(t, entries[0], "upgrade")
+}
+
+// TestStatus_EveryProbePanickingIsContained runs the full Status fan-out
+// with every dependency panicking at once. Status must still return, with
+// the query and ingest paths down for the database. That reason also shows
+// the upgrade probe's panic was not read as an upgrade in progress, which
+// would outrank it. The five concurrent entries must arrive as five whole
+// Writes, one per probe.
+func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
+	t.Parallel()
+	log := &probeLog{}
+	db := openPanicDB(t)
+	p := availability.Probes{
+		DB:       db,
+		Embedder: panicHC,
+		Chunker:  panicHC,
+		Tail:     panicTail{},
+		Upgrade:  availability.NewUpgradeStateReader(db),
+		Log:      log,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+
+	got := p.Status(ctx)
+	want := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable}
+	if got.Query != want || got.Ingest != want {
+		t.Errorf("Status paths = query %+v, ingest %+v; want both %+v", got.Query, got.Ingest, want)
+	}
+	if got.Upgrade != nil {
+		t.Errorf("Status.Upgrade = %+v, want nil: a panicking upgrade reader is not an upgrade in progress", got.Upgrade)
+	}
+
+	entries := log.entries()
+	probes := []string{"chunker", "database", "embedder", "tail", "upgrade"} // sorted
+	if len(entries) != len(probes) {
+		t.Fatalf("Log got %d writes, want %d whole entries (one per probe): %q", len(entries), len(probes), entries)
+	}
+	var named []string
+	for _, entry := range entries {
+		header, _, _ := strings.Cut(entry, "\n")
+		for _, probe := range probes {
+			if strings.Contains(header, " "+probe+" ") {
+				named = append(named, probe)
+				assertProbePanicEntry(t, entry, probe)
+			}
+		}
+	}
+	slices.Sort(named)
+	if !slices.Equal(named, probes) {
+		t.Errorf("entries name probes %q, want each of %q exactly once", named, probes)
 	}
 }

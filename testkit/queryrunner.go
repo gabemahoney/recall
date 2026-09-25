@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -1117,7 +1118,11 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
 	// the Annotate/Status stubs are non-nil (the seam never defaults them)
 	// but are never invoked by the recall_query path exercised here.
+	// Diagnostics goes to stderr so a core panic recovered by the MCP layer
+	// still surfaces its value and stack in the test output instead of only
+	// the generic internal-error text. RunEntry has no *testing.T to log to.
 	deps := mcp.Deps{
+		Diagnostics: os.Stderr,
 		Query: func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
 			return core.QueryPage(qctx, h.Store, req, queryOpts...)
 		},
