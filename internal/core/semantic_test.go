@@ -2,8 +2,7 @@ package core_test
 
 // Tests: semantic ranking semantics at the core query layer
 // (t3.o7w.cc.6t.ca). Text (a conceptual query) goes in, envelopes come
-// out — no CLI, no runner, no store internals inspected beyond the
-// stale-vector integration echo.
+// out — no CLI, no runner, no store internals inspected.
 //
 // Fixtures are the paraphrase clusters + similarity gradient +
 // distractor items exported by testkit. Only testkit constants are
@@ -25,10 +24,11 @@ package core_test
 //   - k caps the ranked list; k above the candidate population
 //     returns all matches without padding;
 //   - an empty filtered candidate population returns non-nil empty
-//     with nil error;
-//   - a stale-model embedding row (written under a non-active model
-//     ID at the store layer) is absent through the FULL query path —
-//     the store's model-ID gate is not bypassed by the query.
+//     with nil error.
+//
+// A stale-model embedding row staying absent through the full query
+// path is pinned in semantic_upgrade_window_test.go, alongside the
+// active-model candidates it must not hide (b.xtx).
 //
 // Helpers use the SM suffix to keep clear of Ka (browse) / B (filters) /
 // M (mode) / L (lexical) / F (lexical-filters) helpers already living in
@@ -484,86 +484,5 @@ func TestSemantic_DeterministicTiebreakOnEqualScore(t *testing.T) {
 	if envs[1].Constituents[0].ItemID != a.ID {
 		t.Errorf("tiebreak: envelope[1].item_id = %d, want %d (lower ID second)",
 			envs[1].Constituents[0].ItemID, a.ID)
-	}
-}
-
-// TestSemantic_StaleModelVectorAbsentThroughQueryPath is the
-// integration-level echo of the store's model-ID gate: a vector written
-// under a NON-active model ID must never surface through the semantic
-// query path. Direct-store use is the same sanctioned pattern the E1
-// browse-filter tests use to seed cross-dimension coverage.
-//
-// Approach: insert a synthetic in-scope item, then bypass WriteEmbedding
-// (which refuses non-active IDs) by (a) recording a stale model ID,
-// (b) writing an embedding under it, then (c) restoring the fake's
-// active model ID for the query. If any layer between core.Query and
-// store.KNNSearch fails to constrain on the active model ID, this test
-// fails.
-func TestSemantic_StaleModelVectorAbsentThroughQueryPath(t *testing.T) {
-	h := loadSemanticSM(t)
-	ctx := context.Background()
-
-	const staleModel = "stale-model-id-sm-test"
-	const scope = "synthetic-stale-scope-SM"
-	const text = "stale-model synthetic payload text SM"
-
-	// Insert an in-scope synthetic item.
-	it, err := h.Store.InsertItem(ctx, coretype.Item{
-		Source: testkit.SourceSlackfake, ExternalID: "synthetic-stale-sem",
-		Scope: scope, Timestamp: h.Item(testkit.ItemInfraOncallBoot).Timestamp,
-		Author: "synthetic", Text: text,
-	})
-	if err != nil {
-		t.Fatalf("insert synth item: %v", err)
-	}
-
-	// Flip active model to the stale ID so WriteEmbedding accepts a
-	// vector tagged with it, then flip back so the query runs under
-	// the fake's real active model ID.
-	active, ok, err := h.Store.GetActiveModelID(ctx)
-	if err != nil || !ok {
-		t.Fatalf("active model unset: err=%v ok=%v", err, ok)
-	}
-	if err := h.Store.SetActiveModelID(ctx, staleModel); err != nil {
-		t.Fatalf("SetActiveModelID(stale): %v", err)
-	}
-	vec, err := h.Embedder.EmbedOne(ctx, text)
-	if err != nil {
-		t.Fatalf("embed synth text: %v", err)
-	}
-	if err := h.Store.WriteEmbedding(ctx, store.Embedding{
-		ID: it.ID, Kind: store.EmbeddingKindItem,
-		Source: testkit.SourceSlackfake, Scope: scope,
-		ModelID: staleModel, Vector: vec,
-	}); err != nil {
-		t.Fatalf("write stale embedding: %v", err)
-	}
-	if err := h.Store.SetActiveModelID(ctx, active); err != nil {
-		t.Fatalf("SetActiveModelID(restore): %v", err)
-	}
-
-	// Query in the synthetic scope with the same text. The stale row
-	// exists but must not surface.
-	f, err := core.NewFilter(core.FilterSpec{Scope: scope})
-	if err != nil {
-		t.Fatalf("NewFilter: %v", err)
-	}
-	envs, err := core.Query(ctx, h.Store, core.QueryRequest{
-		Filter: f,
-		Text:   text,
-		Mode:   coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	for _, e := range envs {
-		if e.Constituents[0].ItemID == it.ID {
-			t.Errorf("stale-model item id %d surfaced through semantic query path; envelopes=%+v",
-				it.ID, envs)
-		}
-	}
-	if !containsSM(envIDsSM(envs), it.ID) && len(envs) != 0 {
-		// Sanity: a non-empty result set that legitimately omits the
-		// stale row is the pass condition. Kept as a doc-comment path.
 	}
 }

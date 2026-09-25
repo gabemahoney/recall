@@ -7,7 +7,8 @@ package store
 // model ID; vectors are 1024-dim; embedding writes never touch the
 // canonical items table; the active-model row is a singleton; a
 // re-embed replaces rather than duplicates; DeleteEmbedding cleans the
-// vec0 row.
+// vec0 row. It also pins the one sqlite-vec internal recall reads: the
+// vec0 rowids shadow table KNNSearch's candidate filter depends on (b.xtx).
 //
 // Helpers here are file-local and suffixed `Vec` to avoid colliding
 // with parallel test files in the same package (schema_test.go uses
@@ -17,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -159,6 +161,79 @@ func readVecEmbedding(t *testing.T, s *Store, rowKey string) []float32 {
 		t.Fatalf("decode embedding json for %q: %v (raw len=%d)", rowKey, err, len(raw))
 	}
 	return out
+}
+
+// -----------------------------------------------------------------------------
+// sqlite-vec shadow-table dependency (b.xtx)
+// -----------------------------------------------------------------------------
+
+// TestVec0RowidsShadowTableMirrorsRowKeys pins the sqlite-vec internal
+// that KNNSearch's candidate filter reads (b.xtx). KNNSearch drops every
+// candidate key absent from embeddings_rowids.id before handing the set to
+// vec0, because vec0 v0.1.6 returns an empty KNN, with no error, when one
+// key in its IN-set has no row. That is only correct while the shadow
+// table holds exactly the live row_keys, including after a replace, a
+// write under another model, and a delete. If a sqlite-vec upgrade
+// renames the table or column, or stops keeping it in step, this test
+// fails before the KNN starts dropping or blanking results.
+func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
+	const dependency = "b.xtx: store.KNNSearch filters candidate keys through sqlite-vec's " +
+		"vec0 shadow table embeddings_rowids, whose id column must hold exactly the " +
+		"embeddings.row_key values; rework that filter before changing sqlite-vec"
+	s, ctx := openVecStore(t)
+	a := seedItemVec(t, s, ctx, "rowids-a", "rowids a")
+	b := seedItemVec(t, s, ctx, "rowids-b", "rowids b")
+	c := seedItemVec(t, s, ctx, "rowids-c", "rowids c")
+	write := func(id int64, kind EmbeddingKind, v []float32) {
+		t.Helper()
+		if err := s.WriteEmbedding(ctx, Embedding{
+			ID: id, Kind: kind, Source: testEmbeddingSource, Scope: testEmbeddingScope,
+			ModelID: testModelVec, Vector: v,
+		}); err != nil {
+			t.Fatalf("WriteEmbedding(%s %d): %v", kind, id, err)
+		}
+	}
+	write(a.ID, EmbeddingKindItem, mkVec(0, 1.0))
+	write(a.ID, EmbeddingKindChunk, mkVec(1, 1.0))
+	write(b.ID, EmbeddingKindItem, mkVec(2, 1.0))
+	write(b.ID, EmbeddingKindItem, mkVec(3, 1.0)) // replace
+	seedUnderModel(t, s, ctx, Embedding{
+		ID: b.ID, Kind: EmbeddingKindItem, Source: testEmbeddingSource, Scope: testEmbeddingScope,
+		Vector: mkVec(4, 1.0),
+	}, testModelVecAlt)
+	write(c.ID, EmbeddingKindItem, mkVec(5, 1.0))
+	if err := s.DeleteEmbedding(ctx, EmbeddingKindItem, c.ID); err != nil {
+		t.Fatalf("DeleteEmbedding: %v", err)
+	}
+
+	column := func(query string) []string {
+		t.Helper()
+		rows, err := s.DB().QueryContext(ctx, query)
+		if err != nil {
+			t.Fatalf("%s\n%s: %v", dependency, query, err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("%s\nscan %s: %v", dependency, query, err)
+			}
+			out = append(out, v)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s\n%s: %v", dependency, query, err)
+		}
+		return out
+	}
+	rowKeys := column(`SELECT row_key FROM embeddings ORDER BY row_key`)
+	ids := column(`SELECT id FROM embeddings_rowids ORDER BY id`)
+	if len(rowKeys) != 4 {
+		t.Fatalf("embeddings row_keys = %q, want 4 (item and chunk under a, b under two models)", rowKeys)
+	}
+	if !slices.Equal(ids, rowKeys) {
+		t.Fatalf("%s\nembeddings_rowids.id = %q\nembeddings.row_key  = %q", dependency, ids, rowKeys)
+	}
 }
 
 // -----------------------------------------------------------------------------

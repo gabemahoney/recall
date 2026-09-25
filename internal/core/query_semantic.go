@@ -19,12 +19,12 @@ package core
 // drained?". Two consequences:
 //
 //   - An item whose embedding row hasn't been written yet is SILENTLY
-//     not a semantic candidate. The vec0 `row_key IN (candidates)`
-//     predicate simply doesn't match, and no error is raised. The
-//     query surface exposes no observable difference between "item
-//     has no embedding yet" and "item was ranked below top-K"; that
-//     is the correct SR-9 answer and it is what the SR-9 isolation
-//     tests (owned by the test writers) pin.
+//     not a semantic candidate. KNNSearch drops its key from the vec0
+//     IN-set, so the other candidates still rank, and no error is
+//     raised. The query surface exposes no observable difference
+//     between "item has no embedding yet" and "item was ranked below
+//     top-K"; that is the correct SR-9 answer and it is what the SR-9
+//     isolation tests (owned by the test writers) pin.
 //   - The embed worker's health, queue depth, or drain state has NO
 //     effect on this dispatch. Query readers and the worker are
 //     independent processes coordinated only through the SQLite write
