@@ -642,9 +642,9 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 const vec0KMaxMID = 4096
 
 // TestKNN_KBeyondVec0Limit is b.e4t. max_total has no upper bound and
-// QueryPage passes max_total+1 down as the KNN K, so K can pass vec0's cap.
-// Before the fix that errored the whole query, and a huge K panicked while
-// sizing the result slice. With a candidate set, KNNSearch must return the
+// QueryPage passes max_total+1 (saturating at math.MaxInt, b.im2) down as
+// the KNN K, so K can pass vec0's cap. Before the fix that errored the
+// whole query, and a huge K panicked while sizing the result slice. With a candidate set, KNNSearch must return the
 // exact top-K of the embedded candidates for any K, with no duplicates and
 // nothing dropped. Without one there is nothing to bound K by, so a K past
 // the limit must be an error naming the limit, never a truncated top-K and

@@ -308,6 +308,26 @@ func (h *Handle) Item(externalID string) coretype.Item {
 	return it
 }
 
+// BulkNoiseItemIDs returns the store IDs of the ChannelBulkNoiseFanout
+// items, sorted ascending, resolved from Items by scope. It fails tb
+// unless it finds exactly BulkNoiseItemCount of them, so a Handle loaded
+// without opting into the bulk channel fails here rather than yielding an
+// empty want-set.
+func (h *Handle) BulkNoiseItemIDs(tb testing.TB) []int64 {
+	tb.Helper()
+	ids := make([]int64, 0, BulkNoiseItemCount)
+	for _, it := range h.Items {
+		if it.Scope == ChannelBulkNoiseFanout {
+			ids = append(ids, it.ID)
+		}
+	}
+	if len(ids) != BulkNoiseItemCount {
+		tb.Fatalf("testkit: found %d %s items in the fixture, want %d", len(ids), ChannelBulkNoiseFanout, BulkNoiseItemCount)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
 // Close closes the store. Load already registers this with
 // testing.TB.Cleanup, so ordinary callers do not need to call it.
 // Idempotent.

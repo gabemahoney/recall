@@ -27,6 +27,11 @@ package core_test
 //   - JSON serialization: more_beyond_budget is present (as false) on
 //     EVERY page including non-terminal ones — the field is NOT omitempty,
 //     so a caller never has to infer completion from an absent key.
+//   - b.im2, a huge max_total (up to math.MaxInt), fresh and on cursor
+//     resume, in all four modes: the chain delivers every matching item.
+//     A chain that stops short with more_beyond_budget=false is the silent
+//     truncation this file exists to forbid. The CLI and MCP halves are
+//     in test/acceptance/cross_surface_max_total_test.go.
 //
 // The quota<=0 early-return path's signal-free (false) contract — pinned
 // so a future change that starts lying on that dead path breaks a test —
@@ -37,12 +42,16 @@ package core_test
 // author + scope, shared TokenBulkNoiseSentinel55 in every item) so a
 // small max_total forces budget exhaustion with candidates remaining,
 // on both browse (scope filter) and lexical (sentinel token) modes with
-// no embedder needed. emptyFilter and assertCursorFieldAbsent are shared
-// from pagination_cap_test.go (same package).
+// no embedder needed. The b.im2 test also loads the fake embedder, drained,
+// so the semantic and hybrid legs rank the same population. emptyFilter
+// and assertCursorFieldAbsent are shared from pagination_cap_test.go
+// (same package).
 
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,17 +94,26 @@ func bulkBudgetReq(t *testing.T, mode coretype.RetrievalMode, k, maxTotal int) c
 }
 
 // walkToEnd paginates a fresh chain to its terminal page and returns that
-// page plus the running delivered count. It asserts the mutual-exclusivity
-// invariant (never HasMore && MoreBeyondBudget) on every page along the
-// way, so no case has to re-check it. Guards against a non-terminating
-// walk relative to the bulk population.
+// page plus the running delivered count. See walkChainMBB.
 func walkToEnd(t *testing.T, h *testkit.Handle, req core.PageRequest) (*core.Page, int) {
 	t.Helper()
+	terminal, delivered := walkChainMBB(t, h, req)
+	return terminal, len(delivered)
+}
+
+// walkChainMBB paginates a chain from req (fresh, or a cursor) to its
+// terminal page and returns that page plus every envelope the chain
+// delivered, in order. opts go to every QueryPage call. It asserts the
+// mutual-exclusivity invariant (never HasMore && MoreBeyondBudget) on
+// every page along the way, so no case has to re-check it. Guards against
+// a non-terminating walk relative to the bulk population.
+func walkChainMBB(t *testing.T, h *testkit.Handle, req core.PageRequest, opts ...core.QueryOption) (*core.Page, []coretype.Envelope) {
+	t.Helper()
 	ctx := context.Background()
-	delivered := 0
+	var delivered []coretype.Envelope
 	pages := 0
 	for {
-		page, err := core.QueryPage(ctx, h.Store, req)
+		page, err := core.QueryPage(ctx, h.Store, req, opts...)
 		if err != nil {
 			t.Fatalf("QueryPage page %d: %v", pages+1, err)
 		}
@@ -103,7 +121,7 @@ func walkToEnd(t *testing.T, h *testkit.Handle, req core.PageRequest) (*core.Pag
 		if page.HasMore && page.MoreBeyondBudget {
 			t.Fatalf("page %d carries BOTH HasMore and MoreBeyondBudget; they must be mutually exclusive", pages)
 		}
-		delivered += len(page.Results)
+		delivered = append(delivered, page.Results...)
 		if !page.HasMore {
 			return page, delivered
 		}
@@ -263,5 +281,103 @@ func TestQueryPage_MoreBeyondBudget_JSONPresentOnNonTerminalPage(t *testing.T) {
 	}
 	if !strings.Contains(string(blob), `"more_beyond_budget":false`) {
 		t.Fatalf("non-terminal page JSON must carry more_beyond_budget:false; got %s", blob)
+	}
+}
+
+// loadBulkEmbeddedMBB is loadBulkMBB plus the fake embedder, drained to
+// completion, so the semantic and hybrid legs have a vector for every bulk
+// item.
+func loadBulkEmbeddedMBB(t *testing.T) *testkit.Handle {
+	t.Helper()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("testkit.NewFakeConceptTable: %v", err)
+	}
+	return testkit.Load(t, testkit.Options{
+		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
+		Embedder:                &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:                   &testkit.DrainOptions{Mode: testkit.DrainFull},
+	})
+}
+
+// TestQueryPage_HugeMaxTotal_DeliversWholePopulation is b.im2. max_total
+// has no upper bound, and QueryPage asks every leg for max_total+1
+// candidates so it can tell whether more remain. At max_total math.MaxInt
+// that +1 wrapped negative. Every leg read the negative depth as "not
+// paginated" and fell back to the single-shot DefaultK (25), so the chain
+// stopped after 25 of the 110 matching items with has_more=false and
+// more_beyond_budget=false. That is a silent truncation, which b.rgh
+// forbids. Every row must deliver the whole bulk population, each item
+// once.
+//
+// The k=10 row resumes cursors minted with max_total math.MaxInt. The
+// cursor row starts a chain at a safe max_total and rewrites page 1's
+// cursor to carry math.MaxInt: a resumed page replays the cursor's
+// max_total without validating it again, so that row still fails if only
+// the fresh-request path is fixed. The premise rows are max_total values
+// whose +1 does not wrap.
+func TestQueryPage_HugeMaxTotal_DeliversWholePopulation(t *testing.T) {
+	h := loadBulkEmbeddedMBB(t)
+	want := h.BulkNoiseItemIDs(t)
+	withEmb := core.WithEmbedder(h.Embedder)
+	cases := []struct {
+		name     string
+		k        int
+		maxTotal int
+		// cursorMaxTotal, when non-zero, is written into page 1's cursor
+		// before the rest of the chain resumes from it.
+		cursorMaxTotal int
+	}{
+		{"max_total MaxInt at k=MaxK", core.MaxK, math.MaxInt, 0},
+		{"max_total MaxInt at k=10 resumes MaxInt cursors", 10, math.MaxInt, 0},
+		{"resuming a cursor that carries max_total MaxInt", 10, 1 << 50, math.MaxInt},
+		{"premise: max_total MaxInt-1, whose +1 is MaxInt", core.MaxK, math.MaxInt - 1, 0},
+		{"premise: max_total 1<<50", core.MaxK, 1 << 50, 0},
+	}
+	modes := []coretype.RetrievalMode{
+		coretype.RetrievalModeBrowse, coretype.RetrievalModeLexical,
+		coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid,
+	}
+	for _, mode := range modes {
+		for _, tc := range cases {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				req := bulkBudgetReq(t, mode, tc.k, tc.maxTotal)
+				var delivered []coretype.Envelope
+				if tc.cursorMaxTotal != 0 {
+					page1, err := core.QueryPage(context.Background(), h.Store, req, withEmb)
+					if err != nil {
+						t.Fatalf("QueryPage page 1: %v", err)
+					}
+					if page1.NextCursor == nil {
+						t.Fatalf("setup: page 1 at k=%d must carry a cursor", tc.k)
+					}
+					payload, err := core.DecodeCursor(*page1.NextCursor)
+					if err != nil {
+						t.Fatalf("DecodeCursor: %v", err)
+					}
+					payload.Query.MaxTotal = tc.cursorMaxTotal
+					tok, err := core.EncodeCursor(payload)
+					if err != nil {
+						t.Fatalf("EncodeCursor: %v", err)
+					}
+					delivered = append(delivered, page1.Results...)
+					req = core.PageRequest{Cursor: tok}
+				}
+				terminal, rest := walkChainMBB(t, h, req, withEmb)
+				delivered = append(delivered, rest...)
+
+				var got []int64
+				for _, e := range delivered {
+					for _, c := range e.Constituents {
+						got = append(got, c.ItemID)
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) || terminal.MoreBeyondBudget {
+					t.Errorf("chain delivered %d item(s) (%d distinct) ending with has_more=%v more_beyond_budget=%v; want all %d matching items, each once, and more_beyond_budget=false",
+						len(got), len(slices.Compact(slices.Clone(got))), terminal.HasMore, terminal.MoreBeyondBudget, len(want))
+				}
+			})
+		}
 	}
 }
