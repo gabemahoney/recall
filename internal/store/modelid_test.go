@@ -21,11 +21,17 @@ package store
 //       the total count in the vec0 table are unchanged before/after
 //       the flip.
 //
+// The file also holds the single KNN constructor's other guards: input
+// validation, the kind partition, and (4) the CandidateIDs pre-filter
+// (SR-5.2): the candidate set constrains vec0 BEFORE its top-k, so a
+// candidate outside the unfiltered top-k is still returned.
+//
 // Helpers are file-local and suffixed `MID`.
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -496,5 +502,91 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 	}
 	if len(chunkHits) != 1 || chunkHits[0].Kind != EmbeddingKindChunk {
 		t.Fatalf("kind=chunk hits = %+v, want single chunk hit", chunkHits)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// (4) CandidateIDs is a pre-filter
+// -----------------------------------------------------------------------------
+
+// TestKNN_CandidateIDsPreFilterBeforeTopK pins SR-5.2's filter-first
+// pushdown in KNNSearch for both kinds. Two "near" rows fill the
+// unfiltered top-2 and two "far" rows sit outside it; each candidate set
+// must yield exactly its own members.
+//
+// The one-far-candidate row is the b.x4h regression: SQLite rewrites a
+// one-element literal `row_key IN (?)` to `row_key = ?`, which vec0
+// applies AFTER the top-k rather than as a KNN pre-filter, so a lone
+// candidate outside the unfiltered top-k was silently dropped. That is
+// exactly the shape a narrow --author filter produces. The fix binds the
+// candidate keys as one JSON array, `row_key IN (SELECT value FROM
+// json_each(?))`, which stays an IN for any set size. Binding one
+// parameter also keeps a candidate set past SQLite's bind-variable limit
+// legal, which the last row pins with one key repeated.
+func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
+	for _, kind := range []EmbeddingKind{EmbeddingKindItem, EmbeddingKindChunk} {
+		t.Run(string(kind), func(t *testing.T) {
+			s, ctx := openMIDStore(t)
+			seed := func(extID string, v []float32) int64 {
+				it := seedItemMID(t, s, ctx, extID)
+				if err := s.WriteEmbedding(ctx, Embedding{
+					ID: it.ID, Kind: kind,
+					Source: sourceMID, Scope: scopeMID,
+					ModelID: modelActiveMID, Vector: v,
+				}); err != nil {
+					t.Fatalf("WriteEmbedding %s: %v", extID, err)
+				}
+				return it.ID
+			}
+			// Query vector is e0: near rows at distance 0 and 0.1, far
+			// rows at sqrt(2).
+			near1 := seed("candidates-near-1", vecMID(0, 1.0))
+			near2 := seed("candidates-near-2", vecMID(0, 0.9))
+			far1 := seed("candidates-far-1", vecMID(1, 1.0))
+			far2 := seed("candidates-far-2", vecMID(2, 1.0))
+			// far1's key 40,001 times: past SQLite's default limit of
+			// 32,766 bind variables. vec0 reads the set as membership only,
+			// so the repeats add no row.
+			beyondBindLimit := slices.Repeat([]int64{far1}, 40_001)
+
+			cases := []struct {
+				name       string
+				candidates []int64
+				want       []int64
+			}{
+				{"no candidate set ranks every row (premise: near rows fill the top-k)", nil, []int64{near1, near2}},
+				{"one candidate outside the unfiltered top-k", []int64{far1}, []int64{far1}},
+				{"one candidate inside the unfiltered top-k is returned once", []int64{near2}, []int64{near2}},
+				{"two candidates outside the unfiltered top-k", []int64{far2, far1}, []int64{far1, far2}},
+				{"candidate set past the bind-variable limit", beyondBindLimit, []int64{far1}},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					hits, err := s.KNNSearch(ctx, KNNQuery{
+						Vector:       vecMID(0, 1.0),
+						Kind:         kind,
+						Source:       sourceMID,
+						Scope:        scopeMID,
+						CandidateIDs: tc.candidates,
+						K:            2,
+					})
+					if err != nil {
+						t.Fatalf("KNNSearch: %v", err)
+					}
+					got := make([]int64, 0, len(hits))
+					for _, h := range hits {
+						if h.Kind != kind {
+							t.Errorf("hit %d has Kind %q, want %q", h.ID, h.Kind, kind)
+						}
+						got = append(got, h.ID)
+					}
+					sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+					if !slices.Equal(got, tc.want) {
+						t.Fatalf("hit IDs = %v, want %v (near=%d,%d far=%d,%d; the candidate set must apply before the top-k)",
+							got, tc.want, near1, near2, far1, far2)
+					}
+				})
+			}
+		})
 	}
 }

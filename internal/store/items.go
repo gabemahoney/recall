@@ -275,34 +275,46 @@ type ListFilter struct {
 // count over a different predicate set than its paired list would be a
 // silent correctness bug).
 func whereClause(f ListFilter) (string, []any) {
+	conds, args := itemPredicates(f, "")
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// itemPredicates is the one construction of the five first-class item
+// predicates (source/scope/after/before/author) and their positional
+// args, each column qualified with prefix ("" for the bare items table,
+// "i." for an aliased join). whereClause composes it for ListItems and
+// CountItems; constituentExists composes it to evaluate the same
+// predicates per chunk constituent, so the item paths and the chunk
+// admission pre-filter cannot drift.
+func itemPredicates(f ListFilter, prefix string) ([]string, []any) {
 	var (
 		conds []string
 		args  []any
 	)
 	if f.Source != "" {
-		conds = append(conds, "source = ?")
+		conds = append(conds, prefix+"source = ?")
 		args = append(args, f.Source)
 	}
 	if f.Scope != "" {
-		conds = append(conds, "scope = ?")
+		conds = append(conds, prefix+"scope = ?")
 		args = append(args, f.Scope)
 	}
 	if !f.After.IsZero() {
-		conds = append(conds, "timestamp >= ?")
+		conds = append(conds, prefix+"timestamp >= ?")
 		args = append(args, f.After.Unix())
 	}
 	if !f.Before.IsZero() {
-		conds = append(conds, "timestamp <= ?")
+		conds = append(conds, prefix+"timestamp <= ?")
 		args = append(args, f.Before.Unix())
 	}
 	if f.Author != "" {
-		conds = append(conds, "author = ?")
+		conds = append(conds, prefix+"author = ?")
 		args = append(args, f.Author)
 	}
-	if len(conds) == 0 {
-		return "", nil
-	}
-	return " WHERE " + strings.Join(conds, " AND "), args
+	return conds, args
 }
 
 // ListItems returns matching items newest-first. Returns an empty slice
@@ -379,6 +391,14 @@ func (s *Store) CountItems(ctx context.Context, f ListFilter) (int64, error) {
 // one query and distributes them into each item's Annotations field.
 // Chosen over a per-item query so N-item pages remain one round trip.
 func (s *Store) attachAnnotations(ctx context.Context, items []coretype.Item) error {
+	return attachAnnotationsOn(ctx, s.db, items)
+}
+
+// attachAnnotationsOn is the attachAnnotations body factored to accept
+// any queryer, so a snapshot-spanning read path (ReadDirectChunkSnapshot)
+// can attach annotations in the same WAL read snapshot as the item rows
+// they belong to.
+func attachAnnotationsOn(ctx context.Context, qer queryer, items []coretype.Item) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -396,7 +416,7 @@ func (s *Store) attachAnnotations(ctx context.Context, items []coretype.Item) er
 	      WHERE item_id IN (` + strings.Join(placeholders, ",") + `)
 	      ORDER BY attached_at ASC, id ASC`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := qer.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}

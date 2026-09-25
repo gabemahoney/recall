@@ -219,9 +219,14 @@ type ChunkLexicalHit struct {
 // the same push-down discipline as lexicalSearchImpl for items. The
 // anyToken flag follows buildFTSMatchExprWith: false = AND (exact-
 // token contract), true = OR (hybrid's chunk leg).
-func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilter, limit int, anyToken bool) ([]ChunkLexicalHit, error) {
+//
+// A non-nil cf further keeps only chunks with >= 1 constituent passing
+// it (see ConstituentFilter), evaluated in the same statement before
+// ranking, so limit caps the admissible chunks rather than every chunk
+// that matched.
+func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilter, cf *ConstituentFilter, limit int, anyToken bool) ([]ChunkLexicalHit, error) {
 	matchExpr, ok := buildFTSMatchExprWith(text, anyToken)
-	if !ok {
+	if !ok || cf.admitsNone() {
 		return []ChunkLexicalHit{}, nil
 	}
 
@@ -247,6 +252,11 @@ func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilt
 	if !f.Before.IsZero() {
 		conds = append(conds, "c.ts_start <= ?")
 		args = append(args, f.Before.Unix())
+	}
+	if cf != nil {
+		exists, existsArgs := constituentExists("c.constituent_item_ids", *cf)
+		conds = append(conds, exists)
+		args = append(args, existsArgs...)
 	}
 
 	q := `SELECT search_fts.ref_id, -bm25(search_fts) AS score

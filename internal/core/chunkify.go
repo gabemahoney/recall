@@ -9,11 +9,11 @@ package core
 //
 // # Contract (PM-locked)
 //
-// Chunks enter the candidate set ONLY via item-hit → containing-chunk
-// mapping. There is no chunk-KNN and no chunk-FTS candidacy; this Epic
-// deliberately does not add either (double-counting risk against
-// SR-5.4 dedup, and chunk-text semantics improve once E8 adds topic
-// summaries). What arrives here is a list of scored singleton
+// This stage brings chunks into the candidate set ONLY via item-hit →
+// containing-chunk mapping; it runs no chunk-KNN or chunk-FTS of its
+// own. Direct chunk candidacy is a separate step (query_chunk.go, b.dog)
+// that Query runs after this stage, deduplicating against the chunk
+// envelopes folded here. What arrives here is a list of scored singleton
 // envelopes. What leaves is a list of envelopes where every item that
 // belongs to a chunk has been folded into that chunk's envelope, and
 // every other item passes through unchanged.
@@ -47,11 +47,14 @@ package core
 // but MUST NOT appear in MatchedConstituents. That list is exactly the
 // passing item IDs in constituent order.
 //
-// A chunk with zero passing constituents is fully suppressed. In this
-// Epic that case cannot arise (a chunk is only reachable via a hit,
+// A chunk with zero passing constituents is fully suppressed. On this
+// fold path that case cannot arise (a chunk is only reachable via a hit,
 // and a hit is by construction passing), but the invariant is stated
 // so a future refactor that reintroduces chunk-side candidacy inherits
-// SR-5.2 by contract rather than by accident.
+// SR-5.2 by contract rather than by accident. The direct chunk legs in
+// query_chunk.go (b.dog) are such candidacy: their hits are chunks, not
+// pre-filtered items, so they evaluate "passed all active filters" per
+// constituent (passingConstituents / Filter.admitsItem) under this rule.
 //
 // # Time-range behaviour (deliberate per PRD)
 //

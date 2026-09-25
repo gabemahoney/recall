@@ -52,6 +52,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -599,6 +600,85 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*core
 	return out, nil
 }
 
+// ConstituentFilter restricts the direct chunk retrieval primitives
+// (LexicalSearchChunks, ListChunkIDs) to chunks with at least one
+// constituent item that passes every predicate below on its own: the
+// SR-5.2 chunk admission rule pushed down as a pre-filter, so a caller's
+// k applies to the admissible chunk population rather than being spent
+// on chunks the caller will reject. A nil *ConstituentFilter means no
+// restriction, and the primitives issue exactly the SQL they issue
+// without one.
+type ConstituentFilter struct {
+	// Items carries the first-class predicates (source, scope, after,
+	// before, author), evaluated per constituent against the items table
+	// through the same construction as ListItems (itemPredicates). Limit
+	// and WithAnnotations are ignored.
+	Items ListFilter
+
+	// ItemIDs, when non-nil, additionally requires the constituent to be
+	// one of these item IDs. Callers use it for predicates the store
+	// cannot evaluate (pair predicates, evaluated in Go per SR-1.6): the
+	// set is the items that passed them. A non-nil empty set admits no
+	// chunk, and the primitives return an empty result without querying.
+	ItemIDs []int64
+}
+
+// admitsNone reports whether cf provably admits no chunk (an empty
+// ItemIDs restriction), so callers can skip the query.
+func (cf *ConstituentFilter) admitsNone() bool {
+	return cf != nil && cf.ItemIDs != nil && len(cf.ItemIDs) == 0
+}
+
+// constituentExists returns an EXISTS predicate over the chunk whose
+// constituent_item_ids column is chunkCol, true iff >= 1 constituent
+// passes cf, plus its positional args. The constituent IDs are unnested
+// with json_each (the column is a JSON array, SR-1.3) and joined to
+// items by primary key, so the cost is a few rowid lookups per candidate
+// chunk. ItemIDs binds as ONE JSON-array parameter, not one placeholder
+// per ID, so an arbitrarily large pair-filtered population stays within
+// SQLite's bind-variable limit; the uncorrelated IN subquery is built
+// once per statement.
+//
+// The join order is load-bearing: the chunk's constituent scan (je) must
+// be the outer loop, so each candidate chunk costs its own few
+// constituents. If the planner drives the join from items instead, every
+// candidate chunk re-walks a whole item population: the ItemIDs list
+// when it is tested on i.id (a rowid IN list), or the items_by_scope_time
+// range when source, scope, after and before are all set. Both cost
+// chunks x population, seconds at a few thousand chunks. Two measures
+// keep je outer: CROSS JOIN, SQLite's documented operator for pinning
+// the left table as the outer loop, and testing ItemIDs on je.value (as
+// chunksForItemsOn does), which json_each cannot index, so the list is
+// only probed per constituent.
+func constituentExists(chunkCol string, cf ConstituentFilter) (string, []any) {
+	conds := []string{"i.id = je.value"}
+	var args []any
+	if cf.ItemIDs != nil {
+		conds = append(conds, "je.value IN (SELECT value FROM json_each(?))")
+		args = append(args, jsonIntArray(cf.ItemIDs))
+	}
+	itemConds, itemArgs := itemPredicates(cf.Items, "i.")
+	conds = append(conds, itemConds...)
+	args = append(args, itemArgs...)
+	return `EXISTS (SELECT 1 FROM json_each(` + chunkCol + `) je
+	          CROSS JOIN items i
+	          WHERE ` + strings.Join(conds, " AND ") + `)`, args
+}
+
+// jsonIntArray renders ids as a JSON array literal for a json_each(?)
+// bind.
+func jsonIntArray(ids []int64) string {
+	b := make([]byte, 0, 2+len(ids)*8)
+	b = append(b, '[')
+	for i, id := range ids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, id, 10)
+	}
+	return string(append(b, ']'))
+}
+
 // ListChunkIDs returns the internal IDs of all chunks matching the given
 // filter dimensions (source, scope, and time range). Used by the chunk
 // semantic leg to build the candidate set for KNNSearch, mirroring how
@@ -609,7 +689,14 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*core
 // chunk is included when its span [ts_start, ts_end] overlaps the
 // requested [after, before] window, i.e. ts_start <= before AND
 // ts_end >= after.
-func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter) ([]int64, error) {
+//
+// A non-nil cf further keeps only chunks with >= 1 constituent passing
+// it (see ConstituentFilter), so the KNN's top-k is taken over the
+// admissible chunks.
+func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter, cf *ConstituentFilter) ([]int64, error) {
+	if cf.admitsNone() {
+		return nil, nil
+	}
 	conds := []string{"1=1"}
 	args := []any{}
 	if f.Source != "" {
@@ -627,6 +714,11 @@ func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter) ([]int64, error)
 	if !f.Before.IsZero() {
 		conds = append(conds, "ts_start <= ?")
 		args = append(args, f.Before.Unix())
+	}
+	if cf != nil {
+		exists, existsArgs := constituentExists("chunks.constituent_item_ids", *cf)
+		conds = append(conds, exists)
+		args = append(args, existsArgs...)
 	}
 	q := `SELECT id FROM chunks WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY id`
 	rows, err := s.db.QueryContext(ctx, q, args...)

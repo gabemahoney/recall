@@ -88,13 +88,46 @@ true, and the distinction matters:
 
 What the 101 actually bounds is the **retained, orderable, deliverable pool**
 — what fusion sees (hybrid) and what a chain can ever emit (all ranked modes).
-Relatedly, a conjecture worth refuting for the record: *filtered queries where
-pair predicates shrink the pool after retrieval* do **not** exist in this
-codebase. Both legs are filter-first — semantic pushes the candidate IDs into
-the KNN (`row_key IN (...)`, SR-5.2), and lexical evaluates pairs on an
-unbounded fetch before applying k. The cap is applied to an
+Relatedly, *filtered queries where predicates shrink the pool after
+retrieval* do **not** occur, apart from one time-only case on the direct chunk
+legs (below). Both item legs are filter-first: semantic pushes the candidate
+IDs into the KNN as a `row_key` pre-filter (SR-5.2), and lexical evaluates
+pairs on an unbounded fetch before applying k. The cap is applied to an
 already-correctly-filtered population. **[source]** query_semantic.go:100–125,
 query_lexical.go:83–110.
+
+The `row_key` candidate pushdown into the KNN holds for any candidate count,
+including one, on item and chunk KNN alike. **[source]** store/embeddings.go
+KNNSearch (b.x4h).
+
+The direct chunk legs (chunk FTS and chunk KNN) are filter-first too. Their
+SQL pushes down chunk-level source, scope and time-span overlap. When
+`--author` or a `--filter` pair is active, both legs also push down SR-5.2
+admission as an EXISTS over the constituents: a chunk is a candidate only if
+one constituent passes author, per-constituent time and every pair together.
+Pairs are evaluated in Go (SR-1.6), so they travel as the set of passing item
+IDs. The `retrievalLimit` cap therefore applies to the admissible population,
+and the chunk KNN top-k is final. The chunk FTS leg's token-precision rule can
+still suppress an admissible chunk, so that leg walks its uncapped ranked list
+k at a time until k slots fill or the list runs out, as the item lexical leg
+caps after filtering. A slot is one hit, in rank order, that is either
+admitted as a new envelope or already present as a chunk folded from an item
+hit (deduplicated, not re-emitted). Suppressed hits take no slot, so the leg
+adds at most k new envelopes, fewer when some of the top hits are already
+present.
+
+The exception is `--after`/`--before` with no author or pair filter. No EXISTS
+is added, so the span-overlap fetch is capped at `retrievalLimit` and
+admission runs afterward. A chunk that straddles a window bound and has no
+admitted constituent takes one of the capped fetch's rows and is then
+suppressed, so the leg can retain fewer than `retrievalLimit` direct chunk
+envelopes. This is the §4 item 4 pgvector pathology, scoped to straddling
+chunks. A chunk wholly inside
+the window always admits, and item-leg hits still fold into their chunks via
+chunkifyEnvelopes. Admission is a pure function of the cursor-frozen filter,
+so SR-5.4 page invariance holds. **[source]** query_chunk.go file header
+("Filter admission (SR-5.2)", "Filter-first retrieval"), store/chunks.go
+ConstituentFilter (b.x4h).
 
 ---
 

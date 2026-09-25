@@ -158,9 +158,10 @@ first (browse). With text, defaults to semantic mode.
 newest `--k` matches and does not rank, so on-topic evidence older than the
 newest `k` is silently omitted. Add query text to rank over the full history:
 ranked modes are filter-first — `--author` (and every other filter) narrows the
-candidate set *before* ranking, and ranking then spans that filtered
-population's entire history, with no recency window (recency decay is opt-in via
-`--half-life-days`). Match the mode to the question rather than defaulting to
+candidate set *before* ranking (with one `--after`/`--before` exception for
+chunk envelopes, see [Filters on chunk envelopes](#filters-on-chunk-envelopes)),
+and ranking then spans that filtered population's entire history, with no
+recency window (recency decay is opt-in via `--half-life-days`). Match the mode to the question rather than defaulting to
 one: exact-token or identifier lookups (error codes, literal strings) want
 `--mode lexical` with the token alone — extra query words dilute the match, and
 hybrid's semantic leg buries the literal hit under near-topic items;
@@ -216,6 +217,47 @@ All filter flags are conjunctive (AND). All are mutually exclusive with
 Keys may come from either ingest-time metadata (author, channel name, etc.) or
 from caller-attached annotations. Both are evaluated through one shared filter
 path.
+
+##### Filters on chunk envelopes
+
+A chunk envelope groups adjacent messages, which can differ in author,
+timestamp, metadata and annotations. Filters are checked against each message
+on its own, never against the chunk as a whole (SR-5.2 admission rule):
+
+- A chunk is returned only if at least one of its messages passes **every**
+  active filter on its own: `--source`, `--scope`, `--after`, `--before`,
+  `--author`, and every `--filter` pair. One message by `--author X` plus a
+  different message carrying `--filter urgent` does not qualify the chunk.
+- `matched_constituents` lists only the passing messages. The chunk's other
+  messages still appear in `constituents` and `text` as context, even when they
+  are by another author, fall outside the `--after`/`--before` window, or fail
+  a `--filter` pair.
+- A chunk in which no single message passes every filter is not returned. This
+  includes a chunk whose time span overlaps the `--after`/`--before` window
+  when none of its messages falls inside it.
+
+On a lexical chunk hit (lexical mode, or hybrid's lexical leg), a passing
+message must also be one of the chunk's token-matching messages, unless the
+fallback applies because no message contains a query token (see
+[`matched_constituents` semantics](#result-envelope-shape)). Under the
+fallback every message is a candidate, so any passing message qualifies the
+chunk. A lexical chunk hit is therefore dropped from the lexical leg when some
+of its messages contain a query token but none of those pass every filter. In
+hybrid mode, the semantic leg can still return that chunk. A chunk envelope
+has no `author` field. To see which messages satisfied `--author`, read
+`matched_constituents`.
+
+Chunks that match directly on their own text or embedding are also filtered
+before ranking. With `--author` or any `--filter` pair active, only chunks
+with at least one passing message are ranked, so the `--max-total` depth is
+spent on chunks that are returned. The exception is `--after`/`--before`
+without `--author` or a `--filter` pair. The time window then narrows these
+chunks by their time span before ranking, and each message is checked after
+ranking. A chunk that straddles an `--after` or `--before` bound can take a
+depth slot and then be dropped by that check. So a query filtered only by
+time can return fewer of these chunks than the `--max-total` depth allows.
+Chunks that lie wholly inside the window are not affected, and neither are
+matches on individual messages.
 
 #### Recency bias
 
@@ -384,6 +426,12 @@ discriminator between the two envelope types:
 A fallback applies: if token matching finds no matching constituent text (e.g.
 match occurred in normalized chunk text only), all constituents are included as
 a conservative fallback.
+
+When any filter is active, each of the chunk lists above, including the
+fallback, is narrowed to the constituents that pass every filter on their own.
+A chunk left with none is dropped from that leg. See
+[Filters on chunk envelopes](#filters-on-chunk-envelopes), which also covers
+what hybrid mode returns in that case.
 
 #### Score field convention
 
@@ -579,7 +627,9 @@ in the `TextContent` per [Query-refusal request id](#query-refusal-request-id).
 Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
 chunk vs. singleton discrimination (`timestamp_range`) and
-`matched_constituents` semantics.
+`matched_constituents` semantics. The filter parameters (`source`, `scope`,
+`author`, `after`, `before`, `filters`) apply to chunk envelopes per message,
+as described in [Filters on chunk envelopes](#filters-on-chunk-envelopes).
 
 The tool description states the same browse-truncation guidance the CLI `--help`
 carries: no text = browse = newest-first truncation at `k`; add query text to

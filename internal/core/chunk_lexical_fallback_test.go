@@ -1,7 +1,7 @@
 package core_test
 
 // Integration coverage for the appendChunkLexicalHits fallback branch
-// (query_chunk.go ~206): when lexicalMatchedConstituents returns nil
+// (query_chunk.go): when lexicalMatchedConstituents returns nil
 // because no constituent's raw text contains any query token as a Go
 // substring, the code falls back to allConstituents so the envelope is
 // not silently dropped.
@@ -32,9 +32,18 @@ package core_test
 //
 // This test asserts that the envelope is not dropped and carries all
 // constituents, verifying the fallback path end-to-end.
+//
+// # With a filter active (b.x4h, SR-5.2)
+//
+// The fallback is decided on token matches alone, BEFORE admission, so a
+// filter can only narrow the fallback's all-constituents list to the
+// passing constituents, or suppress the chunk when none pass. C1 is
+// alice's and C2 is bob's and carries the "urgent" annotation, so
+// filtered subcases can select either constituent, or neither.
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -94,7 +103,7 @@ func TestChunkLexicalFallback_BoundarySpanningPhrase(t *testing.T) {
 		ExternalID: "fallback-c2",
 		Scope:      "fallback-scope",
 		Timestamp:  time.Date(2027, 6, 1, 9, 3, 0, 0, time.UTC),
-		Author:     "alice",
+		Author:     "bob",
 		SourceRef:  "https://example.test/fallback-c2",
 		Text:       "call rotation this week",
 	})
@@ -126,61 +135,84 @@ func TestChunkLexicalFallback_BoundarySpanningPhrase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
+	if _, err := s.AttachAnnotations(ctx, c2.ID, nil, []store.AnnotationEntry{{Key: "urgent", Value: "high"}}); err != nil {
+		t.Fatalf("AttachAnnotations C2: %v", err)
+	}
 
 	// Query with "on-call". strings.Fields("on-call") = ["on-call"] (one
 	// element — the hyphen is not whitespace). lexicalMatchedConstituents
 	// checks strings.Contains(lower(c.Text), "on-call"):
 	//   "we are on"              → false
 	//   "call rotation this week" → false
-	// → returns nil → fallback fires → all constituents are marked matched.
-	f, err := core.NewFilter(core.FilterSpec{
-		Source: "slackfake",
-		Scope:  "fallback-scope",
-	})
-	if err != nil {
-		t.Fatalf("NewFilter: %v", err)
+	// → returns nil → fallback fires → all constituents are marked matched,
+	// then admission keeps the ones passing the filter. No item contains
+	// the phrase, so the chunk leg is the only producer.
+	urgent := core.KV{Key: "urgent"}
+	cases := []struct {
+		name   string
+		author string
+		pairs  []core.KV
+		want   []int64 // nil = chunk suppressed
+	}{
+		{"no author or pair filter keeps every constituent", "", nil, []int64{c1.ID, c2.ID}},
+		{"author on C1 narrows the fallback to C1", "alice", nil, []int64{c1.ID}},
+		{"pair on C2 narrows the fallback to C2", "", []core.KV{urgent}, []int64{c2.ID}},
+		{"author on neither constituent suppresses the chunk", "dave", nil, nil},
+		{"author and pair on different constituents suppress the chunk", "alice", []core.KV{urgent}, nil},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := core.NewFilter(core.FilterSpec{
+				Source: "slackfake",
+				Scope:  "fallback-scope",
+				Author: tc.author,
+				Pairs:  tc.pairs,
+			})
+			if err != nil {
+				t.Fatalf("NewFilter: %v", err)
+			}
 
-	page, err := core.QueryPage(ctx, s, core.PageRequest{
-		Filter:    f,
-		Text:      "on-call",
-		Mode:      coretype.RetrievalModeLexical,
-		K:         10,
-		KHasValue: true,
-	})
-	if err != nil {
-		t.Fatalf("QueryPage: %v", err)
-	}
+			page, err := core.QueryPage(ctx, s, core.PageRequest{
+				Filter:    f,
+				Text:      "on-call",
+				Mode:      coretype.RetrievalModeLexical,
+				K:         10,
+				KHasValue: true,
+			})
+			if err != nil {
+				t.Fatalf("QueryPage: %v", err)
+			}
 
-	// The chunk envelope must appear — if the fallback silently dropped
-	// the envelope instead of marking all constituents, Results would be
-	// empty.
-	if len(page.Results) == 0 {
-		t.Fatalf("QueryPage returned 0 results; want the boundary-spanning chunk envelope (fallback must not drop it)")
-	}
+			if tc.want == nil {
+				if len(page.Results) != 0 {
+					t.Fatalf("got %d results; want none (no constituent passes the filter, so the fallback chunk must be suppressed)", len(page.Results))
+				}
+				return
+			}
 
-	// Exactly one envelope and it must be a chunk (TimestampRange non-nil).
-	env := page.Results[0]
-	if env.TimestampRange == nil {
-		t.Fatalf("result[0] is not a chunk envelope (TimestampRange nil); want the chunk")
-	}
+			// The chunk envelope must appear — if the fallback silently
+			// dropped the envelope instead of marking all constituents,
+			// Results would be empty.
+			if len(page.Results) != 1 {
+				t.Fatalf("QueryPage returned %d results; want the boundary-spanning chunk envelope (fallback must not drop it)", len(page.Results))
+			}
+			env := page.Results[0]
+			if env.TimestampRange == nil {
+				t.Fatalf("result[0] is not a chunk envelope (TimestampRange nil); want the chunk")
+			}
 
-	// Fallback contract: MatchedConstituents must be all constituents,
-	// not a subset. With two constituents both must appear.
-	if len(env.MatchedConstituents) != 2 {
-		t.Errorf("MatchedConstituents length = %d; want 2 (fallback to allConstituents must include both C1 and C2)",
-			len(env.MatchedConstituents))
-	}
-
-	// Both constituent item IDs must appear in MatchedConstituents.
-	matched := map[int64]struct{}{}
-	for _, mc := range env.MatchedConstituents {
-		matched[mc.ItemID] = struct{}{}
-	}
-	if _, ok := matched[c1.ID]; !ok {
-		t.Errorf("C1 (id=%d, text=%q) absent from MatchedConstituents; fallback allConstituents must include it", c1.ID, c1.Text)
-	}
-	if _, ok := matched[c2.ID]; !ok {
-		t.Errorf("C2 (id=%d, text=%q) absent from MatchedConstituents; fallback allConstituents must include it", c2.ID, c2.Text)
+			// Fallback contract: MatchedConstituents is every constituent
+			// passing the filter (all of them unfiltered), in order.
+			got := make([]int64, 0, len(env.MatchedConstituents))
+			for _, mc := range env.MatchedConstituents {
+				got = append(got, mc.ItemID)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("MatchedConstituents = %v, want %v (C1=%d, C2=%d: the fallback's constituents that pass the filter)", got, tc.want, c1.ID, c2.ID)
+			}
+			if len(env.Constituents) != 2 {
+				t.Errorf("Constituents has %d entries, want 2 (non-passing constituents stay as context)", len(env.Constituents))
+			}
+		})
 	}
 }

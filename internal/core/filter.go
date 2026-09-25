@@ -166,6 +166,41 @@ func (f Filter) matchesItem(it coretype.Item) bool {
 	return true
 }
 
+// admitsItem reports whether ONE item passes EVERY active filter
+// dimension at once: the first-class predicates (source, scope, after,
+// before, author) AND every pair predicate. It exists for the direct
+// chunk retrieval legs (query_chunk.go), whose hits are chunks, not
+// pre-filtered items: their store calls narrow the candidate chunks,
+// but only this per-constituent check decides WHICH constituents of a
+// retrieved chunk passed, i.e. its MatchedConstituents and whether it is
+// suppressed (see chunkify.go's "# Admission (SR-5.2)").
+//
+// The first-class checks mirror store.whereClause exactly — equality on
+// source/scope/author (an absent optional field never equals a
+// non-empty filter value, as SQL NULL never does) and inclusive time
+// bounds compared at Unix-second granularity, the resolution the store
+// persists and binds. The pair predicates go through matchesItem, so
+// SR-1.6's single pair-evaluation site is preserved; the caller must
+// supply items with Annotations populated whenever HasPairs() is true.
+func (f Filter) admitsItem(it coretype.Item) bool {
+	if f.source != "" && it.Source != f.source {
+		return false
+	}
+	if f.scope != "" && it.Scope != f.scope {
+		return false
+	}
+	if !f.after.IsZero() && it.Timestamp.Unix() < f.after.Unix() {
+		return false
+	}
+	if !f.before.IsZero() && it.Timestamp.Unix() > f.before.Unix() {
+		return false
+	}
+	if f.author != "" && it.Author != f.author {
+		return false
+	}
+	return f.matchesItem(it)
+}
+
 // matchesPair evaluates ONE key predicate against BOTH the parsed
 // metadata and the annotation slice through one code path. Extending
 // the predicate grammar (later Epics) means adding a case here — no
