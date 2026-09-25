@@ -6,8 +6,7 @@ package harness
 // GradeItemSet(row.Expected.ItemIDs, row.ReturnedItemIDs,
 // row.Expected.Tolerance) must reproduce the recorded grade, score
 // (exact float equality) and reasoning. The reports are read in place
-// and never written; they are the only tracked results JSON (anything
-// else under results/ is untracked residue absent in a fresh worktree).
+// and never written; no other file under results/ is read by this test.
 // Each report is decoded strictly into Report (unknown fields
 // rejected), which also proves old reports still decode into the
 // current Report / QueryResult shapes.

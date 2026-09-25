@@ -91,9 +91,55 @@ loudly with the fix printed.
    - `content_check` — keyword coverage over returned text/author/
      channel; all `must_contain` + `should_contain` → A, then the
      declared `grade_thresholds` (≥80 % → B, ≥50 % → C, else F).
-5. Prints the per-category grade matrix + rollup and writes
-   `results/last-run.json` (query, plan, argv, returned ids, grade,
-   reasoning).
+   - `current_decision` — the stale-answer penalty, for a decision that
+     was later reversed (see below).
+5. Prints the per-category grade matrix, the all-queries `rollup:` line,
+   then one `rollup[<category>]:` line per category (sorted, same
+   `A=… B=… C=… D=… F=…` layout), and writes `results/last-run.json`
+   (query, plan, argv, returned ids, grade, reasoning, plus
+   `category_rollup` and, for `current_decision` rows, `current_rank` /
+   `stale_rank`).
+
+### The `current_decision` kind (stale-answer penalty)
+
+Labels:
+
+- **CURRENT** (`item_ids` / `item_refs`, at least one): every message
+  that states the decision now in force — the final statement plus any
+  later restatement. A message that mentions the old rule while
+  reversing it is CURRENT.
+- **STALE** (`stale_item_ids` / `stale_item_refs`): every message that
+  states a superseded version as if it were in force — the original,
+  restatements before the reversal, intermediate revisions. Empty only
+  for an evergreen control. CURRENT and STALE never overlap.
+- **NEUTRAL**: every other returned item.
+
+Rank. The graded envelopes E1..En are the same list the other kinds are
+graded on (the full delivery, or the fixed 100-envelope head under
+`-force-max-total`). Each envelope contributes corpus ts values by the
+same constituent selection that produces `returned_item_ids`. rank(x)
+is the 1-based index of the first envelope carrying x — it counts
+**envelopes**, not items — and is ∞ if x was not delivered. rC is the
+minimum rank over CURRENT, rS the minimum over STALE (∞ when STALE is
+empty or none of it was delivered).
+
+**Formula:** `score = [rC < ∞] × (1 − 0.25·[rS < ∞] − 0.25·[rS < rC])`
+
+| Outcome | Condition | Grade | Score |
+|---|---|---|---|
+| current only | rC < ∞, rS = ∞ | A | 1.00 |
+| stale surfaced, not above current | rC ≤ rS < ∞ (equal = same envelope) | B | 0.75 |
+| stale ranked above current | rS < rC < ∞ | C | 0.50 |
+| current not surfaced (stale only, or nothing) | rC = ∞ | F | 0.00 |
+
+- A single envelope carrying both a stale and a current message is a
+  tie and grades B: the reader sees both, in order, in one unit.
+- Neutral extras are counted in `reasoning` but do not affect the
+  grade; this kind measures stale versus current, not precision.
+- D is never emitted, as with the other kinds.
+- Rank is by envelope, not item position, because a chunk's
+  constituents are flattened chronologically: item position would
+  always put a same-chunk stale message above its reversal.
 
 ## Forcing `--max-total` for a depth sweep
 
@@ -127,14 +173,16 @@ planner value equal to `N`, or no planner `--max-total` at all (and no
 
 **Grading uses a fixed 100-envelope head.** When the override is active the
 grader consumes only the first 100 delivered envelopes (pinned to recall's
-`DefaultMaxTotal = 100`) for both `item_set` and `content_check`. Item-set
+`DefaultMaxTotal = 100`) for `item_set`, `content_check` and
+`current_decision` alike; a `current_decision` item delivered beyond
+that head counts as not surfaced. Item-set
 grading penalizes extras, so grading a deep delivery (e.g. 500 results)
 would collapse grades at every sweep point regardless of ranking quality;
 a constant head holds the graded window fixed so grade deltas are
 attributable to ranking depth. The full delivered count is still surfaced
 per query (`envelopes`, `returned_item_ids`) — only the grader's view is
 truncated. In practice the `query` command delivers one page of
-`min(--k, --max-total)` envelopes (default `--k` is 8) and the harness
+`min(--k, --max-total)` envelopes (default `--k` is 25) and the harness
 reads that one page, so forcing `--max-total` mostly changes the ranking
 depth behind that small head; the 100-envelope ceiling binds only when the
 planner authored a large `--k`.
@@ -151,7 +199,7 @@ one report per value:
         -out "test/eval/results/sweep-$n.json"
     done
 
-Compare the `rollup` across the resulting reports.
+Compare the `rollup` and `category_rollup` across the resulting reports.
 
 ## The batch planner
 
@@ -292,7 +340,18 @@ eval-planner skill so compliance is possible; it is not a hidden trap.
 
 ## Interpreting the grade
 
-The rollup (`A/B/C/D/F` counts) is the headline. Per query, the JSON
+The rollup (`A/B/C/D/F` counts) is the headline. `rollup` counts every
+graded query in the run; `category_rollup` holds the same counts per
+category (category → grade → count).
+
+**Comparability rule.** Compare a historical 20-query rollup only with
+the subtotal of the seven pre-existing categories taken from
+`category_rollup` — `find-conversation`, `exact-token`,
+`cross-channel-topic`, `recency`, `filter-by-author-and-topic`,
+`describe-author`, `semantic-topic` — never with the all-queries
+`rollup`, which also counts `current-decision` queries.
+
+Per query, the JSON
 report (`results/last-run.json`) carries two views of the invocation:
 
 - `raw_invocation` — the verbatim command string the **skill authored**
@@ -307,7 +366,18 @@ Having both separates a low grade into two failure classes: a bad
 answer, the planner is at fault; compare `raw_invocation` to see what
 the skill intended) or a bad *retrieval* (no flag combination surfaces
 the labeled items). `reasoning` shows hit/miss/extra counts or the
-missing terms.
+missing terms; for `current_decision` it names both envelope ranks, the
+outcome and the neutral count, e.g.
+`current@1 stale@3 (stale below current); 4 neutral` or
+`current absent stale@2 (stale only); 0 neutral`. The outcome is one of
+`current only`, `stale below current`, `stale same envelope`,
+`stale above current`, `stale only`, `nothing surfaced`.
+
+`current_rank` / `stale_rank` carry rC / rS for `current_decision` rows
+(omitted when not surfaced or not applicable). They split an F in two:
+a non-zero `stale_rank` is a stale-only answer (the pipeline found the
+superseded decision but not the reversal); both omitted is a miss, or a
+planner/execution failure when `error` is set.
 
 ## Extending
 
@@ -316,7 +386,14 @@ missing terms.
    `reply_to`/`gap`), run `go run ./test/eval/cmd/gencorpus`.
 2. Label new queries in `queries/queries.yaml`; for `item_set` use
    `corpus/index.json` to resolve `channel/conv#i → ts` and record the
-   refs in `item_refs`.
+   refs in `item_refs`. For `current_decision`, put the CURRENT
+   messages (including the reversal message itself) in `item_ids` /
+   `item_refs` and the STALE messages in `stale_item_ids` /
+   `stale_item_refs`. The loader requires a non-empty `item_ids`,
+   rejects an id listed in both sets, accepts an empty stale list (the
+   evergreen control), and rejects `tolerance`, `must_contain`,
+   `should_contain` and `grade_thresholds` on this kind; `item_set` and
+   `content_check` reject the stale fields.
 3. `go test ./test/eval/...` — the label/corpus consistency tests
    catch stale ids, unreachable terms, and category-coverage gaps.
 
@@ -358,10 +435,33 @@ Claude CLI. `harness/e2e_test.go` runs the full pipeline (real corpus,
 real CLI) with a **stub batch invoker** that supplies fixed
 `{id, invocation}` entries in place of the skill, and asserts DM decoys
 ("pork chops" in the DM) never surface. Per-query expected grades are
-pinned (deploy-failure = A, econnrefused = A, ts2345 = B) with chunks
-enabled. Hermetic seam correlation and failure classes live in
-`batch_test.go`; the invoker's command-shape (pinned flag list) is
-asserted in `invoker_test.go` without launching `claude`.
+pinned (econnrefused = A, dana-latest = A, crate-training = A,
+deploy-failure = A, ts2345 = B) with chunks enabled. Hermetic seam
+correlation and failure classes live in `batch_test.go`; the invoker's
+command-shape (pinned flag list) is asserted in `invoker_test.go`
+without launching `claude`.
+
+Grader and report coverage:
+
+- `grade_test.go` — every branch of `GradeCurrentDecision` (including
+  the same-envelope tie, the empty-stale control and neutral extras)
+  and `MinEnvelopeRank`, alongside the `item_set` / `content_check`
+  cases.
+- `queries_test.go` — loader validation per expected kind, including
+  every `current_decision` rejection and stale fields on the other
+  kinds.
+- `golden_regrade_test.go` — re-grades all 48 `item_set` rows in the
+  tracked `results/b.h7s-groom-run{1,2,3}.json` and
+  `results/b.dog-7b-chunks-run{1,2,3}.json` reports and requires the
+  recorded grade, score and reasoning exactly, so legacy grading is
+  provably unchanged.
+- `current_decision_run_test.go` — envelope ranks (`current_rank` /
+  `stale_rank`) and grades for `current_decision` rows over synthetic
+  chunk and singleton envelopes, the pinned `itemIDsOf` output, and the
+  fixed head under `-force-max-total`.
+- `report_rollup_test.go` — `category_rollup` in the report JSON, the
+  per-category print lines, and decoding the legacy
+  `results/b.h7s-groom-run1.json` report into the extended report.
 
 ### Live smoke (`make eval-live`)
 

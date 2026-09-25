@@ -248,9 +248,11 @@ monotonically unless pruned. The rule:
   untagged tests, which read them in place. `TestGoldenLegacyItemSetRegrade`
   (`test/eval/harness/golden_regrade_test.go`) re-grades their 48 `item_set`
   rows and asserts each recorded grade, score and reasoning — the proof that
-  legacy grades stay comparable. Never delete, move, regenerate or hand-edit
-  these six files: any change breaks `go test ./...`. No other JSON under
-  `test/eval/results/` is a test input.
+  legacy grades stay comparable. `TestReportRollup_LegacyReportDecode`
+  (`test/eval/harness/report_rollup_test.go`) reads `b.h7s-groom-run1.json`
+  to prove legacy reports still decode into the extended report. Never
+  delete, move, regenerate or hand-edit these six files: any change breaks
+  `go test ./...`. No other JSON under `test/eval/results/` is a test input.
 
 ### Abandoned worktrees
 
