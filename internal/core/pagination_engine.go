@@ -39,6 +39,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -291,7 +292,21 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	//     paginable hybrid pool (~maxTotal envelopes instead of ~2k).
 	//     Single-shot hybrid is unchanged (queryHybrid retains its
 	//     final `fused[:k]` cap when retrievalLimit==0).
-	retrievalLimit := maxTotal + 1
+	//
+	// The +1 SATURATES at math.MaxInt (b.im2). An unsaturated
+	// maxTotal+1 wraps negative for max_total == MaxInt, every mode's
+	// `retrievalLimit > 0` widening check then fails, and retrieval
+	// silently falls back to single-shot depth (DefaultK) — the b.rgh
+	// silent-truncation failure. Saturating here, at the one depth
+	// computation, covers fresh requests and resumed cursors alike and
+	// keeps the depth a pure function of the cursor-frozen maxTotal.
+	retrievalLimit := maxTotal
+	if maxTotal < math.MaxInt {
+		retrievalLimit++
+	}
+	// At maxTotal == MaxInt the dropped +1 probe is never needed: delivering
+	// MaxInt items is physically impossible, so the budget can never be the
+	// binding stop and moreBeyondBudget can never be owed.
 	widened := append([]QueryOption(nil), opts...)
 	widened = append(widened, withRetrievalLimit(retrievalLimit))
 	// Arm the SR-5.3 decay stage from the normalized-query blob so
@@ -369,9 +384,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// emit no cursor (the chain stops), but that stop is NOT the same as
 	// genuine completion — see moreBeyondBudget below, which carries the
 	// truthful "delivered N, there are more" signal (b.rgh). The engine
-	// already knows this for free: the retrievalLimit := maxTotal + 1
-	// probe above makes moreCandidates true whenever a surviving
-	// probe item exists beyond what this page delivered.
+	// already knows this for free: the retrievalLimit = maxTotal + 1
+	// probe above (saturated at MaxInt) makes moreCandidates true whenever
+	// a surviving probe item exists beyond what this page delivered.
 	hasMore := moreCandidates && newDelivered < maxTotal
 	// moreBeyondBudget is TRUE exactly when the chain stops HERE because
 	// the delivery budget is exhausted (newDelivered >= maxTotal) while

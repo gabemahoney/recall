@@ -64,6 +64,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,6 +113,10 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		tool    string
 		raw     json.RawMessage
 		wantMsg string
+		// wantPrefix, when non-empty, is a product-owned prefix the
+		// tool-error text must start with, for cases whose text is not
+		// pinned exactly.
+		wantPrefix string
 		// pinExactText selects the assertion posture for the tool-error text.
 		// When true (the default for product-owned wording), the client-facing
 		// text and the row errText are pinned byte-equal to wantMsg. When false,
@@ -213,9 +218,21 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			// embeds encoding/json's stdlib prose (fragile across Go releases), so
 			// the exact text is not pinned — only the SR-5.3 errText == wire-text
 			// property is asserted.
-			name: "query/args-unmarshal-failure",
-			tool: queryToolName,
-			raw:  json.RawMessage(`{"intent":"q","k":99999999999999999999}`),
+			name:       "query/args-unmarshal-failure",
+			tool:       queryToolName,
+			raw:        json.RawMessage(`{"intent":"q","k":99999999999999999999}`),
+			wantPrefix: "recall_query: invalid arguments: ",
+		},
+		{
+			// b.im2: max_total has no service-imposed maximum, but one past
+			// math.MaxInt64 cannot be represented. It is rejected, like an
+			// oversized k above, never clamped into a silently truncating
+			// chain. math.MaxInt64 itself is accepted (see
+			// test/acceptance/cross_surface_max_total_test.go).
+			name:       "query/max-total-past-max-int64",
+			tool:       queryToolName,
+			raw:        json.RawMessage(`{"intent":"q","max_total":9223372036854775808}`),
+			wantPrefix: "recall_query: invalid arguments: ",
 		},
 		{
 			// Annotate item-reference conflict: both item_id and
@@ -243,6 +260,9 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 				if wireText != tc.wantMsg {
 					t.Fatalf("%s: tool-error text = %q; want %q", tc.tool, wireText, tc.wantMsg)
 				}
+			}
+			if !strings.HasPrefix(wireText, tc.wantPrefix) {
+				t.Fatalf("%s: tool-error text = %q; want prefix %q", tc.tool, wireText, tc.wantPrefix)
 			}
 
 			// Exactly one recorded row.

@@ -742,6 +742,14 @@ all pages of a cursor chain.
 in the shared section to avoid duplication; every surface section above also
 states the default.
 
+`max_total` has no service-imposed maximum. Both surfaces accept any value up
+to 9223372036854775807, the largest signed 64-bit integer, fresh or carried in
+a cursor. A chain delivers every matching result up to its budget, so a chain
+at that value delivers the whole matching population and ends with
+`more_beyond_budget: false`. A larger value cannot be represented and is
+rejected: the CLI reports the `--max-total` flag value out of range, and MCP
+returns a `recall_query: invalid arguments: …` tool error.
+
 ### Cursor
 
 The cursor is a stateless, opaque, URL-safe base64 token. It encodes the full

@@ -46,6 +46,13 @@ more than `pageSize` candidates remain, `moreCandidates = true`
 mode-split) was the "deep fusion" decision recorded in
 /tmp/hybrid-mode-analysis.md.
 
+The `+1` saturates at the int maximum. At `max_total` = 9223372036854775807
+(`math.MaxInt`) the depth is `maxTotal` itself, with no probe slot. That loses
+nothing: no chain can deliver that many results, so the budget is never the
+binding stop and `more_beyond_budget` is never owed. Every mode still reads a
+positive depth as paginated, so the chain delivers the whole matching
+population. **[source]** pagination_engine.go QueryPage (b.im2).
+
 ### What is actually *required* vs. what is a *choice*
 
 It is important to split the constraint precisely, because the code comment

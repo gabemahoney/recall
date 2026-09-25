@@ -175,11 +175,12 @@ func TestSemantic_SupersededCandidateDoesNotHideEmbeddedOnes(t *testing.T) {
 }
 
 // TestQueryPage_MaxTotalPastVec0KLimit is b.e4t end to end. QueryPage asks
-// every leg for max_total+1 candidates so it can tell whether more remain,
-// and max_total has no upper bound. From max_total 4096 up, the item and
-// chunk KNN legs therefore asked vec0 for a k past its limit of 4096
-// (SQLITE_VEC_VEC0_K_MAX in sqlite-vec.c v0.1.6), so semantic and hybrid
-// queries errored, and a huge max_total panicked. The fixture has only a few
+// every leg for max_total+1 candidates (saturating at math.MaxInt, b.im2)
+// so it can tell whether more remain, and max_total has no upper bound.
+// From max_total 4096 up, the item and chunk KNN legs therefore asked
+// vec0 for a k past its limit of 4096 (SQLITE_VEC_VEC0_K_MAX in
+// sqlite-vec.c v0.1.6), so semantic and hybrid queries errored, and a
+// huge max_total panicked. The fixture has only a few
 // candidates, so every row must return N, M and K on one page. The premise
 // row, 4095, is the largest max_total that worked before the fix.
 func TestQueryPage_MaxTotalPastVec0KLimit(t *testing.T) {

@@ -115,9 +115,10 @@ type Runner struct {
 	//
 	// Semantics are DELIBERATELY mechanical: this forces the delivery budget
 	// (--max-total), NOT a "depth". Pre-b.wxp, budget and depth are the same
-	// knob (retrieval depth == maxTotal+1 — see internal/core/pagination_engine.go
-	// "retrievalLimit := maxTotal + 1"), so forcing the budget is currently the
-	// ONLY way to reach a given depth. Post-b.wxp, once depth and budget are
+	// knob (retrieval depth == maxTotal+1, saturating at math.MaxInt — see
+	// internal/core/pagination_engine.go QueryPage "retrievalLimit := maxTotal"
+	// and the guarded "retrievalLimit++" after it), so forcing the budget is
+	// currently the ONLY way to reach a given depth. Post-b.wxp, once depth and budget are
 	// separable, a depth override gets its OWN flag (e.g. -force-depth); this
 	// field's meaning ("every invocation runs with exactly this --max-total")
 	// stays stable across that change and is never re-interpreted as depth.

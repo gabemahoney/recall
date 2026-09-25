@@ -49,8 +49,8 @@ import (
 //
 // Leg-depth policy: single-shot calls (retrievalLimit==0) invoke each
 // leg with the request's own k; paginated calls run the legs at the
-// cursor-frozen maxTotal+1 depth (deep fusion — see the retrievalLimit
-// comment below and SR-5.1's fusion-depth clarification). In both
+// cursor-frozen maxTotal+1 depth (saturating at math.MaxInt; see
+// QueryPage) (deep fusion — see the retrievalLimit comment below and SR-5.1's fusion-depth clarification). In both
 // cases the legs rank the SAME filtered population, fuseRRF merges
 // their union, and the k cap (single-shot only) applies AFTER fusion.
 //
@@ -79,7 +79,8 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	}
 	// Pagination signal: retrievalLimit > 0 iff QueryPage is driving
 	// this call. On the paginated path, QueryPage pins retrievalLimit
-	// to the cursor-frozen maxTotal+1 (deep fusion — same depth as the
+	// to the cursor-frozen maxTotal+1 (saturating at math.MaxInt; see
+	// QueryPage) (deep fusion — same depth as the
 	// other modes, per /tmp/hybrid-mode-analysis.md, superseding the E5
 	// escalation-#1 cursor-frozen-k choice). Each leg runs at that
 	// depth and the hybrid fusion output is the FULL fused pool (up to

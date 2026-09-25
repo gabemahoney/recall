@@ -8,10 +8,10 @@ package main
 //     --after, --before, --author, --filter, --k, --max-total)
 //     combined with --cursor must yield a non-zero exit whose stderr
 //     names the offending parameter. No combination silently succeeds.
-//   - --max-total <=0 and explicit --k 0 / --k above core.MaxK rejected
-//     BEFORE any DB access (a bogus state-dir path is used so a "reached
-//     the store" bug would surface as a state-dir error, not a
-//     k/max-total error).
+//   - --max-total <=0 or past math.MaxInt64, and explicit --k 0 / --k
+//     above core.MaxK, rejected BEFORE any DB access (a bogus state-dir
+//     path is used so a "reached the store" bug would surface as a
+//     state-dir error, not a k/max-total error).
 //   - Malformed cursor → re-issue error, non-zero exit.
 //   - k absent → default core.DefaultK observable in page size.
 //   - Golden-path pagination: multi-page fresh query emits
@@ -165,23 +165,30 @@ func TestQueryPagination_CursorExclusivity_P(t *testing.T) {
 // negative values are rejected BEFORE the store is opened. A bogus
 // state-dir path is passed so a "reached the store" bug would surface
 // as a state-dir error rather than a max-total error — the assertion
-// on --max-total in stderr wouldn't fire.
+// on --max-total in stderr wouldn't fire. The value one past
+// math.MaxInt64 (b.im2) cannot be represented, so flag parsing rejects
+// it as out of range rather than clamping it.
 func TestQueryPagination_MaxTotalRejected_P(t *testing.T) {
 	isolate(t)
-	for _, val := range []string{"0", "-1", "-100"} {
-		val := val
-		t.Run("--max-total="+val, func(t *testing.T) {
+	for _, tc := range []struct{ val, wantInErr string }{
+		{"0", "--max-total"},
+		{"-1", "--max-total"},
+		{"-100", "--max-total"},
+		{"9223372036854775808", "out of range"},
+	} {
+		tc := tc
+		t.Run("--max-total="+tc.val, func(t *testing.T) {
 			bogus := filepath.Join(t.TempDir(), "nonexistent")
 			code, _, stderr := runP(t,
 				"--state-dir", bogus,
 				"query",
-				"--max-total", val,
+				"--max-total", tc.val,
 			)
 			if code == 0 {
-				t.Fatalf("--max-total %s must exit non-zero", val)
+				t.Fatalf("--max-total %s must exit non-zero", tc.val)
 			}
-			if !strings.Contains(stderr, "--max-total") {
-				t.Fatalf("stderr must name --max-total; got %q", stderr)
+			if !strings.Contains(stderr, "--max-total") || !strings.Contains(stderr, tc.wantInErr) {
+				t.Fatalf("stderr must name --max-total and contain %q; got %q", tc.wantInErr, stderr)
 			}
 		})
 	}
