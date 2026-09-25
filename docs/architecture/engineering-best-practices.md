@@ -250,7 +250,13 @@ monotonically unless pruned. The rule:
   rows and asserts each recorded grade, score and reasoning — the proof that
   legacy grades stay comparable. `TestReportRollup_LegacyReportDecode`
   (`test/eval/harness/report_rollup_test.go`) reads `b.h7s-groom-run1.json`
-  to prove legacy reports still decode into the extended report. Never
+  to prove legacy reports still decode into the extended report. The
+  three `b.h7s-groom` reports are also the recorded legacy plans for
+  `TestStorylineIsolation*` (`test/eval/harness/storyline_isolation_test.go`),
+  which reads their plan query text, and `TestLegacyNonPerturbation`
+  (`test/eval/harness/legacy_nonperturbation_test.go`), which replays
+  their 60 `raw_invocation` strings verbatim; those recorded invocations
+  must stay exactly as they are. Never
   delete, move, regenerate or hand-edit these six files: any change breaks
   `go test ./...`. No other JSON under `test/eval/results/` is a test input.
 

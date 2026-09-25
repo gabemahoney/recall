@@ -15,8 +15,8 @@ credential path.
 
 ## What the corpus is
 
-The "Hobby House" workspace: 956 hand-authored messages (936
-ingestable + 20 DM negative fixtures) across six channels plus one DM,
+The "Hobby House" workspace: 1011 hand-authored messages (991
+ingestable + 20 DM negative fixtures) across seven channels plus one DM,
 spanning six weeks (2026-08-03 → 2026-09-11). Seven users with
 distinct voices and one bot (`recall-bot`, Monday digests):
 
@@ -28,6 +28,7 @@ distinct voices and one bot (`recall-bot`, Monday digests):
 | `#dogs`     | Dana's crate/recall training, breeds, vet bills                       |
 | `#dev-help` | Chris's debugging threads (`TS2345`, the Sept deploy failure)         |
 | `#music`    | Eve's Friday playlists, the Khruangbin gig                            |
+| `#zine`     | Grace's standing rules for Frank and her later reversals of them      |
 | DM          | never ingested — proves DM content can't leak into results            |
 
 Deliberate ambiguity is planted (three unrelated "pizza" conversations,
@@ -35,6 +36,17 @@ dog-recall vs recall-bot, a cooking-metaphor message in #dev-help, a
 passing pork mention in #dogs) so retrieval quality is actually
 measurable, plus exact-token pivots (`TS2345…`, `connect ECONNREFUSED
 127.0.0.1:5432`, "Lardo") for the lexical mode.
+
+`#zine` is the decisions-and-reversals storyline behind the
+`current-decision` category: Grace states rules and later supersedes
+some of them, so a correct answer must surface the decision in force
+rather than an older version. It covers an explicit reversal weeks
+after the original, an implicit replacement of an unset default, a
+"remember X" retracted minutes later in the same chunk, a value revised
+twice, an indirect "never mind" that doesn't name the topic, and an
+evergreen control that is never contradicted. The decision matrix
+(row → labeled refs → shape) is the header of
+[`corpus/src/zine.yaml`](corpus/src/zine.yaml).
 
 Layout:
 
@@ -48,7 +60,7 @@ Layout:
 - `concepts/concepts.json` — concept table for the deterministic fake
   embedder (RECALL_EMBEDDER=fake); shared by ingest-time embedding and
   query-time embedding so semantic ranking is meaningful offline
-- `queries/queries.yaml` — 20 labeled queries
+- `queries/queries.yaml` — 26 labeled queries
 - `gen/`, `harness/`, `cmd/` — generator + harness code
 
 Regenerate after editing storylines:
@@ -383,7 +395,9 @@ planner/execution failure when `error` is set.
 
 1. Add storyline YAML under `corpus/src/` (schema: see any file —
    `channel`, `conversations[].id/start/messages[]`, optional
-   `reply_to`/`gap`), run `go run ./test/eval/cmd/gencorpus`.
+   `reply_to`/`gap`), run `go run ./test/eval/cmd/gencorpus`. A new
+   storyline must follow "Adding a storyline without re-baselining"
+   below.
 2. Label new queries in `queries/queries.yaml`; for `item_set` use
    `corpus/index.json` to resolve `channel/conv#i → ts` and record the
    refs in `item_refs`. For `current_decision`, put the CURRENT
@@ -396,6 +410,59 @@ planner/execution failure when `error` is set.
    `content_check` reject the stale fields.
 3. `go test ./test/eval/...` — the label/corpus consistency tests
    catch stale ids, unreachable terms, and category-coverage gaps.
+
+### Adding a storyline without re-baselining
+
+Legacy queries and storylines are append-only, and a new storyline must
+leave every legacy label, timestamp, embedding, chunk and grade as it
+is, so historical rollups stay comparable. `#zine` is the worked
+example.
+
+- **File name sorts last.** The generator sorts source files by name
+  and stamps ts microseconds from one global sequence across files, so
+  the new file must sort after every existing one. Legacy records then
+  keep their ts and the `corpus.jsonl` / `index.json` diffs are
+  additions only.
+- **Manifest channel appended.** Add the channel at the end of
+  `channels:` so the planner roster stays legacy-first; add no users.
+- **Authors no legacy plan filters on.** Post only as users that no
+  legacy query or recorded legacy plan filters by author, so no
+  author-filtered item leg changes (`#zine` uses grace and frank).
+- **New concept names sort last.** The fake embedder assigns axes in
+  concept-name order, so new names must sort after every existing name
+  (e.g. a `zine-*` prefix); the existing axes then stay bit-identical.
+- **Keyword isolation.** A new concept keyword must not be a token of
+  any legacy message or of any recorded legacy plan's query text. The
+  new messages must not contain a legacy concept keyword, a legacy
+  `must_contain` / `should_contain` term, or a token of a recorded
+  legacy plan's query text. "Recorded legacy plans" are the
+  `raw_invocation` strings in the tracked
+  `results/b.h7s-groom-run{1,2,3}.json` reports.
+- **Chunk isolation.** Chunks are built per (source, scope), so a new
+  channel cannot change legacy chunks. Within the new channel, co-delivery
+  is controlled by the chunker's rules: a gap over 30 minutes splits; a
+  run of 4 or more messages by one author followed by an author change
+  splits; a 10–30 minute gap plus an author change (after a same-author
+  run shorter than 4) also splits; a chunk needs at least 2 items.
+  Thread walls do not split chunks in this pipeline (the Slack mapping
+  carries no `thread_ts`).
+- **Enforcing tests.** `TestStorylineIsolation*` checks the naming,
+  placement and vocabulary rules; `TestLegacyStorylinesRegenerateToCorpusMinusZine`
+  checks that the legacy sources alone regenerate the committed corpus
+  minus the new channel; `TestLegacyNonPerturbation` replays the recorded
+  legacy plans with and without the new channel and requires identical
+  grades and scores (see "Tests"). These tests are written for `#zine`;
+  a further storyline updates them so `#zine` counts as legacy and the
+  new channel is the one checked.
+- **If a legacy grade moves, change the new text.** Reword or shorten the
+  new storyline until it doesn't. Never relabel, reword or recategorize a
+  legacy query, and never loosen these tests. Vocabulary rules cannot
+  remove two effects — FTS5 BM25 corpus-wide statistics, and new vectors
+  filling the tail of a semantic leg that no author filter restricts
+  (unfiltered plans, and every chunk leg, which ignores `--author`) — so
+  the new storyline can change a legacy `returned_item_ids` without
+  changing its grade; only `TestLegacyNonPerturbation` detects a grade
+  change.
 
 ## Score-probe tool (real-embedder validation)
 
@@ -462,6 +529,32 @@ Grader and report coverage:
 - `report_rollup_test.go` — `category_rollup` in the report JSON, the
   per-category print lines, and decoding the legacy
   `results/b.h7s-groom-run1.json` report into the extended report.
+
+Storyline and `current-decision` coverage (the `TestIsolation*` tests
+in `isolation_test.go` are separate: they cover the `recall` wrapper's
+state-dir isolation, not storylines):
+
+- `storyline_isolation_test.go` — `TestStorylineIsolation*`: static
+  checks that `#zine` concept names sort after the legacy ones, every
+  legacy message and recorded legacy plan text embeds bit-identically
+  with and without the new concepts, the vocabulary rules hold, and the
+  channel placement rules hold. Runs under `-short`.
+- `legacy_nonperturbation_test.go` — `TestLegacyNonPerturbation`:
+  replays the 60 recorded plans from `results/b.h7s-groom-run{1,2,3}.json`
+  through the stub batch invoker against the corpus with and without
+  `#zine` and requires identical grade and score per row;
+  `returned_item_ids` differences are logged, not asserted. Skipped
+  under `-short`.
+- `gen/gen_test.go` — `TestLegacyStorylinesRegenerateToCorpusMinusZine`:
+  generating from the legacy storyline files alone reproduces the
+  committed corpus and index with the `#zine` records removed.
+- `labels_test.go` — `TestLabelsCurrentDecisionShape`: every
+  `current-decision` label is a `#zine` message, STALE precedes CURRENT
+  per query, and exactly one query (the control) has no STALE labels.
+- `current_decision_e2e_test.go` — `TestEndToEndCurrentDecision*`:
+  fixed invocations on the real corpus produce A, B (including the
+  same-chunk tie), C and F for `current-decision` queries. Skipped under
+  `-short`.
 
 ### Live smoke (`make eval-live`)
 
