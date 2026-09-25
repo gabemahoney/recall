@@ -147,7 +147,10 @@ diff-scoped checks cannot see repo-wide drift, since a file left unformatted
 outside the current diff is invisible to a check that only looks at that diff.
 
 Enforcement — two independent mechanisms, both reading the same `gofmt -l .`
-signal over the whole tree:
+signal (combined stdout+stderr and exit status) over the whole tree. A Go
+file that does not parse fails both: gofmt reports it as a parse error on
+stderr with a non-zero exit, not as a listed file, so a stdout-only check
+would pass it.
 
 - A repo-wide gofmt test runs on every untagged `go test ./...`, so the
   standard verification command (`go build ./... && go vet ./... && go test
@@ -157,8 +160,10 @@ signal over the whole tree:
   cache, so drift in a file the testkit package doesn't compile does not
   invalidate a cached result. Fresh checkouts, CI, and `-count=1` runs catch
   the drift; `make fmt-check` below is the always-fresh authoritative gate.
-- The standalone `make fmt-check` target runs `gofmt -l .` repo-wide, fails
-  non-zero, and names the offending files. It is read-only (never `gofmt -w`):
+- The standalone `make fmt-check` target runs `gofmt -l .` repo-wide and
+  fails non-zero if gofmt lists any file (naming the offending files) or
+  itself fails — a file that does not parse, or gofmt missing from PATH
+  (printing gofmt's errors). It is read-only (never `gofmt -w`):
   the fix is a deliberate `gofmt -w .`, not a silent in-place rewrite mid-
   verification.
 

@@ -130,8 +130,9 @@ help:
 	@echo "                           Untagged \`go test ./...\` never dials"
 	@echo "                           Claude — this target is the only gate."
 	@echo "  fmt-check                Fail if ANY committed Go file is not"
-	@echo "                           gofmt-clean, repo-wide. Names the"
-	@echo "                           offending files. Read-only (never writes)."
+	@echo "                           gofmt-clean or does not parse, repo-wide."
+	@echo "                           Names the offending files and shows"
+	@echo "                           gofmt's errors. Read-only (never writes)."
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -246,6 +247,14 @@ eval-live-run:
 # the tree is clean. This target turns a non-empty listing into a loud,
 # non-zero failure that NAMES the offending files.
 #
+# Unparseable files fail too (Bug b.qx5). gofmt cannot format-check a file
+# that does not parse: it writes the parse error to STDERR, exits 2, and
+# lists nothing on stdout for that file, so a stdout-only check passed it.
+# This target merges gofmt's stderr into the captured output (`2>&1`) and
+# fails on EITHER a non-zero gofmt exit OR any output at all, echoing
+# gofmt's text so the error is never swallowed. A missing gofmt binary
+# (shell exit 127) fails the same way instead of passing vacuously.
+#
 # Why this exists: `go vet` does not check formatting, so the repo's standard
 # verification path (`go build ./... && go vet ./... && go test ./...`) cannot
 # catch unformatted committed code on its own. Prior format drift accumulated
@@ -260,16 +269,23 @@ eval-live-run:
 #
 # Complementary to the Go test enforcing the same invariant (added by the
 # Test Writer role) so that untagged `go test ./...` also catches drift:
-# both read the same `gofmt -l` signal over the same tree, so they agree by
-# construction and never conflict. The test makes drift fail the standard
-# suite; this target gives a fast, standalone, dependency-free check (no Go
-# test build required) for local use and CI wiring.
+# both read the same `gofmt -l` signal (combined stdout+stderr, non-zero
+# exit fails) over the same tree, so they agree by construction and never
+# conflict. The test makes drift fail the standard suite; this target gives
+# a fast, standalone, dependency-free check (no Go test build required) for
+# local use and CI wiring.
 fmt-check:
 	@echo "fmt-check: checking repo-wide gofmt cleanliness (gofmt -l .)..."
-	@unformatted="$$(gofmt -l .)"; \
-	if [ -n "$$unformatted" ]; then \
+	@output="$$(gofmt -l . 2>&1)"; status=$$?; \
+	if [ $$status -ne 0 ]; then \
+		echo "fmt-check: \`gofmt -l .\` failed (exit $$status): a Go file does not parse, or gofmt could not run. gofmt output:" >&2; \
+		echo "$$output" | sed 's/^/  /' >&2; \
+		echo "fmt-check: fix the errors above, then re-run." >&2; \
+		exit 1; \
+	fi; \
+	if [ -n "$$output" ]; then \
 		echo "fmt-check: the following Go files are not gofmt-clean:" >&2; \
-		echo "$$unformatted" | sed 's/^/  /' >&2; \
+		echo "$$output" | sed 's/^/  /' >&2; \
 		echo "fmt-check: run \`gofmt -w .\` to fix, then re-run." >&2; \
 		exit 1; \
 	fi

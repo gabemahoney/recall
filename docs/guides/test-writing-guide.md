@@ -81,7 +81,7 @@ llama-server sidecars carry the `release` build tag and run only through
 
 ```
 go test ./...          # unit + untagged acceptance; no sidecars needed
-make fmt-check          # fail if any Go file is not gofmt-clean, repo-wide
+make fmt-check          # fail if any Go file is not gofmt-clean or does not parse, repo-wide
 make release-validate  # release-tagged suite; requires real TEI + llama-server
 ```
 
