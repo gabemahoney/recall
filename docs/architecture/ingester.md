@@ -87,9 +87,13 @@ For each `pending_chunk` row the ChunkWorker:
 4. Confident spans of two or more items become **chunk rows**
    (`store.WriteChunk`), which record `chunk_text`, `ts_start`, `ts_end`,
    constituent item IDs, and a chunk embedding (produced by the same
-   embedder sidecar the embed worker uses). Unresolved boundaries are
-   forwarded to the optional tier-2 LLM `Resolver` (E8); without one,
-   items on either side of an unresolved boundary remain singletons.
+   embedder sidecar the embed worker uses). Tier-1 splits at each
+   unresolved boundary, so each side becomes its own chunk when it holds
+   two or more items; only a one-item side stays a singleton. Before any
+   chunk is written, unresolved boundaries are forwarded to the optional
+   tier-2 LLM `Resolver` (E8): a no-split verdict merges the two spans, a
+   split verdict keeps them apart, and an error sends the row to retry.
+   Without a Resolver, the split stands.
 5. Marks the `pending_chunk` row complete (or retries on transient failure).
 
 The worker is structurally isomorphic to the embed worker: same

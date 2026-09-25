@@ -20,7 +20,8 @@ package worker
 // Boundary heuristics partition the uncovered suffix of that batch
 // into confident spans + unresolved boundaries; confident spans of
 // two or more items become chunks, unresolved boundaries are resolved
-// by the tier-2 Resolver when one is wired (nil Resolver: E7 drop).
+// by the tier-2 Resolver when one is wired (nil Resolver: E7
+// behaviour, each unresolved boundary stands as a split).
 //
 // # Why re-derive the batch each drain
 //
@@ -41,8 +42,10 @@ package worker
 // left on either side of the boundary; a split keeps them apart.
 // The Resolver interface lives in boundary.go; a nil Resolver on
 // ChunkOptions preserves the exact E7 behaviour (unresolved
-// boundaries drop; items on either side stay singletons per SR-1.3)
-// so the pure-tier-1 wiring is untouched.
+// boundaries are not escalated and stand as splits; each side still
+// becomes a chunk when its span holds two or more items, and only a
+// one-item side stays a singleton per SR-1.3) so the pure-tier-1
+// wiring is untouched.
 //
 // The old fire-and-forget UnresolvedHandler seam (E7) has been
 // superseded — a decision-returning Resolver replaces it. See the
@@ -139,9 +142,10 @@ type UnresolvedBoundary struct {
 // BoundaryDecision is the per-pair verdict the tier-1 heuristics
 // return. The chunker walks the batch and accumulates a running
 // confident-continuation span; a ConfidentBoundary closes the span
-// and opens a new one; an Unresolved decision closes the span AND
-// invokes the tier-2 handler (no chunk row for the boundary; items
-// stay singletons unless a subsequent decision groups them).
+// and opens a new one; an Unresolved decision does the same AND
+// records the pair for the tier-2 Resolver (when one is wired). The
+// spans on either side are still chunked on their own when they hold
+// two or more items; only a tier-2 no-split verdict merges them.
 type BoundaryDecision int
 
 const (
@@ -152,11 +156,13 @@ const (
 	// in different spans".
 	ConfidentBoundary
 	// Unresolved says "the heuristics could not decide" — the span
-	// closes, no chunk row crosses the pair, and the tier-2 handler
-	// is invoked with the boundary. The borderline rule in
-	// decideBoundary (sub-confident gap + author change + short
-	// preceding run) is the only path that returns this today; E8's
-	// tier-2 LLM decides whether the pair is actually a boundary.
+	// closes, so at tier 1 no chunk row crosses the pair, and the
+	// pair is escalated to the tier-2 Resolver when one is wired.
+	// The borderline rule in decideBoundary (sub-confident gap +
+	// author change + short preceding run) is the only path that
+	// returns this today; E8's tier-2 LLM decides whether the pair
+	// is actually a boundary, and a no-split verdict merges the two
+	// spans so the resulting chunk row does cross the pair.
 	Unresolved
 )
 
@@ -198,11 +204,13 @@ const (
 // signal 1 abstained because the pause did not cross the topic-shift
 // threshold, signal 2 abstained because the preceding stretch was
 // dialogue-shaped, signal 3 abstained because there is no Slack
-// marker. The chunker declines to chunk across an Unresolved
-// boundary (items on either side stay singletons) and escalates the
-// pair to a tier-2 Resolver if one is wired. When no Resolver is
-// wired (nil Resolver, exact E7 semantics) the boundary drops
-// silently and the items on either side remain singletons.
+// marker. Tier-1 splits at an Unresolved boundary: the current span
+// closes and a new one opens at right, and each side still becomes
+// its own chunk when its span holds two or more items (only a
+// one-item side stays a singleton). The pair is then escalated to a
+// tier-2 Resolver if one is wired; a no-split verdict merges the two
+// spans. When no Resolver is wired (nil Resolver, exact E7
+// semantics) the split stands silently.
 //
 // runLen is the length of the same-author run ENDING at left
 // (inclusive). The caller tracks it so signal 2 (and the borderline
@@ -273,9 +281,9 @@ type span struct {
 
 // partitionSpans walks the batch left-to-right and returns
 // (confident spans, unresolved boundaries, boundaryAfterSpanIdx).
-// A confident span with fewer than two items is dropped by the
-// caller — the chunker never writes a chunk row for a singleton
-// (SR-3.1 acceptance criterion).
+// A span still holding fewer than two items after any tier-2 merge
+// is dropped by the caller — the chunker never writes a chunk row
+// for a singleton (SR-3.1 acceptance criterion).
 //
 // boundaryAfterSpanIdx parallels the unresolved slice: entry k is
 // the index i such that unresolved[k] sits between spans[i] and
@@ -336,9 +344,10 @@ type ChunkOptions struct {
 	Embedder core.Embedder
 
 	// Resolver is the tier-2 escalation seam (E8). Nil preserves the
-	// exact E7 behaviour: unresolved boundaries drop, items on
-	// either side remain singletons. Non-nil: after tier-1
-	// partitions the batch, ONE Resolver call routes every
+	// exact E7 behaviour: unresolved boundaries are not escalated and
+	// stand as splits — the spans on either side stay apart, and each
+	// still becomes a chunk when it holds two or more items. Non-nil:
+	// after tier-1 partitions the batch, ONE Resolver call routes every
 	// unresolved boundary through tier-2 and the returned verdicts
 	// merge or keep-apart the adjacent spans before chunk rows are
 	// written.
@@ -382,8 +391,9 @@ type ChunkWorker struct {
 
 // NewChunkWorker constructs a chunker Worker. Store and Embedder are
 // required; Resolver is optional — a nil Resolver keeps the exact E7
-// drop-the-boundary semantics so operators can run the chunker
-// against a stack without an LLM sidecar in front of it.
+// semantics (unresolved boundaries are not escalated and stand as
+// splits) so operators can run the chunker against a stack without
+// an LLM sidecar in front of it.
 func NewChunkWorker(opts ChunkOptions) (*ChunkWorker, error) {
 	if opts.Store == nil {
 		return nil, errors.New("worker.NewChunkWorker: Store is required")
@@ -654,8 +664,9 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) erro
 	// Tier-2 escalation (E8). With a Resolver wired, batch every
 	// unresolved boundary of this job into ONE Resolver call and
 	// fold "no-split" verdicts by merging the adjacent spans. With
-	// no Resolver (E7 semantics), unresolved boundaries drop
-	// silently and the items on either side remain singletons.
+	// no Resolver (E7 semantics), unresolved boundaries stand as
+	// splits silently: the spans on either side stay apart, and each
+	// still becomes a chunk below when it holds two or more items.
 	//
 	// Errors from the Resolver propagate untouched so processOne
 	// routes the row to RetryPending — queue-level retry is
