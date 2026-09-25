@@ -8,6 +8,10 @@
 # and voices. The generator (cmd/gencorpus) resolves the storyline
 # YAMLs in corpus/src/ against it; the harness resolves planner output
 # (channel/user names) back to IDs through it.
+#
+# #zine (b.55k) is appended LAST in channels: so the planner roster
+# stays legacy-first. Only grace and frank post there (decisions-and-
+# reversals storyline, src/zine.yaml).
 
 workspace: hobbyhouse
 permalink_host: https://hobbyhouse.slack.com
@@ -54,6 +58,11 @@ channels:
     kind: im
     about: DM between Alice and Bob. NEVER ingested (slack mapper refuses im/mpim);
       exists to prove DM content stays out of every query result.
+  - key: zine
+    id: C07ZINE
+    name: zine
+    kind: channel
+    about: "Grace's zine: standing rules and reversals for Frank (site pushes, print runs, deadlines, covers, house style)"
 
 users:
   - key: alice

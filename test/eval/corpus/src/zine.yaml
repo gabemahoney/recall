@@ -1,0 +1,260 @@
+# #zine — decisions-and-reversals storyline (b.55k, Epic t1.55k.ck).
+#
+# Grace (editor) sets standing rules for Frank (layout / zine site) and
+# later reverses some of them. Only grace and frank post here. This
+# file backs the current-decision query category: each query labels a
+# CURRENT set (the decision now in force: the final statement plus any
+# later restatement) and a STALE set (superseded versions stated as if
+# in force). Questions, acks and chatter are NEUTRAL (unlabeled). A
+# message that mentions the old rule while reversing it is CURRENT.
+# Within every row, every STALE message precedes every CURRENT one.
+#
+# Refs below are index.json keys: zine/<conversation id>#<message index>.
+#
+# Decision matrix (row -> refs -> label; shape):
+#
+#   D1 site pushes: "ask before every push" -> "push whenever".
+#      Explicit reversal, 22 days after the original; high wording overlap.
+#        STALE    zine/site-rule#0       2026-08-05  ask me before every push
+#        STALE    zine/site-reminder#0   2026-08-14  reminder: ask before every push
+#        CURRENT  zine/site-whenever#0   2026-08-27  don't need to ask; push whenever
+#
+#   D2 print run: unset -> 25 copies.
+#      Implicit reversal (does not reference the earlier message), 20 days
+#      later; partial wording overlap ("print run").
+#        STALE    zine/copies-open#1     2026-08-06  no set print run; decide per issue
+#        CURRENT  zine/copies-set#0      2026-08-26  25 copies per print run
+#
+#   D3 zine notes: "remember X" -> "remove that" minutes later.
+#      Explicit reversal, 250 s (~4 minutes) apart, SAME chunk; the
+#      removal repeats the fact's distinctive terms ("hollis", "student
+#      discount").
+#        STALE    zine/notes-fact#0      2026-08-19  remember: hollis student discount
+#        CURRENT  zine/notes-fact#2      2026-08-19  remove that, hollis dropped it
+#
+#   D4 issue 3 submission deadline, revised twice (aug 21 -> aug 28 -> aug 31).
+#      v1 -> v2 explicit ("moving the ... deadline to"), v2 -> v3 implicit
+#      (new date stated without reference); about a week apart; high overlap.
+#        STALE    zine/deadline-v1#0     2026-08-10  deadline is aug 21
+#        STALE    zine/deadline-v2#0     2026-08-18  moving the deadline to aug 28
+#        CURRENT  zine/deadline-v3#0     2026-08-25  deadline: monday aug 31
+#
+#   D5 issue 4 cover: indirect reversal, topic-implicit.
+#      Picked Tue 2026-09-01; reversed Thu 2026-09-03 by a top-level message
+#      that carries no cover/photo words and no zine-cover concept keyword.
+#      No later message restates the decision.
+#        STALE    zine/cover-pick#0      2026-09-01  use the lighthouse polaroid
+#        CURRENT  zine/cover-nevermind#0 2026-09-03  never mind what i said tuesday
+#
+#   E1 evergreen control: house style, every piece gets a byline. Never
+#      contradicted; re-affirmed later with the same content. No STALE.
+#        CURRENT  zine/house-style#0     2026-08-04  every piece gets a byline
+#        CURRENT  zine/style-reaffirm#1  2026-09-04  house style holds: byline
+#
+# Chunk layout. Thread walls do not split chunks in this pipeline (the
+# Slack mapper carries no thread_ts); a > 30 min gap does. Consecutive
+# conversations are >= 4 hours apart (every one is on its own day except
+# style-reaffirm and wrap, both 2026-09-04, ~4.5 hours apart), and each
+# paces its messages < 10 min apart with no 4-message same-author run,
+# so each conversation is exactly one chunk (18 conversations -> 18
+# chunks). Hence D3's two messages share a chunk, and the
+# STALE and CURRENT messages of D1, D2, D4 and D5 are in separate chunks.
+# deadline-v1 carries the Slack reply thread (realism only).
+#
+# Vocabulary isolation (keeps every legacy grade comparable): no token
+# here is a keyword of a pre-existing concept, no legacy content_check
+# term appears as a substring, and no token of a recorded legacy plan
+# text (test/eval/results/b.h7s-groom-run{1,2,3}.json) appears. The
+# zine-* concepts in concepts.json use only tokens that occur in no
+# legacy message and no legacy plan text. All #zine messages predate
+# 2026-09-05, so the recorded `--after 2026-09-05` legacy plan (an
+# unfiltered-author hybrid query) cannot pull #zine into its window.
+channel: zine
+conversations:
+  - id: house-style
+    start: 2026-08-04T15:10:00Z
+    messages:
+      - user: grace
+        text: "welcome to the zine channel frank. house style from day one: every piece gets a byline, first name only"
+      - user: frank
+        text: "noted, putting that at the very top of the style sheet i keep for us"
+      - user: grace
+        text: "thanks. issue 3 is the first one you're laying out, so ask me anything"
+      - user: frank
+        text: "will do. sending a sample spread tomorrow so you can see the margins"
+
+  - id: site-rule
+    start: 2026-08-05T17:00:00Z
+    messages:
+      - user: grace
+        text: "one rule for the zine site: ask me before every push. even tiny typo fixes"
+      - user: frank
+        text: "understood, i'll ping you first each time and wait for a thumbs up"
+      - user: grace
+        text: "thanks, that site is the first thing people see"
+
+  - id: copies-open
+    start: 2026-08-06T19:30:00Z
+    messages:
+      - user: frank
+        text: "how many copies should i get made for issue 3?"
+      - user: grace
+        text: "no set print run yet. we'll pick a number each issue depending on page count"
+      - user: frank
+        text: "ok, makes sense, page count keeps changing on us"
+
+  - id: deadline-v1
+    start: 2026-08-10T16:00:00Z
+    messages:
+      - user: grace
+        text: "issue 3 submissions deadline is aug 21. frank can you post that to the contributors list?"
+      - user: frank
+        reply_to: 0
+        text: "posted to the contributors list and pinned it up top"
+      - user: grace
+        reply_to: 0
+        text: "perfect. poems, comics, short essays, all welcome"
+      - user: frank
+        reply_to: 0
+        text: "i'll set up a folder for the submissions"
+
+  - id: paper-stock
+    start: 2026-08-12T20:15:00Z
+    messages:
+      - user: frank
+        text: "the copyshop has a cream paper that looks great with risograph ink"
+      - user: grace
+        text: "love cream. how much more than the white?"
+      - user: frank
+        text: "about two cents a sheet, so a few dollars per batch"
+      - user: grace
+        text: "worth it, go with cream for this one"
+
+  - id: site-reminder
+    start: 2026-08-14T18:00:00Z
+    messages:
+      - user: grace
+        text: "reminder frank, ask me before every push to the site. the header font changed without a heads up yesterday"
+      - user: frank
+        text: "my bad, i thought a font swap was too small to count. won't happen again"
+      - user: grace
+        text: "all good, the new font actually looks nice"
+
+  - id: deadline-v2
+    start: 2026-08-18T15:30:00Z
+    messages:
+      - user: grace
+        text: "moving the issue 3 deadline to aug 28. a few contributors asked for another week"
+      - user: frank
+        text: "updated the contributors list"
+      - user: grace
+        text: "thank you! more time usually means better pieces"
+
+  - id: notes-fact
+    start: 2026-08-19T21:00:00Z
+    messages:
+      - user: grace
+        text: "remember this for the zine notes: the hollis copyshop gives us a student discount on riso jobs"
+      - user: frank
+        gap: 70
+        text: "added to the notes"
+      - user: grace
+        gap: 180
+        text: "actually remove that, hollis dropped the student discount this summer"
+      - user: frank
+        gap: 60
+        text: "removed from the notes"
+
+  - id: layout-draft
+    start: 2026-08-21T19:00:00Z
+    messages:
+      - user: frank
+        text: "first full layout of issue 3 is up in the drive, twenty four pages"
+      - user: grace
+        text: "the centerfold comic looks amazing, the linework is so crisp"
+      - user: frank
+        text: "credit to mira, she drew it in two days"
+      - user: grace
+        text: "tell her the whole masthead crew is impressed"
+
+  - id: deadline-v3
+    start: 2026-08-25T16:45:00Z
+    messages:
+      - user: grace
+        text: "issue 3 deadline: monday aug 31, no extensions after that"
+      - user: frank
+        text: "got it, contributors list is updated"
+
+  - id: copies-set
+    start: 2026-08-26T17:20:00Z
+    messages:
+      - user: grace
+        text: "going with 25 copies per print run, bundled in fives"
+      - user: frank
+        text: "sounds good, i'll tell the copyshop"
+
+  - id: site-whenever
+    start: 2026-08-27T18:10:00Z
+    messages:
+      - user: grace
+        text: "frank you don't need to ask before a push anymore. push to the site whenever, that's a standing okay"
+      - user: frank
+        text: "appreciated, that speeds things up a lot"
+      - user: grace
+        text: "you've earned it"
+
+  - id: mailing
+    start: 2026-08-31T20:00:00Z
+    messages:
+      - user: frank
+        text: "envelopes for the mailing list got here, sixty of them"
+      - user: grace
+        text: "nice, i'll handwrite the labels this week with the good pens"
+      - user: frank
+        text: "i can help fold the inserts on sunday"
+
+  - id: cover-pick
+    start: 2026-09-01T17:30:00Z
+    messages:
+      - user: grace
+        text: "for the issue 4 cover let's use your lighthouse polaroid from the pier walk"
+      - user: frank
+        text: "great, i'll scan it at high res tonight and send you a crop"
+
+  - id: proofs
+    start: 2026-09-02T16:00:00Z
+    messages:
+      - user: frank
+        text: "proofs for issue 3 came back from the copyshop"
+      - user: grace
+        text: "how do they look? any surprises with the ink?"
+      - user: frank
+        text: "colors are a bit dark on page 12 but otherwise clean"
+      - user: grace
+        text: "we can live with page 12"
+
+  - id: cover-nevermind
+    start: 2026-09-03T19:05:00Z
+    messages:
+      - user: grace
+        text: "never mind what i said tuesday, your call frank"
+      - user: frank
+        text: "got it, leave it with me for a day or two"
+
+  - id: style-reaffirm
+    start: 2026-09-04T15:30:00Z
+    messages:
+      - user: frank
+        text: "a contributor wants to go by initials only, is that ok?"
+      - user: grace
+        text: "no, house style holds: every piece gets a byline with a first name"
+      - user: frank
+        text: "i'll let them know, they'll understand"
+
+  - id: wrap
+    start: 2026-09-04T20:00:00Z
+    messages:
+      - user: grace
+        text: "issue 3 is out in the world. thank you frank, genuinely"
+      - user: frank
+        text: "it was fun. already thinking about issue 4 spreads and paper"

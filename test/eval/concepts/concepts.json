@@ -1,4 +1,11 @@
 {
+  "zine-byline": ["byline"],
+  "zine-copies": ["copies", "copyshop", "riso", "risograph"],
+  "zine-cover": ["lighthouse", "polaroid", "pier"],
+  "zine-deadline": ["deadline", "submissions", "contributors", "contributor"],
+  "zine-layout": ["layout", "spread", "spreads", "masthead", "centerfold", "proofs"],
+  "zine-notes": ["hollis", "student"],
+  "zine-site": ["site"],
   "pork": ["pork", "chop", "chops", "brine", "brined"],
   "grilling": ["grill", "grilling", "kamado", "smoker", "brisket", "bbq", "smoke", "smoked", "smoking", "meat", "sear"],
   "baking": ["sourdough", "dough", "starter", "flour", "loaf", "ferment", "bake"],
