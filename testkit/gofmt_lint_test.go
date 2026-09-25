@@ -43,8 +43,16 @@ package testkit
 // This test doubles as the regression test for b.vor: it fails (naming the
 // file) when any committed Go file is not gofmt-clean, and passes on a
 // clean tree.
+//
+// TestFmtCheckMakeTarget (Bug b.qx5) exercises the Makefile `fmt-check`
+// gate itself, running `make -f <repo>/Makefile fmt-check` against
+// throwaway trees in t.TempDir(). The deliberately broken Go sources are
+// string literals written outside the repo at runtime — never committed,
+// so they cannot trip the repo-wide checks above.
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -87,6 +95,87 @@ func TestGofmtCleanRepoWide(t *testing.T) {
 	t.Fatalf("repo-wide gofmt drift: %d Go file(s) are not gofmt-clean:\n  %s\n"+
 		"Fix: run `gofmt -w .` from the repo root, then re-run.",
 		len(rel), strings.Join(rel, "\n  "))
+}
+
+// TestFmtCheckMakeTarget is the regression test for b.qx5: `make fmt-check`
+// read only gofmt's stdout, so a file that does not parse (gofmt writes the
+// parse error to stderr and exits 2) or a missing gofmt binary (shell exit
+// 127) passed the gate with exit 0. The gate must fail on any gofmt stderr
+// output or non-zero exit, so a stub gofmt that writes only to stderr and
+// exits 0 must fail too. Each case runs the real Makefile recipe in its own
+// temp dir holding a single Go file.
+func TestFmtCheckMakeTarget(t *testing.T) {
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skipf("b.qx5: make not on PATH, cannot exercise the fmt-check target: %v", err)
+	}
+	makefile := filepath.Join(moduleRoot(t), "Makefile")
+	// os.Stat is recorded by the go test cache, so editing the Makefile
+	// invalidates a cached result of this test.
+	if _, err := os.Stat(makefile); err != nil {
+		t.Fatalf("stat Makefile: %v", err)
+	}
+
+	// The recipe resolves `gofmt` on PATH: put the toolchain's gofmt first.
+	withGofmt := filepath.Dir(gofmtPath(t)) + string(os.PathListSeparator) + os.Getenv("PATH")
+	// A PATH holding only `sed` (the recipe's one other external command),
+	// so `gofmt` is not found and the shell exits 127.
+	sed, err := exec.LookPath("sed")
+	if err != nil {
+		t.Fatalf("locating sed (used by the fmt-check recipe): %v", err)
+	}
+	noGofmt := t.TempDir()
+	if err := os.Symlink(sed, filepath.Join(noGofmt, "sed")); err != nil {
+		t.Fatalf("symlink sed: %v", err)
+	}
+	// A stub `gofmt` that writes only to stderr and exits 0: the gate must
+	// still fail, which holds only while the recipe captures stderr (`2>&1`).
+	stderrGofmt := t.TempDir()
+	if err := os.Symlink(sed, filepath.Join(stderrGofmt, "sed")); err != nil {
+		t.Fatalf("symlink sed: %v", err)
+	}
+	stub := "#!/bin/sh\necho \"stub: warning\" >&2\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(stderrGofmt, "gofmt"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("writing stub gofmt: %v", err)
+	}
+
+	const clean = "package p\n\nfunc f() {}\n"
+	cases := []struct {
+		name     string
+		src      string
+		path     string
+		wantFail bool
+		wantOut  string // stable substring the output must contain
+	}{
+		{"unparseable file fails and surfaces the parse error", "package p\n\nfunc broken( {\n", withGofmt, true, "x.go:3:"},
+		{"parseable but unformatted file fails naming it", "package p\nfunc  f( ) {}\n", withGofmt, true, "x.go"},
+		{"missing gofmt fails instead of passing vacuously", clean, noGofmt, true, "not found"},
+		{"gofmt stderr output fails even on exit 0", clean, stderrGofmt, true, "stub: warning"},
+		{"gofmt-clean tree passes", clean, withGofmt, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte(tc.src), 0o644); err != nil {
+				t.Fatalf("writing x.go: %v", err)
+			}
+			cmd := exec.Command(makeBin, "-C", dir, "-f", makefile, "fmt-check")
+			// Clear MAKEFLAGS so an enclosing make (e.g. `make -i`) cannot
+			// change how the sub-make treats recipe failures.
+			cmd.Env = append(os.Environ(), "PATH="+tc.path, "MAKEFLAGS=")
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if err != nil && !errors.As(err, &exitErr) {
+				t.Fatalf("running make: %v", err)
+			}
+			if failed := err != nil; failed != tc.wantFail {
+				t.Fatalf("make fmt-check failed=%v, want %v (%v); output:\n%s", failed, tc.wantFail, err, out)
+			}
+			if !strings.Contains(string(out), tc.wantOut) {
+				t.Errorf("make fmt-check output lacks %q; output:\n%s", tc.wantOut, out)
+			}
+		})
+	}
 }
 
 // gofmtPath returns the path to the gofmt binary. It prefers
