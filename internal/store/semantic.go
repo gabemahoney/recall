@@ -61,10 +61,11 @@ import (
 //     REQUIRED (an empty set short-circuits to []). Callers who want
 //     "no filter" must pass every item's ID, which is the same shape
 //     the browse/lexical filter-first convention produces.
-//   - K is the cap on returned hits. Must be > 0. Passed straight into
-//     the vec0 `k = ?` predicate: because the KNN is constrained to
-//     row_key IN (CandidateIDs), the returned rows are the exact top-K
-//     of the filtered population.
+//   - K is the cap on returned hits. Must be > 0, with no upper bound.
+//     Passed straight to KNNSearch, which binds it to the vec0 `k = ?`
+//     predicate and pages a K past vec0's per-statement limit: because
+//     the KNN is constrained to row_key IN (CandidateIDs), the returned
+//     rows are the exact top-K of the filtered population.
 type SemanticQuery struct {
 	Vector       []float32
 	Source       string

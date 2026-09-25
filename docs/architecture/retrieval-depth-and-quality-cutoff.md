@@ -116,6 +116,19 @@ table-qualified, so a column rename errors rather than silently binding to
 `json_each`'s own `id` column. **[source]** store/embeddings.go KNNSearch
 (b.xtx).
 
+vec0 in sqlite-vec v0.1.6 rejects a `k` above 4096 in one KNN statement
+(`SQLITE_VEC_VEC0_K_MAX`). `retrievalLimit` has no upper bound, so KNNSearch
+never binds more than 4096 to `k = ?`. It first cuts k to the candidate-set
+size, since a set cannot yield more hits than it has candidates. A k still
+above 4096 runs as a sequence of statements of at most 4096 rows each. Each
+later statement drops the candidates already returned from the IN-set.
+Together they return the exact top-k in distance order, with no repeats, for
+any `--max-total`. A KNN with no candidate set cannot be paged, so a k above
+4096 there is an error rather than a truncated top-k. Both query legs, item
+and chunk, always pass a candidate set. The store constant `vec0MaxK` must
+track the pinned sqlite-vec version. **[source]** store/embeddings.go
+KNNSearch (b.e4t).
+
 The direct chunk legs (chunk FTS and chunk KNN) are filter-first too. Their
 SQL pushes down chunk-level source, scope and time-span overlap. When
 `--author` or a `--filter` pair is active, both legs also push down SR-5.2
@@ -390,7 +403,9 @@ Decision-relevant consequences:
    sort/materialization of a longer result list. (Lexical depth costs a
    larger FTS `LIMIT`; hybrid additionally fuses longer legs — all trivial at
    personal-corpus scale.) The "cost bound" rationale for depth = maxTotal+1
-   protects very little on the semantic leg today.
+   protects very little on the semantic leg today. This holds up to a depth of
+   4096. Past that, KNNSearch pages (§1), and each further 4096 rows of depth
+   costs one more scan over the candidates not yet returned.
 3. **One boundary caveat [source/measured]:** vec0 truncates at `k` *within*
    tie classes arbitrarily; the core re-sorts deterministically
    (similarity DESC, item-ID DESC, store/semantic.go:211) but only over the
