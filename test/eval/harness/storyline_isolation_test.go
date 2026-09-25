@@ -67,14 +67,6 @@ var storylineLegacyConcepts = []string{
 	"pork", "recall-word", "scifi", "typescript", "vinyl",
 }
 
-// storylinePlanReports are the tracked reports whose recorded plans
-// define "legacy plan text" (Epic t1.55k.ck, hatching correction 4).
-var storylinePlanReports = []string{
-	"b.h7s-groom-run1.json",
-	"b.h7s-groom-run2.json",
-	"b.h7s-groom-run3.json",
-}
-
 // Placement rules from the Epic's storyline design.
 var (
 	storylineAuthors     = []string{"grace", "frank"}
@@ -260,7 +252,7 @@ func loadStorylineFixture(t *testing.T) *storylineFixture {
 	}
 
 	seenPlan := map[string]bool{}
-	for _, name := range storylinePlanReports {
+	for _, name := range legacyPlanReports {
 		rep := decodeGoldenReport(t, goldenResultsDir+"/"+name)
 		for _, row := range rep.Results {
 			f.PlanRows++

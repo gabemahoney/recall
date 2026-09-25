@@ -9,10 +9,13 @@ package harness
 // invoker (no live Claude) and Runner.RunAll against two states built
 // with BuildState:
 //
-//   - full:   the committed corpus, #zine included
+//   - full:   the committed corpus, #zine included, with the committed
+//     concepts.json
 //   - legacy: the committed corpus minus the #zine records (matched by
-//     the manifest's zine channel ID), order preserved — the
-//     pre-b.55k corpus
+//     the manifest's zine channel ID), order preserved, with a temp
+//     concepts.json restricted to the pre-existing concepts
+//     (storylineLegacyConcepts, keywords read from the committed file)
+//     — the pre-b.55k setup
 //
 // Every row is graded with the legacy labels from queries.yaml (all
 // non-current_decision queries). Grade and score must be identical in
@@ -27,23 +30,16 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
-
-// legacyPlanReports are the tracked reports whose recorded plans are
-// replayed, in a fixed order.
-var legacyPlanReports = []string{
-	"b.h7s-groom-run1.json",
-	"b.h7s-groom-run2.json",
-	"b.h7s-groom-run3.json",
-}
 
 // legacyStateRun is one state (full or legacy) wired for RunAll.
 type legacyStateRun struct {
@@ -52,25 +48,61 @@ type legacyStateRun struct {
 	exec  *Executor
 }
 
+// writeLegacyConcepts writes a concepts.json into a temp dir holding only
+// the pre-existing concepts (storylineLegacyConcepts) with their keywords
+// as they appear in the committed file at fullPath, and returns its path.
+func writeLegacyConcepts(t *testing.T, fullPath string) string {
+	t.Helper()
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var full map[string][]string
+	if err := json.Unmarshal(raw, &full); err != nil {
+		t.Fatalf("decode %s: %v", fullPath, err)
+	}
+	legacy := make(map[string][]string, len(storylineLegacyConcepts))
+	for _, c := range storylineLegacyConcepts {
+		kws, ok := full[c]
+		if !ok {
+			t.Fatalf("pre-existing concept %q missing from %s", c, fullPath)
+		}
+		legacy[c] = kws
+	}
+	if len(legacy) == len(full) {
+		t.Fatalf("%s has no concepts beyond the pre-existing ones; nothing to strip", fullPath)
+	}
+	out, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "concepts.json")
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestLegacyNonPerturbation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the CLI and ingests the full corpus twice")
 	}
 	ctx := context.Background()
 
-	m, err := corpusfmt.LoadManifest("../corpus/manifest.yaml")
+	m, err := corpusfmt.LoadManifest(storylineManifestPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recs, err := corpusfmt.ReadCorpus("../corpus/corpus.jsonl")
+	recs, err := corpusfmt.ReadCorpus(corpusPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conceptsPath, err := absPath(t, "../concepts/concepts.json")
+	conceptsPath, err := absPath(t, storylineConceptsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	allQueries, err := LoadQueries("../queries/queries.yaml")
+	legacyConceptsPath := writeLegacyConcepts(t, conceptsPath)
+	allQueries, err := LoadQueries(queriesPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,27 +141,15 @@ func TestLegacyNonPerturbation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newRun := func(name string, rs []corpusfmt.Record) legacyStateRun {
-		st, err := BuildState(ctx, rs, conceptsPath, t.TempDir())
+	newRun := func(name string, rs []corpusfmt.Record, concepts string) legacyStateRun {
+		st, err := BuildState(ctx, rs, concepts, t.TempDir())
 		if err != nil {
 			t.Fatalf("BuildState(%s): %v", name, err)
 		}
-		return legacyStateRun{name: name, state: st, exec: &Executor{
-			BinPath:      bin,
-			StateDir:     st.StateDir,
-			ConceptsPath: conceptsPath,
-			ResolveChannel: func(n string) (string, bool) {
-				c, ok := m.ChannelByKey(n)
-				return c.ID, ok
-			},
-			ResolveAuthor: func(n string) (string, bool) {
-				u, ok := m.UserByKey(n)
-				return u.ID, ok
-			},
-		}}
+		return legacyStateRun{name: name, state: st, exec: corpusExecutor(m, bin, st, concepts)}
 	}
-	full := newRun("full", recs)
-	legacy := newRun("legacy", legacyRecs)
+	full := newRun("full", recs, conceptsPath)
+	legacy := newRun("legacy", legacyRecs, legacyConceptsPath)
 	if got := full.state.Ingested - legacy.state.Ingested; got != zineCount {
 		t.Errorf("full state ingested %d more than legacy, want %d (#zine records)", got, zineCount)
 	}
@@ -137,22 +157,7 @@ func TestLegacyNonPerturbation(t *testing.T) {
 
 	runAll := func(sr legacyStateRun, entries []BatchOutputEntry) *Report {
 		t.Helper()
-		stub := newStubBatchInvoker()
-		stub.Entries = entries
-		runner := &Runner{
-			Manifest: m,
-			State:    sr.state,
-			Batch: &BatchSeam{
-				Invoker:      stub,
-				Timeout:      60 * time.Second,
-				StateDir:     sr.state.StateDir,
-				ConceptsPath: conceptsPath,
-			},
-			Exec:       sr.exec,
-			InputPath:  filepath.Join(t.TempDir(), "batch-in.json"),
-			OutputPath: filepath.Join(t.TempDir(), "batch-out.json"),
-		}
-		rep, err := runner.RunAll(ctx, legacyQueries, io.Discard)
+		rep, err := stubBatchRunner(t, m, sr.state, sr.exec, entries).RunAll(ctx, legacyQueries, io.Discard)
 		if err != nil {
 			t.Fatalf("RunAll(%s): %v", sr.name, err)
 		}

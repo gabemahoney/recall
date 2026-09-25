@@ -11,6 +11,9 @@ package harness
 // batch invoker (no live Claude). The stub takes one designated entry per
 // query id per run, so each pin runs as a suffixed copy of its query
 // (id "<query>/<pin>", same question and labels) in a single RunAll.
+// One extra pin replays a recorded live b.3pi plan to document a grader
+// limitation (MatchedConstituents-only grading of lexical chunk
+// envelopes); see its comment.
 //
 // Not covered here: GradeCurrentDecision rule branches in isolation
 // (grade_test.go), runner rank wiring on synthetic envelopes
@@ -20,9 +23,7 @@ package harness
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
@@ -33,19 +34,19 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	m, err := corpusfmt.LoadManifest("../corpus/manifest.yaml")
+	m, err := corpusfmt.LoadManifest(storylineManifestPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recs, err := corpusfmt.ReadCorpus("../corpus/corpus.jsonl")
+	recs, err := corpusfmt.ReadCorpus(corpusPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conceptsPath, err := absPath(t, "../concepts/concepts.json")
+	conceptsPath, err := absPath(t, storylineConceptsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	all, err := LoadQueries("../queries/queries.yaml")
+	all, err := LoadQueries(queriesPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,12 +67,13 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 	}
 
 	// Each pin: which query (real labels), the plan, and the exact grade
-	// and envelope ranks (0 = not surfaced). Reasons name the matrix row
-	// in zine.yaml's header.
+	// and envelope ranks (0 = not surfaced); reasoning is pinned too when
+	// set. Reasons name the matrix row in zine.yaml's header.
 	pins := []struct {
 		name, queryID, invocation string
 		grade                     string
 		currentRank, staleRank    int
+		reasoning                 string
 		reason                    string
 	}{
 		{
@@ -122,6 +124,23 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 			grade:      "F", currentRank: 0, staleRank: 1,
 			reason: "D1: --before 2026-08-20 cuts off the 2026-08-27 reversal, leaving only the stale ask-before-push messages",
 		},
+		{
+			// GRADER LIMITATION PIN — replays verbatim the live plan
+			// recorded for cd-notes-fact in results/b.3pi-treatment-run18.json.
+			// In lexical mode chunkify wraps single-message hits into their
+			// chunk envelope, and MatchedConstituents lists only the
+			// token-matching messages. envelopeItemIDs (run.go) prefers
+			// MatchedConstituents, so the reversal zine/notes-fact#2 is in
+			// envelope 2's Text but is not graded. Grading over the full
+			// Constituents would give B (current@2 stale@2). This pins
+			// current behaviour; changing it is a follow-up that moves the
+			// frozen live measurement.
+			name: "b3pi-run18-F-matched-only", queryID: "cd-notes-fact",
+			invocation: `recall query "Hollis discount copyshop" --scope C07ZINE --mode lexical --half-life-days 5 --k 10 --intent "Does the zine still get a discount at Hollis?"`,
+			grade:      "F", currentRank: 0, staleRank: 2,
+			reasoning: "current absent stale@2 (stale only); 3 neutral",
+			reason:    "b.3pi run18: notes-fact#2 rides envelope 2 only as an unmatched constituent",
+		},
 	}
 
 	var queries []Query
@@ -144,33 +163,7 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stub := newStubBatchInvoker()
-	stub.Entries = entries
-	runner := &Runner{
-		Manifest: m,
-		State:    state,
-		Batch: &BatchSeam{
-			Invoker:      stub,
-			Timeout:      60 * time.Second,
-			StateDir:     state.StateDir,
-			ConceptsPath: conceptsPath,
-		},
-		Exec: &Executor{
-			BinPath:      bin,
-			StateDir:     state.StateDir,
-			ConceptsPath: conceptsPath,
-			ResolveChannel: func(name string) (string, bool) {
-				c, ok := m.ChannelByKey(name)
-				return c.ID, ok
-			},
-			ResolveAuthor: func(name string) (string, bool) {
-				u, ok := m.UserByKey(name)
-				return u.ID, ok
-			},
-		},
-		InputPath:  filepath.Join(t.TempDir(), "batch-in.json"),
-		OutputPath: filepath.Join(t.TempDir(), "batch-out.json"),
-	}
+	runner := stubBatchRunner(t, m, state, corpusExecutor(m, bin, state, conceptsPath), entries)
 	rep, err := runner.RunAll(ctx, queries, testWriter{t})
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
@@ -179,7 +172,6 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 		t.Fatalf("results = %d, want %d (one per pin)", len(rep.Results), len(pins))
 	}
 
-	grades := map[string]bool{}
 	for i, p := range pins {
 		res := rep.Results[i]
 		if res.QueryID != queries[i].ID {
@@ -198,32 +190,8 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 				res.QueryID, res.Grade, res.CurrentRank, res.StaleRank, res.Reasoning,
 				p.grade, p.currentRank, p.staleRank, p.reason)
 		}
-		grades[res.Grade] = true
-	}
-
-	// Branch-shape checks, independent of the exact rank pins above.
-	for i, p := range pins {
-		res := rep.Results[i]
-		switch {
-		case p.name == "D3-B-same-chunk-tie":
-			if res.CurrentRank == 0 || res.CurrentRank != res.StaleRank {
-				t.Errorf("%s: D3 tie needs current_rank == stale_rank > 0, got %d / %d",
-					res.QueryID, res.CurrentRank, res.StaleRank)
-			}
-		case p.grade == "C":
-			if !(res.StaleRank > 0 && res.StaleRank < res.CurrentRank) {
-				t.Errorf("%s: C needs 0 < stale_rank < current_rank, got stale %d current %d",
-					res.QueryID, res.StaleRank, res.CurrentRank)
-			}
-		case p.grade == "F":
-			if res.CurrentRank != 0 {
-				t.Errorf("%s: F needs current absent, got current_rank %d", res.QueryID, res.CurrentRank)
-			}
-		}
-	}
-	for _, g := range []string{"A", "B", "C", "F"} {
-		if !grades[g] {
-			t.Errorf("no pin produced grade %s; the category must discriminate every branch", g)
+		if p.reasoning != "" && res.Reasoning != p.reasoning {
+			t.Errorf("%s: reasoning = %q, want %q — %s", res.QueryID, res.Reasoning, p.reasoning, p.reason)
 		}
 	}
 }

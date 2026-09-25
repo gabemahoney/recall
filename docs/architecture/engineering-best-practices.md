@@ -248,9 +248,8 @@ monotonically unless pruned. The rule:
   untagged tests, which read them in place. `TestGoldenLegacyItemSetRegrade`
   (`test/eval/harness/golden_regrade_test.go`) re-grades their 48 `item_set`
   rows and asserts each recorded grade, score and reasoning — the proof that
-  legacy grades stay comparable. `TestReportRollup_LegacyReportDecode`
-  (`test/eval/harness/report_rollup_test.go`) reads `b.h7s-groom-run1.json`
-  to prove legacy reports still decode into the extended report. The
+  legacy grades stay comparable — after strictly decoding each report into
+  the extended report, proving legacy reports still decode. The
   three `b.h7s-groom` reports are also the recorded legacy plans for
   `TestStorylineIsolation*` (`test/eval/harness/storyline_isolation_test.go`),
   which reads their plan query text, and `TestLegacyNonPerturbation`

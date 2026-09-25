@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
@@ -86,15 +85,15 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	m, err := corpusfmt.LoadManifest("../corpus/manifest.yaml")
+	m, err := corpusfmt.LoadManifest(storylineManifestPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recs, err := corpusfmt.ReadCorpus("../corpus/corpus.jsonl")
+	recs, err := corpusfmt.ReadCorpus(corpusPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conceptsPath, err := absPath(t, "../concepts/concepts.json")
+	conceptsPath, err := absPath(t, storylineConceptsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,19 +144,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	exec := &Executor{
-		BinPath:      bin,
-		StateDir:     state.StateDir,
-		ConceptsPath: conceptsPath,
-		ResolveChannel: func(name string) (string, bool) {
-			c, ok := m.ChannelByKey(name)
-			return c.ID, ok
-		},
-		ResolveAuthor: func(name string) (string, bool) {
-			u, ok := m.UserByKey(name)
-			return u.ID, ok
-		},
-	}
+	exec := corpusExecutor(m, bin, state, conceptsPath)
 
 	// Five fixed queries covering every pipeline shape:
 	//
@@ -267,8 +254,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	dogs := channelName(t, m, "dogs")
 	dana := userName(t, m, "dana")
 
-	stub := newStubBatchInvoker()
-	stub.Entries = []BatchOutputEntry{
+	entries := []BatchOutputEntry{
 		// econnrefused: exact-token lexical, K=1 — returns exactly the
 		// ECONNREFUSED message (or the chunk whose MatchedConstituents
 		// reduces to just that item).
@@ -300,28 +286,14 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 			"recall query TS2345 --mode lexical --scope "+devHelp+" --k 5"),
 	}
 
-	seam := &BatchSeam{
-		Invoker:      stub,
-		Timeout:      60 * time.Second,
-		StateDir:     state.StateDir,
-		ConceptsPath: conceptsPath,
-	}
-
-	runner := &Runner{
-		Manifest:   m,
-		State:      state,
-		Batch:      seam,
-		Exec:       exec,
-		InputPath:  filepath.Join(t.TempDir(), "batch-in.json"),
-		OutputPath: filepath.Join(t.TempDir(), "batch-out.json"),
-	}
+	runner := stubBatchRunner(t, m, state, exec, entries)
 	rep, err := runner.RunAll(ctx, queries, testWriter{t})
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
 	}
 
-	if rep.Transport != "cli" || rep.PlannerBackend != stub.Name() {
-		t.Fatalf("report header = %+v (planner backend want %q)", rep, stub.Name())
+	if want := runner.Batch.Invoker.Name(); rep.Transport != "cli" || rep.PlannerBackend != want {
+		t.Fatalf("report header = %+v (planner backend want %q)", rep, want)
 	}
 
 	// Per-query grade assertions (replacing the old all-A rollup).

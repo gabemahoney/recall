@@ -216,32 +216,3 @@ func TestGradeCurrentDecision(t *testing.T) {
 		})
 	}
 }
-
-// TestMinEnvelopeRank pins the shared rank helper directly (Task 1.3's
-// runOne reuses it for current_rank / stale_rank), including the
-// RankNotDelivered (0) sentinel.
-func TestMinEnvelopeRank(t *testing.T) {
-	envs := [][]string{{}, {"b", "a"}, {"c"}}
-	cases := []struct {
-		name string
-		ids  []string
-		envs [][]string
-		want int
-	}{
-		{"first matching envelope", []string{"c", "a"}, envs, 2},
-		{"empty ts envelope keeps its position", []string{"c"}, envs, 3},
-		{"not delivered", []string{"z"}, envs, RankNotDelivered},
-		{"empty id set", nil, envs, RankNotDelivered},
-		{"empty envelope list", []string{"a"}, nil, RankNotDelivered},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := MinEnvelopeRank(tc.ids, tc.envs); got != tc.want {
-				t.Fatalf("MinEnvelopeRank(%v) = %d, want %d", tc.ids, got, tc.want)
-			}
-		})
-	}
-	if RankNotDelivered != 0 {
-		t.Fatalf("RankNotDelivered = %d, want 0 (doubles as omitted current_rank/stale_rank)", RankNotDelivered)
-	}
-}

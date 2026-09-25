@@ -27,6 +27,15 @@ package harness
 // deliberate: a chunk flattens its constituents chronologically, so
 // item position would always put a same-chunk stale message above
 // its reversal.
+//
+// Caveat: an envelope's ts list is its MatchedConstituents when
+// non-empty, else its Constituents (envelopeItemIDs in run.go). In
+// lexical mode a chunk envelope's Text shows the whole chunk, but
+// MatchedConstituents lists only the messages that matched every
+// query term, so a message the reader sees can go ungraded (e.g. a
+// reversal counted as absent). The cd-notes-fact/
+// b3pi-run18-F-matched-only pin in current_decision_e2e_test.go
+// documents this.
 
 import (
 	"fmt"

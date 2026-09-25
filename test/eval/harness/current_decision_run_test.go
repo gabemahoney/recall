@@ -4,10 +4,8 @@ package harness
 // per-envelope constituent selection (envelopeItemIDs, shared by itemIDsOf and
 // the per-envelope ts builder) and the runOne `current_decision` case —
 // envelope ranks (QueryResult.CurrentRank / StaleRank, 1-based, counting EVERY
-// envelope including one that resolves to nothing), grade/score, the JSON
-// omitempty wiring of current_rank / stale_rank (absent when not surfaced, on
-// batch-failure F rows, and on legacy item_set rows), and the ForceMaxTotal
-// forcedGradeHead window applied to ranking.
+// envelope including one that resolves to nothing), grade/score, and the
+// ForceMaxTotal forcedGradeHead window applied to ranking.
 //
 // Driven through RunAll with the REAL BatchSeam + stubBatchInvoker and the
 // fake recall binary from force_max_total_test.go, over one synthetic page
@@ -16,8 +14,10 @@ package harness
 // State.ByPermalink — no corpus ingest, real recall CLI, or live claude. What
 // lives ELSEWHERE: every GradeCurrentDecision rule branch and reasoning shape
 // in isolation is grade_test.go; loader validation of the kind is
-// queries_test.go; category rollups / PrintReport lines are
-// report_rollup_test.go; item_set head truncation is force_max_total_test.go.
+// queries_test.go; category rollups, PrintReport lines and the JSON omitempty
+// wiring of current_rank / stale_rank (incl. item_set and batch-failure rows)
+// are report_rollup_test.go; item_set head truncation is
+// force_max_total_test.go.
 
 import (
 	"context"
@@ -119,26 +119,9 @@ func cdRunWritePage(t *testing.T, envs []Envelope) string {
 // binary ignores argv and prints the page.
 const cdRunInvocation = "recall query zine --mode lexical"
 
-// TestCurrentDecisionRun_ItemIDsOfPin pins itemIDsOf over the synthetic
-// delivery to a hand-derived slice. Each alternative behavior yields a
-// different slice:
-//   - preferring Constituents over a non-empty MatchedConstituents would put
-//     c2a and c2c after s1;
-//   - not deduping would append a second s1 (E7);
-//   - not skipping unknown permalinks would add "" entries (E3, E4).
-func TestCurrentDecisionRun_ItemIDsOfPin(t *testing.T) {
-	r := &Runner{State: &State{ByPermalink: cdRunByPermalink()}}
-	got := r.itemIDsOf(cdRunEnvelopes())
-	want := cdRunTSs("s1", "c2b", "k4a", "k4b", "s5", "c2a")
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("itemIDsOf = %v\nwant       %v", got, want)
-	}
-}
-
-// TestCurrentDecisionRun_RanksAndGrades runs current_decision rows (plus a
-// legacy item_set row and a batch-failure row) through RunAll over the
-// synthetic delivery and asserts grade, score, reasoning and both ranks, then
-// the report JSON's omitempty contract for the rank fields.
+// TestCurrentDecisionRun_RanksAndGrades runs current_decision rows through
+// RunAll over the synthetic delivery and asserts the shared returned-id
+// selection once, then grade, score, reasoning and both ranks per row.
 func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	envs := cdRunEnvelopes()
 	pagePath := cdRunWritePage(t, envs)
@@ -199,21 +182,27 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 			Kind: "current_decision", ItemIDs: cdRunTSs(rw.current...), StaleItemIDs: cdRunTSs(rw.stale...),
 		}})
 	}
-	// Legacy item_set row in the same run: rank fields must stay absent.
-	entries = append(entries, designatedEntry("legacy-item-set", cdRunInvocation))
-	queries = append(queries, Query{ID: "legacy-item-set", Category: "find-conversation",
-		Expected: Expected{Kind: "item_set", ItemIDs: cdRunTSs("s1")}})
-	// Batch-planner failure on a current_decision row: early-return F, whose
-	// ranks are never computed even though the labels would be delivered.
-	entries = append(entries, noDesignationEntry("batch-fail"))
-	queries = append(queries, Query{ID: "batch-fail", Category: "current-decision", Expected: Expected{
-		Kind: "current_decision", ItemIDs: cdRunTSs("s1"), StaleItemIDs: cdRunTSs("s5"),
-	}})
 
 	r := forceRunner(t, testManifest(), buildFakeRecall(t), pagePath, cdRunByPermalink(), entries, 0)
 	rep, err := r.RunAll(context.Background(), queries, testWriter{t})
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
+	}
+
+	// Every row gets the same delivery, so the returned-id selection
+	// (envelopeItemIDs, shared with the rank builder) is checked once
+	// against a hand-derived slice. Each alternative behavior yields a
+	// different slice:
+	//   - preferring Constituents over a non-empty MatchedConstituents would
+	//     put c2a and c2c after s1;
+	//   - not deduping would append a second s1 (E7);
+	//   - not skipping unknown permalinks would add "" entries (E3, E4).
+	first := resultByID(t, rep, rows[0].id)
+	if want := cdRunTSs("s1", "c2b", "k4a", "k4b", "s5", "c2a"); !reflect.DeepEqual(first.ReturnedItemIDs, want) {
+		t.Errorf("ReturnedItemIDs = %v\nwant              %v", first.ReturnedItemIDs, want)
+	}
+	if first.Envelopes != len(envs) {
+		t.Errorf("Envelopes = %d, want %d", first.Envelopes, len(envs))
 	}
 
 	for _, rw := range rows {
@@ -231,56 +220,7 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 			if res.CurrentRank != rw.curRank || res.StaleRank != rw.staleRank {
 				t.Errorf("CurrentRank/StaleRank = %d/%d, want %d/%d", res.CurrentRank, res.StaleRank, rw.curRank, rw.staleRank)
 			}
-			// returned_item_ids and ranks share one selection helper.
-			if want := cdRunTSs("s1", "c2b", "k4a", "k4b", "s5", "c2a"); !reflect.DeepEqual(res.ReturnedItemIDs, want) {
-				t.Errorf("ReturnedItemIDs = %v, want %v", res.ReturnedItemIDs, want)
-			}
-			if res.Envelopes != len(envs) {
-				t.Errorf("Envelopes = %d, want %d", res.Envelopes, len(envs))
-			}
 		})
-	}
-
-	if res := resultByID(t, rep, "legacy-item-set"); res.CurrentRank != 0 || res.StaleRank != 0 {
-		t.Errorf("legacy item_set row carries ranks %d/%d, want 0/0", res.CurrentRank, res.StaleRank)
-	}
-	if res := resultByID(t, rep, "batch-fail"); res.Grade != "F" || res.CurrentRank != 0 || res.StaleRank != 0 {
-		t.Errorf("batch-fail row = grade %s ranks %d/%d, want F 0/0", res.Grade, res.CurrentRank, res.StaleRank)
-	}
-
-	// JSON contract: rank keys present exactly when the rank is non-zero.
-	b, err := json.Marshal(rep)
-	if err != nil {
-		t.Fatalf("marshal report: %v", err)
-	}
-	var decoded struct {
-		Results []map[string]json.RawMessage `json:"results"`
-	}
-	if err := json.Unmarshal(b, &decoded); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-	wantKeys := map[string][2]bool{"legacy-item-set": {false, false}, "batch-fail": {false, false}}
-	for _, rw := range rows {
-		wantKeys[rw.id] = [2]bool{rw.curRank != 0, rw.staleRank != 0}
-	}
-	for _, res := range decoded.Results {
-		var id string
-		if err := json.Unmarshal(res["query_id"], &id); err != nil {
-			t.Fatalf("decode query_id: %v", err)
-		}
-		want, ok := wantKeys[id]
-		if !ok {
-			t.Fatalf("unexpected result %q in report JSON", id)
-		}
-		_, hasCur := res["current_rank"]
-		_, hasStale := res["stale_rank"]
-		if hasCur != want[0] || hasStale != want[1] {
-			t.Errorf("%s: JSON has current_rank=%v stale_rank=%v, want %v/%v", id, hasCur, hasStale, want[0], want[1])
-		}
-		delete(wantKeys, id)
-	}
-	if len(wantKeys) != 0 {
-		t.Errorf("results missing from report JSON: %v", wantKeys)
 	}
 }
 
