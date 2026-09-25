@@ -166,6 +166,9 @@ type IngestGate interface {
 // inside the probe methods themselves. A sync.WaitGroup rendezvous
 // guarantees Status does not return until every probe result has been
 // captured — no goroutine outlives the call (leak-safe under -race).
+// These fan-out goroutines need no recover of their own: every dependency
+// call runs in the probes' supervised goroutines, which recover a panic
+// into a failed probe result (recoverProbe).
 func (p Probes) Status(ctx context.Context) Status {
 	var (
 		wg                sync.WaitGroup

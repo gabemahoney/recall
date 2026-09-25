@@ -716,13 +716,15 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 // assembled here: unlike the query/annotate/status closures it depends
 // on the resolved retention cap and the RECALL_QUERY_LOG gate, both of
 // which live in RunE. A nil recorder (logging off) threads straight into
-// mcp.Deps, where nil means NOT INSTALLED.
+// mcp.Deps, where nil means NOT INSTALLED. diag also receives the MCP
+// surface's recovered-panic entries (b.f74).
 func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool, recordRejection mcp.RejectionRecorderFunc) mcp.Deps {
 	return mcp.Deps{
 		Query:           buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
 		Annotate:        buildAnnotateClosure(rt),
 		Status:          buildStatusClosure(prov),
 		RecordRejection: recordRejection,
+		Diagnostics:     diag,
 	}
 }
 

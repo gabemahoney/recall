@@ -43,13 +43,15 @@ package mcp
 // TextContent explaining what to fix (per SDK guidance — see
 // CallToolResult.IsError doc: tool-execution errors go into Content
 // with IsError=true, not as protocol-level errors, so the model can
-// see them and self-correct).
+// see them and self-correct). A panic inside a handler takes the same
+// shape: recover.go turns it into a generic internal-error tool result.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -124,6 +126,10 @@ type Deps struct {
 	// server — logging is off, not merely quiet. Non-nil installs the
 	// middleware and arms the hook sites.
 	RecordRejection RejectionRecorderFunc
+	// Diagnostics receives one entry, with a stack, per panic recovered on
+	// the per-request path (see recover.go). Optional: nil discards the
+	// entries, and recovery is installed either way.
+	Diagnostics io.Writer
 }
 
 // implName + implVersion identify the MCP server in the tool
@@ -217,14 +223,19 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// violations fall through to the generic "invalid arguments" shape.
 	queryValidator.reshape = reshapeQuerySchemaError
 
+	// Every hook site below records through one panic-guarded recorder, so
+	// a recording panic is swallowed like any other recording failure
+	// (SR-1.3). Nil stays nil: logging off is still NOT INSTALLED.
+	record := recoverRecorderPanics(deps.RecordRejection, deps.Diagnostics)
+
 	// Arm the schema-boundary recorder on all three validators (SR-5.2). The
 	// recorder is nil when logging is off, in which case validate skips
 	// recording and the validators are bit-for-bit the pre-feature ones
 	// (SR-5.1). One assignment per tool, no per-tool stamping logic: the
 	// single reject funnel inside validate does the recording.
-	queryValidator.record = deps.RecordRejection
-	annotateValidator.record = deps.RecordRejection
-	statusValidator.record = deps.RecordRejection
+	queryValidator.record = record
+	annotateValidator.record = record
+	statusValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -252,7 +263,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := queryValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleQuery(ctx, req, deps.Query, deps.RecordRejection)
+				return handleQuery(ctx, req, deps.Query, record)
 			},
 		},
 		annotateToolName: {
@@ -265,7 +276,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := annotateValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleAnnotate(ctx, req, deps.Annotate, deps.RecordRejection)
+				return handleAnnotate(ctx, req, deps.Annotate, record)
 			},
 		},
 		statusToolName: {
@@ -278,7 +289,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 				if res := statusValidator.validate(req.Params.Arguments); res != nil {
 					return res, nil
 				}
-				return handleStatus(ctx, req, deps.Status, deps.RecordRejection)
+				return handleStatus(ctx, req, deps.Status, record)
 			},
 		},
 	}
@@ -308,12 +319,18 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// for any registered name, so this invariant is a documented guard, not
 	// a correctness dependency; keep it true so the row condition stays a
 	// pure "hallucinated name" signal.
+	//
+	// Each handler is registered behind recoverToolPanics (b.f74), always —
+	// independent of RecordRejection — so a panic fails only its own call
+	// (as an IsError result, invariant (1) intact) and serve keeps running.
+	// Only this per-request path recovers; see recover.go for the paths that
+	// deliberately still crash.
 	for _, name := range toolNames {
 		reg, ok := registrations[name]
 		if !ok {
 			panic(fmt.Sprintf("mcp.newSDKServer: tool %q is in toolNames but has no registration", name))
 		}
-		s.AddTool(reg.tool, reg.handler)
+		s.AddTool(reg.tool, recoverToolPanics(name, deps.Diagnostics, reg.handler))
 	}
 
 	// Install the dispatch-rejection middleware ONLY when a recorder is
@@ -322,8 +339,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// server. Registered after AddTool so it wraps OUTSIDE the SDK's own
 	// receiving middleware (see dispatchRejectionMiddleware for why that
 	// placement is load-bearing).
-	if deps.RecordRejection != nil {
-		s.AddReceivingMiddleware(dispatchRejectionMiddleware(deps.RecordRejection))
+	if record != nil {
+		s.AddReceivingMiddleware(dispatchRejectionMiddleware(record))
 	}
 
 	return s

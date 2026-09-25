@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io"
+	"runtime/debug"
 	"time"
 )
 
@@ -126,6 +129,11 @@ type Probes struct {
 	// Timeout is the per-probe deadline. Zero uses
 	// DefaultProbeTimeout.
 	Timeout time.Duration
+
+	// Log receives one entry, with a stack, per recovered probe panic
+	// (see recoverProbe). Nil discards the entries; recovery itself is
+	// installed either way.
+	Log io.Writer
 }
 
 // timeout returns the effective per-probe deadline.
@@ -134,6 +142,34 @@ func (p Probes) timeout() time.Duration {
 		return p.Timeout
 	}
 	return DefaultProbeTimeout
+}
+
+// recoverProbe is deferred first in each supervised probe goroutine
+// (runBool, ProbeUpgrade) — the goroutines where every dependency call
+// runs. Status runs on every query, annotate and status request, and on
+// every ingest Emit through the ingest availability gate
+// (IngestRefusalReason). A panic in these goroutines would otherwise
+// escape any per-request recovery upstream and kill the resident process
+// (b.f74). A recovered panic is logged once with its stack to p.Log and
+// reported through fail as that probe's ordinary failed result.
+//
+// Probe recovery therefore also covers the ingest gate's Status call.
+// After a recovered probe panic, ingest proceeds: IngestRefusalReason
+// refuses only on a successful read of an upgrade-in-progress record, so a
+// recovered panic behaves exactly like a probe read error or timeout.
+// Recovery stops at these probe goroutines: the startup, ingest and worker
+// code that calls Status still crashes on its own panics, deliberately.
+func (p Probes) recoverProbe(probe string, fail func()) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	if p.Log != nil {
+		// One Write per entry so concurrent probes cannot interleave; a
+		// failed write is ignored because there is nowhere else to report it.
+		_, _ = fmt.Fprintf(p.Log, "recall availability: recovered panic in %s probe: %v\n%s", probe, v, debug.Stack())
+	}
+	fail()
 }
 
 // runBool runs op under a per-probe deadline. When op returns before
@@ -152,7 +188,11 @@ func (p Probes) timeout() time.Duration {
 // (a wedged custom checker), the goroutine is orphaned but never leaks
 // state into ProbeResult — the outer function returns via the timeout
 // branch with a bounded delay. The caller never sees a partial result.
-func (p Probes) runBool(ctx context.Context, downReason string, op func(context.Context) (bool, string)) ProbeResult {
+//
+// A panic in op is recovered (recoverProbe) and reported down with
+// downReason, the same shape as an op that returned down. probe names the
+// dependency in the panic log entry.
+func (p Probes) runBool(ctx context.Context, probe, downReason string, op func(context.Context) (bool, string)) ProbeResult {
 	to := p.timeout()
 	probeCtx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
@@ -163,6 +203,7 @@ func (p Probes) runBool(ctx context.Context, downReason string, op func(context.
 	}
 	ch := make(chan outcome, 1)
 	go func() {
+		defer p.recoverProbe(probe, func() { ch <- outcome{up: false, reason: downReason} })
 		up, reason := op(probeCtx)
 		ch <- outcome{up: up, reason: reason}
 	}()
@@ -182,7 +223,7 @@ func (p Probes) ProbeDB(ctx context.Context) ProbeResult {
 	if p.DB == nil {
 		return ProbeResult{Up: false, Reason: ReasonDatabaseUnavailable}
 	}
-	return p.runBool(ctx, ReasonDatabaseUnavailable, func(cctx context.Context) (bool, string) {
+	return p.runBool(ctx, "database", ReasonDatabaseUnavailable, func(cctx context.Context) (bool, string) {
 		if err := p.DB.PingContext(cctx); err != nil {
 			return false, ReasonDatabaseUnavailable
 		}
@@ -197,7 +238,7 @@ func (p Probes) ProbeEmbedder(ctx context.Context) ProbeResult {
 	if p.Embedder == nil {
 		return ProbeResult{Up: false, Reason: ReasonEmbedderDown}
 	}
-	return p.runBool(ctx, ReasonEmbedderDown, func(cctx context.Context) (bool, string) {
+	return p.runBool(ctx, "embedder", ReasonEmbedderDown, func(cctx context.Context) (bool, string) {
 		if err := p.Embedder.Health(cctx); err != nil {
 			return false, ReasonEmbedderDown
 		}
@@ -212,7 +253,7 @@ func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
 	if p.Chunker == nil {
 		return ProbeResult{Up: false, Reason: ReasonChunkerDown}
 	}
-	return p.runBool(ctx, ReasonChunkerDown, func(cctx context.Context) (bool, string) {
+	return p.runBool(ctx, "chunker", ReasonChunkerDown, func(cctx context.Context) (bool, string) {
 		if err := p.Chunker.Health(cctx); err != nil {
 			return false, ReasonChunkerDown
 		}
@@ -229,7 +270,7 @@ func (p Probes) ProbeTail(ctx context.Context) ProbeResult {
 	if p.Tail == nil {
 		return ProbeResult{Up: false, Reason: ReasonTailDown}
 	}
-	return p.runBool(ctx, ReasonTailDown, func(cctx context.Context) (bool, string) {
+	return p.runBool(ctx, "tail", ReasonTailDown, func(cctx context.Context) (bool, string) {
 		if !p.Tail.TailConnected() {
 			return false, ReasonTailDown
 		}
@@ -256,6 +297,9 @@ func (p Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
 	}
 	ch := make(chan outcome, 1)
 	go func() {
+		// A recovered panic reports a probe error, which the aggregator
+		// already treats as "no upgrade in progress" (see UpgradeProbeResult).
+		defer p.recoverProbe("upgrade", func() { ch <- outcome{err: errors.New("upgrade probe: recovered panic")} })
 		row, err := p.Upgrade.Read(probeCtx)
 		ch <- outcome{row: row, err: err}
 	}()

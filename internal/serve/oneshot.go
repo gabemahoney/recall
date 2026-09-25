@@ -82,8 +82,9 @@ type OneshotAvailability struct {
 // down with ReasonEmbedderDown / ReasonChunkerDown, matching the SR-8
 // contract for an absent dependency.
 //
-// logSink is used only at construction for one-line warnings; pass
-// io.Discard to suppress. A nil logSink is treated as io.Discard.
+// logSink receives one-line warnings at construction and, at probe time,
+// one entry per recovered probe panic (Probes.Log); pass io.Discard to
+// suppress. A nil logSink is treated as io.Discard.
 func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvailability, error) {
 	if stateDir == "" {
 		return nil, errors.New("serve.OpenOneshotAvailability: state directory is required")
@@ -122,6 +123,7 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvaila
 		// Tail deliberately nil — see the file-header comment.
 		Tail:    nil,
 		Upgrade: availability.NewUpgradeStateReader(s.DB()),
+		Log:     logSink,
 	}
 	return &OneshotAvailability{Provider: probes, store: s}, nil
 }
