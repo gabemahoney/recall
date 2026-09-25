@@ -487,7 +487,11 @@ example.
 
 Validates chunk-vs-item score distributions against the **real TEI embedder**
 (`Qwen3-Embedding-0.6B` at `http://127.0.0.1:8080` by default). Requires a
-live TEI sidecar.
+live TEI sidecar. Without `-state-dir` it uses a temp state dir
+(`recall-score-probe-*` under `$TMPDIR`) that is removed when the run
+finishes, successfully or with an error. An interrupted run (Ctrl-C) can
+leave it behind — pass `-state-dir` to control the location (and keep the
+state for inspection), or remove the leftover dir manually.
 
 The probe runs four mandatory queries that cover lexical, hybrid, and semantic
 retrieval legs:

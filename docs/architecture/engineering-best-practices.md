@@ -195,8 +195,35 @@ the OS" is wrong on this machine and leaks until the disk is full.
   and `testkit.EnsureStableArtifact(dir, build)` runs the build under a
   cross-process flock so parallel `go test` processes can't interleave writes.
   One reused dir replaces N random ones — there is nothing random left behind
-  to leak. This is the sanctioned pattern; copy it, don't reinvent a fresh
-  `os.MkdirTemp` build helper.
+  to leak. This (or the lock-free variant below) is the sanctioned pattern;
+  copy it, don't reinvent a fresh `os.MkdirTemp` build helper.
+- **Lock-free, content-addressed variant — only for pure build artifacts.**
+  `EnsureStableArtifact` takes `LOCK_EX` for every build and then holds
+  `LOCK_SH` for the life of the process, so every process that shares the dir
+  (any bot, any worktree) serializes behind every other holder, and a process
+  that holds one stable lock while requesting another can deadlock against a
+  run that acquires them in the opposite order (e.g. under `-shuffle=on`).
+  When the artifact is a **pure function of constant in-repo source** (no
+  populated or mutable state), skip the lock: name the dir by a hash of that
+  source via `StableBuildDir`, reuse a finished artifact if one is already
+  there, and otherwise build in a per-process `os.MkdirTemp` scratch dir
+  *inside* the stable dir (removed by `defer`) and `os.Rename` the result onto
+  its final name. The build must be path-independent (`go build -trimpath`, or
+  otherwise keep the random scratch path out of the output) so racing builders
+  on the same toolchain produce identical bytes and last-rename-wins is
+  harmless. The fast-path reuse check must reject an obviously incomplete
+  artifact (not a regular executable file, or zero-length) and rebuild over
+  it, so a crash can't pin a bad cached copy. A source edit lands in a new dir
+  instead of rewriting a binary another process may be exec'ing. Growth is one
+  dir per distinct source revision (bounded by edits, not runs). Reference
+  implementation: `compileFakeRecall` / `compileFakeRecallInto` in
+  `test/eval/harness/force_max_total_test.go` (b.xnf).
+  **Use `EnsureStableArtifact` instead** when the artifact is populated or
+  mutable state (e.g. the eval harness's `isolation-shared` SQLite database)
+  or is rebuilt in place under a fixed name from changing inputs (e.g. the
+  `surface-bin` `recall` binary built from the working tree) — there the
+  process-lifetime shared lock is what protects consumers from a concurrent
+  rebuild.
 - **The stable-dir cache base is fixed at package init, not per call.**
   `StableBuildDir` resolves its `<cache base>` (`os.UserCacheDir()`, falling
   back to `os.TempDir()`) once when the `testkit` package initializes — before
