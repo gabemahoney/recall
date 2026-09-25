@@ -81,7 +81,7 @@ true, and the distinction matters:
 - The semantic leg **scores every candidate in the filtered population**: vec0
   KNN is an exact brute-force scan (§4), so every embedding passing the filter
   gets a distance computed; only the *retained* set is capped at
-  `retrievalLimit`. **[source]** internal/store/embeddings.go:390–505.
+  `retrievalLimit`. **[source]** internal/store/embeddings.go KNNSearch.
 - The lexical leg with pair predicates fetches the **full ranked match set**
   (`limit = 0` when `HasPairs()`, internal/core/query_lexical.go:87–91) and
   caps after Go-side filtering.
@@ -99,6 +99,22 @@ query_lexical.go:83–110.
 The `row_key` candidate pushdown into the KNN holds for any candidate count,
 including one, on item and chunk KNN alike. **[source]** store/embeddings.go
 KNNSearch (b.x4h).
+
+Candidates with no vec0 row under the active model, such as items not yet
+embedded, are dropped from the IN-set inside the KNN statement. The leg ranks
+the embedded remainder. A candidate set with no embedded member returns no
+hits and never widens to an unconstrained KNN. The drop is required: in
+sqlite-vec v0.1.6 with a TEXT primary key, one IN-set key with no vec0 row
+makes the whole KNN return zero rows and no error. The drop reads vec0's
+internal `embeddings_rowids` shadow table (`id` column), where vec0 maps TEXT
+keys to rowids. The pin test `TestVec0RowidsShadowTableMirrorsRowKeys`
+(internal/store/vec_test.go) fails first if a sqlite-vec bump renames that
+table or column or stops keeping it in step with the live row keys. At query
+time, a renamed table or column makes every candidate-constrained KNN fail
+with a "no such table" or "no such column" error. The column reference is
+table-qualified, so a column rename errors rather than silently binding to
+`json_each`'s own `id` column. **[source]** store/embeddings.go KNNSearch
+(b.xtx).
 
 The direct chunk legs (chunk FTS and chunk KNN) are filter-first too. Their
 SQL pushes down chunk-level source, scope and time-span overlap. When
@@ -377,7 +393,7 @@ Decision-relevant consequences:
    protects very little on the semantic leg today.
 3. **One boundary caveat [source/measured]:** vec0 truncates at `k` *within*
    tie classes arbitrarily; the core re-sorts deterministically
-   (similarity DESC, item-ID DESC, store/semantic.go:210) but only over the
+   (similarity DESC, item-ID DESC, store/semantic.go:211) but only over the
    rows vec0 returned. Within one chain the frozen depth makes this
    invisible (same rows every page — SR-5.4 holds), but two chains at
    different depths can disagree about *which* members of a tie class

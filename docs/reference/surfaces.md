@@ -193,6 +193,9 @@ Mode is ignored when `text` is empty.
 - **semantic** — KNN over the embedding index (requires TEI sidecar).
 - **hybrid** — reciprocal-rank fusion of the semantic and lexical legs.
 
+Items not yet embedded are absent from the semantic leg until embedded;
+`hybrid` can still return them via its lexical leg.
+
 #### Filter flags
 
 All filter flags are conjunctive (AND). All are mutually exclusive with
@@ -602,7 +605,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|
 | `text` | string | (absent = browse) | Query payload. |
-| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. |
+| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. Mode semantics as in CLI [Retrieval mode](#retrieval-mode). |
 | `source` | string | — | Filter by source. |
 | `scope` | string | — | Filter by scope. |
 | `author` | string | — | Filter by author. |

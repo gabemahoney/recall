@@ -373,11 +373,16 @@ type KNNHit struct {
 //     the KNN is constrained to row_key IN (candidate row-keys), so
 //     the vec0 result set is the top-K of the caller-supplied
 //     population rather than the top-K of the world post-filtered.
-//     Callers pass item IDs (not row_keys); the constructor materialises
-//     `<kind>:<id>` per Kind so the semantic dispatch stays the only
-//     site that knows the encoding. An empty slice means "no
-//     candidate-set constraint" — callers who want zero candidates
-//     must short-circuit BEFORE calling KNNSearch (semantic.go does).
+//     Callers pass item or chunk IDs (not row_keys); the constructor
+//     materialises the row key per Kind under the active model so the
+//     encoding stays inside this file. Candidates may include IDs that
+//     have no embedding under the active model yet (ingest lag, a model
+//     upgrade in progress): they are dropped from the IN-set inside the
+//     KNN statement, so the result is the top-K of the embedded
+//     candidates, and an all-unembedded set yields no hits and no
+//     error. An empty slice means "no candidate-set constraint" —
+//     callers who want zero candidates must short-circuit BEFORE
+//     calling KNNSearch (semantic.go does).
 //   - K is the number of nearest neighbours to request. Must be > 0.
 type KNNQuery struct {
 	Vector       []float32
@@ -402,13 +407,21 @@ type KNNQuery struct {
 //   - `kind = ?`          — required; item vs chunk
 //   - `source = ?`        — optional partition filter
 //   - `scope = ?`         — optional partition filter
-//   - `row_key IN (SELECT value FROM json_each(?))` — SR-5.2
-//     filter-first pushdown, which vec0 applies before the top-k;
-//     added when q.CandidateIDs is non-empty. The IN-set is composed
-//     of row keys built from q.Kind + q.CandidateIDs (see
-//     embeddingRowKey) and bound as one JSON array, so the vec0 layer
-//     never sees raw item IDs — the encoding stays inside this file
-//     per SR-1.4.
+//   - `row_key IN (SELECT value FROM json_each(?) WHERE value IN
+//     (SELECT id FROM embeddings_rowids))` — SR-5.2 filter-first
+//     pushdown, which vec0 applies before the top-k; added when
+//     q.CandidateIDs is non-empty. The IN-set is composed of row keys
+//     built from q.Kind + q.CandidateIDs (see embeddingRowKey) and
+//     bound as one JSON array, so the vec0 layer never sees raw item
+//     IDs — the encoding stays inside this file per SR-1.4. Keys with
+//     no vec0 row are dropped from the set in the same statement (see
+//     the comment at the predicate for why, and for the vec0 shadow-
+//     table dependency this introduces).
+//
+// A candidate set that is non-empty but contains no embedded key
+// returns an empty slice and no error: the IN constraint stays on the
+// query over an empty set, so vec0 ranks an empty population. It never
+// widens to an unconstrained KNN.
 //
 // If no active model ID is recorded, KNNSearch returns
 // ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
@@ -486,7 +499,42 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		if err != nil {
 			return nil, fmt.Errorf("store.KNNSearch: encode candidate keys: %w", err)
 		}
-		conds = append(conds, "row_key IN (SELECT value FROM json_each(?))")
+		// Unembedded candidates are dropped from the IN-set here, because
+		// sqlite-vec v0.1.6 blanks the whole KNN otherwise. With a TEXT
+		// primary key, vec0 resolves every IN-set key to its internal
+		// rowid via `SELECT rowid FROM embeddings_rowids WHERE id = ?`.
+		// When one key has no row, that lookup fails, and vec0 abandons
+		// the query but still reports success (the failure code lands in
+		// a shadowed local in vec0Filter_knn). The result is an empty
+		// cursor and no error. Ingest lag (items not embedded yet) or a
+		// model upgrade (every key under the new model missing until
+		// re-embedded) would therefore blank semantic and hybrid results
+		// for every caller that passes its whole filtered population.
+		//
+		// The filter reads embeddings_rowids.id, the exact table vec0
+		// looks keys up in, so it cannot disagree with vec0 about which
+		// keys exist. Recall keeps no bookkeeping of its own that could
+		// stand in: pending_work is a queue, not a record of live vec0
+		// rows, and SR-9 keeps the query path off it. The filter runs in
+		// the same statement as the KNN, so it sees the same snapshot as
+		// vec0's own lookup and a concurrent DeleteEmbedding cannot slip
+		// between them.
+		//
+		// This depends on vec0's shadow-table layout: a TEXT primary key
+		// is mapped through `<table>_rowids(id TEXT UNIQUE)`. If a future
+		// sqlite-vec renames that table or column, this query fails with
+		// "no such table" or "no such column" rather than going silent.
+		// The column is qualified as `r.id` on purpose. json_each also
+		// exposes an `id` column, so a bare `id` would silently bind to
+		// json_each.id after a rename. That would empty the IN-set and
+		// blank the KNN with no error, which is this same bug again.
+		//
+		// If no candidate survives, the IN constraint still applies over
+		// an empty set, so the KNN returns no rows. There is deliberately
+		// no Go-side branch that drops the predicate when the filtered set
+		// is empty, and that is what keeps this from widening to an
+		// unconstrained KNN.
+		conds = append(conds, "row_key IN (SELECT value FROM json_each(?) WHERE value IN (SELECT r.id FROM embeddings_rowids AS r))")
 		args = append(args, string(keysJSON))
 	}
 

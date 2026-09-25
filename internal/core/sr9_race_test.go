@@ -24,11 +24,17 @@ package core_test
 // No goroutines, no sleeps: DrainFull is synchronous. The ingest step
 // runs through h.Sink (already present on the Handle).
 //
+// TestSR9_PendingItemDoesNotHideEmbeddedItems pins the steady state of
+// continuous ingestion (b.xtx): the corpus is embedded and one newer
+// item still waits on its embed row. That pending item must not change
+// what the semantic leg returns, in semantic or hybrid mode.
+//
 // Helpers use the RC suffix to keep clear of Ka / B / M / L / F / SM /
 // SF helpers already living in package core_test.
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,6 +42,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/testingester"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -206,5 +213,71 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	if !containsSM(envIDsSM(lexEnvsPost), freshItem.ID) {
 		t.Errorf("post-drain lexical: fresh item id %d missing from %v",
 			freshItem.ID, envIDsSM(lexEnvsPost))
+	}
+}
+
+// TestSR9_PendingItemDoesNotHideEmbeddedItems ingests one fresh item into
+// a fully embedded corpus and queries before its embed row is drained.
+// Every item is a KNN candidate, so the pending one is too, and before
+// b.xtx its missing vector emptied the whole KNN with no error: semantic
+// mode returned nothing and hybrid kept only its lexical leg.
+//
+// At k=MaxK the semantic leg returns every embedded item, so:
+//
+//   - semantic must return exactly what it returned before the ingest;
+//   - hybrid must return all of those plus the fresh item, which its
+//     lexical leg matches. HybridTrioAConceptualOnly is among them and
+//     shares no token with HybridQueryText, so only the semantic leg
+//     can return it.
+func TestSR9_PendingItemDoesNotHideEmbeddedItems(t *testing.T) {
+	ctx := context.Background()
+	h := loadSemanticSM(t)
+	f, err := core.NewFilter(core.FilterSpec{})
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	query := func(mode coretype.RetrievalMode) []int64 {
+		t.Helper()
+		envs, err := core.Query(ctx, h.Store, core.QueryRequest{
+			Filter: f, K: core.MaxK, Text: testkit.HybridQueryText, Mode: mode,
+		}, core.WithEmbedder(h.Embedder))
+		if err != nil {
+			t.Fatalf("%s query: %v", mode, err)
+		}
+		return envIDsSM(envs)
+	}
+	semBefore := query(coretype.RetrievalModeSemantic)
+	witness := h.Item(testkit.HybridTrioAConceptualOnly).ID
+	if !containsSM(semBefore, witness) {
+		t.Fatalf("premise: semantic before the ingest lacks HybridTrioAConceptualOnly (id %d): %v", witness, semBefore)
+	}
+
+	fresh := freshItemRC()
+	fresh.ExternalID = "synthetic-sr9-pending-fresh"
+	if err := testingester.New([]ingest.Event{{Kind: ingest.KindNewItem, NewItem: fresh}}).
+		Run(ctx, h.Sink); err != nil {
+		t.Fatalf("ingest fresh: %v", err)
+	}
+	freshItem, err := h.Store.LookupItemByExternalID(ctx, fresh.Source, fresh.ExternalID)
+	if err != nil {
+		t.Fatalf("lookup fresh: %v", err)
+	}
+	if has, err := h.Store.HasEmbedding(ctx, store.EmbeddingKindItem, freshItem.ID); err != nil || has {
+		t.Fatalf("premise: fresh item HasEmbedding = (%v, %v), want (false, nil): its embed row must still be pending", has, err)
+	}
+
+	if got := query(coretype.RetrievalModeSemantic); !slices.Equal(got, semBefore) {
+		t.Errorf("semantic with a pending item = %v, want the pre-ingest result %v (a pending candidate must not change the KNN)", got, semBefore)
+	}
+	hybrid := query(coretype.RetrievalModeHybrid)
+	var missing []int64
+	for _, id := range append([]int64{freshItem.ID}, semBefore...) {
+		if !containsSM(hybrid, id) {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("hybrid with a pending item lacks ids %v (fresh=%d, semantic-only witness=%d): the semantic leg must still contribute every embedded hit; got %v",
+			missing, freshItem.ID, witness, hybrid)
 	}
 }

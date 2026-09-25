@@ -38,10 +38,11 @@ package store
 //     still cannot get a cross-partition hit out of vec0.
 //   - SR-9 isolation: no pending_work read, no queue existence check,
 //     no worker import. An item without an embedding row is silently
-//     not a candidate — the vec0 `row_key IN (...)` predicate simply
-//     doesn't match it, and the caller never learns whether that miss
-//     was "no embedding yet" or "no such item". That's the correct
-//     answer for SR-9: the query surface never distinguishes the two.
+//     not a candidate. KNNSearch drops its key from the vec0 IN-set, so
+//     the remaining candidates still rank, and the caller never learns
+//     whether that miss was "no embedding yet" or "no such item". That's
+//     the correct answer for SR-9: the query surface never distinguishes
+//     the two.
 
 import (
 	"context"
