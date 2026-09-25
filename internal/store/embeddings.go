@@ -347,6 +347,13 @@ func (s *Store) HasEmbedding(ctx context.Context, kind EmbeddingKind, id int64) 
 	return false, nil
 }
 
+// vec0MaxK is the largest k one vec0 KNN statement accepts:
+// SQLITE_VEC_VEC0_K_MAX in sqlite-vec v0.1.6 (sqlite-vec.c:6884), the
+// version go.mod pins. vec0 rejects a larger k with "k value in knn
+// query too large". KNNSearch never binds more than this to `k = ?`;
+// keep it in lockstep with the pinned sqlite-vec.
+const vec0MaxK = 4096
+
 // KNNHit is one result of a vec0 KNN. Distance is vec0's L2 output —
 // lower-is-better. Score normalisation (higher-is-better, fusion
 // with lexical) is downstream in E4 RRF; this layer emits the raw
@@ -384,6 +391,8 @@ type KNNHit struct {
 //     callers who want zero candidates must short-circuit BEFORE
 //     calling KNNSearch (semantic.go does).
 //   - K is the number of nearest neighbours to request. Must be > 0.
+//     With CandidateIDs any K is served, including one past vec0MaxK
+//     (KNNSearch pages it); without them K must be <= vec0MaxK.
 type KNNQuery struct {
 	Vector       []float32
 	Kind         EmbeddingKind
@@ -401,7 +410,8 @@ type KNNQuery struct {
 // The constructed query ALWAYS applies, in order:
 //
 //   - `embedding MATCH ?` — the vec0 KNN primitive
-//   - `k = ?`             — vec0 result cap
+//   - `k = ?`             — vec0 result cap, never above vec0MaxK
+//     (see Paging below)
 //   - `model_id = ?`      — the DB's active model ID (SR-1.4:
 //     structural, not conventional)
 //   - `kind = ?`          — required; item vs chunk
@@ -423,6 +433,29 @@ type KNNQuery struct {
 // query over an empty set, so vec0 ranks an empty population. It never
 // widens to an unconstrained KNN.
 //
+// # Paging (b.e4t)
+//
+// vec0 refuses a k above vec0MaxK, but K has no upper bound of its own:
+// QueryPage asks each leg for max_total+1 hits, and max_total is
+// unbounded. A candidate-set KNN therefore returns its exact top-K for
+// any K. K past the set size is first cut to the set size, since the
+// set can yield no more hits than it has candidates, so the result is
+// unchanged and a huge K sizes no huge slice. A K still above vec0MaxK
+// runs as a sequence of statements over the same predicates, each capped
+// at vec0MaxK. Every statement after the first drops the candidates
+// already returned from the IN-set, so each resumes where the last one
+// stopped. The statements share one read-only transaction, so they all
+// read the same snapshot and an embedding written mid-call cannot slip
+// into a later page ahead of a hit already returned. In statement order
+// the hits are the exact top-K in distance order, with no repeats. A
+// statement that returns fewer rows than its k has exhausted the
+// population, and paging stops there.
+//
+// Without a candidate set there is no IN-set to page over, so a K above
+// vec0MaxK is an error naming the limit. KNNSearch never truncates it to
+// vec0MaxK, because the caller would take that short result for the
+// exact top-K.
+//
 // If no active model ID is recorded, KNNSearch returns
 // ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
 // wrong dimension, it errors rather than issuing a silent no-op.
@@ -435,6 +468,15 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	}
 	if len(q.Vector) != EmbeddingDim {
 		return nil, fmt.Errorf("store.KNNSearch: vector has %d dims, want %d", len(q.Vector), EmbeddingDim)
+	}
+	// k is the most hits this call can return (see Paging above).
+	k := q.K
+	if len(q.CandidateIDs) == 0 {
+		if k > vec0MaxK {
+			return nil, fmt.Errorf("store.KNNSearch: k %d exceeds vec0's per-query limit of %d, and a KNN without a candidate set cannot be paged past it; pass CandidateIDs or request k <= %d", k, vec0MaxK, vec0MaxK)
+		}
+	} else {
+		k = min(k, len(q.CandidateIDs))
 	}
 
 	active, ok, err := s.GetActiveModelID(ctx)
@@ -454,13 +496,17 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	// into the base predicate list, never conditional. Partition
 	// filters append only when non-empty; a missing source/scope
 	// legitimately means "across all values of that partition axis".
+	// The `k = ?` value and the candidate IN-set change from one paged
+	// statement to the next, so the loop below binds them per statement
+	// at args[kArg] and args[keysArg].
 	conds := []string{
 		"embedding MATCH ?",
 		"k = ?",
 		"model_id = ?",
 		"kind = ?",
 	}
-	args := []any{blob, q.K, active, string(q.Kind)}
+	const kArg = 1
+	args := []any{blob, nil, active, string(q.Kind)}
 	if q.Source != "" {
 		conds = append(conds, "source = ?")
 		args = append(args, q.Source)
@@ -469,6 +515,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		conds = append(conds, "scope = ?")
 		args = append(args, q.Scope)
 	}
+	keysArg := -1
 	if len(q.CandidateIDs) > 0 {
 		// SR-5.2 pushdown: constrain vec0 to the caller-supplied
 		// candidate row-key set. Building the keys inside the single
@@ -485,20 +532,8 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		// AFTER the top-k rather than as a KNN pre-filter, so a lone
 		// candidate outside the unfiltered top-k would be silently
 		// lost. vec0 uses the IN set only for membership, so a
-		// duplicate key adds no row.
-		keys := make([]string, len(q.CandidateIDs))
-		for i, id := range q.CandidateIDs {
-			// row_key encodes model_id (E15 coexistence). Build the
-			// candidate keys under the currently-active model — the
-			// KNN's model_id filter above already scopes to `active`,
-			// so old-model rows can never leak in regardless of the
-			// caller's CandidateIDs.
-			keys[i] = embeddingRowKey(q.Kind, id, active)
-		}
-		keysJSON, err := json.Marshal(keys)
-		if err != nil {
-			return nil, fmt.Errorf("store.KNNSearch: encode candidate keys: %w", err)
-		}
+		// duplicate key adds no row. candidateKeysJSON builds it.
+		//
 		// Unembedded candidates are dropped from the IN-set here, because
 		// sqlite-vec v0.1.6 blanks the whole KNN otherwise. With a TEXT
 		// primary key, vec0 resolves every IN-set key to its internal
@@ -535,7 +570,8 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		// is empty, and that is what keeps this from widening to an
 		// unconstrained KNN.
 		conds = append(conds, "row_key IN (SELECT value FROM json_each(?) WHERE value IN (SELECT r.id FROM embeddings_rowids AS r))")
-		args = append(args, string(keysJSON))
+		keysArg = len(args)
+		args = append(args, nil)
 	}
 
 	query := `SELECT row_key, distance
@@ -543,13 +579,91 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	          WHERE ` + strings.Join(conds, " AND ") + `
 	          ORDER BY distance`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// Paging (see the doc comment). remaining is the part of the
+	// candidate set no earlier statement returned. Without a candidate
+	// set k <= vec0MaxK, so the loop runs exactly one statement.
+	//
+	// A K that pages runs its statements in one read-only transaction,
+	// the read_snapshot.go idiom: under WAL it holds one read snapshot
+	// without taking the write lock, so a concurrent embed-worker write
+	// neither blocks on it nor changes a later page. A single statement
+	// is already one snapshot, so it skips the transaction.
+	var db queryer = s.db
+	if k > vec0MaxK {
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, fmt.Errorf("store.KNNSearch: begin read tx: %w", err)
+		}
+		// Nothing is written, so Rollback ends the transaction on every
+		// path.
+		defer func() { _ = tx.Rollback() }()
+		db = tx
+	}
+	remaining := q.CandidateIDs
+	hits := make([]KNNHit, 0, k)
+	for {
+		pageK := min(k-len(hits), vec0MaxK)
+		args[kArg] = pageK
+		if keysArg >= 0 {
+			keysJSON, err := candidateKeysJSON(q.Kind, remaining, active)
+			if err != nil {
+				return nil, fmt.Errorf("store.KNNSearch: encode candidate keys: %w", err)
+			}
+			args[keysArg] = keysJSON
+		}
+		before := len(hits)
+		hits, err = appendKNNRows(ctx, db, query, args, hits)
+		if err != nil {
+			return nil, err
+		}
+		page := hits[before:]
+		if len(hits) >= k || len(page) < pageK {
+			return hits, nil
+		}
+		// Every hit carries q.Kind (the `kind = ?` constraint), so its
+		// ID alone names the candidate it came from.
+		returned := make(map[int64]struct{}, len(page))
+		for _, h := range page {
+			returned[h.ID] = struct{}{}
+		}
+		kept := make([]int64, 0, len(remaining))
+		for _, id := range remaining {
+			if _, done := returned[id]; !done {
+				kept = append(kept, id)
+			}
+		}
+		remaining = kept
+	}
+}
+
+// candidateKeysJSON encodes the KNNSearch candidate IN-set: the row
+// keys of ids under modelID, as one JSON array for json_each.
+func candidateKeysJSON(kind EmbeddingKind, ids []int64, modelID string) (string, error) {
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		// row_key encodes model_id (E15 coexistence). KNNSearch builds
+		// the candidate keys under the currently-active model — its
+		// model_id filter already scopes to `active`, so old-model
+		// rows can never leak in regardless of the caller's
+		// CandidateIDs.
+		keys[i] = embeddingRowKey(kind, id, modelID)
+	}
+	keysJSON, err := json.Marshal(keys)
+	if err != nil {
+		return "", err
+	}
+	return string(keysJSON), nil
+}
+
+// appendKNNRows runs one vec0 KNN statement built by KNNSearch on db and
+// appends its rows to hits in the statement's distance order.
+func appendKNNRows(ctx context.Context, db queryer, query string, args []any, hits []KNNHit) ([]KNNHit, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store.KNNSearch: query: %w", err)
 	}
 	defer rows.Close()
 
-	hits := make([]KNNHit, 0, q.K)
 	for rows.Next() {
 		var (
 			rowKey string

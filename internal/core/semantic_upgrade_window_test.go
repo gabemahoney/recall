@@ -12,6 +12,10 @@ package core_test
 // pinned against the testkit corpus in sr9_race_test.go, and KNNSearch's own
 // contract in internal/store/modelid_test.go.
 //
+// The file also runs b.e4t end to end on the same fixture: QueryPage with a
+// max_total that puts the KNN k past vec0's limit, for both kinds in semantic
+// and hybrid mode. KNNSearch's side of b.e4t is also in modelid_test.go.
+//
 // # Fixture
 //
 // seedUP writes the units into a bare t.TempDir() store. For kind=item a unit
@@ -167,5 +171,65 @@ func TestSemantic_SupersededCandidateDoesNotHideEmbeddedOnes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestQueryPage_MaxTotalPastVec0KLimit is b.e4t end to end. QueryPage asks
+// every leg for max_total+1 candidates so it can tell whether more remain,
+// and max_total has no upper bound. From max_total 4096 up, the item and
+// chunk KNN legs therefore asked vec0 for a k past its limit of 4096
+// (SQLITE_VEC_VEC0_K_MAX in sqlite-vec.c v0.1.6), so semantic and hybrid
+// queries errored, and a huge max_total panicked. The fixture has only a few
+// candidates, so every row must return N, M and K on one page. The premise
+// row, 4095, is the largest max_total that worked before the fix.
+func TestQueryPage_MaxTotalPastVec0KLimit(t *testing.T) {
+	cases := []struct {
+		name     string
+		maxTotal int
+	}{
+		{"premise: max_total 4095 puts k at the vec0 limit", 4095},
+		{"max_total 4096 puts k one past the vec0 limit", 4096},
+		{"a huge max_total", 1 << 50},
+	}
+	for _, kind := range []store.EmbeddingKind{store.EmbeddingKindItem, store.EmbeddingKindChunk} {
+		t.Run(string(kind), func(t *testing.T) {
+			s, labels := seedUP(t, kind, false)
+			f, err := core.NewFilter(core.FilterSpec{})
+			if err != nil {
+				t.Fatalf("NewFilter: %v", err)
+			}
+			for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+				for _, tc := range cases {
+					t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+						// A panic here would kill the whole package run;
+						// report it as this row's failure instead.
+						defer func() {
+							if r := recover(); r != nil {
+								t.Fatalf("QueryPage(max_total=%d) panicked: %v", tc.maxTotal, r)
+							}
+						}()
+						page, err := core.QueryPage(context.Background(), s, core.PageRequest{
+							Filter: f, Text: queryUP, Mode: mode, MaxTotal: tc.maxTotal,
+						}, core.WithEmbedder(unitEmbedderCA{}))
+						if err != nil {
+							t.Fatalf("QueryPage(max_total=%d): %v", tc.maxTotal, err)
+						}
+						got := []string{}
+						for _, e := range page.Results {
+							got = append(got, labels[e.Constituents[0].ItemID])
+						}
+						want := []string{"N", "M", "K"}
+						if mode == coretype.RetrievalModeHybrid {
+							slices.Sort(got)
+							want = slices.Sorted(slices.Values(want))
+						}
+						if !slices.Equal(got, want) || page.HasMore {
+							t.Errorf("QueryPage(max_total=%d): units = %v, has_more = %v; want %v, has_more = false",
+								tc.maxTotal, got, page.HasMore, want)
+						}
+					})
+				}
+			}
+		})
 	}
 }

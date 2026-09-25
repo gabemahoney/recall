@@ -27,15 +27,20 @@ package store
 // candidate outside the unfiltered top-k is still returned, and a
 // candidate with no active-model vector (b.xtx) drops out of the ranking
 // without emptying it; a set of only such candidates yields no hits
-// rather than an unconstrained KNN.
+// rather than an unconstrained KNN. (5) K past vec0's k limit (b.e4t):
+// a candidate-set KNN returns its exact top-K for any K, and one without a
+// candidate set errors rather than truncating or panicking.
 //
 // Helpers are file-local and suffixed `MID`.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -623,4 +628,193 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 			}
 		})
 	}
+}
+
+// -----------------------------------------------------------------------------
+// (5) K past vec0's k limit
+// -----------------------------------------------------------------------------
+
+// vec0KMaxMID is the largest k a vec0 KNN accepts: SQLITE_VEC_VEC0_K_MAX in
+// sqlite-vec.c v0.1.6, the version go.mod pins. vec0 rejects a larger k with
+// "k value in knn query too large". It is hard-coded rather than read from
+// the store, so a store-side limit that drifts from vec0's fails here instead
+// of moving with the test.
+const vec0KMaxMID = 4096
+
+// TestKNN_KBeyondVec0Limit is b.e4t. max_total has no upper bound and
+// QueryPage passes max_total+1 down as the KNN K, so K can pass vec0's cap.
+// Before the fix that errored the whole query, and a huge K panicked while
+// sizing the result slice. With a candidate set, KNNSearch must return the
+// exact top-K of the embedded candidates for any K, with no duplicates and
+// nothing dropped. Without one there is nothing to bound K by, so a K past
+// the limit must be an error naming the limit, never a truncated top-K and
+// never a panic. The K = limit+1 error row already held before the fix (as
+// vec0's own error); it pins that the fix does not turn it into a silent
+// truncation.
+//
+// Each kind gets its own population of embedded candidates, each at a
+// distinct distance from the query, with rank scrambled against ID order.
+// Candidate sets are passed in ID order, so neither ID nor input order
+// passes for rank order. The chunk population passes the limit, so its
+// big-K rows page through two statements. The item population passes twice
+// the limit, so its big-K rows page through three. Only a third statement
+// shows that every later statement still skips the hits of all the ones
+// before it, not just the one before. Paging does not depend on kind, so
+// only item pays for the larger population. A pending candidate with no
+// vector rides along in every candidate set (b.xtx). Two decoys sit on the
+// query vector itself but are never candidates, so a statement that lost
+// the candidate constraint would return them first. The premise row, K
+// exactly at the limit, held before the fix and shows the expected order is
+// right.
+//
+// Seeding dominates the runtime, so each kind seeds its own store and the
+// two run in parallel.
+func TestKNN_KBeyondVec0Limit(t *testing.T) {
+	type knnCase struct {
+		name       string
+		candidates []int64
+		k          int
+		want       []int64 // in rank order; ignored when wantErr
+		wantErr    bool
+	}
+	for _, f := range []struct {
+		kind EmbeddingKind
+		pop  int
+	}{
+		{EmbeddingKindItem, 2*vec0KMaxMID + 100},
+		{EmbeddingKindChunk, vec0KMaxMID + 104},
+	} {
+		kind, pop := f.kind, f.pop
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			s, ctx := openMIDStore(t)
+			// IDs 1..pop; ranked[r] is the ID at rank r, which sits at
+			// distance (r+1)/1000 from the query e0. 7919 is prime and
+			// coprime to each pop, so i -> r is a permutation.
+			byID := make([]int64, pop)
+			ranked := make([]int64, pop)
+			entries := make([]UpgradeEmbedding, 0, pop+2)
+			for i := range pop {
+				byID[i] = int64(i + 1)
+				r := i * 7919 % pop
+				ranked[r] = int64(i + 1)
+				v := vecMID(0, 1.0)
+				v[1] = float32(r+1) / 1000
+				entries = append(entries, UpgradeEmbedding{Kind: kind, ID: int64(i + 1), Source: sourceMID, Scope: scopeMID, Vector: v})
+			}
+			for _, decoy := range []int64{int64(pop + 1), int64(pop + 2)} {
+				entries = append(entries, UpgradeEmbedding{Kind: kind, ID: decoy, Source: sourceMID, Scope: scopeMID, Vector: vecMID(0, 1.0)})
+			}
+			pending := int64(pop + 3)
+			// Seed the way an upgrade does: batch-write under the incoming
+			// model, then flip it active. One transaction keeps this cheap
+			// (a WriteEmbedding each would cost thousands). KNNSearch reads
+			// only vec0, so no item rows are needed.
+			if err := s.SetActiveModelID(ctx, modelStaleMID); err != nil {
+				t.Fatalf("SetActiveModelID(stale): %v", err)
+			}
+			if err := s.WriteUpgradeEmbeddings(ctx, modelActiveMID, entries); err != nil {
+				t.Fatalf("WriteUpgradeEmbeddings: %v", err)
+			}
+			if err := s.SetActiveModelID(ctx, modelActiveMID); err != nil {
+				t.Fatalf("SetActiveModelID(active): %v", err)
+			}
+
+			population := slices.Concat(byID, []int64{pending})
+			small := []int64{ranked[200], ranked[3], pending, ranked[50]}
+			smallRanked := []int64{ranked[3], ranked[50], ranked[200]}
+
+			cases := []knnCase{
+				{"premise: k at the limit over the population returns its exact top-k", population, vec0KMaxMID, ranked[:vec0KMaxMID], false},
+				{"k one past the limit over the population returns its exact top-k", population, vec0KMaxMID + 1, ranked[:vec0KMaxMID+1], false},
+				{"k two short of a population past the limit returns its exact top-k", population, pop - 2, ranked[:pop-2], false},
+				{"k equal to a population past the limit returns all of it", population, pop, ranked, false},
+				{"huge k over a population past the limit returns all of it", population, 1 << 50, ranked, false},
+				{"k one past the limit over a small candidate set returns every embedded candidate", small, vec0KMaxMID + 1, smallRanked, false},
+				{"huge k over a small candidate set returns every embedded candidate", small, 1 << 50, smallRanked, false},
+				{"no candidate set with k one past the limit is an error, not a truncated top-k", nil, vec0KMaxMID + 1, nil, true},
+				{"no candidate set with a huge k is an error, not a panic", nil, 1 << 50, nil, true},
+			}
+			if extra := pop - 2*vec0KMaxMID; extra > 0 {
+				// Drop IDs 1..extra, which the permutation scatters across
+				// the ranks (ID 1 is rank 0), so exactly twice the limit
+				// of embedded candidates remain. K one past them runs a
+				// third statement whose candidate set holds only pending:
+				// it must return nothing, not an unconstrained KNN.
+				multiple := slices.Concat(byID[extra:], []int64{pending})
+				multipleRanked := slices.DeleteFunc(slices.Clone(ranked), func(id int64) bool { return id <= int64(extra) })
+				cases = append(cases, knnCase{
+					"k past an embedded set of exactly twice the limit returns all of it", multiple, 2*vec0KMaxMID + 1, multipleRanked, false,
+				})
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					// A panic here would kill the whole package run; report
+					// it as this row's failure instead.
+					defer func() {
+						if r := recover(); r != nil {
+							t.Fatalf("KNNSearch(K=%d) panicked: %v", tc.k, r)
+						}
+					}()
+					hits, err := s.KNNSearch(ctx, KNNQuery{
+						Vector:       vecMID(0, 1.0),
+						Kind:         kind,
+						Source:       sourceMID,
+						Scope:        scopeMID,
+						CandidateIDs: tc.candidates,
+						K:            tc.k,
+					})
+					if tc.wantErr {
+						if err == nil || !strings.Contains(err.Error(), strconv.Itoa(vec0KMaxMID)) {
+							t.Fatalf("KNNSearch(K=%d) with no candidate set: err = %v with %d hits, want an error naming the vec0 k limit %d",
+								tc.k, err, len(hits), vec0KMaxMID)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("KNNSearch(K=%d) err = %v, want nil (a candidate-set KNN has no k limit of its own)", tc.k, err)
+					}
+					got := make([]int64, 0, len(hits))
+					for _, h := range hits {
+						if h.Kind != kind {
+							t.Errorf("hit %d has Kind %q, want %q", h.ID, h.Kind, kind)
+						}
+						got = append(got, h.ID)
+					}
+					if d := rankDiffMID(got, tc.want); d != "" {
+						t.Fatalf("KNNSearch(K=%d): %s (decoys=%d,%d pending=%d)", tc.k, d, pop+1, pop+2, pending)
+					}
+				})
+			}
+		})
+	}
+}
+
+// rankDiffMID describes how got departs from want, both in rank order,
+// without printing thousands of IDs: the lengths, the first rank at which
+// they differ, and how many hits repeat an earlier one. Empty when equal.
+func rankDiffMID(got, want []int64) string {
+	if slices.Equal(got, want) {
+		return ""
+	}
+	i := 0
+	for i < len(got) && i < len(want) && got[i] == want[i] {
+		i++
+	}
+	at := func(ids []int64) string {
+		if i < len(ids) {
+			return strconv.FormatInt(ids[i], 10)
+		}
+		return "none"
+	}
+	seen := make(map[int64]bool, len(got))
+	dups := 0
+	for _, id := range got {
+		if seen[id] {
+			dups++
+		}
+		seen[id] = true
+	}
+	return fmt.Sprintf("got %d hits, want %d; first divergence at rank %d (got ID %s, want ID %s); %d duplicate hits",
+		len(got), len(want), i, at(got), at(want), dups)
 }
