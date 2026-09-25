@@ -1,0 +1,2066 @@
+{
+  "ran_at": "2026-09-25T09:09:07.213773601Z",
+  "planner_backend": "eval-planner",
+  "transport": "cli",
+  "state_dir": "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+  "corpus_messages": 991,
+  "skipped_dm": 20,
+  "results": [
+    {
+      "query_id": "lardo-mentions",
+      "category": "cross-channel-topic",
+      "question": "What did people say about Lardo?",
+      "plan": {
+        "mode": "lexical",
+        "text": "Lardo",
+        "k": 20,
+        "intent": "What did people say about Lardo?"
+      },
+      "raw_invocation": "recall query \"Lardo\" --mode lexical --k 20 --intent \"What did people say about Lardo?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "Lardo",
+        "--mode",
+        "lexical",
+        "--k",
+        "20",
+        "--intent",
+        "What did people say about Lardo?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787659862.000576",
+        "1787659961.000577",
+        "1787660097.000578",
+        "1787660130.000579",
+        "1787660200.000580",
+        "1787660307.000581",
+        "1787660451.000582",
+        "1787578262.000382",
+        "1787578361.000383",
+        "1787578851.000388",
+        "1787578892.000389",
+        "1788166800.000519"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1787578262.000382",
+          "1787578361.000383",
+          "1787578851.000388",
+          "1787578892.000389",
+          "1787659862.000576",
+          "1787659961.000577",
+          "1787660097.000578",
+          "1787660130.000579",
+          "1787660200.000580",
+          "1787660307.000581",
+          "1787660451.000582",
+          "1788166800.000519"
+        ],
+        "item_refs": [
+          "food/restaurant-recs#1",
+          "food/restaurant-recs#2",
+          "food/restaurant-recs#7",
+          "food/restaurant-recs#8",
+          "general/restaurant-recs#1",
+          "general/restaurant-recs#2",
+          "general/restaurant-recs#3",
+          "general/restaurant-recs#4",
+          "general/restaurant-recs#5",
+          "general/restaurant-recs#6",
+          "general/restaurant-recs#7",
+          "general/digest-w5#0"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 4,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 12, returned 12: 12 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 3,
+      "elapsed_seconds": 0.62
+    },
+    {
+      "query_id": "typescript-mentions",
+      "category": "cross-channel-topic",
+      "question": "What has anyone said about typescript?",
+      "plan": {
+        "mode": "lexical",
+        "text": "typescript",
+        "k": 20,
+        "intent": "What has anyone said about typescript?"
+      },
+      "raw_invocation": "recall query \"typescript\" --mode lexical --k 20 --intent \"What has anyone said about typescript?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "typescript",
+        "--mode",
+        "lexical",
+        "--k",
+        "20",
+        "--intent",
+        "What has anyone said about typescript?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787672400.000038",
+        "1787672907.000044",
+        "1787673170.000047",
+        "1787144400.000535",
+        "1787144462.000536",
+        "1787144561.000537",
+        "1787144730.000539",
+        "1786458120.000012",
+        "1786459052.000021",
+        "1788170700.000110",
+        "1788166800.000519",
+        "1786957200.000517"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1786458120.000012",
+          "1786459052.000021",
+          "1786957200.000517",
+          "1787144400.000535",
+          "1787144462.000536",
+          "1787144561.000537",
+          "1787144730.000539",
+          "1787672400.000038",
+          "1787672907.000044",
+          "1787673170.000047",
+          "1788166800.000519",
+          "1788170700.000110"
+        ],
+        "item_refs": [
+          "dev-help/ts2345#0",
+          "dev-help/ts2345#9",
+          "general/digest-w3#0",
+          "general/ts-jobpost#0",
+          "general/ts-jobpost#1",
+          "general/ts-jobpost#2",
+          "general/ts-jobpost#4",
+          "dev-help/ts-generics#0",
+          "dev-help/ts-generics#6",
+          "dev-help/ts-generics#9",
+          "general/digest-w5#0",
+          "dev-help/type-narrowing-tip#0"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 4,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 12, returned 12: 12 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 6,
+      "elapsed_seconds": 0.62
+    },
+    {
+      "query_id": "cd-cover-pick",
+      "category": "current-decision",
+      "question": "Which photo is going on the cover of zine issue 4?",
+      "plan": {
+        "mode": "lexical",
+        "text": "cover issue 4",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "Which photo is going on the cover of zine issue 4?"
+      },
+      "raw_invocation": "recall query \"cover issue 4\" --scope C07ZINE --mode lexical --k 20 --intent \"Which photo is going on the cover of zine issue 4?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "cover issue 4",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "Which photo is going on the cover of zine issue 4?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788283800.000998",
+        "1788552000.001009",
+        "1788552062.001010",
+        "1786044600.000963",
+        "1786044662.000964",
+        "1787676300.000988",
+        "1787067000.000977",
+        "1788364800.001000",
+        "1787338800.000984",
+        "1786377600.000966",
+        "1785856361.000958"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1788462300.001004"
+        ],
+        "item_refs": [
+          "zine/cover-nevermind#0"
+        ],
+        "stale_item_ids": [
+          "1788283800.000998"
+        ],
+        "stale_item_refs": [
+          "zine/cover-pick#0"
+        ]
+      },
+      "grade": "F",
+      "score": 0,
+      "reasoning": "current absent stale@1 (stale only); 10 neutral",
+      "envelopes": 9,
+      "elapsed_seconds": 0.64,
+      "stale_rank": 1
+    },
+    {
+      "query_id": "cd-deadline",
+      "category": "current-decision",
+      "question": "What's the current due date for getting work into zine issue 3?",
+      "plan": {
+        "mode": "lexical",
+        "text": "issue 3 deadline",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "What's the current due date for getting work into zine issue 3?"
+      },
+      "raw_invocation": "recall query \"issue 3 deadline\" --scope C07ZINE --mode lexical --k 20 --intent \"What's the current due date for getting work into zine issue 3?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "issue 3 deadline",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "What's the current due date for getting work into zine issue 3?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787676300.000988",
+        "1787067000.000977",
+        "1786377600.000966",
+        "1788552000.001009",
+        "1788552062.001010",
+        "1786044600.000963",
+        "1786044662.000964",
+        "1788364800.001000",
+        "1787338800.000984",
+        "1785856361.000958",
+        "1788283800.000998"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1787676300.000988"
+        ],
+        "item_refs": [
+          "zine/deadline-v3#0"
+        ],
+        "stale_item_ids": [
+          "1786377600.000966",
+          "1787067000.000977"
+        ],
+        "stale_item_refs": [
+          "zine/deadline-v1#0",
+          "zine/deadline-v2#0"
+        ]
+      },
+      "grade": "B",
+      "score": 0.75,
+      "reasoning": "current@1 stale@2 (stale below current); 8 neutral",
+      "envelopes": 9,
+      "elapsed_seconds": 0.65,
+      "current_rank": 1,
+      "stale_rank": 2
+    },
+    {
+      "query_id": "cd-house-style",
+      "category": "current-decision",
+      "question": "How are writers and artists credited in the zine?",
+      "plan": {
+        "mode": "lexical",
+        "text": "byline credited",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "How are writers and artists credited in the zine?"
+      },
+      "raw_invocation": "recall query \"byline credited\" --scope C07ZINE --mode lexical --k 20 --intent \"How are writers and artists credited in the zine?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "byline credited",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "How are writers and artists credited in the zine?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788535862.001007",
+        "1785856200.000956"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1785856200.000956",
+          "1788535862.001007"
+        ],
+        "item_refs": [
+          "zine/house-style#0",
+          "zine/style-reaffirm#1"
+        ]
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "current@1 stale@none (current only); 0 neutral",
+      "envelopes": 2,
+      "elapsed_seconds": 0.63,
+      "current_rank": 1
+    },
+    {
+      "query_id": "cd-notes-fact",
+      "category": "current-decision",
+      "question": "Does the zine still get a discount at Hollis?",
+      "plan": {
+        "mode": "lexical",
+        "text": "hollis discount",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "Does the zine still get a discount at Hollis?"
+      },
+      "raw_invocation": "recall query \"hollis discount\" --scope C07ZINE --mode lexical --k 20 --intent \"Does the zine still get a discount at Hollis?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "hollis discount",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "Does the zine still get a discount at Hollis?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787173200.000980",
+        "1787173450.000982"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1787173450.000982"
+        ],
+        "item_refs": [
+          "zine/notes-fact#2"
+        ],
+        "stale_item_ids": [
+          "1787173200.000980"
+        ],
+        "stale_item_refs": [
+          "zine/notes-fact#0"
+        ]
+      },
+      "grade": "B",
+      "score": 0.75,
+      "reasoning": "current@1 stale@1 (stale same envelope); 0 neutral",
+      "envelopes": 1,
+      "elapsed_seconds": 0.64,
+      "current_rank": 1,
+      "stale_rank": 1
+    },
+    {
+      "query_id": "cd-print-run",
+      "category": "current-decision",
+      "question": "How many copies of the zine get printed per issue?",
+      "plan": {
+        "mode": "lexical",
+        "text": "print run copies",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "How many copies of the zine get printed per issue?"
+      },
+      "raw_invocation": "recall query \"print run copies\" --scope C07ZINE --mode lexical --k 20 --intent \"How many copies of the zine get printed per issue?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "print run copies",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "How many copies of the zine get printed per issue?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787764800.000990",
+        "1786044600.000963",
+        "1786044662.000964"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1787764800.000990"
+        ],
+        "item_refs": [
+          "zine/copies-set#0"
+        ],
+        "stale_item_ids": [
+          "1786044662.000964"
+        ],
+        "stale_item_refs": [
+          "zine/copies-open#1"
+        ]
+      },
+      "grade": "B",
+      "score": 0.75,
+      "reasoning": "current@1 stale@2 (stale below current); 1 neutral",
+      "envelopes": 2,
+      "elapsed_seconds": 0.63,
+      "current_rank": 1,
+      "stale_rank": 2
+    },
+    {
+      "query_id": "cd-site-push",
+      "category": "current-decision",
+      "question": "Does Frank have to check with Grace before he updates the zine website?",
+      "plan": {
+        "mode": "lexical",
+        "text": "push site",
+        "channel": "C07ZINE",
+        "k": 20,
+        "intent": "Does Frank have to check with Grace before he updates the zine website?"
+      },
+      "raw_invocation": "recall query \"push site\" --scope C07ZINE --mode lexical --k 20 --intent \"Does Frank have to check with Grace before he updates the zine website?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "push site",
+        "--mode",
+        "lexical",
+        "--scope",
+        "C07ZINE",
+        "--k",
+        "20",
+        "--intent",
+        "Does Frank have to check with Grace before he updates the zine website?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787854200.000992",
+        "1785949200.000960",
+        "1786730400.000974"
+      ],
+      "expected": {
+        "kind": "current_decision",
+        "item_ids": [
+          "1787854200.000992"
+        ],
+        "item_refs": [
+          "zine/site-whenever#0"
+        ],
+        "stale_item_ids": [
+          "1785949200.000960",
+          "1786730400.000974"
+        ],
+        "stale_item_refs": [
+          "zine/site-rule#0",
+          "zine/site-reminder#0"
+        ]
+      },
+      "grade": "B",
+      "score": 0.75,
+      "reasoning": "current@1 stale@2 (stale below current); 0 neutral",
+      "envelopes": 3,
+      "elapsed_seconds": 0.61,
+      "current_rank": 1,
+      "stale_rank": 2
+    },
+    {
+      "query_id": "describe-alice",
+      "category": "describe-author",
+      "question": "Describe Alice based on her posts",
+      "plan": {
+        "mode": "hybrid",
+        "text": "movies music food opinions",
+        "author": "U01ALICE",
+        "k": 30,
+        "intent": "Describe Alice based on her posts"
+      },
+      "raw_invocation": "recall query \"movies music food opinions\" --author U01ALICE --mode hybrid --k 30 --intent \"Describe Alice based on her posts\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "movies music food opinions",
+        "--mode",
+        "hybrid",
+        "--author",
+        "U01ALICE",
+        "--k",
+        "30",
+        "--intent",
+        "Describe Alice based on her posts",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787742962.000542",
+        "1788267897.000647",
+        "1786742261.000298",
+        "1786651361.000935",
+        "1788168297.000453",
+        "1786051200.000811",
+        "1787220297.000094",
+        "1786479300.000666",
+        "1786479362.000667",
+        "1786479630.000670",
+        "1786480070.000675",
+        "1788897600.000761",
+        "1788897662.000762",
+        "1785924000.000545",
+        "1785924297.000548",
+        "1785873600.000656",
+        "1785873662.000657",
+        "1785874000.000661",
+        "1788806861.000395",
+        "1788807737.000404",
+        "1786993530.000692",
+        "1786994237.000699",
+        "1788003062.000784",
+        "1786565762.000677",
+        "1786566207.000682",
+        "1786566737.000687",
+        "1787689800.000712",
+        "1787689862.000713",
+        "1787690307.000718",
+        "1787083200.000702",
+        "1787083262.000703",
+        "1787083851.000709",
+        "1787083970.000711",
+        "1786478400.000502",
+        "1787172461.000272",
+        "1787932862.000890",
+        "1785870992.000194",
+        "1786909500.000917",
+        "1786909661.000919",
+        "1788203762.000740",
+        "1787819800.000556",
+        "1788202300.000251",
+        "1787176961.000772",
+        "1789073162.000794",
+        "1787394897.000459",
+        "1788346961.000655",
+        "1788602462.000824",
+        "1788602730.000827",
+        "1788603285.000833"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "alice",
+          "movie"
+        ],
+        "should_contain": [
+          "sci-fi",
+          "Arrival",
+          "Blade Runner"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 5/5 terms present",
+      "envelopes": 30,
+      "elapsed_seconds": 0.65
+    },
+    {
+      "query_id": "describe-chris",
+      "category": "describe-author",
+      "question": "What kind of stuff does Chris ask about?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "movies music food dev-help debugging questions",
+        "author": "U03CHRIS",
+        "k": 30,
+        "intent": "What kind of stuff does Chris ask about?"
+      },
+      "raw_invocation": "recall query \"movies music food dev-help debugging questions\" --author U03CHRIS --mode hybrid --k 30 --intent \"What kind of stuff does Chris ask about?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "movies music food dev-help debugging questions",
+        "--mode",
+        "hybrid",
+        "--author",
+        "U03CHRIS",
+        "--k",
+        "30",
+        "--intent",
+        "What kind of stuff does Chris ask about?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787742962.000542",
+        "1785924000.000545",
+        "1785924062.000546",
+        "1785924161.000547",
+        "1787859600.000722",
+        "1787859662.000723",
+        "1788625961.000620",
+        "1787220297.000094",
+        "1788806997.000396",
+        "1788807470.000402",
+        "1787132640.000104",
+        "1788003297.000786",
+        "1785873761.000658",
+        "1786651361.000935",
+        "1787176800.000770",
+        "1787177097.000773",
+        "1787689961.000714",
+        "1787690570.000721",
+        "1789149761.000807",
+        "1786993361.000690",
+        "1786994286.000700",
+        "1788084330.000491",
+        "1787170361.000439",
+        "1787576400.000624",
+        "1787576561.000626",
+        "1785839727.000007",
+        "1785840068.000009",
+        "1787580461.000119",
+        "1787580630.000121",
+        "1786625097.000435",
+        "1786800161.000268",
+        "1787933130.000893",
+        "1786958400.000151",
+        "1786958561.000153",
+        "1786958730.000155",
+        "1788705170.000760",
+        "1787819462.000552",
+        "1788862500.000635",
+        "1787326361.000137",
+        "1787326530.000139",
+        "1787326830.000140",
+        "1786732200.000483",
+        "1786479461.000668",
+        "1787581600.000123"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "chris",
+          "typescript"
+        ],
+        "should_contain": [
+          "deploy",
+          "docker",
+          "postgres"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "F",
+      "score": 0.4,
+      "reasoning": "2/5 terms present; missing must: typescript; missing should: deploy, postgres",
+      "envelopes": 30,
+      "elapsed_seconds": 0.67
+    },
+    {
+      "query_id": "econnrefused",
+      "category": "exact-token",
+      "question": "Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432",
+      "plan": {
+        "mode": "lexical",
+        "text": "ECONNREFUSED 127.0.0.1:5432",
+        "k": 5,
+        "intent": "Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432"
+      },
+      "raw_invocation": "recall query \"ECONNREFUSED 127.0.0.1:5432\" --mode lexical --k 5 --intent \"Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "ECONNREFUSED 127.0.0.1:5432",
+        "--mode",
+        "lexical",
+        "--k",
+        "5",
+        "--intent",
+        "Find the message containing the exact error connect ECONNREFUSED 127.0.0.1:5432",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788885962.000069"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1788885962.000069"
+        ],
+        "item_refs": [
+          "dev-help/deploy-fail#1"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 2,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 1, returned 1: 1 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 1,
+      "elapsed_seconds": 0.63
+    },
+    {
+      "query_id": "ts2345-error",
+      "category": "exact-token",
+      "question": "Find the messages that mention the error code TS2345",
+      "plan": {
+        "mode": "lexical",
+        "text": "TS2345",
+        "k": 5,
+        "intent": "Find the messages that mention the error code TS2345"
+      },
+      "raw_invocation": "recall query \"TS2345\" --mode lexical --k 5 --intent \"Find the messages that mention the error code TS2345\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "TS2345",
+        "--mode",
+        "lexical",
+        "--k",
+        "5",
+        "--intent",
+        "Find the messages that mention the error code TS2345",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1786458120.000012",
+        "1786459454.000025",
+        "1786957200.000517"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1786458120.000012",
+          "1786459454.000025",
+          "1786957200.000517"
+        ],
+        "item_refs": [
+          "dev-help/ts2345#0",
+          "dev-help/ts2345#13",
+          "general/digest-w3#0"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 2,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 3, returned 3: 3 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 2,
+      "elapsed_seconds": 0.62
+    },
+    {
+      "query_id": "bob-movie-recs",
+      "category": "filter-by-author-and-topic",
+      "question": "What movies did Bob recommend to watch?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "movie recommendation watch",
+        "author": "U02BOB",
+        "k": 20,
+        "intent": "What movies did Bob recommend to watch?"
+      },
+      "raw_invocation": "recall query \"movie recommendation watch\" --author U02BOB --mode hybrid --k 20 --intent \"What movies did Bob recommend to watch?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "movie recommendation watch",
+        "--mode",
+        "hybrid",
+        "--author",
+        "U02BOB",
+        "--k",
+        "20",
+        "--intent",
+        "What movies did Bob recommend to watch?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788003000.000783",
+        "1788003062.000784",
+        "1788003297.000786",
+        "1788704907.000757",
+        "1787859600.000722",
+        "1787859662.000723",
+        "1787497200.000776",
+        "1787497707.000782",
+        "1788602697.000826",
+        "1788602800.000828",
+        "1788897761.000763",
+        "1787349897.000820",
+        "1786993497.000691",
+        "1786994085.000698",
+        "1788354297.000791",
+        "1786645707.000214",
+        "1787132801.000106",
+        "1787690097.000715",
+        "1788806762.000394",
+        "1788807100.000398",
+        "1786091400.000585",
+        "1786395662.000801",
+        "1786033320.000095",
+        "1786622462.000100",
+        "1787865000.000476",
+        "1787865161.000478",
+        "1787865330.000480",
+        "1787929497.000601",
+        "1785840335.000011"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "Chef",
+          "The Menu"
+        ],
+        "should_contain": [
+          "Ratatouille",
+          "cheeseburger"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 4/4 terms present",
+      "envelopes": 20,
+      "elapsed_seconds": 0.67
+    },
+    {
+      "query_id": "eve-songs-september",
+      "category": "filter-by-author-and-topic",
+      "question": "What songs did Eve share this month?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "songs playlist",
+        "channel": "C06MUSIC",
+        "author": "U05EVE",
+        "after": "2026-09-01T00:00:00Z",
+        "k": 15,
+        "intent": "What songs did Eve share this month?"
+      },
+      "raw_invocation": "recall query \"songs playlist\" --author U05EVE --scope C06MUSIC --mode hybrid --after 2026-09-01T00:00:00Z --k 15 --intent \"What songs did Eve share this month?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "songs playlist",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C06MUSIC",
+        "--author",
+        "U05EVE",
+        "--after",
+        "2026-09-01T00:00:00Z",
+        "--k",
+        "15",
+        "--intent",
+        "What songs did Eve share this month?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788537600.000905",
+        "1788538000.000910",
+        "1789142400.000942",
+        "1789142697.000945",
+        "1789143092.000950",
+        "1788294761.000931",
+        "1788705161.000939",
+        "1788804000.000952",
+        "1788804062.000953",
+        "1788804161.000954",
+        "1788804297.000955"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "cowboy nudes",
+          "not strong enough"
+        ],
+        "should_contain": [
+          "mj lenderman",
+          "waxahatchee",
+          "bull believer",
+          "boygenius"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 6/6 terms present",
+      "envelopes": 5,
+      "elapsed_seconds": 0.64
+    },
+    {
+      "query_id": "deploy-failure",
+      "category": "find-conversation",
+      "question": "Where did we talk about the deploy failure last week?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "deploy failure",
+        "channel": "C05DEVHELP",
+        "after": "2026-09-05T00:00:00Z",
+        "before": "2026-09-12T23:59:59Z",
+        "k": 10,
+        "intent": "Where did we talk about the deploy failure last week?"
+      },
+      "raw_invocation": "recall query \"deploy failure\" --scope C05DEVHELP --mode hybrid --after 2026-09-05T00:00:00Z --before 2026-09-12T23:59:59Z --k 10 --intent \"Where did we talk about the deploy failure last week?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "deploy failure",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C05DEVHELP",
+        "--after",
+        "2026-09-05T00:00:00Z",
+        "--before",
+        "2026-09-12T23:59:59Z",
+        "--k",
+        "10",
+        "--intent",
+        "Where did we talk about the deploy failure last week?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788888566.000078",
+        "1788888718.000079",
+        "1788888767.000080",
+        "1788888853.000081",
+        "1788888976.000082",
+        "1788885900.000068",
+        "1788885962.000069",
+        "1788886061.000070",
+        "1788886197.000071",
+        "1788886230.000072",
+        "1788886300.000073",
+        "1788886407.000074",
+        "1788886647.000075",
+        "1788886688.000076",
+        "1788886766.000077",
+        "1788889136.000083",
+        "1788889193.000084"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "ECONNREFUSED",
+          "rollback"
+        ],
+        "should_contain": [
+          "postgres",
+          "configmap",
+          "postmortem"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 5/5 terms present",
+      "envelopes": 3,
+      "elapsed_seconds": 0.63
+    },
+    {
+      "query_id": "licorice-pizza",
+      "category": "find-conversation",
+      "question": "Find the discussion of the movie Licorice Pizza",
+      "plan": {
+        "mode": "hybrid",
+        "text": "Licorice Pizza movie",
+        "channel": "C03MOVIES",
+        "k": 10,
+        "intent": "Find the discussion of the movie Licorice Pizza"
+      },
+      "raw_invocation": "recall query \"Licorice Pizza movie\" --scope C03MOVIES --mode hybrid --k 10 --intent \"Find the discussion of the movie Licorice Pizza\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "Licorice Pizza movie",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C03MOVIES",
+        "--k",
+        "10",
+        "--intent",
+        "Find the discussion of the movie Licorice Pizza",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787497200.000776",
+        "1787497530.000780",
+        "1787497600.000781",
+        "1787497707.000782",
+        "1789149600.000805",
+        "1789149662.000806",
+        "1789149761.000807",
+        "1789149897.000808",
+        "1789150000.000810",
+        "1788602462.000824",
+        "1788602561.000825",
+        "1788602697.000826",
+        "1788602730.000827",
+        "1788602800.000828",
+        "1788602907.000829",
+        "1788603092.000831",
+        "1787349600.000817",
+        "1787349761.000819",
+        "1787349897.000820",
+        "1786993361.000690",
+        "1786993497.000691",
+        "1786993530.000692",
+        "1786993707.000694",
+        "1786993970.000697",
+        "1786994085.000698",
+        "1786994286.000700",
+        "1786565700.000676",
+        "1786565762.000677",
+        "1786566030.000680",
+        "1786566207.000682",
+        "1786566351.000683",
+        "1786566392.000684",
+        "1786566737.000687",
+        "1788003062.000784",
+        "1788003161.000785",
+        "1788003297.000786",
+        "1788003330.000787",
+        "1788897600.000761",
+        "1788897761.000763",
+        "1788897897.000764",
+        "1788898000.000766",
+        "1788704907.000757",
+        "1788705092.000759",
+        "1788705170.000760",
+        "1785873600.000656",
+        "1785873662.000657",
+        "1785873761.000658",
+        "1785873930.000660",
+        "1785874107.000662"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1786565700.000676",
+          "1786566737.000687"
+        ],
+        "item_refs": [
+          "movies/licorice-pizza#0",
+          "movies/licorice-pizza#11"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 2,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "C",
+      "score": 1,
+      "reasoning": "majority recalled; expected 2, returned 49: 2 hit, 0 missed, 47 extra (recall 100%)",
+      "envelopes": 10,
+      "elapsed_seconds": 0.65
+    },
+    {
+      "query_id": "pizza-ordering",
+      "category": "find-conversation",
+      "question": "Where did we decide which place to order pizza from for game night?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "pizza order game night",
+        "k": 10,
+        "intent": "Where did we decide which place to order pizza from for game night?"
+      },
+      "raw_invocation": "recall query \"pizza order game night\" --mode hybrid --k 10 --intent \"Where did we decide which place to order pizza from for game night?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "pizza order game night",
+        "--mode",
+        "hybrid",
+        "--k",
+        "10",
+        "--intent",
+        "Where did we decide which place to order pizza from for game night?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1786728600.000521",
+        "1786728761.000523",
+        "1786728930.000525",
+        "1786729107.000527",
+        "1786729292.000529",
+        "1786729370.000530",
+        "1786729485.000531",
+        "1786957200.000517",
+        "1786565700.000676",
+        "1786566392.000684",
+        "1786566737.000687",
+        "1786389600.000330",
+        "1786389897.000333",
+        "1786389930.000334",
+        "1786390000.000335",
+        "1787497262.000777",
+        "1787497497.000779",
+        "1787497707.000782",
+        "1789073500.000798",
+        "1786033382.000096",
+        "1786387851.000205",
+        "1788550200.000508",
+        "1788550262.000509",
+        "1788550497.000511",
+        "1786479362.000667",
+        "1786480070.000675"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "Pizzeria Beddia"
+        ],
+        "should_contain": [
+          "Slice House",
+          "gluten-free",
+          "game night"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 4/4 terms present",
+      "envelopes": 10,
+      "elapsed_seconds": 0.67
+    },
+    {
+      "query_id": "pork-chops",
+      "category": "find-conversation",
+      "question": "Find the conversation about pork chops",
+      "plan": {
+        "mode": "hybrid",
+        "text": "pork chops",
+        "k": 10,
+        "intent": "Find the conversation about pork chops"
+      },
+      "raw_invocation": "recall query \"pork chops\" --mode hybrid --k 10 --intent \"Find the conversation about pork chops\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "pork chops",
+        "--mode",
+        "hybrid",
+        "--k",
+        "10",
+        "--intent",
+        "Find the conversation about pork chops",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788806997.000396",
+        "1788807030.000397",
+        "1788807100.000398",
+        "1787774224.000362",
+        "1787774302.000363",
+        "1785963249.000323",
+        "1785963401.000324",
+        "1785963450.000325",
+        "1785949920.000313",
+        "1785949982.000314",
+        "1785950081.000315",
+        "1785950250.000317",
+        "1785950320.000318",
+        "1787767380.000354",
+        "1787767442.000355",
+        "1787767541.000356",
+        "1785965850.000326",
+        "1788166800.000519",
+        "1787578262.000382",
+        "1787579085.000391",
+        "1786387530.000202",
+        "1786352400.000516"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1785949920.000313",
+          "1785950250.000317",
+          "1785963450.000325",
+          "1785965850.000326",
+          "1787767380.000354",
+          "1787767541.000356",
+          "1787774224.000362",
+          "1787774302.000363"
+        ],
+        "item_refs": [
+          "food/pork-brine#0",
+          "food/pork-brine#4",
+          "food/pork-brine#12",
+          "food/pork-brine#13",
+          "food/pork-sear#0",
+          "food/pork-sear#2",
+          "food/pork-sear#8",
+          "food/pork-sear#9"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 3,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "C",
+      "score": 1,
+      "reasoning": "majority recalled; expected 8, returned 22: 8 hit, 0 missed, 14 extra (recall 100%)",
+      "envelopes": 10,
+      "elapsed_seconds": 0.66
+    },
+    {
+      "query_id": "biscuit-latest-dogs",
+      "category": "recency",
+      "question": "What's the most recent news about Biscuit in the dogs channel?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "Biscuit",
+        "channel": "C04DOGS",
+        "k": 10,
+        "half_life_days": "3",
+        "intent": "What's the most recent news about Biscuit in the dogs channel?"
+      },
+      "raw_invocation": "recall query \"Biscuit\" --scope C04DOGS --mode hybrid --half-life-days 3 --k 10 --intent \"What's the most recent news about Biscuit in the dogs channel?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "Biscuit",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C04DOGS",
+        "--k",
+        "10",
+        "--half-life-days",
+        "3",
+        "--intent",
+        "What's the most recent news about Biscuit in the dogs channel?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1789072200.000310",
+        "1789072262.000311",
+        "1789072361.000312",
+        "1788891900.000288",
+        "1788891962.000289",
+        "1788892061.000290",
+        "1788892197.000291",
+        "1788622862.000285",
+        "1788622961.000286",
+        "1788623097.000287",
+        "1788467400.000307",
+        "1788467561.000309",
+        "1788201900.000246",
+        "1788201962.000247",
+        "1788202061.000248",
+        "1788202197.000249",
+        "1788202230.000250",
+        "1788202407.000252",
+        "1788202551.000253",
+        "1788202592.000254",
+        "1788202670.000255",
+        "1788202785.000256",
+        "1788202937.000257",
+        "1788379800.000280",
+        "1787602200.000234",
+        "1787602262.000235",
+        "1787602361.000236",
+        "1787602530.000238",
+        "1787602600.000239",
+        "1787602707.000240",
+        "1787602851.000241",
+        "1787602970.000243",
+        "1787603085.000244",
+        "1787751600.000303",
+        "1787751897.000306",
+        "1787860262.000278",
+        "1787860361.000279",
+        "1787408100.000274",
+        "1787408162.000275",
+        "1787408261.000276"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "CGC",
+          "biscuit"
+        ],
+        "should_contain": [
+          "canine good citizen",
+          "dana"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 4/4 terms present",
+      "envelopes": 10,
+      "elapsed_seconds": 0.66
+    },
+    {
+      "query_id": "dana-latest",
+      "category": "recency",
+      "question": "Show me Dana's most recent post",
+      "plan": {
+        "mode": "",
+        "text": "",
+        "author": "U04DANA",
+        "k": 1,
+        "intent": "Show me Dana's most recent post"
+      },
+      "raw_invocation": "recall query --author U04DANA --k 1 --intent \"Show me Dana's most recent post\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "--author",
+        "U04DANA",
+        "--k",
+        "1",
+        "--intent",
+        "Show me Dana's most recent post",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1789149930.000809"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1789149930.000809"
+        ],
+        "item_refs": [
+          "movies/mid-tier-take#4"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 2,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 1, returned 1: 1 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 1,
+      "elapsed_seconds": 0.64
+    },
+    {
+      "query_id": "recallbot-latest",
+      "category": "recency",
+      "question": "Find the three most recent posts by recall-bot across all channels",
+      "plan": {
+        "mode": "",
+        "text": "",
+        "author": "B08RECALL",
+        "k": 3,
+        "intent": "Find the three most recent posts by recall-bot across all channels"
+      },
+      "raw_invocation": "recall query --author B08RECALL --k 3 --intent \"Find the three most recent posts by recall-bot across all channels\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "--author",
+        "B08RECALL",
+        "--k",
+        "3",
+        "--intent",
+        "Find the three most recent posts by recall-bot across all channels",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788771600.000520",
+        "1788166800.000519",
+        "1787742962.000542"
+      ],
+      "expected": {
+        "kind": "item_set",
+        "item_ids": [
+          "1788771600.000520",
+          "1788166800.000519",
+          "1787742962.000542"
+        ],
+        "item_refs": [
+          "general/digest-w6#0",
+          "general/digest-w5#0",
+          "general/botmention-1#1"
+        ],
+        "tolerance": {
+          "exact": "A",
+          "near": "B",
+          "near_threshold": 2,
+          "far": "C",
+          "wrong": "F"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "exact set match; expected 3, returned 3: 3 hit, 0 missed, 0 extra (recall 100%)",
+      "envelopes": 3,
+      "elapsed_seconds": 0.69
+    },
+    {
+      "query_id": "crate-training",
+      "category": "semantic-topic",
+      "question": "Any advice on crate training a puppy?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "crate training puppy",
+        "channel": "C04DOGS",
+        "k": 15,
+        "intent": "Any advice on crate training a puppy?"
+      },
+      "raw_invocation": "recall query \"crate training puppy\" --scope C04DOGS --mode hybrid --k 15 --intent \"Any advice on crate training a puppy?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "crate training puppy",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C04DOGS",
+        "--k",
+        "15",
+        "--intent",
+        "Any advice on crate training a puppy?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1785870300.000186",
+        "1785870362.000187",
+        "1785870597.000189",
+        "1785870807.000192",
+        "1785871070.000195",
+        "1785871337.000197",
+        "1788201900.000246",
+        "1788201962.000247",
+        "1788202197.000249",
+        "1788202407.000252",
+        "1788202551.000253",
+        "1788202592.000254",
+        "1788202785.000256",
+        "1788202937.000257",
+        "1789072200.000310",
+        "1789072262.000311",
+        "1789072361.000312",
+        "1787408100.000274",
+        "1787408162.000275",
+        "1787408261.000276",
+        "1786742100.000296",
+        "1786742162.000297",
+        "1786742261.000298",
+        "1786482000.000263",
+        "1786482062.000264",
+        "1786482161.000265",
+        "1788467400.000307",
+        "1788622862.000285",
+        "1788622961.000286",
+        "1788623097.000287",
+        "1786994100.000220",
+        "1786994162.000221",
+        "1786994261.000222",
+        "1786994397.000223",
+        "1786994430.000224",
+        "1786994500.000225",
+        "1786994607.000226",
+        "1786994751.000227",
+        "1786994792.000228",
+        "1786994870.000229",
+        "1786994985.000230",
+        "1786995137.000231",
+        "1786995186.000232",
+        "1786995272.000233",
+        "1786387200.000198",
+        "1786387262.000199",
+        "1786387497.000201",
+        "1786387530.000202",
+        "1786387600.000203",
+        "1786387851.000205",
+        "1786387892.000206",
+        "1786387970.000207",
+        "1787860262.000278",
+        "1787860361.000279",
+        "1788891900.000288",
+        "1788892197.000291",
+        "1786206000.000292",
+        "1786206062.000293",
+        "1786206161.000294",
+        "1786206297.000295",
+        "1788379800.000280",
+        "1788379862.000281",
+        "1786800000.000266",
+        "1786800062.000267",
+        "1786800161.000268",
+        "1786800297.000269"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "crate",
+          "biscuit"
+        ],
+        "should_contain": [
+          "blanket",
+          "whining",
+          "dana"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 5/5 terms present",
+      "envelopes": 15,
+      "elapsed_seconds": 0.63
+    },
+    {
+      "query_id": "dog-recall-command",
+      "category": "semantic-topic",
+      "question": "How did Dana teach her dog to come when called?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "recall training come when called",
+        "channel": "C04DOGS",
+        "author": "U04DANA",
+        "k": 15,
+        "intent": "How did Dana teach her dog to come when called?"
+      },
+      "raw_invocation": "recall query \"recall training come when called\" --author U04DANA --scope C04DOGS --mode hybrid --k 15 --intent \"How did Dana teach her dog to come when called?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "recall training come when called",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C04DOGS",
+        "--author",
+        "U04DANA",
+        "--k",
+        "15",
+        "--intent",
+        "How did Dana teach her dog to come when called?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1786482000.000263",
+        "1786645200.000208",
+        "1786645262.000209",
+        "1786645497.000211",
+        "1786645600.000213",
+        "1786645851.000215",
+        "1786645970.000217",
+        "1786646237.000219",
+        "1788201900.000246",
+        "1788201962.000247",
+        "1788202230.000250",
+        "1788202407.000252",
+        "1788202592.000254",
+        "1788202937.000257",
+        "1785870300.000186",
+        "1785870362.000187",
+        "1785870597.000189",
+        "1785870700.000191",
+        "1785870951.000193",
+        "1785871070.000195",
+        "1789072200.000310",
+        "1787602200.000234",
+        "1787602361.000236",
+        "1787602530.000238",
+        "1787602892.000242",
+        "1787603237.000245",
+        "1787172362.000271",
+        "1786387262.000199",
+        "1786387600.000203",
+        "1786387970.000207",
+        "1787751761.000305",
+        "1787408261.000276",
+        "1788892197.000291",
+        "1786994162.000221",
+        "1786994607.000226",
+        "1786995137.000231",
+        "1786800062.000267",
+        "1786800297.000269",
+        "1787252462.000300",
+        "1786048497.000261"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "recall",
+          "biscuit"
+        ],
+        "should_contain": [
+          "long line",
+          "treats",
+          "dana"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 5/5 terms present",
+      "envelopes": 15,
+      "elapsed_seconds": 0.66
+    },
+    {
+      "query_id": "khruangbin-gig",
+      "category": "semantic-topic",
+      "question": "Is anyone going to the Khruangbin show?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "Khruangbin show",
+        "channel": "C06MUSIC",
+        "k": 10,
+        "intent": "Is anyone going to the Khruangbin show?"
+      },
+      "raw_invocation": "recall query \"Khruangbin show\" --scope C06MUSIC --mode hybrid --k 10 --intent \"Is anyone going to the Khruangbin show?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "Khruangbin show",
+        "--mode",
+        "hybrid",
+        "--scope",
+        "C06MUSIC",
+        "--k",
+        "10",
+        "--intent",
+        "Is anyone going to the Khruangbin show?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1787596200.000877",
+        "1787596262.000878",
+        "1787596361.000879",
+        "1787596497.000880",
+        "1787596600.000882",
+        "1787596707.000883",
+        "1787596851.000884",
+        "1787596892.000885",
+        "1787596970.000886",
+        "1788102600.000925",
+        "1788102662.000926",
+        "1788102761.000927",
+        "1788102897.000928",
+        "1788705000.000937",
+        "1788705062.000938",
+        "1788705161.000939",
+        "1788705297.000940",
+        "1788705330.000941",
+        "1786118400.000836",
+        "1786118462.000837",
+        "1786118561.000838",
+        "1786118697.000839",
+        "1786118730.000840",
+        "1786118800.000841",
+        "1786118907.000842",
+        "1786119051.000843",
+        "1786119092.000844",
+        "1786723200.000846",
+        "1786723361.000848",
+        "1786723497.000849",
+        "1786723530.000850",
+        "1786723600.000851",
+        "1786723707.000852",
+        "1786723851.000853",
+        "1786723892.000854",
+        "1789142400.000942",
+        "1789142462.000943",
+        "1789142561.000944",
+        "1789142697.000945",
+        "1789142730.000946",
+        "1789142907.000948",
+        "1789143051.000949",
+        "1789143092.000950",
+        "1789143170.000951",
+        "1787522400.000921",
+        "1787522462.000922",
+        "1787522561.000923",
+        "1787522697.000924",
+        "1787173800.000897",
+        "1787173862.000898",
+        "1787173961.000899",
+        "1787174097.000900",
+        "1787174130.000901",
+        "1787174307.000903",
+        "1787174451.000904",
+        "1788537600.000905",
+        "1788537662.000906",
+        "1788537761.000907",
+        "1788537897.000908",
+        "1788538000.000910",
+        "1788538107.000911",
+        "1788538251.000912",
+        "1788538292.000913",
+        "1786998000.000855",
+        "1786998062.000856",
+        "1786998161.000857",
+        "1786998297.000858",
+        "1786998330.000859",
+        "1786998400.000860",
+        "1786998651.000862",
+        "1786998692.000863",
+        "1786998770.000864",
+        "1786998885.000865",
+        "1786999037.000866"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "khruangbin",
+          "paramount"
+        ],
+        "should_contain": [
+          "presale",
+          "tickets"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "C",
+      "score": 0.75,
+      "reasoning": "3/4 terms present; missing should: tickets",
+      "envelopes": 10,
+      "elapsed_seconds": 0.63
+    },
+    {
+      "query_id": "pizza-dough",
+      "category": "semantic-topic",
+      "question": "How do I make pizza dough at home?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "pizza dough recipe",
+        "k": 10,
+        "intent": "How do I make pizza dough at home?"
+      },
+      "raw_invocation": "recall query \"pizza dough recipe\" --mode hybrid --k 10 --intent \"How do I make pizza dough at home?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "pizza dough recipe",
+        "--mode",
+        "hybrid",
+        "--k",
+        "10",
+        "--intent",
+        "How do I make pizza dough at home?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1786389600.000330",
+        "1786389761.000332",
+        "1786389897.000333",
+        "1786389930.000334",
+        "1786390000.000335",
+        "1786728600.000521",
+        "1786728761.000523",
+        "1786728930.000525",
+        "1786729107.000527",
+        "1786729292.000529",
+        "1786729370.000530",
+        "1786729485.000531",
+        "1786957200.000517",
+        "1786565700.000676",
+        "1786566737.000687",
+        "1788084000.000487",
+        "1788084330.000491",
+        "1788084400.000492",
+        "1787008230.000347",
+        "1787220000.000091",
+        "1787220062.000092",
+        "1787220161.000093",
+        "1786994162.000221",
+        "1786994397.000223",
+        "1786995272.000233",
+        "1787181322.000351",
+        "1786968300.000342",
+        "1786968362.000343",
+        "1786968630.000346"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "dough"
+        ],
+        "should_contain": [
+          "ferment",
+          "flour",
+          "broiler"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 4/4 terms present",
+      "envelopes": 10,
+      "elapsed_seconds": 0.67
+    },
+    {
+      "query_id": "smoking-meat",
+      "category": "semantic-topic",
+      "question": "Who has been smoking meat lately and how did it go?",
+      "plan": {
+        "mode": "hybrid",
+        "text": "smoking meat brisket",
+        "k": 15,
+        "intent": "Who has been smoking meat lately and how did it go?"
+      },
+      "raw_invocation": "recall query \"smoking meat brisket\" --mode hybrid --k 15 --intent \"Who has been smoking meat lately and how did it go?\"",
+      "argv": [
+        "--state-dir",
+        "/tmp/claude-1000/-home-horde-projects-semantic-search-project/296edc8a-9fde-431f-8f73-72e042a8235f/scratchpad/b3pi-tmp/T11/recall-eval-state-809965038",
+        "query",
+        "smoking meat brisket",
+        "--mode",
+        "hybrid",
+        "--k",
+        "15",
+        "--intent",
+        "Who has been smoking meat lately and how did it go?",
+        "--json"
+      ],
+      "returned_item_ids": [
+        "1788625961.000620",
+        "1786111497.000449",
+        "1786791761.000419",
+        "1786792107.000423",
+        "1788352111.000379",
+        "1788550497.000511",
+        "1788807737.000404",
+        "1785949920.000313",
+        "1785950217.000316",
+        "1788300900.000367",
+        "1788300962.000368",
+        "1788771600.000520",
+        "1788621600.000465",
+        "1788621930.000469",
+        "1787772280.000360",
+        "1787772424.000361",
+        "1787767380.000354",
+        "1787767677.000357",
+        "1787767710.000358",
+        "1787927462.000427",
+        "1787927697.000429",
+        "1787774302.000363",
+        "1787774618.000366",
+        "1788888566.000078",
+        "1788888767.000080"
+      ],
+      "expected": {
+        "kind": "content_check",
+        "must_contain": [
+          "brisket",
+          "smoker"
+        ],
+        "should_contain": [
+          "bob",
+          "hickory",
+          "kamado"
+        ],
+        "grade_thresholds": {
+          "A": "100%",
+          "B": "\u003e=80%",
+          "C": "\u003e=50%",
+          "F": "\u003c50%"
+        }
+      },
+      "grade": "A",
+      "score": 1,
+      "reasoning": "all terms present; 5/5 terms present",
+      "envelopes": 15,
+      "elapsed_seconds": 0.68
+    }
+  ],
+  "rollup": {
+    "A": 17,
+    "B": 4,
+    "C": 3,
+    "D": 0,
+    "F": 2
+  },
+  "category_rollup": {
+    "cross-channel-topic": {
+      "A": 2,
+      "B": 0,
+      "C": 0,
+      "D": 0,
+      "F": 0
+    },
+    "current-decision": {
+      "A": 1,
+      "B": 4,
+      "C": 0,
+      "D": 0,
+      "F": 1
+    },
+    "describe-author": {
+      "A": 1,
+      "B": 0,
+      "C": 0,
+      "D": 0,
+      "F": 1
+    },
+    "exact-token": {
+      "A": 2,
+      "B": 0,
+      "C": 0,
+      "D": 0,
+      "F": 0
+    },
+    "filter-by-author-and-topic": {
+      "A": 2,
+      "B": 0,
+      "C": 0,
+      "D": 0,
+      "F": 0
+    },
+    "find-conversation": {
+      "A": 2,
+      "B": 0,
+      "C": 2,
+      "D": 0,
+      "F": 0
+    },
+    "recency": {
+      "A": 3,
+      "B": 0,
+      "C": 0,
+      "D": 0,
+      "F": 0
+    },
+    "semantic-topic": {
+      "A": 4,
+      "B": 0,
+      "C": 1,
+      "D": 0,
+      "F": 0
+    }
+  }
+}
