@@ -74,22 +74,32 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 // Internally delegates to querySemanticWithVec to share the query
 // vector with the chunk semantic leg when called from queryHybrid.
 func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
-	envs, _, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
+	envs, _, _, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
 	return envs, err
 }
 
 // querySemanticWithVec is the body of querySemantic that also returns the
-// query vector. Used by queryHybrid to share one EmbedOne call across the
-// item semantic leg and the chunk semantic leg — satisfying the SR-9 single-
-// EmbedOne-per-semantic-query invariant. The returned vector is nil when no
-// embedding was issued (empty candidates, trivial-empty filter, nil emb).
-func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, []float32, error) {
+// query vector and the filtered candidate population. Used by Query (and
+// through queryHybrid) to feed the direct chunk legs without repeating
+// work:
+//
+//   - The vector lets the chunk semantic leg share this leg's one EmbedOne
+//     call (SR-9 single-EmbedOne-per-semantic-query invariant). It is nil
+//     when no embedding was issued (empty candidates, trivial-empty
+//     filter, nil emb).
+//   - candIDs are the IDs of every item passing all active filters (the
+//     KNN candidate set), which the chunk legs reuse as their pair-
+//     filtered constituent restriction (chunkConstituentFilter) instead
+//     of re-scanning. Non-nil once resolved, even when empty; nil only
+//     when the function returned before resolving it (trivial-empty
+//     filter, or an error).
+func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) (envs []coretype.Envelope, vec []float32, candIDs []int64, err error) {
 	if emb == nil {
-		return nil, nil, ErrEmbedderNotConfigured
+		return nil, nil, nil, ErrEmbedderNotConfigured
 	}
 	k, err := validateK(req.K)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if retrievalLimit > 0 {
 		k = retrievalLimit
@@ -101,33 +111,18 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 	// filter is a valid filter with a by-construction empty result;
 	// return without touching either the store or the embedder.
 	if req.Filter.TrivialEmpty() {
-		return envelopes, nil, nil
+		return envelopes, nil, nil, nil
 	}
 
-	// Filter-first: resolve the candidate population via ListItems,
-	// then let matchesItem reject rows on pair predicates. This is the
-	// SAME filter path browse/lexical use — SR-1.6's "one shared
-	// evaluation site" is preserved because filter.matchesItem is the
-	// only pair evaluator called anywhere.
-	lf := store.ListFilter{
-		Source:          req.Filter.source,
-		Scope:           req.Filter.scope,
-		After:           req.Filter.after,
-		Before:          req.Filter.before,
-		Author:          req.Filter.author,
-		WithAnnotations: req.Filter.HasPairs(),
-	}
-	items, err := s.ListItems(ctx, lf)
+	// Filter-first: resolve the candidate population (filteredItems).
+	items, err := filteredItems(ctx, s, req.Filter)
 	if err != nil {
-		return nil, nil, fmt.Errorf("core.querySemantic: list items: %w", err)
+		return nil, nil, nil, fmt.Errorf("core.querySemantic: list items: %w", err)
 	}
 
-	candIDs := make([]int64, 0, len(items))
+	candIDs = make([]int64, 0, len(items))
 	byID := make(map[int64]coretype.Item, len(items))
 	for _, it := range items {
-		if !req.Filter.matchesItem(it) {
-			continue
-		}
 		candIDs = append(candIDs, it.ID)
 		byID[it.ID] = it
 	}
@@ -137,7 +132,7 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 	// saves the TEI round-trip when a caller narrows to an impossible
 	// filter — same "cheap when trivial" posture as browse/lexical.
 	if len(candIDs) == 0 {
-		return envelopes, nil, nil
+		return envelopes, nil, candIDs, nil
 	}
 
 	// One synchronous EmbedOne. The query hot path is single-shot: we
@@ -146,9 +141,9 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 	// backend is unreachable, forward the typed error so the CLI can
 	// render "embedding backend unreachable" rather than a silent
 	// empty result.
-	vec, err := emb.EmbedOne(ctx, req.Text)
+	vec, err = emb.EmbedOne(ctx, req.Text)
 	if err != nil {
-		return nil, nil, fmt.Errorf("core.querySemantic: embed: %w", err)
+		return nil, nil, nil, fmt.Errorf("core.querySemantic: embed: %w", err)
 	}
 
 	hits, err := s.SemanticSearch(ctx, store.SemanticQuery{
@@ -159,7 +154,7 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 		K:            k,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("core.querySemantic: knn: %w", err)
+		return nil, nil, nil, fmt.Errorf("core.querySemantic: knn: %w", err)
 	}
 
 	for _, h := range hits {
@@ -176,7 +171,37 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 		}
 	}
 
-	return envelopes, vec, nil
+	return envelopes, vec, candIDs, nil
+}
+
+// filteredItems resolves the filter-first item population: every item
+// passing all active filters. First-class dimensions are pushed to
+// ListItems; pair predicates are evaluated in Go through matchesItem —
+// the SAME filter path browse/lexical use, so SR-1.6's "one shared
+// evaluation site" is preserved (filter.matchesItem is the only pair
+// evaluator called anywhere). Returned items carry Annotations when f
+// has pairs. Errors are ListItems errors, returned unwrapped for the
+// caller to name its own operation.
+func filteredItems(ctx context.Context, s *store.Store, f Filter) ([]coretype.Item, error) {
+	lf := store.ListFilter{
+		Source:          f.source,
+		Scope:           f.scope,
+		After:           f.after,
+		Before:          f.before,
+		Author:          f.author,
+		WithAnnotations: f.HasPairs(),
+	}
+	items, err := s.ListItems(ctx, lf)
+	if err != nil {
+		return nil, err
+	}
+	passing := items[:0]
+	for _, it := range items {
+		if f.matchesItem(it) {
+			passing = append(passing, it)
+		}
+	}
+	return passing, nil
 }
 
 // semanticEnvelope maps one (Item, score) pair to the SR-5.5 envelope

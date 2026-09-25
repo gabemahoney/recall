@@ -27,6 +27,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -401,11 +402,13 @@ type KNNQuery struct {
 //   - `kind = ?`          — required; item vs chunk
 //   - `source = ?`        — optional partition filter
 //   - `scope = ?`         — optional partition filter
-//   - `row_key IN (...)`  — SR-5.2 filter-first pushdown; added
-//     when q.CandidateIDs is non-empty. The IN-set is composed of
-//     `<kind>:<id>` row keys built from q.Kind + q.CandidateIDs so
-//     the vec0 layer never sees raw item IDs — the encoding stays
-//     inside this file per SR-1.4.
+//   - `row_key IN (SELECT value FROM json_each(?))` — SR-5.2
+//     filter-first pushdown, which vec0 applies before the top-k;
+//     added when q.CandidateIDs is non-empty. The IN-set is composed
+//     of row keys built from q.Kind + q.CandidateIDs (see
+//     embeddingRowKey) and bound as one JSON array, so the vec0 layer
+//     never sees raw item IDs — the encoding stays inside this file
+//     per SR-1.4.
 //
 // If no active model ID is recorded, KNNSearch returns
 // ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
@@ -455,21 +458,36 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	}
 	if len(q.CandidateIDs) > 0 {
 		// SR-5.2 pushdown: constrain vec0 to the caller-supplied
-		// candidate row-key set. Building the placeholders inside the
-		// single KNN constructor keeps the row_key encoding (see
+		// candidate row-key set. Building the keys inside the single
+		// KNN constructor keeps the row_key encoding (see
 		// embeddingRowKey) grep-audited to this file; core never
 		// constructs raw row_keys.
-		ph := make([]string, len(q.CandidateIDs))
+		//
+		// The set binds as ONE JSON-array parameter unnested by
+		// json_each, not one placeholder per key, so an arbitrarily
+		// large candidate population stays within SQLite's
+		// bind-variable limit. The subquery form also keeps the
+		// predicate an IN for any set size: SQLite rewrites a
+		// one-element literal `IN (?)` to `= ?`, which vec0 applies
+		// AFTER the top-k rather than as a KNN pre-filter, so a lone
+		// candidate outside the unfiltered top-k would be silently
+		// lost. vec0 uses the IN set only for membership, so a
+		// duplicate key adds no row.
+		keys := make([]string, len(q.CandidateIDs))
 		for i, id := range q.CandidateIDs {
-			ph[i] = "?"
 			// row_key encodes model_id (E15 coexistence). Build the
 			// candidate keys under the currently-active model — the
 			// KNN's model_id filter above already scopes to `active`,
 			// so old-model rows can never leak in regardless of the
 			// caller's CandidateIDs.
-			args = append(args, embeddingRowKey(q.Kind, id, active))
+			keys[i] = embeddingRowKey(q.Kind, id, active)
 		}
-		conds = append(conds, "row_key IN ("+strings.Join(ph, ",")+")")
+		keysJSON, err := json.Marshal(keys)
+		if err != nil {
+			return nil, fmt.Errorf("store.KNNSearch: encode candidate keys: %w", err)
+		}
+		conds = append(conds, "row_key IN (SELECT value FROM json_each(?))")
+		args = append(args, string(keysJSON))
 	}
 
 	query := `SELECT row_key, distance

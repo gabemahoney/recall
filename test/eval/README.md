@@ -153,7 +153,12 @@ empty or none of it was delivered).
   matched every query term, so a message the reader sees can go
   ungraded — a reversal shown in the chunk can count as absent. The
   `cd-notes-fact/b3pi-run18-F-matched-only` pin in
-  `current_decision_e2e_test.go` documents this.
+  `current_decision_e2e_test.go` documents this. Filters narrow the list
+  the same way: under `--author`, `--filter`, `--after` or `--before`,
+  `matched_constituents` holds only the messages that pass every filter
+  on their own, so a chunk's other-author or out-of-window messages are
+  shown but ungraded (docs/reference/surfaces.md, "Filters on chunk
+  envelopes").
 - Neutral extras are counted in `reasoning` but do not affect the
   grade; this kind measures stale versus current, not precision.
 - D is never emitted, as with the other kinds.
@@ -440,7 +445,8 @@ example.
   `channels:` so the planner roster stays legacy-first; add no users.
 - **Authors no legacy plan filters on.** Post only as users that no
   legacy query or recorded legacy plan filters by author, so no
-  author-filtered item leg changes (`#zine` uses grace and frank).
+  author-filtered leg (item or chunk) changes (`#zine` uses grace and
+  frank).
 - **New concept names sort last.** The fake embedder assigns axes in
   concept-name order, so new names must sort after every existing name
   (e.g. a `zine-*` prefix); the existing axes then stay bit-identical.
@@ -467,13 +473,11 @@ example.
   legacy query, and never loosen these tests. Vocabulary rules cannot
   remove two effects — FTS5 BM25 corpus-wide statistics, and new vectors
   filling the tail of a semantic leg that no author filter restricts
-  (unfiltered plans, and every chunk leg, which ignores `--author`) — so
-  the new storyline can change a legacy `returned_item_ids` without
-  changing its grade; only `TestLegacyNonPerturbation` detects a grade
-  change. That holds for the recorded plans only. A fresh live plan can
-  still shift a legacy grade — e.g. an author-filtered hybrid plan whose
-  chunk leg returns new-channel items, because chunk legs ignore
-  `--author` and `--filter` (bug b.x4h) — so compare legacy categories
+  (plans without `--author`) — so the new storyline can change a legacy
+  `returned_item_ids` without changing its grade; only
+  `TestLegacyNonPerturbation` detects a grade change. That holds for the recorded plans only. A fresh live plan can
+  still shift a legacy grade — e.g. an unfiltered plan whose query text
+  shares a token with the new messages — so compare legacy categories
   across live runs per the Comparability rule in "Interpreting the
   grade".
 

@@ -47,11 +47,47 @@ package core
 // semantic meaning; all constituents are marked as matched (the semantic
 // relevance of the chunk implies all its content is relevant).
 //
-// # Scope / time filtering in SQL
+// # Filter admission (SR-5.2)
 //
-// Unlike the spike, first-class filter dimensions (source, scope, after,
-// before) are pushed into the SQL query in LexicalSearchChunks and into
-// ListChunkIDs for the semantic leg — no post-hoc Go-side filtering.
+// Both legs apply chunkify.go's "# Admission (SR-5.2)" rule, deciding
+// "passed all active filters" per constituent (passingConstituents /
+// Filter.admitsItem): ONE constituent must pass every active filter at
+// once. Specific to this file: the admitted list is the leg's hit list
+// above intersected with the passing set, and a chunk whose
+// intersection is empty is suppressed.
+//
+//   - KNN: every constituent is a hit, so MatchedConstituents is exactly
+//     the passing constituents.
+//   - FTS: the token-matching constituents that pass. The all-
+//     constituents fallback fires only when NO constituent token-matches,
+//     as it does unfiltered, so a filter only ever removes constituents
+//     from, or suppresses, the unfiltered hit; it never marks a
+//     non-token-matching constituent as matched.
+//
+// With no filter, or only --source / --scope, every constituent passes
+// (WriteChunk rejects a constituent whose source or scope differs from
+// its chunk's), so admission is a no-op and both legs return every hit.
+//
+// # Filter-first retrieval
+//
+// Source, scope and time are pushed into LexicalSearchChunks and
+// ListChunkIDs as a chunk-level pre-filter (time as span overlap). When
+// --author or a --filter pair is active, both store calls also take a
+// store.ConstituentFilter (chunkConstituentFilter) that keeps only
+// chunks with >= 1 constituent passing every active filter, so k is
+// taken over the admissible chunks, as on the item legs, rather than
+// spent on chunks admission then rejects. The chunk KNN leg's top-k is
+// therefore final. The chunk FTS leg can still suppress an admissible
+// chunk whose passing constituents do not token-match, so with a
+// restriction it fetches its ranked list uncapped and admits k at a
+// time until k slots fill (appendChunkLexicalHits).
+//
+// Depth caveat: --after / --before alone add no restriction (the
+// chunk-level span overlap only), so a hit left with no admitted
+// constituent (none inside the window, or on the FTS leg none inside it
+// that token-matches) can take a slot and then be suppressed. A chunk
+// lying wholly inside the window always admits, so only chunks
+// straddling a window bound are exposed.
 //
 // # K coordination
 //
@@ -97,9 +133,20 @@ import (
 // MatchedConstituents on each new chunk envelope is restricted to
 // constituents whose own item text contains at least one of the query tokens
 // (case-insensitive). This is the precision-regression fix for exact-token
-// item_set queries.
+// item_set queries. That list is then narrowed to the constituents passing
+// every active filter, and a chunk with none is suppressed (SR-5.2
+// admission, see the file header and chunkify.go).
 //
-// k controls the retrieval depth for the chunk FTS leg.
+// k is the leg's depth: it fills at most k slots, walking the FTS ranking
+// in order, where a slot is one hit that is admitted (a new envelope) or
+// already represented in envs (deduplicated). Without a constituent
+// restriction (cf == nil) the store's LIMIT k is that cap, so every
+// returned hit is considered. With one (--author or a --filter pair), the
+// store keeps only chunks with a passing constituent, but the token-
+// precision intersection can still suppress a hit, so the ranked list is
+// fetched uncapped and hydrated k hits at a time until k slots fill or the
+// list runs out. That mirrors queryLexicalImpl's cap-after-filtering, and
+// hydration stops as soon as k slots fill.
 func appendChunkLexicalHits(
 	ctx context.Context,
 	s *store.Store,
@@ -108,8 +155,11 @@ func appendChunkLexicalHits(
 	envs []coretype.Envelope,
 	k int,
 	anyToken bool,
+	cf *store.ConstituentFilter,
 ) ([]coretype.Envelope, error) {
-	if !req.hasText() {
+	// Trivial-empty short-circuit mirrors the item legs: an After>Before
+	// filter admits no constituent, so skip the FTS scan entirely.
+	if !req.hasText() || req.Filter.TrivialEmpty() {
 		return envs, nil
 	}
 
@@ -120,7 +170,11 @@ func appendChunkLexicalHits(
 		Before: req.Filter.before,
 	}
 
-	ftsHits, err := s.LexicalSearchChunks(ctx, req.Text, lf, k, anyToken)
+	limit := k
+	if cf != nil {
+		limit = 0
+	}
+	ftsHits, err := s.LexicalSearchChunks(ctx, req.Text, lf, cf, limit, anyToken)
 	if err != nil {
 		return nil, fmt.Errorf("core.appendChunkLexicalHits: fts chunks: %w", err)
 	}
@@ -133,39 +187,66 @@ func appendChunkLexicalHits(
 	// double-count the same chunk.
 	existingChunkMinIDs := existingChunkMinIDSet(envs)
 
-	// Collect all FTS chunk IDs and their scores. We'll post-filter to
-	// newChunkIDs after a preliminary chunk-row fetch for dedup.
-	allChunkIDs := make([]int64, 0, len(ftsHits))
-	scoreByChunkID := make(map[int64]float64, len(ftsHits))
-	for _, h := range ftsHits {
-		scoreByChunkID[h.ChunkID] = h.Score
-		allChunkIDs = append(allChunkIDs, h.ChunkID)
+	// Query tokens for MatchedConstituents precision filtering (case-insensitive).
+	queryTokens := strings.Fields(strings.ToLower(req.Text))
+
+	var newEnvs []coretype.Envelope
+	slots := k
+	for start := 0; start < len(ftsHits) && slots > 0; start += k {
+		window := ftsHits[start:min(start+k, len(ftsHits))]
+		newEnvs, slots, err = appendChunkLexicalWindow(ctx, s, req, mode, window, existingChunkMinIDs, queryTokens, newEnvs, slots)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(newEnvs) == 0 {
+		return envs, nil
+	}
+	return append(envs, newEnvs...), nil
+}
+
+// appendChunkLexicalWindow hydrates one rank-ordered window of chunk FTS
+// hits and appends each admitted hit's envelope to newEnvs, spending one of
+// the remaining slots per hit that is admitted or already represented in
+// existingChunkMinIDs, in rank order, and stopping when none remain. It
+// returns the extended newEnvs and the slots left.
+func appendChunkLexicalWindow(
+	ctx context.Context,
+	s *store.Store,
+	req QueryRequest,
+	mode coretype.RetrievalMode,
+	window []store.ChunkLexicalHit,
+	existingChunkMinIDs map[int64]struct{},
+	queryTokens []string,
+	newEnvs []coretype.Envelope,
+	slots int,
+) ([]coretype.Envelope, int, error) {
+	windowIDs := make([]int64, 0, len(window))
+	for _, h := range window {
+		windowIDs = append(windowIDs, h.ChunkID)
 	}
 
 	// Preliminary chunk-row fetch (constituent IDs only, no item reads):
 	// used solely to compute newChunkIDs for dedup against existing
 	// envelopes. Constituent membership is write-once after chunk
 	// creation, so reading it outside the snapshot is safe here.
-	allChunks, err := s.ChunksByIDs(ctx, allChunkIDs)
+	allChunks, err := s.ChunksByIDs(ctx, windowIDs)
 	if err != nil {
-		return nil, fmt.Errorf("core.appendChunkLexicalHits: hydrate chunk rows: %w", err)
+		return nil, 0, fmt.Errorf("core.appendChunkLexicalHits: hydrate chunk rows: %w", err)
 	}
 
-	// Filter out chunks already represented in envs (same smallest
-	// constituent ID → same chunk, already folded by chunkifyEnvelopes).
-	newChunkIDs := make([]int64, 0, len(allChunkIDs))
-	for _, chunkID := range allChunkIDs {
-		ch, ok := allChunks[chunkID]
-		if !ok {
-			continue
-		}
-		minID := smallestInt64(ch.ConstituentItemIDs)
-		if _, exists := existingChunkMinIDs[minID]; !exists {
+	// Chunks already represented in envs (same smallest constituent ID →
+	// same chunk, already folded by chunkifyEnvelopes) are not re-emitted.
+	isDup := func(chunkID int64) bool {
+		_, dup := existingChunkMinIDs[smallestInt64(allChunks[chunkID].ConstituentItemIDs)]
+		return dup
+	}
+	newChunkIDs := make([]int64, 0, len(windowIDs))
+	for _, chunkID := range windowIDs {
+		if _, ok := allChunks[chunkID]; ok && !isDup(chunkID) {
 			newChunkIDs = append(newChunkIDs, chunkID)
 		}
-	}
-	if len(newChunkIDs) == 0 {
-		return envs, nil
 	}
 
 	// SR-2.3: fetch only the new chunks and their constituent items in a
@@ -173,18 +254,31 @@ func appendChunkLexicalHits(
 	// cannot yield a chunk row referencing a missing constituent (the
 	// "constituent missing from hydration set" invariant in
 	// buildChunkEnvelope). Items for filtered-out duplicate chunks are
-	// not fetched (over-hydration fix).
-	chunks, items, err := s.ReadDirectChunkSnapshot(ctx, newChunkIDs)
-	if err != nil {
-		return nil, fmt.Errorf("core.appendChunkLexicalHits: snapshot read: %w", err)
+	// not fetched (over-hydration fix). Annotations are hydrated in the
+	// same snapshot only when pair predicates need them for admission.
+	var (
+		chunks map[int64]*coretype.Chunk
+		items  map[int64]coretype.Item
+	)
+	if len(newChunkIDs) > 0 {
+		chunks, items, err = s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs())
+		if err != nil {
+			return nil, 0, fmt.Errorf("core.appendChunkLexicalHits: snapshot read: %w", err)
+		}
 	}
 
-	// Query tokens for MatchedConstituents precision filtering (case-insensitive).
-	queryTokens := strings.Fields(strings.ToLower(req.Text))
-
-	var newEnvs []coretype.Envelope
-	for _, chunkID := range newChunkIDs {
-		ch, ok := chunks[chunkID]
+	for _, h := range window {
+		if slots == 0 {
+			break
+		}
+		if _, ok := allChunks[h.ChunkID]; !ok {
+			continue
+		}
+		if isDup(h.ChunkID) {
+			slots--
+			continue
+		}
+		ch, ok := chunks[h.ChunkID]
 		if !ok {
 			continue
 		}
@@ -194,7 +288,7 @@ func appendChunkLexicalHits(
 			// Missing constituent — store invariant violation; skip.
 			continue
 		}
-		env.Score = scoreByChunkID[chunkID]
+		env.Score = h.Score
 
 		// MatchedConstituents: for FTS hits, only include constituents
 		// whose own text contains at least one query token. This restricts
@@ -210,15 +304,22 @@ func appendChunkLexicalHits(
 			// on edge cases.
 			matched = allConstituents(ch, items)
 		}
+		// SR-5.2 admission (chunkify.go "# Admission (SR-5.2)"): keep only
+		// the hit constituents that pass every active filter; suppress the
+		// chunk when none do. The fallback above is deliberately decided
+		// BEFORE filtering, on token matches alone, so a filter can never
+		// promote a non-token-matching constituent into the matched list
+		// (see the file header's "Filter admission" section).
+		matched = passingConstituents(matched, items, req.Filter)
+		if len(matched) == 0 {
+			continue
+		}
 		env.MatchedConstituents = matched
 
 		newEnvs = append(newEnvs, env)
+		slots--
 	}
-
-	if len(newEnvs) == 0 {
-		return envs, nil
-	}
-	return append(envs, newEnvs...), nil
+	return newEnvs, slots, nil
 }
 
 // appendChunkSemanticHits adds direct KNN chunk hits to the envelope list
@@ -226,7 +327,14 @@ func appendChunkLexicalHits(
 // leg to satisfy the single-EmbedOne-per-query invariant, SR-9).
 //
 // MatchedConstituents is set to all constituents: a KNN hit on a chunk means
-// the whole chunk's semantic content is relevant.
+// the whole chunk's semantic content is relevant. That list is then narrowed
+// to the constituents passing every active filter, and a chunk with none is
+// suppressed (SR-5.2 admission, see the file header and chunkify.go). With
+// no filter dimension active every constituent passes.
+//
+// cf is the constituent restriction from chunkConstituentFilter (nil when
+// neither --author nor a --filter pair is active). It narrows the KNN
+// candidate set, so the top-k is taken over admissible chunks only.
 func appendChunkSemanticHits(
 	ctx context.Context,
 	s *store.Store,
@@ -235,16 +343,21 @@ func appendChunkSemanticHits(
 	vec []float32,
 	envs []coretype.Envelope,
 	k int,
+	cf *store.ConstituentFilter,
 ) ([]coretype.Envelope, error) {
-	// Resolve the candidate chunk ID set from the store (filter-first,
-	// mirroring how querySemantic calls ListItems for item candidates).
+	// Resolve the KNN candidate chunk IDs before ranking, as querySemantic
+	// resolves its candidate items: chunk-level source, scope and time-span
+	// overlap, plus cf's per-constituent restriction when set. The KNN ranks
+	// only these candidates, so with cf set every returned chunk has a
+	// passing constituent and admission below suppresses none; with
+	// --after / --before alone it can (file header, "Depth caveat").
 	lf := store.ListFilter{
 		Source: req.Filter.source,
 		Scope:  req.Filter.scope,
 		After:  req.Filter.after,
 		Before: req.Filter.before,
 	}
-	candidateChunkIDs, err := s.ListChunkIDs(ctx, lf)
+	candidateChunkIDs, err := s.ListChunkIDs(ctx, lf, cf)
 	if err != nil {
 		return nil, fmt.Errorf("core.appendChunkSemanticHits: list chunk ids: %w", err)
 	}
@@ -298,8 +411,9 @@ func appendChunkSemanticHits(
 	// cannot yield a chunk row referencing a missing constituent (the
 	// "constituent missing from hydration set" invariant in
 	// buildChunkEnvelope). Items for filtered-out duplicate chunks are
-	// not fetched (over-hydration fix).
-	chunks, items, err := s.ReadDirectChunkSnapshot(ctx, newChunkIDs)
+	// not fetched (over-hydration fix). Annotations are hydrated in the
+	// same snapshot only when pair predicates need them for admission.
+	chunks, items, err := s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs())
 	if err != nil {
 		return nil, fmt.Errorf("core.appendChunkSemanticHits: snapshot read: %w", err)
 	}
@@ -315,8 +429,15 @@ func appendChunkSemanticHits(
 			continue
 		}
 		env.Score = scoreByChunkID[chunkID]
-		// KNN hit: whole chunk is semantically relevant — all constituents matched.
-		env.MatchedConstituents = allConstituents(ch, items)
+		// KNN hit: whole chunk is semantically relevant — every constituent
+		// is a hit. SR-5.2 admission (chunkify.go "# Admission (SR-5.2)"):
+		// keep only those passing every active filter; suppress the chunk
+		// when none do.
+		matched := passingConstituents(allConstituents(ch, items), items, req.Filter)
+		if len(matched) == 0 {
+			continue
+		}
+		env.MatchedConstituents = matched
 		newEnvs = append(newEnvs, env)
 	}
 
@@ -400,4 +521,64 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 		})
 	}
 	return matched
+}
+
+// chunkConstituentFilter builds the SR-5.2 filter-first restriction both
+// direct chunk legs push into their store call: only chunks with >= 1
+// constituent passing every active filter on its own are candidates (file
+// header, "Filter-first retrieval"). It returns nil — no restriction, so
+// the store issues its unrestricted SQL — unless --author or a --filter
+// pair is active; source and scope cannot fail a constituent, and time
+// alone keeps the chunk-level span overlap.
+//
+// First-class dimensions (source, scope, after, before, author) are
+// evaluated per constituent in SQL. Pair predicates are evaluated only in
+// Go (SR-1.6), so with pairs the restriction also carries the IDs of the
+// items passing every filter. passingIDs is that population when the item
+// semantic leg already resolved it (semantic and hybrid modes); when nil it
+// is resolved here through the same filteredItems path.
+func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, passingIDs []int64) (*store.ConstituentFilter, error) {
+	if f.TrivialEmpty() || (f.author == "" && !f.HasPairs()) {
+		return nil, nil
+	}
+	cf := &store.ConstituentFilter{Items: store.ListFilter{
+		Source: f.source,
+		Scope:  f.scope,
+		After:  f.after,
+		Before: f.before,
+		Author: f.author,
+	}}
+	if !f.HasPairs() {
+		return cf, nil
+	}
+	if passingIDs == nil {
+		items, err := filteredItems(ctx, s, f)
+		if err != nil {
+			return nil, fmt.Errorf("core.chunkConstituentFilter: list items: %w", err)
+		}
+		passingIDs = make([]int64, 0, len(items))
+		for _, it := range items {
+			passingIDs = append(passingIDs, it.ID)
+		}
+	}
+	cf.ItemIDs = passingIDs
+	return cf, nil
+}
+
+// passingConstituents is the SR-5.2 admission step shared by both direct
+// chunk legs (chunkify.go "# Admission (SR-5.2)"). It returns the subset of
+// hits whose item passes EVERY active filter dimension on that one item
+// (Filter.admitsItem), preserving the input's constituent order. An empty
+// result means the chunk has zero passing constituents and the caller must
+// suppress it. items must carry Annotations when f.HasPairs().
+func passingConstituents(hits []coretype.Constituent, items map[int64]coretype.Item, f Filter) []coretype.Constituent {
+	passing := make([]coretype.Constituent, 0, len(hits))
+	for _, c := range hits {
+		it, ok := items[c.ItemID]
+		if !ok || !f.admitsItem(it) {
+			continue
+		}
+		passing = append(passing, c)
+	}
+	return passing
 }

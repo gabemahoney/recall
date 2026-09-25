@@ -135,16 +135,20 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
 //     chunks. A chunk row referencing an item absent from the same
 //     snapshot signals a store invariant violation — the snapshot
 //     promise guarantees that if a chunk row references an item ID, the
-//     item row observed in the same snapshot MUST be present.
+//     item row observed in the same snapshot MUST be present. When
+//     withAnnotations is true, each item's Annotations field is also
+//     populated from the same snapshot (mirrors ListFilter.WithAnnotations);
+//     callers ask for it only when pair predicates must be evaluated per
+//     constituent (SR-5.2 chunk admission, see core/query_chunk.go).
 //
 // chunkIDs is the full set of FTS or KNN hit chunk IDs (before
 // duplicate filtering). Duplicates are tolerated; an empty slice
 // returns two empty maps and does not touch the store.
 //
 // The caller (core.appendChunkLexicalHits / appendChunkSemanticHits) is
-// responsible for the dedup and envelope assembly logic — this method
-// only owns the "two reads, one snapshot" primitive.
-func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64) (
+// responsible for the dedup, filter admission and envelope assembly
+// logic — this method only owns the "reads in one snapshot" primitive.
+func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, withAnnotations bool) (
 	map[int64]*coretype.Chunk,
 	map[int64]coretype.Item,
 	error,
@@ -186,6 +190,20 @@ func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64) (
 	items, err := itemsByIDsOn(ctx, tx, hydrateIDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
+	}
+	if withAnnotations && len(items) > 0 {
+		// attachAnnotationsOn fills a slice by index; round-trip through
+		// one so the map values carry their annotations.
+		list := make([]coretype.Item, 0, len(items))
+		for _, it := range items {
+			list = append(list, it)
+		}
+		if err := attachAnnotationsOn(ctx, tx, list); err != nil {
+			return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: attach annotations: %w", err)
+		}
+		for _, it := range list {
+			items[it.ID] = it
+		}
 	}
 	return chunks, items, nil
 }

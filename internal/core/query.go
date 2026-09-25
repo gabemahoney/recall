@@ -306,6 +306,12 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	// EmbedOne call (SR-9 single-embed invariant). Nil when no embed
 	// occurred (lexical mode, trivial-empty filter, empty candidate set).
 	var queryVec []float32
+	// passingIDs captures the item semantic leg's filtered candidate
+	// population (every item passing all active filters) so the direct
+	// chunk legs' constituent restriction can reuse it rather than
+	// re-scanning. Nil when that leg did not resolve it (lexical mode,
+	// trivial-empty filter).
+	var passingIDs []int64
 
 	switch mode {
 	case coretype.RetrievalModeBrowse:
@@ -334,12 +340,12 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	case coretype.RetrievalModeSemantic:
 		// Use querySemanticWithVec to capture the query vector for the
 		// chunk semantic leg below (single EmbedOne per semantic query).
-		envs, queryVec, derr = querySemanticWithVec(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, queryVec, passingIDs, derr = querySemanticWithVec(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	case coretype.RetrievalModeHybrid:
 		// queryHybrid now returns the query vector produced by its semantic
 		// leg so the chunk semantic leg below can reuse it without a second
 		// EmbedOne call (SR-9 single-embed invariant).
-		envs, queryVec, derr = queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, queryVec, passingIDs, derr = queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
 	default:
 		// resolveMode already validated the enum; this is unreachable.
 		return nil, &UnknownModeError{Mode: mode}
@@ -383,6 +389,14 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		chunkK = cfg.retrievalLimit
 	}
 
+	// SR-5.2 filter-first restriction shared by both chunk legs: nil
+	// unless --author or a --filter pair is active (see
+	// chunkConstituentFilter and the query_chunk.go file header).
+	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, passingIDs)
+	if cerr != nil {
+		return nil, cerr
+	}
+
 	switch mode {
 	case coretype.RetrievalModeLexical:
 		// FTS chunk leg with OR-token semantics for recall. The chunk leg is
@@ -391,7 +405,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// containing "ECONNREFUSED" surfaces for "deploy failure" via the
 		// token "deploy" alone). Per-constituent precision is protected by
 		// lexicalMatchedConstituents, not by AND-ing the chunk FTS match.
-		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true)
+		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -399,21 +413,21 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// KNN chunk leg using the vector already produced above (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
-			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK)
+			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf)
 			if cerr != nil {
 				return nil, cerr
 			}
 		}
 	case coretype.RetrievalModeHybrid:
 		// Chunk FTS leg with OR semantics (mirrors hybrid's item lexical leg).
-		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true)
+		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf)
 		if cerr != nil {
 			return nil, cerr
 		}
 		// Chunk KNN leg using the vector returned from queryHybrid (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
-			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK)
+			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf)
 			if cerr != nil {
 				return nil, cerr
 			}
