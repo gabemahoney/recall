@@ -23,6 +23,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -34,6 +36,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // -----------------------------------------------------------------------------
@@ -65,16 +68,21 @@ func main() {
 }
 `
 
-// buildFakeRecall returns the path to the fake CLI, compiled exactly once
-// per `go test` invocation and shared across every force test. The binary is
+// buildFakeRecall returns the path to the fake CLI, resolved at most once per
+// test process (sync.Once) and shared across every force test. The binary is
 // a pure build artifact of the fixed fakeRecallMainSrc, so one build serves
 // all cases (the page it prints is chosen per-test via FAKE_PAGE_JSON, not by
 // rebuilding). Failures are fatal — a broken fixture is not a test outcome.
 //
-// Mirrors ensureIsolationShared / testkit's EnsureRecallBinary: the build
-// output lives in an os.MkdirTemp tree that is intentionally NOT registered
-// for test cleanup — sync.Once means there is no single owning test to attach
-// a t.Cleanup to, so the tree lives under $TMPDIR and is reaped by the OS.
+// The build output lives in a STABLE, CONTENT-ADDRESSED directory under the
+// testkit cache base (see compileFakeRecall), NOT a fresh os.MkdirTemp tree
+// per test process. The old code minted a random "fake-recall-" dir under
+// $TMPDIR per invocation and never removed it, on the false premise that
+// "$TMPDIR is reaped by the OS" — untrue on the shared VM this repo is
+// developed on, where os.TempDir() lands on the home filesystem with no
+// reaper (b.xnf; 78 leaked dirs, ~190 MB, +1 per `go test ./...`; same class
+// as b.r1z). One dir per distinct fakeRecallMainSrc cannot accumulate across
+// runs.
 func buildFakeRecall(t *testing.T) string {
 	t.Helper()
 	fakeRecallOnce.Do(func() {
@@ -92,21 +100,95 @@ var (
 	fakeRecallErr  error
 )
 
-// compileFakeRecall writes fakeRecallMainSrc into a fresh temp tree and
-// builds it, returning the binary path. Called at most once via sync.Once.
+// fakeRecallStableName returns the content-addressed stable-dir name of the
+// fake recall binary: "fakerecall-bin-" plus the first 12 hex chars of
+// sha256(fakeRecallMainSrc). The binary is a pure function of that constant,
+// so the name itself identifies the content.
+//
+// The prefix is chosen so the stale-leak glob `fake-recall-*` (the pattern
+// that sweeps the old "$TMPDIR/fake-recall-<random>" leak dirs) never matches
+// it, wherever it lives. Note the missing hyphen: "fake-recall-bin-..."
+// WOULD match that glob.
+func fakeRecallStableName() string {
+	sum := sha256.Sum256([]byte(fakeRecallMainSrc))
+	return "fakerecall-bin-" + hex.EncodeToString(sum[:6])
+}
+
+// compileFakeRecall returns the path of the fake recall binary in its
+// content-addressed stable dir, testkit.StableBuildDir(fakeRecallStableName()),
+// building it there only if no finished binary exists yet (see
+// compileFakeRecallInto). Called at most once per process via sync.Once.
+//
+// Because the dir name is derived from the source, any finished binary found
+// there is by construction the right one, and an edit to the source lands in
+// a NEW dir instead of rewriting a binary another process may be exec'ing.
+// Old dirs are left behind (one ~2 MB dir per distinct source revision ever
+// built on the host), which is bounded by source edits, not by test runs.
 func compileFakeRecall() (string, error) {
-	dir, err := os.MkdirTemp("", "fake-recall-")
+	dir, err := testkit.StableBuildDir(fakeRecallStableName())
 	if err != nil {
-		return "", fmt.Errorf("mkdir shared root: %w", err)
+		return "", fmt.Errorf("stable fake recall dir: %w", err)
 	}
-	src := filepath.Join(dir, "main.go")
+	return compileFakeRecallInto(dir)
+}
+
+// compileFakeRecallInto ensures a finished fake recall binary exists at
+// dir/fake-recall and returns its path. dir is created if missing.
+//
+// Fast path: an existing dir/fake-recall is reused only if it is a regular
+// file, executable, and non-empty. The size check matters because the build
+// does not fsync before the rename, so a crash can leave a zero-length file
+// under the final name. Such a file fails the check and is rebuilt over,
+// rather than being reused (and failing to exec) forever.
+//
+// It deliberately does NOT use testkit.EnsureStableArtifact. That helper
+// always takes LOCK_EX before build() and then holds LOCK_SH for the life of
+// the process, which is right for a MUTABLE artifact (isolation-shared's
+// populated recall.db) but wrong here: (a) every harness test process on the
+// host, from any bot or worktree and including -short runs, would block on
+// LOCK_EX until every other process still holding LOCK_SH on the same dir
+// has exited, serializing harness runs across bots; and (b) the process
+// would hold LOCK_SH on one stable lock while requesting LOCK_EX on another
+// (fake-recall and isolation-shared), so two concurrent runs acquiring them
+// in opposite orders (e.g. -shuffle=on) can deadlock until the go test
+// timeout (b.xnf). A content-addressed binary needs no cross-process lock at
+// all, so this takes none.
+//
+// Instead, concurrent builders never share a file: each writes the source
+// and builds into its own os.MkdirTemp scratch dir inside dir, then
+// os.Rename's the binary onto the final name. The build uses -trimpath
+// because without it the random ".build-*" scratch path of the source is
+// embedded in the binary, so two racing builders would produce different
+// bytes. With it, racing builders on the same Go toolchain produce
+// byte-identical binaries, so last-rename-wins is safe, and a process already
+// exec'ing a previously renamed inode is unaffected by a later rename. The
+// scratch dir is removed on every return path, so a finished dir holds only
+// the binary (only a process killed mid-build can strand one).
+func compileFakeRecallInto(dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create fake recall dir %q: %w", dir, err)
+	}
+	bin := filepath.Join(dir, "fake-recall")
+	if fi, err := os.Stat(bin); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 && fi.Size() > 0 {
+		return bin, nil
+	}
+
+	work, err := os.MkdirTemp(dir, ".build-*")
+	if err != nil {
+		return "", fmt.Errorf("mkdir fake recall build scratch: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+	src := filepath.Join(work, "main.go")
 	if err := os.WriteFile(src, []byte(fakeRecallMainSrc), 0o644); err != nil {
 		return "", fmt.Errorf("write fake recall source: %w", err)
 	}
-	bin := filepath.Join(dir, "fake-recall")
-	cmd := exec.Command("go", "build", "-o", bin, src)
+	tmpBin := filepath.Join(work, "fake-recall")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", tmpBin, src)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("go build: %w\n%s", err, out)
+	}
+	if err := os.Rename(tmpBin, bin); err != nil {
+		return "", fmt.Errorf("rename fake recall binary into place: %w", err)
 	}
 	return bin, nil
 }

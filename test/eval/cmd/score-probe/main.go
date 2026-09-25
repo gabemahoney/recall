@@ -74,14 +74,19 @@ func run() error {
 
 	// ---- Resolve state directory ----
 	dir := *stateDir
-	removeDir := false
 	if dir == "" {
 		tmp, err := os.MkdirTemp("", "recall-score-probe-")
 		if err != nil {
 			return fmt.Errorf("mkdirtemp: %w", err)
 		}
 		dir = tmp
-		removeDir = true
+		// Deferred so EVERY return path removes the temp state dir, not just
+		// the success path: $TMPDIR is not reaped on this host, so an early
+		// error return (e.g. TEI unreachable) would otherwise leak it (b.xnf).
+		defer func() {
+			fmt.Printf("removing temp state dir: %s\n", tmp)
+			_ = os.RemoveAll(tmp)
+		}()
 	}
 	fmt.Printf("state dir: %s\n", dir)
 
@@ -345,10 +350,6 @@ func run() error {
 		fmt.Println()
 	}
 
-	if removeDir {
-		fmt.Printf("removing temp state dir: %s\n", dir)
-		_ = os.RemoveAll(dir)
-	}
 	return nil
 }
 
