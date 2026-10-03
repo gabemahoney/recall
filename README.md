@@ -5,11 +5,23 @@ process that hosts the MCP surface and drives the ingest workers.
 
 ## Install and run
 
-Build the binary (requires Go):
+Install the binary (requires Go, git and make). Run this from a checkout whose
+HEAD is `main`'s commit with no changes to tracked files:
 
 ```
-go build -o recall ./cmd/recall
+make install
 ```
+
+`recall` lands in `~/.local/bin`, which must be on `PATH`. Install refuses,
+and changes nothing, when HEAD is not `main`'s commit or tracked files have
+changes. Read back the commit the installed binary was built from:
+
+```
+go version -m ~/.local/bin/recall
+```
+
+A clean install shows `vcs.revision` equal to `git rev-parse main` and
+`vcs.modified=false`.
 
 Start the two model sidecars. `recall` never launches or manages them — they
 must be running on loopback before `recall serve` starts:
@@ -34,7 +46,7 @@ echo 'embedding_model: Qwen3-Embedding-0.6B' > ~/.local/share/recall/model_confi
 Start the service:
 
 ```
-./recall serve
+recall serve
 ```
 
 The MCP Streamable HTTP surface comes up on `127.0.0.1:7318` (loopback only).
@@ -42,8 +54,8 @@ Stdio MCP clients attach to a running `recall serve` via `recall mcp-stdio`.
 Stop it with Ctrl-C; shutdown is graceful. Check health and query at any time:
 
 ```
-./recall status
-./recall query "what are we working on right now?"
+recall status
+recall query "what are we working on right now?"
 ```
 
 Slack is the ingest surface: a Socket Mode tail streams messages in real time

@@ -9,6 +9,77 @@ directly from the shipped implementation.
 
 ---
 
+## Install
+
+Prerequisites: Go, git and make. From a checkout whose HEAD is `main`'s
+commit, run:
+
+```
+make install
+```
+
+Install builds `recall` from that commit with Go's embedded VCS stamp and
+installs it as `~/.local/bin/recall`. The install directory must be on `PATH`.
+To install somewhere else, set `RECALL_INSTALL_BIN_DIR` to a directory you
+can write to. It must be an absolute path outside the checkout:
+
+```
+make install RECALL_INSTALL_BIN_DIR="$HOME/bin"
+```
+
+The command ends by printing the read-back command for the installed binary.
+
+### Read back the installed commit
+
+```
+go version -m ~/.local/bin/recall
+```
+
+Among the `build` lines, `vcs.revision` is the commit the binary was built
+from; on a clean install it equals `git rev-parse main`. `vcs.modified` is
+`false` for a clean build and `true` when untracked files were present.
+
+### Checkout state
+
+Install checks the checkout before it writes anything:
+
+| Checkout state | Install |
+|---|---|
+| HEAD is not `main`'s commit, or local `main` does not exist | Refuses and changes nothing |
+| Tracked files have staged or unstaged changes | Refuses, lists the paths and changes nothing |
+| The install directory is inside the checkout | Refuses and changes nothing |
+| Only untracked files differ | Proceeds, warns, and the build records `vcs.modified=true` |
+| Clean | Records the commit, `vcs.modified=false` |
+
+HEAD may sit on `main`'s commit under any branch name or detached. Gitignored
+files do not count: they neither refuse, warn nor mark the build modified. The
+untracked-files warning reads:
+
+```
+install: warning: untracked files present; the build will be marked modified (vcs.modified=true):
+```
+
+followed by one path per line.
+
+An install directory inside the checkout is refused with:
+
+```
+install: refused: install directory is inside the checkout: <dir>
+```
+
+### Reinstall
+
+Update `main`, check it out, and run `make install` again. The new binary is
+written in full to a temporary file in the install directory and renamed over
+`recall`, so a running process never sees a partially written binary. Install
+starts, stops and restarts nothing: a running `recall serve` keeps the binary
+it started with until it is restarted.
+
+Install leaves no binary in the repo root and creates no temporary
+directories.
+
+---
+
 ## 1. State directory
 
 `recall` keeps all persistent state in a single directory on the host.
