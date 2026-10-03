@@ -338,10 +338,12 @@ func PickFreePort() (int, error) {
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
 // RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
 // (config.QueryLogEnvVar) are stripped from the parent env before
-// opts.Env is appended. This prevents a stray value on the developer's
+// opts.Env is appended, and XDG_CONFIG_HOME is pinned to
+// HarnessConfigHome(). This prevents a stray value on the developer's
 // shell from steering the subprocess into an unreachable backend or the
-// wrong query-log posture; a suite that WANTS a specific embedder tier
-// or query-log posture passes the env vars via opts.Env.
+// wrong query-log posture, or into reading the developer's real
+// supervisor config; a suite that WANTS a specific embedder tier,
+// query-log posture or config home passes the env vars via opts.Env.
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	if opts.StateDir == "" {
@@ -878,11 +880,12 @@ func sortStrings(s []string) {
 }
 
 // sanitisedServeEnv returns the parent process env with the recall
-// backend selectors stripped, then APPENDS a fake-tier default:
+// backend selectors stripped, XDG_CONFIG_HOME pinned to
+// HarnessConfigHome(), and a fake-tier default APPENDED:
 // RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
 // process-wide testkit concept table file (EnsureFakeConceptTablePath).
 //
-// Two-part discipline:
+// Three-part discipline:
 //
 //   - Strip: a stray RECALL_EMBEDDER / RECALL_TEI_ENDPOINT /
 //     RECALL_LLM_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE on the developer's
@@ -898,6 +901,13 @@ func sortStrings(s []string) {
 //     env to the fake tier here matches SR-10.2's "unit-tier CLI seam"
 //     convention so every harness run defaults to a self-contained,
 //     network-free embedder.
+//   - Pin: XDG_CONFIG_HOME (config.ConfigHomeEnvVar) is stripped and
+//     re-set to HarnessConfigHome(), so a harness subprocess never resolves
+//     the developer's real ~/.config/recall/supervisor.yaml (SR-18.3). The
+//     pin applies even when the developer's shell leaves the variable unset:
+//     the unset branch would fall back to $HOME/.config. A test that wants a
+//     supervisor config appends SupervisorConfigFixture.Env() via
+//     ServeOptions.Env.
 //
 // Callers that WANT a different tier append their own env vars via
 // ServeOptions.Env — later Env entries override earlier ones per the
@@ -933,9 +943,11 @@ func sanitisedServeEnv() []string {
 		// a specific cap passes config.InvocationLogCapEnvVar=... via
 		// ServeOptions.Env (last-wins over this sanitised base).
 		config.InvocationLogCapEnvVar: {},
+		// Re-set below to the harness-owned config home.
+		config.ConfigHomeEnvVar: {},
 	}
 	parent := os.Environ()
-	out := make([]string, 0, len(parent)+2)
+	out := make([]string, 0, len(parent)+3)
 	for _, kv := range parent {
 		eq := strings.IndexByte(kv, '=')
 		if eq < 0 {
@@ -947,6 +959,7 @@ func sanitisedServeEnv() []string {
 		}
 		out = append(out, kv)
 	}
+	out = append(out, config.ConfigHomeEnvVar+"="+HarnessConfigHome())
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out,
 			"RECALL_EMBEDDER=fake",

@@ -80,6 +80,85 @@ directories.
 
 ---
 
+## Supervisor
+
+The recall supervisor keeps `recall serve` running. It reads its launch
+parameters from its own config file at every start.
+
+### Config file
+
+Location:
+
+- `$XDG_CONFIG_HOME/recall/supervisor.yaml`
+- `~/.config/recall/supervisor.yaml` when `XDG_CONFIG_HOME` is unset or empty
+
+The file lives in the config directory, outside the state directory (§1) and
+outside every checkout. It holds launch parameters only and never a secret.
+Edits apply at the next supervisor start; a running supervisor does not reload
+the file.
+
+The repo ships a commented template, `deploy/supervisor.yaml`, that loads
+with every default. Start from it rather than writing the file by hand.
+
+#### Keys
+
+Every key is optional; an absent key takes its default. An empty file or one
+holding only comments loads every default. Durations are Go duration strings
+such as `90s`, `10m` or `1h30m`.
+
+| Key | Format | Default |
+|-----|--------|---------|
+| `serve.state_dir` | Absolute path | recall's state-directory rules without a flag (§1): `RECALL_STATE_DIR`, otherwise the XDG data default |
+| `serve.mcp_port` | Integer, 1-65535 | `7318` |
+| `readiness_bound` | Positive duration | `5m` |
+| `heartbeat_interval` | Positive duration | `10s` |
+| `heartbeat_staleness` | Positive duration, greater than `heartbeat_interval` | 3 × the effective `heartbeat_interval` (`30s` with the default interval) |
+| `log_dir` | Absolute path | `logs` inside the effective state directory |
+
+`serve.state_dir` and `serve.mcp_port` sit under a `serve:` mapping; the
+other keys are top-level. `serve.mcp_port` is the loopback port of the
+supervised `recall serve`'s MCP surface (see `--mcp-port`, §9).
+
+#### Refusal
+
+When the file is missing or invalid the supervisor starts no child, writes
+exactly one line, and exits non-zero:
+
+```
+supervisor config "<path>" refused: <problem>
+```
+
+`<path>` is the config file's path, quoted. `<problem>` is one fixed label from
+the table below. The line never carries a configured value, a parser message,
+or any other text copied from the file. When a file has several problems, the line reports the one
+that comes first in this table, wherever the problems sit in the file:
+
+| `<problem>` | Meaning |
+|-------------|---------|
+| `file missing` | No file at the config path |
+| `file unreadable` | The file exists but cannot be read |
+| `not parsable as YAML` | The content is not YAML, repeats a key, or holds more than one document |
+| `unknown key` | A key the schema above does not list |
+| `value of the wrong type` | `serve` or the whole file is not a mapping, or a value is a list or mapping instead of a single value |
+| `empty value` | A key with no value (`key:`, `null`, `~`, or blank text) |
+| `path not absolute` | `serve.state_dir` or `log_dir` is a relative path |
+| `port outside 1-65535` | `serve.mcp_port` is not an integer from 1 to 65535 |
+| `malformed duration` | A duration key does not hold a Go duration string |
+| `duration not positive` | A duration key is zero or negative |
+| `heartbeat_staleness not greater than heartbeat_interval` | The effective `heartbeat_staleness` does not exceed the effective `heartbeat_interval` |
+
+A file that passes every check above can still be refused when it omits
+`serve.state_dir` and no default state directory resolves (see §1). The
+supervisor then starts no child, writes this one line, and exits non-zero:
+
+```
+supervisor config "<path>": no default state directory resolvable; set serve.state_dir to an absolute path
+```
+
+Fix the named problem and start the supervisor again.
+
+---
+
 ## 1. State directory
 
 `recall` keeps all persistent state in a single directory on the host.

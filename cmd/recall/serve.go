@@ -92,11 +92,10 @@ func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error)
 }
 
 // DefaultMCPPort is the loopback TCP port the MCP Streamable HTTP
-// surface binds when --mcp-port is omitted. Chosen to clear the
-// well-known on-box ports TEI (8080) and llama-server (8081) already
-// occupy in the recall topology; a distinct four-digit port keeps
-// `ss -ltnp` output collision-free.
-const DefaultMCPPort = 7318
+// surface binds when --mcp-port is omitted. The value lives in
+// internal/config (config.DefaultMCPPort) so the supervisor config's
+// serve.mcp_port default reuses it without a second literal.
+const DefaultMCPPort = config.DefaultMCPPort
 
 // DefaultShutdownGrace bounds the graceful-shutdown phase after
 // the first signal. On expiry, the process exits non-zero even if
