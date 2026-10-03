@@ -191,6 +191,55 @@ would pass it.
 
 ---
 
+## Host neutrality
+
+**Rule:** Nothing in recall is specific to any bot host. No tracked file
+contains a code path, config read, state read, environment-variable name,
+naming rule, key-derivation rule, default, flag, example or assumption specific
+to a bot host. This covers source, tests, fixtures, testdata, generated files,
+defaults, flags, docs and doc examples, shipped config and committed eval
+results. No tracked file and no commit message names a bot host, even in a
+disclaimer, a comparison or a negative statement.
+
+recall reads only these inputs:
+
+- its state directory;
+- its own config file, `model_config.yaml`, in the state directory;
+- the environment variables documented in
+  [docs/operator/setup.md](../operator/setup.md);
+- files an operator names in those variables (the `slackdump` binary, the
+  channel disallow list and the fake-tier concept table).
+
+It reads no other program's files, directories or environment variables.
+
+Enforcement:
+
+- `TestREQ0_HostNeutralityRepoWide` (`testkit/host_neutrality_lint_test.go`)
+  runs in every untagged `go test ./...`. It searches every tracked file
+  (binaries included, nothing excluded) and every commit message reachable
+  from HEAD with the pattern list in the enforcement test, case-insensitively,
+  and fails naming each offending file and line, or commit and message line.
+  It never skips: missing git, a root outside a git work tree, or an empty
+  tracked-file list is a failure.
+- The pattern list is a floor. Patterns may be added; none is ever dropped or
+  narrowed.
+- There is no exclusion, allowlist or escape mechanism, and none is ever
+  added. A chance match (inside a hash, a generated ID or `go.sum`) is fixed
+  by regenerating or rewording the content, or by choosing another module
+  version. A matching commit message is reworded before it reaches `main`.
+
+Review floor: the pattern list catches names, not behaviour. Reviewers reject
+host-specific behaviour that dodges the pattern list, for example:
+
+- reading another program's state directory;
+- keying on another program's environment variables;
+- copying another program's naming or key-derivation rules.
+
+Tracked files use placeholder IDs only, for example the instance `work`, the
+poster ID `work:U0EXAMPLE01` and the conversation ID `C0EXAMPLE01`.
+
+---
+
 ## Test artifact & disk hygiene
 
 **Rule:** Every artifact a test run or an Apiary run writes must have a named
@@ -348,8 +397,9 @@ Not all findings are equal. Review passes report in this order:
 1. Security vulnerabilities — fix immediately
 2. Logic errors — fix immediately
 3. Surface-parity violations — fix before merge (see Surface parity above)
-4. Missing tests — add before merge
-5. Architecture problems — address in current work if feasible
-6. Code quality — address if touched, don't go hunting
-7. Style nits — let `gofmt`/`go vet` handle it; gofmt cleanliness is enforced
+4. Host-neutrality violations — fix before merge (see Host neutrality above)
+5. Missing tests — add before merge
+6. Architecture problems — address in current work if feasible
+7. Code quality — address if touched, don't go hunting
+8. Style nits — let `gofmt`/`go vet` handle it; gofmt cleanliness is enforced
    repo-wide by the gate (see Formatting above), so don't hand-flag it
