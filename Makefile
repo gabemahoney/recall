@@ -113,10 +113,24 @@ EVAL_LIVE_TEST_TIMEOUT ?= 30m
 # The eval_live-tagged smoke package.
 EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 
+# install directories (see the install section below). Override on the make
+# CLI so tests never touch the real ones. Only RECALL_INSTALL_BIN_DIR is
+# written today; the autostart and state directories are reserved for the
+# extensions that will act on them, and are resolved here so every caller
+# agrees on one location.
+#
+# RECALL_INSTALL_STATE_DIR follows recall's own state-dir resolution order:
+# RECALL_STATE_DIR when set and non-empty, else $XDG_DATA_HOME/recall, else
+# $HOME/.local/share/recall.
+RECALL_INSTALL_BIN_DIR ?= $(HOME)/.local/bin
+RECALL_INSTALL_AUTOSTART_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/autostart
+RECALL_INSTALL_STATE_DIR ?= $(or $(RECALL_STATE_DIR),$(if $(XDG_DATA_HOME),$(XDG_DATA_HOME)/recall),$(HOME)/.local/share/recall)
+
 .PHONY: release-validate release-validate-probe release-validate-build \
 	release-validate-run \
 	eval-live eval-live-probe eval-live-build eval-live-run \
 	fmt-check \
+	install \
 	help
 
 help:
@@ -133,6 +147,20 @@ help:
 	@echo "                           gofmt-clean or does not parse, repo-wide."
 	@echo "                           Names the offending files and shows"
 	@echo "                           gofmt's errors. Read-only (never writes)."
+	@echo "  install                  Build recall from main's commit (VCS-stamped)"
+	@echo "                           and atomically replace RECALL_INSTALL_BIN_DIR/recall."
+	@echo "                           Refuses unless HEAD is main's commit and tracked"
+	@echo "                           files are clean. Restarts nothing."
+	@echo "                           Read back: go version -m <install dir>/recall"
+	@echo ""
+	@echo "Install directories (override on the make CLI):"
+	@echo "  RECALL_INSTALL_BIN_DIR       default \$$HOME/.local/bin"
+	@echo "                               (now: $(RECALL_INSTALL_BIN_DIR))"
+	@echo "  RECALL_INSTALL_AUTOSTART_DIR default \$${XDG_CONFIG_HOME:-\$$HOME/.config}/autostart"
+	@echo "                               (now: $(RECALL_INSTALL_AUTOSTART_DIR))"
+	@echo "  RECALL_INSTALL_STATE_DIR     default \$$RECALL_STATE_DIR, else \$$XDG_DATA_HOME/recall,"
+	@echo "                               else \$$HOME/.local/share/recall"
+	@echo "                               (now: $(RECALL_INSTALL_STATE_DIR))"
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -290,3 +318,189 @@ fmt-check:
 		exit 1; \
 	fi
 	@echo "fmt-check: all Go files are gofmt-clean"
+
+# ---------------------------------------------------------------------------
+# install: build recall from main's commit into the install directory
+# (SR-16.1)
+# ---------------------------------------------------------------------------
+#
+#   make install
+#   make install RECALL_INSTALL_BIN_DIR=/some/absolute/dir   # override
+#
+# Read-back (the one documented command; shows vcs.revision and
+# vcs.modified from Go's embedded build info):
+#
+#   go version -m "$HOME/.local/bin/recall"
+#
+# Sequence, all in the checkout make runs in (its working directory):
+#   1. Checkout-state gate (read-only queries only: `realpath -m`, git
+#      rev-parse and `git --no-optional-locks status --porcelain`; no
+#      identity needed, no
+#      hooks, works in a primary checkout and in a linked worktree). Nothing
+#      on disk changes before it passes.
+#      - RECALL_INSTALL_BIN_DIR must be an absolute path outside the
+#        checkout. Both it and the checkout root (`git rev-parse
+#        --show-toplevel`) are resolved to physical paths with GNU
+#        `realpath -m` (symlinks followed; the install directory need not
+#        exist yet). The checkout root itself or any path below it refuses:
+#        the temp file would be an untracked file to `go build`, which
+#        would stamp the build modified and abort on the stamp check.
+#      - The local branch `main` must resolve to a commit and HEAD's commit
+#        must equal it. HEAD at that commit under another branch name, or
+#        detached, is accepted.
+#      - Any staged or unstaged change to a tracked file (modification,
+#        addition to the index, deletion, rename, mode change, unmerged
+#        path) refuses and lists the offending paths.
+#      - Untracked, non-ignored files only: proceeds, prints the warning
+#        line below listing them, and the build is stamped modified (Go's
+#        own vcs.modified rule). Gitignored files neither refuse, warn nor
+#        mark the build modified.
+#   2. Create RECALL_INSTALL_BIN_DIR (mkdir -p) only after the gate passes.
+#   3. `go build -buildvcs=true -o <temp file> ./cmd/recall`. The
+#      command-line -buildvcs=true overrides any -buildvcs in the caller's
+#      GOFLAGS, so the binary is always VCS-stamped. The temp file is
+#      created by mktemp INSIDE the install directory (same filesystem) as
+#      `.recall.install.XXXXXXXXXX`; no temp directory is used and nothing
+#      is written into the checkout.
+#   4. Verify the temp binary's stamp (`go version -m`): vcs.revision must
+#      equal main's commit, and vcs.modified must equal the gate's verdict
+#      (true iff untracked files were present). A missing or mismatched
+#      stamp aborts.
+#   5. chmod 0755, then `mv -f -T` (one rename(2)) over
+#      RECALL_INSTALL_BIN_DIR/recall. A process exec'ing the target sees
+#      either the old binary or the complete new one, never a partial file.
+#   6. Print the installed path, the stamp and the read-back command:
+#        install: installed <dir>/recall
+#          vcs.revision=<commit>
+#          vcs.modified=<true|false>
+#        install: read back with: go version -m <dir>/recall
+#
+# Refusal lines (gate; stderr, exit non-zero, nothing on disk changed):
+#   install: refused: install directory is not an absolute path: <dir>
+#   install: refused: git not found on PATH
+#   install: refused: go not found on PATH
+#   install: refused: <cwd> is not inside a git work tree
+#   install: refused: cannot resolve install directory: <dir>
+#   install: refused: cannot resolve the checkout root
+#   install: refused: install directory is inside the checkout: <dir>
+#   install: refused: local branch main does not resolve to a commit
+#   install: refused: HEAD does not resolve to a commit
+#   install: refused: HEAD <commit> is not main <commit>
+#   install: refused: git status failed
+#   install: refused: tracked files have staged or unstaged changes:
+#     <one porcelain status line per offending path>
+#
+# Dirty warning (stderr; install proceeds, build stamped modified):
+#   install: warning: untracked files present; the build will be marked modified (vcs.modified=true):
+#     <one path per line>
+#
+# Abort lines (after the gate; stderr, exit non-zero, the previously
+# installed binary is byte-identical and the temp file is removed):
+#   install: aborted: cannot create install directory <dir>; nothing replaced
+#   install: aborted: <target> is a directory; nothing replaced
+#   install: aborted: cannot create temp file in <dir>; nothing replaced
+#   install: aborted: go build failed; nothing replaced
+#   install: aborted: cannot read build info from <temp file>; nothing replaced
+#   install: aborted: stamp vcs.revision=<value|<missing>> is not main <commit>; nothing replaced
+#   install: aborted: stamp vcs.modified=<value|<missing>> is not the gate verdict <true|false>; nothing replaced
+#   install: aborted: chmod failed; nothing replaced
+#   install: aborted: rename onto <target> failed; nothing replaced
+#   install: aborted: interrupted; nothing replaced
+#
+# Guarantees (later extensions of this target must keep them):
+#   - Temp-file cleanup: an EXIT trap removes exactly the temp file on any
+#     failure or on SIGINT/SIGTERM/SIGHUP; after the rename the trap has
+#     nothing left to remove. Only SIGKILL can leave a
+#     `.recall.install.*` file behind in the install directory.
+#   - No build scratch: no binary in the checkout root, no temp directory
+#     created by this recipe. Go's own build cache is used as-is and is
+#     never cleaned or swept.
+#   - Restarts nothing: never starts, stops, signals or restarts any
+#     process (serve, a supervisor or any other program).
+#   - Writes only the temp file and RECALL_INSTALL_BIN_DIR/recall (plus
+#     the directory itself when absent), apart from the Go toolchain's own
+#     build cache and telemetry files; edits no other program's files.
+#     RECALL_INSTALL_AUTOSTART_DIR and RECALL_INSTALL_STATE_DIR are
+#     resolved but not written by this target yet.
+#   - Idempotent: running it twice in a row is safe; the second run
+#     replaces the binary with an identically stamped one.
+#   - Requires GNU mv (-T) so a directory or a symlink-to-directory at the
+#     target is never moved into, and GNU realpath (-m) for the
+#     inside-the-checkout check (without it the gate refuses).
+install:
+	@bindir="$(RECALL_INSTALL_BIN_DIR)"; \
+	target="$$bindir/recall"; \
+	case "$$bindir" in \
+		/*) ;; \
+		*) echo "install: refused: install directory is not an absolute path: $$bindir" >&2; exit 1 ;; \
+	esac; \
+	command -v git > /dev/null 2>&1 \
+		|| { echo "install: refused: git not found on PATH" >&2; exit 1; }; \
+	command -v go > /dev/null 2>&1 \
+		|| { echo "install: refused: go not found on PATH" >&2; exit 1; }; \
+	[ "$$(git rev-parse --is-inside-work-tree 2> /dev/null)" = true ] \
+		|| { echo "install: refused: $$(pwd) is not inside a git work tree" >&2; exit 1; }; \
+	realbin="$$(realpath -m -- "$$bindir" 2> /dev/null)" || realbin=""; \
+	[ -n "$$realbin" ] \
+		|| { echo "install: refused: cannot resolve install directory: $$bindir" >&2; exit 1; }; \
+	top="$$(git rev-parse --show-toplevel 2> /dev/null)" || top=""; \
+	if [ -n "$$top" ]; then top="$$(realpath -m -- "$$top" 2> /dev/null)" || top=""; fi; \
+	[ -n "$$top" ] \
+		|| { echo "install: refused: cannot resolve the checkout root" >&2; exit 1; }; \
+	case "$$realbin/" in \
+		"$${top%/}"/*) echo "install: refused: install directory is inside the checkout: $$bindir" >&2; exit 1 ;; \
+	esac; \
+	main="$$(git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || main=""; \
+	[ -n "$$main" ] \
+		|| { echo "install: refused: local branch main does not resolve to a commit" >&2; exit 1; }; \
+	head="$$(git rev-parse --verify --quiet 'HEAD^{commit}')" || head=""; \
+	[ -n "$$head" ] \
+		|| { echo "install: refused: HEAD does not resolve to a commit" >&2; exit 1; }; \
+	[ "$$head" = "$$main" ] \
+		|| { echo "install: refused: HEAD $$head is not main $$main" >&2; exit 1; }; \
+	status="$$(git --no-optional-locks status --porcelain=v1 --untracked-files=normal)" \
+		|| { echo "install: refused: git status failed" >&2; exit 1; }; \
+	tracked="$$(printf '%s\n' "$$status" | grep -v -e '^??' -e '^$$')"; \
+	if [ -n "$$tracked" ]; then \
+		echo "install: refused: tracked files have staged or unstaged changes:" >&2; \
+		printf '%s\n' "$$tracked" | sed 's/^/  /' >&2; \
+		exit 1; \
+	fi; \
+	untracked="$$(printf '%s\n' "$$status" | grep -e '^??' | cut -c4-)"; \
+	modified=false; \
+	if [ -n "$$untracked" ]; then \
+		modified=true; \
+		echo "install: warning: untracked files present; the build will be marked modified (vcs.modified=true):" >&2; \
+		printf '%s\n' "$$untracked" | sed 's/^/  /' >&2; \
+	fi; \
+	echo "install: checkout at main $$main (modified=$$modified)"; \
+	mkdir -p -- "$$bindir" \
+		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
+	if [ -d "$$target" ]; then \
+		echo "install: aborted: $$target is a directory; nothing replaced" >&2; exit 1; \
+	fi; \
+	tmp=""; \
+	trap 'if [ -n "$$tmp" ]; then rm -f -- "$$tmp"; fi' EXIT; \
+	trap 'echo "install: aborted: interrupted; nothing replaced" >&2; exit 130' INT TERM HUP; \
+	tmp="$$(mktemp -- "$$bindir/.recall.install.XXXXXXXXXX")" \
+		|| { tmp=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
+	echo "install: building ./cmd/recall (VCS stamp forced on)..."; \
+	go build -buildvcs=true -o "$$tmp" ./cmd/recall \
+		|| { echo "install: aborted: go build failed; nothing replaced" >&2; exit 1; }; \
+	info="$$(go version -m "$$tmp")" \
+		|| { echo "install: aborted: cannot read build info from $$tmp; nothing replaced" >&2; exit 1; }; \
+	rev="$$(printf '%s\n' "$$info" | awk '$$1 == "build" && index($$2, "vcs.revision=") == 1 { print substr($$2, 14) }')"; \
+	mod="$$(printf '%s\n' "$$info" | awk '$$1 == "build" && index($$2, "vcs.modified=") == 1 { print substr($$2, 14) }')"; \
+	[ -n "$$rev" ] && [ "$$rev" = "$$main" ] \
+		|| { echo "install: aborted: stamp vcs.revision=$${rev:-<missing>} is not main $$main; nothing replaced" >&2; exit 1; }; \
+	[ -n "$$mod" ] && [ "$$mod" = "$$modified" ] \
+		|| { echo "install: aborted: stamp vcs.modified=$${mod:-<missing>} is not the gate verdict $$modified; nothing replaced" >&2; exit 1; }; \
+	chmod 0755 "$$tmp" \
+		|| { echo "install: aborted: chmod failed; nothing replaced" >&2; exit 1; }; \
+	mv -f -T -- "$$tmp" "$$target" \
+		|| { echo "install: aborted: rename onto $$target failed; nothing replaced" >&2; exit 1; }; \
+	tmp=""; \
+	echo "install: installed $$target"; \
+	echo "  vcs.revision=$$rev"; \
+	echo "  vcs.modified=$$mod"; \
+	echo "install: read back with: go version -m $$target"
