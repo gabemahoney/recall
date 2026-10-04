@@ -100,6 +100,21 @@ The worker is structurally isomorphic to the embed worker: same
 `Start` / `Stop` / `Drain` lifecycle, same in-memory exponential backoff,
 same `RequeueInProgress` backstop on restart.
 
+### Idempotency and serialization
+
+Re-draining a row is idempotent. Step 3 skips items that a prior chunker
+run already grouped (`ChunkCoveredItemIDs`), so no duplicate chunk row
+appears. The covered-item read and the `WriteChunk` commit run in separate
+transactions, so this holds only while derivations run one at a time.
+The worker therefore serializes each whole derivation (covered read →
+partition → Resolver → embed → write) behind one per-worker lock. That
+lock is shared by the `Start` pool and any concurrent `Drain` / `DrainN` /
+`ProcessOne` caller. Two rows that share a source+scope can't both see the
+same items as uncovered. As a consequence, a pool size above one doesn't
+parallelize chunk derivation (the default pool is one goroutine). The lock
+covers one worker instance only. Two processes chunking the same database
+isn't a supported deployment.
+
 ### Relationship to the query path
 
 Chunk rows written by the ChunkWorker feed **two** production retrieval legs

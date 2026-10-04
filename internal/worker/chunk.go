@@ -32,7 +32,10 @@ package worker
 // under out-of-order arrivals and lets a re-drain of the same row
 // re-run heuristics idempotently against the ChunkCoveredItemIDs
 // filter (items already grouped by a prior chunker run are skipped
-// so no duplicate chunk row appears).
+// so no duplicate chunk row appears). That filter is read outside
+// WriteChunk's transaction, so it only holds when derivations run
+// one at a time: ChunkWorker.deriveMu serializes them across the
+// pool and any concurrent Drain caller.
 //
 // # Tier-2 seam (E8)
 //
@@ -353,6 +356,9 @@ type ChunkOptions struct {
 	// written.
 	Resolver Resolver
 
+	// PoolSize sets the Start goroutine count. Derivations are
+	// serialized by deriveMu, so a larger pool overlaps only
+	// claim/complete, not derivation.
 	PoolSize     int
 	BaseBackoff  time.Duration
 	MaxBackoff   time.Duration
@@ -363,7 +369,9 @@ type ChunkOptions struct {
 // ChunkWorker drains pending_chunk rows and writes derived chunks
 // via the transactional store.WriteChunk. Lifecycle discipline is
 // intentionally identical to Worker (embed) — see the embed.go
-// package doc for the shared crash-safety and concurrency contract.
+// package doc for the shared crash-safety contract. Concurrency
+// differs: deriveMu serializes every derivation, so a pool above
+// one overlaps only claim/complete, not derivation.
 type ChunkWorker struct {
 	store    *store.Store
 	emb      core.Embedder
@@ -381,6 +389,20 @@ type ChunkWorker struct {
 
 	backoffMu sync.Mutex
 	backoff   map[int64]backoffEntry
+
+	// deriveMu serializes processRow across every claimer on this
+	// worker: the Start pool goroutines and any concurrent Drain,
+	// DrainN or ProcessOne caller. processRow reads the covered-item
+	// set (ChunkCoveredItemIDs) and commits chunks (WriteChunk) in
+	// separate transactions, so two claimers whose rows share a
+	// source+scope would otherwise both see the same items as
+	// uncovered and each write the same chunk (b.5vp). Holding the
+	// lock across the read-derive-write sequence makes concurrent rows
+	// behave as if drained one after another. It is held across the
+	// Resolver and embed calls; the pool defaults to one goroutine, so
+	// the lock is uncontended unless a caller drains alongside a
+	// started worker.
+	deriveMu sync.Mutex
 
 	lifeMu   sync.Mutex
 	started  bool
@@ -605,8 +627,12 @@ var errChunkMalformedPayload = errors.New("worker: malformed chunk payload")
 // into spans, and write chunks for confident spans of >=2 items.
 // The trigger item itself may end up in a chunk, in a singleton
 // span, or already covered by a prior chunker run — all three
-// outcomes complete the pending row.
+// outcomes complete the pending row. Calls are serialized by
+// deriveMu so concurrent claimers cannot write the same chunk twice.
 func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow) error {
+	w.deriveMu.Lock()
+	defer w.deriveMu.Unlock()
+
 	var payload struct {
 		Source     string `json:"source"`
 		ExternalID string `json:"external_id"`
