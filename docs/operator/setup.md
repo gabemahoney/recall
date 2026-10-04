@@ -83,7 +83,8 @@ directories.
 ## Supervisor
 
 The recall supervisor keeps `recall serve` running. It reads its launch
-parameters from its own config file at every start.
+parameters from its own config file at every start. It is CLI-only; the
+command reference is [`recall supervise`](../reference/surfaces.md#recall-supervise-cli-only).
 
 ### Config file
 
@@ -156,6 +157,169 @@ supervisor config "<path>": no default state directory resolvable; set serve.sta
 ```
 
 Fix the named problem and start the supervisor again.
+
+### Run, stop and restart
+
+Run the supervisor in the foreground:
+
+```
+recall supervise run
+```
+
+It launches `recall serve` and keeps it running until `recall supervise stop`,
+`SIGTERM` or `SIGINT` (Ctrl-C). On any of those it stops serve, records the
+stop and exits 0. serve is the only supervised child.
+
+Only one supervisor runs per control directory
+(`$XDG_STATE_HOME/recall/supervisor`, or `~/.local/state/recall/supervisor`),
+so one per `XDG_STATE_HOME`. A second `recall supervise run` against the same
+control directory starts nothing and exits 1:
+
+```
+recall: supervise run: another recall supervisor is already running; nothing started
+```
+
+Stop the supervisor and everything it started:
+
+```
+recall supervise stop
+```
+
+Stop waits until the supervisor and serve are down, then prints what it
+stopped and `stop marker set; nothing is relaunched until the next start`. It
+works when no supervisor is running and when `supervisor.yaml` is missing or
+invalid.
+
+Restart serve under a running supervisor:
+
+```
+recall supervise restart serve
+```
+
+The supervisor stops serve and launches it again at once, and the command
+prints `serve restarted: pid <old> -> pid <new>`. With no supervisor running
+it exits 1 with `recall: supervise restart: no recall supervisor is running`.
+
+The global `--state-dir` flag does not apply to any `recall supervise`
+command; passing it is refused (see [State directory](#supervised-state-directory)).
+
+### Control directory and stop marker
+
+The supervisor keeps its single-instance lock, its control record and the
+stop marker in a control directory that does not depend on `supervisor.yaml`:
+
+```
+${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor
+```
+
+`recall supervise stop` creates the file `stop` there before it stops
+anything. While that marker exists, `recall supervise run` starts nothing and
+exits 1:
+
+```
+recall: supervise run: recall supervisor explicitly stopped by `recall supervise stop`; nothing started until the start command clears the stop marker <path>
+```
+
+`run` never removes the marker itself; it stays set until the next start
+clears it. A script can test for it with:
+
+```
+[ -e "${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor/stop" ]
+```
+
+### Supervised state directory
+
+The supervised serve's state directory is `serve.state_dir`. When the key is
+absent, the supervisor applies §1 without a flag: `RECALL_STATE_DIR` from the
+supervisor's own environment, otherwise the XDG data default. The supervisor
+launches serve as:
+
+```
+recall serve --state-dir <state dir> --mcp-port <serve.mcp_port>
+```
+
+- The global `--state-dir` flag is refused on `recall supervise`, so a flag
+  never appears to move the supervised state directory:
+
+  ```
+  recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml
+  ```
+
+- `RECALL_STATE_DIR` never reaches serve's environment; serve receives the
+  directory only as its `--state-dir` argument.
+- Point `recall status` and other one-shot commands at the same directory,
+  for example `recall status --state-dir <serve.state_dir>`.
+
+The supervisor writes its heartbeat and each child's state to
+`supervisor/state.json` inside that state directory.
+
+### Relaunch and adoption
+
+- **Relaunch timing.** When serve exits without being asked to, the
+  supervisor relaunches it after a backoff: 2 s after the first quick exit,
+  doubling with each further consecutive quick exit (2 s, 4 s, 8 s, 16 s,
+  32 s, 64 s), capped at 2 minutes. A serve that ran for at least 5 minutes
+  before exiting starts again from 2 s. Each decision is one line in
+  `supervisor.log`:
+
+  ```
+  serve exited (<exit description>); backoff <delay>, next attempt at <time>
+  ```
+
+- **Readiness.** serve counts as ready once it answers HTTP on
+  `127.0.0.1:<serve.mcp_port>` from a listening socket it owns. When another
+  process holds that port, serve cannot bind it and exits; the supervisor backs
+  off and retries, and never signals the other process.
+- **Adoption.** serve does not die with the supervisor. When the supervisor
+  stops unexpectedly, the next `recall supervise run` recognises the serve it
+  started and supervises it again instead of launching a second one.
+- **Never kills an unknown process.** The supervisor and `recall supervise
+  stop` signal only processes the supervisor started, checked by PID and
+  process start time. A recorded PID that now names another process is never
+  signalled.
+- **Stop grace.** Stopping serve sends `SIGTERM`, then `SIGKILL` if serve has
+  not exited 35 s later; serve's own drain (§9) finishes inside that grace.
+
+### serve's environment
+
+Supervised serve does not inherit the supervisor's environment. Its
+environment holds exactly these variables and nothing else:
+
+| Variable | Value |
+|----------|-------|
+| `HOME` | Passed through from the supervisor |
+| `PATH` | Fixed: `/usr/local/bin:/usr/bin:/bin` |
+| `LANG` | Fixed: `C.UTF-8` |
+| `TMPDIR` | Passed through |
+| `RECALL_TEI_ENDPOINT` | Passed through |
+| `RECALL_LLM_ENDPOINT` | Passed through |
+| `RECALL_QUERY_LOG` | Passed through |
+| `RECALL_INVOCATION_LOG_CAP` | Passed through |
+
+A passed-through variable is copied by its exact name, and only when it is
+set and non-empty in the supervisor's environment. The supervisor reads and
+passes no secret.
+
+No Slack token variable reaches supervised serve, so the legacy Slack tail
+(§6) does not run under the supervisor. Foreground `recall serve` (§9)
+remains the way to run it.
+
+### Logs
+
+Logs go to `log_dir` (default: `logs` inside the state directory):
+
+- `supervisor.log` — the supervisor's own decisions: launches, readiness,
+  exits, backoff, adoption and stops;
+- `serve.log` — serve's stdout and stderr.
+
+Each log rotates at 4 MB into `<name>.log.1` (newest) to `<name>.log.3`
+(oldest), so a log keeps at most four files. All recall-supervised logs
+together stay within a 100 MB total budget.
+
+The supervisor enforces the child log caps, so they hold only while a
+supervisor runs. A `recall serve` left running after its supervisor crashed
+writes to `serve.log` uncapped until the next `recall supervise run` adopts
+it.
 
 ---
 
@@ -499,6 +663,11 @@ For architecture details on the ingester, see
 ---
 
 ## 9. Starting `recall serve`
+
+`recall serve` runs either under the supervisor, which launches it with the
+state directory and port from `supervisor.yaml` (see [Supervisor](#supervisor)),
+or in the foreground with the command below. Run it in the foreground when it
+needs the Slack tail, whose tokens the supervisor does not pass.
 
 ```
 recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]

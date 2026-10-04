@@ -62,6 +62,21 @@ func classOf(err error) (class core.RejectionClass, ok bool) {
 	return "", false
 }
 
+// reportedError marks an error whose operator-facing text the command
+// already wrote to stderr itself (supervise.go's reportLine); the execute
+// seam prints nothing more for it and exits 1. It carries no rejection
+// class: like any unstamped error after the run phase is reached, it
+// records nothing (SR-2.2 default-deny).
+type reportedError struct {
+	err error
+}
+
+// Error returns the wrapped error's text.
+func (e *reportedError) Error() string { return e.err.Error() }
+
+// Unwrap exposes the wrapped error.
+func (e *reportedError) Unwrap() error { return e.err }
+
 // classification is the outcome the package-internal seam returns alongside
 // the exit code. When present is false there is no class (SR-2.2 default-deny:
 // nil error, or an unstamped error under a set marker). Epic t1.d9w.i8's
@@ -123,6 +138,13 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	cmd, err := root.ExecuteC()
 	if err == nil {
 		return 0, classification{}, "", flags.stateDir
+	}
+	// A command that already wrote its own operator-facing line (the
+	// supervisor config refusal) exits 1 with nothing added: no
+	// "recall:" line, no usage block.
+	var reported *reportedError
+	if errors.As(err, &reported) {
+		return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir
 	}
 	fmt.Fprintln(stderr, "recall:", err)
 	// Cobra only prints usage automatically for RunE errors (and to stdout).
@@ -329,6 +351,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newIngestCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
+	root.AddCommand(newSuperviseCmd(stdout, stderr))
 	return root, marker, flags
 }
 

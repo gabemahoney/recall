@@ -136,6 +136,14 @@ actionable.
   that call too. After a recovered probe panic, ingest proceeds, exactly as
   after a probe read error or timeout — the gate refuses only on a successful
   read of an upgrade in progress. A panic in ingest's own code still crashes.
+- The supervisor (`recall supervise`, `internal/supervise`) also crashes by
+  design: its run loop, heartbeat, readiness and log-cap goroutines, and the
+  `stop` and `restart` commands recover nothing. Its children run in their own
+  process groups with output to their own log files, so a supervisor crash
+  leaves them running and the next `recall supervise run` adopts them (see
+  [the supervisor architecture](supervisor.md#11-failure-posture)). Expected
+  failures are not panics: a state or log write failure is logged and never
+  stops supervision.
 
 ---
 
@@ -208,7 +216,14 @@ recall reads only these inputs:
 - the environment variables documented in
   [docs/operator/setup.md](../operator/setup.md);
 - files an operator names in those variables (the `slackdump` binary, the
-  channel disallow list and the fake-tier concept table).
+  channel disallow list and the fake-tier concept table);
+- the supervisor's config file, `supervisor.yaml`, in
+  `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
+- the supervisor control directory, `$XDG_STATE_HOME/recall/supervisor` (or
+  `~/.local/state/recall/supervisor`);
+- `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd` links, `/proc/net/tcp` and
+  `/proc/net/tcp6`), to check a child's start identity and which process
+  owns a port.
 
 It reads no other program's files, directories or environment variables.
 

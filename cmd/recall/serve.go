@@ -745,9 +745,11 @@ func buildStatusClosure(prov core.StatusProvider) func(ctx context.Context) avai
 const SlackBackfillBinaryEnvVar = "RECALL_SLACKDUMP_BIN"
 
 // SlackTokenEnvVar names the env var that carries the bot token
-// slackdump authenticates with. Injected into the child environment as
-// SLACK_TOKEN inside ExecRunner so the token never appears on the argv.
-const SlackTokenEnvVar = "RECALL_SLACK_TOKEN"
+// slackdump authenticates with (slack.BackfillTokenEnvVar, defined
+// beside the tail's token env vars). Injected into the child environment
+// as SLACK_TOKEN inside ExecRunner so the token never appears on the
+// argv.
+const SlackTokenEnvVar = slack.BackfillTokenEnvVar
 
 // SlackDisallowPathEnvVar names the env var that points at the
 // operator disallow-list file (see internal/ingest/slack/disallow.go).

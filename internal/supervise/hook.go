@@ -1,0 +1,62 @@
+package supervise
+
+// Link-time test-build hook (SR-18.4).
+//
+// Process-level supervisor tests run `recall supervise run` against a fake
+// child instead of a real `recall serve`. The substitution is a link-time
+// value that only test builds set; production builds (`go build`,
+// `make install`) leave it empty, so a production binary always launches
+// its own executable and has no way to redirect the child: no environment
+// variable, no config key, no flag.
+//
+// A test build sets the values with -ldflags -X, naming the variables by
+// the exported symbol constants below:
+//
+//	go build -ldflags "-X '<ChildBinaryLinkSymbol>=/abs/path/to/fake' \
+//	                   -X '<StopGraceLinkSymbol>=2s'" ./cmd/recall
+//
+//   - ChildBinaryLinkSymbol: absolute path of the executable launched in
+//     place of recall's own executable for every child. The argv after
+//     the program name is unchanged (for serve:
+//     serve --state-dir <dir> --mcp-port <port>).
+//   - StopGraceLinkSymbol: a Go duration replacing DefaultStopGrace, so
+//     the SIGTERM-to-SIGKILL escalation is testable without waiting the
+//     production grace. Empty or unparsable means DefaultStopGrace.
+
+import "time"
+
+// Fully qualified symbol names for -ldflags -X.
+const (
+	ChildBinaryLinkSymbol = "github.com/gabemahoney/recall/internal/supervise.testBuildChildBinary"
+	StopGraceLinkSymbol   = "github.com/gabemahoney/recall/internal/supervise.testBuildStopGrace"
+)
+
+// testBuildChildBinary is set only by test builds (ChildBinaryLinkSymbol).
+var testBuildChildBinary string
+
+// testBuildStopGrace is set only by test builds (StopGraceLinkSymbol).
+var testBuildStopGrace string
+
+// DefaultStopGrace is how long a stopped child gets between SIGTERM and
+// SIGKILL. It exceeds serve's own bounded drain (30 s), so a serve that
+// drains normally is never cut short.
+const DefaultStopGrace = 35 * time.Second
+
+// stopGrace returns the effective stop grace.
+func stopGrace() time.Duration {
+	if testBuildStopGrace != "" {
+		if d, err := time.ParseDuration(testBuildStopGrace); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultStopGrace
+}
+
+// childExecutable returns the executable to launch for a child: the
+// test-build substitute when set, else self (recall's own executable).
+func childExecutable(self string) string {
+	if testBuildChildBinary != "" {
+		return testBuildChildBinary
+	}
+	return self
+}

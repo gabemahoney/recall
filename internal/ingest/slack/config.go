@@ -20,7 +20,7 @@ package slack
 //     makes to resolve users, channels, and message threads.
 //
 // Both are required for a functional tail. The E12 backfill path
-// (cmd/recall/serve.go, SlackTokenEnvVar) reuses only the bot token
+// (cmd/recall/serve.go, BackfillTokenEnvVar) reuses only the bot token
 // via slackdump; the app token is exclusive to the Socket Mode tail
 // so its env var name is likewise Socket-Mode-specific.
 //
@@ -45,6 +45,11 @@ const AppTokenEnvVar = "RECALL_SLACK_APP_TOKEN"
 // (xoxb-…) used for Web API calls made off the tail (users.info,
 // conversations.info, conversations.replies, …).
 const BotTokenEnvVar = "RECALL_SLACK_BOT_TOKEN"
+
+// BackfillTokenEnvVar names the env var that carries the bot token the
+// backfill path (cmd/recall/serve.go) hands to slackdump. It is read only
+// by serve's backfill, never by the Socket Mode tail.
+const BackfillTokenEnvVar = "RECALL_SLACK_TOKEN"
 
 // AppTokenPrefix is the canonical prefix on a Slack app-level token.
 // A value present but not carrying this prefix is almost certainly the

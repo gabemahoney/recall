@@ -27,9 +27,10 @@ referenced from each surface.
 
 ## CLI (`recall`)
 
-The binary is named `recall`. All subcommands accept a global `--state-dir`
-flag (or the `RECALL_STATE_DIR` environment variable) to specify the state
-directory.
+The binary is named `recall`. All subcommands except `recall supervise` accept
+a global `--state-dir` flag (or the `RECALL_STATE_DIR` environment variable) to
+specify the state directory; `recall supervise` refuses the flag (see
+[`recall supervise`](#recall-supervise-cli-only)).
 
 Two environment variables affect query behavior across every surface:
 
@@ -80,10 +81,12 @@ chunk/embed workers.
 | `--mcp-port` | `7318` | TCP port for the MCP Streamable HTTP surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
 
-`recall serve` is the only subcommand that starts the resident service. Every
-other subcommand is one-shot, except `recall mcp-stdio`, which is a long-lived
+`recall serve` is the only subcommand that runs the resident service. Every
+other subcommand is one-shot, except two long-lived ones: `recall mcp-stdio`, a
 bridge attached to a running `recall serve` (it starts no resident service of
-its own).
+its own), and `recall supervise run`, which runs no service itself but
+launches `recall serve` as a child and keeps it running (see
+[`recall supervise`](#recall-supervise-cli-only)).
 
 ---
 
@@ -570,6 +573,50 @@ exists in v1 to close that risk.
 This command is intended for use after adding a channel to the disallow list;
 it resets the channel's backfill high-water mark so a subsequent re-add
 re-ingests from origin.
+
+---
+
+### `recall supervise` (CLI-only)
+
+```
+recall supervise run
+recall supervise stop
+recall supervise restart <child>
+```
+
+Operator commands for recall's supervisor, which keeps `recall serve`
+running. `run` supervises in the foreground until stopped; `stop` stops the
+supervisor and every process it started and keeps them stopped until the next
+start; `restart <child>` stops one supervised child and launches it again at
+once. Accepted child names: `serve`. Launch parameters come from
+`supervisor.yaml`, not from flags. Behaviour, timing, serve's environment and
+logs are in the
+[operator setup guide's Supervisor section](../operator/setup.md#supervisor).
+
+**Rationale for CLI-only surface:** the supervisor manages the processes that
+serve MCP, so it cannot itself be an MCP tool, and it is an operator command,
+not an agent capability.
+
+Exit behaviour:
+
+| Invocation | Outcome | Exit |
+|------------|---------|------|
+| `recall supervise` | Prints the group's help | 0 |
+| `run`, stopped by `stop`, `SIGTERM` or `SIGINT` | Stops serve; no output | 0 |
+| `run`, `supervisor.yaml` missing or invalid | The config refusal line alone on stderr (see the [setup guide](../operator/setup.md#refusal)); starts nothing | 1 |
+| `run`, another supervisor running | `recall: supervise run: another recall supervisor is already running; nothing started` | 1 |
+| `run`, stop marker set | The stop-marker refusal naming the marker's path (text in the [setup guide](../operator/setup.md#control-directory-and-stop-marker)); starts nothing | 1 |
+| `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself; then `stop marker set; nothing is relaunched until the next start` | 0 |
+| `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
+| `restart serve` | stdout: `serve restarted: pid <old> -> pid <new>` (`serve restarted: pid <new>` when serve had no process) | 0 |
+| `restart serve`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
+| `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve` (`cli_validation`) | 1 |
+| `restart` with no child, or an unknown action | Parse error and usage (`cli_parse`) | 1 |
+| Any action with `--state-dir` | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
+
+The `cli_validation` and `cli_parse` rejections are recorded to
+`invocation_log` like every other CLI rejection; the other refusals record
+nothing.
 
 ---
 
