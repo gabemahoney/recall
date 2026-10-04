@@ -11,24 +11,36 @@ package testkit
 //     (protocol: package testkit/supervisorfake). It plays serve (through
 //     the hook below) and both sidecars (the harness's config names it as
 //     embedder.binary and chunker.binary).
-//   - The hook binary is recall built with internal/supervise's two
-//     link-time test-build values: the child executable is the fake, and
-//     the stop grace is SupervisorHookStopGrace, so a test exercises the
-//     SIGTERM-to-SIGKILL escalation without waiting the production
-//     grace. Every other behaviour, including the restart policy, is the
-//     production one.
+//   - The `nvidia-smi -L` stand-in is the main package
+//     testkit/supervisorfake/fakenvidiasmi (protocol and listings:
+//     testkit/supervisorfake/nvidiasmi.go).
+//   - The hook binary is recall built with internal/supervise's three
+//     link-time test-build values: the child executable is the fake, the
+//     device-listing program is the nvidia-smi stand-in (so no test-build
+//     supervisor can run the real nvidia-smi), and the stop grace is
+//     SupervisorHookStopGrace, so a test exercises the SIGTERM-to-SIGKILL
+//     escalation without waiting the production grace. Every other
+//     behaviour, including the restart policy, is the production one.
 //
-// Both are built once per test process into ONE stable build dir
+// No-real-nvidia-smi guarantee: after the build, the hook binary's own
+// build information must record the -X setting of
+// supervise.NvidiaSMILinkSymbol to the stand-in's path, and the stand-in
+// must exist; otherwise EnsureSupervisorFakeBinaries returns an error and
+// every harness (NewSupervisorHarness) fails before starting anything.
+//
+// All three are built once per test process into ONE stable build dir
 // (StableBuildDir + EnsureStableArtifact, the EnsureRecallBinary
-// pattern), under one lock: the hook binary embeds the fake's absolute
-// path, so the two are one artifact, and taking a single stable lock
+// pattern), under one lock: the hook binary embeds the fakes' absolute
+// paths, so the three are one artifact, and taking a single stable lock
 // leaves no lock-ordering hazard between them.
 
 import (
+	"debug/buildinfo"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,7 +56,9 @@ const (
 	supervisorFakesDirName    = "supervisor-fakes"
 	supervisorFakeChildName   = "supervisor-fake-child"
 	supervisorRecallHookName  = "recall-supervisor-hook"
+	supervisorFakeNvidiaSMI   = "supervisor-fake-nvidia-smi"
 	supervisorFakeChildPkg    = "./testkit/supervisorfake/fakechild"
+	supervisorFakeNvidiaPkg   = "./testkit/supervisorfake/fakenvidiasmi"
 	supervisorRecallCmdPkg    = "./cmd/recall"
 	supervisorBuildTempPrefix = ".build-tmp-"
 )
@@ -54,8 +68,11 @@ type SupervisorFakeBinaries struct {
 	// FakeChild is the fake child executable.
 	FakeChild string
 
+	// FakeNvidiaSMI is the `nvidia-smi -L` stand-in.
+	FakeNvidiaSMI string
+
 	// RecallHook is recall built with the test-build hook pointing at
-	// FakeChild.
+	// FakeChild and FakeNvidiaSMI.
 	RecallHook string
 }
 
@@ -87,18 +104,26 @@ func EnsureSupervisorFakeBinaries() (SupervisorFakeBinaries, error) {
 			return
 		}
 		bins := SupervisorFakeBinaries{
-			FakeChild:  filepath.Join(dir, supervisorFakeChildName),
-			RecallHook: filepath.Join(dir, supervisorRecallHookName),
+			FakeChild:     filepath.Join(dir, supervisorFakeChildName),
+			FakeNvidiaSMI: filepath.Join(dir, supervisorFakeNvidiaSMI),
+			RecallHook:    filepath.Join(dir, supervisorRecallHookName),
 		}
-		ldflags := fmt.Sprintf("-X '%s=%s' -X '%s=%s'",
+		ldflags := fmt.Sprintf("-X '%s=%s' -X '%s=%s' -X '%s=%s'",
 			supervise.ChildBinaryLinkSymbol, bins.FakeChild,
+			supervise.NvidiaSMILinkSymbol, bins.FakeNvidiaSMI,
 			supervise.StopGraceLinkSymbol, SupervisorHookStopGrace)
 		supervisorFakesErr = EnsureStableArtifact(dir, func(dir string) error {
 			if err := goBuildInto(root, dir, bins.FakeChild, supervisorFakeChildPkg); err != nil {
 				return err
 			}
+			if err := goBuildInto(root, dir, bins.FakeNvidiaSMI, supervisorFakeNvidiaPkg); err != nil {
+				return err
+			}
 			return goBuildInto(root, dir, bins.RecallHook, supervisorRecallCmdPkg, "-ldflags", ldflags)
 		})
+		if supervisorFakesErr == nil {
+			supervisorFakesErr = RequireNvidiaSMIStandIn(bins)
+		}
 		if supervisorFakesErr == nil {
 			supervisorFakesBins = bins
 		}
@@ -122,6 +147,31 @@ func goBuildInto(root, dir, out, pkg string, flags ...string) error {
 	if err := os.Rename(tmp, out); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename %s into place: %w", filepath.Base(out), err)
+	}
+	return nil
+}
+
+// RequireNvidiaSMIStandIn returns an error unless bins.RecallHook's build
+// information records the -X setting of supervise.NvidiaSMILinkSymbol to
+// bins.FakeNvidiaSMI, an existing executable: the guarantee that the hook
+// binary runs the stand-in, never the real nvidia-smi.
+func RequireNvidiaSMIStandIn(bins SupervisorFakeBinaries) error {
+	info, err := buildinfo.ReadFile(bins.RecallHook)
+	if err != nil {
+		return fmt.Errorf("read the hook binary's build info: %w", err)
+	}
+	want := fmt.Sprintf("-X '%s=%s'", supervise.NvidiaSMILinkSymbol, bins.FakeNvidiaSMI)
+	found := false
+	for _, s := range info.Settings {
+		if s.Key == "-ldflags" && strings.Contains(s.Value, want) {
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("hook binary %s was not built with %s; it could run the real nvidia-smi", bins.RecallHook, want)
+	}
+	if fi, err := os.Stat(bins.FakeNvidiaSMI); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("nvidia-smi stand-in %s is not an executable file (err %v)", bins.FakeNvidiaSMI, err)
 	}
 	return nil
 }

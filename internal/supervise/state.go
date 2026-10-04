@@ -41,10 +41,13 @@ package supervise
 //	                              launched before every sidecar was ready,
 //	      "missing_sidecars":     serve only: the sidecars not ready at that
 //	                              launch, in start order (embedder, chunker),
+//	      "device":               embedder only: the device its current process
+//	                              was launched on, {"uuid", "gpu_index",
+//	                              "mig_device_index" (MIG devices only)},
 //	      "updated_at":           when this record last changed
 //	    },
 //	    "embedder": { the same keys, without the serve-only ones },
-//	    "chunker":  { the same keys, without the serve-only ones }
+//	    "chunker":  { the same keys, without the serve-only and embedder-only ones }
 //	  }
 //	}
 //
@@ -56,8 +59,9 @@ package supervise
 //
 // Growth is additive: the sidecar children (embedder, chunker) are
 // entries under "children", and serve's degraded-start fields
-// (started_degraded, missing_sidecars) are keys omitted when unset, so a
-// serve-only state written before them reads the same. StateSchemaVersion
+// (started_degraded, missing_sidecars) and the embedder's device are keys
+// omitted when unset, so a serve-only state written before them reads the
+// same. StateSchemaVersion
 // changes only for an incompatible change.
 //
 // # Atomicity
@@ -112,7 +116,8 @@ const (
 
 // Fixed not_started reasons the supervisor records (ChildState.Reason).
 // A device-selection failure records the device resolver's own fixed text
-// (see DeviceResolver); a port conflict records PortConflictReason.
+// (the ReasonDevice* constants in device.go); a port conflict records
+// PortConflictReason.
 const (
 	// ReasonSupervisorStarting: the supervisor is bringing the child under
 	// supervision.
@@ -228,6 +233,10 @@ type ChildState struct {
 	// MissingSidecars (serve only) names the sidecars that were not ready
 	// at that launch, in start order. Empty unless StartedDegraded.
 	MissingSidecars []string `json:"missing_sidecars,omitempty"`
+
+	// Device (embedder only) is the device the current process was
+	// launched on (see device.go). Absent while no process is recorded.
+	Device *SelectedDevice `json:"device,omitempty"`
 
 	UpdatedAt time.Time `json:"updated_at"`
 }

@@ -48,6 +48,9 @@
 // A foreign fake (a process the test starts itself, which the supervisor
 // must never signal, for example the unknown holder of a sidecar port) is
 // the same binary given its own state directory and the role "foreign".
+//
+// The package also holds the protocol and the constant listings of the
+// `nvidia-smi -L` stand-in (nvidiasmi.go; program fakenvidiasmi).
 package supervisorfake
 
 import (

@@ -25,13 +25,16 @@ package main
 // Safety: no test here lets `supervise run` reach a launch. The lock-held
 // and stop-marker cases also make serve.state_dir a regular file, so if
 // Run ever stopped refusing at the lock or marker it would fail resolving
-// the state directory instead of launching a child.
+// the state directory instead of launching a child. As a backstop,
+// isolateSupervise shadows nvidia-smi on PATH with a tripwire that fails
+// the test if called (guardNvidiaSMI), so the real binary is never run.
 
 import (
 	"context"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,7 +70,49 @@ func isolateSupervise(t *testing.T) superviseEnv {
 	if want := config.SupervisorControlDirIn(os.Getenv(config.StateHomeEnvVar)); controlDir != want {
 		t.Fatalf("control dir %q is not under isolate's XDG_STATE_HOME (%q)", controlDir, want)
 	}
+	guardNvidiaSMI(t)
 	return superviseEnv{controlDir: controlDir, stateDir: stateDir}
+}
+
+// guardNvidiaSMI puts a test-owned tripwire named nvidia-smi first on
+// PATH. This test binary is not a hook build (no NvidiaSMILinkSymbol), so
+// `supervise run` wires supervise.NvidiaSMIDeviceResolver(), which finds
+// nvidia-smi through PATH at each embedder launch. Should any in-process
+// run ever get that far, it runs the tripwire, never the real binary: the
+// tripwire records the call and exits non-zero (refusing the launch), and
+// the test fails at cleanup.
+func guardNvidiaSMI(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "called")
+	script := "#!/bin/sh\necho \"$@\" >> '" + marker + "'\nexit 97\n"
+	if err := os.WriteFile(filepath.Join(dir, supervise.NvidiaSMIName), []byte(script), 0o755); err != nil {
+		t.Fatalf("write nvidia-smi tripwire: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(marker); err == nil {
+			t.Errorf("in-process supervise run reached nvidia-smi (tripwire called with %q); this test binary has no stand-in and must never launch the embedder", data)
+		}
+	})
+}
+
+// TestSupervise_NvidiaSMIGuardShadowsRealBinary pins the guard: this test
+// binary resolves nvidia-smi by name, and under isolateSupervise that name
+// resolves to the tripwire.
+func TestSupervise_NvidiaSMIGuardShadowsRealBinary(t *testing.T) {
+	isolateSupervise(t)
+	if got := supervise.NvidiaSMIProgram(); got != supervise.NvidiaSMIName {
+		t.Fatalf("NvidiaSMIProgram() = %q, want %q (cmd/recall tests are not a hook build)", got, supervise.NvidiaSMIName)
+	}
+	path, err := exec.LookPath(supervise.NvidiaSMIName)
+	if err != nil {
+		t.Fatalf("LookPath(%s): %v", supervise.NvidiaSMIName, err)
+	}
+	pathDirs := filepath.SplitList(os.Getenv("PATH"))
+	if want := filepath.Join(pathDirs[0], supervise.NvidiaSMIName); path != want {
+		t.Fatalf("nvidia-smi resolves to %q, want the tripwire %q", path, want)
+	}
 }
 
 // assertAbsent fails unless path does not exist.

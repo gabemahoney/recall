@@ -209,7 +209,9 @@ fields and rendering are in the
   `started_degraded` and `missing_sidecars`, both omitted when unset, so the
   absent-state and golden properties above still hold. They describe serve's
   current process: they are cleared with the recorded process and carried
-  over when that process is adopted.
+  over when that process is adopted. The embedder's selected device (§16)
+  is the `device` key on its entry, under the same rules: omitted when no
+  embedder process is recorded, cleared with it, carried over on adoption.
 - **Not an availability signal.** The block plays no part in the query and
   ingest path states, and the query and ingest refusal gates skip the
   supervisor read entirely, so queries and ingest writes never pay for it.
@@ -276,19 +278,27 @@ them. See [Error handling](engineering-best-practices.md#error-handling).
   interface; a fake clock fires timers when advanced, so backoff, heartbeat
   and stop-grace timing are tested without waiting.
 - **Injectable policy, log limits, environment lookup and device resolver**
-  in the Go API only.
+  in the Go API only. In-process tests give the device resolver stand-in
+  `nvidia-smi -L` text (or an error) through a listing function; no test
+  runs the real `nvidia-smi` (§16).
 - **Fakes.** Process-level tests run the supervisor against one fake child
   program that plays each role from its arguments (serve, the embedder or the
   chunker) and answers HTTP, including the sidecar health endpoints, on a
   test-owned free port. Tests point `embedder.binary` and `chunker.binary` at
   it; a foreign fake holding a sidecar port stands in for an unknown holder.
-- **The test-build hook.** Two link-time values, set only by test builds,
-  replace serve's executable (recall's own) and the stop grace. Production
-  builds leave them empty. The sidecars always run their configured
+- **The test-build hook.** Three link-time values, set only by test
+  builds, replace serve's executable (recall's own), the program run as
+  `nvidia-smi` for the device listing, and the stop grace. Production
+  builds leave them empty. The stand-in `nvidia-smi` inherits the
+  supervisor's environment, so a test picks its listing through a variable
+  it sets there; production reads no such variable. A test build that left
+  the `nvidia-smi` value empty would run the real one, so every test build
+  sets it. The sidecars always run their configured
   binaries.
 
 Rationale for no production knob: no environment variable, config key or flag
-can redirect serve's executable, change the stop grace or move the log caps.
+can redirect serve's executable or the device-listing program, change the
+stop grace or move the log caps.
 A knob that redirects which binary the supervisor launches would be a way to
 run arbitrary code under recall's supervision; the link-time hook keeps that
 out of every production binary.
@@ -453,13 +463,89 @@ allowlist contents are in the operator guide's
   sidecar ports are common defaults other programs use, and never-kill-unknown
   (§4) holds on every port. serve's port keeps the §5 behaviour: serve fails
   to bind and backs off.
-- **The embedder's device.** The embedder's device comes through a resolver
-  seam consulted before every embedder launch; the resolver in use today
-  returns `embedder.device` unchanged, and no device variable is set when it
-  is empty. A resolver error leaves the embedder `not_started` with that
-  error's fixed text as the reason, retried under the backoff, with no
-  fallback to another device or to the CPU. The text reaches both status
-  surfaces verbatim, so it must name no secret.
+- **The embedder's device.** Before every embedder launch and relaunch
+  the supervisor runs `nvidia-smi -L` and picks the device from that
+  listing:
+  - `embedder.device` set: that device, but only if the listing names it,
+    as a GPU (`GPU-<uuid>`) or a MIG device (`MIG-<uuid>`). Hex case is
+    ignored and the listed spelling is used.
+  - `embedder.device` unset: the first MIG device in listing order, else
+    the first GPU.
+
+  The chosen UUID becomes the embedder's `CUDA_VISIBLE_DEVICES`, the line
+  `embedder: device <uuid> (GPU <i>[, MIG device <j>])` goes to
+  `supervisor.log`, and the launch records the device in the embedder's
+  child state, from which both status surfaces show it (§8). The record
+  belongs to the launched process: it is cleared with it and kept when the
+  process is adopted.
+
+  When no device can be used the embedder is not launched. It is recorded
+  `not_started` with one of four fixed reasons, serve's readiness gate
+  counts it as not ready (so serve starts degraded once `readiness_bound`
+  expires), and the listing is taken again at each attempt under the
+  backoff, like any held-back launch (§6):
+
+  | Case | Reason |
+  |------|--------|
+  | `embedder.device` is set and a non-empty listing does not name it | `embedder.device is not listed by nvidia-smi -L` |
+  | The listing names no GPU and no MIG device, including the driver's `No devices were found`, whether or not `embedder.device` is set | `nvidia-smi -L lists no GPU or MIG device` |
+  | `nvidia-smi` is not found, exits non-zero, or does not finish within 10 s | `nvidia-smi -L could not be run` |
+  | A GPU or MIG line is not in the current format, a MIG line comes before any GPU line, or the output passes 1 MiB | `nvidia-smi -L output is not in the recognised format` |
+
+  The reasons name no device and no path; the underlying cause goes to
+  `supervisor.log` only, because the reason is copied verbatim to both
+  status surfaces. Causes include:
+  - Non-zero exit: `<program> -L: exit status N: first output line
+    "<line>"`, quoting the first non-blank line of stdout, else of
+    stderr, or ending `: no output` when both are blank.
+  - Unreadable listing: `line N not in the recognised format: "<line>"`,
+    or `<program> -L: output longer than <bytes> bytes` past 1 MiB.
+  - Timed out: `<program> -L: no result within 10s`.
+  - Not found: `<program> -L: ` followed by the exec error.
+
+  A quoted line is made one line and cut at 200 bytes, ending in `...`
+  when cut.
+
+  Design rules and their rationale:
+  - **Re-evaluated at every launch.** MIG layouts and device UUIDs change
+    when the GPU is repartitioned or the VM moves to another host. Taking
+    the listing at each launch means the embedder follows the current
+    layout with no config edit and no supervisor restart.
+  - **Never a silent move.** An override that is not listed is never
+    replaced by another device, and a failed or unreadable listing never
+    falls back to a guess. Rationale: the operator pinned that device for
+    a reason (for example, a MIG slice sized for the model); running on
+    another one could take a GPU another program owns, and the status
+    reason makes the problem visible instead.
+  - **Never the CPU.** There is no path that launches the embedder without
+    a device, and the supervisor never picks a CPU build. A resolver that
+    succeeds with no UUID is treated as `lists no GPU or MIG device`.
+    Rationale: the CPU embedder build wedged under the chunk-drain load,
+    which is worse than a visible outage. The supervisor cannot see an
+    embedder falling back to the CPU inside its own process; the
+    operator's GPU proof (the provisioning procedure) catches that.
+  - **No hard-coded UUID.** Device UUIDs are per host; nothing in recall
+    names one. The only source of a device is the listing, optionally
+    narrowed by `embedder.device`.
+  - **MIG first.** A host with MIG enabled exposes its usable capacity as
+    MIG devices; the parent GPU of a MIG-enabled card cannot run CUDA work
+    itself.
+  - **Current format only.** The parser accepts the current listing:
+    `GPU <n>: <name> (UUID: GPU-<uuid>)` lines, each followed by its
+    `MIG <profile> Device <n>: (UUID: MIG-<uuid>)` lines. The legacy MIG
+    form (`MIG-GPU-<uuid>/<gi>/<ci>`) makes the whole listing unreadable,
+    so the embedder is held back rather than run on the parent GPU. Other
+    lines are ignored.
+  - **Bounded and on the supervisor's PATH.** `nvidia-smi` is looked up on
+    the supervisor's own `PATH` at each run (under the respawn loop that is
+    `/usr/local/bin:/usr/bin:/bin`, §14), with no fixed-location fallback.
+    The run is bounded at 10 s; it runs on the supervisor's event loop, so
+    a hung `nvidia-smi` delays other supervision work by at most that long.
+  - **Fails closed.** In the Go API a nil device resolver runs no program
+    and refuses every embedder launch with `nvidia-smi -L could not be
+    run`; `recall supervise run` wires the `nvidia-smi` resolver
+    explicitly. A caller that forgets the resolver therefore never reaches
+    the real `nvidia-smi` and never launches the embedder without a device.
 - **Environment model.** Every child's allowlist is built from scratch
   (§10).
   - serve's TEI and LLM endpoints are derived from `embedder.port` and
@@ -483,6 +569,7 @@ allowlist contents are in the operator guide's
   the embedder's hub cache; in particular it never writes a stub
   `sentence_*_config.json`. Rationale: a stub's `max_seq_length` would
   silently cap how much text is embedded, with no error anywhere.
-- **Status.** Sidecar child state and serve's degraded start reach
-  `recall status` and `recall_status` through the shared struct (§8), and
-  the CLI table renders the degraded start in serve's `DETAIL`.
+- **Status.** Sidecar child state, serve's degraded start and the
+  embedder's selected device reach `recall status` and `recall_status`
+  through the shared struct (§8). The CLI table renders the degraded start
+  in serve's `DETAIL` and the device in the embedder's.

@@ -23,8 +23,9 @@ package supervise
 //     of the sidecar's own) makes the sidecar port_conflict (not ready, not launched, never signalled), rechecked
 //     under the restart backoff;
 //   - the embedder's device comes from the DeviceResolver at every
-//     launch; a resolver error leaves it not_started with that reason,
-//     rechecked under the restart backoff;
+//     launch (the rule in device.go); a resolver error leaves it
+//     not_started with that fixed reason, never launched on another
+//     device, and rechecked under the restart backoff;
 //   - adoption: a child recorded in the durable state whose PID is alive
 //     with the recorded start identity is supervised again without being
 //     relaunched; a recorded PID that is dead, or alive with another
@@ -99,8 +100,11 @@ type Options struct {
 	// allowlisted pass-through variables; nil means os.LookupEnv.
 	LookupEnv func(string) (string, bool)
 
-	// DeviceResolver chooses the embedder's device at each launch; nil
-	// means ConfiguredDevice.
+	// DeviceResolver chooses the embedder's device at each launch
+	// (production: NvidiaSMIDeviceResolver). nil runs no program and
+	// refuses every embedder launch with ReasonDeviceListingUnavailable,
+	// so a caller that wires no resolver never reaches the real
+	// nvidia-smi and never launches the embedder without a device.
 	DeviceResolver DeviceResolver
 }
 
@@ -238,7 +242,7 @@ func newSupervisor(opts Options, clk Clock, cfg config.SupervisorConfig, now tim
 	}
 	device := opts.DeviceResolver
 	if device == nil {
-		device = ConfiguredDevice
+		device = ListingDeviceResolver(nil)
 	}
 	s := &supervisor{
 		opts:     opts,
@@ -407,6 +411,7 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 				cs.StartedAt, cs.ReadyAt, cs.Backoff = prior.StartedAt, nil, nil
 				// The adopted process's launch record stays with it.
 				cs.StartedDegraded, cs.MissingSidecars = prior.StartedDegraded, prior.MissingSidecars
+				cs.Device = prior.Device
 			})
 			s.logf("%s: adopted recorded pid %d", name, prior.PID)
 			if !c.spec.sidecar {
@@ -428,8 +433,9 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 //     ReasonAwaitingSidecars) until the gate opens;
 //   - a sidecar whose port another process holds: port_conflict, retried
 //     under the restart backoff;
-//   - the embedder when the DeviceResolver fails: not_started with the
-//     resolver's reason, retried under the restart backoff.
+//   - the embedder when no device can be used (resolveDevice):
+//     not_started with the resolver's fixed reason, retried under the
+//     restart backoff.
 //
 // counted records the launch as a relaunch in the restart accounting; it
 // is recorded only when a process is actually launched.
@@ -449,16 +455,14 @@ func (s *supervisor) launch(c *child, counted bool) {
 	if spec.sidecar && s.refuseHeldPort(c) {
 		return
 	}
+	var device *SelectedDevice
 	if name == ChildEmbedder {
-		device, err := s.device(s.bg, s.cfg.Embedder.Device)
-		if err != nil {
-			s.deferLaunch(c, ChildNotStarted, err.Error())
+		d, ok := s.resolveDevice(c)
+		if !ok {
 			return
 		}
-		spec.env = EmbedderEnvironment(s.cfg, device, s.lookup)
-		if device != "" {
-			s.logf("%s: device %s", name, device)
-		}
+		device = &d
+		spec.env = EmbedderEnvironment(s.cfg, d.UUID, s.lookup)
 	}
 
 	now := s.clk.Now()
@@ -488,12 +492,41 @@ func (s *supervisor) launch(c *child, counted bool) {
 		cs.PID, cs.StartIdentity, cs.Adopted = p.pid, p.identity, false
 		cs.StartedAt, cs.ReadyAt, cs.Backoff = &now, nil, nil
 		cs.StartedDegraded, cs.MissingSidecars = len(missing) > 0, missing
+		cs.Device = device
 	})
 	if len(missing) > 0 {
 		s.logf("%s: launched pid %d degraded (not ready: %s)", name, p.pid, strings.Join(missing, ", "))
 		return
 	}
 	s.logf("%s: launched pid %d", name, p.pid)
+}
+
+// resolveDevice asks the DeviceResolver for the embedder's device before
+// a launch. On failure c is not launched: it is recorded not_started with
+// the resolver's fixed reason, the cause (when any) goes to the supervisor
+// log, and the listing is taken again at the next attempt under the
+// restart backoff. A success with no UUID is treated as a failure, so the
+// embedder never runs without a device.
+func (s *supervisor) resolveDevice(c *child) (SelectedDevice, bool) {
+	name := c.spec.name
+	d, err := s.device(s.bg, s.cfg.Embedder.Device)
+	if err == nil && d.UUID == "" {
+		err = &DeviceError{Reason: ErrDeviceNoneListed, Cause: errors.New("device resolver returned no device")}
+	}
+	if err != nil {
+		var de *DeviceError
+		if errors.As(err, &de) && de.Cause != nil {
+			s.logf("%s: device listing: %v", name, de.Cause)
+		}
+		s.deferLaunch(c, ChildNotStarted, err.Error())
+		return SelectedDevice{}, false
+	}
+	if d.MIGDeviceIndex != nil {
+		s.logf("%s: device %s (GPU %d, MIG device %d)", name, d.UUID, d.GPUIndex, *d.MIGDeviceIndex)
+	} else {
+		s.logf("%s: device %s (GPU %d)", name, d.UUID, d.GPUIndex)
+	}
+	return d, true
 }
 
 // refuseHeldPort checks sidecar c's port before a launch and reports

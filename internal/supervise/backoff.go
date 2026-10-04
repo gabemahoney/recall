@@ -146,7 +146,8 @@ func (c *ChildState) RefreshRestarts(now time.Time) {
 }
 
 // clearProcess forgets the recorded process, and with it serve's
-// degraded-start record, which describes that process's launch.
+// degraded-start record and the embedder's device, which describe that
+// process's launch.
 func (c *ChildState) clearProcess() {
 	c.PID = 0
 	c.StartIdentity = ""
@@ -155,6 +156,7 @@ func (c *ChildState) clearProcess() {
 	c.ReadyAt = nil
 	c.StartedDegraded = false
 	c.MissingSidecars = nil
+	c.Device = nil
 }
 
 // writeLogLine writes "<RFC 3339 UTC time> <msg>\n" to w; a nil w

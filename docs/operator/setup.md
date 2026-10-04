@@ -190,7 +190,7 @@ duration strings such as `90s`, `10m` or `1h30m`.
 | `embedder.model` | Absolute path of the recall-owned hub cache root holding the embedding model | Required |
 | `embedder.model_id` | Hub model ID, such as `example-org/example-embedding-model`; never a local path (may not start with `/`, `.` or `~`); surrounding whitespace is trimmed | Required |
 | `embedder.port` | Integer, 1-65535 | `8080` |
-| `embedder.device` | One GPU or MIG device UUID as `nvidia-smi -L` prints it: `GPU-<uuid>` or `MIG-<uuid>` | None: the device is picked at each launch |
+| `embedder.device` | One GPU or MIG device UUID as `nvidia-smi -L` prints it: `GPU-<uuid>` or `MIG-<uuid>`. Checked against `nvidia-smi -L` at every embedder launch: an unlisted device holds the embedder back (`not_started`, see [Health check](#health-check)) and is never replaced by another | None: at every embedder launch, the first MIG device `nvidia-smi -L` lists, else its first GPU |
 | `embedder.runtime_lib_dir` | Absolute path of a CUDA runtime library directory; its own entries must include no `libcuda.so*` | None |
 | `embedder.args` | List of extra arguments, one non-empty item each | None |
 | `chunker.binary` | Absolute path of the chunking sidecar's executable | Required |
@@ -337,13 +337,18 @@ every child `running`:
 supervisor: running, last heartbeat <time>
 CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
 chunker   running  0                   -          -
-embedder  running  0                   -          -
+embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
 serve     running  0                   -          -
 ```
 
 A child shows `waiting` until it answers its health check (see
-[Children and start order](#children-and-start-order)). How to read other
-states:
+[Children and start order](#children-and-start-order)). A launched
+embedder's `DETAIL` names the device it was launched on (here the first MIG
+device of GPU 0; a whole GPU shows as `device GPU-<uuid> (GPU <i>)`), and
+`--json` carries the same in the embedder's `device` object (`uuid`, `gpu_index`, and
+`mig_device_index` for a MIG device; see the
+[surface reference](../reference/surfaces.md#supervisor-block)). How to
+read other states:
 
 | Status shows | Meaning |
 |---|---|
@@ -355,6 +360,11 @@ states:
 | A child `backoff`, `DETAIL` `backoff <delay>, next attempt at <time>` | The child exited and waits to be relaunched (see [Relaunch and adoption](#relaunch-and-adoption)) |
 | A sidecar `port_conflict`, `DETAIL` `port <n> is held by a process this supervisor did not start; backoff ...` | Another program holds the sidecar's port (see [Port conflicts](#port-conflicts)) |
 | A child `not_started`, `DETAIL` `launch failed` | Its executable could not be started; `supervisor.log` has the error |
+| embedder `not_started`, `DETAIL` `embedder.device is not listed by nvidia-smi -L; backoff ...` | `nvidia-smi -L` lists devices, but not the one `embedder.device` names. The embedder is not run on another device; fix or remove the key, or restore the device |
+| embedder `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device; backoff ...` | The driver lists no GPU or MIG device, whether or not `embedder.device` is set (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)) |
+| embedder `not_started`, `DETAIL` `nvidia-smi -L could not be run; backoff ...` | `nvidia-smi` could not be found, failed or did not finish (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)). `supervisor.log` has the cause; for a non-zero exit it quotes `nvidia-smi`'s first output line |
+| embedder `not_started`, `DETAIL` `nvidia-smi -L output is not in the recognised format; backoff ...` | The listing has a GPU or MIG line recall does not parse, such as the legacy `MIG-GPU-<uuid>/<gi>/<ci>` form (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)). `supervisor.log` names the line number and quotes the line |
+| embedder `DETAIL` `device <uuid> (GPU <i>[, MIG device <j>])` | The device the embedder's current process was launched on, as `nvidia-smi -L` lists it: its UUID, its GPU index and, for a MIG device, its MIG device index. The operator's GPU proof matches the embedder's process against this device |
 | A child `stopped` | The child was stopped on purpose; it stays down until the next start |
 
 ### Respawn loop
@@ -668,7 +678,7 @@ The embedder:
 | `LANG` | Fixed: `C.UTF-8` |
 | `HF_ENDPOINT` | Fixed: a closed loopback URL (`http://127.0.0.1:1`), so every model-hub lookup fails locally with no network traffic |
 | `LD_LIBRARY_PATH` | Derived: `embedder.runtime_lib_dir`, and nothing else; absent when the key is unset |
-| `CUDA_VISIBLE_DEVICES` | Derived: the device chosen for the launch (`embedder.device`); absent when none is chosen |
+| `CUDA_VISIBLE_DEVICES` | Derived: the UUID of the device chosen from `nvidia-smi -L` for this launch (`embedder.device` when set and listed, else the first listed MIG device, else the first listed GPU). Always set: with no usable device the embedder is not launched |
 
 The chunker:
 

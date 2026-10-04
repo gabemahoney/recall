@@ -10,7 +10,8 @@
 //     requests, shutdown).
 //   - child.go: each child's argv and launch spec; launching, readiness,
 //     stopping one child.
-//   - device.go: the embedder's device seam (DeviceResolver).
+//   - device.go: the embedder's device rule: the `nvidia-smi -L` parser,
+//     the selection rule and the DeviceResolver seam.
 //   - backoff.go: the restart policy and restart accounting.
 //   - state.go: the durable heartbeat and per-child state, its one writer
 //     (WriteState) and one reader (ReadState).

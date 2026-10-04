@@ -103,7 +103,14 @@ func newSuperviseRunCmd(stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("supervise run: %w", err)
 			}
-			err = supervise.Run(cmd.Context(), supervise.Options{Config: cfg, ControlDir: controlDir, Stderr: stderr})
+			err = supervise.Run(cmd.Context(), supervise.Options{
+				Config:     cfg,
+				ControlDir: controlDir,
+				Stderr:     stderr,
+				// The embedder's device: `nvidia-smi -L` at every launch
+				// (a test build's stand-in under NvidiaSMILinkSymbol).
+				DeviceResolver: supervise.NvidiaSMIDeviceResolver(),
+			})
 			switch {
 			case err == nil:
 				return nil

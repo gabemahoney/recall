@@ -13,12 +13,16 @@ package acceptance
 //     recorded child states, and exit 0.
 //   - Sidecars (Epic 4 AC 1): one resident serve, the state rewritten
 //     per case: both sidecars running, an embedder port conflict, the
-//     chunker in backoff, not_started children with their reasons, and
+//     chunker in backoff, not_started children with their reasons,
 //     serve started degraded with the embedder missing and with both
-//     missing (what status shows once readiness_bound expired). Both
-//     surfaces agree field by field and name the missing sidecars; the
-//     table names them in serve's DETAIL; and with the block cut out
-//     every output is the 237ea59 healthy golden byte for byte.
+//     missing (what status shows once readiness_bound expired), the
+//     embedder running on its selected device (a whole GPU, a MIG
+//     device), and the embedder not started for each of the four device
+//     reasons with serve started degraded without it. Both surfaces agree
+//     field by field, name the missing sidecars, show the device (absent
+//     when the embedder was not launched) and each device reason; the
+//     table shows them in DETAIL; and with the block cut out every output
+//     is the 237ea59 healthy golden byte for byte.
 //
 // The fresh-heartbeat cross-surface case and the 237ea59 byte identity
 // live in cross_surface_status_test.go; the verdict boundary, missing
@@ -78,6 +82,15 @@ func assertSupervisorTable(t *testing.T, out []byte, wantVerdict string, written
 		if degraded := testkit.SupervisorTableDegradedDetail(c.MissingSidecars...); c.StartedDegraded != slices.Contains(parts, degraded) {
 			t.Fatalf("child %q: table detail %q, want started degraded %v naming %q", name, row.Detail, c.StartedDegraded, c.MissingSidecars)
 		}
+		hasDevice := slices.ContainsFunc(parts, func(p string) bool {
+			return strings.HasPrefix(p, testkit.SupervisorTableDevicePrefix)
+		})
+		if c.Device == nil && hasDevice {
+			t.Fatalf("child %q: table detail %q shows a device, want none", name, row.Detail)
+		}
+		if d := c.Device; d != nil && !slices.Contains(parts, testkit.SupervisorTableDeviceDetail(d.UUID, d.GPUIndex, d.MIGDeviceIndex)) {
+			t.Fatalf("child %q: table detail %q does not show device %+v", name, row.Detail, *d)
+		}
 	}
 }
 
@@ -111,7 +124,26 @@ func assertSupervisorChildren(t *testing.T, surface string, got []availability.S
 			t.Fatalf("surface %q: child %q degraded start %v %q, want %v %q",
 				surface, c.Name, c.StartedDegraded, c.MissingSidecars, w.StartedDegraded, w.MissingSidecars)
 		}
+		if !sameDevice(c.Device, w.Device) {
+			t.Fatalf("surface %q: child %q device %+v, want %+v", surface, c.Name, c.Device, w.Device)
+		}
 	}
+}
+
+// sameDevice reports whether a status device shows the recorded one:
+// both absent, or the same UUID, GPU index and MIG device index (absent
+// for a whole GPU).
+func sameDevice(got *availability.SupervisorChildDevice, want *supervise.SelectedDevice) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	if got.UUID != want.UUID || got.GPUIndex != want.GPUIndex {
+		return false
+	}
+	if got.MIGDeviceIndex == nil || want.MIGDeviceIndex == nil {
+		return got.MIGDeviceIndex == nil && want.MIGDeviceIndex == nil
+	}
+	return *got.MIGDeviceIndex == *want.MIGDeviceIndex
 }
 
 // TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces: a
@@ -128,7 +160,7 @@ func TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces(t *testing.T) {
 			RestartsLastHour: 2,
 			LastExit:         testkit.SupervisorExitCode(now.Add(-testkit.SupervisorFixtureStaleAge-time.Minute), 1),
 		},
-		testkit.SupervisorChildFixture{Name: supervisorFixtureEmbedder, State: supervise.ChildNotStarted, Reason: "device override not listed"},
+		testkit.SupervisorChildFixture{Name: supervisorFixtureEmbedder, State: supervise.ChildNotStarted, Reason: supervise.ReasonDeviceOverrideNotListed},
 	))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -247,11 +279,12 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 	running := func(name string) testkit.SupervisorChildFixture {
 		return testkit.SupervisorChildFixture{Name: name, State: supervise.ChildRunning}
 	}
-	cases := []struct {
+	type sidecarCase struct {
 		name        string
 		children    []testkit.SupervisorChildFixture
 		wantMissing []string // serve's missing sidecars; nil = not degraded
-	}{
+	}
+	cases := []sidecarCase{
 		{
 			name: "both_sidecars_running",
 			children: []testkit.SupervisorChildFixture{
@@ -319,6 +352,36 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 			},
 			wantMissing: []string{supervise.ChildEmbedder, supervise.ChildChunker},
 		},
+		{
+			name: "embedder_device_gpu",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				testkit.RunningEmbedderFixture(testkit.SupervisorGPUDevice(0)),
+				running(supervise.ChildChunker),
+			},
+		},
+		{
+			name: "embedder_device_mig",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				testkit.RunningEmbedderFixture(testkit.SupervisorMIGDevice(1, 0)),
+				running(supervise.ChildChunker),
+			},
+		},
+	}
+	// No device could be used: the embedder is not started with the
+	// reason and no device, its listing due again under backoff, and
+	// serve started degraded without it.
+	for _, reason := range testkit.SupervisorDeviceReasons {
+		cases = append(cases, sidecarCase{
+			name: "embedder_device_refused/" + reason,
+			children: []testkit.SupervisorChildFixture{
+				testkit.DegradedServeFixture(supervise.ChildEmbedder),
+				testkit.DeviceRefusedEmbedderFixture(reason, testkit.SupervisorBackoff(2*time.Second, now.Add(2*time.Second))),
+				running(supervise.ChildChunker),
+			},
+			wantMissing: []string{supervise.ChildEmbedder},
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

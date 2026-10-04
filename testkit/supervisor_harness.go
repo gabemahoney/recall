@@ -19,7 +19,14 @@ package testkit
 //     XDG_DATA_HOME, XDG_CACHE_HOME and RECALL_STATE_DIR (so nothing
 //     resolves the developer's real directories). Every subprocess gets
 //     exactly this environment (Env) plus WithSupervisorHarnessEnv
-//     entries; nothing is inherited from the test process except PATH.
+//     entries; nothing is inherited from the test process except PATH;
+//   - the `nvidia-smi -L` stand-in (supervisor_fakes.go) as the hook
+//     binary's device-listing program, with its control directory
+//     (NvidiaSMIDir, supervisorfake.NvidiaSMIDirEnvVar in Env) test-owned:
+//     it serves supervisorfake.ListingDefault, which names the config
+//     fixture's devices, until SetDeviceListing (or
+//     WithSupervisorHarnessDeviceListing) picks another listing, and logs
+//     every run (NvidiaSMICalls).
 //
 // Process tracking. Every process the harness starts (supervisors, CLI
 // runs, foreign fakes) is its direct child, recorded at launch and tied
@@ -99,6 +106,7 @@ const (
 	supervisorHarnessCacheHomeName  = "cache-home"
 	supervisorHarnessDefaultStateNm = "default-state"
 	supervisorHarnessForeignPrefix  = "foreign-"
+	supervisorHarnessNvidiaSMIName  = "fake-nvidia-smi"
 	xdgDataHomeEnvVar               = "XDG_DATA_HOME"
 	xdgCacheHomeEnvVar              = "XDG_CACHE_HOME"
 )
@@ -135,6 +143,9 @@ type SupervisorHarness struct {
 	// leaves it to the default state directory).
 	StateDir, LogDir string
 
+	// NvidiaSMIDir is the nvidia-smi stand-in's control directory.
+	NvidiaSMIDir string
+
 	// FakeDir is the supervised serve fake's directory below StateDir.
 	// EmbedderFakeDir and ChunkerFakeDir are the sidecar fakes'
 	// directories beside their models ("" when the config names none).
@@ -155,6 +166,7 @@ type supervisorHarnessOptions struct {
 	env            []string
 	behaviors      map[string]SupervisorFakeBehavior
 	readinessBound time.Duration
+	listing        supervisorfake.DeviceListing
 }
 
 // WithSupervisorHarnessVariant writes variant v instead of the full
@@ -194,6 +206,12 @@ func WithSupervisorHarnessReadinessBound(d time.Duration) SupervisorHarnessOptio
 	return func(o *supervisorHarnessOptions) { o.readinessBound = d }
 }
 
+// WithSupervisorHarnessDeviceListing makes the nvidia-smi stand-in serve
+// listing l from the start (SetDeviceListing).
+func WithSupervisorHarnessDeviceListing(l supervisorfake.DeviceListing) SupervisorHarnessOption {
+	return func(o *supervisorHarnessOptions) { o.listing = l }
+}
+
 // NewSupervisorHarness builds the binaries (once per process), writes
 // the config and lays out the test-owned directories. It starts nothing.
 func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *SupervisorHarness {
@@ -227,6 +245,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 		DataHome:        filepath.Join(root, supervisorHarnessDataHomeName),
 		CacheHome:       filepath.Join(root, supervisorHarnessCacheHomeName),
 		DefaultStateDir: filepath.Join(root, supervisorHarnessDefaultStateNm),
+		NvidiaSMIDir:    filepath.Join(root, supervisorHarnessNvidiaSMIName),
 		StateDir:        cfg.StateDir,
 		LogDir:          cfg.LogDir,
 		observed:        map[int]string{},
@@ -244,7 +263,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	if cfg.Chunker.Model != "" {
 		h.ChunkerFakeDir = supervisorfake.SidecarDir(cfg.Chunker.Model, supervisorfake.RoleChunker)
 	}
-	for _, d := range []string{h.Home, h.TmpDir} {
+	for _, d := range []string{h.Home, h.TmpDir, h.NvidiaSMIDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			tb.Fatalf("testkit.NewSupervisorHarness: %v", err)
 		}
@@ -258,6 +277,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 		xdgDataHomeEnvVar + "=" + h.DataHome,
 		xdgCacheHomeEnvVar + "=" + h.CacheHome,
 		config.StateDirEnvVar + "=" + h.DefaultStateDir,
+		supervisorfake.NvidiaSMIDirEnvVar + "=" + h.NvidiaSMIDir,
 	}
 	for _, kv := range o.env {
 		h.setEnv(kv)
@@ -268,7 +288,64 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	for child, b := range o.behaviors {
 		h.SetFakeBehaviorOf(child, b)
 	}
+	if o.listing != "" {
+		h.SetDeviceListing(o.listing)
+	}
 	return h
+}
+
+// SetDeviceListing makes every later nvidia-smi stand-in run serve
+// listing l (a supervisorfake Listing* name).
+func (h *SupervisorHarness) SetDeviceListing(l supervisorfake.DeviceListing) {
+	h.tb.Helper()
+	if _, ok := supervisorfake.NvidiaSMIOutputOf(l); !ok {
+		h.tb.Fatalf("testkit.SupervisorHarness.SetDeviceListing: unknown listing %q", l)
+	}
+	if err := WriteFileAtomic(supervisorfake.NvidiaSMIListingPath(h.NvidiaSMIDir), []byte(l), 0o644); err != nil {
+		h.tb.Fatalf("set the nvidia-smi stand-in's listing: %v", err)
+	}
+}
+
+// NvidiaSMICalls returns every nvidia-smi stand-in run under this
+// harness's environment so far, in order.
+func (h *SupervisorHarness) NvidiaSMICalls() []supervisorfake.NvidiaSMICall {
+	h.tb.Helper()
+	data, err := os.ReadFile(supervisorfake.NvidiaSMICallsPath(h.NvidiaSMIDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		h.tb.Fatalf("read the nvidia-smi stand-in's runs: %v", err)
+	}
+	var calls []supervisorfake.NvidiaSMICall
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var c supervisorfake.NvidiaSMICall
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			h.tb.Fatalf("nvidia-smi stand-in run %q: %v", line, err)
+		}
+		calls = append(calls, c)
+	}
+	return calls
+}
+
+// WaitNvidiaSMICalls waits until the stand-in has run at least n times
+// and returns the runs; it fails the test after timeout.
+func (h *SupervisorHarness) WaitNvidiaSMICalls(n int, timeout time.Duration) []supervisorfake.NvidiaSMICall {
+	h.tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		calls := h.NvidiaSMICalls()
+		if len(calls) >= n {
+			return calls
+		}
+		if !time.Now().Before(deadline) {
+			h.tb.Fatalf("nvidia-smi stand-in ran %d times within %s; want at least %d\nsupervisor log:\n%s", len(calls), timeout, n, h.SupervisorLog())
+		}
+		time.Sleep(supervisorHarnessPoll)
+	}
 }
 
 // setEnv sets one "NAME=value" entry, replacing an earlier one.

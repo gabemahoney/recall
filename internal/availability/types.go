@@ -187,6 +187,20 @@ type SupervisorChild struct {
 	// launch, in start order (embedder, chunker). Absent unless
 	// StartedDegraded.
 	MissingSidecars []string `json:"missing_sidecars,omitempty"`
+
+	// Device (embedder only) is the device the embedder's current process
+	// was launched on, chosen from `nvidia-smi -L` at that launch. Absent
+	// while no embedder process is recorded.
+	Device *SupervisorChildDevice `json:"device,omitempty"`
+}
+
+// SupervisorChildDevice is the embedder's selected device: its UUID as
+// `nvidia-smi -L` lists it, the GPU index, and for a MIG device its MIG
+// device index, so an operator can match it to its row in `nvidia-smi`.
+type SupervisorChildDevice struct {
+	UUID           string `json:"uuid"`
+	GPUIndex       int    `json:"gpu_index"`
+	MIGDeviceIndex *int   `json:"mig_device_index,omitempty"`
 }
 
 // SupervisorChildExit is a child's recorded last exit. At most one of

@@ -33,6 +33,16 @@ package testkit
 //     started, or a binary given to StartLoopBinary; a real supervisor
 //     elsewhere on the machine never qualifies).
 //
+// nvidia-smi: every supervisor a kit's loop runs is the harness's hook
+// binary (or a test-owned StartLoopBinary stand-in, never a production
+// recall), whose device listing is the nvidia-smi stand-in linked in at
+// build time (supervisor_fakes.go), never the real nvidia-smi on the
+// loop's PATH. Under the start command's minimal environment the
+// stand-in's control variable is not carried, so it serves
+// supervisorfake.ListingDefault (which names the config fixture's
+// devices) and logs nothing; a directly started loop keeps the harness's
+// environment and so the harness's SetDeviceListing.
+//
 // Process tracking and cleanup. Cleanup is registered by NewRespawnLoopKit
 // after the harness's own, so it runs first (LIFO), including on failure:
 // it re-reads the log, SIGSTOPs every recorded loop still alive with its
@@ -332,7 +342,8 @@ func (k *RespawnLoopKit) StartLoopScript(script string, timing RespawnLoopTiming
 
 // StartLoopBinary starts the kit's loop script like StartLoop, but with
 // bin (a test-owned stand-in for recall) as the binary it runs as `bin
-// supervise run`.
+// supervise run`. bin must never be a production recall build: one would
+// run the real nvidia-smi.
 func (k *RespawnLoopKit) StartLoopBinary(bin string, timing RespawnLoopTiming, extraEnv ...string) *RespawnLoop {
 	k.tb.Helper()
 	return k.startLoop(k.LoopScript, bin, timing, extraEnv)

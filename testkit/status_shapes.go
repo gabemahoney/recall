@@ -94,9 +94,9 @@ var UpgradeProgressKeys = []string{
 // is present only when a supervisor has written state to the state
 // directory; its spellings match the json tags on
 // internal/availability.SupervisorStatus, SupervisorChild,
-// SupervisorChildExit and SupervisorChildBackoff. Tests outside testkit
-// name the block's keys, verdicts and child states only through these
-// constants.
+// SupervisorChildExit, SupervisorChildBackoff and SupervisorChildDevice.
+// Tests outside testkit name the block's keys, verdicts and child states
+// only through these constants.
 const (
 	StatusFieldSupervisor = "supervisor"
 
@@ -120,6 +120,17 @@ const (
 	// sidecars that were not ready, in start order (embedder, chunker).
 	SupervisorChildFieldStartedDegraded = "started_degraded"
 	SupervisorChildFieldMissingSidecars = "missing_sidecars"
+
+	// SupervisorChildFieldDevice is the embedder's selected device:
+	// present only while an embedder process is recorded, with the
+	// device it was launched on (chosen from `nvidia-smi -L` at that
+	// launch). Its keys are the SupervisorDeviceField* constants;
+	// mig_device_index is present only for a MIG device.
+	SupervisorChildFieldDevice = "device"
+
+	SupervisorDeviceFieldUUID           = "uuid"
+	SupervisorDeviceFieldGPUIndex       = "gpu_index"
+	SupervisorDeviceFieldMIGDeviceIndex = "mig_device_index"
 
 	SupervisorExitFieldAt          = "at"
 	SupervisorExitFieldCode        = "code"
@@ -200,6 +211,62 @@ var SupervisorChildKeysDegraded = []string{
 	SupervisorChildFieldMissingSidecars,
 }
 
+// SupervisorChildKeysDevice is the per-child key set for the embedder
+// running on a selected device with nothing else to show: the base keys
+// plus device. A reason, last exit or backoff adds its own key.
+var SupervisorChildKeysDevice = []string{
+	SupervisorChildFieldName,
+	SupervisorChildFieldState,
+	SupervisorChildFieldRestartsLastHour,
+	SupervisorChildFieldDevice,
+}
+
+// SupervisorDeviceKeysGPU is the device key set for a whole GPU.
+// gpu_index is present even when it is 0.
+var SupervisorDeviceKeysGPU = []string{
+	SupervisorDeviceFieldUUID,
+	SupervisorDeviceFieldGPUIndex,
+}
+
+// SupervisorDeviceKeysMIG is the device key set for a MIG device:
+// mig_device_index is present even when it is 0.
+var SupervisorDeviceKeysMIG = []string{
+	SupervisorDeviceFieldUUID,
+	SupervisorDeviceFieldGPUIndex,
+	SupervisorDeviceFieldMIGDeviceIndex,
+}
+
+// Embedder device not_started reasons, as status shows them (the
+// supervisor records them as the embedder's reason, state not_started,
+// and launches serve degraded without the embedder). They are wire text:
+// a test pins the internal/supervise ReasonDevice* constants to these.
+const (
+	// SupervisorReasonDeviceOverrideNotListed: embedder.device names a
+	// device `nvidia-smi -L` does not list.
+	SupervisorReasonDeviceOverrideNotListed = "embedder.device is not listed by nvidia-smi -L"
+
+	// SupervisorReasonDeviceNoneListed: the listing has no GPU or MIG
+	// device.
+	SupervisorReasonDeviceNoneListed = "nvidia-smi -L lists no GPU or MIG device"
+
+	// SupervisorReasonDeviceListingUnavailable: nvidia-smi was not found,
+	// failed or timed out.
+	SupervisorReasonDeviceListingUnavailable = "nvidia-smi -L could not be run"
+
+	// SupervisorReasonDeviceListingUnreadable: the listing could not be
+	// parsed.
+	SupervisorReasonDeviceListingUnreadable = "nvidia-smi -L output is not in the recognised format"
+)
+
+// SupervisorDeviceReasons lists the four device reasons in the order
+// above, for tests that show each one.
+var SupervisorDeviceReasons = []string{
+	SupervisorReasonDeviceOverrideNotListed,
+	SupervisorReasonDeviceNoneListed,
+	SupervisorReasonDeviceListingUnavailable,
+	SupervisorReasonDeviceListingUnreadable,
+}
+
 // SupervisorExitKeysCode is the last_exit key set for an exit with a
 // recorded exit code.
 var SupervisorExitKeysCode = []string{
@@ -255,7 +322,28 @@ const (
 	SupervisorTableDegraded         = "started degraded"
 	SupervisorTableDegradedFormat   = SupervisorTableDegraded + ", not ready: %s"
 	SupervisorTableMissingSeparator = ", "
+
+	// SupervisorTableDeviceFormat is the DETAIL part for the embedder's
+	// selected device: SupervisorTableDevicePrefix and the UUID, then where
+	// it is (SupervisorTableGPUFormat, followed for a MIG device by
+	// SupervisorTableMIGFormat). The part sits after the degraded-start
+	// part and before the backoff part.
+	SupervisorTableDevicePrefix = "device "
+	SupervisorTableDeviceFormat = SupervisorTableDevicePrefix + "%s (%s)"
+	SupervisorTableGPUFormat    = "GPU %d"
+	SupervisorTableMIGFormat    = ", MIG device %d"
 )
+
+// SupervisorTableDeviceDetail returns the DETAIL part for a selected
+// device: "device <uuid> (GPU <i>)", or for a MIG device (migIndex not
+// nil) "device <uuid> (GPU <i>, MIG device <j>)".
+func SupervisorTableDeviceDetail(uuid string, gpuIndex int, migIndex *int) string {
+	where := fmt.Sprintf(SupervisorTableGPUFormat, gpuIndex)
+	if migIndex != nil {
+		where += fmt.Sprintf(SupervisorTableMIGFormat, *migIndex)
+	}
+	return fmt.Sprintf(SupervisorTableDeviceFormat, uuid, where)
+}
 
 // SupervisorTableDegradedDetail returns the DETAIL part for serve
 // started degraded with the given sidecars not ready, in the order

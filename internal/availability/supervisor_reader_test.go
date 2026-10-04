@@ -22,7 +22,9 @@ package availability_test
 //     times keep their recorded offset, and children come back sorted by
 //     name. serve's degraded start (started_degraded, missing_sidecars
 //     in start order) is copied, not shared, and absent on a child that
-//     did not start degraded.
+//     did not start degraded. The embedder's selected device (UUID, GPU
+//     index, MIG device index for a MIG device, indices kept at 0) is
+//     copied, not shared, and absent on an embedder not launched.
 //   - Probes.Status: the block is attached when the seam is wired and
 //     state exists, absent otherwise; the query/ingest paths and the
 //     QueryRefusalReason/IngestRefusalReason gates are identical with and
@@ -45,6 +47,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -54,6 +57,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // supBeatAt is the recorded beat in every heartbeat fixture. It carries a
@@ -381,7 +385,7 @@ func TestSupervisorReader_ChildrenPassThroughSortedByName(t *testing.T) {
 		},
 		"embedder": {
 			State:  supervise.ChildNotStarted,
-			Reason: "device override not listed",
+			Reason: supervise.ReasonDeviceOverrideNotListed,
 		},
 		"chunker": {
 			State:            supervise.ChildRunning,
@@ -413,7 +417,7 @@ func TestSupervisorReader_ChildrenPassThroughSortedByName(t *testing.T) {
 	want := []wantChild{
 		{name: "adopted", state: string(supervise.ChildWaiting), exit: &wantExit{at: at, code: "<nil>", desc: "exit status unknown"}},
 		{name: "chunker", state: string(supervise.ChildRunning), restarts: 7, exit: &wantExit{at: at, code: "<nil>", signal: "killed", desc: "signal: killed"}},
-		{name: "embedder", state: string(supervise.ChildNotStarted), reason: "device override not listed"},
+		{name: "embedder", state: string(supervise.ChildNotStarted), reason: supervise.ReasonDeviceOverrideNotListed},
 		{name: "port-holder", state: string(supervise.ChildPortConflict)},
 		{name: "serve", state: string(supervise.ChildBackoff), restarts: 3, exit: &wantExit{at: at, code: "1", desc: "exit status 1"}, backoffDelay: "8s", backoffNext: fmtTime(nextAttempt)},
 		{name: "zz-stopped", state: string(supervise.ChildStopped), exit: &wantExit{at: at, code: "0", desc: "exit status 0"}},
@@ -512,6 +516,89 @@ func TestSupervisorReader_DegradedStartPassThrough(t *testing.T) {
 			t.Fatalf("block shares MissingSidecars with the recorded state: %q", c.MissingSidecars)
 		}
 	}
+}
+
+// TestSupervisorReader_DevicePassThrough: the embedder's recorded device
+// comes back as recorded (a whole GPU without a MIG index, a MIG device
+// with its index, both at index 0), and an embedder not launched for a
+// device reason carries the reason and no device. The block owns its
+// device: a later change to the recorded state does not reach it.
+func TestSupervisorReader_DevicePassThrough(t *testing.T) {
+	t.Parallel()
+	gpuUUID, migUUID := testkit.SupervisorFixtureGPUDevice, testkit.SupervisorFixtureMIGDevice
+	// Each case gets its own index variables: the recorded state and the
+	// expectation must not share one.
+	idx := func(n int) *int { return &n }
+	cases := []struct {
+		name     string
+		recorded supervise.ChildState
+		want     *availability.SupervisorChildDevice
+	}{
+		{
+			name:     "gpu_index_0",
+			recorded: supervise.ChildState{State: supervise.ChildRunning, Device: &supervise.SelectedDevice{UUID: gpuUUID}},
+			want:     &availability.SupervisorChildDevice{UUID: gpuUUID},
+		},
+		{
+			name:     "mig_device_0",
+			recorded: supervise.ChildState{State: supervise.ChildRunning, Device: &supervise.SelectedDevice{UUID: migUUID, GPUIndex: 1, MIGDeviceIndex: idx(0)}},
+			want:     &availability.SupervisorChildDevice{UUID: migUUID, GPUIndex: 1, MIGDeviceIndex: idx(0)},
+		},
+		{
+			name:     "mig_device_2",
+			recorded: supervise.ChildState{State: supervise.ChildRunning, Device: &supervise.SelectedDevice{UUID: migUUID, MIGDeviceIndex: idx(2)}},
+			want:     &availability.SupervisorChildDevice{UUID: migUUID, MIGDeviceIndex: idx(2)},
+		},
+		{
+			name:     "not_launched",
+			recorded: supervise.ChildState{State: supervise.ChildNotStarted, Reason: supervise.ReasonDeviceNoneListed},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recorded := supervise.State{
+				Heartbeat: supHeartbeat(),
+				Children:  map[string]supervise.ChildState{supervise.ChildEmbedder: tc.recorded},
+			}
+			got := readAt(writeSupState(t, recorded), supBeatAt)
+			if got == nil || len(got.Children) != 1 {
+				t.Fatalf("Read() = %+v, want a block with the embedder", got)
+			}
+			c := got.Children[0]
+			if c.State != string(tc.recorded.State) || c.Reason != tc.recorded.Reason {
+				t.Errorf("state/reason = %q/%q, want %q/%q", c.State, c.Reason, tc.recorded.State, tc.recorded.Reason)
+			}
+			if !reflect.DeepEqual(c.Device, tc.want) {
+				t.Fatalf("Device = %s, want %s", fmtDevice(c.Device), fmtDevice(tc.want))
+			}
+			if tc.want == nil {
+				return
+			}
+
+			block := availability.NewSupervisorStatus(recorded, supBeatAt)
+			d := recorded.Children[supervise.ChildEmbedder].Device
+			d.UUID, d.GPUIndex = "mutated", 9
+			if d.MIGDeviceIndex != nil {
+				*d.MIGDeviceIndex = 9
+			}
+			if !reflect.DeepEqual(block.Children[0].Device, tc.want) {
+				t.Fatalf("block shares its device with the recorded state: %s", fmtDevice(block.Children[0].Device))
+			}
+		})
+	}
+}
+
+// fmtDevice renders a block device for a failure message.
+func fmtDevice(d *availability.SupervisorChildDevice) string {
+	if d == nil {
+		return "<nil>"
+	}
+	mig := "<nil>"
+	if d.MIGDeviceIndex != nil {
+		mig = strconv.Itoa(*d.MIGDeviceIndex)
+	}
+	return fmt.Sprintf("{%s gpu %d mig %s}", d.UUID, d.GPUIndex, mig)
 }
 
 func TestSupervisorReader_HeartbeatOnlyStateHasNoChildren(t *testing.T) {

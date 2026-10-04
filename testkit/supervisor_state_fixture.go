@@ -84,6 +84,43 @@ type SupervisorChildFixture struct {
 	// sidecars only with StartedDegraded set.
 	StartedDegraded bool
 	MissingSidecars []string
+
+	// Device is the embedder's selected device: the device its current
+	// process was launched on. The supervisor records it on a launched
+	// embedder only; nil means none (the embedder was not launched).
+	// The written state holds a copy.
+	Device *supervise.SelectedDevice
+}
+
+// SupervisorGPUDevice returns a whole-GPU selected device with the
+// placeholder GPU UUID (SupervisorFixtureGPUDevice) at gpuIndex.
+func SupervisorGPUDevice(gpuIndex int) *supervise.SelectedDevice {
+	return &supervise.SelectedDevice{UUID: SupervisorFixtureGPUDevice, GPUIndex: gpuIndex}
+}
+
+// SupervisorMIGDevice returns a MIG selected device with the placeholder
+// MIG UUID (SupervisorFixtureMIGDevice): MIG device migIndex on GPU
+// gpuIndex.
+func SupervisorMIGDevice(gpuIndex, migIndex int) *supervise.SelectedDevice {
+	return &supervise.SelectedDevice{UUID: SupervisorFixtureMIGDevice, GPUIndex: gpuIndex, MIGDeviceIndex: &migIndex}
+}
+
+// RunningEmbedderFixture returns a running embedder launched on device.
+func RunningEmbedderFixture(device *supervise.SelectedDevice) SupervisorChildFixture {
+	return SupervisorChildFixture{Name: supervise.ChildEmbedder, State: supervise.ChildRunning, Device: device}
+}
+
+// DeviceRefusedEmbedderFixture returns the embedder the supervisor did
+// not launch because no device could be used: not_started with reason
+// (one of the internal/supervise ReasonDevice* texts), no device, and
+// the listing due to be taken again at backoff's next attempt.
+func DeviceRefusedEmbedderFixture(reason string, backoff *supervise.BackoffState) SupervisorChildFixture {
+	return SupervisorChildFixture{
+		Name:    supervise.ChildEmbedder,
+		State:   supervise.ChildNotStarted,
+		Reason:  reason,
+		Backoff: backoff,
+	}
 }
 
 // DegradedServeFixture returns a running serve child that started
@@ -182,10 +219,26 @@ func BuildSupervisorState(f SupervisorStateFixture) (supervise.State, error) {
 			Backoff:          c.Backoff,
 			StartedDegraded:  c.StartedDegraded,
 			MissingSidecars:  missing,
+			Device:           copyDevice(c.Device),
 			UpdatedAt:        beat,
 		}
 	}
 	return st, nil
+}
+
+// copyDevice returns a copy of d (nil for nil) that shares nothing with
+// it, so a caller reusing a device across fixtures cannot change a state
+// already built.
+func copyDevice(d *supervise.SelectedDevice) *supervise.SelectedDevice {
+	if d == nil {
+		return nil
+	}
+	out := *d
+	if d.MIGDeviceIndex != nil {
+		idx := *d.MIGDeviceIndex
+		out.MIGDeviceIndex = &idx
+	}
+	return &out
 }
 
 // WriteSupervisorState writes the fixture's state into stateDir through

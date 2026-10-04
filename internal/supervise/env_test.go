@@ -12,7 +12,8 @@ package supervise_test
 // exactly, with the derived values spelled out independently (serve's
 // endpoints on the configured sidecar ports, the embedder's library path
 // equal to runtime_lib_dir and absent without it, its HF_ENDPOINT a
-// loopback URL nothing listens on), and its variable names are the
+// loopback URL nothing listens on, its device the one the nvidia-smi
+// stand-in's default listing gives), and its variable names are the
 // literal set the case pins; each allowlist's entries are themselves
 // pinned literally (name and kind); only the embedder has a library path;
 // no value holds a compat path segment; and no sentinel name or generated
@@ -42,6 +43,7 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/supervisorfake"
 )
 
 // envArbitraryVarName is a variable no allowlist entry names.
@@ -129,11 +131,15 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 		name    string
 		variant testkit.SupervisorConfigVariant
 		// libDir: the variant sets embedder.runtime_lib_dir (and a device).
-		libDir   bool
+		libDir bool
+		// device: the embedder's device under the nvidia-smi stand-in's
+		// default listing (the override when the variant sets one, else
+		// the listing's first MIG device).
+		device   string
 		received map[string][]string
 	}{
 		{
-			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true,
+			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true, device: testkit.SupervisorFixtureGPUDevice,
 			received: map[string][]string{
 				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
@@ -141,10 +147,10 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 			},
 		},
 		{
-			name: "runtime_lib_dir unset", variant: testkit.SupervisorVariantMinimal,
+			name: "runtime_lib_dir unset", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
 			received: map[string][]string{
 				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
-				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT"},
+				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"PATH", "LANG"},
 			},
 		},
@@ -152,7 +158,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.received)
+			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.device, tc.received)
 		})
 	}
 }
@@ -224,7 +230,7 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 	}
 }
 
-func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, pinnedNames map[string][]string) {
+func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, device string, pinnedNames map[string][]string) {
 	t.Helper()
 	// Sentinels in the supervisor's environment that no child may get: an
 	// arbitrary variable, each Slack token variable (the Socket Mode app
@@ -282,7 +288,7 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 		supervise.EnvFromEmbedderPort:  "http://127.0.0.1:" + strconv.Itoa(h.EmbedderPort),
 		supervise.EnvFromChunkerPort:   "http://127.0.0.1:" + strconv.Itoa(h.ChunkerPort),
 		supervise.EnvFromRuntimeLibDir: h.Config.Embedder.RuntimeLibDir,
-		supervise.EnvFromDevice:        h.Config.Embedder.Device,
+		supervise.EnvFromDevice:        device,
 	}
 	allowlists := map[string][]supervise.EnvEntry{
 		supervise.ChildServe:    supervise.ServeEnvAllowlist,

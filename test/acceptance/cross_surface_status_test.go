@@ -27,7 +27,8 @@ package acceptance
 // fresh supervisor heartbeat into the healthy setup's state directory:
 // the supervisor block is then present and equal on both surfaces, and
 // cutting it out leaves the healthy goldens byte for byte. The stale
-// heartbeat, serve-down, sidecar and degraded-start cases live in
+// heartbeat, serve-down, sidecar, degraded-start and embedder device
+// (selected device, device not_started reasons) cases live in
 // status_supervisor_test.go.
 //
 // Exhaustive fault coverage (chunker down, DB down, upgrade in

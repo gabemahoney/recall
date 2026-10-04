@@ -81,8 +81,9 @@ const (
 	// EnvFromRuntimeLibDir: embedder.runtime_lib_dir; absent when unset.
 	EnvFromRuntimeLibDir EnvSource = "embedder.runtime_lib_dir"
 
-	// EnvFromDevice: the device the DeviceResolver chose for this launch;
-	// absent when it chose none.
+	// EnvFromDevice: the device the DeviceResolver chose for this launch.
+	// The embedder is never launched without one (see device.go); the
+	// other children never get this entry.
 	EnvFromDevice EnvSource = "device"
 )
 
@@ -186,7 +187,8 @@ func ServeEnvironment(cfg config.SupervisorConfig, lookup func(string) (string, 
 }
 
 // EmbedderEnvironment builds the embedder's environment from
-// EmbedderEnvAllowlist for a launch on device ("" when none was chosen).
+// EmbedderEnvAllowlist for a launch on device, the UUID the
+// DeviceResolver chose (the embedder is never launched without one).
 func EmbedderEnvironment(cfg config.SupervisorConfig, device string, lookup func(string) (string, bool)) []string {
 	return BuildEnvironment(EmbedderEnvAllowlist, lookup, EnvValues(cfg, device))
 }

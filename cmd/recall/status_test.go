@@ -27,11 +27,17 @@ package main
 //     after everything else. Cases cover the sidecar children
 //     (embedder, chunker), a port conflict, the not_started reasons and
 //     serve's degraded start (DETAIL "started degraded, not ready: ...",
-//     between the reason and the backoff). One test pins the table's
-//     exact bytes against both table examples under "Supervisor block"
-//     in docs/reference/surfaces.md (serve in backoff; the three
-//     children with a port conflict and serve degraded) and checks the
-//     doc still carries them.
+//     between the reason and the backoff), and the embedder's selected
+//     device (DETAIL "device <uuid> (GPU <i>[, MIG device <j>])", after
+//     the degraded start and before the backoff) or the device reason it
+//     was not started for. One test pins the table's
+//     exact bytes against the three table examples under "Supervisor
+//     block" in docs/reference/surfaces.md (serve in backoff; the three
+//     children with a port conflict and serve degraded; the three
+//     children running with the embedder on a MIG device) and checks the
+//     doc still carries them; the last one is also the healthy start
+//     under "Health check" in docs/operator/setup.md (heartbeat time
+//     shown as "<time>").
 //
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress and
@@ -375,6 +381,7 @@ func supervisorTableCases() []supervisorTableCase {
 	code := 1
 	exitAt := beat.Add(-5 * time.Second)
 	nextAt := beat.Add(3 * time.Second)
+	migZero := 0
 	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
 	progReason := availability.FormatUpgradeReason(prog)
 	return []supervisorTableCase{
@@ -387,7 +394,7 @@ func supervisorTableCases() []supervisorTableCase {
 					Heartbeat:       availability.SupervisorNotRunning,
 					LastHeartbeatAt: &beat,
 					Children: []availability.SupervisorChild{
-						{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: "device override not listed"},
+						{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: supervise.ReasonDeviceOverrideNotListed},
 						{
 							Name:             "serve",
 							State:            testkit.SupervisorChildBackoff,
@@ -405,7 +412,7 @@ func supervisorTableCases() []supervisorTableCase {
 				Children: []testkit.SupervisorTableRow{
 					{
 						Child: "embedder", State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
-						LastExit: testkit.SupervisorTableEmptyCell, Detail: "device override not listed",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: supervise.ReasonDeviceOverrideNotListed,
 					},
 					{
 						Child: "serve", State: testkit.SupervisorChildBackoff, RestartsLastHour: "3",
@@ -550,8 +557,96 @@ func supervisorTableCases() []supervisorTableCase {
 			},
 		},
 		{
-			// Render order of the DETAIL parts when a child carries
-			// all three: reason, degraded start, backoff.
+			// The embedder runs on a whole GPU (index 0 shown, no MIG
+			// part); serve and the chunker show no device.
+			name: "embedder_device_gpu",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning,
+							Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+						},
+						{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureGPUDevice, 0, nil),
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+				},
+			},
+		},
+		{
+			// No device could be used: the embedder shows its device
+			// reason and pending recheck and no device; serve started
+			// degraded without it.
+			name: "embedder_device_refused_serve_degraded",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildNotStarted,
+							Reason:  testkit.SupervisorReasonDeviceOverrideNotListed,
+							Backoff: &availability.SupervisorChildBackoff{Delay: "2s", NextAttempt: nextAt},
+						},
+						{
+							Name: supervise.ChildServe, State: testkit.SupervisorChildRunning,
+							StartedDegraded: true, MissingSidecars: []string{supervise.ChildEmbedder},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail: testkit.SupervisorReasonDeviceOverrideNotListed + testkit.SupervisorTableDetailSeparator +
+							fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "2s", stamp(nextAt)),
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDegradedDetail(supervise.ChildEmbedder),
+					},
+				},
+			},
+		},
+		{
+			// Render order of the DETAIL parts when a child carries all
+			// four: reason, degraded start, device, backoff. The device is
+			// a MIG device at index 0, which is shown.
 			name: "detail_parts_in_order",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
@@ -562,6 +657,7 @@ func supervisorTableCases() []supervisorTableCase {
 					Children: []availability.SupervisorChild{{
 						Name: supervise.ChildServe, State: testkit.SupervisorChildBackoff, Reason: "port busy",
 						StartedDegraded: true, MissingSidecars: []string{supervise.ChildChunker},
+						Device:  &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureMIGDevice, GPUIndex: 2, MIGDeviceIndex: &migZero},
 						Backoff: &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
 					}},
 				},
@@ -575,6 +671,7 @@ func supervisorTableCases() []supervisorTableCase {
 					Detail: strings.Join([]string{
 						"port busy",
 						testkit.SupervisorTableDegradedDetail(supervise.ChildChunker),
+						testkit.SupervisorTableDeviceDetail(testkit.SupervisorFixtureMIGDevice, 2, &migZero),
 						fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "8s", stamp(nextAt)),
 					}, testkit.SupervisorTableDetailSeparator),
 				}},
@@ -768,14 +865,33 @@ embedder  port_conflict  0                   -          port 8080 is held by a p
 serve     running        0                   -          started degraded, not ready: embedder
 `
 
+// supervisorDocExampleMIGBlock is the third table example in the same
+// section, byte for byte: every child running and the embedder launched
+// on the first MIG device of GPU 0. The doc shows the supervisor block
+// alone and the placeholder "MIG-<uuid>" as the device UUID.
+const supervisorDocExampleMIGBlock = `supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   running  0                   -          -
+embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
+serve     running  0                   -          -
+`
+
 // surfacesDocPath is docs/reference/surfaces.md relative to this
 // package's directory (go test runs with the package dir as cwd).
 const surfacesDocPath = "../../docs/reference/surfaces.md"
 
+// setupDocPath is docs/operator/setup.md, relative like surfacesDocPath.
+const setupDocPath = "../../docs/operator/setup.md"
+
+// setupDocHeartbeatTime is the placeholder setup.md's healthy-start
+// example shows in place of the heartbeat time.
+const setupDocHeartbeatTime = "<time>"
+
 // TestStatusCLI_SupervisorTableExactBytes renders the status behind each
 // surfaces.md supervisor table example and requires the exact bytes of
 // that example, then requires the doc to still carry those bytes, so
-// neither the renderer nor a doc example can drift alone. The statuses
+// neither the renderer nor a doc example can drift alone; the MIG
+// example is also required in setup.md's "Health check". The statuses
 // carry sub-second times, as a supervisor records them, to pin that the
 // table prints whole seconds.
 func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
@@ -783,6 +899,7 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 	exitAt := supervisorBlockTime.Add(-5*time.Second + 250*time.Millisecond)
 	nextAt := supervisorBlockTime.Add(3*time.Second + 500*time.Millisecond)
 	code := 1
+	migDevice0 := 0
 	paths := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
 		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
@@ -794,6 +911,10 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 		// the output from the verdict line on is compared.
 		blockOnly bool
 		want      string
+		// inSetupDoc: setup.md's healthy start under "Health check" is
+		// the same block with the heartbeat time shown as
+		// setupDocHeartbeatTime.
+		inSetupDoc bool
 	}{
 		{
 			name: "serve in backoff",
@@ -821,10 +942,29 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 			blockOnly: true,
 			want:      supervisorDocExampleSidecarsBlock,
 		},
+		{
+			name: "all running, embedder on a MIG device",
+			children: []availability.SupervisorChild{
+				{Name: "chunker", State: testkit.SupervisorChildRunning},
+				{
+					Name:   "embedder",
+					State:  testkit.SupervisorChildRunning,
+					Device: &availability.SupervisorChildDevice{UUID: "MIG-<uuid>", GPUIndex: 0, MIGDeviceIndex: &migDevice0},
+				},
+				{Name: "serve", State: testkit.SupervisorChildRunning},
+			},
+			blockOnly:  true,
+			want:       supervisorDocExampleMIGBlock,
+			inSetupDoc: true,
+		},
 	}
 	doc, err := os.ReadFile(surfacesDocPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", surfacesDocPath, err)
+	}
+	setupDoc, err := os.ReadFile(setupDocPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", setupDocPath, err)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -851,6 +991,15 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 			}
 			if !bytes.Contains(doc, []byte("```\n"+tc.want+"```\n")) {
 				t.Fatalf("%s no longer carries this supervisor table example as a code block:\n%s", surfacesDocPath, tc.want)
+			}
+			if tc.inSetupDoc {
+				setupWant := strings.Replace(tc.want, supervisorBlockTime.Format(time.RFC3339), setupDocHeartbeatTime, 1)
+				if setupWant == tc.want {
+					t.Fatalf("example has no heartbeat time %s to show as %s", supervisorBlockTime.Format(time.RFC3339), setupDocHeartbeatTime)
+				}
+				if !bytes.Contains(setupDoc, []byte("```\n"+setupWant+"```\n")) {
+					t.Fatalf("%s no longer carries this healthy-start example as a code block:\n%s", setupDocPath, setupWant)
+				}
 			}
 		})
 	}

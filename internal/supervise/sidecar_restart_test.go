@@ -12,7 +12,8 @@ package supervise_test
 //     throughout and serve is never signalled or relaunched;
 //   - a supervisor SIGKILLed while the sidecars run is replaced by one
 //     that adopts them: no second sidecar launch, never recorded as a
-//     port conflict or not started, serve's PID unchanged;
+//     port conflict or not started, serve's PID unchanged, the embedder's
+//     recorded device kept without a new device listing;
 //   - `recall supervise restart embedder|chunker` restarts only that
 //     child: a new PID for it, the same PIDs for serve and the other
 //     sidecar;
@@ -26,6 +27,7 @@ package supervise_test
 // (cmd/recall).
 
 import (
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -182,6 +184,16 @@ func TestSupervisorAdoptsSidecarsAfterSupervisorKilled(t *testing.T) {
 		}
 	}
 	restartRequireUnchanged(t, h, before, supervise.SupervisedChildren()...)
+	st, err := h.ReadState()
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if got, want := st.Children[supervise.ChildEmbedder].Device, before.Children[supervise.ChildEmbedder].Device; want == nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("adopted embedder device %+v; want the device it was launched on, %+v", got, want)
+	}
+	if calls := h.NvidiaSMICalls(); len(calls) != 1 {
+		t.Errorf("nvidia-smi stand-in ran %d times; want once (the first launch; adoption takes no listing)", len(calls))
+	}
 	if second.Exited() {
 		t.Errorf("new supervisor exited (code %d)\nstderr: %s", second.ExitCode(), second.Stderr())
 	}

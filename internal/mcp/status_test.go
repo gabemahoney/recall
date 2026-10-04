@@ -303,24 +303,76 @@ func TestStatusMCP_ToolIdentityConstants(t *testing.T) {
 	}
 }
 
+// Placeholder device UUIDs (well-formed, obviously no real device's),
+// the same values as testkit's SupervisorFixtureGPUDevice and
+// SupervisorFixtureMIGDevice.
+const (
+	placeholderGPUDevice = "GPU-00000000-0000-0000-0000-000000000000"
+	placeholderMIGDevice = "MIG-FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"
+)
+
 // TestStatusMCP_SupervisorBlockCarriedVerbatim pins that a status with
 // a supervisor block (SR-16.4) comes back verbatim in both
 // StructuredContent and the TextContent JSON, every child field
-// included: a stopped supervisor with serve in backoff, and every child
-// the supervisor runs with serve started degraded (both sidecars named)
-// and the embedder held by a port conflict. The cases in mcpStatusCases
+// included: a stopped supervisor with serve in backoff; every child the
+// supervisor runs with serve started degraded (both sidecars named) and
+// the embedder held by a port conflict; the embedder running on a MIG
+// device (index 0) and on a whole GPU; and the embedder not started for
+// each device reason with serve degraded without it. The cases in
+// mcpStatusCases
 // carry no block and pin the unchanged no-block rendering. (This
 // internal package cannot import testkit, which imports it, so child
 // names, states and reasons come from internal/supervise and the
 // block's key spellings are pinned in internal/availability's
-// serialization tests instead.)
+// serialization tests instead. For the same reason the device UUIDs are
+// this file's placeholder constants.)
 func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
 	beat := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	code := 1
-	cases := []struct {
+	migZero := 0
+	type blockCase struct {
 		name  string
 		block availability.SupervisorStatus
-	}{
+	}
+	deviceRunning := func(name string, dev availability.SupervisorChildDevice) blockCase {
+		return blockCase{name: name, block: availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorRunning,
+			LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{
+				{Name: supervise.ChildChunker, State: string(supervise.ChildRunning)},
+				{Name: supervise.ChildEmbedder, State: string(supervise.ChildRunning), Device: &dev},
+				{Name: supervise.ChildServe, State: string(supervise.ChildRunning)},
+			},
+		}}
+	}
+	deviceRefused := func(reason string) blockCase {
+		return blockCase{name: "device_refused/" + reason, block: availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorRunning,
+			LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{
+				{Name: supervise.ChildChunker, State: string(supervise.ChildRunning)},
+				{
+					Name:    supervise.ChildEmbedder,
+					State:   string(supervise.ChildNotStarted),
+					Reason:  reason,
+					Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+				},
+				{
+					Name:            supervise.ChildServe,
+					State:           string(supervise.ChildRunning),
+					StartedDegraded: true,
+					MissingSidecars: []string{supervise.ChildEmbedder},
+				},
+			},
+		}}
+	}
+	cases := []blockCase{
+		deviceRunning("embedder_device_gpu", availability.SupervisorChildDevice{UUID: placeholderGPUDevice}),
+		deviceRunning("embedder_device_mig", availability.SupervisorChildDevice{UUID: placeholderMIGDevice, GPUIndex: 1, MIGDeviceIndex: &migZero}),
+		deviceRefused(supervise.ReasonDeviceOverrideNotListed),
+		deviceRefused(supervise.ReasonDeviceNoneListed),
+		deviceRefused(supervise.ReasonDeviceListingUnavailable),
+		deviceRefused(supervise.ReasonDeviceListingUnreadable),
 		{
 			name: "stopped_serve_backoff",
 			block: availability.SupervisorStatus{
@@ -328,7 +380,7 @@ func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
 				LastHeartbeatAt: &beat,
 				StoppedAt:       &beat,
 				Children: []availability.SupervisorChild{
-					{Name: supervise.ChildEmbedder, Reason: "device override not listed", State: string(supervise.ChildNotStarted)},
+					{Name: supervise.ChildEmbedder, Reason: supervise.ReasonDeviceOverrideNotListed, State: string(supervise.ChildNotStarted)},
 					{
 						Name:             supervise.ChildServe,
 						State:            string(supervise.ChildBackoff),

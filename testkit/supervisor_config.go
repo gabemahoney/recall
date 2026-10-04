@@ -59,6 +59,7 @@ import (
 
 	"github.com/gabemahoney/recall/deploy"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit/supervisorfake"
 )
 
 // Values the valid variants write. Each differs from its documented
@@ -109,39 +110,21 @@ const (
 	SupervisorFixturePortAboveRange = SupervisorFixturePortHighest + 1
 )
 
-// Placeholder device UUIDs (embedder.device). Each is the GPU or MIG
-// prefix and a run of one repeated hex digit in the 8-4-4-4-12 grouping:
-// well-formed, and obviously no real device's. The MIG one is upper case,
-// so both cases are exercised.
+// Placeholder device UUIDs (embedder.device): the GPU or MIG prefix and a
+// run of one repeated hex digit in the 8-4-4-4-12 grouping, well-formed
+// and obviously no real device's. The MIG one is upper case, so both
+// cases are exercised. They are the nvidia-smi stand-in's fixture devices
+// (package supervisorfake), so its default listing names both and a
+// supervisor run with either override launches the embedder.
 var (
 	// SupervisorFixtureGPUDevice is the GPU-form device the full variant
 	// writes.
-	SupervisorFixtureGPUDevice = placeholderDeviceUUID(placeholderGPUPrefix, placeholderGPUDigit)
+	SupervisorFixtureGPUDevice = supervisorfake.FixtureGPUDevice
 
 	// SupervisorFixtureMIGDevice is the MIG-form device the MIG variant
 	// writes.
-	SupervisorFixtureMIGDevice = placeholderDeviceUUID(placeholderMIGPrefix, placeholderMIGDigit)
+	SupervisorFixtureMIGDevice = supervisorfake.FixtureMIGDevice
 )
-
-const (
-	placeholderGPUPrefix = "GPU-"
-	placeholderMIGPrefix = "MIG-"
-	placeholderGPUDigit  = "0"
-	placeholderMIGDigit  = "F"
-)
-
-// placeholderUUIDGroups is the canonical UUID grouping.
-var placeholderUUIDGroups = []int{8, 4, 4, 4, 12}
-
-// placeholderDeviceUUID is prefix followed by digit repeated in the
-// canonical grouping.
-func placeholderDeviceUUID(prefix, digit string) string {
-	groups := make([]string, len(placeholderUUIDGroups))
-	for i, n := range placeholderUUIDGroups {
-		groups[i] = strings.Repeat(digit, n)
-	}
-	return prefix + strings.Join(groups, "-")
-}
 
 // Directory and file names inside a fixture's test-owned root.
 const (
