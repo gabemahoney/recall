@@ -211,6 +211,27 @@ func serveEnv() []string {
 	return filtered
 }
 
+// hermeticCLIEnv returns serveEnv() with every default location recall can
+// resolve pinned into a fresh t.TempDir() tree: RECALL_STATE_DIR and the
+// XDG_DATA_HOME / HOME fallbacks behind it, XDG_STATE_HOME (the supervisor
+// control directory) and XDG_CACHE_HOME. XDG_CONFIG_HOME stays on serveEnv's
+// read-only harness config home. Use it for any recall child launched without
+// --state-dir, or whose rejection fires before cobra parses --state-dir (an
+// unknown command): the CLI invocation-log write then resolves the state dir
+// from the environment and, under the inherited env, would land a row in the
+// developer's real $HOME/.local/share/recall/recall.db.
+func hermeticCLIEnv(t *testing.T) []string {
+	t.Helper()
+	root := t.TempDir()
+	return append(serveEnv(),
+		"HOME="+filepath.Join(root, "home"),
+		"XDG_DATA_HOME="+filepath.Join(root, "data"),
+		config.StateHomeEnvVar+"="+filepath.Join(root, "state"),
+		"XDG_CACHE_HOME="+filepath.Join(root, "cache"),
+		config.StateDirEnvVar+"="+filepath.Join(root, "recall-state"),
+	)
+}
+
 // startServe launches `recall serve` and returns the *exec.Cmd, the
 // buffered stderr for post-mortem, and the MCP loopback port plus its
 // Streamable HTTP base URL. The MCP port is picked from the free-port

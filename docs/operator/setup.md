@@ -28,7 +28,8 @@ embedder, the chunker and `recall serve`. Then run the
 
 **Operator-only.** Rebuild `embedder.binary`, the GPU build of the embedding
 server, only when the [provisioning](#provisioning) GPU attempt fails on both
-the system CUDA runtime and a fetched runtime. The rebuild needs a machine
+the system CUDA runtime and a fetched runtime, with the recommended
+`embedder.args` (see [Config file](#config-file)). The rebuild needs a machine
 with CUDA 12.8 or later and is never done on the deployment host. Copy the new
 binary to the host, point `embedder.binary` at it, restart the supervisor
 (`recall supervise stop`, then the start command) and repeat the
@@ -247,16 +248,37 @@ embedder:
   model_id: Qwen/Qwen3-Embedding-0.6B
   # device: MIG-<uuid>
   # runtime_lib_dir: <recall sidecar dir>/cuda-runtime
-  # args: ["--max-batch-tokens", "16384"]
+  args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 
 chunker:
   binary: <absolute path of llama-server>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
-`chunker.args` must include `--n-gpu-layers 0` (see
-[§5](#5-chunking-sidecar-chunker)).
+`chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, see
+[§5](#5-chunking-sidecar-chunker)) and cap its memory and threads:
+
+- `--ctx-size 8192`: without it, llama-server sizes its context as the
+  model's training context times its automatic slot count, which for this
+  model is tens of GB of RAM.
+- `--parallel 1`: keeps the whole context in one slot.
+- `--threads 8`: without it, llama-server can start one thread per CPU it
+  detects, which in a VM or container may be the physical host's count.
+  Size it to your host, well under its CPU count.
+
+With these caps the chunker uses about 6 GB of RAM.
+
+The `embedder.args` above are the ones to use for TEI's flashless GPU build
+on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
+default `--max-batch-tokens` of 16384, and the embedder died at model
+warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at 16384
+it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). The three arguments
+together are the combination that passed warm-up; other combinations were
+not tried. `--max-batch-tokens 8192` also caps each input at 8192 tokens:
+TEI truncates longer inputs without telling recall. `--max-batch-requests 1`
+makes TEI embed one request at a time, which lowers throughput. A larger
+device may take a larger batch; the [GPU proof](#gpu-proof) decides.
 
 #### Refusal
 
@@ -970,25 +992,59 @@ Nothing in the supervisor forces llama-server onto the CPU, and the
 llama-server binary on a host may be a CUDA build, which by default puts
 model layers on the GPU. `chunker.args` must therefore include
 `--n-gpu-layers 0`, which keeps every layer on the CPU with either build
-(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option):
+(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option). Add
+`--device none` only when llama-server's `--help` lists `--device`. The
+`--ctx-size`, `--parallel` and `--threads` caps are explained under
+[Config file](#config-file):
 
 ```yaml
 chunker:
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
-Confirm a CPU-only start in `chunker.log` (see [Logs](#logs)) after the
-chunker reaches `running`:
+Confirm a CPU-only, capped start after the chunker reaches `running`.
+`chunker.log` (see [Logs](#logs)) is appended to across launches, so record
+its line count before the chunker is launched or restarted:
 
 ```
-grep -E 'offloaded [0-9]+/[0-9]+ layers to GPU|model buffer size' <log_dir>/chunker.log | tail -n 5
+chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 ```
 
-Read the lines from the latest start, the last ones printed. Every
-`model buffer size` line must name a CPU buffer (`CPU`, `CPU_Mapped` or
-`CPU_REPACK`), never a `CUDA` one. A CUDA build also prints
-`offloaded 0/<n> layers to GPU`; a CPU build prints no `offloaded` line. Any
-other count means layers went to the GPU: fix `chunker.args`, then run
+Then, with `<pid>` the chunker's PID (the `pid=` in
+`ss -ltnp 'sport = :<chunker.port>'`, or the new PID that
+`recall supervise restart chunker` prints), all four checks must pass:
+
+1. No CUDA, GPU or offload line in the log since the mark. This prints
+   nothing (if the log rotated, so it now holds fewer lines than the mark,
+   read the whole file instead):
+
+   ```
+   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
+   ```
+
+2. No CUDA library is mapped into the process. This prints nothing:
+
+   ```
+   grep -i cuda /proc/<pid>/maps
+   ```
+
+3. `GET /props` reports the configured caps: `n_ctx` 8192 and
+   `total_slots` 1:
+
+   ```
+   curl -fsS http://127.0.0.1:<chunker.port>/props \
+     | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["default_generation_settings"]["n_ctx"], p["total_slots"])'
+   ```
+
+4. The chunker's memory is well under the host's memory limit: its `VmRSS`
+   is roughly the model's size plus a few hundred MB (about 6 GB with the
+   caps above), not tens of GB:
+
+   ```
+   grep VmRSS /proc/<pid>/status
+   ```
+
+A failed check means `chunker.args` is wrong or not applied: fix it, then run
 `recall supervise stop` and the start command (the supervisor reads its
 config only at start).
 
@@ -1109,19 +1165,22 @@ Check before step 1:
 
 Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
 layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
-and keep the chunker on the CPU with `--n-gpu-layers 0` (see
-[§5](#5-chunking-sidecar-chunker)):
+set the embedder's dtype and batch arguments (see
+[Config file](#config-file) for why), and keep the chunker on the CPU with
+its memory and thread caps (see [Config file](#config-file) and
+[§5](#5-chunking-sidecar-chunker); size `--threads` to your host):
 
 ```yaml
 embedder:
   binary: <embedder binary>
   model: <recall sidecar dir>/hub
   model_id: Qwen/Qwen3-Embedding-0.6B
+  args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 
 chunker:
   binary: <chunker binary>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
 Write `model_config.yaml` (§2) into the state directory with the same hub
@@ -1302,6 +1361,16 @@ When the proof passes, record its evidence and go to step 4. When it fails:
   under it: TEI cannot use a MIG-enabled GPU without a MIG device, and
   neither a CUDA runtime nor a rebuild fixes that. Stop and tell the
   deployment's owner.
+- The embedder log shows `Starting ... on Cuda`, then `Warming up model`,
+  then `DriverError(CUDA_ERROR_INVALID_VALUE, ...)` or
+  `DriverError(CUDA_ERROR_OUT_OF_MEMORY, ...)`, and the embedder exits: check
+  `embedder.args` first. Without `--dtype float32` and a reduced batch size,
+  the flashless GPU build fails its warm-up this way on the system runtime
+  and on a fetched 12.8+ runtime alike (see [Config file](#config-file)). Fix `embedder.args`, then run
+  `recall supervise stop`, take step 2.2's "before" readings again, and run
+  the start command; the supervisor reads its config only at start, so
+  `recall supervise restart embedder` does not apply the change. Go to
+  step 3 only if the error remains with those arguments.
 - Otherwise, the embedder log shows `Using CPU instead` while status shows
   a device (see the [GPU proof](#gpu-proof)), or the embedder exits with a CUDA error,
   or step 2.1 found a library `not found`: go to step 3.
@@ -1417,12 +1486,13 @@ ls -l "$chunker_dir"
 instead of waiting for its next backoff attempt:
 
 ```
+chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 recall supervise restart chunker
 ```
 
 The chunker shows `waiting` while the model loads, then `running`. Then
-confirm in `chunker.log` that it started CPU-only (see
-[§5](#5-chunking-sidecar-chunker)).
+run [§5](#5-chunking-sidecar-chunker)'s checks to confirm it started
+CPU-only with its caps.
 
 ### GPU proof
 
@@ -1449,6 +1519,16 @@ three must pass.
    `on Cuda` line means the launch did not get that far; more than one means
    the embedder was launched more than once since the mark, so check its
    restarts in status and `supervisor.log` before taking the proof again.
+
+   The `on Cuda` line alone is not a pass: TEI logs it before it warms up
+   the model, and warm-up can still fail on the GPU. The same lines after
+   the mark must then show `Warming up model` and `Ready`, with no
+   `Error`, `DriverError` or `CUDA_ERROR` line, and the embedder must stay
+   `running` in status. A warm-up error after the `on Cuda` line means
+   **the proof failed** (see [step 2](#step-2-gpu-attempt-and-proof)'s
+   failure cases). These lines are normal and not failures: `Downloading <file>` for files TEI reads from
+   the hub cache, `Could not find a Sentence Transformers config`, and a
+   warning that input longer than the maximum length is truncated.
 
    TEI's GPU build falls back to the CPU on its own when it finds no usable CUDA device, for example a GPU with MIG
    enabled but no MIG device: it logs `Could not find a compatible CUDA
@@ -1506,8 +1586,10 @@ three must pass.
 
 #### CUDA runtime fallback
 
-The embedder binary runs first on the system's CUDA runtime (step 2). Only
-if that fails does step 3 fetch a CUDA runtime of 12.8 or later into a
+The embedder binary runs first on the system's CUDA runtime (step 2). A
+warm-up CUDA error after the `on Cuda` line is checked against
+`embedder.args` first (see [step 2](#step-2-gpu-attempt-and-proof)). Only
+if the failure remains does step 3 fetch a CUDA runtime of 12.8 or later into a
 recall-owned directory, with only its four libraries (`libcudart.so.12`,
 `libcublas.so.12`, `libcublasLt.so.12`, `libcurand.so.10`) and no archives
 left behind. `embedder.runtime_lib_dir` then points the embedder at it. The

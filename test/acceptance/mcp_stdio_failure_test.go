@@ -126,6 +126,9 @@ func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
 		bridgeSubcommand,
 		bridgeMCPPortFlag, strconv.Itoa(port),
 	)
+	// No --state-dir here, so the environment is the child's only state-dir
+	// source; keep it off the developer's real default (hermeticCLIEnv).
+	cmd.Env = hermeticCLIEnv(t)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
