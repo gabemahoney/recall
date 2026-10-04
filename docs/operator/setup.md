@@ -253,11 +253,21 @@ embedder:
 chunker:
   binary: <absolute path of llama-server>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
-`chunker.args` must include `--n-gpu-layers 0` (see
-[§5](#5-chunking-sidecar-chunker)).
+`chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, see
+[§5](#5-chunking-sidecar-chunker)) and cap its memory and threads:
+
+- `--ctx-size 8192`: without it, llama-server sizes its context as the
+  model's training context times its automatic slot count, which for this
+  model is tens of GB of RAM.
+- `--parallel 1`: keeps the whole context in one slot.
+- `--threads 8`: without it, llama-server can start one thread per CPU it
+  detects, which in a VM or container may be the physical host's count.
+  Size it to your host, well under its CPU count.
+
+With these caps the chunker uses about 6 GB of RAM.
 
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
@@ -982,25 +992,59 @@ Nothing in the supervisor forces llama-server onto the CPU, and the
 llama-server binary on a host may be a CUDA build, which by default puts
 model layers on the GPU. `chunker.args` must therefore include
 `--n-gpu-layers 0`, which keeps every layer on the CPU with either build
-(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option):
+(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option). Add
+`--device none` only when llama-server's `--help` lists `--device`. The
+`--ctx-size`, `--parallel` and `--threads` caps are explained under
+[Config file](#config-file):
 
 ```yaml
 chunker:
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
-Confirm a CPU-only start in `chunker.log` (see [Logs](#logs)) after the
-chunker reaches `running`:
+Confirm a CPU-only, capped start after the chunker reaches `running`.
+`chunker.log` (see [Logs](#logs)) is appended to across launches, so record
+its line count before the chunker is launched or restarted:
 
 ```
-grep -E 'offloaded [0-9]+/[0-9]+ layers to GPU|model buffer size' <log_dir>/chunker.log | tail -n 5
+chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 ```
 
-Read the lines from the latest start, the last ones printed. Every
-`model buffer size` line must name a CPU buffer (`CPU`, `CPU_Mapped` or
-`CPU_REPACK`), never a `CUDA` one. A CUDA build also prints
-`offloaded 0/<n> layers to GPU`; a CPU build prints no `offloaded` line. Any
-other count means layers went to the GPU: fix `chunker.args`, then run
+Then, with `<pid>` the chunker's PID (the `pid=` in
+`ss -ltnp 'sport = :<chunker.port>'`, or the new PID that
+`recall supervise restart chunker` prints), all four checks must pass:
+
+1. No CUDA, GPU or offload line in the log since the mark. This prints
+   nothing (if the log rotated, so it now holds fewer lines than the mark,
+   read the whole file instead):
+
+   ```
+   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
+   ```
+
+2. No CUDA library is mapped into the process. This prints nothing:
+
+   ```
+   grep -i cuda /proc/<pid>/maps
+   ```
+
+3. `GET /props` reports the configured caps: `n_ctx` 8192 and
+   `total_slots` 1:
+
+   ```
+   curl -fsS http://127.0.0.1:<chunker.port>/props \
+     | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["default_generation_settings"]["n_ctx"], p["total_slots"])'
+   ```
+
+4. The chunker's memory is well under the host's memory limit: its `VmRSS`
+   is roughly the model's size plus a few hundred MB (about 6 GB with the
+   caps above), not tens of GB:
+
+   ```
+   grep VmRSS /proc/<pid>/status
+   ```
+
+A failed check means `chunker.args` is wrong or not applied: fix it, then run
 `recall supervise stop` and the start command (the supervisor reads its
 config only at start).
 
@@ -1123,7 +1167,8 @@ Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
 layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
 set the embedder's dtype and batch arguments (see
 [Config file](#config-file) for why), and keep the chunker on the CPU with
-`--n-gpu-layers 0` (see [§5](#5-chunking-sidecar-chunker)):
+its memory and thread caps (see [Config file](#config-file) and
+[§5](#5-chunking-sidecar-chunker); size `--threads` to your host):
 
 ```yaml
 embedder:
@@ -1135,7 +1180,7 @@ embedder:
 chunker:
   binary: <chunker binary>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
 Write `model_config.yaml` (§2) into the state directory with the same hub
@@ -1441,12 +1486,13 @@ ls -l "$chunker_dir"
 instead of waiting for its next backoff attempt:
 
 ```
+chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 recall supervise restart chunker
 ```
 
 The chunker shows `waiting` while the model loads, then `running`. Then
-confirm in `chunker.log` that it started CPU-only (see
-[§5](#5-chunking-sidecar-chunker)).
+run [§5](#5-chunking-sidecar-chunker)'s checks to confirm it started
+CPU-only with its caps.
 
 ### GPU proof
 
