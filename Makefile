@@ -114,17 +114,59 @@ EVAL_LIVE_TEST_TIMEOUT ?= 30m
 EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 
 # install directories (see the install section below). Override on the make
-# CLI so tests never touch the real ones. Only RECALL_INSTALL_BIN_DIR is
-# written today; the autostart and state directories are reserved for the
-# extensions that will act on them, and are resolved here so every caller
-# agrees on one location.
+# CLI so tests never touch the real ones. install writes the binary and the
+# two supervisor scripts into RECALL_INSTALL_BIN_DIR and recall's autostart
+# entry into RECALL_INSTALL_AUTOSTART_DIR. The state directory is reserved
+# for the extensions that will act on it, and is resolved here so every
+# caller agrees on one location.
 #
 # RECALL_INSTALL_STATE_DIR follows recall's own state-dir resolution order:
 # RECALL_STATE_DIR when set and non-empty, else $XDG_DATA_HOME/recall, else
 # $HOME/.local/share/recall.
-RECALL_INSTALL_BIN_DIR ?= $(HOME)/.local/bin
-RECALL_INSTALL_AUTOSTART_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/autostart
-RECALL_INSTALL_STATE_DIR ?= $(or $(RECALL_STATE_DIR),$(if $(XDG_DATA_HOME),$(XDG_DATA_HOME)/recall),$(HOME)/.local/share/recall)
+#
+# Every install path is taken literally, never as make or shell syntax: an
+# override set on the make CLI or in the environment is read with
+# $(value ...), so make does not expand a `$` in it, and the defaults read
+# HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and RECALL_STATE_DIR the same way.
+# The literal paths reach the install and help recipes only through their
+# environment (the exported recall_install_* variables below), never pasted
+# into recipe text, so no character in a path (", `, $, \, %, a newline) is
+# ever parsed or run by the shell.
+RECALL_INSTALL_BIN_DIR ?= $(value HOME)/.local/bin
+RECALL_INSTALL_AUTOSTART_DIR ?= $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)/autostart
+RECALL_INSTALL_STATE_DIR ?= $(or $(value RECALL_STATE_DIR),$(if $(value XDG_DATA_HOME),$(value XDG_DATA_HOME)/recall),$(value HOME)/.local/share/recall)
+
+# Supervisor assets install places (SR-16.1). These are not overrides: the
+# names are fixed, and the supervisor config goes where `recall supervise
+# run` reads it, $XDG_CONFIG_HOME/recall/supervisor.yaml, or
+# $HOME/.config/recall/supervisor.yaml when XDG_CONFIG_HOME is unset or
+# empty (tests isolate it through a test-owned XDG_CONFIG_HOME or HOME).
+# Each asset is a tracked file in deploy/, copied from the checkout.
+install_supervisor_config = $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)/recall/supervisor.yaml
+install_loop_script = recall-supervise-loop
+install_start_script = recall-supervise-start
+install_autostart_entry = recall-supervise.desktop
+install_supervisor_template = supervisor.yaml
+install_bin_dir_placeholder = @RECALL_INSTALL_BIN_DIR@
+install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template)
+
+# install_literal NAME: NAME's text exactly as the caller gave it. A
+# command-line or environment value is read with $(value ...) (no make
+# expansion); a makefile default is expanded, which is safe because the
+# defaults above only read their inputs with $(value ...).
+install_literal = $(if $(filter file,$(origin $1)),$($1),$(value $1))
+
+# The install and help recipes read the install paths from these exported,
+# simply-expanded variables ($recall_install_bin_dir etc.). make exports a
+# simply-expanded value as-is, so the path text is never re-expanded by make
+# nor pasted into shell source. The overrides themselves are not exported:
+# make would expand a command-line value to put it in a recipe's
+# environment, running any make function written in it.
+unexport RECALL_INSTALL_BIN_DIR RECALL_INSTALL_AUTOSTART_DIR RECALL_INSTALL_STATE_DIR
+install help: export recall_install_bin_dir := $(call install_literal,RECALL_INSTALL_BIN_DIR)
+install help: export recall_install_autostart_dir := $(call install_literal,RECALL_INSTALL_AUTOSTART_DIR)
+install help: export recall_install_state_dir := $(call install_literal,RECALL_INSTALL_STATE_DIR)
+install help: export recall_install_config := $(install_supervisor_config)
 
 .PHONY: release-validate release-validate-probe release-validate-build \
 	release-validate-run \
@@ -149,18 +191,28 @@ help:
 	@echo "                           gofmt's errors. Read-only (never writes)."
 	@echo "  install                  Build recall from main's commit (VCS-stamped)"
 	@echo "                           and atomically replace RECALL_INSTALL_BIN_DIR/recall."
+	@echo "                           Also installs, each by write-then-rename, the"
+	@echo "                           respawn loop and start command (recall-supervise-loop,"
+	@echo "                           recall-supervise-start) beside the binary and"
+	@echo "                           recall-supervise.desktop into RECALL_INSTALL_AUTOSTART_DIR,"
+	@echo "                           and creates supervisor.yaml from the template only"
+	@echo "                           when absent (never overwrites it)."
 	@echo "                           Refuses unless HEAD is main's commit and tracked"
-	@echo "                           files are clean. Restarts nothing."
+	@echo "                           files are clean. Restarts nothing: to run the new"
+	@echo "                           version, recall supervise stop, then the start command."
 	@echo "                           Read back: go version -m <install dir>/recall"
 	@echo ""
 	@echo "Install directories (override on the make CLI):"
 	@echo "  RECALL_INSTALL_BIN_DIR       default \$$HOME/.local/bin"
-	@echo "                               (now: $(RECALL_INSTALL_BIN_DIR))"
+	@printf '%s\n' "                               (now: $$recall_install_bin_dir)"
 	@echo "  RECALL_INSTALL_AUTOSTART_DIR default \$${XDG_CONFIG_HOME:-\$$HOME/.config}/autostart"
-	@echo "                               (now: $(RECALL_INSTALL_AUTOSTART_DIR))"
+	@printf '%s\n' "                               (now: $$recall_install_autostart_dir)"
+	@echo "  supervisor.yaml (not an override; set XDG_CONFIG_HOME to move it)"
+	@echo "                               \$${XDG_CONFIG_HOME:-\$$HOME/.config}/recall/supervisor.yaml"
+	@printf '%s\n' "                               (now: $$recall_install_config)"
 	@echo "  RECALL_INSTALL_STATE_DIR     default \$$RECALL_STATE_DIR, else \$$XDG_DATA_HOME/recall,"
 	@echo "                               else \$$HOME/.local/share/recall"
-	@echo "                               (now: $(RECALL_INSTALL_STATE_DIR))"
+	@printf '%s\n' "                               (now: $$recall_install_state_dir)"
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -320,17 +372,42 @@ fmt-check:
 	@echo "fmt-check: all Go files are gofmt-clean"
 
 # ---------------------------------------------------------------------------
-# install: build recall from main's commit into the install directory
-# (SR-16.1)
+# install: build recall from main's commit into the install directory and
+# install the supervisor assets (SR-16.1)
 # ---------------------------------------------------------------------------
 #
 #   make install
-#   make install RECALL_INSTALL_BIN_DIR=/some/absolute/dir   # override
+#   make install RECALL_INSTALL_BIN_DIR=/some/absolute/dir \
+#                RECALL_INSTALL_AUTOSTART_DIR=/other/absolute/dir   # overrides
 #
 # Read-back (the one documented command; shows vcs.revision and
 # vcs.modified from Go's embedded build info):
 #
 #   go version -m "$HOME/.local/bin/recall"
+#
+# What it installs (<bin> = RECALL_INSTALL_BIN_DIR, <autostart> =
+# RECALL_INSTALL_AUTOSTART_DIR, <config> = $XDG_CONFIG_HOME/recall/
+# supervisor.yaml, or $HOME/.config/recall/supervisor.yaml when
+# XDG_CONFIG_HOME is unset or empty):
+#   <bin>/recall                       the VCS-stamped binary
+#   <bin>/recall-supervise-loop        deploy/recall-supervise-loop, the
+#                                      flock-guarded respawn loop
+#   <bin>/recall-supervise-start       deploy/recall-supervise-start, the
+#                                      documented start command
+#   <autostart>/recall-supervise.desktop
+#                                      deploy/recall-supervise.desktop with
+#                                      its @RECALL_INSTALL_BIN_DIR@
+#                                      placeholder replaced by <bin>, so its
+#                                      Exec runs <bin>/recall-supervise-start
+#   <config>                           deploy/supervisor.yaml, created only
+#                                      when <config> is absent (no file and
+#                                      no symlink there); an existing one is
+#                                      never overwritten or touched
+# The binary, both scripts and the autostart entry are each written to a
+# temp file beside the destination and renamed over it (a new inode), so a
+# running respawn loop keeps reading the script it started with and a
+# running process keeps the binary it exec'd. RECALL_INSTALL_STATE_DIR is
+# resolved but not written.
 #
 # Sequence, all in the checkout make runs in (its working directory):
 #   1. Checkout-state gate (read-only queries only: `realpath -m`, git
@@ -338,24 +415,34 @@ fmt-check:
 #      identity needed, no
 #      hooks, works in a primary checkout and in a linked worktree). Nothing
 #      on disk changes before it passes.
-#      - RECALL_INSTALL_BIN_DIR must be an absolute path outside the
-#        checkout. Both it and the checkout root (`git rev-parse
+#      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR and <config>
+#        must be absolute paths outside the checkout. Each (for <config>,
+#        its directory) and the checkout root (`git rev-parse
 #        --show-toplevel`) are resolved to physical paths with GNU
-#        `realpath -m` (symlinks followed; the install directory need not
-#        exist yet). The checkout root itself or any path below it refuses:
-#        the temp file would be an untracked file to `go build`, which
+#        `realpath -m` (symlinks followed; the directories need not exist
+#        yet). The checkout root itself or any path below it refuses: a
+#        temp file there would be an untracked file to `go build`, which
 #        would stamp the build modified and abort on the stamp check.
+#      - RECALL_INSTALL_BIN_DIR must not contain a newline, ", `, $, \ or
+#        %: the autostart entry's Exec line quotes it, and those would need
+#        desktop-entry escaping. The check sees the path exactly as given
+#        (a `$` is not expanded by make; the path reaches the recipe through
+#        its environment, never as shell text), so such a path is refused
+#        with nothing run and nothing written.
 #      - The local branch `main` must resolve to a commit and HEAD's commit
 #        must equal it. HEAD at that commit under another branch name, or
 #        detached, is accepted.
 #      - Any staged or unstaged change to a tracked file (modification,
 #        addition to the index, deletion, rename, mode change, unmerged
 #        path) refuses and lists the offending paths.
+#      - The four deploy assets above must exist in the checkout.
 #      - Untracked, non-ignored files only: proceeds, prints the warning
 #        line below listing them, and the build is stamped modified (Go's
 #        own vcs.modified rule). Gitignored files neither refuse, warn nor
 #        mark the build modified.
-#   2. Create RECALL_INSTALL_BIN_DIR (mkdir -p) only after the gate passes.
+#   2. Create RECALL_INSTALL_BIN_DIR and RECALL_INSTALL_AUTOSTART_DIR
+#      (mkdir -p), and <config>'s directory only when <config> is absent,
+#      only after the gate passes.
 #   3. `go build -buildvcs=true -o <temp file> ./cmd/recall`. The
 #      command-line -buildvcs=true overrides any -buildvcs in the caller's
 #      GOFLAGS, so the binary is always VCS-stamped. The temp file is
@@ -366,37 +453,61 @@ fmt-check:
 #      equal main's commit, and vcs.modified must equal the gate's verdict
 #      (true iff untracked files were present). A missing or mismatched
 #      stamp aborts.
-#   5. chmod 0755, then `mv -f -T` (one rename(2)) over
-#      RECALL_INSTALL_BIN_DIR/recall. A process exec'ing the target sees
-#      either the old binary or the complete new one, never a partial file.
-#   6. Print the installed path, the stamp and the read-back command:
-#        install: installed <dir>/recall
+#   5. chmod 0755 the binary. Write every asset to its own mktemp file
+#      beside its destination (`.<name>.install.XXXXXXXXXX`): the two
+#      scripts (mode 0755), the autostart entry (0644) and, only when
+#      <config> is absent, the config (0644).
+#   6. Rename into place, each with `mv -f -T` (one rename(2)): the binary,
+#      then the loop script, the start script and the autostart entry. A
+#      reader sees the old file or the complete new one, never a partial
+#      file. The config temp is moved with `mv -n -T`, which never replaces
+#      an existing file; if one appeared since step 2 it is kept and the
+#      temp removed.
+#   7. Print what it did:
+#        install: installed <bin>/recall
 #          vcs.revision=<commit>
 #          vcs.modified=<true|false>
-#        install: read back with: go version -m <dir>/recall
+#        install: installed <bin>/recall-supervise-loop
+#        install: installed <bin>/recall-supervise-start
+#        install: installed <autostart>/recall-supervise.desktop
+#        install: created <config> from deploy/supervisor.yaml
+#          (or: install: kept the existing <config> (never overwritten))
+#        install: read back with: go version -m <bin>/recall
+#        install: restarted nothing; to run the new version: <bin>/recall supervise stop && <bin>/recall-supervise-start
 #
 # Refusal lines (gate; stderr, exit non-zero, nothing on disk changed):
 #   install: refused: install directory is not an absolute path: <dir>
+#   install: refused: autostart directory is not an absolute path: <dir>
+#   install: refused: supervisor config path is not an absolute path: <path> (check XDG_CONFIG_HOME and HOME)
+#   install: refused: install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, ", `, $, \ or %): <dir>
 #   install: refused: git not found on PATH
 #   install: refused: go not found on PATH
 #   install: refused: <cwd> is not inside a git work tree
 #   install: refused: cannot resolve install directory: <dir>
+#   install: refused: cannot resolve autostart directory: <dir>
+#   install: refused: cannot resolve supervisor config directory: <dir>
 #   install: refused: cannot resolve the checkout root
 #   install: refused: install directory is inside the checkout: <dir>
+#   install: refused: autostart directory is inside the checkout: <dir>
+#   install: refused: supervisor config is inside the checkout: <path>
 #   install: refused: local branch main does not resolve to a commit
 #   install: refused: HEAD does not resolve to a commit
 #   install: refused: HEAD <commit> is not main <commit>
 #   install: refused: git status failed
 #   install: refused: tracked files have staged or unstaged changes:
 #     <one porcelain status line per offending path>
+#   install: refused: deploy asset missing from the checkout: deploy/<name>
 #
 # Dirty warning (stderr; install proceeds, build stamped modified):
 #   install: warning: untracked files present; the build will be marked modified (vcs.modified=true):
 #     <one path per line>
 #
-# Abort lines (after the gate; stderr, exit non-zero, the previously
-# installed binary is byte-identical and the temp file is removed):
+# Abort lines (after the gate; stderr, exit non-zero, temp files removed).
+# Up to the first rename every previously installed file is byte-identical
+# and the line ends "nothing replaced":
 #   install: aborted: cannot create install directory <dir>; nothing replaced
+#   install: aborted: cannot create autostart directory <dir>; nothing replaced
+#   install: aborted: cannot create supervisor config directory <dir>; nothing replaced
 #   install: aborted: <target> is a directory; nothing replaced
 #   install: aborted: cannot create temp file in <dir>; nothing replaced
 #   install: aborted: go build failed; nothing replaced
@@ -404,36 +515,62 @@ fmt-check:
 #   install: aborted: stamp vcs.revision=<value|<missing>> is not main <commit>; nothing replaced
 #   install: aborted: stamp vcs.modified=<value|<missing>> is not the gate verdict <true|false>; nothing replaced
 #   install: aborted: chmod failed; nothing replaced
-#   install: aborted: rename onto <target> failed; nothing replaced
+#   install: aborted: cannot write <temp file>; nothing replaced
+#   install: aborted: rename onto <bin>/recall failed; nothing replaced
 #   install: aborted: interrupted; nothing replaced
+# A failure after the binary's rename names what was already replaced:
+#   install: aborted: rename onto <target> failed; already replaced: <targets>
+#   install: aborted: cannot create <config>; already replaced: <targets>
 #
 # Guarantees (later extensions of this target must keep them):
-#   - Temp-file cleanup: an EXIT trap removes exactly the temp file on any
-#     failure or on SIGINT/SIGTERM/SIGHUP; after the rename the trap has
-#     nothing left to remove. Only SIGKILL can leave a
-#     `.recall.install.*` file behind in the install directory.
+#   - Temp-file cleanup: an EXIT trap removes exactly the temp files on any
+#     failure or on SIGINT/SIGTERM/SIGHUP; after the renames the trap has
+#     nothing left to remove. Only SIGKILL can leave a `.<name>.install.*`
+#     file behind in the install, autostart or config directory.
 #   - No build scratch: no binary in the checkout root, no temp directory
 #     created by this recipe. Go's own build cache is used as-is and is
 #     never cleaned or swept.
 #   - Restarts nothing: never starts, stops, signals or restarts any
-#     process (serve, a supervisor or any other program).
-#   - Writes only the temp file and RECALL_INSTALL_BIN_DIR/recall (plus
-#     the directory itself when absent), apart from the Go toolchain's own
-#     build cache and telemetry files; edits no other program's files.
-#     RECALL_INSTALL_AUTOSTART_DIR and RECALL_INSTALL_STATE_DIR are
-#     resolved but not written by this target yet.
+#     process (serve, a supervisor, a respawn loop or any other program),
+#     and never touches the supervisor control directory or its stop
+#     marker. A running respawn loop keeps running the script it started
+#     with; the documented restart step is `recall supervise stop`, then
+#     the start command.
+#   - Writes only the temp files, the four installed files above and
+#     <config> when it is absent (plus the directories holding them, when
+#     absent), apart from the Go toolchain's own build cache and telemetry
+#     files; edits no other file in those directories and no other
+#     program's files. RECALL_INSTALL_STATE_DIR is resolved but not
+#     written by this target yet.
 #   - Idempotent: running it twice in a row is safe; the second run
-#     replaces the binary with an identically stamped one.
-#   - Requires GNU mv (-T) so a directory or a symlink-to-directory at the
-#     target is never moved into, and GNU realpath (-m) for the
+#     replaces the binary with an identically stamped one and the scripts
+#     and autostart entry with identical bytes, and keeps <config>.
+#   - Requires GNU mv (-T, -n) so a directory or a symlink-to-directory at
+#     a target is never moved into, and GNU realpath (-m) for the
 #     inside-the-checkout check (without it the gate refuses).
 install:
-	@bindir="$(RECALL_INSTALL_BIN_DIR)"; \
+	@bindir="$$recall_install_bin_dir"; \
+	autostartdir="$$recall_install_autostart_dir"; \
+	config="$$recall_install_config"; \
 	target="$$bindir/recall"; \
+	loop_target="$$bindir/$(install_loop_script)"; \
+	start_target="$$bindir/$(install_start_script)"; \
+	desktop_target="$$autostartdir/$(install_autostart_entry)"; \
+	configdir="$$(dirname -- "$$config")"; \
 	case "$$bindir" in \
 		/*) ;; \
 		*) echo "install: refused: install directory is not an absolute path: $$bindir" >&2; exit 1 ;; \
 	esac; \
+	case "$$autostartdir" in \
+		/*) ;; \
+		*) echo "install: refused: autostart directory is not an absolute path: $$autostartdir" >&2; exit 1 ;; \
+	esac; \
+	case "$$config" in \
+		/*) ;; \
+		*) echo "install: refused: supervisor config path is not an absolute path: $$config (check XDG_CONFIG_HOME and HOME)" >&2; exit 1 ;; \
+	esac; \
+	[ "$$(printf '%s' "$$bindir" | tr -d '\n"`$$\\%' | wc -c)" -eq "$$(printf '%s' "$$bindir" | wc -c)" ] \
+		|| { echo "install: refused: install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, \", \`, \$$, \\ or %): $$bindir" >&2; exit 1; }; \
 	command -v git > /dev/null 2>&1 \
 		|| { echo "install: refused: git not found on PATH" >&2; exit 1; }; \
 	command -v go > /dev/null 2>&1 \
@@ -443,12 +580,24 @@ install:
 	realbin="$$(realpath -m -- "$$bindir" 2> /dev/null)" || realbin=""; \
 	[ -n "$$realbin" ] \
 		|| { echo "install: refused: cannot resolve install directory: $$bindir" >&2; exit 1; }; \
+	realautostart="$$(realpath -m -- "$$autostartdir" 2> /dev/null)" || realautostart=""; \
+	[ -n "$$realautostart" ] \
+		|| { echo "install: refused: cannot resolve autostart directory: $$autostartdir" >&2; exit 1; }; \
+	realconfigdir="$$(realpath -m -- "$$configdir" 2> /dev/null)" || realconfigdir=""; \
+	[ -n "$$realconfigdir" ] \
+		|| { echo "install: refused: cannot resolve supervisor config directory: $$configdir" >&2; exit 1; }; \
 	top="$$(git rev-parse --show-toplevel 2> /dev/null)" || top=""; \
 	if [ -n "$$top" ]; then top="$$(realpath -m -- "$$top" 2> /dev/null)" || top=""; fi; \
 	[ -n "$$top" ] \
 		|| { echo "install: refused: cannot resolve the checkout root" >&2; exit 1; }; \
 	case "$$realbin/" in \
 		"$${top%/}"/*) echo "install: refused: install directory is inside the checkout: $$bindir" >&2; exit 1 ;; \
+	esac; \
+	case "$$realautostart/" in \
+		"$${top%/}"/*) echo "install: refused: autostart directory is inside the checkout: $$autostartdir" >&2; exit 1 ;; \
+	esac; \
+	case "$$realconfigdir/" in \
+		"$${top%/}"/*) echo "install: refused: supervisor config is inside the checkout: $$config" >&2; exit 1 ;; \
 	esac; \
 	main="$$(git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || main=""; \
 	[ -n "$$main" ] \
@@ -466,6 +615,10 @@ install:
 		printf '%s\n' "$$tracked" | sed 's/^/  /' >&2; \
 		exit 1; \
 	fi; \
+	for asset in $(install_deploy_assets); do \
+		[ -f "deploy/$$asset" ] \
+			|| { echo "install: refused: deploy asset missing from the checkout: deploy/$$asset" >&2; exit 1; }; \
+	done; \
 	untracked="$$(printf '%s\n' "$$status" | grep -e '^??' | cut -c4-)"; \
 	modified=false; \
 	if [ -n "$$untracked" ]; then \
@@ -476,11 +629,21 @@ install:
 	echo "install: checkout at main $$main (modified=$$modified)"; \
 	mkdir -p -- "$$bindir" \
 		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
-	if [ -d "$$target" ]; then \
-		echo "install: aborted: $$target is a directory; nothing replaced" >&2; exit 1; \
+	mkdir -p -- "$$autostartdir" \
+		|| { echo "install: aborted: cannot create autostart directory $$autostartdir; nothing replaced" >&2; exit 1; }; \
+	for t in "$$target" "$$loop_target" "$$start_target" "$$desktop_target"; do \
+		if [ -d "$$t" ]; then \
+			echo "install: aborted: $$t is a directory; nothing replaced" >&2; exit 1; \
+		fi; \
+	done; \
+	create_config=false; \
+	if [ ! -e "$$config" ] && [ ! -L "$$config" ]; then \
+		create_config=true; \
+		mkdir -p -- "$$configdir" \
+			|| { echo "install: aborted: cannot create supervisor config directory $$configdir; nothing replaced" >&2; exit 1; }; \
 	fi; \
-	tmp=""; \
-	trap 'if [ -n "$$tmp" ]; then rm -f -- "$$tmp"; fi' EXIT; \
+	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; \
+	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done' EXIT; \
 	trap 'echo "install: aborted: interrupted; nothing replaced" >&2; exit 130' INT TERM HUP; \
 	tmp="$$(mktemp -- "$$bindir/.recall.install.XXXXXXXXXX")" \
 		|| { tmp=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
@@ -497,10 +660,58 @@ install:
 		|| { echo "install: aborted: stamp vcs.modified=$${mod:-<missing>} is not the gate verdict $$modified; nothing replaced" >&2; exit 1; }; \
 	chmod 0755 "$$tmp" \
 		|| { echo "install: aborted: chmod failed; nothing replaced" >&2; exit 1; }; \
+	tmp_loop="$$(mktemp -- "$$bindir/.$(install_loop_script).install.XXXXXXXXXX")" \
+		|| { tmp_loop=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
+	{ cat -- "deploy/$(install_loop_script)" > "$$tmp_loop" && chmod 0755 "$$tmp_loop"; } \
+		|| { echo "install: aborted: cannot write $$tmp_loop; nothing replaced" >&2; exit 1; }; \
+	tmp_start="$$(mktemp -- "$$bindir/.$(install_start_script).install.XXXXXXXXXX")" \
+		|| { tmp_start=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
+	{ cat -- "deploy/$(install_start_script)" > "$$tmp_start" && chmod 0755 "$$tmp_start"; } \
+		|| { echo "install: aborted: cannot write $$tmp_start; nothing replaced" >&2; exit 1; }; \
+	tmp_desktop="$$(mktemp -- "$$autostartdir/.$(install_autostart_entry).install.XXXXXXXXXX")" \
+		|| { tmp_desktop=""; echo "install: aborted: cannot create temp file in $$autostartdir; nothing replaced" >&2; exit 1; }; \
+	{ RECALL_INSTALL_EXEC_DIR="$$bindir" awk -v placeholder='$(install_bin_dir_placeholder)' \
+		'{ out = ""; while ((i = index($$0, placeholder)) > 0) { out = out substr($$0, 1, i - 1) ENVIRON["RECALL_INSTALL_EXEC_DIR"]; $$0 = substr($$0, i + length(placeholder)) } print out $$0 }' \
+		"deploy/$(install_autostart_entry)" > "$$tmp_desktop" && chmod 0644 "$$tmp_desktop"; } \
+		|| { echo "install: aborted: cannot write $$tmp_desktop; nothing replaced" >&2; exit 1; }; \
+	if [ "$$create_config" = true ]; then \
+		tmp_config="$$(mktemp -- "$$configdir/.$(install_supervisor_template).install.XXXXXXXXXX")" \
+			|| { tmp_config=""; echo "install: aborted: cannot create temp file in $$configdir; nothing replaced" >&2; exit 1; }; \
+		{ cat -- "deploy/$(install_supervisor_template)" > "$$tmp_config" && chmod 0644 "$$tmp_config"; } \
+			|| { echo "install: aborted: cannot write $$tmp_config; nothing replaced" >&2; exit 1; }; \
+	fi; \
 	mv -f -T -- "$$tmp" "$$target" \
 		|| { echo "install: aborted: rename onto $$target failed; nothing replaced" >&2; exit 1; }; \
 	tmp=""; \
+	replaced="$$target"; \
+	mv -f -T -- "$$tmp_loop" "$$loop_target" \
+		|| { echo "install: aborted: rename onto $$loop_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_loop=""; \
+	replaced="$$replaced $$loop_target"; \
+	mv -f -T -- "$$tmp_start" "$$start_target" \
+		|| { echo "install: aborted: rename onto $$start_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_start=""; \
+	replaced="$$replaced $$start_target"; \
+	mv -f -T -- "$$tmp_desktop" "$$desktop_target" \
+		|| { echo "install: aborted: rename onto $$desktop_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_desktop=""; \
+	config_line="install: kept the existing $$config (never overwritten)"; \
+	if [ -n "$$tmp_config" ]; then \
+		mv -n -T -- "$$tmp_config" "$$config" \
+			|| { echo "install: aborted: cannot create $$config; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
+		if [ -e "$$tmp_config" ]; then \
+			rm -f -- "$$tmp_config"; \
+		else \
+			config_line="install: created $$config from deploy/$(install_supervisor_template)"; \
+		fi; \
+		tmp_config=""; \
+	fi; \
 	echo "install: installed $$target"; \
 	echo "  vcs.revision=$$rev"; \
 	echo "  vcs.modified=$$mod"; \
-	echo "install: read back with: go version -m $$target"
+	echo "install: installed $$loop_target"; \
+	echo "install: installed $$start_target"; \
+	echo "install: installed $$desktop_target"; \
+	echo "$$config_line"; \
+	echo "install: read back with: go version -m $$target"; \
+	echo "install: restarted nothing; to run the new version: $$target supervise stop && $$start_target"

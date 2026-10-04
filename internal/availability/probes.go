@@ -126,6 +126,12 @@ type Probes struct {
 	// ProbeUpgrade reports "no upgrade in progress" with no error.
 	Upgrade *UpgradeStateReader
 
+	// Supervisor reads the supervisor block (SR-16.4) for the status
+	// surfaces. When nil, Status carries no supervisor block. It is not
+	// an availability signal: it never affects the query or ingest
+	// path, and the refusal gates never read it.
+	Supervisor *SupervisorStateReader
+
 	// Timeout is the per-probe deadline. Zero uses
 	// DefaultProbeTimeout.
 	Timeout time.Duration
@@ -145,7 +151,7 @@ func (p Probes) timeout() time.Duration {
 }
 
 // recoverProbe is deferred first in each supervised probe goroutine
-// (runBool, ProbeUpgrade) — the goroutines where every dependency call
+// (runBool, ProbeUpgrade, ProbeSupervisor) — the goroutines where every dependency call
 // runs. Status runs on every query, annotate and status request, and on
 // every ingest Emit through the ingest availability gate
 // (IngestRefusalReason). A panic in these goroutines would otherwise

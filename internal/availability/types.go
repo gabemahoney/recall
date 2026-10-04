@@ -21,6 +21,10 @@
 //     Absent record → not in progress, no error.
 //   - probes.go        — the five timeout-bounded probes (D1: no cache,
 //     per-call fan-out, default 500ms).
+//   - supervisor_reader.go — read-only accessor over the supervisor's
+//     durable state (internal/supervise) and the pure
+//     mapping to the status supervisor block. No
+//     state file → no block.
 //   - aggregator.go    — pure function mapping probe results to Status
 //     per the SR-8 matrix, honouring D5 precedence
 //     (upgrade > DB > embedder), plus the
@@ -90,10 +94,103 @@ type UpgradeProgress struct {
 // and, when an upgrade is in flight, the progress the operator wants to
 // see. Upgrade is a pointer so surfaces can omit the field when no
 // upgrade is running (JSON `omitempty`).
+//
+// Supervisor is the supervisor block (SR-16.4): a pointer for the same
+// reason, so a state directory no supervisor has written to leaves the
+// JSON encoding byte-identical to the pre-supervisor shape (SR-14.1).
 type Status struct {
-	Query   PathStatus       `json:"query"`
-	Ingest  PathStatus       `json:"ingest"`
-	Upgrade *UpgradeProgress `json:"upgrade,omitempty"`
+	Query      PathStatus        `json:"query"`
+	Ingest     PathStatus        `json:"ingest"`
+	Upgrade    *UpgradeProgress  `json:"upgrade,omitempty"`
+	Supervisor *SupervisorStatus `json:"supervisor,omitempty"`
+}
+
+// SupervisorVerdict is the supervisor heartbeat verdict on the wire.
+type SupervisorVerdict string
+
+// Supervisor heartbeat verdicts. These are the exact strings both status
+// surfaces emit.
+const (
+	// SupervisorRunning: the heartbeat records no clean stop and its last
+	// beat is no older than the staleness recorded with it
+	// (supervise.Heartbeat.Running).
+	SupervisorRunning SupervisorVerdict = "running"
+
+	// SupervisorNotRunning: the heartbeat records a clean stop, or its
+	// last beat is older than its recorded staleness.
+	SupervisorNotRunning SupervisorVerdict = "not_running"
+
+	// SupervisorUnreadable: a supervisor state file exists but could not
+	// be used — it is corrupt, unreadable, of another schema version, or
+	// the read timed out or panicked. Liveness is unknown, so the block
+	// carries no heartbeat time and no children.
+	SupervisorUnreadable SupervisorVerdict = "unreadable"
+)
+
+// String returns the wire spelling of v.
+func (v SupervisorVerdict) String() string { return string(v) }
+
+// SupervisorStatus is the supervisor block. It is a pure function of the
+// durable supervisor state (internal/supervise) plus the heartbeat
+// verdict: it carries times exactly as recorded and no per-call ages or
+// counters, so two surfaces reading the same state at different instants
+// produce identical blocks unless the verdict itself flipped between
+// them.
+type SupervisorStatus struct {
+	// Heartbeat is the liveness verdict.
+	Heartbeat SupervisorVerdict `json:"heartbeat"`
+
+	// LastHeartbeatAt is the last beat time as recorded. Absent when
+	// the verdict is unreadable or no beat was recorded.
+	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
+
+	// StoppedAt is when the supervisor recorded a clean stop. Absent
+	// while it has not.
+	StoppedAt *time.Time `json:"stopped_at,omitempty"`
+
+	// Children holds one entry per supervised child, sorted by Name.
+	// Absent when the verdict is unreadable or no child is recorded.
+	Children []SupervisorChild `json:"children,omitempty"`
+}
+
+// SupervisorChild is one child's recorded supervision state.
+type SupervisorChild struct {
+	// Name is the child's name (e.g. "serve").
+	Name string `json:"name"`
+
+	// State is one supervise.ChildStatus value: running, waiting,
+	// backoff, port_conflict, not_started or stopped.
+	State string `json:"state"`
+
+	// Reason says why, when the state carries one (not_started).
+	Reason string `json:"reason,omitempty"`
+
+	// RestartsLastHour is the supervisor's recorded count of relaunches
+	// inside the trailing hour, passed through verbatim.
+	RestartsLastHour int `json:"restarts_last_hour"`
+
+	// LastExit is how the child's last process ended, when one has.
+	LastExit *SupervisorChildExit `json:"last_exit,omitempty"`
+
+	// Backoff is the pending relaunch while the child is in backoff.
+	Backoff *SupervisorChildBackoff `json:"backoff,omitempty"`
+}
+
+// SupervisorChildExit is a child's recorded last exit. At most one of
+// Code and Signal is set; neither is when the exit status is unknown
+// (an adopted child).
+type SupervisorChildExit struct {
+	At          time.Time `json:"at"`
+	Code        *int      `json:"code,omitempty"`
+	Signal      string    `json:"signal,omitempty"`
+	Description string    `json:"description"`
+}
+
+// SupervisorChildBackoff is a child's recorded pending relaunch. Delay
+// is a Go duration string ("4s"), as recorded.
+type SupervisorChildBackoff struct {
+	Delay       string    `json:"delay"`
+	NextAttempt time.Time `json:"next_attempt"`
 }
 
 // Exported reason-string constants (D4). Bindings and tests reference

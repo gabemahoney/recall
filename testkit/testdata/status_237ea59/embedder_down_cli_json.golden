@@ -1,0 +1,10 @@
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  }
+}

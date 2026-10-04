@@ -21,6 +21,14 @@ package acceptance
 //       with reason ReasonEmbedderDown on every surface, and the
 //       reason string must be BYTE-IDENTICAL across CLI / MCP.
 //
+// Byte identity (SR-14.1, SR-17): with no supervisor state, each
+// scenario's CLI --json, CLI table and MCP text output are byte-identical
+// to commit 237ea59's (testkit.StatusGolden). A third scenario writes a
+// fresh supervisor heartbeat into the healthy setup's state directory:
+// the supervisor block is then present and equal on both surfaces, and
+// cutting it out leaves the healthy goldens byte for byte. The stale
+// heartbeat and serve-down cases live in status_supervisor_test.go.
+//
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is Task 3's cross-surface runner responsibility —
 // this file only proves the epic's parity criterion with two
@@ -34,6 +42,7 @@ package acceptance
 // exhaustive fault sweep would use.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -45,6 +54,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -158,6 +168,7 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	if baseline.Query.Reason != "" {
 		t.Fatalf("operational query path must carry empty Reason; got %q", baseline.Query.Reason)
 	}
+	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputs(ctx, t, h), false)
 }
 
 // TestStatus_CrossSurfaceEquivalence_EmbedderDown pins the epic
@@ -206,6 +217,108 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 		if s.Query.Reason != availability.ReasonEmbedderDown {
 			t.Fatalf("surface %q: query reason = %q; want %q (identity across surfaces)",
 				surface, s.Query.Reason, availability.ReasonEmbedderDown)
+		}
+	}
+	assertStatusGoldens(t, testkit.StatusScenarioEmbedderDown, captureStatusOutputs(ctx, t, h), false)
+}
+
+// TestStatus_CrossSurfaceEquivalence_SupervisorBlock is the healthy
+// scenario plus a fresh supervisor heartbeat with recorded children in
+// the state directory. Both surfaces carry the block, equal field by
+// field, with the running verdict and the children as recorded; with
+// the block cut out, every output is still the healthy golden byte for
+// byte.
+func TestStatus_CrossSurfaceEquivalence_SupervisorBlock(t *testing.T) {
+	llmSrv := startFakeLlamaServer(t)
+	h := startStatusHarness(t, []string{
+		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
+	})
+	written := testkit.WriteSupervisorState(t, h.StateDir, testkit.FreshSupervisorState(
+		testkit.SupervisorChildFixture{Name: supervise.ChildServe, State: supervise.ChildRunning, RestartsLastHour: 1},
+	))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	statuses, err := testkit.Status(ctx, h)
+	if err != nil {
+		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Fatalf("cross-surface divergence with supervisor state: %v", err)
+	}
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		sup := statuses[surface].Supervisor
+		if sup == nil {
+			t.Fatalf("surface %q: no supervisor block with supervisor state present", surface)
+		}
+		if sup.Heartbeat.String() != testkit.SupervisorHeartbeatRunning {
+			t.Fatalf("surface %q: verdict %q, want %q", surface, sup.Heartbeat, testkit.SupervisorHeartbeatRunning)
+		}
+		if sup.LastHeartbeatAt == nil || !sup.LastHeartbeatAt.Equal(written.Heartbeat.BeatAt) {
+			t.Fatalf("surface %q: last heartbeat %v, want %v", surface, sup.LastHeartbeatAt, written.Heartbeat.BeatAt)
+		}
+		serve := written.Children[supervise.ChildServe]
+		if len(sup.Children) != 1 || sup.Children[0].Name != supervise.ChildServe ||
+			sup.Children[0].State != string(serve.State) || sup.Children[0].RestartsLastHour != serve.RestartsLastHour {
+			t.Fatalf("surface %q: children %+v, want one %q child as recorded (%+v)", surface, sup.Children, supervise.ChildServe, serve)
+		}
+	}
+	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputs(ctx, t, h), true)
+}
+
+// statusOutputs holds one scenario's raw status output per golden
+// surface.
+type statusOutputs map[string][]byte
+
+// captureStatusOutputs reads the raw CLI --json, CLI table and MCP text
+// status output from the harness.
+func captureStatusOutputs(ctx context.Context, t *testing.T, h *testkit.ServeHarness) statusOutputs {
+	t.Helper()
+	cliJSON, err := testkit.RunCLIStatusOutput(ctx, h, true)
+	if err != nil {
+		t.Fatalf("recall status --json: %v", err)
+	}
+	cliTable, err := testkit.RunCLIStatusOutput(ctx, h, false)
+	if err != nil {
+		t.Fatalf("recall status: %v", err)
+	}
+	mcpText, err := testkit.RunMCPStatusText(ctx, h)
+	if err != nil {
+		t.Fatalf("recall_status: %v", err)
+	}
+	return statusOutputs{
+		testkit.StatusGoldenCLIJSON:  cliJSON,
+		testkit.StatusGoldenCLITable: cliTable,
+		testkit.StatusGoldenMCPText:  []byte(mcpText),
+	}
+}
+
+// assertStatusGoldens compares each output with scenario's 237ea59
+// golden byte for byte. With withBlock, each output must carry the
+// supervisor block, which is cut out first; without it, the raw output
+// is compared as is.
+func assertStatusGoldens(t *testing.T, scenario string, outs statusOutputs, withBlock bool) {
+	t.Helper()
+	for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable, testkit.StatusGoldenMCPText} {
+		got := outs[surface]
+		if withBlock {
+			var err error
+			if surface == testkit.StatusGoldenCLITable {
+				got, err = testkit.StripSupervisorTable(got)
+			} else {
+				got, err = testkit.StripSupervisorJSON(got)
+			}
+			if err != nil {
+				t.Fatalf("%s/%s: %v\n--- output ---\n%s", scenario, surface, err, outs[surface])
+			}
+		}
+		want, err := testkit.StatusGolden(scenario, surface)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s/%s differs from the 237ea59 golden\n--- got ---\n%q\n--- golden ---\n%q", scenario, surface, got, want)
 		}
 	}
 }

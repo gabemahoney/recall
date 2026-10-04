@@ -1,36 +1,68 @@
 package acceptance
 
 // Tests: `make install` success paths, atomic replacement and build-failure
-// cleanup (SR-16.1, Epic 2 Acceptance Criterion 1).
+// cleanup (SR-16.1, Epic 2 Acceptance Criterion 1), and the supervisor
+// assets install adds (SR-16.1, SR-16.2, Epic 3 Acceptance Criterion 2).
 //
 // Every test runs the repo's real Makefile against a throwaway checkout
-// from testkit.NewInstallFixture, with a test-owned HOME, TMPDIR and
-// install, autostart and state directories; nothing here can reach the
-// real ~/.local/bin, autostart or state directory. Covered:
+// from testkit.NewInstallFixture, with a test-owned HOME, TMPDIR, config
+// home (XDG_CONFIG_HOME) and install, autostart and state directories;
+// nothing here can reach the real ~/.local/bin, ~/.config/autostart,
+// ~/.config/recall or state directory. Covered:
 //
 //   - Proceeding checkout states (clean, HEAD on another branch or
 //     detached at main's commit, untracked-only, gitignored-only): the
 //     stamp's revision is main's commit, vcs.modified is true only for
 //     untracked files, and the dirty warning appears exactly then.
-//   - The default install location under HOME.
+//   - The default install location under HOME (binary, scripts, autostart
+//     entry and supervisor.yaml).
 //   - Atomic replacement and reinstall over a running binary.
-//   - A build failure after the gate leaves the prior binary and no temp
-//     file.
+//   - A build failure after the gate leaves the prior binary, writes no
+//     supervisor asset and leaves no temp file.
 //   - Restarts nothing, no build scratch: after every install the
-//     checkout, TMPDIR, HOME and the autostart and state directories are
-//     snapshot-equal to before (testkit.InstallUntouched).
+//     checkout, TMPDIR, HOME, the state directory, and every file in the
+//     autostart directory and config home other than the ones install
+//     owns are snapshot-equal to before (testkit.InstallUntouched).
+//   - Supervisor assets: the respawn loop and start command beside the
+//     binary and the autostart entry, each the checkout's bytes, with no
+//     temp file left; the autostart entry well formed, its Exec running
+//     the installed start command (run here through testkit's
+//     RespawnLoopKit: it starts the installed loop); supervisor.yaml
+//     created byte-equal to the template when absent and kept, untouched,
+//     when present (an operator-edited file from the config builder, or
+//     a dangling symlink); the loop script replaced by rename while a
+//     loop runs the installed script, which keeps its PID, lock and old
+//     script and still relaunches its supervisor, with nothing started,
+//     stopped or restarted by the install.
+//   - Install paths taken literally: an autostart directory named with
+//     make and shell syntax is installed into as-is, and `make help`
+//     prints the install directory overrides as given; neither runs a
+//     payload in a name (a sentinel file never appears).
 //
 // Refusals (off-main HEAD, tracked changes, a relative or in-checkout
-// install directory) are covered in install_refusal_test.go, not here.
+// install, autostart or config location, an unquotable install directory,
+// a missing deploy asset), including that a refusal leaves previously
+// installed supervisor assets untouched, are covered in
+// install_refusal_test.go, not here. The loop's own behaviour is covered
+// in internal/supervise/respawnloop_test.go.
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/gabemahoney/recall/deploy"
+	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -65,9 +97,7 @@ func TestInstallProceedingStates(t *testing.T) {
 			if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
 				t.Errorf("install changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
 			}
-			if bin := testkit.SnapshotDir(t, fx.BinDir); len(bin.Entries) != 1 {
-				t.Errorf("install dir holds %v, want only %s", bin.Entries, testkit.InstallBinaryName)
-			}
+			assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
 
 			info := fx.ReadBuildInfo(t, fx.InstallPath())
 			if want := fx.MainCommit(t); info.Revision != want {
@@ -83,28 +113,47 @@ func TestInstallProceedingStates(t *testing.T) {
 	}
 }
 
-// TestInstallDefaultLocation: with no directory overrides the binary lands
-// in HOME/.local/bin, and nothing else under HOME (the default autostart
-// and state directories included) is created.
+// TestInstallDefaultLocation: with no directory overrides and no
+// XDG_CONFIG_HOME the binary and both scripts land in HOME/.local/bin, the
+// autostart entry in HOME/.config/autostart and supervisor.yaml in
+// HOME/.config/recall, and nothing else under HOME (the default state
+// directory included) is created.
 func TestInstallDefaultLocation(t *testing.T) {
 	fx := testkit.NewInstallFixture(t)
 	before := fx.SnapshotUntouched(t)
+	overrides := []string{fx.AutostartDir, fx.ConfigHome}
+	var overridesBefore []testkit.DirSnapshot
+	for _, d := range overrides {
+		overridesBefore = append(overridesBefore, testkit.SnapshotDir(t, d))
+	}
 
 	res := fx.RunInstallDefaultDirs(t)
 	if res.ExitCode != 0 {
 		t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
 	}
 	want := []string{
+		"HOME: added: .config/autostart",
+		"HOME: added: .config/autostart/" + deploy.AutostartEntryFile,
+		"HOME: added: .config/recall",
+		"HOME: added: .config/recall/" + deploy.SupervisorConfigTemplateFile,
 		"HOME: added: .local",
 		"HOME: added: .local/bin",
 		"HOME: added: .local/bin/" + testkit.InstallBinaryName,
+		"HOME: added: .local/bin/" + deploy.RespawnLoopFile,
+		"HOME: added: .local/bin/" + deploy.StartCommandFile,
 	}
 	if got := before.Diff(fx.SnapshotUntouched(t)); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("changes = %q, want only the default install path %q", got, want)
+		t.Errorf("changes = %q, want only the default install paths %q", got, want)
 	}
 	if snap := testkit.SnapshotDir(t, fx.BinDir); snap.Exists {
 		t.Errorf("override install dir %s was created by a default-dirs install", fx.BinDir)
 	}
+	for i, d := range overrides {
+		if diffs := overridesBefore[i].Diff(testkit.SnapshotDir(t, d)); len(diffs) > 0 {
+			t.Errorf("default-dirs install changed the override dir %s:\n  %s", d, strings.Join(diffs, "\n  "))
+		}
+	}
+	assertSupervisorAssets(t, fx, fx.DefaultBinDir(), fx.DefaultAutostartDir(), fx.DefaultConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
 	info := fx.ReadBuildInfo(t, filepath.Join(fx.DefaultBinDir(), testkit.InstallBinaryName))
 	if wantRev := fx.MainCommit(t); info.Revision != wantRev {
 		t.Errorf("vcs.revision = %s, want main %s", info.Revision, wantRev)
@@ -152,10 +201,8 @@ func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
 		if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
 			t.Errorf("%s: install changed directories it must not touch:\n  %s", run, strings.Join(diffs, "\n  "))
 		}
+		assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
 		bin := testkit.SnapshotDir(t, fx.BinDir)
-		if len(bin.Entries) != 1 {
-			t.Errorf("%s: install dir holds %v, want only %s", run, bin.Entries, testkit.InstallBinaryName)
-		}
 		newInode := bin.Entries[testkit.InstallBinaryName].Inode
 		if newInode == inode {
 			t.Errorf("%s: install path kept inode %d; want a new file renamed into place", run, inode)
@@ -182,13 +229,17 @@ func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
 
 // TestInstallBuildFailureKeepsPriorBinary: when main's commit passes the
 // gate but fails to compile, install exits non-zero, the prior binary is
-// unchanged (same content and inode) and no temp file is left in the
-// install directory.
+// unchanged (same content and inode), no supervisor asset is written and
+// no temp file is left: the autostart directory is unchanged in full,
+// and the config home differs only by the empty recall/ directory install
+// creates (step 2, before the build) for an absent supervisor.yaml.
 func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
 	fx := testkit.NewInstallFixture(t, testkit.InstallMainFailsToBuild)
 	fx.PlaceOldBinary(t, fx.BinDir)
 	binBefore := testkit.SnapshotDir(t, fx.BinDir)
 	before := fx.SnapshotUntouched(t)
+	autostartBefore := testkit.SnapshotDir(t, fx.AutostartDir)
+	configBefore := testkit.SnapshotDir(t, fx.ConfigHome)
 
 	res := fx.RunInstall(t)
 	if res.ExitCode == 0 {
@@ -202,5 +253,551 @@ func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
 	}
 	if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
 		t.Errorf("install changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	if diffs := autostartBefore.Diff(testkit.SnapshotDir(t, fx.AutostartDir)); len(diffs) > 0 {
+		t.Errorf("autostart dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	wantConfig := []string{"added: " + filepath.Base(filepath.Dir(fx.ConfigPath()))}
+	if diffs := configBefore.Diff(testkit.SnapshotDir(t, fx.ConfigHome)); strings.Join(diffs, "\n") != strings.Join(wantConfig, "\n") {
+		t.Errorf("config home changes after a failed build = %q, want only the empty config dir %q", diffs, wantConfig)
+	}
+}
+
+// installLoopTiming is the scaled respawn-loop timing the running-loop
+// case uses (production: 2 s initial delay, 2 min cap, 1 s poll).
+var installLoopTiming = testkit.RespawnLoopTiming{
+	InitialDelay: 200 * time.Millisecond,
+	MaxDelay:     800 * time.Millisecond,
+	ResetAfter:   time.Minute,
+	Poll:         50 * time.Millisecond,
+}
+
+// Wall-clock bounds for the cases that run a respawn loop.
+const (
+	installLoopEventBound = 10 * time.Second
+	installServeBound     = 10 * time.Second
+	// installLoopRelaunchBound: the scaled cap plus scheduling slack.
+	installLoopRelaunchBound = 5 * time.Second
+)
+
+// installTempMarker is in the name of every temp file install writes
+// (`.<name>.install.XXXXXXXXXX`).
+const installTempMarker = ".install."
+
+// assertSupervisorAssets checks what a successful install leaves: binDir
+// holds exactly the binary, the loop script and the start command (both
+// the checkout's bytes, mode 0755); the autostart directory holds recall's
+// entry, the checkout's template with binDir substituted (mode 0644), and
+// no temp file; configPath holds wantConfig and its directory nothing
+// else.
+func assertSupervisorAssets(t *testing.T, fx *testkit.InstallFixture, binDir, autostartDir, configPath string, wantConfig []byte) {
+	t.Helper()
+	wantBin := []string{testkit.InstallBinaryName, deploy.RespawnLoopFile, deploy.StartCommandFile}
+	if got := installDirNames(t, binDir); strings.Join(got, " ") != strings.Join(sortedCopy(wantBin), " ") {
+		t.Errorf("install dir %s holds %v, want exactly %v", binDir, got, sortedCopy(wantBin))
+	}
+	for _, a := range []struct {
+		path string
+		want []byte
+		perm os.FileMode
+	}{
+		{testkit.InstalledLoopPath(binDir), fx.DeployAsset(t, deploy.RespawnLoopFile), 0o755},
+		{testkit.InstalledStartPath(binDir), fx.DeployAsset(t, deploy.StartCommandFile), 0o755},
+		{testkit.InstalledAutostartEntryPath(autostartDir), fx.ExpectedAutostartEntry(t, binDir), 0o644},
+	} {
+		installRequireFile(t, a.path, a.want, a.perm)
+	}
+	for _, name := range installDirNames(t, autostartDir) {
+		if strings.Contains(name, installTempMarker) {
+			t.Errorf("temp file %s left in the autostart dir", name)
+		}
+	}
+	got, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read supervisor config: %v", err)
+	}
+	if !bytes.Equal(got, wantConfig) {
+		t.Errorf("supervisor config %s differs from the expected bytes", configPath)
+	}
+	if names := installDirNames(t, filepath.Dir(configPath)); len(names) != 1 || names[0] != filepath.Base(configPath) {
+		t.Errorf("config dir %s holds %v, want only %s", filepath.Dir(configPath), names, filepath.Base(configPath))
+	}
+}
+
+// installRequireFile fails unless path is a regular file holding want
+// with permissions perm.
+func installRequireFile(t *testing.T, path string, want []byte, perm os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Errorf("installed file: %v", err)
+		return
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != perm {
+		t.Errorf("%s has mode %v, want a regular file with %v", path, info.Mode(), perm)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s holds %d bytes that differ from the expected %d", path, len(got), len(want))
+	}
+}
+
+// installDirNames lists dir's entry names, sorted.
+func installDirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("list %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+func sortedCopy(s []string) []string {
+	out := append([]string(nil), s...)
+	sort.Strings(out)
+	return out
+}
+
+// installInode returns path's inode.
+func installInode(t *testing.T, path string) uint64 {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.Sys().(*syscall.Stat_t).Ino
+}
+
+// installRequireLine fails unless out holds want as a whole line.
+func installRequireLine(t *testing.T, out, want string) {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if line == want {
+			return
+		}
+	}
+	t.Errorf("install output lacks the line %q:\n%s", want, out)
+}
+
+// desktopKeyRe is a desktop-entry key, optionally localised (Name[de]).
+var desktopKeyRe = regexp.MustCompile(`^[A-Za-z0-9-]+(\[[^\]]+\])?$`)
+
+// parseDesktopEntry checks entry is a well-formed desktop entry file
+// holding one [Desktop Entry] group (comments and blank lines aside,
+// every line a Key=Value, no key repeated, ending in a newline) and
+// returns its keys.
+func parseDesktopEntry(t *testing.T, entry []byte) map[string]string {
+	t.Helper()
+	text := string(entry)
+	if !strings.HasSuffix(text, "\n") {
+		t.Errorf("autostart entry does not end in a newline")
+	}
+	keys := map[string]string{}
+	group := false
+	for i, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		switch {
+		case line == "" || strings.HasPrefix(line, "#"):
+		case strings.HasPrefix(line, "["):
+			if group || line != "[Desktop Entry]" {
+				t.Errorf("autostart entry line %d: group header %q; want one [Desktop Entry] group", i+1, line)
+			}
+			group = true
+		default:
+			k, v, ok := strings.Cut(line, "=")
+			if !group || !ok || !desktopKeyRe.MatchString(k) {
+				t.Errorf("autostart entry line %d is not a Key=Value in [Desktop Entry]: %q", i+1, line)
+				continue
+			}
+			if _, dup := keys[k]; dup {
+				t.Errorf("autostart entry repeats key %s", k)
+			}
+			keys[k] = v
+		}
+	}
+	return keys
+}
+
+// TestInstallSupervisorAssets: a fresh install puts the respawn loop and
+// start command beside the binary, recall's well-formed autostart entry
+// into the autostart dir and supervisor.yaml, byte-equal to the template,
+// into the config home, and prints what it did and that it restarted
+// nothing; a reinstall replaces the scripts and the entry by rename with
+// the same bytes and keeps supervisor.yaml as it is.
+func TestInstallSupervisorAssets(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	template := fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile)
+	if !bytes.Equal(template, deploy.SupervisorConfigTemplate()) {
+		t.Fatalf("fixture's deploy/%s differs from the tracked template", deploy.SupervisorConfigTemplateFile)
+	}
+	loopPath := testkit.InstalledLoopPath(fx.BinDir)
+	startPath := testkit.InstalledStartPath(fx.BinDir)
+	entryPath := testkit.InstalledAutostartEntryPath(fx.AutostartDir)
+	if _, err := os.Lstat(fx.ConfigPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("supervisor config exists before the first install (err %v)", err)
+	}
+
+	before := fx.SnapshotUntouched(t)
+	res := fx.RunInstall(t)
+	if res.ExitCode != 0 {
+		t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+		t.Errorf("install changed files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), template)
+	if info, err := os.Lstat(fx.ConfigPath()); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("created supervisor config mode %v (err %v), want 0644", info.Mode(), err)
+	}
+	for _, want := range []string{
+		"install: installed " + loopPath,
+		"install: installed " + startPath,
+		"install: installed " + entryPath,
+		"install: created " + fx.ConfigPath() + " from deploy/" + deploy.SupervisorConfigTemplateFile,
+		"install: restarted nothing; to run the new version: " + fx.InstallPath() + " supervise stop && " + startPath,
+	} {
+		installRequireLine(t, res.Stdout, want)
+	}
+
+	entry, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("read autostart entry: %v", err)
+	}
+	keys := parseDesktopEntry(t, entry)
+	for k, want := range map[string]string{
+		"Type": "Application",
+		"Exec": `"` + startPath + `"`,
+	} {
+		if keys[k] != want {
+			t.Errorf("autostart entry %s=%q, want %q", k, keys[k], want)
+		}
+	}
+	if keys["Name"] == "" {
+		t.Errorf("autostart entry has no Name")
+	}
+	if bytes.Contains(entry, []byte(deploy.AutostartBinDirPlaceholder)) {
+		t.Errorf("autostart entry still holds the placeholder %s", deploy.AutostartBinDirPlaceholder)
+	}
+
+	// Reinstall: scripts and entry replaced by rename (new inodes, same
+	// bytes); the config kept as it is.
+	inodes := map[string]uint64{}
+	for _, p := range []string{loopPath, startPath, entryPath, fx.ConfigPath()} {
+		inodes[p] = installInode(t, p)
+	}
+	before = fx.SnapshotUntouched(t)
+	res = fx.RunInstall(t)
+	if res.ExitCode != 0 {
+		t.Fatalf("reinstall exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+		t.Errorf("reinstall changed files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), template)
+	for _, p := range []string{loopPath, startPath, entryPath} {
+		if installInode(t, p) == inodes[p] {
+			t.Errorf("reinstall kept %s's inode; want a new file renamed into place", p)
+		}
+	}
+	if installInode(t, fx.ConfigPath()) != inodes[fx.ConfigPath()] {
+		t.Errorf("reinstall replaced the existing supervisor config")
+	}
+	installRequireLine(t, res.Stdout, "install: kept the existing "+fx.ConfigPath()+" (never overwritten)")
+}
+
+// TestInstallAutostartEntryRunsStartCommand: the installed autostart
+// entry's Exec is the installed start command, and running it starts the
+// installed respawn loop, which runs the installed binary as `recall
+// supervise run` (here the fixture's stand-in, which exits at once, so
+// the loop backs off). The loop runs against test-owned HOME and XDG
+// directories and is stopped through its stop marker.
+func TestInstallAutostartEntryRunsStartCommand(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	res := fx.RunInstall(t)
+	if res.ExitCode != 0 {
+		t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	entry, err := os.ReadFile(testkit.InstalledAutostartEntryPath(fx.AutostartDir))
+	if err != nil {
+		t.Fatalf("read autostart entry: %v", err)
+	}
+	execLine := parseDesktopEntry(t, entry)["Exec"]
+	command, err := strconv.Unquote(execLine)
+	if err != nil || strings.ContainsAny(command, " \t") {
+		t.Fatalf("autostart Exec %q is not one quoted command path (err %v)", execLine, err)
+	}
+	if command != testkit.InstalledStartPath(fx.BinDir) {
+		t.Fatalf("autostart Exec runs %s, want the installed start command %s", command, testkit.InstalledStartPath(fx.BinDir))
+	}
+
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	started := k.RunStartCommandAt(command)
+	if started.ExitCode != 0 || started.Loop == nil {
+		t.Fatalf("autostart Exec exited %d, loop %v\nstdout: %s\nstderr: %s", started.ExitCode, started.Loop, started.Stdout, started.Stderr)
+	}
+	if started.Loop.Script != testkit.InstalledLoopPath(fx.BinDir) {
+		t.Errorf("started loop runs %s, want the installed loop %s", started.Loop.Script, testkit.InstalledLoopPath(fx.BinDir))
+	}
+	startLine := k.WaitStarted(started.Loop, installLoopEventBound)
+	if want := "runs " + fx.InstallPath() + " supervise run;"; !strings.Contains(startLine, want) {
+		t.Errorf("loop start line %q does not run the installed binary (%q)", startLine, want)
+	}
+	k.WaitSupervisorLaunch(0, installLoopEventBound)
+	k.WaitLog("exited with status 0", installLoopEventBound)
+
+	if err := supervise.SetStopMarker(k.ControlDir, time.Now()); err != nil {
+		t.Fatalf("set stop marker: %v", err)
+	}
+	started.Loop.WaitGone(t, installLoopEventBound)
+	k.WaitLog("loop exiting", installLoopEventBound)
+}
+
+// TestInstallKeepsExistingSupervisorConfig: an existing supervisor.yaml
+// is never overwritten: an operator-edited file (from the config
+// builder) and a dangling symlink at the config path are byte-identical
+// (content, inode, mode, target) after an install and a reinstall, and
+// nothing is created at the symlink's target.
+func TestInstallKeepsExistingSupervisorConfig(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		// place puts the existing config in place and returns the
+		// config home to install with.
+		place func(t *testing.T, fx *testkit.InstallFixture) string
+	}{
+		{"operator-edited file", func(t *testing.T, fx *testkit.InstallFixture) string {
+			cfg := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantFull)
+			if bytes.Equal(installMustRead(t, cfg.Path), deploy.SupervisorConfigTemplate()) {
+				t.Fatalf("builder config equals the template; the case would prove nothing")
+			}
+			return cfg.ConfigHome
+		}},
+		{"dangling symlink", func(t *testing.T, fx *testkit.InstallFixture) string {
+			path := fx.ConfigPath()
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(t.TempDir(), "absent-supervisor.yaml"), path); err != nil {
+				t.Fatal(err)
+			}
+			return fx.ConfigHome
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t)
+			fx.UseConfigHome(t, tc.place(t, fx))
+			configDir := filepath.Dir(fx.ConfigPath())
+			want := testkit.SnapshotDir(t, configDir)
+			target, _ := os.Readlink(fx.ConfigPath())
+
+			for _, run := range []string{"install", "reinstall"} {
+				res := fx.RunInstall(t)
+				if res.ExitCode != 0 {
+					t.Fatalf("%s: make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", run, res.ExitCode, res.Stdout, res.Stderr)
+				}
+				if diffs := want.Diff(testkit.SnapshotDir(t, configDir)); len(diffs) > 0 {
+					t.Errorf("%s changed the existing supervisor config:\n  %s", run, strings.Join(diffs, "\n  "))
+				}
+				installRequireLine(t, res.Stdout, "install: kept the existing "+fx.ConfigPath()+" (never overwritten)")
+				if target != "" {
+					if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("%s created the dangling symlink's target %s (err %v)", run, target, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func installMustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
+}
+
+// TestInstallReplacesLoopScriptUnderRunningLoop: a respawn loop runs the
+// installed loop script (with the supervisor hook binary and the fake
+// serve, all test-owned). A reinstall with changed script content puts a
+// new inode with the new content in place, leaves no temp file, and
+// starts, stops and restarts nothing: the loop keeps its PID, its lock
+// and the old script it started with, the supervisor and serve keep
+// their PIDs, nothing new is launched and no stop marker appears. The
+// loop still relaunches its supervisor afterwards, which adopts the same
+// serve.
+func TestInstallReplacesLoopScriptUnderRunningLoop(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	if res := fx.RunInstall(t); res.ExitCode != 0 {
+		t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	loopPath := testkit.InstalledLoopPath(fx.BinDir)
+	oldContent := installMustRead(t, loopPath)
+	oldInode := installInode(t, loopPath)
+	keep := filepath.Join(t.TempDir(), "old-loop-link")
+	if err := os.Link(loopPath, keep); err != nil {
+		t.Fatalf("hard-link the installed loop script: %v", err)
+	}
+
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	loop := k.StartLoopScript(loopPath, installLoopTiming)
+	k.WaitStarted(loop, installLoopEventBound)
+	sup := k.WaitSupervisorLaunch(0, installLoopEventBound)
+	serve := h.WaitServeRunning(installServeBound)
+	if held, err := testkit.ProcessHoldsFile(loop.PID, keep); err != nil || !held {
+		t.Fatalf("loop pid %d does not hold the installed script open (held %t, err %v)", loop.PID, held, err)
+	}
+
+	newContent := append(append([]byte(nil), oldContent...), []byte("# install fixture: changed loop script\n")...)
+	fx.CommitDeployAsset(t, deploy.RespawnLoopFile, newContent)
+	lockInode := installInode(t, k.LockPath)
+	loopLines := strings.Count(k.Log(), "recall respawn loop: ")
+	launches := len(k.SupervisorLaunches())
+	records := len(h.FakeRecords())
+
+	res := fx.RunInstall(t)
+	if res.ExitCode != 0 {
+		t.Fatalf("reinstall exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// The script was replaced by rename.
+	installRequireFile(t, loopPath, newContent, 0o755)
+	if installInode(t, loopPath) == oldInode {
+		t.Errorf("installed loop script kept inode %d; want a new file renamed into place", oldInode)
+	}
+	if !bytes.Equal(installMustRead(t, keep), oldContent) {
+		t.Errorf("the old loop script's content changed in place")
+	}
+	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
+
+	// The loop is undisturbed: same PID, lock and old script.
+	if !loop.Alive() {
+		t.Fatalf("loop pid %d is gone after the install\noutput: %s", loop.PID, loop.Output())
+	}
+	if held, err := testkit.ProcessHoldsFile(loop.PID, k.LockPath); err != nil || !held || !k.LockHeld() {
+		t.Errorf("loop pid %d holds the lock %t (err %v), lock held %t; want both", loop.PID, held, err, k.LockHeld())
+	}
+	if installInode(t, k.LockPath) != lockInode {
+		t.Errorf("loop lock file replaced during the install")
+	}
+	if held, err := testkit.ProcessHoldsFile(loop.PID, keep); err != nil || !held {
+		t.Errorf("loop pid %d no longer holds its original script (held %t, err %v)", loop.PID, held, err)
+	}
+	if held, err := testkit.ProcessHoldsFile(loop.PID, loopPath); err != nil || held {
+		t.Errorf("loop pid %d holds the new script %t (err %v); it must keep the one it started with", loop.PID, held, err)
+	}
+
+	// Install started, stopped and restarted nothing.
+	if !k.SupervisorAlive(sup) || !testkit.ProcessMatches(serve.PID, serve.StartIdentity) {
+		t.Errorf("supervisor %d alive %t, serve %d alive %t after the install; want both untouched",
+			sup, k.SupervisorAlive(sup), serve.PID, testkit.ProcessMatches(serve.PID, serve.StartIdentity))
+	}
+	if n := strings.Count(k.Log(), "recall respawn loop: "); n != loopLines {
+		t.Errorf("loop logged %d lines during the install; want none\nloop log:\n%s", n-loopLines, k.Log())
+	}
+	if n := len(k.SupervisorLaunches()); n != launches {
+		t.Errorf("%d supervisor launches during the install; want none", n-launches)
+	}
+	if n := len(h.FakeRecords()); n != records {
+		t.Errorf("%d serve launches during the install; want none", n-records)
+	}
+	if sigs := h.FakeSignals(serve.PID); len(sigs) != 0 {
+		t.Errorf("serve received %v during the install", sigs)
+	}
+	if set, err := supervise.StopMarkerSet(k.ControlDir); err != nil || set {
+		t.Errorf("stop marker set = %t (err %v) after the install; install must never touch it", set, err)
+	}
+
+	// The loop still relaunches its supervisor, which adopts serve.
+	killedAt := time.Now()
+	k.KillSupervisor(sup)
+	relaunched := k.WaitSupervisorLaunch(launches, installLoopEventBound)
+	if elapsed := time.Since(killedAt); elapsed > installLoopRelaunchBound {
+		t.Errorf("supervisor relaunched %s after the kill; want within %s", elapsed, installLoopRelaunchBound)
+	}
+	h.WaitState("serve adopted by the relaunched supervisor", installServeBound, func(st supervise.State) bool {
+		cs := st.Children[supervise.ChildServe]
+		return st.Heartbeat.SupervisorPID == relaunched && cs.PID == serve.PID && cs.Adopted && cs.State == supervise.ChildRunning
+	})
+	if live := h.LiveFakes(); len(live) != 1 || live[0].PID != serve.PID {
+		t.Errorf("live serve fakes = %v; want exactly pid %d", live, serve.PID)
+	}
+}
+
+// TestInstallTakesAutostartDirLiterally: an autostart directory whose
+// name holds make and shell syntax (`...`, $(shell ...), $(...)) is a
+// literal path: install succeeds, writes recall's entry into exactly that
+// directory and prints it, and nothing in the name is run (the sentinel
+// file the payloads would create never appears).
+func TestInstallTakesAutostartDirLiterally(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	sentinel := filepath.Join(t.TempDir(), "PWNED")
+	fixtureAutostart := fx.AutostartDir
+	fixtureBefore := testkit.SnapshotDir(t, fixtureAutostart)
+	fx.AutostartDir = filepath.Dir(fixtureAutostart) + "/autostart`touch " + sentinel + "`$(shell touch " + sentinel + ")$(touch " + sentinel + ")"
+
+	res := fx.RunInstall(t)
+	if res.ExitCode != 0 {
+		t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("sentinel %s exists (err %v): make or the shell ran the autostart dir's payload", sentinel, err)
+	}
+	entryPath := testkit.InstalledAutostartEntryPath(fx.AutostartDir)
+	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), fx.DeployAsset(t, deploy.SupervisorConfigTemplateFile))
+	if names := installDirNames(t, fx.AutostartDir); len(names) != 1 || names[0] != deploy.AutostartEntryFile {
+		t.Errorf("autostart dir %q holds %v, want only %s", fx.AutostartDir, names, deploy.AutostartEntryFile)
+	}
+	installRequireLine(t, res.Stdout, "install: installed "+entryPath)
+	if diffs := fixtureBefore.Diff(testkit.SnapshotDir(t, fixtureAutostart)); len(diffs) > 0 {
+		t.Errorf("install changed the fixture's own autostart dir:\n  %s", strings.Join(diffs, "\n  "))
+	}
+}
+
+// TestMakeHelpPrintsInstallDirsLiterally: `make help` shows the install,
+// autostart and state directory overrides exactly as given, payloads
+// included, and runs none of them.
+func TestMakeHelpPrintsInstallDirsLiterally(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	sentinel := filepath.Join(t.TempDir(), "PWNED")
+	payload := "`touch " + sentinel + "`$(shell touch " + sentinel + ")$(touch " + sentinel + ")\"'%\\"
+	dirs := map[string]string{
+		"RECALL_INSTALL_BIN_DIR":       filepath.Dir(fx.BinDir) + "/bin" + payload,
+		"RECALL_INSTALL_AUTOSTART_DIR": filepath.Dir(fx.AutostartDir) + "/autostart" + payload,
+		"RECALL_INSTALL_STATE_DIR":     filepath.Dir(fx.StateDir) + "/state" + payload,
+	}
+	args := []string{"--no-print-directory", "-C", fx.Root, "help"}
+	for name, dir := range dirs {
+		args = append(args, name+"="+dir)
+	}
+	cmd := exec.Command("make", args...)
+	cmd.Dir = fx.Root
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + fx.Home, "TMPDIR=" + fx.TmpDir, "LC_ALL=C"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make help: %v\n%s", err, out)
+	}
+	for _, dir := range dirs {
+		installRequireLine(t, string(out), "                               (now: "+dir+")")
+	}
+	if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("sentinel %s exists (err %v): make help ran an install dir's payload", sentinel, err)
 	}
 }

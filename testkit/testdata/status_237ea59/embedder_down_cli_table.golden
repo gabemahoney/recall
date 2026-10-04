@@ -1,0 +1,3 @@
+PATH    STATE            REASON
+query   not_operational  embedding backend unavailable
+ingest  not_operational  embedding backend unavailable

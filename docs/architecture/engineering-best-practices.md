@@ -116,7 +116,8 @@ actionable.
   keep it).
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
-  availability probe goroutines (`internal/availability/probes.go`), which
+  availability probe goroutines (`internal/availability/probes.go`, plus
+  `ProbeSupervisor` in `internal/availability/supervisor_reader.go`), which
   also run in the one-shot CLI commands. A recovered panic is contained to
   its own request (a tool handler returns an `isError` result, never a Go
   error; a recorder panic is dropped; a probe reports its dependency down), is
@@ -132,10 +133,18 @@ actionable.
   host and the transport shutdown watcher. Do not add `recover` there: a panic
   in those paths is a process-level fault, and crashing is the intended
   posture. The one overlap is the ingest availability gate: every ingest
-  `Emit` calls `Status` (via `IngestRefusalReason`), so probe recovery covers
-  that call too. After a recovered probe panic, ingest proceeds, exactly as
+  `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
+  skips the supervisor read), so probe recovery covers that call too. After a recovered probe panic, ingest proceeds, exactly as
   after a probe read error or timeout — the gate refuses only on a successful
   read of an upgrade in progress. A panic in ingest's own code still crashes.
+- The supervisor (`recall supervise`, `internal/supervise`) also crashes by
+  design: its run loop, heartbeat, readiness and log-cap goroutines, and the
+  `stop` and `restart` commands recover nothing. Its children run in their own
+  process groups with output to their own log files, so a supervisor crash
+  leaves them running and the next `recall supervise run` adopts them (see
+  [the supervisor architecture](supervisor.md#12-failure-posture)). Expected
+  failures are not panics: a state or log write failure is logged and never
+  stops supervision.
 
 ---
 
@@ -208,7 +217,14 @@ recall reads only these inputs:
 - the environment variables documented in
   [docs/operator/setup.md](../operator/setup.md);
 - files an operator names in those variables (the `slackdump` binary, the
-  channel disallow list and the fake-tier concept table).
+  channel disallow list and the fake-tier concept table);
+- the supervisor's config file, `supervisor.yaml`, in
+  `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
+- the supervisor control directory, `$XDG_STATE_HOME/recall/supervisor` (or
+  `~/.local/state/recall/supervisor`);
+- `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd` links, `/proc/net/tcp` and
+  `/proc/net/tcp6`), to check a child's start identity and which process
+  owns a port.
 
 It reads no other program's files, directories or environment variables.
 

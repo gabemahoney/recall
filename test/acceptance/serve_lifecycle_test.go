@@ -187,6 +187,10 @@ func serveEnv() []string {
 		// a test. The malformed-cap startup case appends its own value via
 		// extraEnv.
 		config.InvocationLogCapEnvVar: {},
+		// XDG_CONFIG_HOME is re-pinned below to testkit.HarnessConfigHome()
+		// so no child resolves the developer's real supervisor config
+		// (SR-18.3). Mirrors testkit.sanitisedServeEnv.
+		config.ConfigHomeEnvVar: {},
 	}
 	for _, kv := range os.Environ() {
 		for k := range strip {
@@ -197,6 +201,7 @@ func serveEnv() []string {
 		filtered = append(filtered, kv)
 	skip:
 	}
+	filtered = append(filtered, config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome())
 	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
 		filtered = append(filtered,
 			"RECALL_EMBEDDER=fake",

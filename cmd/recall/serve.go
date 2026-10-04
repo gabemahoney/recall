@@ -92,11 +92,10 @@ func (a coreEmbedderProber) ProbeModel(ctx context.Context) (string, int, error)
 }
 
 // DefaultMCPPort is the loopback TCP port the MCP Streamable HTTP
-// surface binds when --mcp-port is omitted. Chosen to clear the
-// well-known on-box ports TEI (8080) and llama-server (8081) already
-// occupy in the recall topology; a distinct four-digit port keeps
-// `ss -ltnp` output collision-free.
-const DefaultMCPPort = 7318
+// surface binds when --mcp-port is omitted. The value lives in
+// internal/config (config.DefaultMCPPort) so the supervisor config's
+// serve.mcp_port default reuses it without a second literal.
+const DefaultMCPPort = config.DefaultMCPPort
 
 // DefaultShutdownGrace bounds the graceful-shutdown phase after
 // the first signal. On expiry, the process exits non-zero even if
@@ -746,9 +745,11 @@ func buildStatusClosure(prov core.StatusProvider) func(ctx context.Context) avai
 const SlackBackfillBinaryEnvVar = "RECALL_SLACKDUMP_BIN"
 
 // SlackTokenEnvVar names the env var that carries the bot token
-// slackdump authenticates with. Injected into the child environment as
-// SLACK_TOKEN inside ExecRunner so the token never appears on the argv.
-const SlackTokenEnvVar = "RECALL_SLACK_TOKEN"
+// slackdump authenticates with (slack.BackfillTokenEnvVar, defined
+// beside the tail's token env vars). Injected into the child environment
+// as SLACK_TOKEN inside ExecRunner so the token never appears on the
+// argv.
+const SlackTokenEnvVar = slack.BackfillTokenEnvVar
 
 // SlackDisallowPathEnvVar names the env var that points at the
 // operator disallow-list file (see internal/ingest/slack/disallow.go).

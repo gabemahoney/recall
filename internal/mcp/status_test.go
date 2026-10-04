@@ -44,10 +44,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/supervise"
 )
 
 // mcpStatusCase names one state combination. The stub returns
@@ -298,5 +300,53 @@ func TestStatusMCP_ToolIdentityConstants(t *testing.T) {
 	}
 	if len(props) != 0 {
 		t.Fatalf("statusInputSchema.properties must be empty (nullary tool); got keys %v", props)
+	}
+}
+
+// TestStatusMCP_SupervisorBlockCarriedVerbatim pins that a status with
+// a supervisor block (SR-16.4) comes back verbatim in both
+// StructuredContent and the TextContent JSON, every child field
+// included. The cases in mcpStatusCases carry no block and pin the
+// unchanged no-block rendering. (This internal package cannot import
+// testkit, which imports it, so child states come from internal/supervise
+// and the block's key spellings are pinned in internal/availability's
+// serialization tests instead.)
+func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
+	beat := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+	code := 1
+	in := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Supervisor: &availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorNotRunning,
+			LastHeartbeatAt: &beat,
+			StoppedAt:       &beat,
+			Children: []availability.SupervisorChild{
+				{Name: "embedder", Reason: "device override not listed", State: string(supervise.ChildNotStarted)},
+				{
+					Name:             "serve",
+					State:            string(supervise.ChildBackoff),
+					RestartsLastHour: 3,
+					LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
+					Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+				},
+			},
+		},
+	}
+	res, err := handleStatus(context.Background(), emptyReq(), countingStatusStub(in, new(int)))
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("handleStatus: err=%v res=%+v", err, res)
+	}
+	structured, ok := res.StructuredContent.(availability.Status)
+	if !ok || !reflect.DeepEqual(structured, in) {
+		t.Fatalf("StructuredContent did not carry the block verbatim\nwant: %+v\n got: %+v", in, res.StructuredContent)
+	}
+	body := textOfResult(res)
+	var text availability.Status
+	if err := json.Unmarshal([]byte(body), &text); err != nil {
+		t.Fatalf("decode TextContent JSON: %v\n--- body ---\n%s", err, body)
+	}
+	if !reflect.DeepEqual(text, in) {
+		t.Fatalf("TextContent did not carry the block verbatim\nwant: %+v\n got: %+v\nraw: %s", in, text, body)
 	}
 }

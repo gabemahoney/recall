@@ -1,0 +1,125 @@
+package testkit
+
+// Supervisor fakes: the build of the fake child and the recall hook
+// binary (SR-18.4).
+//
+// Scope. This file owns every binary a supervisor test runs. No test file
+// outside testkit builds the fake child or the hook binary;
+// supervisor_harness.go runs them.
+//
+//   - The fake child is the main package testkit/supervisorfake/fakechild
+//     (protocol: package testkit/supervisorfake).
+//   - The hook binary is recall built with internal/supervise's two
+//     link-time test-build values: the child executable is the fake, and
+//     the stop grace is SupervisorHookStopGrace, so a test exercises the
+//     SIGTERM-to-SIGKILL escalation without waiting the production
+//     grace. Every other behaviour, including the restart policy, is the
+//     production one.
+//
+// Both are built once per test process into ONE stable build dir
+// (StableBuildDir + EnsureStableArtifact, the EnsureRecallBinary
+// pattern), under one lock: the hook binary embeds the fake's absolute
+// path, so the two are one artifact, and taking a single stable lock
+// leaves no lock-ordering hazard between them.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/supervise"
+)
+
+// SupervisorHookStopGrace is the stop grace linked into the hook binary
+// (replacing supervise.DefaultStopGrace).
+const SupervisorHookStopGrace = 2 * time.Second
+
+// Stable build dir and file names.
+const (
+	supervisorFakesDirName    = "supervisor-fakes"
+	supervisorFakeChildName   = "supervisor-fake-child"
+	supervisorRecallHookName  = "recall-supervisor-hook"
+	supervisorFakeChildPkg    = "./testkit/supervisorfake/fakechild"
+	supervisorRecallCmdPkg    = "./cmd/recall"
+	supervisorBuildTempPrefix = ".build-tmp-"
+)
+
+// SupervisorFakeBinaries are the built supervisor test binaries.
+type SupervisorFakeBinaries struct {
+	// FakeChild is the fake child executable.
+	FakeChild string
+
+	// RecallHook is recall built with the test-build hook pointing at
+	// FakeChild.
+	RecallHook string
+}
+
+var (
+	supervisorFakesOnce sync.Once
+	supervisorFakesBins SupervisorFakeBinaries
+	supervisorFakesErr  error
+)
+
+// EnsureSupervisorFakeBinaries builds the fake child and the hook binary
+// if this process has not yet, and returns their paths. Errors are
+// returned, not fatalled; NewSupervisorHarness fatals on them.
+//
+// Each binary is built to a temporary name in the stable dir and renamed
+// into place, under EnsureStableArtifact's exclusive lock; the process
+// then keeps a shared lock for its life, so no other process rebuilds
+// either binary while this one may exec them. `go build`'s up-to-date
+// check keeps a rebuild of unchanged source cheap.
+func EnsureSupervisorFakeBinaries() (SupervisorFakeBinaries, error) {
+	supervisorFakesOnce.Do(func() {
+		dir, err := StableBuildDir(supervisorFakesDirName)
+		if err != nil {
+			supervisorFakesErr = err
+			return
+		}
+		root, err := moduleRootFromRuntime()
+		if err != nil {
+			supervisorFakesErr = fmt.Errorf("locate module root: %w", err)
+			return
+		}
+		bins := SupervisorFakeBinaries{
+			FakeChild:  filepath.Join(dir, supervisorFakeChildName),
+			RecallHook: filepath.Join(dir, supervisorRecallHookName),
+		}
+		ldflags := fmt.Sprintf("-X '%s=%s' -X '%s=%s'",
+			supervise.ChildBinaryLinkSymbol, bins.FakeChild,
+			supervise.StopGraceLinkSymbol, SupervisorHookStopGrace)
+		supervisorFakesErr = EnsureStableArtifact(dir, func(dir string) error {
+			if err := goBuildInto(root, dir, bins.FakeChild, supervisorFakeChildPkg); err != nil {
+				return err
+			}
+			return goBuildInto(root, dir, bins.RecallHook, supervisorRecallCmdPkg, "-ldflags", ldflags)
+		})
+		if supervisorFakesErr == nil {
+			supervisorFakesBins = bins
+		}
+	})
+	return supervisorFakesBins, supervisorFakesErr
+}
+
+// goBuildInto builds pkg (relative to the module root) to a temporary
+// name in dir and renames it onto out, so a reader never sees a partial
+// binary.
+func goBuildInto(root, dir, out, pkg string, flags ...string) error {
+	tmp := filepath.Join(dir, supervisorBuildTempPrefix+filepath.Base(out))
+	args := append([]string{"build"}, flags...)
+	args = append(args, "-o", tmp, pkg)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = root
+	if combined, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("go build %s: %v\n%s", pkg, err, combined)
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename %s into place: %w", filepath.Base(out), err)
+	}
+	return nil
+}

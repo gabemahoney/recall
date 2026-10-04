@@ -1,0 +1,13 @@
+[Desktop Entry]
+# recall's own autostart entry (SR-16.2). At login it runs the documented
+# start command, which clears recall's explicit-stop marker and starts
+# recall's respawn loop in a new session with a minimal environment.
+# `make install` writes this file into its autostart directory, putting its
+# absolute install bin directory in place of the placeholder in Exec.
+Type=Application
+Name=recall supervisor
+Comment=Start recall's respawn loop, which keeps recall supervise run and recall serve running
+Exec="@RECALL_INSTALL_BIN_DIR@/recall-supervise-start"
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

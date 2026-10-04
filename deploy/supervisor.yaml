@@ -1,0 +1,18 @@
+# recall supervisor config. Read by `recall supervise run` at start; edits apply at the next start.
+# Launch parameters only, never a secret. Durations are Go duration strings (90s, 10m, 1h30m).
+# Unknown keys, empty values, relative paths, bad ports and bad durations are refused.
+
+serve:
+  # Absolute state directory for serve; default: $RECALL_STATE_DIR, else $XDG_DATA_HOME/recall, else ~/.local/share/recall.
+  # state_dir: <absolute path>
+  # Loopback TCP port for serve's MCP Streamable HTTP surface (1-65535).
+  mcp_port: 7318
+
+# Readiness time bound (positive duration). Accepted and validated now; takes effect when sidecar supervision is added.
+readiness_bound: 5m
+# How often the supervisor writes its heartbeat to the state directory.
+heartbeat_interval: 10s
+# Heartbeat age after which status reports the supervisor not running; must exceed heartbeat_interval; default: three intervals.
+# heartbeat_staleness: 30s
+# Absolute directory for the loop, supervisor and child logs; default: logs in the state directory.
+# log_dir: <absolute path>

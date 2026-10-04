@@ -22,13 +22,20 @@ package testkit
 //
 // SR-10.2 pins that key ordering differences must not cause failures.
 // availability.Status is a plain struct with primitive fields and a
-// pointer *UpgradeProgress; reflect.DeepEqual is the natural
-// field-identical comparator. When a mismatch is found, the diff
-// helper walks the two structs and names the first-diverging field
-// (query.state, query.reason, ingest.state, ingest.reason, upgrade
-// presence, upgrade.in_progress, upgrade.done, upgrade.total) — the
-// SR-10.2 acceptance rule "reports which surface diverged" answered
-// concretely.
+// pointers *UpgradeProgress and *SupervisorStatus; reflect.DeepEqual is
+// the natural field-identical comparator. When a mismatch is found, the
+// diff helper walks the two structs and names the first-diverging field
+// by path (query.state, query.reason, ingest.state, ingest.reason,
+// upgrade presence and fields, supervisor presence, and inside the
+// supervisor block down to one child's field, such as
+// supervisor.children[0].backoff.delay) — the SR-10.2 acceptance rule
+// "reports which surface diverged" answered concretely.
+//
+// # Raw output
+//
+// RunCLIStatusOutput and RunMCPStatusText return the surfaces' bytes
+// unmodified for byte-identity checks (status_goldens.go); RunCLIStatus
+// and RunMCPStatus decode those same bytes.
 
 import (
 	"bytes"
@@ -39,6 +46,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -65,29 +73,46 @@ const mcpStatusToolName = "recall_status"
 // the harness's state directory and decodes the output into an
 // availability.Status. Uses the same sanitisedServeEnv() + harness
 // env discipline as RunCLI so the CLI subprocess sees byte-identical
-// environment to the resident serve process.
+// environment to the resident serve process. A non-zero exit is an
+// error, so a nil error also proves the command exited 0.
 func RunCLIStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
 	var zero availability.Status
-	if h == nil {
-		return zero, errors.New("testkit.RunCLIStatus: nil harness")
+	out, err := RunCLIStatusOutput(ctx, h, true)
+	if err != nil {
+		return zero, err
 	}
-	cmd := exec.CommandContext(ctx, h.BinPath,
-		"--state-dir", h.StateDir,
-		"status",
-		"--json",
-	)
+	var s availability.Status
+	if err := json.Unmarshal(out, &s); err != nil {
+		return zero, fmt.Errorf("decode CLI status JSON: %w\n--- stdout ---\n%s", err, out)
+	}
+	return s, nil
+}
+
+// RunCLIStatusOutput runs `recall status` (with --json when asJSON) the
+// same way RunCLIStatus does and returns its stdout bytes unmodified,
+// for byte-identity checks against goldens and table assertions. A
+// non-zero exit is an error.
+//
+// The CLI is a one-shot process that reads the state directory itself;
+// it needs no resident serve, so this works on a harness whose serve has
+// been closed.
+func RunCLIStatusOutput(ctx context.Context, h *ServeHarness, asJSON bool) ([]byte, error) {
+	if h == nil {
+		return nil, errors.New("testkit.RunCLIStatusOutput: nil harness")
+	}
+	args := []string{"--state-dir", h.StateDir, "status"}
+	if asJSON {
+		args = append(args, "--json")
+	}
+	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = append(sanitisedServeEnv(), h.Env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return zero, fmt.Errorf("recall status: %w\n--- stderr ---\n%s", err, stderr.String())
+		return nil, fmt.Errorf("recall status: %w\n--- stderr ---\n%s", err, stderr.String())
 	}
-	var s availability.Status
-	if err := json.Unmarshal(stdout.Bytes(), &s); err != nil {
-		return zero, fmt.Errorf("decode CLI status JSON: %w\n--- stdout ---\n%s", err, stdout.String())
-	}
-	return s, nil
+	return stdout.Bytes(), nil
 }
 
 // RunMCPStatus calls the recall_status MCP tool over the harness's
@@ -98,12 +123,28 @@ func RunCLIStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 // share a session across surfaces.
 func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
 	var zero availability.Status
+	body, err := RunMCPStatusText(ctx, h)
+	if err != nil {
+		return zero, err
+	}
+	var s availability.Status
+	if err := json.Unmarshal([]byte(body), &s); err != nil {
+		return zero, fmt.Errorf("decode MCP status: %w\n--- body ---\n%s", err, body)
+	}
+	return s, nil
+}
+
+// RunMCPStatusText calls the recall_status MCP tool the same way
+// RunMCPStatus does and returns its TextContent unmodified, for
+// byte-identity checks against goldens. A tool error or an empty
+// TextContent is an error.
+func RunMCPStatusText(ctx context.Context, h *ServeHarness) (string, error) {
 	if h == nil {
-		return zero, errors.New("testkit.RunMCPStatus: nil harness")
+		return "", errors.New("testkit.RunMCPStatusText: nil harness")
 	}
 	session, err := DialMCPHTTP(ctx, h.MCPURL)
 	if err != nil {
-		return zero, err
+		return "", err
 	}
 	defer func() { _ = session.Close() }()
 
@@ -114,20 +155,16 @@ func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 		Arguments: map[string]any{},
 	})
 	if err != nil {
-		return zero, fmt.Errorf("%s CallTool: %w", mcpStatusToolName, err)
+		return "", fmt.Errorf("%s CallTool: %w", mcpStatusToolName, err)
 	}
 	if res.IsError {
-		return zero, fmt.Errorf("%s tool error: %s", mcpStatusToolName, mcpTextOf(res))
+		return "", fmt.Errorf("%s tool error: %s", mcpStatusToolName, mcpTextOf(res))
 	}
 	body := mcpTextOf(res)
 	if body == "" {
-		return zero, fmt.Errorf("%s: empty TextContent", mcpStatusToolName)
+		return "", fmt.Errorf("%s: empty TextContent", mcpStatusToolName)
 	}
-	var s availability.Status
-	if err := json.Unmarshal([]byte(body), &s); err != nil {
-		return zero, fmt.Errorf("decode MCP status: %w\n--- body ---\n%s", err, body)
-	}
-	return s, nil
+	return body, nil
 }
 
 // Status runs both surfaces against one ServeHarness, decodes each
@@ -172,8 +209,10 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade). The diff helper below refines a
-// DeepEqual=false verdict into a first-field name so the diagnostic
+// (Query, Ingest, Upgrade, Supervisor). The diff walker below refines
+// a DeepEqual=false verdict into the first diverging field's path —
+// inside the supervisor block too, down to one child's field (for
+// example "supervisor.children[0].last_exit.code") — so the diagnostic
 // tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
@@ -196,12 +235,12 @@ func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 		if reflect.DeepEqual(base, other) {
 			continue
 		}
-		field := firstStatusDiff(base, other)
+		d := firstStatusDiff(base, other)
 		lines = append(lines, fmt.Sprintf(
 			"surface %q diverges from %q at field %q: %s=%s vs %s=%s",
-			name, baseName, field,
-			baseName, formatStatusField(base, field),
-			name, formatStatusField(other, field)))
+			name, baseName, d.path,
+			baseName, d.a,
+			name, d.b))
 	}
 	if len(lines) == 0 {
 		return nil
@@ -210,77 +249,123 @@ func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 		baseName, strings.Join(lines, "\n  "))
 }
 
-// firstStatusDiff walks the availability.Status shape in a fixed order
-// and returns the first diverging field's dotted name. The order
-// mirrors the JSON serialization order (query, ingest, upgrade) so a
-// failure diagnostic reads top-down. Upgrade is a *UpgradeProgress so
-// presence is checked before the inner fields.
-func firstStatusDiff(a, b availability.Status) string {
-	if a.Query.State != b.Query.State {
-		return "query.state"
+// statusDiff is one divergence: the field path (JSON spellings joined
+// by ".", list entries as "[i]") and each side's rendered value.
+type statusDiff struct {
+	path string
+	a, b string
+}
+
+// firstStatusDiff walks the availability.Status shape in JSON
+// serialization order (query, ingest, upgrade, supervisor) and returns
+// the first diverging field. Optional sub-objects are checked for
+// presence before their fields; a presence difference reports
+// "nil" / "present".
+func firstStatusDiff(a, b availability.Status) statusDiff {
+	w := &statusDiffWalker{}
+	w.str(StatusFieldQuery+"."+StatusFieldState, string(a.Query.State), string(b.Query.State))
+	w.quoted(StatusFieldQuery+"."+StatusFieldReason, a.Query.Reason, b.Query.Reason)
+	w.str(StatusFieldIngest+"."+StatusFieldState, string(a.Ingest.State), string(b.Ingest.State))
+	w.quoted(StatusFieldIngest+"."+StatusFieldReason, a.Ingest.Reason, b.Ingest.Reason)
+	if w.presence(StatusFieldUpgrade, a.Upgrade != nil, b.Upgrade != nil) {
+		p := StatusFieldUpgrade + "."
+		w.str(p+StatusFieldInProgress, fmt.Sprint(a.Upgrade.InProgress), fmt.Sprint(b.Upgrade.InProgress))
+		w.str(p+StatusFieldDone, fmt.Sprint(a.Upgrade.Done), fmt.Sprint(b.Upgrade.Done))
+		w.str(p+StatusFieldTotal, fmt.Sprint(a.Upgrade.Total), fmt.Sprint(b.Upgrade.Total))
 	}
-	if a.Query.Reason != b.Query.Reason {
-		return "query.reason"
+	if w.presence(StatusFieldSupervisor, a.Supervisor != nil, b.Supervisor != nil) {
+		w.supervisor(StatusFieldSupervisor, a.Supervisor, b.Supervisor)
 	}
-	if a.Ingest.State != b.Ingest.State {
-		return "ingest.state"
-	}
-	if a.Ingest.Reason != b.Ingest.Reason {
-		return "ingest.reason"
-	}
-	if (a.Upgrade == nil) != (b.Upgrade == nil) {
-		return "upgrade"
-	}
-	if a.Upgrade != nil && b.Upgrade != nil {
-		if a.Upgrade.InProgress != b.Upgrade.InProgress {
-			return "upgrade.in_progress"
-		}
-		if a.Upgrade.Done != b.Upgrade.Done {
-			return "upgrade.done"
-		}
-		if a.Upgrade.Total != b.Upgrade.Total {
-			return "upgrade.total"
-		}
+	if w.found != nil {
+		return *w.found
 	}
 	// reflect.DeepEqual disagreed but every named field matched — the
 	// shape has grown a field this diff walker does not know about.
 	// Return a sentinel so the failure surfaces rather than silently
 	// passing.
-	return "unknown"
+	return statusDiff{path: "unknown", a: "<unknown>", b: "<unknown>"}
 }
 
-// formatStatusField renders a single named field for the divergence
-// diagnostic. Symmetric with firstStatusDiff.
-func formatStatusField(s availability.Status, field string) string {
-	switch field {
-	case "query.state":
-		return string(s.Query.State)
-	case "query.reason":
-		return fmt.Sprintf("%q", s.Query.Reason)
-	case "ingest.state":
-		return string(s.Ingest.State)
-	case "ingest.reason":
-		return fmt.Sprintf("%q", s.Ingest.Reason)
-	case "upgrade":
-		if s.Upgrade == nil {
-			return "nil"
-		}
-		return "present"
-	case "upgrade.in_progress":
-		if s.Upgrade == nil {
-			return "nil"
-		}
-		return fmt.Sprintf("%v", s.Upgrade.InProgress)
-	case "upgrade.done":
-		if s.Upgrade == nil {
-			return "nil"
-		}
-		return fmt.Sprintf("%d", s.Upgrade.Done)
-	case "upgrade.total":
-		if s.Upgrade == nil {
-			return "nil"
-		}
-		return fmt.Sprintf("%d", s.Upgrade.Total)
+// statusDiffWalker records the first divergence; every check after it
+// is a no-op.
+type statusDiffWalker struct {
+	found *statusDiff
+}
+
+func (w *statusDiffWalker) str(path, a, b string) {
+	if w.found == nil && a != b {
+		w.found = &statusDiff{path: path, a: a, b: b}
 	}
-	return "<unknown>"
+}
+
+func (w *statusDiffWalker) quoted(path, a, b string) {
+	if w.found == nil && a != b {
+		w.found = &statusDiff{path: path, a: fmt.Sprintf("%q", a), b: fmt.Sprintf("%q", b)}
+	}
+}
+
+// presence records a presence divergence at path and reports whether
+// both sides are present (so the caller descends).
+func (w *statusDiffWalker) presence(path string, a, b bool) bool {
+	if w.found != nil {
+		return false
+	}
+	if a != b {
+		w.found = &statusDiff{path: path, a: presenceString(a), b: presenceString(b)}
+		return false
+	}
+	return a
+}
+
+func (w *statusDiffWalker) timeAt(path string, a, b time.Time) {
+	w.str(path, a.Format(time.RFC3339Nano), b.Format(time.RFC3339Nano))
+}
+
+func (w *statusDiffWalker) timePtr(path string, a, b *time.Time) {
+	if w.presence(path, a != nil, b != nil) {
+		w.timeAt(path, *a, *b)
+	}
+}
+
+func (w *statusDiffWalker) supervisor(path string, a, b *availability.SupervisorStatus) {
+	p := path + "."
+	w.str(p+SupervisorFieldHeartbeat, a.Heartbeat.String(), b.Heartbeat.String())
+	w.timePtr(p+SupervisorFieldLastHeartbeatAt, a.LastHeartbeatAt, b.LastHeartbeatAt)
+	w.timePtr(p+SupervisorFieldStoppedAt, a.StoppedAt, b.StoppedAt)
+	w.str(p+SupervisorFieldChildren+".length", fmt.Sprint(len(a.Children)), fmt.Sprint(len(b.Children)))
+	if w.found != nil {
+		return
+	}
+	for i := range a.Children {
+		w.child(fmt.Sprintf("%s%s[%d]", p, SupervisorFieldChildren, i), a.Children[i], b.Children[i])
+	}
+}
+
+func (w *statusDiffWalker) child(path string, a, b availability.SupervisorChild) {
+	p := path + "."
+	w.quoted(p+SupervisorChildFieldName, a.Name, b.Name)
+	w.str(p+SupervisorChildFieldState, a.State, b.State)
+	w.quoted(p+SupervisorChildFieldReason, a.Reason, b.Reason)
+	w.str(p+SupervisorChildFieldRestartsLastHour, fmt.Sprint(a.RestartsLastHour), fmt.Sprint(b.RestartsLastHour))
+	if w.presence(p+SupervisorChildFieldLastExit, a.LastExit != nil, b.LastExit != nil) {
+		e := p + SupervisorChildFieldLastExit + "."
+		w.timeAt(e+SupervisorExitFieldAt, a.LastExit.At, b.LastExit.At)
+		if w.presence(e+SupervisorExitFieldCode, a.LastExit.Code != nil, b.LastExit.Code != nil) {
+			w.str(e+SupervisorExitFieldCode, fmt.Sprint(*a.LastExit.Code), fmt.Sprint(*b.LastExit.Code))
+		}
+		w.quoted(e+SupervisorExitFieldSignal, a.LastExit.Signal, b.LastExit.Signal)
+		w.quoted(e+SupervisorExitFieldDescription, a.LastExit.Description, b.LastExit.Description)
+	}
+	if w.presence(p+SupervisorChildFieldBackoff, a.Backoff != nil, b.Backoff != nil) {
+		bo := p + SupervisorChildFieldBackoff + "."
+		w.str(bo+SupervisorBackoffFieldDelay, a.Backoff.Delay, b.Backoff.Delay)
+		w.timeAt(bo+SupervisorBackoffFieldNextAttempt, a.Backoff.NextAttempt, b.Backoff.NextAttempt)
+	}
+}
+
+func presenceString(present bool) string {
+	if present {
+		return "present"
+	}
+	return "nil"
 }

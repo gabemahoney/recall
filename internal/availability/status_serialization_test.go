@@ -14,6 +14,8 @@ package availability_test
 //   - Upgrade sub-object presence-iff-in-progress semantics (omitempty
 //     pointer on the outer struct; all three fields on the inner
 //     sub-object emitted unconditionally).
+//   - Supervisor block (SR-16.4) presence only when set, its key sets
+//     per verdict and per child, and its wire values.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -25,8 +27,10 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -407,5 +411,209 @@ func TestStatusJSON_UpgradePresentIffInProgress(t *testing.T) {
 	_, m2 := decode(t, s2)
 	if _, present := m2[testkit.StatusFieldUpgrade]; present {
 		t.Fatalf("nil Upgrade must elide %q key", testkit.StatusFieldUpgrade)
+	}
+}
+
+// Supervisor block (SR-16.4). The block is the omitempty `supervisor`
+// pointer: absent with no supervisor state, and when present its keys
+// and values are the testkit constants. Which state produces which
+// block is the reader's concern (supervisor_reader tests); these tests
+// pin only the wire shape of hand-built blocks.
+
+// supervisorBlockTime is the fixed instant the hand-built blocks use.
+var supervisorBlockTime = time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+
+// mustList fetches a JSON array at m[key] or fails.
+func mustList(t *testing.T, label string, m map[string]any, key string) []any {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("%s: missing key %q", label, key)
+	}
+	l, ok := v.([]any)
+	if !ok {
+		t.Fatalf("%s.%s: want JSON array, got %T", label, key, v)
+	}
+	return l
+}
+
+// TestStatusJSON_SupervisorAbsent_WhenPointerNil pins that a status with
+// no supervisor block emits no `supervisor` key at all (not null), so
+// open-mode JSON keeps its pre-supervisor shape.
+func TestStatusJSON_SupervisorAbsent_WhenPointerNil(t *testing.T) {
+	s := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+	}
+	raw, m := decode(t, s)
+	assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysNoUpgrade)
+	if strings.Contains(raw, `"`+testkit.StatusFieldSupervisor+`"`) || strings.Contains(raw, "null") {
+		t.Fatalf("nil Status.Supervisor must elide the %q key entirely: raw=%s", testkit.StatusFieldSupervisor, raw)
+	}
+}
+
+// TestStatusJSON_SupervisorBlockShape pins the block's key sets and
+// values for each verdict: a running supervisor with children carrying
+// every optional child field, a cleanly stopped one, and an unreadable
+// state (verdict only).
+func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
+	beat := supervisorBlockTime
+	code := 1
+	cases := []struct {
+		name        string
+		block       availability.SupervisorStatus
+		wantVerdict string
+		wantKeys    []string
+	}{
+		{
+			name: "running_with_children",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: "device not listed"},
+					{
+						Name:             "serve",
+						State:            testkit.SupervisorChildBackoff,
+						RestartsLastHour: 3,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
+						Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			name: "clean_stop",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorNotRunning,
+				LastHeartbeatAt: &beat,
+				StoppedAt:       &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:     "serve",
+						State:    testkit.SupervisorChildStopped,
+						LastExit: &availability.SupervisorChildExit{At: beat, Signal: "terminated", Description: "signal: terminated"},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatNotRunning,
+			wantKeys:    testkit.SupervisorKeysStopped,
+		},
+		{
+			name:        "state_unusable",
+			block:       availability.SupervisorStatus{Heartbeat: availability.SupervisorUnreadable},
+			wantVerdict: testkit.SupervisorHeartbeatUnreadable,
+			wantKeys:    testkit.SupervisorKeysUnreadable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			block := tc.block
+			s := availability.Status{
+				Query:      availability.PathStatus{State: availability.StateOperational},
+				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &block,
+			}
+			_, m := decode(t, s)
+			assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysWithSupervisor)
+			sup := mustPath(t, "Status", m, testkit.StatusFieldSupervisor)
+			label := "Status." + testkit.StatusFieldSupervisor
+			assertKeySet(t, label, sup, tc.wantKeys)
+			if got := mustString(t, label, sup, testkit.SupervisorFieldHeartbeat); got != tc.wantVerdict {
+				t.Fatalf("%s.%s = %q, want %q", label, testkit.SupervisorFieldHeartbeat, got, tc.wantVerdict)
+			}
+			if block.LastHeartbeatAt != nil {
+				if got := mustString(t, label, sup, testkit.SupervisorFieldLastHeartbeatAt); got != block.LastHeartbeatAt.Format(time.RFC3339Nano) {
+					t.Fatalf("%s.%s = %q, want %q", label, testkit.SupervisorFieldLastHeartbeatAt, got, block.LastHeartbeatAt.Format(time.RFC3339Nano))
+				}
+			}
+			if len(block.Children) == 0 {
+				return
+			}
+			children := mustList(t, label, sup, testkit.SupervisorFieldChildren)
+			if len(children) != len(block.Children) {
+				t.Fatalf("%s.%s has %d entries, want %d", label, testkit.SupervisorFieldChildren, len(children), len(block.Children))
+			}
+			for i, want := range block.Children {
+				cl := label + "." + testkit.SupervisorFieldChildren + "[" + want.Name + "]"
+				c, ok := children[i].(map[string]any)
+				if !ok {
+					t.Fatalf("%s: want JSON object, got %T", cl, children[i])
+				}
+				keys := append([]string(nil), testkit.SupervisorChildKeysBase...)
+				if want.Reason != "" {
+					keys = append(keys, testkit.SupervisorChildFieldReason)
+				}
+				if want.LastExit != nil {
+					keys = append(keys, testkit.SupervisorChildFieldLastExit)
+				}
+				if want.Backoff != nil {
+					keys = append(keys, testkit.SupervisorChildFieldBackoff)
+				}
+				assertKeySet(t, cl, c, keys)
+				if got := mustString(t, cl, c, testkit.SupervisorChildFieldName); got != want.Name {
+					t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldName, got, want.Name)
+				}
+				if got := mustString(t, cl, c, testkit.SupervisorChildFieldState); got != want.State {
+					t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldState, got, want.State)
+				}
+				if got, ok := c[testkit.SupervisorChildFieldRestartsLastHour].(float64); !ok || int(got) != want.RestartsLastHour {
+					t.Fatalf("%s.%s = %v, want %d", cl, testkit.SupervisorChildFieldRestartsLastHour, c[testkit.SupervisorChildFieldRestartsLastHour], want.RestartsLastHour)
+				}
+				if want.LastExit != nil {
+					exit := mustPath(t, cl, c, testkit.SupervisorChildFieldLastExit)
+					exitKeys := testkit.SupervisorExitKeysSignal
+					if want.LastExit.Code != nil {
+						exitKeys = testkit.SupervisorExitKeysCode
+					}
+					assertKeySet(t, cl+"."+testkit.SupervisorChildFieldLastExit, exit, exitKeys)
+					if got := mustString(t, cl, exit, testkit.SupervisorExitFieldDescription); got != want.LastExit.Description {
+						t.Fatalf("%s.%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldLastExit, testkit.SupervisorExitFieldDescription, got, want.LastExit.Description)
+					}
+				}
+				if want.Backoff != nil {
+					bo := mustPath(t, cl, c, testkit.SupervisorChildFieldBackoff)
+					assertKeySet(t, cl+"."+testkit.SupervisorChildFieldBackoff, bo, testkit.SupervisorBackoffKeys)
+					if got := mustString(t, cl, bo, testkit.SupervisorBackoffFieldDelay); got != want.Backoff.Delay {
+						t.Fatalf("%s.%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldBackoff, testkit.SupervisorBackoffFieldDelay, got, want.Backoff.Delay)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestStatusJSON_SupervisorWireValuesMatchTestkit guards the testkit
+// spellings against the production ones: every verdict constant and
+// every supervise child state has its testkit constant.
+func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
+	verdicts := map[availability.SupervisorVerdict]string{
+		availability.SupervisorRunning:    testkit.SupervisorHeartbeatRunning,
+		availability.SupervisorNotRunning: testkit.SupervisorHeartbeatNotRunning,
+		availability.SupervisorUnreadable: testkit.SupervisorHeartbeatUnreadable,
+	}
+	for v, want := range verdicts {
+		if v.String() != want {
+			t.Fatalf("verdict %q has testkit spelling %q", v, want)
+		}
+	}
+	known := map[string]bool{
+		testkit.SupervisorChildRunning:      true,
+		testkit.SupervisorChildWaiting:      true,
+		testkit.SupervisorChildBackoff:      true,
+		testkit.SupervisorChildPortConflict: true,
+		testkit.SupervisorChildNotStarted:   true,
+		testkit.SupervisorChildStopped:      true,
+	}
+	states := supervise.ChildStatuses()
+	if len(states) != len(known) {
+		t.Fatalf("supervise defines %d child states, testkit %d", len(states), len(known))
+	}
+	for _, s := range states {
+		if !known[string(s)] {
+			t.Fatalf("supervise child state %q has no testkit constant", s)
+		}
 	}
 }

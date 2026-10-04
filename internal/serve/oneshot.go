@@ -123,7 +123,10 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvaila
 		// Tail deliberately nil — see the file-header comment.
 		Tail:    nil,
 		Upgrade: availability.NewUpgradeStateReader(s.DB()),
-		Log:     logSink,
+		// The supervisor block reads the state directory itself, not
+		// serve, so the CLI shows it while serve is down (SR-16.4).
+		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
+		Log:        logSink,
 	}
 	return &OneshotAvailability{Provider: probes, store: s}, nil
 }

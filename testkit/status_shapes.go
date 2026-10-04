@@ -84,3 +84,144 @@ var UpgradeProgressKeys = []string{
 	StatusFieldDone,
 	StatusFieldTotal,
 }
+
+// Supervisor block (SR-16.4, SR-18.3). The `supervisor` top-level field
+// is present only when a supervisor has written state to the state
+// directory; its spellings match the json tags on
+// internal/availability.SupervisorStatus, SupervisorChild,
+// SupervisorChildExit and SupervisorChildBackoff. Tests outside testkit
+// name the block's keys, verdicts and child states only through these
+// constants.
+const (
+	StatusFieldSupervisor = "supervisor"
+
+	SupervisorFieldHeartbeat       = "heartbeat"
+	SupervisorFieldLastHeartbeatAt = "last_heartbeat_at"
+	SupervisorFieldStoppedAt       = "stopped_at"
+	SupervisorFieldChildren        = "children"
+
+	SupervisorChildFieldName             = "name"
+	SupervisorChildFieldState            = "state"
+	SupervisorChildFieldReason           = "reason"
+	SupervisorChildFieldRestartsLastHour = "restarts_last_hour"
+	SupervisorChildFieldLastExit         = "last_exit"
+	SupervisorChildFieldBackoff          = "backoff"
+
+	SupervisorExitFieldAt          = "at"
+	SupervisorExitFieldCode        = "code"
+	SupervisorExitFieldSignal      = "signal"
+	SupervisorExitFieldDescription = "description"
+
+	SupervisorBackoffFieldDelay       = "delay"
+	SupervisorBackoffFieldNextAttempt = "next_attempt"
+)
+
+// Supervisor heartbeat verdict wire values.
+const (
+	SupervisorHeartbeatRunning    = "running"
+	SupervisorHeartbeatNotRunning = "not_running"
+	SupervisorHeartbeatUnreadable = "unreadable"
+)
+
+// Supervisor child state wire values (the recorded
+// internal/supervise.ChildStatus values, passed through verbatim).
+const (
+	SupervisorChildRunning      = "running"
+	SupervisorChildWaiting      = "waiting"
+	SupervisorChildBackoff      = "backoff"
+	SupervisorChildPortConflict = "port_conflict"
+	SupervisorChildNotStarted   = "not_started"
+	SupervisorChildStopped      = "stopped"
+)
+
+// StatusTopLevelKeysWithSupervisor is the expected top-level Status key
+// set when supervisor state exists and no upgrade is running.
+var StatusTopLevelKeysWithSupervisor = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldSupervisor,
+}
+
+// SupervisorKeysWithChildren is the expected block key set for a
+// readable state with a recorded beat, no clean stop and at least one
+// child.
+var SupervisorKeysWithChildren = []string{
+	SupervisorFieldHeartbeat,
+	SupervisorFieldLastHeartbeatAt,
+	SupervisorFieldChildren,
+}
+
+// SupervisorKeysStopped is the expected block key set for a readable
+// state that recorded a clean stop and at least one child.
+var SupervisorKeysStopped = []string{
+	SupervisorFieldHeartbeat,
+	SupervisorFieldLastHeartbeatAt,
+	SupervisorFieldStoppedAt,
+	SupervisorFieldChildren,
+}
+
+// SupervisorKeysUnreadable is the expected block key set when the state
+// file exists but cannot be used: the verdict alone.
+var SupervisorKeysUnreadable = []string{
+	SupervisorFieldHeartbeat,
+}
+
+// SupervisorChildKeysBase is the per-child key set with no reason, no
+// last exit and no pending backoff. restarts_last_hour is always
+// present.
+var SupervisorChildKeysBase = []string{
+	SupervisorChildFieldName,
+	SupervisorChildFieldState,
+	SupervisorChildFieldRestartsLastHour,
+}
+
+// SupervisorExitKeysCode is the last_exit key set for an exit with a
+// recorded exit code.
+var SupervisorExitKeysCode = []string{
+	SupervisorExitFieldAt,
+	SupervisorExitFieldCode,
+	SupervisorExitFieldDescription,
+}
+
+// SupervisorExitKeysSignal is the last_exit key set for an exit by
+// signal.
+var SupervisorExitKeysSignal = []string{
+	SupervisorExitFieldAt,
+	SupervisorExitFieldSignal,
+	SupervisorExitFieldDescription,
+}
+
+// SupervisorBackoffKeys is the backoff key set (both always present).
+var SupervisorBackoffKeys = []string{
+	SupervisorBackoffFieldDelay,
+	SupervisorBackoffFieldNextAttempt,
+}
+
+// Supervisor table rendering (`recall status` without --json). The
+// block follows the path table: one verdict line starting with
+// SupervisorTableLinePrefix, then, when children are recorded, a child
+// table whose header carries these column names.
+const (
+	SupervisorTableLinePrefix = "supervisor: "
+
+	SupervisorTableLastHeartbeat = "last heartbeat "
+	SupervisorTableStoppedAt     = "stopped at "
+
+	// SupervisorTableEmptyCell fills LAST_EXIT and DETAIL when the child
+	// has nothing to show.
+	SupervisorTableEmptyCell = "-"
+
+	// SupervisorTableLastExitFormat is the LAST_EXIT cell: the recorded
+	// description and the exit time (RFC 3339).
+	SupervisorTableLastExitFormat = "%s at %s"
+
+	// SupervisorTableBackoffFormat is the DETAIL part for a pending
+	// relaunch: the delay and the next attempt time (RFC 3339). It
+	// follows the child's reason, if any, after
+	// SupervisorTableDetailSeparator.
+	SupervisorTableBackoffFormat   = "backoff %s, next attempt at %s"
+	SupervisorTableDetailSeparator = "; "
+)
+
+// SupervisorTableColumns is the child table header, in column order.
+var SupervisorTableColumns = []string{"CHILD", "STATE", "RESTARTS_LAST_HOUR", "LAST_EXIT", "DETAIL"}

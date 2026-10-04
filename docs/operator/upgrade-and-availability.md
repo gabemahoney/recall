@@ -189,9 +189,14 @@ reported down with that dependency's usual reason string (a panicking upgrade
 probe reads as no upgrade in progress), and the panic is written with a stack
 to stderr — `recall serve`'s, or the one-shot command's — as
 `recall availability: recovered panic in <probe> probe: <value>`, where
-`<probe>` is `database`, `embedder`, `chunker`, `tail`, or `upgrade`. A down
+`<probe>` is `database`, `embedder`, `chunker`, `tail`, `upgrade`, or
+`supervisor`. The `supervisor` probe reads the
+[supervisor block](../reference/surfaces.md#supervisor-block); when it panics
+or does not finish within the probe timeout, the block reads
+`"heartbeat": "unreadable"` and the paths are unaffected. A down
 reason whose dependency is actually healthy is worth checking stderr for. The
-ingest availability gate runs the same probes before every ingest write, so a
+ingest availability gate runs the same probes, except `supervisor`, before
+every ingest write, so a
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
@@ -258,5 +263,8 @@ query-refusal gate uses the same constants as the status surface, so
 
 `reason` is omitted from the JSON when the path is `operational` (JSON
 `omitempty`). `upgrade` is omitted when no upgrade is in progress.
+`supervisor` is present only when a supervisor has written its state to the
+queried state directory; its fields are in the
+[surface reference](../reference/surfaces.md#supervisor-block).
 
 `state` serializes as exactly `"operational"` or `"not_operational"`.

@@ -1,0 +1,9 @@
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "ingest tail unavailable"
+  }
+}

@@ -112,11 +112,21 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 //
 // A test that WANTS a different tier can override with t.Setenv after
 // calling isolate — later Setenv wins.
+//
+// isolate also pins the two XDG homes the supervisor resolves (SR-18.3):
+// XDG_CONFIG_HOME, so no CLI test reads a developer's supervisor.yaml, and
+// XDG_STATE_HOME, so the supervisor control directory (lock, control
+// record, explicit-stop marker, restart requests) lives in a test-owned
+// directory and `recall supervise stop` never writes the real one. Each is
+// a fresh, empty temp dir rather than "" so a value in the developer's
+// shell can't leak through and the fallback below $HOME is never needed.
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.StateDirEnvVar, "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv(config.ConfigHomeEnvVar, t.TempDir())
+	t.Setenv(config.StateHomeEnvVar, t.TempDir())
 	// Pin the SR-3 query-log switch to its unset-equivalent so a value in
 	// the developer's shell can't flip existing CLI tests (empty==unset
 	// ruling — config.ResolveQueryLogging treats "" as the enabled

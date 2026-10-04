@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# recall-supervise-start: the documented start command for recall's
+# supervisor (SR-16.2). recall's autostart entry runs it at login, and an
+# operator runs it by hand after `recall supervise stop` or an install:
+#
+#   <install bin dir>/recall-supervise-start
+#
+# (the install bin dir is RECALL_INSTALL_BIN_DIR of `make install`,
+# default ~/.local/bin). It returns at once. What it does:
+#
+#   1. Resolves the control directory,
+#      ${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor, the one
+#      `recall supervise run` and `recall supervise stop` use.
+#   2. If the explicit-stop marker (stop) is there, waits up to 10 s for a
+#      respawn loop that is still winding down after that stop to release
+#      loop.lock, then removes the marker. A fresh start is the only thing
+#      that clears it.
+#   3. If a respawn loop already holds loop.lock, prints that and exits 0
+#      (it starts nothing; the running loop carries on).
+#   4. Otherwise starts recall-supervise-loop (installed beside this
+#      script) running the `recall` beside this script, in a new session
+#      (setsid -f: no controlling terminal, its own session and process
+#      group, not a child of the caller), with stdin, stdout and stderr on
+#      /dev/null (the loop writes loop.log in the control directory) and
+#      the minimal environment below. It then waits up to 5 s for the new
+#      loop to take loop.lock: once it does, it prints one line naming the
+#      loop log and exits 0; if it does not, it prints a failure line
+#      naming the loop log (the loop's refusal is there) and exits 1.
+#
+# Before step 2 it checks that the bash found on the loop's fixed PATH
+# (below) is 5.1 or newer, the version the loop needs; an older or
+# missing bash is refused and nothing is started or changed.
+#
+# Usage:
+#
+#   recall-supervise-start
+#
+# It takes no arguments.
+#
+# Minimal environment. The loop starts with an environment built from
+# scratch (env -i), never the caller's:
+#
+#   PATH=/usr/local/bin:/usr/bin:/bin   fixed
+#   LANG=C.UTF-8                        fixed
+#   HOME                                the caller's (required, absolute)
+#   XDG_STATE_HOME, XDG_CONFIG_HOME,    the caller's, each only when set
+#   XDG_DATA_HOME                       and non-empty
+#   RECALL_STATE_DIR                    the caller's, only when set and
+#                                       non-empty
+#   TMPDIR, RECALL_TEI_ENDPOINT,        the caller's, each only when set
+#   RECALL_LLM_ENDPOINT,                and non-empty
+#   RECALL_QUERY_LOG,
+#   RECALL_INVOCATION_LOG_CAP
+#
+# Why each is carried:
+#   - HOME and the three XDG variables: the loop's control directory
+#     (lock, stop marker, log), the supervisor's control directory and
+#     supervisor.yaml, and the default state directory all resolve from
+#     them, so the started loop and supervisor use the same files as the
+#     operator's later `recall supervise stop` and `recall status` in the
+#     same environment. Tests point everything at test-owned locations
+#     through exactly these variables.
+#   - RECALL_STATE_DIR: when supervisor.yaml has no serve.state_dir, the
+#     supervisor takes its default state directory from it (then
+#     XDG_DATA_HOME, then HOME), the same order every recall command
+#     uses. The supervisor resolves it and hands serve an explicit
+#     --state-dir; serve's own environment never holds it.
+#   - TMPDIR and the four RECALL_* serve settings: the supervisor passes
+#     exactly these (plus HOME, a fixed PATH and LANG) to serve from its
+#     own environment (its serve allowlist), so carrying them is what lets
+#     a supervised serve use a non-default TEI or LLM endpoint, query log
+#     or invocation-log cap. None is a secret.
+# Nothing else is carried: no prefix matching, no secret, no session or
+# display variable. The autostart entry runs this same command, so after a
+# login the loop carries what the desktop session sets: a variable set
+# only in an operator's shell applies to a manual start, not to the next
+# login start.
+#
+# Exit codes:
+#
+#   0  The loop was started (it holds loop.lock), or one was already
+#      running.
+#   1  Nothing started: bad usage, HOME unset or not absolute, a
+#      non-absolute XDG_STATE_HOME, a missing tool (env, flock, setsid),
+#      the loop script or recall binary not executable, bash on the
+#      loop's PATH missing or older than 5.1, the control directory not
+#      creatable, the stop marker not removable, setsid failed, or the
+#      launched loop did not take loop.lock within 5 s (see loop.log).
+
+set -u
+
+prog=recall-supervise-start
+readonly STOP_WAIT_TENTHS=100
+readonly START_WAIT_TENTHS=50
+readonly MINIMAL_PATH=/usr/local/bin:/usr/bin:/bin
+readonly MINIMAL_LANG=C.UTF-8
+readonly CARRIED_VARS=(
+	XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
+	RECALL_STATE_DIR
+	TMPDIR RECALL_TEI_ENDPOINT RECALL_LLM_ENDPOINT RECALL_QUERY_LOG RECALL_INVOCATION_LOG_CAP
+)
+
+# fail MESSAGE: print MESSAGE on stderr and exit 1.
+fail() {
+	printf '%s: %s; nothing started\n' "$prog" "$*" >&2
+	exit 1
+}
+
+if (($# > 0)); then
+	fail "usage: $prog (takes no arguments)"
+fi
+
+script_dir=${BASH_SOURCE[0]%/*}
+if [ "$script_dir" = "${BASH_SOURCE[0]}" ]; then
+	script_dir=.
+fi
+case $script_dir in
+	/*) ;;
+	*) script_dir=$PWD/$script_dir ;;
+esac
+loop_script=$script_dir/recall-supervise-loop
+recall_bin=$script_dir/recall
+
+case ${HOME:-} in
+	/*) ;;
+	'') fail "HOME is unset" ;;
+	*) fail "HOME=$HOME is not an absolute path" ;;
+esac
+state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+case $state_home in
+	/*) ;;
+	*) fail "XDG_STATE_HOME=$state_home is not an absolute path" ;;
+esac
+
+for tool in env flock setsid; do
+	command -v "$tool" > /dev/null 2>&1 || fail "$tool not found on PATH"
+done
+if [ ! -f "$loop_script" ] || [ ! -x "$loop_script" ]; then
+	fail "respawn loop $loop_script is not an executable file"
+fi
+if [ ! -f "$recall_bin" ] || [ ! -x "$recall_bin" ]; then
+	fail "recall binary $recall_bin is not an executable file"
+fi
+# The loop runs under the bash its #!/usr/bin/env line finds on the fixed
+# PATH it is given, and needs 5.1 or newer (wait -n -p).
+if ! env -i "PATH=$MINIMAL_PATH" bash -c \
+	'((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)))' \
+	< /dev/null > /dev/null 2>&1; then
+	fail "bash 5.1 or newer is required on the respawn loop's PATH $MINIMAL_PATH"
+fi
+
+control_dir=$state_home/recall/supervisor
+lock_path=$control_dir/loop.lock
+marker_path=$control_dir/stop
+log_path=$control_dir/loop.log
+
+if ! (umask 077 && mkdir -p -- "$control_dir") 2> /dev/null; then
+	fail "cannot create the control directory $control_dir"
+fi
+
+# loop_lock_free: true when no respawn loop holds loop.lock. The probe
+# takes and releases the lock at once (flock(1) creates the file when
+# absent, mode 0600).
+loop_lock_free() {
+	(umask 077 && flock -n -E 75 "$lock_path" true) 2> /dev/null
+}
+
+# loop_lock_held: true only when another process holds loop.lock (the
+# probe reported a conflict, not some other error). The loop waits briefly
+# for its lock, so this probe's brief hold never makes it give up.
+loop_lock_held() {
+	(umask 077 && flock -n -E 75 "$lock_path" true) 2> /dev/null
+	(($? == 75))
+}
+
+if [ -e "$marker_path" ]; then
+	tries=0
+	while ! loop_lock_free && ((tries < STOP_WAIT_TENTHS)); do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	rm -f -- "$marker_path" 2> /dev/null
+	if [ -e "$marker_path" ]; then
+		fail "cannot remove the stop marker $marker_path"
+	fi
+fi
+
+if ! loop_lock_free; then
+	printf '%s: a recall respawn loop already holds %s; it keeps running and nothing new was started (log: %s)\n' \
+		"$prog" "$lock_path" "$log_path"
+	exit 0
+fi
+
+env_args=("HOME=$HOME" "PATH=$MINIMAL_PATH" "LANG=$MINIMAL_LANG")
+for name in "${CARRIED_VARS[@]}"; do
+	if [ -n "${!name:-}" ]; then
+		env_args+=("$name=${!name}")
+	fi
+done
+
+cd / || fail "cannot change to /"
+if ! setsid -f env -i "${env_args[@]}" "$loop_script" "$recall_bin" < /dev/null > /dev/null 2>&1; then
+	fail "setsid could not start $loop_script"
+fi
+tries=0
+until loop_lock_held; do
+	if ((tries >= START_WAIT_TENTHS)); then
+		printf '%s: the recall respawn loop did not take %s within 5s; it is not running (see its log: %s)\n' \
+			"$prog" "$lock_path" "$log_path" >&2
+		exit 1
+	fi
+	sleep 0.1
+	tries=$((tries + 1))
+done
+printf '%s: started the recall respawn loop in a new session (log: %s)\n' "$prog" "$log_path"

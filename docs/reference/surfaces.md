@@ -27,9 +27,10 @@ referenced from each surface.
 
 ## CLI (`recall`)
 
-The binary is named `recall`. All subcommands accept a global `--state-dir`
-flag (or the `RECALL_STATE_DIR` environment variable) to specify the state
-directory.
+The binary is named `recall`. All subcommands except `recall supervise` accept
+a global `--state-dir` flag (or the `RECALL_STATE_DIR` environment variable) to
+specify the state directory; `recall supervise` refuses the flag (see
+[`recall supervise`](#recall-supervise-cli-only)).
 
 Two environment variables affect query behavior across every surface:
 
@@ -80,10 +81,12 @@ chunk/embed workers.
 | `--mcp-port` | `7318` | TCP port for the MCP Streamable HTTP surface. Bind host is structurally hard-coded to `127.0.0.1`; no flag can move it off-loopback. |
 | `--log-level` | `info` | Accepted; structured-logger wiring in a later task. |
 
-`recall serve` is the only subcommand that starts the resident service. Every
-other subcommand is one-shot, except `recall mcp-stdio`, which is a long-lived
+`recall serve` is the only subcommand that runs the resident service. Every
+other subcommand is one-shot, except two long-lived ones: `recall mcp-stdio`, a
 bridge attached to a running `recall serve` (it starts no resident service of
-its own).
+its own), and `recall supervise run`, which runs no service itself but
+launches `recall serve` as a child and keeps it running (see
+[`recall supervise`](#recall-supervise-cli-only)).
 
 ---
 
@@ -550,6 +553,101 @@ A one-shot `recall status` invocation has no live Slack tail, so the ingest
 path always reports `not_operational` / `ingest tail unavailable` when run
 standalone. `recall serve`'s own status surface reflects live tail signals.
 
+#### Supervisor block
+
+When a [supervisor](#recall-supervise-cli-only) has written its state to the
+queried state directory (`supervisor/state.json`), status adds a supervisor
+block. When it has not, the block is absent and the output is exactly the
+output described above, in both modes. One-shot `recall status` reads the
+block straight from the state directory, so it shows the block even when
+`recall serve` is down.
+
+Table mode prints the block after everything else: a verdict line, then one
+row per child when children are recorded. For example, with serve exited and
+waiting to be relaunched:
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  ingest tail unavailable
+supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAIL
+serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
+```
+
+- The verdict line is `supervisor: <heartbeat>`, followed by
+  `, last heartbeat <time>` when a beat is recorded and `, stopped at <time>`
+  when a clean stop is recorded. An `unreadable` block prints only
+  `supervisor: unreadable`.
+- `LAST_EXIT` is the recorded exit description followed by ` at <time>`, or
+  `-` when the child has not exited.
+- `DETAIL` is the child's reason, its pending relaunch
+  (`backoff <delay>, next attempt at <time>`), or both joined by `; `; `-` when
+  it has neither.
+- Times are RFC 3339 in the zone the supervisor recorded them in. The table
+  prints whole seconds; the JSON carries each time at its full recorded
+  precision (the supervisor records sub-second times), e.g.
+  `2026-10-03T12:00:00.123456789Z`.
+
+JSON shape (`--json`) for the same status:
+
+```json
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "ingest tail unavailable"
+  },
+  "supervisor": {
+    "heartbeat": "running",
+    "last_heartbeat_at": "2026-10-03T12:00:00Z",
+    "children": [
+      {
+        "name": "serve",
+        "state": "backoff",
+        "restarts_last_hour": 3,
+        "last_exit": {
+          "at": "2026-10-03T11:59:55Z",
+          "code": 1,
+          "description": "exit status 1"
+        },
+        "backoff": {
+          "delay": "8s",
+          "next_attempt": "2026-10-03T12:00:03Z"
+        }
+      }
+    ]
+  }
+}
+```
+
+An unreadable state carries the verdict alone:
+
+```json
+"supervisor": {
+  "heartbeat": "unreadable"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `heartbeat` | The supervisor's liveness verdict, taken when status runs. `running`: no clean stop is recorded and the last beat is no older than the staleness recorded with it (`heartbeat_staleness`). `not_running`: the supervisor recorded a clean stop, the state records no beat, or its last beat is older than that staleness (a supervisor that died without stopping). `unreadable`: a state file exists but is corrupt, unreadable, of another schema version, or its read timed out or faulted; liveness is unknown. |
+| `last_heartbeat_at` | Time of the last recorded beat. Absent when `unreadable` or no beat is recorded. |
+| `stopped_at` | Time the supervisor recorded a clean stop. Absent unless one is recorded. |
+| `children` | One entry per supervised child, sorted by `name`. Absent when `unreadable` or no child is recorded. |
+| `children[].name` | The child's name, e.g. `serve`. |
+| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (could not be launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), or `port_conflict` (defined; no current child produces it). |
+| `children[].reason` | Why the child is in its state, for `not_started`. Omitted when empty. |
+| `children[].restarts_last_hour` | Relaunches in the trailing hour, as counted by the supervisor. Always present. |
+| `children[].last_exit` | How the child's last process ended: `at`, then `code` (exit code) or `signal` (signal name), and `description`. Neither `code` nor `signal` is set when the exit status is unknown (an adopted child). Absent when the child has not exited. |
+| `children[].backoff` | The pending relaunch while the child is in `backoff`: `delay` (Go duration string) and `next_attempt`. Absent otherwise. |
+
+Apart from the verdict, every field is copied from the recorded state; status
+computes no ages or counts. The block never changes the `query` and `ingest`
+states, and status still exits 0 whatever the supervisor state is.
+
 ---
 
 ### `recall ingest slack forget` (CLI-only, destructive)
@@ -570,6 +668,50 @@ exists in v1 to close that risk.
 This command is intended for use after adding a channel to the disallow list;
 it resets the channel's backfill high-water mark so a subsequent re-add
 re-ingests from origin.
+
+---
+
+### `recall supervise` (CLI-only)
+
+```
+recall supervise run
+recall supervise stop
+recall supervise restart <child>
+```
+
+Operator commands for recall's supervisor, which keeps `recall serve`
+running. `run` supervises in the foreground until stopped; `stop` stops the
+supervisor and every process it started and keeps them stopped until the next
+start; `restart <child>` stops one supervised child and launches it again at
+once. Accepted child names: `serve`. Launch parameters come from
+`supervisor.yaml`, not from flags. Behaviour, timing, serve's environment and
+logs are in the
+[operator setup guide's Supervisor section](../operator/setup.md#supervisor).
+
+**Rationale for CLI-only surface:** the supervisor manages the processes that
+serve MCP, so it cannot itself be an MCP tool, and it is an operator command,
+not an agent capability.
+
+Exit behaviour:
+
+| Invocation | Outcome | Exit |
+|------------|---------|------|
+| `recall supervise` | Prints the group's help | 0 |
+| `run`, stopped by `stop`, `SIGTERM` or `SIGINT` | Stops serve; no output | 0 |
+| `run`, `supervisor.yaml` missing or invalid | The config refusal line alone on stderr (see the [setup guide](../operator/setup.md#refusal)); starts nothing | 1 |
+| `run`, another supervisor running | `recall: supervise run: another recall supervisor is already running; nothing started` | 1 |
+| `run`, stop marker set | The stop-marker refusal naming the marker's path (text in the [setup guide](../operator/setup.md#control-directory-and-stop-marker)); starts nothing | 1 |
+| `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself; then `stop marker set; nothing is relaunched until the next start` | 0 |
+| `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
+| `restart serve` | stdout: `serve restarted: pid <old> -> pid <new>` (`serve restarted: pid <new>` when serve had no process) | 0 |
+| `restart serve`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
+| `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve` (`cli_validation`) | 1 |
+| `restart` with no child, or an unknown action | Parse error and usage (`cli_parse`) | 1 |
+| Any action with `--state-dir` | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
+
+The `cli_validation` and `cli_parse` rejections are recorded to
+`invocation_log` like every other CLI rejection; the other refusals record
+nothing.
 
 ---
 
@@ -654,7 +796,11 @@ Attach tags and key/value entries to an item.
 
 ### `recall_status`
 
-Takes no arguments. Returns the `availability.Status` JSON struct.
+Takes no arguments. Returns the `availability.Status` JSON struct — the same
+struct `recall status --json` emits, including the
+[supervisor block](#supervisor-block) under the same presence rule. `recall
+serve` reads the block from its own state directory, so for the same state
+directory both surfaces return the same block.
 
 Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
 a separate tool.
