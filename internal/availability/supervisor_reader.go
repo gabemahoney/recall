@@ -110,6 +110,18 @@ func newSupervisorChild(name string, c supervise.ChildState) SupervisorChild {
 		State:            string(c.State),
 		Reason:           c.Reason,
 		RestartsLastHour: c.RestartsLastHour,
+		StartedDegraded:  c.StartedDegraded,
+	}
+	if len(c.MissingSidecars) > 0 {
+		child.MissingSidecars = append([]string(nil), c.MissingSidecars...)
+	}
+	if c.Device != nil {
+		dev := SupervisorChildDevice{UUID: c.Device.UUID, GPUIndex: c.Device.GPUIndex}
+		if c.Device.MIGDeviceIndex != nil {
+			idx := *c.Device.MIGDeviceIndex
+			dev.MIGDeviceIndex = &idx
+		}
+		child.Device = &dev
 	}
 	if c.LastExit != nil {
 		exit := SupervisorChildExit{

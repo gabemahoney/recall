@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"sort"
 	"syscall"
 	"time"
@@ -140,7 +141,10 @@ func Stop(ctx context.Context, controlDir string, clk Clock) (StopOutcome, error
 
 // stopRecordedChildren stops each child recorded in stateDir's state that
 // is alive with its recorded identity, then records every child stopped.
-// The caller holds the instance lock.
+// Children are stopped in reverse start order, as in the supervisor's own
+// shutdown: serve first, then the chunker, then the embedder (any other
+// recorded name after them, alphabetically). The caller holds the
+// instance lock.
 func stopRecordedChildren(ctx context.Context, clk Clock, stateDir string) ([]StoppedChild, error) {
 	st, err := ReadState(stateDir)
 	if errors.Is(err, ErrStateMissing) {
@@ -149,11 +153,7 @@ func stopRecordedChildren(ctx context.Context, clk Clock, stateDir string) ([]St
 	if err != nil {
 		return nil, fmt.Errorf("recorded children cannot be checked: %w", err)
 	}
-	names := make([]string, 0, len(st.Children))
-	for name := range st.Children {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := recordedStopOrder(st.Children)
 
 	var out []StoppedChild
 	var firstErr error
@@ -188,9 +188,35 @@ func stopRecordedChildren(ctx context.Context, clk Clock, stateDir string) ([]St
 	return out, firstErr
 }
 
+// childStopOrder is the reverse of the start order (embedder, chunker,
+// serve): serve first, so it never runs on with its sidecars gone.
+var childStopOrder = []string{ChildServe, ChildChunker, ChildEmbedder}
+
+// recordedStopOrder returns the recorded child names in childStopOrder,
+// followed by any other recorded name (from another version),
+// alphabetically.
+func recordedStopOrder(children map[string]ChildState) []string {
+	names := make([]string, 0, len(children))
+	for _, name := range childStopOrder {
+		if _, ok := children[name]; ok {
+			names = append(names, name)
+		}
+	}
+	var other []string
+	for name := range children {
+		if !slices.Contains(childStopOrder, name) {
+			other = append(other, name)
+		}
+	}
+	sort.Strings(other)
+	return append(names, other...)
+}
+
 // Restart asks the running supervisor to restart child name and waits,
-// bounded, until the child's recorded PID changes. It returns the old
-// PID (0 when none was running) and the new one. It returns an
+// bounded, until the child's recorded PID changes. Only that child is
+// restarted. It returns the old PID (0 when none was running) and the new
+// one; a child the supervisor could not launch (launch failure, port
+// conflict, no usable device) is an error naming the recorded reason. It returns an
 // *UnknownChildError for a name not in SupervisedChildren and
 // ErrNoSupervisor when no live supervisor is recorded. clk nil means
 // RealClock.
@@ -231,7 +257,10 @@ func Restart(ctx context.Context, controlDir, name string, clk Clock) (oldPID, n
 			if cs.PID > 0 && cs.PID != oldPID && (cs.State == ChildWaiting || cs.State == ChildRunning) {
 				return oldPID, cs.PID, nil
 			}
-			if cs.State == ChildNotStarted && !cs.UpdatedAt.Before(requestedAt) {
+			if (cs.State == ChildNotStarted || cs.State == ChildPortConflict) && !cs.UpdatedAt.Before(requestedAt) {
+				if cs.Reason != "" && cs.Reason != ReasonLaunchFailed {
+					return oldPID, 0, fmt.Errorf("%s was not launched: %s; the supervisor retries it under the restart backoff", name, cs.Reason)
+				}
 				return oldPID, 0, fmt.Errorf("%s could not be launched; see the supervisor log", name)
 			}
 		}

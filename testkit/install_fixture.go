@@ -63,6 +63,12 @@ package testkit
 //     under the throwaway HOME. The proxy is off, the toolchain local, the
 //     workspace off, and GOFLAGS empty.
 //   - A missing git, make, go or sleep fails the test; nothing here skips.
+//   - nvidia-smi: the binary install builds is the stand-in main package,
+//     which does nothing, so an installed loop or autostart entry that
+//     runs it never reaches a device listing. A test that runs a real
+//     supervisor under an installed loop script passes the harness's hook
+//     binary (RespawnLoopKit.StartLoopScript), whose device listing is
+//     the linked-in nvidia-smi stand-in (supervisor_fakes.go).
 
 import (
 	"bytes"

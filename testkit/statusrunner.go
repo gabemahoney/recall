@@ -212,7 +212,8 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 // (Query, Ingest, Upgrade, Supervisor). The diff walker below refines
 // a DeepEqual=false verdict into the first diverging field's path —
 // inside the supervisor block too, down to one child's field (for
-// example "supervisor.children[0].last_exit.code") — so the diagnostic
+// example "supervisor.children[0].last_exit.code" or
+// "supervisor.children[0].device.mig_device_index") — so the diagnostic
 // tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
@@ -361,6 +362,32 @@ func (w *statusDiffWalker) child(path string, a, b availability.SupervisorChild)
 		w.str(bo+SupervisorBackoffFieldDelay, a.Backoff.Delay, b.Backoff.Delay)
 		w.timeAt(bo+SupervisorBackoffFieldNextAttempt, a.Backoff.NextAttempt, b.Backoff.NextAttempt)
 	}
+	w.str(p+SupervisorChildFieldStartedDegraded, fmt.Sprint(a.StartedDegraded), fmt.Sprint(b.StartedDegraded))
+	w.quotedList(p+SupervisorChildFieldMissingSidecars, a.MissingSidecars, b.MissingSidecars)
+	if w.presence(p+SupervisorChildFieldDevice, a.Device != nil, b.Device != nil) {
+		d := p + SupervisorChildFieldDevice + "."
+		w.quoted(d+SupervisorDeviceFieldUUID, a.Device.UUID, b.Device.UUID)
+		w.str(d+SupervisorDeviceFieldGPUIndex, fmt.Sprint(a.Device.GPUIndex), fmt.Sprint(b.Device.GPUIndex))
+		if w.presence(d+SupervisorDeviceFieldMIGDeviceIndex, a.Device.MIGDeviceIndex != nil, b.Device.MIGDeviceIndex != nil) {
+			w.str(d+SupervisorDeviceFieldMIGDeviceIndex, fmt.Sprint(*a.Device.MIGDeviceIndex), fmt.Sprint(*b.Device.MIGDeviceIndex))
+		}
+	}
+}
+
+// quotedList compares two string lists, rendering each as a quoted
+// list ("nil" for an absent one), so an absent list and an empty one
+// are told apart.
+func (w *statusDiffWalker) quotedList(path string, a, b []string) {
+	if w.found == nil && !reflect.DeepEqual(a, b) {
+		w.found = &statusDiff{path: path, a: quotedListString(a), b: quotedListString(b)}
+	}
+}
+
+func quotedListString(l []string) string {
+	if l == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%q", l)
 }
 
 func presenceString(present bool) string {

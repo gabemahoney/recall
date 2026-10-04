@@ -173,13 +173,29 @@ func supervisorLastExit(e *availability.SupervisorChildExit) string {
 	return out
 }
 
-// supervisorChildDetail renders a child's reason and pending backoff
-// ("backoff <delay>, next attempt at <time>"), joined by "; ", or "-"
-// when it has neither.
+// supervisorChildDetail renders a child's reason, serve's degraded start
+// ("started degraded, not ready: <sidecar>[, <sidecar>]"), the embedder's
+// device ("device <uuid> (GPU <i>[, MIG device <j>])") and pending
+// backoff ("backoff <delay>, next attempt at <time>"), joined by "; ", or
+// "-" when it has none of them.
 func supervisorChildDetail(c availability.SupervisorChild) string {
 	var parts []string
 	if c.Reason != "" {
 		parts = append(parts, c.Reason)
+	}
+	if c.StartedDegraded {
+		degraded := "started degraded"
+		if len(c.MissingSidecars) > 0 {
+			degraded += ", not ready: " + strings.Join(c.MissingSidecars, ", ")
+		}
+		parts = append(parts, degraded)
+	}
+	if d := c.Device; d != nil {
+		where := fmt.Sprintf("GPU %d", d.GPUIndex)
+		if d.MIGDeviceIndex != nil {
+			where += fmt.Sprintf(", MIG device %d", *d.MIGDeviceIndex)
+		}
+		parts = append(parts, "device "+d.UUID+" ("+where+")")
 	}
 	if c.Backoff != nil {
 		parts = append(parts, "backoff "+c.Backoff.Delay+", next attempt at "+c.Backoff.NextAttempt.Format(time.RFC3339))

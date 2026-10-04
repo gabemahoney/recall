@@ -5,8 +5,7 @@ package supervise
 // # Budget
 //
 // Every recall-supervised log writer — the respawn loop, the supervisor
-// and each child (serve; the embedder and chunker sidecars arrive later)
-// — keeps at most LogFilesPerWriter files of at most LogFileCap bytes:
+// and each child (serve, the embedder and the chunker) — keeps at most LogFilesPerWriter files of at most LogFileCap bytes:
 // the live file <log_dir>/<writer>.log and the rotated generations
 // <writer>.log.1 (newest) to <writer>.log.<LogFilesPerWriter-1> (oldest).
 //
@@ -79,12 +78,11 @@ const (
 	LogWriterLoop       = "loop"
 	LogWriterSupervisor = "supervisor"
 	LogWriterServe      = ChildServe
-	LogWriterEmbedder   = "embedder"
-	LogWriterChunker    = "chunker"
+	LogWriterEmbedder   = ChildEmbedder
+	LogWriterChunker    = ChildChunker
 )
 
-// LogWriters returns every writer the budget covers, including those a
-// later Epic adds (the embedder and chunker sidecars).
+// LogWriters returns every writer the budget covers.
 func LogWriters() []string {
 	return []string{LogWriterLoop, LogWriterSupervisor, LogWriterServe, LogWriterEmbedder, LogWriterChunker}
 }

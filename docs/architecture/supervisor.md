@@ -4,8 +4,8 @@ Scope: the design, invariants and rationale of recall's supervisor
 (`recall supervise`, package `internal/supervise`), the respawn loop and start
 command that keep it running, and the install assets that put them in place
 (`deploy/`, `make install`). Operator usage — the
-commands, the config keys, relaunch timing, serve's environment and the log
-files — is in the
+commands, the config keys, start order, port conflicts, relaunch timing, the
+children's environment allowlists and the log files — is in the
 [operator setup guide's Supervisor section](../operator/setup.md#supervisor);
 the command synopsis and exit behaviour are in
 [the surface reference](../reference/surfaces.md#recall-supervise-cli-only).
@@ -20,12 +20,15 @@ Neither is repeated here.
   capability. This is a documented parity exception (see the surface
   reference).
 - `recall supervise run` launches its children from `supervisor.yaml` and
-  keeps them running. serve is the only child today. The design is per-child
-  throughout: the supervised set is one list, the durable state is keyed by
-  child name, restart requests name a child, and the log budget already
-  counts future writers.
+  keeps them running. The children are serve and its two sidecars, the
+  embedder and the chunker (§16). The design is per-child throughout: the
+  supervised set is one list, the durable state is keyed by child name,
+  restart requests name a child, and each child has its own log writer.
 - serve is launched as recall's own executable with explicit arguments only:
-  `serve --state-dir <serve.state_dir> --mcp-port <serve.mcp_port>`.
+  `serve --state-dir <serve.state_dir> --mcp-port <serve.mcp_port>`. The
+  sidecars are the configured `embedder.binary` and `chunker.binary`, run
+  directly with explicit arguments. The supervisor runs no other program and
+  no script.
 - `cmd/recall` binds and renders the CLI; every behaviour lives in
   `internal/supervise` and the path helpers in `internal/config`.
   `internal/supervise` imports only `internal/config` and the standard library,
@@ -112,7 +115,10 @@ A child is ready only when all of these hold:
    connection to `127.0.0.1:<port>` reaches — read from the kernel's TCP
    socket tables and matched by inode against the process's open
    descriptors;
-3. the port answers HTTP (any response to `GET /`).
+3. the port answers its health check: for serve, any HTTP response to
+   `GET /`; for the embedder, `GET /info` answering 2xx; for the chunker,
+   `GET /health` answering 2xx (it answers 503 while its model loads). These
+   are the endpoints serve's own sidecar probes use.
 
 Liveness and ownership are re-checked after the probe. Rationale: an answer
 on the port proves nothing about who answered. A foreign process holding
@@ -133,11 +139,17 @@ counted as owned.
   consecutive-failure count.
 - Each backoff decision is one supervisor log line with a stable shape:
   `<child> exited (<description>); backoff <delay>, next attempt at <time>`.
+- **Held-back launches.** A sidecar launch the supervisor holds back (its
+  port held by an unknown process, or no usable device for the embedder,
+  §16) is retried on the same schedule. Each held-back attempt counts as a
+  quick failure for the delay but not as a relaunch, and leaves the last exit
+  as it was; its log line is
+  `<child> not launched (<reason>); backoff <delay>, next attempt at <time>`.
 - Child state values: `waiting` (launched or adopted, not yet ready),
   `running` (ready), `backoff` (exited, relaunch pending), `not_started`
-  (could not be launched; a reason is recorded), `stopped` (stopped on
-  purpose), and `port_conflict` (defined in the schema; no current child
-  produces it).
+  (not launched; a fixed reason is recorded), `stopped` (stopped on
+  purpose), and `port_conflict` (a sidecar whose port an unknown process
+  holds; produced for the sidecars only, never for serve).
 
 ## 7. Durable state and heartbeat
 
@@ -191,6 +203,15 @@ fields and rendering are in the
   timeout and panic recovery. A corrupt, unreadable or wrong-version file, a
   timeout or a panic yields the `unreadable` verdict; the call still answers
   and the path states are unaffected.
+- **Sidecars and degraded start.** The sidecar entries flow through the same
+  state file and the same struct as serve's, so both surfaces show the same
+  names and states. serve's degraded start is two keys on its entry,
+  `started_degraded` and `missing_sidecars`, both omitted when unset, so the
+  absent-state and golden properties above still hold. They describe serve's
+  current process: they are cleared with the recorded process and carried
+  over when that process is adopted. The embedder's selected device (§16)
+  is the `device` key on its entry, under the same rules: omitted when no
+  embedder process is recorded, cleared with it, carried over on adoption.
 - **Not an availability signal.** The block plays no part in the query and
   ingest path states, and the query and ingest refusal gates skip the
   supervisor read entirely, so queries and ingest writes never pay for it.
@@ -201,18 +222,24 @@ fields and rendering are in the
   supervisor and wait, bounded, for it to stop its children and release the
   lock; if it ignores `SIGTERM` past the bound, `SIGKILL` it after an identity
   re-check; take the lock; stop every recorded child still alive with its
-  identity (children orphaned by a supervisor that died); record them stopped.
+  identity (children orphaned by a supervisor that died), in reverse start
+  order (serve, then the chunker, then the embedder); record them stopped.
 - **restart:** refuse unless the control record names a live,
   identity-verified supervisor; write the request; send it `SIGUSR1`; wait,
-  bounded, until the child's recorded PID changes. The supervisor stops the
-  child and launches it at once, with no backoff.
+  bounded, until the child's recorded PID changes. The supervisor stops only
+  the named child and launches it at once, with no backoff. A sidecar launch
+  that is held back (§6) makes `restart` fail with the recorded reason; the
+  supervisor keeps retrying it under the backoff. Restarting serve also ends
+  any readiness wait on serve (§16).
 
 ## 10. Least privilege
 
-- serve's environment is built from an empty set using one explicit
-  allowlist. Each entry is a fixed value or a pass-through by exact name (only
-  when set and non-empty). There is no prefix matching, nothing is inherited
-  and nothing is unset from an inherited environment.
+- Each child's environment is built from an empty set using that child's
+  explicit allowlist. Each entry is a fixed value, a pass-through by exact
+  name (only when set and non-empty), or a value the supervisor derives from
+  `supervisor.yaml` or the launch (absent when its source is empty). There
+  is no prefix matching, nothing is inherited and nothing is unset from an
+  inherited environment. The sidecar-specific entries are covered in §16.
 - No secret-bearing variable is on the allowlist, so the supervisor reads and
   passes no secret. The consequence is deliberate: supervised serve runs
   without the Slack tail.
@@ -224,10 +251,9 @@ fields and rendering are in the
 
 - Every recall-supervised log writer keeps at most four files of at most
   4 MB: `<writer>.log` and `.1`–`.3`. Five writers are budgeted —
-  `supervisor`, `serve` and `loop` (the respawn loop's `loop.log`, §14), plus
-  `embedder` and `chunker`, reserved for writers that do not run yet — 80 MB
-  in total, leaving 20 MB of headroom
-  inside the 100 MB budget.
+  `supervisor`, `loop` (the respawn loop's `loop.log`, §14) and the three
+  children, `serve`, `embedder` and `chunker` — 80 MB in total, leaving 20 MB
+  of headroom inside the 100 MB budget.
 - The supervisor's own log rotates before a write would pass the cap, so its
   files never exceed it.
 - A child writes straight to its log file, so the supervisor enforces the
@@ -251,15 +277,28 @@ them. See [Error handling](engineering-best-practices.md#error-handling).
 - **Injectable clock.** Every timer, sleep and timestamp goes through a clock
   interface; a fake clock fires timers when advanced, so backoff, heartbeat
   and stop-grace timing are tested without waiting.
-- **Injectable policy, log limits and environment lookup** in the Go API only.
-- **Fakes.** Process-level tests run the supervisor against a fake child that
-  answers HTTP on a test-owned port.
-- **The test-build hook.** Two link-time values, set only by test builds,
-  replace the child executable and the stop grace. Production builds leave
-  them empty.
+- **Injectable policy, log limits, environment lookup and device resolver**
+  in the Go API only. In-process tests give the device resolver stand-in
+  `nvidia-smi -L` text (or an error) through a listing function; no test
+  runs the real `nvidia-smi` (§16).
+- **Fakes.** Process-level tests run the supervisor against one fake child
+  program that plays each role from its arguments (serve, the embedder or the
+  chunker) and answers HTTP, including the sidecar health endpoints, on a
+  test-owned free port. Tests point `embedder.binary` and `chunker.binary` at
+  it; a foreign fake holding a sidecar port stands in for an unknown holder.
+- **The test-build hook.** Three link-time values, set only by test
+  builds, replace serve's executable (recall's own), the program run as
+  `nvidia-smi` for the device listing, and the stop grace. Production
+  builds leave them empty. The stand-in `nvidia-smi` inherits the
+  supervisor's environment, so a test picks its listing through a variable
+  it sets there; production reads no such variable. A test build that left
+  the `nvidia-smi` value empty would run the real one, so every test build
+  sets it. The sidecars always run their configured
+  binaries.
 
 Rationale for no production knob: no environment variable, config key or flag
-can redirect the child executable, change the stop grace or move the log caps.
+can redirect serve's executable or the device-listing program, change the
+stop grace or move the log caps.
 A knob that redirects which binary the supervisor launches would be a way to
 run arbitrary code under recall's supervision; the link-time hook keeps that
 out of every production binary.
@@ -374,3 +413,167 @@ bytes install copies.
   process they start by PID. The loop has test-only timing overrides that
   shrink its delays to milliseconds; the start command and autostart entry
   never set them, and they are not operator settings.
+
+## 16. Sidecar children
+
+The embedder (an embedding server on the GPU) and the chunker (an LLM server
+on the CPU) are supervised children like serve. The supervisor does not
+itself force the chunker onto the CPU: the operator's `chunker.args` carries
+llama-server's `--n-gpu-layers 0`, which keeps every layer on the CPU with a
+CPU or a CUDA build (see the operator guide's
+[§5](../operator/setup.md#5-chunking-sidecar-chunker)). Operator steps and the
+allowlist contents are in the operator guide's
+[Children and start order](../operator/setup.md#children-and-start-order),
+[Port conflicts](../operator/setup.md#port-conflicts) and
+[Child environments](../operator/setup.md#child-environments).
+
+- **Start order.** The embedder, then the chunker, then serve; shutdown runs
+  in reverse, so serve drains before the sidecars it calls go away. Both
+  sidecars get their loopback host and configured port as explicit
+  arguments, since neither binary's own default port is recall's default.
+- **Sidecars never gate serve.** serve's launch waits until both sidecars
+  are ready or `readiness_bound` expires, whichever comes first. The bound
+  is timed on the injectable clock from the supervisor's start. The wait also
+  ends when serve is adopted or a serve restart is requested, and once serve
+  has been launched it never applies again: every later serve relaunch is
+  immediate. Rationale: serve without its sidecars still answers status, a
+  chunker outage never affects queries, and serve's own availability probes
+  report a sidecar down and pick it back up when it returns, with no serve
+  restart. An embedder outage does refuse queries (every query mode
+  together, per serve's availability rules); holding serve would only add an
+  outage of status on top. A broken model, GPU or port must never take
+  status offline or need a serve restart to recover. The
+  bound exists only so a normal cold start does not launch serve degraded
+  for nothing.
+- **Degraded start is recorded, not hidden.** A serve launched while a
+  sidecar is not ready records `started_degraded` and the missing sidecars
+  in start order, whether the bound expired or serve was relaunched while a
+  sidecar was down (§8).
+- **Independent restarts.** Each child has its own relaunch policy and
+  backoff (§6). A sidecar's exit relaunches only that sidecar; serve is never
+  stopped, signalled or relaunched because of a sidecar. Rationale: a
+  sidecar crash must not cost serve's in-flight requests or its drain.
+- **Port conflicts on sidecar ports.** Before every sidecar launch the
+  supervisor reads the listeners on the sidecar's port (§5's socket-table
+  reading). Any listener there is a port conflict, whoever owns it: the
+  sidecar is recorded `port_conflict` with the port in its reason, no second
+  sidecar is launched, the holder is never signalled, and the check repeats
+  under the backoff (§6). Only start-time adoption (§4) takes over a running
+  sidecar, and only the recorded, identity-matched process; a launch never
+  adopts. Rationale: by the time a launch is due, the recorded process has
+  exited or was stopped, so a listener on the port is not one the supervisor
+  can vouch for. A port whose listeners cannot be
+  read counts as free, and the sidecar's own bind decides. Rationale: the
+  sidecar ports are common defaults other programs use, and never-kill-unknown
+  (§4) holds on every port. serve's port keeps the §5 behaviour: serve fails
+  to bind and backs off.
+- **The embedder's device.** Before every embedder launch and relaunch
+  the supervisor runs `nvidia-smi -L` and picks the device from that
+  listing:
+  - `embedder.device` set: that device, but only if the listing names it,
+    as a GPU (`GPU-<uuid>`) or a MIG device (`MIG-<uuid>`). Hex case is
+    ignored and the listed spelling is used.
+  - `embedder.device` unset: the first MIG device in listing order, else
+    the first GPU.
+
+  The chosen UUID becomes the embedder's `CUDA_VISIBLE_DEVICES`, the line
+  `embedder: device <uuid> (GPU <i>[, MIG device <j>])` goes to
+  `supervisor.log`, and the launch records the device in the embedder's
+  child state, from which both status surfaces show it (§8). The record
+  belongs to the launched process: it is cleared with it and kept when the
+  process is adopted.
+
+  When no device can be used the embedder is not launched. It is recorded
+  `not_started` with one of four fixed reasons, serve's readiness gate
+  counts it as not ready (so serve starts degraded once `readiness_bound`
+  expires), and the listing is taken again at each attempt under the
+  backoff, like any held-back launch (§6):
+
+  | Case | Reason |
+  |------|--------|
+  | `embedder.device` is set and a non-empty listing does not name it | `embedder.device is not listed by nvidia-smi -L` |
+  | The listing names no GPU and no MIG device, including the driver's `No devices were found`, whether or not `embedder.device` is set | `nvidia-smi -L lists no GPU or MIG device` |
+  | `nvidia-smi` is not found, exits non-zero, or does not finish within 10 s | `nvidia-smi -L could not be run` |
+  | A GPU or MIG line is not in the current format, a MIG line comes before any GPU line, or the output passes 1 MiB | `nvidia-smi -L output is not in the recognised format` |
+
+  The reasons name no device and no path; the underlying cause goes to
+  `supervisor.log` only, because the reason is copied verbatim to both
+  status surfaces. Causes include:
+  - Non-zero exit: `<program> -L: exit status N: first output line
+    "<line>"`, quoting the first non-blank line of stdout, else of
+    stderr, or ending `: no output` when both are blank.
+  - Unreadable listing: `line N not in the recognised format: "<line>"`,
+    or `<program> -L: output longer than <bytes> bytes` past 1 MiB.
+  - Timed out: `<program> -L: no result within 10s`.
+  - Not found: `<program> -L: ` followed by the exec error.
+
+  A quoted line is made one line and cut at 200 bytes, ending in `...`
+  when cut.
+
+  Design rules and their rationale:
+  - **Re-evaluated at every launch.** MIG layouts and device UUIDs change
+    when the GPU is repartitioned or the VM moves to another host. Taking
+    the listing at each launch means the embedder follows the current
+    layout with no config edit and no supervisor restart.
+  - **Never a silent move.** An override that is not listed is never
+    replaced by another device, and a failed or unreadable listing never
+    falls back to a guess. Rationale: the operator pinned that device for
+    a reason (for example, a MIG slice sized for the model); running on
+    another one could take a GPU another program owns, and the status
+    reason makes the problem visible instead.
+  - **Never the CPU.** There is no path that launches the embedder without
+    a device, and the supervisor never picks a CPU build. A resolver that
+    succeeds with no UUID is treated as `lists no GPU or MIG device`.
+    Rationale: the CPU embedder build wedged under the chunk-drain load,
+    which is worse than a visible outage. The supervisor cannot see an
+    embedder falling back to the CPU inside its own process; the
+    operator's [GPU proof](../operator/setup.md#gpu-proof) catches that.
+  - **No hard-coded UUID.** Device UUIDs are per host; nothing in recall
+    names one. The only source of a device is the listing, optionally
+    narrowed by `embedder.device`.
+  - **MIG first.** A host with MIG enabled exposes its usable capacity as
+    MIG devices; the parent GPU of a MIG-enabled card cannot run CUDA work
+    itself.
+  - **Current format only.** The parser accepts the current listing:
+    `GPU <n>: <name> (UUID: GPU-<uuid>)` lines, each followed by its
+    `MIG <profile> Device <n>: (UUID: MIG-<uuid>)` lines. The legacy MIG
+    form (`MIG-GPU-<uuid>/<gi>/<ci>`) makes the whole listing unreadable,
+    so the embedder is held back rather than run on the parent GPU. Other
+    lines are ignored.
+  - **Bounded and on the supervisor's PATH.** `nvidia-smi` is looked up on
+    the supervisor's own `PATH` at each run (under the respawn loop that is
+    `/usr/local/bin:/usr/bin:/bin`, §14), with no fixed-location fallback.
+    The run is bounded at 10 s; it runs on the supervisor's event loop, so
+    a hung `nvidia-smi` delays other supervision work by at most that long.
+  - **Fails closed.** In the Go API a nil device resolver runs no program
+    and refuses every embedder launch with `nvidia-smi -L could not be
+    run`; `recall supervise run` wires the `nvidia-smi` resolver
+    explicitly. A caller that forgets the resolver therefore never reaches
+    the real `nvidia-smi` and never launches the embedder without a device.
+- **Environment model.** Every child's allowlist is built from scratch
+  (§10).
+  - serve's TEI and LLM endpoints are derived from `embedder.port` and
+    `chunker.port` as loopback URLs, so serve always talks to the sidecars
+    this supervisor runs, on whatever ports they are configured on. They are
+    not pass-throughs, so the start command does not carry them.
+  - The embedder's `HF_ENDPOINT` is fixed to a closed loopback URL.
+    Rationale: the embedder honours no offline switch and, at every start,
+    looks up on the model hub any `sentence_*_config.json` file its cache
+    lacks. With the hub endpoint closed by construction, that lookup fails
+    locally and at once, so a sidecar start needs no network and can never
+    download into the cache.
+  - Only the embedder gets a library search path, and only
+    `embedder.runtime_lib_dir`. No entry can carry a CUDA `compat`
+    directory, and the config loader refuses a `runtime_lib_dir` that
+    directly holds a `libcuda.so*` entry, which every `compat` directory
+    does. Rationale: a forward-compatibility `libcuda` shadows the host
+    driver's, and a mismatch with the kernel driver breaks GPU start-up.
+  - The chunker gets a fixed `PATH` and `LANG` only.
+- **The model cache is never written.** The supervisor writes nothing into
+  the embedder's hub cache; in particular it never writes a stub
+  `sentence_*_config.json`. Rationale: a stub's `max_seq_length` would
+  silently cap how much text is embedded, with no error anywhere.
+- **Status.** Sidecar child state, serve's degraded start and the
+  embedder's selected device reach `recall status` and `recall_status`
+  through the shared struct (§8). The CLI table renders the degraded start
+  in serve's `DETAIL` and the device in the embedder's.

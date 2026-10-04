@@ -77,6 +77,63 @@ type SupervisorChildFixture struct {
 	RestartsLastHour int
 	LastExit         *supervise.ExitStatus
 	Backoff          *supervise.BackoffState
+
+	// StartedDegraded and MissingSidecars are serve's degraded start:
+	// its current process was launched before the named sidecars were
+	// ready. The supervisor records them on serve only, and names
+	// sidecars only with StartedDegraded set.
+	StartedDegraded bool
+	MissingSidecars []string
+
+	// Device is the embedder's selected device: the device its current
+	// process was launched on. The supervisor records it on a launched
+	// embedder only; nil means none (the embedder was not launched).
+	// The written state holds a copy.
+	Device *supervise.SelectedDevice
+}
+
+// SupervisorGPUDevice returns a whole-GPU selected device with the
+// placeholder GPU UUID (SupervisorFixtureGPUDevice) at gpuIndex.
+func SupervisorGPUDevice(gpuIndex int) *supervise.SelectedDevice {
+	return &supervise.SelectedDevice{UUID: SupervisorFixtureGPUDevice, GPUIndex: gpuIndex}
+}
+
+// SupervisorMIGDevice returns a MIG selected device with the placeholder
+// MIG UUID (SupervisorFixtureMIGDevice): MIG device migIndex on GPU
+// gpuIndex.
+func SupervisorMIGDevice(gpuIndex, migIndex int) *supervise.SelectedDevice {
+	return &supervise.SelectedDevice{UUID: SupervisorFixtureMIGDevice, GPUIndex: gpuIndex, MIGDeviceIndex: &migIndex}
+}
+
+// RunningEmbedderFixture returns a running embedder launched on device.
+func RunningEmbedderFixture(device *supervise.SelectedDevice) SupervisorChildFixture {
+	return SupervisorChildFixture{Name: supervise.ChildEmbedder, State: supervise.ChildRunning, Device: device}
+}
+
+// DeviceRefusedEmbedderFixture returns the embedder the supervisor did
+// not launch because no device could be used: not_started with reason
+// (one of the internal/supervise ReasonDevice* texts), no device, and
+// the listing due to be taken again at backoff's next attempt.
+func DeviceRefusedEmbedderFixture(reason string, backoff *supervise.BackoffState) SupervisorChildFixture {
+	return SupervisorChildFixture{
+		Name:    supervise.ChildEmbedder,
+		State:   supervise.ChildNotStarted,
+		Reason:  reason,
+		Backoff: backoff,
+	}
+}
+
+// DegradedServeFixture returns a running serve child that started
+// degraded with the named sidecars not ready (in start order, as the
+// supervisor records them): what status shows once readiness_bound
+// expired before those sidecars answered their health checks.
+func DegradedServeFixture(missing ...string) SupervisorChildFixture {
+	return SupervisorChildFixture{
+		Name:            supervise.ChildServe,
+		State:           supervise.ChildRunning,
+		StartedDegraded: true,
+		MissingSidecars: append([]string(nil), missing...),
+	}
 }
 
 // FreshSupervisorState returns a fixture whose heartbeat reads running
@@ -148,16 +205,40 @@ func BuildSupervisorState(f SupervisorStateFixture) (supervise.State, error) {
 		if _, dup := st.Children[c.Name]; dup {
 			return supervise.State{}, fmt.Errorf("supervisor state fixture: duplicate child %q", c.Name)
 		}
+		// Absent stays nil, so the built state equals what
+		// supervise.ReadState returns for it.
+		var missing []string
+		if len(c.MissingSidecars) > 0 {
+			missing = append(missing, c.MissingSidecars...)
+		}
 		st.Children[c.Name] = supervise.ChildState{
 			State:            c.State,
 			Reason:           c.Reason,
 			RestartsLastHour: c.RestartsLastHour,
 			LastExit:         c.LastExit,
 			Backoff:          c.Backoff,
+			StartedDegraded:  c.StartedDegraded,
+			MissingSidecars:  missing,
+			Device:           copyDevice(c.Device),
 			UpdatedAt:        beat,
 		}
 	}
 	return st, nil
+}
+
+// copyDevice returns a copy of d (nil for nil) that shares nothing with
+// it, so a caller reusing a device across fixtures cannot change a state
+// already built.
+func copyDevice(d *supervise.SelectedDevice) *supervise.SelectedDevice {
+	if d == nil {
+		return nil
+	}
+	out := *d
+	if d.MIGDeviceIndex != nil {
+		idx := *d.MIGDeviceIndex
+		out.MIGDeviceIndex = &idx
+	}
+	return &out
 }
 
 // WriteSupervisorState writes the fixture's state into stateDir through

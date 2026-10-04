@@ -47,10 +47,8 @@
 #   XDG_DATA_HOME                       and non-empty
 #   RECALL_STATE_DIR                    the caller's, only when set and
 #                                       non-empty
-#   TMPDIR, RECALL_TEI_ENDPOINT,        the caller's, each only when set
-#   RECALL_LLM_ENDPOINT,                and non-empty
-#   RECALL_QUERY_LOG,
-#   RECALL_INVOCATION_LOG_CAP
+#   TMPDIR, RECALL_QUERY_LOG,           the caller's, each only when set
+#   RECALL_INVOCATION_LOG_CAP           and non-empty
 #
 # Why each is carried:
 #   - HOME and the three XDG variables: the loop's control directory
@@ -65,11 +63,12 @@
 #     XDG_DATA_HOME, then HOME), the same order every recall command
 #     uses. The supervisor resolves it and hands serve an explicit
 #     --state-dir; serve's own environment never holds it.
-#   - TMPDIR and the four RECALL_* serve settings: the supervisor passes
-#     exactly these (plus HOME, a fixed PATH and LANG) to serve from its
-#     own environment (its serve allowlist), so carrying them is what lets
-#     a supervised serve use a non-default TEI or LLM endpoint, query log
-#     or invocation-log cap. None is a secret.
+#   - TMPDIR and the two RECALL_* serve settings: the supervisor passes
+#     exactly these (plus HOME) to serve from its own environment (its
+#     serve allowlist), so carrying them is what lets a supervised serve
+#     use a non-default query log or invocation-log cap. None is a secret.
+#     Serve's TEI and LLM endpoints are not carried: the supervisor sets
+#     them from embedder.port and chunker.port in supervisor.yaml.
 # Nothing else is carried: no prefix matching, no secret, no session or
 # display variable. The autostart entry runs this same command, so after a
 # login the loop carries what the desktop session sets: a variable set
@@ -97,7 +96,7 @@ readonly MINIMAL_LANG=C.UTF-8
 readonly CARRIED_VARS=(
 	XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
 	RECALL_STATE_DIR
-	TMPDIR RECALL_TEI_ENDPOINT RECALL_LLM_ENDPOINT RECALL_QUERY_LOG RECALL_INVOCATION_LOG_CAP
+	TMPDIR RECALL_QUERY_LOG RECALL_INVOCATION_LOG_CAP
 )
 
 # fail MESSAGE: print MESSAGE on stderr and exit 1.

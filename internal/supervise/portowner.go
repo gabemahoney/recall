@@ -63,9 +63,8 @@ func (l PortListener) acceptsLoopbackV4() bool {
 // PortListeners returns the listening TCP sockets (IPv4 and IPv6, any
 // local address) on port. An empty result means nothing listens on it.
 //
-// Readiness reads it through childOwnsLoopbackListener. Exported, it is
-// the primitive for detecting an unknown listener (a port conflict) on a
-// supervised child's port, which has no production caller yet.
+// Readiness reads it through childOwnsLoopbackListener; the sidecar
+// port-conflict check reads it through PortListening.
 func PortListeners(port int) ([]PortListener, error) {
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", port)
@@ -98,9 +97,9 @@ func PortListeners(port int) ([]PortListener, error) {
 
 // PortListening reports whether anything listens on TCP port.
 //
-// It is the primitive for detecting an unknown listener (a port conflict)
-// on a supervised child's port, which has no production caller yet.
-// Readiness uses childOwnsLoopbackListener instead.
+// The supervisor calls it before every sidecar launch: any listener there
+// is a port conflict, since no process of the sidecar's is recorded at a
+// launch. Readiness uses childOwnsLoopbackListener instead.
 func PortListening(port int) (bool, error) {
 	ls, err := PortListeners(port)
 	return len(ls) > 0, err
@@ -111,8 +110,6 @@ func PortListening(port int) (bool, error) {
 // other process (including one the caller cannot inspect) is not owned
 // by pid.
 //
-// It is the primitive for detecting an unknown listener (a port conflict)
-// on a supervised child's port, which has no production caller yet.
 // Readiness uses childOwnsLoopbackListener instead, which counts only
 // listeners a connection to 127.0.0.1:port reaches.
 func PortOwnedBy(port, pid int) (bool, error) {

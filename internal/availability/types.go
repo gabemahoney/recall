@@ -155,14 +155,16 @@ type SupervisorStatus struct {
 
 // SupervisorChild is one child's recorded supervision state.
 type SupervisorChild struct {
-	// Name is the child's name (e.g. "serve").
+	// Name is the child's name: serve, embedder or chunker.
 	Name string `json:"name"`
 
 	// State is one supervise.ChildStatus value: running, waiting,
-	// backoff, port_conflict, not_started or stopped.
+	// backoff, port_conflict, not_started or stopped. port_conflict is
+	// a sidecar whose port an unknown process holds.
 	State string `json:"state"`
 
-	// Reason says why, when the state carries one (not_started).
+	// Reason says why, when the state carries one (not_started, and
+	// port_conflict naming the port).
 	Reason string `json:"reason,omitempty"`
 
 	// RestartsLastHour is the supervisor's recorded count of relaunches
@@ -172,8 +174,33 @@ type SupervisorChild struct {
 	// LastExit is how the child's last process ended, when one has.
 	LastExit *SupervisorChildExit `json:"last_exit,omitempty"`
 
-	// Backoff is the pending relaunch while the child is in backoff.
+	// Backoff is the pending relaunch while the child is in backoff, or
+	// the next attempt while a sidecar is held back (port_conflict, or
+	// not_started for want of a device).
 	Backoff *SupervisorChildBackoff `json:"backoff,omitempty"`
+
+	// StartedDegraded (serve only) is true when serve's current process
+	// was launched before every sidecar was ready. Absent otherwise.
+	StartedDegraded bool `json:"started_degraded,omitempty"`
+
+	// MissingSidecars (serve only) names the sidecars not ready at that
+	// launch, in start order (embedder, chunker). Absent unless
+	// StartedDegraded.
+	MissingSidecars []string `json:"missing_sidecars,omitempty"`
+
+	// Device (embedder only) is the device the embedder's current process
+	// was launched on, chosen from `nvidia-smi -L` at that launch. Absent
+	// while no embedder process is recorded.
+	Device *SupervisorChildDevice `json:"device,omitempty"`
+}
+
+// SupervisorChildDevice is the embedder's selected device: its UUID as
+// `nvidia-smi -L` lists it, the GPU index, and for a MIG device its MIG
+// device index, so an operator can match it to its row in `nvidia-smi`.
+type SupervisorChildDevice struct {
+	UUID           string `json:"uuid"`
+	GPUIndex       int    `json:"gpu_index"`
+	MIGDeviceIndex *int   `json:"mig_device_index,omitempty"`
 }
 
 // SupervisorChildExit is a child's recorded last exit. At most one of

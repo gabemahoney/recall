@@ -1,0 +1,311 @@
+package supervise_test
+
+// Scope: each sidecar's own supervision (SR-16.2, SR-16.4, Epic 4 AC 1),
+// table-driven over the embedder and the chunker. A real supervisor (the
+// testkit hook binary) runs the fake as serve and as both sidecars;
+// asserted from the fakes' records and the durable child state:
+//
+//   - a killed sidecar is relaunched after the production first delay,
+//     within the first-relaunch bound, with its exit and restart in its
+//     record; repeated failure puts it in backoff with growing
+//     consecutive failures; serve and the other sidecar keep their PIDs
+//     throughout and serve is never signalled or relaunched;
+//   - a supervisor SIGKILLed while the sidecars run is replaced by one
+//     that adopts them: no second sidecar launch, never recorded as a
+//     port conflict or not started, serve's PID unchanged, the embedder's
+//     recorded device kept without a new device listing;
+//   - `recall supervise restart embedder|chunker` restarts only that
+//     child: a new PID for it, the same PIDs for serve and the other
+//     sidecar;
+//   - serve relaunched while a sidecar is down (after serve's first
+//     launch) is relaunched at once, never held for the readiness bound,
+//     and its record names that sidecar as missing at that launch.
+//
+// Not here: single instance with sidecars (supervisor_test.go), start
+// order and the readiness bound (sidecar_start_test.go), port conflicts
+// (sidecar_portconflict_test.go), the CLI's restart argument handling
+// (cmd/recall).
+
+import (
+	"reflect"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/supervise"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// restartQuickExitCode is the status a sidecar fake exits with at once
+// in the repeated-failure case.
+const restartQuickExitCode = 7
+
+// restartSidecars are the cases of every test here.
+var restartSidecars = []string{supervise.ChildEmbedder, supervise.ChildChunker}
+
+// restartOther returns the sidecar that is not child.
+func restartOther(child string) string {
+	if child == supervise.ChildEmbedder {
+		return supervise.ChildChunker
+	}
+	return supervise.ChildEmbedder
+}
+
+// restartRequireUnchanged fails unless each named child still runs as the
+// PID in before, and serve was never signalled or launched again.
+func restartRequireUnchanged(t *testing.T, h *testkit.SupervisorHarness, before supervise.State, children ...string) {
+	t.Helper()
+	st, err := h.ReadState()
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	for _, child := range children {
+		want := before.Children[child]
+		if got := st.Children[child]; got.PID != want.PID || got.State != supervise.ChildRunning {
+			t.Errorf("%s: pid %d state %q; want pid %d still running", child, got.PID, got.State, want.PID)
+		}
+		if !testkit.ProcessMatches(want.PID, want.StartIdentity) {
+			t.Errorf("%s pid %d is gone", child, want.PID)
+		}
+	}
+	serve := before.Children[supervise.ChildServe]
+	if sigs := h.FakeSignals(serve.PID); len(sigs) != 0 {
+		t.Errorf("serve pid %d received %v; a sidecar's supervision must never touch serve", serve.PID, sigs)
+	}
+	if recs := h.FakeRecords(); len(recs) != 1 {
+		t.Errorf("%d serve launches; want 1 (serve is never relaunched because of a sidecar)", len(recs))
+	}
+	if cs := st.Children[supervise.ChildServe]; cs.RestartsLastHour != 0 {
+		t.Errorf("serve restarts_last_hour = %d; want 0", cs.RestartsLastHour)
+	}
+}
+
+func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
+	t.Parallel()
+	for _, child := range restartSidecars {
+		t.Run(child, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			sup := h.StartSupervisor()
+			before := h.WaitAllRunning(supStartupBound)
+			first := before.Children[child]
+
+			killedAt := time.Now()
+			h.KillFakeOf(child, first.PID)
+			second := h.WaitChild(child, "relaunched with a new pid", supRelaunchBound, func(cs supervise.ChildState) bool {
+				return cs.PID > 0 && cs.PID != first.PID
+			})
+			if elapsed := time.Since(killedAt); elapsed < supervise.FirstRestartDelay {
+				t.Errorf("%s relaunched %s after the kill; want the production first delay %s", child, elapsed, supervise.FirstRestartDelay)
+			}
+			running := h.WaitChildRunning(child, supStartupBound)
+			if running.PID != second.PID {
+				t.Fatalf("%s pid changed again: %d after relaunch, %d running", child, second.PID, running.PID)
+			}
+			if running.RestartsLastHour != 1 || running.LastExit == nil || running.LastExit.Signal != syscall.SIGKILL.String() {
+				t.Errorf("%s after the relaunch: restarts_last_hour %d last_exit %+v; want 1 and a SIGKILL exit", child, running.RestartsLastHour, running.LastExit)
+			}
+			restartRequireUnchanged(t, h, before, supervise.ChildServe, restartOther(child))
+
+			// Repeated failure: from now on each launch exits at once.
+			h.SetFakeBehaviorOf(child, testkit.SupervisorFakeBehavior{ExitOnStart: true, ExitCode: restartQuickExitCode})
+			h.KillFakeOf(child, running.PID)
+			const failures = 3 // the kill after a short run, the relaunch after it, and that relaunch's quick exit
+			backoff := h.WaitChild(child, "backing off after repeated failures", supRelaunchBound+supervise.FirstRestartDelay*2, func(cs supervise.ChildState) bool {
+				return cs.State == supervise.ChildBackoff && cs.ConsecutiveFailures >= failures
+			})
+			if backoff.ConsecutiveFailures != failures || backoff.RestartsLastHour != 2 {
+				t.Errorf("%s in backoff: consecutive_failures %d restarts_last_hour %d; want %d and 2", child, backoff.ConsecutiveFailures, backoff.RestartsLastHour, failures)
+			}
+			if want := supervise.DefaultRestartPolicy.Delay(failures); backoff.Backoff == nil || time.Duration(backoff.Backoff.Delay) != want {
+				t.Errorf("%s backoff = %+v; want delay %s", child, backoff.Backoff, want)
+			}
+			if le := backoff.LastExit; le == nil || le.Code == nil || *le.Code != restartQuickExitCode {
+				t.Errorf("%s last_exit = %+v; want code %d", child, le, restartQuickExitCode)
+			}
+			restartRequireUnchanged(t, h, before, supervise.ChildServe, restartOther(child))
+			if sup.Exited() {
+				t.Errorf("supervisor exited (code %d)", sup.ExitCode())
+			}
+		})
+	}
+}
+
+func TestSupervisorAdoptsSidecarsAfterSupervisorKilled(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	first := h.StartSupervisor()
+	before := h.WaitAllRunning(supStartupBound)
+	first.Kill(t)
+
+	// The new supervisor adopts all three; no state read on the way may
+	// show a sidecar refused or not started.
+	second := h.StartSupervisor()
+	var refused []string
+	watch := func(st supervise.State) {
+		for _, child := range restartSidecars {
+			if cs := st.Children[child]; cs.State == supervise.ChildPortConflict || cs.State == supervise.ChildBackoff ||
+				(cs.State == supervise.ChildNotStarted && cs.Reason != supervise.ReasonSupervisorStarting) {
+				refused = append(refused, child+" "+string(cs.State)+" "+cs.Reason)
+			}
+		}
+	}
+	h.WaitState("every child adopted by the new supervisor and running", supStartupBound, func(st supervise.State) bool {
+		watch(st)
+		if st.Heartbeat.SupervisorPID != second.PID {
+			return false
+		}
+		for _, child := range supervise.SupervisedChildren() {
+			cs := st.Children[child]
+			if cs.PID != before.Children[child].PID || !cs.Adopted || cs.State != supervise.ChildRunning {
+				return false
+			}
+		}
+		return true
+	})
+	deadline := time.Now().Add(supWatchWindow)
+	for time.Now().Before(deadline) {
+		if st, err := h.ReadState(); err == nil {
+			watch(st)
+		}
+		time.Sleep(supervisorPoll)
+	}
+	if len(refused) > 0 {
+		t.Errorf("adopted sidecars were recorded as %v; want adopted, never a port conflict", refused)
+	}
+	for _, child := range supervise.SupervisedChildren() {
+		if recs := h.FakeRecordsOf(child); len(recs) != 1 {
+			t.Errorf("%d %s launches; want 1 (adoption launches nothing)", len(recs), child)
+		}
+		if sigs := h.FakeSignalsOf(child, before.Children[child].PID); len(sigs) != 0 {
+			t.Errorf("adopted %s received %v", child, sigs)
+		}
+	}
+	restartRequireUnchanged(t, h, before, supervise.SupervisedChildren()...)
+	st, err := h.ReadState()
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if got, want := st.Children[supervise.ChildEmbedder].Device, before.Children[supervise.ChildEmbedder].Device; want == nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("adopted embedder device %+v; want the device it was launched on, %+v", got, want)
+	}
+	if calls := h.NvidiaSMICalls(); len(calls) != 1 {
+		t.Errorf("nvidia-smi stand-in ran %d times; want once (the first launch; adoption takes no listing)", len(calls))
+	}
+	if second.Exited() {
+		t.Errorf("new supervisor exited (code %d)\nstderr: %s", second.ExitCode(), second.Stderr())
+	}
+}
+
+func TestSupervisorRestartSidecar(t *testing.T) {
+	t.Parallel()
+	for _, child := range restartSidecars {
+		t.Run(child, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			sup := h.StartSupervisor()
+			before := h.WaitAllRunning(supStartupBound)
+			old := before.Children[child]
+
+			res := h.RunCLI(supCLIBound, "supervise", "restart", child)
+			if res.ExitCode != 0 {
+				t.Fatalf("supervise restart %s exited %d\nstderr: %s", child, res.ExitCode, res.Stderr)
+			}
+			st, err := h.ReadState()
+			if err != nil {
+				t.Fatalf("read state: %v", err)
+			}
+			newPID := st.Children[child].PID
+			if newPID <= 0 || newPID == old.PID {
+				t.Fatalf("%s pid after restart = %d; want a new pid (was %d)", child, newPID, old.PID)
+			}
+			for _, pid := range []int{old.PID, newPID} {
+				if !strings.Contains(res.Stdout, strconv.Itoa(pid)) {
+					t.Errorf("restart stdout %q does not name pid %d", res.Stdout, pid)
+				}
+			}
+			testkit.WaitProcessGone(t, old.PID, old.StartIdentity, supExitBound)
+			if sigs := h.FakeSignalsOf(child, old.PID); !supContains(sigs, syscall.SIGTERM.String()) {
+				t.Errorf("old %s received %v; want SIGTERM", child, sigs)
+			}
+			running := h.WaitChildRunning(child, supStartupBound)
+			if running.PID != newPID {
+				t.Errorf("running %s pid %d, want the restarted pid %d", child, running.PID, newPID)
+			}
+			if running.RestartsLastHour != 1 || running.ConsecutiveFailures != 0 {
+				t.Errorf("%s after restart: restarts_last_hour %d consecutive_failures %d; want 1 and 0", child, running.RestartsLastHour, running.ConsecutiveFailures)
+			}
+			if recs := h.FakeRecordsOf(child); len(recs) != 2 {
+				t.Errorf("%d %s launches; want 2 (the first and the restart)", len(recs), child)
+			}
+			restartRequireUnchanged(t, h, before, supervise.ChildServe, restartOther(child))
+			if st.Heartbeat.SupervisorPID != sup.PID || sup.Exited() {
+				t.Errorf("heartbeat names supervisor %d (exited %v); want the same supervisor %d still running", st.Heartbeat.SupervisorPID, sup.Exited(), sup.PID)
+			}
+		})
+	}
+}
+
+func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
+	t.Parallel()
+	for _, child := range restartSidecars {
+		t.Run(child, func(t *testing.T) {
+			t.Parallel()
+			// A bound far beyond every wait here: a serve held for it would
+			// time the waits out.
+			const bound = time.Minute
+			h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessReadinessBound(bound))
+			h.StartSupervisor()
+			before := h.WaitAllRunning(supStartupBound)
+			first := before.Children[supervise.ChildServe]
+			if first.StartedDegraded || len(first.MissingSidecars) != 0 {
+				t.Fatalf("first serve start: started_degraded %v missing_sidecars %v; want a start with both sidecars ready", first.StartedDegraded, first.MissingSidecars)
+			}
+
+			// Take the sidecar down: its relaunch never answers its health
+			// check, so it stays not ready.
+			h.SetFakeBehaviorOf(child, testkit.SupervisorFakeBehavior{Unhealthy: true})
+			h.KillFakeOf(child, before.Children[child].PID)
+			down := h.WaitChild(child, "relaunched and not ready", supRelaunchBound, func(cs supervise.ChildState) bool {
+				return cs.PID > 0 && cs.PID != before.Children[child].PID && cs.State == supervise.ChildWaiting
+			})
+
+			killedAt := time.Now()
+			h.KillFake(first.PID)
+			var held []string
+			serve := h.WaitServe("relaunched with a new pid", supRelaunchBound, func(cs supervise.ChildState) bool {
+				if cs.Reason == supervise.ReasonAwaitingSidecars {
+					held = append(held, cs.Reason)
+				}
+				return cs.PID > 0 && cs.PID != first.PID
+			})
+			if elapsed := time.Since(killedAt); elapsed >= bound {
+				t.Errorf("serve relaunched %s after the kill; want at once, not held for readiness_bound %s", elapsed, bound)
+			}
+			if len(held) > 0 {
+				t.Errorf("serve was recorded %q while relaunching; a serve already launched once is never held again", held[0])
+			}
+			if !serve.StartedDegraded {
+				t.Errorf("relaunched serve started_degraded is false; want a degraded start (%s was down)", child)
+			}
+			if got := strings.Join(serve.MissingSidecars, ","); got != child {
+				t.Errorf("relaunched serve missing_sidecars = %q, want exactly %q", got, child)
+			}
+			if recs := h.FakeRecords(); len(recs) != 2 {
+				t.Errorf("%d serve launches; want 2 (the first and the relaunch)", len(recs))
+			}
+
+			// The sidecar is still the not-ready relaunch: nothing about
+			// serve's relaunch touched it.
+			st, err := h.ReadState()
+			if err != nil {
+				t.Fatalf("read state: %v", err)
+			}
+			if cs := st.Children[child]; cs.PID != down.PID || cs.ReadyAt != nil {
+				t.Errorf("%s pid %d ready_at %v; want the same not-ready pid %d", child, cs.PID, cs.ReadyAt, down.PID)
+			}
+		})
+	}
+}

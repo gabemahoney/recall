@@ -1,35 +1,61 @@
 package supervise_test
 
-// Scope: serve's environment under supervision (SR-15.3, SR-15.1, SR-15.2).
-// A real supervisor (the testkit hook binary) launches the fake child with
-// sentinels in the supervisor's own environment; the fake records the
-// environment it actually received. Asserted: it equals the exported
-// allowlist (supervise.ServeEnvAllowlist) exactly, and no sentinel name or
-// generated value reaches serve, the state or the logs.
+// Scope: every supervised child's environment (SR-15.3, SR-15.1, SR-15.2,
+// SR-16.5). A real supervisor (the testkit hook binary) launches the fake
+// as serve, embedder and chunker with a deliberately polluted environment
+// of its own: secret-shaped sentinels, a library search path holding a
+// CUDA compat directory, model-hub variables, a device restriction and an
+// unrelated variable. Each fake records the environment it actually
+// received. Asserted, per child, with and without
+// embedder.runtime_lib_dir: it equals that child's exported allowlist
+// (supervise.ServeEnvAllowlist, EmbedderEnvAllowlist, ChunkerEnvAllowlist)
+// exactly, with the derived values spelled out independently (serve's
+// endpoints on the configured sidecar ports, the embedder's library path
+// equal to runtime_lib_dir and absent without it, its HF_ENDPOINT a
+// loopback URL nothing listens on, its device the one the nvidia-smi
+// stand-in's default listing gives), and its variable names are the
+// literal set the case pins; each allowlist's entries are themselves
+// pinned literally (name and kind); only the embedder has a library path;
+// no value holds a compat path segment; and no sentinel name or generated
+// value reaches a child, the state or the logs.
 //
 // Every secret-shaped value is generated at run time, and no failure
 // message in this file prints a value: mismatches are reported by variable
 // name only.
 //
-// Not here: the supervisor's process behaviour (supervisor_test.go).
+// Not here: the supervisor's process behaviour (supervisor_test.go); the
+// children's argv and offline start (argv_test.go).
 
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/supervisorfake"
 )
 
 // envArbitraryVarName is a variable no allowlist entry names.
 const envArbitraryVarName = "RECALL_SUPERVISE_ENV_TEST_ARBITRARY"
+
+// envCompatSegment is the path segment of a CUDA forward-compatibility
+// directory, which no child's environment may name.
+const envCompatSegment = "compat"
+
+// Model-hub variables the supervisor's environment carries as pollution;
+// none is on any allowlist.
+var envHubVars = []string{"HF_HOME", "HF_HUB_OFFLINE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE"}
 
 // envGenerated returns prefix plus 24 random bytes in hex.
 func envGenerated(t *testing.T, prefix string) string {
@@ -49,78 +75,20 @@ func envSplit(t *testing.T, entries []string) map[string]string {
 	for i, e := range entries {
 		name, value, ok := strings.Cut(e, "=")
 		if !ok {
-			t.Errorf("serve environment entry %d has no '='", i)
+			t.Errorf("environment entry %d has no '='", i)
 			continue
 		}
 		if _, dup := out[name]; dup {
-			t.Errorf("serve environment names %s more than once", name)
+			t.Errorf("environment names %s more than once", name)
 		}
 		out[name] = value
 	}
 	return out
 }
 
-func TestServeEnvironmentIsExactlyTheAllowlist(t *testing.T) {
-	t.Parallel()
-
-	// Sentinels in the supervisor's environment that serve must not get:
-	// an arbitrary variable, each Slack token variable (the Socket Mode
-	// app and bot tokens and the backfill token; token-shaped, generated
-	// now) and the global state-directory variable.
-	type sentinel struct{ name, value string }
-	sentinels := []sentinel{
-		{envArbitraryVarName, envGenerated(t, "arbitrary-")},
-		{slack.AppTokenEnvVar, envGenerated(t, slack.AppTokenPrefix)},
-		{slack.BotTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
-		{slack.BackfillTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
-	}
-	// Allowlisted variables set to values serve must (pass-through) or
-	// must not (fixed) receive. One pass-through is set empty: an empty
-	// value is not passed.
-	supervisorEnv := []string{
-		"PATH=" + envGenerated(t, "/sentinel-path-"),
-		"LANG=" + envGenerated(t, "sentinel-lang-"),
-		config.TEIEndpointEnvVar + "=" + envGenerated(t, "http://127.0.0.1:1/tei-"),
-		config.LLMEndpointEnvVar + "=" + envGenerated(t, "http://127.0.0.1:1/llm-"),
-		config.InvocationLogCapEnvVar + "=" + envGenerated(t, "cap-"),
-		config.QueryLogEnvVar + "=",
-	}
-	for _, s := range sentinels {
-		supervisorEnv = append(supervisorEnv, s.name+"="+s.value)
-	}
-	generated := append([]sentinel(nil), sentinels...)
-	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessEnv(supervisorEnv...))
-	// The harness pins the state-directory variable to a test-owned path;
-	// it is a sentinel too.
-	stateDirValue, ok := h.LookupEnv(config.StateDirEnvVar)
-	if !ok || stateDirValue == "" {
-		t.Fatalf("harness does not set %s", config.StateDirEnvVar)
-	}
-	sentinels = append(sentinels, sentinel{config.StateDirEnvVar, stateDirValue})
-
-	sup, serve := supStartRunning(t, h)
-	rec := h.FakeRecord(serve.PID)
-	got := envSplit(t, rec.Env)
-
-	// The expectation, straight from the exported definition: fixed
-	// entries carry their value; pass-through entries carry the
-	// supervisor's value when set and non-empty.
-	want := map[string]string{}
-	for _, e := range supervise.ServeEnvAllowlist {
-		if !e.PassThrough {
-			want[e.Name] = e.Value
-			continue
-		}
-		if v, ok := h.LookupEnv(e.Name); ok && v != "" {
-			want[e.Name] = v
-		}
-	}
-	// Not vacuous: every allowlist entry but the empty one is expected.
-	if len(want) != len(supervise.ServeEnvAllowlist)-1 {
-		t.Fatalf("expected %d allowlisted variables, built %d; the test no longer sets every pass-through", len(supervise.ServeEnvAllowlist)-1, len(want))
-	}
-
-	var extra, missing, differ []string
+// envDiff returns the names extra in got, missing from it, and with a
+// different value, each sorted.
+func envDiff(got, want map[string]string) (extra, missing, differ []string) {
 	for name := range got {
 		if _, ok := want[name]; !ok {
 			extra = append(extra, name)
@@ -138,18 +106,260 @@ func TestServeEnvironmentIsExactlyTheAllowlist(t *testing.T) {
 	sort.Strings(extra)
 	sort.Strings(missing)
 	sort.Strings(differ)
-	if len(extra)+len(missing)+len(differ) > 0 {
-		t.Errorf("serve environment differs from the allowlist (names only): extra %v, missing %v, wrong value %v", extra, missing, differ)
+	return extra, missing, differ
+}
+
+// envHasSegment reports whether any path in value (a single path or a
+// colon-separated list) has the segment seg.
+func envHasSegment(value, seg string) bool {
+	for _, p := range strings.Split(value, ":") {
+		for _, part := range strings.Split(p, "/") {
+			if part == seg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
+	t.Parallel()
+	// received pins, literally, the variable names each child gets in the
+	// case's polluted environment (RECALL_QUERY_LOG is set empty there,
+	// so serve does not get it).
+	cases := []struct {
+		name    string
+		variant testkit.SupervisorConfigVariant
+		// libDir: the variant sets embedder.runtime_lib_dir (and a device).
+		libDir bool
+		// device: the embedder's device under the nvidia-smi stand-in's
+		// default listing (the override when the variant sets one, else
+		// the listing's first MIG device).
+		device   string
+		received map[string][]string
+	}{
+		{
+			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true, device: testkit.SupervisorFixtureGPUDevice,
+			received: map[string][]string{
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
+				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
+				"chunker":  {"PATH", "LANG"},
+			},
+		},
+		{
+			name: "runtime_lib_dir unset", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
+			received: map[string][]string{
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
+				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
+				"chunker":  {"PATH", "LANG"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.device, tc.received)
+		})
+	}
+}
+
+// TestChildEnvAllowlistsArePinned pins every exported allowlist entry
+// literally, by name and kind (fixed value, pass-through, or derived from
+// a named source), so an entry added, dropped or changed in env.go fails
+// here even when the polluted environment above does not set it.
+func TestChildEnvAllowlistsArePinned(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		child     string
+		allowlist []supervise.EnvEntry
+		want      []string
+	}{
+		{
+			child:     "serve",
+			allowlist: supervise.ServeEnvAllowlist,
+			want: []string{
+				"HOME pass-through",
+				"PATH = /usr/local/bin:/usr/bin:/bin",
+				"LANG = C.UTF-8",
+				"TMPDIR pass-through",
+				"RECALL_TEI_ENDPOINT from embedder.port",
+				"RECALL_LLM_ENDPOINT from chunker.port",
+				"RECALL_QUERY_LOG pass-through",
+				"RECALL_INVOCATION_LOG_CAP pass-through",
+			},
+		},
+		{
+			child:     "embedder",
+			allowlist: supervise.EmbedderEnvAllowlist,
+			want: []string{
+				"HOME pass-through",
+				"PATH = /usr/local/bin:/usr/bin:/bin",
+				"LANG = C.UTF-8",
+				"HF_ENDPOINT = http://127.0.0.1:1",
+				"LD_LIBRARY_PATH from embedder.runtime_lib_dir",
+				"CUDA_VISIBLE_DEVICES from device",
+			},
+		},
+		{
+			child:     "chunker",
+			allowlist: supervise.ChunkerEnvAllowlist,
+			want: []string{
+				"PATH = /usr/local/bin:/usr/bin:/bin",
+				"LANG = C.UTF-8",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.child, func(t *testing.T) {
+			t.Parallel()
+			var got []string
+			for _, e := range tc.allowlist {
+				switch {
+				case e.From != "":
+					got = append(got, e.Name+" from "+string(e.From))
+				case e.PassThrough:
+					got = append(got, e.Name+" pass-through")
+				default:
+					got = append(got, e.Name+" = "+e.Value)
+				}
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("%s allowlist:\n%s\nwant:\n%s", tc.child, strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
+			}
+		})
+	}
+}
+
+func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, device string, pinnedNames map[string][]string) {
+	t.Helper()
+	// Sentinels in the supervisor's environment that no child may get: an
+	// arbitrary variable, each Slack token variable (the Socket Mode app
+	// and bot tokens and the backfill token; token-shaped, generated now),
+	// the model-hub variables and a device restriction.
+	type sentinel struct{ name, value string }
+	sentinels := []sentinel{
+		{envArbitraryVarName, envGenerated(t, "arbitrary-")},
+		{slack.AppTokenEnvVar, envGenerated(t, slack.AppTokenPrefix)},
+		{slack.BotTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
+		{slack.BackfillTokenEnvVar, envGenerated(t, slack.BotTokenPrefix)},
+		{supervise.EmbedderDeviceEnvVar, envGenerated(t, "sentinel-device-")},
+	}
+	for _, name := range envHubVars {
+		sentinels = append(sentinels, sentinel{name, envGenerated(t, "/sentinel-hub-")})
+	}
+	// A library search path whose first entry is a CUDA compat directory.
+	compatDir := filepath.Join(t.TempDir(), "cuda", envCompatSegment)
+	// Allowlisted variables set to values a child must (pass-through) or
+	// must not (fixed or derived) receive. One pass-through is set empty:
+	// an empty value is not passed.
+	supervisorEnv := []string{
+		"PATH=" + envGenerated(t, "/sentinel-path-"),
+		"LANG=" + envGenerated(t, "sentinel-lang-"),
+		config.TEIEndpointEnvVar + "=" + envGenerated(t, "http://127.0.0.1:1/tei-"),
+		config.LLMEndpointEnvVar + "=" + envGenerated(t, "http://127.0.0.1:1/llm-"),
+		supervise.EmbedderHFEndpointEnvVar + "=" + envGenerated(t, "https://hub.example.invalid/"),
+		supervise.EmbedderLibraryPathEnvVar + "=" + compatDir + ":" + envGenerated(t, "/sentinel-lib-"),
+		config.InvocationLogCapEnvVar + "=" + envGenerated(t, "cap-"),
+		config.QueryLogEnvVar + "=",
+	}
+	for _, s := range sentinels {
+		supervisorEnv = append(supervisorEnv, s.name+"="+s.value)
+	}
+	generated := append([]sentinel(nil), sentinels...)
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessVariant(variant), testkit.WithSupervisorHarnessEnv(supervisorEnv...))
+	if got := h.Config.Embedder.RuntimeLibDir != ""; got != libDir {
+		t.Fatalf("variant %s: runtime_lib_dir set = %v, the case needs %v", variant, got, libDir)
+	}
+	// The harness pins the state-directory variable to a test-owned path;
+	// it is a sentinel too.
+	stateDirValue, ok := h.LookupEnv(config.StateDirEnvVar)
+	if !ok || stateDirValue == "" {
+		t.Fatalf("harness does not set %s", config.StateDirEnvVar)
+	}
+	sentinels = append(sentinels, sentinel{config.StateDirEnvVar, stateDirValue})
+
+	sup := h.StartSupervisor()
+	st := h.WaitAllRunning(supStartupBound)
+
+	// The expectation, from each exported allowlist: fixed entries carry
+	// their value; pass-through entries the supervisor's value when set
+	// and non-empty; derived entries the values spelled out here.
+	derived := map[supervise.EnvSource]string{
+		supervise.EnvFromEmbedderPort:  "http://127.0.0.1:" + strconv.Itoa(h.EmbedderPort),
+		supervise.EnvFromChunkerPort:   "http://127.0.0.1:" + strconv.Itoa(h.ChunkerPort),
+		supervise.EnvFromRuntimeLibDir: h.Config.Embedder.RuntimeLibDir,
+		supervise.EnvFromDevice:        device,
+	}
+	allowlists := map[string][]supervise.EnvEntry{
+		supervise.ChildServe:    supervise.ServeEnvAllowlist,
+		supervise.ChildEmbedder: supervise.EmbedderEnvAllowlist,
+		supervise.ChildChunker:  supervise.ChunkerEnvAllowlist,
+	}
+	var received []string
+	for _, child := range supervise.SupervisedChildren() {
+		rec := h.FakeRecordOf(child, st.Children[child].PID)
+		got := envSplit(t, rec.Env)
+		received = append(append(received, rec.Env...), rec.Args...)
+
+		gotNames := make([]string, 0, len(got))
+		for name := range got {
+			gotNames = append(gotNames, name)
+		}
+		pinned := append([]string(nil), pinnedNames[child]...)
+		sort.Strings(gotNames)
+		sort.Strings(pinned)
+		if strings.Join(gotNames, ",") != strings.Join(pinned, ",") {
+			t.Errorf("%s received variables %v; want exactly %v", child, gotNames, pinned)
+		}
+
+		want := map[string]string{}
+		for _, e := range allowlists[child] {
+			switch {
+			case e.From != "":
+				if v := derived[e.From]; v != "" {
+					want[e.Name] = v
+				}
+			case e.PassThrough:
+				if v, ok := h.LookupEnv(e.Name); ok && v != "" {
+					want[e.Name] = v
+				}
+			default:
+				want[e.Name] = e.Value
+			}
+		}
+		if extra, missing, differ := envDiff(got, want); len(extra)+len(missing)+len(differ) > 0 {
+			t.Errorf("%s environment differs from its allowlist (names only): extra %v, missing %v, wrong value %v", child, extra, missing, differ)
+		}
+
+		lib, hasLib := got[supervise.EmbedderLibraryPathEnvVar]
+		switch {
+		case child == supervise.ChildEmbedder && libDir:
+			if lib != h.Config.Embedder.RuntimeLibDir {
+				t.Errorf("embedder %s is not exactly runtime_lib_dir", supervise.EmbedderLibraryPathEnvVar)
+			}
+		case hasLib:
+			t.Errorf("%s has %s; only the embedder may, and only with runtime_lib_dir set", child, supervise.EmbedderLibraryPathEnvVar)
+		}
+		for name, v := range got {
+			if envHasSegment(v, envCompatSegment) {
+				t.Errorf("%s environment variable %s names a %q path", child, name, envCompatSegment)
+			}
+		}
+		if child == supervise.ChildEmbedder {
+			envRequireClosedLoopback(t, got[supervise.EmbedderHFEndpointEnvVar])
+		}
+	}
+	// Not vacuous: serve got its derived endpoints.
+	serveEnv := envSplit(t, h.FakeRecordOf(supervise.ChildServe, st.Children[supervise.ChildServe].PID).Env)
+	if serveEnv[config.TEIEndpointEnvVar] == "" || serveEnv[config.LLMEndpointEnvVar] == "" {
+		t.Errorf("serve lacks its sidecar endpoints")
 	}
 
-	// No sentinel name or value reaches serve's environment or argv.
-	received := strings.Join(append(append([]string{}, rec.Env...), rec.Args...), "\n")
+	// No sentinel name or value reaches any child's environment or argv.
+	all := strings.Join(received, "\n")
 	for _, s := range sentinels {
-		if _, ok := got[s.name]; ok {
-			t.Errorf("serve received sentinel variable %s", s.name)
-		}
-		if strings.Contains(received, s.value) {
-			t.Errorf("serve's environment or argv contains the value of sentinel %s", s.name)
+		if strings.Contains(all, s.value) {
+			t.Errorf("a child's environment or argv contains the value of sentinel %s", s.name)
 		}
 	}
 
@@ -158,7 +368,9 @@ func TestServeEnvironmentIsExactlyTheAllowlist(t *testing.T) {
 		"supervisor stdout": sup.Stdout(),
 		"supervisor stderr": sup.Stderr(),
 		"supervisor log":    h.SupervisorLog(),
-		"serve log":         h.ServeLog(),
+	}
+	for _, child := range supervise.SupervisedChildren() {
+		written[child+" log"] = h.ChildLog(child)
 	}
 	if data, err := os.ReadFile(config.SupervisorStatePath(h.StateDir)); err == nil {
 		written["supervisor state"] = string(data)
@@ -176,5 +388,21 @@ func TestServeEnvironmentIsExactlyTheAllowlist(t *testing.T) {
 				t.Errorf("%s contains the value of sentinel %s", where, s.name)
 			}
 		}
+	}
+}
+
+// envRequireClosedLoopback fails unless endpoint is an http URL on the
+// IPv4 loopback address whose port refuses connections.
+func envRequireClosedLoopback(t *testing.T, endpoint string) {
+	t.Helper()
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" {
+		t.Errorf("embedder %s is not an http URL on 127.0.0.1 with a port", supervise.EmbedderHFEndpointEnvVar)
+		return
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, time.Second)
+	if err == nil {
+		_ = conn.Close()
+		t.Errorf("something listens on the embedder's %s; a hub lookup would leave the host or reach a server", supervise.EmbedderHFEndpointEnvVar)
 	}
 }

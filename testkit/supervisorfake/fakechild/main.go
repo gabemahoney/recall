@@ -1,21 +1,25 @@
 // Command fakechild is the supervisor tests' fake child (SR-18.4). The
 // testkit supervisor harness builds it once per test process into a
-// stable build dir and links its path into the recall hook binary, which
-// then launches it in place of `recall serve`. It is never built into
+// stable build dir, links its path into the recall hook binary (which
+// then launches it in place of `recall serve`) and points the config's
+// embedder.binary and chunker.binary at it. It is never built into
 // anything shipped.
 //
 // One launch:
 //
-//  1. parses its argv (role, --state-dir, --mcp-port; anything else is
+//  1. parses its argv (supervisorfake.ParseArgs: role, --state-dir,
+//     --mcp-port or --port, the sidecar model flags; anything else is
 //     recorded and ignored) and installs its signal handlers;
 //  2. writes its supervisorfake.Record (PID, start identity, argv,
-//     environment) and prints supervisorfake.StartLine to stdout;
+//     environment) in its role's fake directory and prints
+//     supervisorfake.StartLine to stdout;
 //  3. reads supervisorfake.Behavior, writes OutputBytes of filler to
 //     stdout, and with ExitOnStart exits with ExitCode now;
 //  4. binds 127.0.0.1:<port> (when a port is given and NoListen is not
 //     set), exiting ExitPortTaken if it cannot, and answers every HTTP
-//     request with 200 so the supervisor's readiness probe reads it
-//     ready;
+//     request: 200 while healthy (the embedder's InfoPath with its
+//     --model-id, other paths with ResponseBody), 503 while unhealthy
+//     (Behavior.Unhealthy, Behavior.ReadyAfter, the health command);
 //  5. runs until a SIGTERM or SIGINT (exit 0, unless IgnoreSIGTERM), an
 //     exit command from the harness, or MaxLifetime. Every signal it
 //     catches is appended to its signal log first.
@@ -60,12 +64,13 @@ func run() int {
 	signal.Notify(sigCh, caughtSignals...)
 
 	args := os.Args[1:]
-	role, stateDir, port := parseArgs(args)
-	if stateDir == "" {
-		fmt.Fprintf(os.Stderr, "recall supervisor fake: no %s in argv %q\n", supervisorfake.StateDirFlag, args)
+	parsed := supervisorfake.ParseArgs(args)
+	role, port := parsed.Role, parsed.Port
+	dir := parsed.Dir()
+	if dir == "" {
+		fmt.Fprintf(os.Stderr, "recall supervisor fake: argv %q names no state directory or sidecar model\n", args)
 		return supervisorfake.ExitUsage
 	}
-	dir := supervisorfake.Dir(stateDir)
 	pid := os.Getpid()
 	if err := os.MkdirAll(supervisorfake.RunsDir(dir), 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "recall supervisor fake: %v\n", err)
@@ -83,8 +88,10 @@ func run() int {
 		Role:      role,
 		Args:      args,
 		Env:       os.Environ(),
-		StateDir:  stateDir,
+		StateDir:  parsed.StateDir,
 		Port:      port,
+		ModelID:   parsed.ModelID,
+		Model:     parsed.Model,
 		StartedAt: time.Now().UTC(),
 	}
 	if err := writeJSONAtomic(supervisorfake.RecordPath(dir, pid), rec); err != nil {
@@ -112,12 +119,8 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "recall supervisor fake: listen on port %d: %v\n", port, err)
 			return supervisorfake.ExitPortTaken
 		}
-		srv := &http.Server{
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(supervisorfake.ResponseBody))
-			}),
-			ReadHeaderTimeout: 5 * time.Second,
-		}
+		h := &handler{dir: dir, pid: pid, role: role, modelID: parsed.ModelID, behavior: behavior, boundAt: time.Now()}
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
 		go func() { _ = srv.Serve(ln) }()
 	}
 
@@ -143,25 +146,45 @@ func run() int {
 	}
 }
 
-// parseArgs reads the role (a leading non-flag word) and the two flags,
-// in "--flag value" or "--flag=value" form.
-func parseArgs(args []string) (role, stateDir string, port int) {
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		role = args[0]
+// handler answers a listening launch's HTTP requests (see the package
+// comment for the health rules).
+type handler struct {
+	dir      string
+	pid      int
+	role     string
+	modelID  string
+	behavior supervisorfake.Behavior
+	boundAt  time.Time
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.healthy() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(supervisorfake.ResponseBody))
+		return
 	}
-	for i := 0; i < len(args); i++ {
-		name, value, hasValue := strings.Cut(args[i], "=")
-		if !hasValue && i+1 < len(args) {
-			value = args[i+1]
-		}
-		switch name {
-		case supervisorfake.StateDirFlag:
-			stateDir = value
-		case supervisorfake.PortFlag:
-			port, _ = strconv.Atoi(value)
+	if h.role == supervisorfake.RoleEmbedder && r.URL.Path == supervisorfake.InfoPath {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(supervisorfake.Info{ModelID: h.modelID})
+		return
+	}
+	_, _ = w.Write([]byte(supervisorfake.ResponseBody))
+}
+
+// healthy applies the health command, else the behavior.
+func (h *handler) healthy() bool {
+	if data, err := os.ReadFile(supervisorfake.HealthCommandPath(h.dir, h.pid)); err == nil {
+		switch strings.TrimSpace(string(data)) {
+		case supervisorfake.HealthHealthy:
+			return true
+		case supervisorfake.HealthUnhealthy:
+			return false
 		}
 	}
-	return role, stateDir, port
+	if h.behavior.Unhealthy {
+		return false
+	}
+	return time.Since(h.boundAt) >= h.behavior.ReadyAfter
 }
 
 // writeFiller writes at least n bytes of filler lines to stdout.

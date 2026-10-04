@@ -85,7 +85,8 @@ chunk/embed workers.
 other subcommand is one-shot, except two long-lived ones: `recall mcp-stdio`, a
 bridge attached to a running `recall serve` (it starts no resident service of
 its own), and `recall supervise run`, which runs no service itself but
-launches `recall serve` as a child and keeps it running (see
+launches `recall serve` and its two sidecars (the embedder and the chunker)
+as children and keeps them running (see
 [`recall supervise`](#recall-supervise-cli-only)).
 
 ---
@@ -581,9 +582,12 @@ serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backo
   `supervisor: unreadable`.
 - `LAST_EXIT` is the recorded exit description followed by ` at <time>`, or
   `-` when the child has not exited.
-- `DETAIL` is the child's reason, its pending relaunch
-  (`backoff <delay>, next attempt at <time>`), or both joined by `; `; `-` when
-  it has neither.
+- `DETAIL` joins with `; `, in this order, the child's reason, serve's
+  degraded start (`started degraded, not ready: <sidecar>[, <sidecar>]`),
+  the embedder's device (`device <uuid> (GPU <i>[, MIG device <j>])`, the
+  MIG part only for a MIG device) and its pending relaunch
+  (`backoff <delay>, next attempt at <time>`); `-` when it has none of
+  them.
 - Times are RFC 3339 in the zone the supervisor recorded them in. The table
   prints whole seconds; the JSON carries each time at its full recorded
   precision (the supervisor records sub-second times), e.g.
@@ -623,6 +627,72 @@ JSON shape (`--json`) for the same status:
 }
 ```
 
+With every child recorded, rows are sorted by name. For example, with the
+embedder's port held by another program and serve launched without it:
+
+```
+supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD     STATE          RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   running        0                   -          -
+embedder  port_conflict  0                   -          port 8080 is held by a process this supervisor did not start; backoff 8s, next attempt at 2026-10-03T12:00:03Z
+serve     running        0                   -          started degraded, not ready: embedder
+```
+
+The same children in JSON:
+
+```json
+"children": [
+  {
+    "name": "chunker",
+    "state": "running",
+    "restarts_last_hour": 0
+  },
+  {
+    "name": "embedder",
+    "state": "port_conflict",
+    "reason": "port 8080 is held by a process this supervisor did not start",
+    "restarts_last_hour": 0,
+    "backoff": {
+      "delay": "8s",
+      "next_attempt": "2026-10-03T12:00:03Z"
+    }
+  },
+  {
+    "name": "serve",
+    "state": "running",
+    "restarts_last_hour": 0,
+    "started_degraded": true,
+    "missing_sidecars": ["embedder"]
+  }
+]
+```
+
+With every child running and the embedder launched on the first MIG device
+of GPU 0:
+
+```
+supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   running  0                   -          -
+embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
+serve     running  0                   -          -
+```
+
+The embedder's entry in JSON:
+
+```json
+{
+  "name": "embedder",
+  "state": "running",
+  "restarts_last_hour": 0,
+  "device": {
+    "uuid": "MIG-<uuid>",
+    "gpu_index": 0,
+    "mig_device_index": 0
+  }
+}
+```
+
 An unreadable state carries the verdict alone:
 
 ```json
@@ -637,12 +707,15 @@ An unreadable state carries the verdict alone:
 | `last_heartbeat_at` | Time of the last recorded beat. Absent when `unreadable` or no beat is recorded. |
 | `stopped_at` | Time the supervisor recorded a clean stop. Absent unless one is recorded. |
 | `children` | One entry per supervised child, sorted by `name`. Absent when `unreadable` or no child is recorded. |
-| `children[].name` | The child's name, e.g. `serve`. |
-| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (could not be launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), or `port_conflict` (defined; no current child produces it). |
-| `children[].reason` | Why the child is in its state, for `not_started`. Omitted when empty. |
+| `children[].name` | The child's name: `serve`, `embedder` or `chunker`. |
+| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (not launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), or `port_conflict` (a sidecar whose port a process the supervisor did not start holds; the sidecar is not launched and the holder is never signalled; never serve). |
+| `children[].reason` | Why the child is in its state. For `not_started`: `supervisor starting`, `launch failed`, `waiting for the sidecars to become ready` (serve held until both sidecars are ready or `readiness_bound` expires), or, for the embedder when no device can be used (see [device selection](../architecture/supervisor.md#16-sidecar-children)), `embedder.device is not listed by nvidia-smi -L`, `nvidia-smi -L lists no GPU or MIG device`, `nvidia-smi -L could not be run` or `nvidia-smi -L output is not in the recognised format`. For `port_conflict`: `port <n> is held by a process this supervisor did not start`. Omitted when empty. |
 | `children[].restarts_last_hour` | Relaunches in the trailing hour, as counted by the supervisor. Always present. |
 | `children[].last_exit` | How the child's last process ended: `at`, then `code` (exit code) or `signal` (signal name), and `description`. Neither `code` nor `signal` is set when the exit status is unknown (an adopted child). Absent when the child has not exited. |
-| `children[].backoff` | The pending relaunch while the child is in `backoff`: `delay` (Go duration string) and `next_attempt`. Absent otherwise. |
+| `children[].backoff` | The pending relaunch while the child is in `backoff`, or the next launch attempt while a sidecar launch is held back (`port_conflict`, or `not_started` with a hold-back reason): `delay` (Go duration string) and `next_attempt`. Absent otherwise. |
+| `children[].started_degraded` | serve only: `true` when serve's current process was launched before both sidecars were ready (`readiness_bound` expired first, or serve was relaunched while a sidecar was down). Absent otherwise. |
+| `children[].missing_sidecars` | serve only: the sidecars not ready at that launch, in start order (`embedder`, `chunker`). Absent unless `started_degraded`. |
+| `children[].device` | embedder only: the device its current process was launched on, chosen from `nvidia-smi -L` at that launch. `uuid` is the device's UUID as listed (`GPU-<uuid>` or `MIG-<uuid>`), `gpu_index` the index of its GPU, and `mig_device_index` the MIG device's index on that GPU, present only for a MIG device. Absent while no embedder process is recorded (not yet launched, held back, in `backoff` or `stopped`); kept when the process is adopted. |
 
 Apart from the verdict, every field is copied from the recorded state; status
 computes no ages or counts. The block never changes the `query` and `ingest`
@@ -679,13 +752,15 @@ recall supervise stop
 recall supervise restart <child>
 ```
 
-Operator commands for recall's supervisor, which keeps `recall serve`
-running. `run` supervises in the foreground until stopped; `stop` stops the
-supervisor and every process it started and keeps them stopped until the next
-start; `restart <child>` stops one supervised child and launches it again at
-once. Accepted child names: `serve`. Launch parameters come from
-`supervisor.yaml`, not from flags. Behaviour, timing, serve's environment and
-logs are in the
+Operator commands for recall's supervisor, which keeps `recall serve` and
+its two sidecars, the embedder and the chunker, running. `run` supervises in
+the foreground until stopped; `stop` stops the supervisor and every process
+it started and keeps them stopped until the next start; `restart <child>`
+stops one supervised child and launches it again at once, leaving the others
+running. Accepted child names: `serve`, `embedder`, `chunker`. Launch
+parameters come from `supervisor.yaml`, not from flags. Start order, the
+readiness bound, port conflicts, the children's environments and logs are in
+the
 [operator setup guide's Supervisor section](../operator/setup.md#supervisor).
 
 **Rationale for CLI-only surface:** the supervisor manages the processes that
@@ -697,15 +772,17 @@ Exit behaviour:
 | Invocation | Outcome | Exit |
 |------------|---------|------|
 | `recall supervise` | Prints the group's help | 0 |
-| `run`, stopped by `stop`, `SIGTERM` or `SIGINT` | Stops serve; no output | 0 |
+| `run`, stopped by `stop`, `SIGTERM` or `SIGINT` | Stops every child, serve first; no output | 0 |
 | `run`, `supervisor.yaml` missing or invalid | The config refusal line alone on stderr (see the [setup guide](../operator/setup.md#refusal)); starts nothing | 1 |
 | `run`, another supervisor running | `recall: supervise run: another recall supervisor is already running; nothing started` | 1 |
 | `run`, stop marker set | The stop-marker refusal naming the marker's path (text in the [setup guide](../operator/setup.md#control-directory-and-stop-marker)); starts nothing | 1 |
-| `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself; then `stop marker set; nothing is relaunched until the next start` | 0 |
+| `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself (children left by a supervisor that died, stopped serve first, then the chunker, then the embedder); then `stop marker set; nothing is relaunched until the next start` | 0 |
 | `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
-| `restart serve` | stdout: `serve restarted: pid <old> -> pid <new>` (`serve restarted: pid <new>` when serve had no process) | 0 |
-| `restart serve`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
-| `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve` (`cli_validation`) | 1 |
+| `restart <child>` (`serve`, `embedder` or `chunker`) | stdout: `<child> restarted: pid <old> -> pid <new>` (`<child> restarted: pid <new>` when the child had no process) | 0 |
+| `restart <child>`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
+| `restart <child>`, the child's executable could not be started | `recall: supervise restart: <child> could not be launched; see the supervisor log` | 1 |
+| `restart <sidecar>`, the launch is held back (e.g. `port_conflict`) | `recall: supervise restart: <sidecar> was not launched: <reason>; the supervisor retries it under the restart backoff` | 1 |
+| `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve, embedder, chunker` (`cli_validation`) | 1 |
 | `restart` with no child, or an unknown action | Parse error and usage (`cli_parse`) | 1 |
 | Any action with `--state-dir` | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
 

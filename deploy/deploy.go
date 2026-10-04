@@ -7,7 +7,10 @@
 //
 //   - supervisor.yaml: the documented supervisor config template (SR-3.5).
 //     Install creates the operator's supervisor config from it only when
-//     that file is absent. It loads as valid through the real loader.
+//     that file is absent. Its embedder and chunker paths and
+//     embedder.model_id are empty, so the real loader refuses it verbatim
+//     (empty value) until the operator fills them in; filled in, it loads
+//     as valid. It holds no user path, device UUID or host name.
 //   - recall-supervise-loop: the flock-guarded respawn loop that keeps
 //     `recall supervise run` running (SR-16.2). Its header is its
 //     contract: arguments, environment, files, exit codes and test-only

@@ -58,6 +58,8 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/llm"
+	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
 )
 
 // hangSafetyMultiplier bounds a hung health handler at
@@ -267,9 +269,21 @@ func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(vecs)
 }
 
+// ModelID returns the model identity /info reports on the happy path.
+// A caller that writes a model_config.yaml for a serve pointed at this
+// fake names this ID as embedding_model, so serve's startup probe of
+// /info agrees with the config.
+func (f *FakeTEIServer) ModelID() string { return modelIDFakeTEI }
+
 // FakeLlamaServer is the fault-injectable llama-server chunker fake.
 // /health is the endpoint availability probes via llm.HTTPClient.Health;
 // hang/down semantics mirror FakeTEIServer.
+//
+// /completion answers the two schema-constrained prompts the resident
+// process's workers send (the chunker's tier-2 boundary batch and the
+// per-chunk topic summary), so a serve pointed at this fake can drain
+// its chunk and summary queues to zero. See handleCompletion for the
+// wire contract.
 type FakeLlamaServer struct {
 	// URL is the loopback base URL callers pass to llm.NewHTTPClient or
 	// set as RECALL_LLM_ENDPOINT on a subprocess.
@@ -277,15 +291,26 @@ type FakeLlamaServer struct {
 
 	state *fakeHealthState
 	srv   *httptest.Server
+
+	// completer produces the /completion content. It is the
+	// deterministic in-process fake llm.Client (internal/llm/fake) with
+	// its defaults: boundary decisions are all split=true, summaries are
+	// a pure function of the prompt bytes. Reusing it keeps one
+	// definition of "the fake answer" for the in-process and HTTP fakes.
+	completer *llmfake.Client
+
+	// completions counts /completion requests answered with 200.
+	completions atomic.Int64
 }
 
 // StartFakeLlamaServer boots the fake, wires t.Cleanup to shut it down,
 // and returns the ready-to-use handle.
 func StartFakeLlamaServer(tb testing.TB) *FakeLlamaServer {
 	tb.Helper()
-	f := &FakeLlamaServer{state: newFakeHealthState()}
+	f := &FakeLlamaServer{state: newFakeHealthState(), completer: llmfake.New()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", f.handleHealth)
+	mux.HandleFunc("/completion", f.handleCompletion)
 	f.srv = httptest.NewServer(mux)
 	f.URL = f.srv.URL
 	tb.Cleanup(f.Close)
@@ -345,6 +370,83 @@ func (f *FakeLlamaServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = io.WriteString(w, `{"status":"ok"}`)
+}
+
+// Completions returns how many /completion requests the fake has
+// answered with a 200 since it started. Rejected requests (wrong
+// method, malformed body, unknown schema) are not counted.
+func (f *FakeLlamaServer) Completions() int { return int(f.completions.Load()) }
+
+// handleCompletion implements POST /completion in llama-server's wire
+// shape (see internal/llm/llm.go):
+//
+//	request  : {"prompt": "...", "json_schema": {...}, ...}
+//	response : {"content": "<schema-conforming JSON string>",
+//	            "stop": true, "stopped_eos": true}
+//
+// The content comes from the deterministic in-process fake, which picks
+// its answer from the schema's top-level property:
+//
+//   - "decisions" (the chunker's boundary batch): exactly minItems
+//     decisions, indexes 1..N, every one split=true;
+//   - "summary" (the topic summary): a one-line string derived only
+//     from the prompt bytes.
+//
+// The same request always gets the same response. Errors use
+// llama-server's {"error":{"message":...}} envelope: 405 for a
+// non-POST, 400 for an undecodable body, an empty prompt, a missing
+// json_schema, or a schema with neither property.
+//
+// /completion is not fault-controlled: SetHealthy and SetHang act on
+// /health only, matching FakeTEIServer's /embed, so the existing
+// chunker-down and hang scenarios keep their meaning.
+func (f *FakeLlamaServer) handleCompletion(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeLlamaError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Prompt     string          `json:"prompt"`
+		JSONSchema json.RawMessage `json:"json_schema"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeLlamaError(w, http.StatusBadRequest, "decode request: "+err.Error())
+		return
+	}
+	if req.Prompt == "" {
+		writeLlamaError(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+	if len(req.JSONSchema) == 0 || string(req.JSONSchema) == "null" {
+		writeLlamaError(w, http.StatusBadRequest, "json_schema is required")
+		return
+	}
+	var content json.RawMessage
+	if err := f.completer.Complete(r.Context(), llm.CompletionRequest{
+		Prompt: req.Prompt,
+		Schema: req.JSONSchema,
+	}, &content); err != nil {
+		writeLlamaError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp := struct {
+		Content    string `json:"content"`
+		Stop       bool   `json:"stop"`
+		StoppedEOS bool   `json:"stopped_eos"`
+	}{Content: string(content), Stop: true, StoppedEOS: true}
+	f.completions.Add(1)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// writeLlamaError writes llama-server's structured error envelope.
+func writeLlamaError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{"message": msg, "type": "invalid_request_error"},
+	})
 }
 
 // FakeTail implements availability.TailSignals with atomic setters

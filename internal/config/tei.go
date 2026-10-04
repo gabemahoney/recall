@@ -50,9 +50,11 @@ const (
 )
 
 // DefaultTEIEndpoint is the assumed loopback URL when neither flag
-// nor env var is set. TEI's upstream default port is 8080; the
+// nor env var is set. Port 8080 is recall's embedder port
+// (DefaultEmbedderPort, SR-3.5), not TEI's own default (3000); the
 // operator overrides via flag or env var when their instance uses a
-// different port. The value is loopback by construction so the
+// different port, and the supervisor sets the env var for the serve it
+// runs from embedder.port. The value is loopback by construction so the
 // client constructor's loopback check passes without operator
 // action in the happy path.
 const DefaultTEIEndpoint = "http://127.0.0.1:8080"

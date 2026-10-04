@@ -44,7 +44,7 @@ const rootUsageBlock = "Usage:\n" +
 	"  query       Browse or search items in the recall index\n" +
 	"  serve       Run the recall service as a resident process\n" +
 	"  status      Report the query and ingest path availability\n" +
-	"  supervise   Keep recall serve running under recall's supervisor (CLI-only)\n" +
+	"  supervise   Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
 	"\n" +
 	"Flags:\n" +
 	"      --state-dir string   path to the recall state directory (overrides RECALL_STATE_DIR)\n" +

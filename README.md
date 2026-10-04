@@ -23,53 +23,45 @@ go version -m ~/.local/bin/recall
 A clean install shows `vcs.revision` equal to `git rev-parse main` and
 `vcs.modified=false`.
 
-Start the two model sidecars. `recall` never launches or manages them — they
-must be running on loopback before `recall serve` starts:
+recall's supervisor runs `recall serve` and its two model sidecars: the
+embedding sidecar on the GPU (default port 8080) and the chunking sidecar on
+the CPU (default port 8081). `make install` also installs the supervisor's
+start command beside `recall`, an autostart entry that runs it at login, and
+its config file, `~/.config/recall/supervisor.yaml`. The config sets the supervised
+serve's state directory and port and the sidecars' binaries and models. The
+installed file leaves the `embedder` and `chunker` paths and
+`embedder.model_id` empty, and the supervisor refuses it until you fill them
+in. Once the models are provisioned and the paths filled in, the supervisor
+launches both sidecars from that file, then `recall serve`, and relaunches
+each one when it exits.
 
-```
-# Embedding model on :8080
-text-embeddings-router --model-id Qwen3-Embedding-0.6B --port 8080
-
-# Chunking model on :8081
-llama-server --model Qwen2.5-7B-Instruct-Q5_K_M.gguf --port 8081 --host 127.0.0.1
-```
-
-Tell `recall` which embedding model to expect. State lives in
-`~/.local/share/recall` by default (override with `--state-dir` or
-`RECALL_STATE_DIR`):
+Tell `recall` which embedding model to expect, by the same hub ID as
+`embedder.model_id`. State lives in `~/.local/share/recall` by default; to
+use another directory, set `serve.state_dir` in `supervisor.yaml` and pass
+the same path to other commands with `--state-dir`:
 
 ```
 mkdir -p ~/.local/share/recall
-echo 'embedding_model: Qwen3-Embedding-0.6B' > ~/.local/share/recall/model_config.yaml
+echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > ~/.local/share/recall/model_config.yaml
 ```
 
-Start the service:
+Start the supervisor:
 
 ```
-recall serve
+~/.local/bin/recall-supervise-start
 ```
 
 The MCP Streamable HTTP surface comes up on `127.0.0.1:7318` (loopback only).
 Stdio MCP clients attach to a running `recall serve` via `recall mcp-stdio`.
-Stop it with Ctrl-C; shutdown is graceful. Check health and query at any time:
+Check health and query at any time:
 
 ```
 recall status
 recall query "what are we working on right now?"
 ```
 
-To keep serve running instead, run it under recall's supervisor. `make
-install` also installs the start command beside `recall`, an autostart entry
-that runs it at login, and the supervisor's config file,
-`~/.config/recall/supervisor.yaml`, which sets the supervised serve's state
-directory and port. Start the supervisor, which launches `recall serve` and
-relaunches it when it exits:
-
-```
-~/.local/bin/recall-supervise-start
-```
-
-Stop it and everything it started; nothing is relaunched until the next start:
+Stop the supervisor and everything it started; nothing is relaunched until
+the next start:
 
 ```
 recall supervise stop
@@ -97,8 +89,8 @@ After initial deploy, after every upgrade, and before any release:
 make release-validate
 ```
 
-Probes TEI and llama-server (fails fast within ~10 s if either is
-unreachable), builds the `recall` binary, then runs the release-tagged
+Probes the embedding and chunking sidecars (fails fast within ~10 s if either
+is unreachable), builds the `recall` binary, then runs the release-tagged
 acceptance suite. Exit code zero means every release-tagged test passed.
 
 ## Suggested recency half-lives

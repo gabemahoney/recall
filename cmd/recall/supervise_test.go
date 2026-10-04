@@ -6,7 +6,7 @@ package main
 // Covers the command tree and argument handling: `supervise` in root help
 // with exactly its three actions; the restart child-name and argument
 // refusals; an unknown action; the --state-dir refusal on every action;
-// `restart serve` with no supervisor; `stop` with no supervisor; and every
+// `restart <child>` with no supervisor for each supervised child; `stop` with no supervisor; and every
 // `run` refusal that returns before a child could be launched (config
 // refusal, lock held, stop marker set). Each refusal asserts its exact
 // operator line, exit code, that nothing was started (no control record,
@@ -25,13 +25,16 @@ package main
 // Safety: no test here lets `supervise run` reach a launch. The lock-held
 // and stop-marker cases also make serve.state_dir a regular file, so if
 // Run ever stopped refusing at the lock or marker it would fail resolving
-// the state directory instead of launching a child.
+// the state directory instead of launching a child. As a backstop,
+// isolateSupervise shadows nvidia-smi on PATH with a tripwire that fails
+// the test if called (guardNvidiaSMI), so the real binary is never run.
 
 import (
 	"context"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,7 +70,49 @@ func isolateSupervise(t *testing.T) superviseEnv {
 	if want := config.SupervisorControlDirIn(os.Getenv(config.StateHomeEnvVar)); controlDir != want {
 		t.Fatalf("control dir %q is not under isolate's XDG_STATE_HOME (%q)", controlDir, want)
 	}
+	guardNvidiaSMI(t)
 	return superviseEnv{controlDir: controlDir, stateDir: stateDir}
+}
+
+// guardNvidiaSMI puts a test-owned tripwire named nvidia-smi first on
+// PATH. This test binary is not a hook build (no NvidiaSMILinkSymbol), so
+// `supervise run` wires supervise.NvidiaSMIDeviceResolver(), which finds
+// nvidia-smi through PATH at each embedder launch. Should any in-process
+// run ever get that far, it runs the tripwire, never the real binary: the
+// tripwire records the call and exits non-zero (refusing the launch), and
+// the test fails at cleanup.
+func guardNvidiaSMI(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "called")
+	script := "#!/bin/sh\necho \"$@\" >> '" + marker + "'\nexit 97\n"
+	if err := os.WriteFile(filepath.Join(dir, supervise.NvidiaSMIName), []byte(script), 0o755); err != nil {
+		t.Fatalf("write nvidia-smi tripwire: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(marker); err == nil {
+			t.Errorf("in-process supervise run reached nvidia-smi (tripwire called with %q); this test binary has no stand-in and must never launch the embedder", data)
+		}
+	})
+}
+
+// TestSupervise_NvidiaSMIGuardShadowsRealBinary pins the guard: this test
+// binary resolves nvidia-smi by name, and under isolateSupervise that name
+// resolves to the tripwire.
+func TestSupervise_NvidiaSMIGuardShadowsRealBinary(t *testing.T) {
+	isolateSupervise(t)
+	if got := supervise.NvidiaSMIProgram(); got != supervise.NvidiaSMIName {
+		t.Fatalf("NvidiaSMIProgram() = %q, want %q (cmd/recall tests are not a hook build)", got, supervise.NvidiaSMIName)
+	}
+	path, err := exec.LookPath(supervise.NvidiaSMIName)
+	if err != nil {
+		t.Fatalf("LookPath(%s): %v", supervise.NvidiaSMIName, err)
+	}
+	pathDirs := filepath.SplitList(os.Getenv("PATH"))
+	if want := filepath.Join(pathDirs[0], supervise.NvidiaSMIName); path != want {
+		t.Fatalf("nvidia-smi resolves to %q, want the tripwire %q", path, want)
+	}
 }
 
 // assertAbsent fails unless path does not exist.
@@ -162,8 +207,11 @@ func TestSupervise_GroupHelpListsExactlyItsThreeActions(t *testing.T) {
 	}
 }
 
+// TestSuperviseRestart_RefusesUnsupervisedChild: a name that is not one
+// of the supervised children (serve, embedder, chunker; matched exactly)
+// is a cli_validation refusal listing them, before any supervisor lookup.
 func TestSuperviseRestart_RefusesUnsupervisedChild(t *testing.T) {
-	for _, name := range []string{"embedder", "chunker", "no-such-child"} {
+	for _, name := range []string{"no-such-child", "Embedder", "chunker "} {
 		t.Run(name, func(t *testing.T) {
 			env := isolateSupervise(t)
 
@@ -174,7 +222,7 @@ func TestSuperviseRestart_RefusesUnsupervisedChild(t *testing.T) {
 			if stdout != "" {
 				t.Fatalf("stdout: got %q, want empty", stdout)
 			}
-			wantErr := `supervise restart: "` + name + `" is not a supervised child; restartable: serve`
+			wantErr := `supervise restart: "` + name + `" is not a supervised child; restartable: serve, embedder, chunker`
 			if stderr != "recall: "+wantErr+"\n" {
 				t.Fatalf("stderr:\n got %q\nwant %q", stderr, "recall: "+wantErr+"\n")
 			}
@@ -292,22 +340,29 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 	}
 }
 
-func TestSuperviseRestart_ServeWithNoSupervisorRunning(t *testing.T) {
-	env := isolateSupervise(t)
+// TestSuperviseRestart_ChildWithNoSupervisorRunning: every supervised
+// child name is accepted and, with no supervisor, refused for that reason
+// alone.
+func TestSuperviseRestart_ChildWithNoSupervisorRunning(t *testing.T) {
+	for _, name := range []string{supervise.ChildServe, supervise.ChildEmbedder, supervise.ChildChunker} {
+		t.Run(name, func(t *testing.T) {
+			env := isolateSupervise(t)
 
-	code, stdout, stderr := run(t, "supervise", "restart", "serve")
-	if code != 1 {
-		t.Fatalf("exit: got %d, want 1", code)
+			code, stdout, stderr := run(t, "supervise", "restart", name)
+			if code != 1 {
+				t.Fatalf("exit: got %d, want 1", code)
+			}
+			if stdout != "" {
+				t.Fatalf("stdout: got %q, want empty", stdout)
+			}
+			const want = "recall: supervise restart: no recall supervisor is running\n"
+			if stderr != want {
+				t.Fatalf("stderr:\n got %q\nwant %q", stderr, want)
+			}
+			// No restart request left behind, and (unstamped) no invocation row.
+			env.assertNothingStarted(t)
+		})
 	}
-	if stdout != "" {
-		t.Fatalf("stdout: got %q, want empty", stdout)
-	}
-	const want = "recall: supervise restart: no recall supervisor is running\n"
-	if stderr != want {
-		t.Fatalf("stderr:\n got %q\nwant %q", stderr, want)
-	}
-	// No restart request left behind, and (unstamped) no invocation row.
-	env.assertNothingStarted(t)
 }
 
 // TestSuperviseStop_NoSupervisorRunning: stop works with no supervisor and

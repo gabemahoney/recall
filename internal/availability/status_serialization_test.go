@@ -15,7 +15,10 @@ package availability_test
 //     pointer on the outer struct; all three fields on the inner
 //     sub-object emitted unconditionally).
 //   - Supervisor block (SR-16.4) presence only when set, its key sets
-//     per verdict and per child, and its wire values.
+//     per verdict and per child (sidecar children, serve's
+//     degraded-start keys and the embedder's selected device included),
+//     and its wire values, including the four device not_started
+//     reasons.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -459,6 +462,7 @@ func TestStatusJSON_SupervisorAbsent_WhenPointerNil(t *testing.T) {
 func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 	beat := supervisorBlockTime
 	code := 1
+	migZero := 0
 	cases := []struct {
 		name        string
 		block       availability.SupervisorStatus
@@ -471,13 +475,112 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 				Heartbeat:       availability.SupervisorRunning,
 				LastHeartbeatAt: &beat,
 				Children: []availability.SupervisorChild{
-					{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: "device not listed"},
+					{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: supervise.ReasonDeviceOverrideNotListed},
 					{
 						Name:             "serve",
 						State:            testkit.SupervisorChildBackoff,
 						RestartsLastHour: 3,
 						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
 						Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// Every child the supervisor runs: serve started degraded
+			// (readiness_bound expired before both sidecars were
+			// ready), the embedder held back by a port conflict, the
+			// chunker in backoff.
+			name: "sidecars_and_degraded_serve",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:             supervise.ChildChunker,
+						State:            testkit.SupervisorChildBackoff,
+						RestartsLastHour: 2,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-2 * time.Second), Signal: "killed", Description: "signal: killed"},
+						Backoff:          &availability.SupervisorChildBackoff{Delay: "4s", NextAttempt: beat.Add(2 * time.Second)},
+					},
+					{
+						Name:    supervise.ChildEmbedder,
+						State:   testkit.SupervisorChildPortConflict,
+						Reason:  supervise.PortConflictReason(41001),
+						Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+					},
+					{
+						Name:            supervise.ChildServe,
+						State:           testkit.SupervisorChildRunning,
+						StartedDegraded: true,
+						MissingSidecars: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// The embedder running on a whole GPU at index 0 (gpu_index
+			// is present at 0; no mig_device_index).
+			name: "embedder_device_gpu",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning},
+					{
+						Name:   supervise.ChildEmbedder,
+						State:  testkit.SupervisorChildRunning,
+						Device: &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+					},
+					{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// The embedder running on MIG device 0 of GPU 1
+			// (mig_device_index is present at 0).
+			name: "embedder_device_mig",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:             supervise.ChildEmbedder,
+						State:            testkit.SupervisorChildRunning,
+						RestartsLastHour: 1,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-time.Minute), Code: &code, Description: "exit status 1"},
+						Device:           &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureMIGDevice, GPUIndex: 1, MIGDeviceIndex: &migZero},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
+			// No device could be used: the embedder not_started with a
+			// device reason and no device key; serve degraded without it.
+			name: "embedder_device_refused",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:    supervise.ChildEmbedder,
+						State:   testkit.SupervisorChildNotStarted,
+						Reason:  testkit.SupervisorReasonDeviceOverrideNotListed,
+						Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+					},
+					{
+						Name:            supervise.ChildServe,
+						State:           testkit.SupervisorChildRunning,
+						StartedDegraded: true,
+						MissingSidecars: []string{supervise.ChildEmbedder},
 					},
 				},
 			},
@@ -543,6 +646,12 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 					t.Fatalf("%s: want JSON object, got %T", cl, children[i])
 				}
 				keys := append([]string(nil), testkit.SupervisorChildKeysBase...)
+				if want.StartedDegraded {
+					keys = append([]string(nil), testkit.SupervisorChildKeysDegraded...)
+				}
+				if want.Device != nil {
+					keys = append([]string(nil), testkit.SupervisorChildKeysDevice...)
+				}
 				if want.Reason != "" {
 					keys = append(keys, testkit.SupervisorChildFieldReason)
 				}
@@ -558,6 +667,28 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 				}
 				if got := mustString(t, cl, c, testkit.SupervisorChildFieldState); got != want.State {
 					t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldState, got, want.State)
+				}
+				if want.Reason != "" {
+					if got := mustString(t, cl, c, testkit.SupervisorChildFieldReason); got != want.Reason {
+						t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldReason, got, want.Reason)
+					}
+				}
+				if want.StartedDegraded {
+					if got, ok := c[testkit.SupervisorChildFieldStartedDegraded].(bool); !ok || !got {
+						t.Fatalf("%s.%s = %v, want true", cl, testkit.SupervisorChildFieldStartedDegraded, c[testkit.SupervisorChildFieldStartedDegraded])
+					}
+					missing := mustList(t, cl, c, testkit.SupervisorChildFieldMissingSidecars)
+					if len(missing) != len(want.MissingSidecars) {
+						t.Fatalf("%s.%s = %v, want %q", cl, testkit.SupervisorChildFieldMissingSidecars, missing, want.MissingSidecars)
+					}
+					for j, name := range want.MissingSidecars {
+						if missing[j] != name {
+							t.Fatalf("%s.%s = %v, want %q (start order)", cl, testkit.SupervisorChildFieldMissingSidecars, missing, want.MissingSidecars)
+						}
+					}
+				}
+				if want.Device != nil {
+					assertDeviceObject(t, cl, c, *want.Device)
 				}
 				if got, ok := c[testkit.SupervisorChildFieldRestartsLastHour].(float64); !ok || int(got) != want.RestartsLastHour {
 					t.Fatalf("%s.%s = %v, want %d", cl, testkit.SupervisorChildFieldRestartsLastHour, c[testkit.SupervisorChildFieldRestartsLastHour], want.RestartsLastHour)
@@ -585,9 +716,36 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 	}
 }
 
+// assertDeviceObject checks child c's device object: the GPU or MIG key
+// set, and each value as recorded (indices as JSON numbers, present even
+// at 0).
+func assertDeviceObject(t *testing.T, label string, c map[string]any, want availability.SupervisorChildDevice) {
+	t.Helper()
+	dl := label + "." + testkit.SupervisorChildFieldDevice
+	dev := mustPath(t, label, c, testkit.SupervisorChildFieldDevice)
+	keys := testkit.SupervisorDeviceKeysGPU
+	if want.MIGDeviceIndex != nil {
+		keys = testkit.SupervisorDeviceKeysMIG
+	}
+	assertKeySet(t, dl, dev, keys)
+	if got := mustString(t, dl, dev, testkit.SupervisorDeviceFieldUUID); got != want.UUID {
+		t.Fatalf("%s.%s = %q, want %q", dl, testkit.SupervisorDeviceFieldUUID, got, want.UUID)
+	}
+	if got, ok := dev[testkit.SupervisorDeviceFieldGPUIndex].(float64); !ok || int(got) != want.GPUIndex {
+		t.Fatalf("%s.%s = %v, want %d", dl, testkit.SupervisorDeviceFieldGPUIndex, dev[testkit.SupervisorDeviceFieldGPUIndex], want.GPUIndex)
+	}
+	if want.MIGDeviceIndex != nil {
+		if got, ok := dev[testkit.SupervisorDeviceFieldMIGDeviceIndex].(float64); !ok || int(got) != *want.MIGDeviceIndex {
+			t.Fatalf("%s.%s = %v, want %d", dl, testkit.SupervisorDeviceFieldMIGDeviceIndex, dev[testkit.SupervisorDeviceFieldMIGDeviceIndex], *want.MIGDeviceIndex)
+		}
+	}
+}
+
 // TestStatusJSON_SupervisorWireValuesMatchTestkit guards the testkit
 // spellings against the production ones: every verdict constant and
-// every supervise child state has its testkit constant.
+// every supervise child state has its testkit constant, and the four
+// embedder device reasons the supervisor records are the status texts
+// testkit pins.
 func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 	verdicts := map[availability.SupervisorVerdict]string{
 		availability.SupervisorRunning:    testkit.SupervisorHeartbeatRunning,
@@ -616,4 +774,65 @@ func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 			t.Fatalf("supervise child state %q has no testkit constant", s)
 		}
 	}
+	reasons := map[string]string{
+		supervise.ReasonDeviceOverrideNotListed:  testkit.SupervisorReasonDeviceOverrideNotListed,
+		supervise.ReasonDeviceNoneListed:         testkit.SupervisorReasonDeviceNoneListed,
+		supervise.ReasonDeviceListingUnavailable: testkit.SupervisorReasonDeviceListingUnavailable,
+		supervise.ReasonDeviceListingUnreadable:  testkit.SupervisorReasonDeviceListingUnreadable,
+	}
+	if len(reasons) != len(testkit.SupervisorDeviceReasons) {
+		t.Fatalf("supervise has %d distinct device reasons, testkit lists %d", len(reasons), len(testkit.SupervisorDeviceReasons))
+	}
+	for got, want := range reasons {
+		if got != want {
+			t.Fatalf("supervise device reason %q, want the status text %q", got, want)
+		}
+	}
+}
+
+// TestStatusJSON_SupervisorChildJSONTagsMatchTestkit guards the testkit
+// key spellings against the struct tags: every json key a
+// SupervisorChild emits is a testkit constant, and every testkit child
+// key is emitted. A child with every field set emits all of them; serve's
+// degraded-start keys and the device key are absent when unset.
+func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
+	code := 1
+	full := availability.SupervisorChild{
+		Name:             supervise.ChildServe,
+		State:            testkit.SupervisorChildRunning,
+		Reason:           supervise.ReasonAwaitingSidecars,
+		RestartsLastHour: 1,
+		LastExit:         &availability.SupervisorChildExit{At: supervisorBlockTime, Code: &code, Description: "exit status 1"},
+		Backoff:          &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: supervisorBlockTime},
+		StartedDegraded:  true,
+		MissingSidecars:  []string{supervise.ChildEmbedder},
+		Device:           &availability.SupervisorChildDevice{UUID: testkit.SupervisorFixtureGPUDevice},
+	}
+	want := []string{
+		testkit.SupervisorChildFieldName,
+		testkit.SupervisorChildFieldState,
+		testkit.SupervisorChildFieldReason,
+		testkit.SupervisorChildFieldRestartsLastHour,
+		testkit.SupervisorChildFieldLastExit,
+		testkit.SupervisorChildFieldBackoff,
+		testkit.SupervisorChildFieldStartedDegraded,
+		testkit.SupervisorChildFieldMissingSidecars,
+		testkit.SupervisorChildFieldDevice,
+	}
+	decodeChild := func(c availability.SupervisorChild) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatalf("marshal child: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal child: %v", err)
+		}
+		return m
+	}
+	assertKeySet(t, "SupervisorChild(all fields)", decodeChild(full), want)
+
+	plain := availability.SupervisorChild{Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning}
+	assertKeySet(t, "SupervisorChild(sidecar)", decodeChild(plain), testkit.SupervisorChildKeysBase)
 }

@@ -4,9 +4,28 @@ package supervise
 //
 // Run takes the single-instance lock, refuses while the explicit-stop
 // marker is set, records itself in the control record, then adopts or
-// launches each child (only serve in this Epic) and supervises it until
-// it is told to stop:
+// launches each child — the embedder, the chunker, then serve — and
+// supervises them until it is told to stop:
 //
+//   - start order: the sidecars are launched first; serve is launched as
+//     soon as both sidecars are ready (they answer their health
+//     endpoints), or when readiness_bound expires, whichever comes first.
+//     In the second case serve starts degraded and its child state
+//     records which sidecars were missing. Once serve has been launched
+//     (or adopted, or restarted on request) it is never held again: a
+//     later relaunch happens at once, recording the sidecars not ready at
+//     that moment;
+//   - each child has its own restart policy: a sidecar's exit relaunches
+//     only that sidecar, and serve is never stopped, signalled or
+//     relaunched because of a sidecar;
+//   - port conflicts: before every sidecar launch the sidecar's port is
+//     checked; any listener there (a launch never has a recorded process
+//     of the sidecar's own) makes the sidecar port_conflict (not ready, not launched, never signalled), rechecked
+//     under the restart backoff;
+//   - the embedder's device comes from the DeviceResolver at every
+//     launch (the rule in device.go); a resolver error leaves it
+//     not_started with that fixed reason, never launched on another
+//     device, and rechecked under the restart backoff;
 //   - adoption: a child recorded in the durable state whose PID is alive
 //     with the recorded start identity is supervised again without being
 //     relaunched; a recorded PID that is dead, or alive with another
@@ -16,9 +35,13 @@ package supervise
 //     (RestartPolicy.EnterBackoff) and the child is relaunched when it
 //     ends;
 //   - SIGUSR1 makes it act on restart requests in the control directory;
-//   - SIGTERM, SIGINT or the context ending stops every child (SIGTERM,
-//     bounded grace, SIGKILL), records them stopped and the heartbeat's
-//     clean stop, and returns nil.
+//   - SIGTERM, SIGINT or the context ending stops every child, serve
+//     first (SIGTERM, bounded grace, SIGKILL), records them stopped and
+//     the heartbeat's clean stop, and returns nil.
+//
+// The supervisor launches only recall itself (serve) and the two
+// configured binaries (embedder.binary, chunker.binary); it never runs any
+// other program or script.
 //
 // Meanwhile it writes the heartbeat every heartbeat_interval
 // (RunHeartbeat) and enforces the children's log caps every
@@ -33,6 +56,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -46,7 +70,7 @@ var ErrStopMarkerSet = errors.New("recall supervisor explicitly stopped")
 
 // SupervisedChildren returns the children this version supervises and
 // `recall supervise restart` accepts.
-func SupervisedChildren() []string { return []string{ChildServe} }
+func SupervisedChildren() []string { return []string{ChildServe, ChildEmbedder, ChildChunker} }
 
 // Options configures Run.
 type Options struct {
@@ -75,6 +99,13 @@ type Options struct {
 	// LookupEnv reads the supervisor's environment for the children's
 	// allowlisted pass-through variables; nil means os.LookupEnv.
 	LookupEnv func(string) (string, bool)
+
+	// DeviceResolver chooses the embedder's device at each launch
+	// (production: NvidiaSMIDeviceResolver). nil runs no program and
+	// refuses every embedder launch with ReasonDeviceListingUnavailable,
+	// so a caller that wires no resolver never reaches the real
+	// nvidia-smi and never launches the embedder without a device.
+	DeviceResolver DeviceResolver
 }
 
 // Run supervises until stopped. It returns ErrSupervisorRunning when
@@ -128,13 +159,12 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	lookup := opts.LookupEnv
-	if lookup == nil {
-		lookup = os.LookupEnv
-	}
-	s := newSupervisor(opts, clk, cfg, childExecutable(self), now)
+	s := newSupervisor(opts, clk, cfg, now)
 	defer s.close()
-	s.addChild(serveSpec(cfg, lookup))
+	// Start order: the sidecars, then serve.
+	s.addChild(embedderSpec(cfg, s.lookup))
+	s.addChild(chunkerSpec(cfg, s.lookup))
+	s.addChild(serveSpec(cfg, childExecutable(self), s.lookup))
 	return s.run(ctx, sigCh)
 }
 
@@ -143,7 +173,8 @@ type supervisor struct {
 	opts   Options
 	clk    Clock
 	cfg    config.SupervisorConfig
-	exe    string
+	lookup func(string) (string, bool)
+	device DeviceResolver
 	policy RestartPolicy
 	limits RotationLimits
 	log    *RotatingWriter
@@ -161,6 +192,12 @@ type supervisor struct {
 	writeErr bool
 
 	children []*child // fixed after start; touched only by the run loop
+
+	// serveGateOpen: serve may be launched (both sidecars were ready, the
+	// readiness bound expired, serve was adopted or a restart was
+	// requested). Touched only by the run loop.
+	serveGateOpen bool
+	cancelBound   context.CancelFunc // the pending bound expiry, nil when none
 }
 
 // child is one supervised child's run-loop bookkeeping.
@@ -169,6 +206,14 @@ type child struct {
 	proc          *proc              // the watched process, nil when none
 	cancelBackoff context.CancelFunc // pending relaunch, nil when none
 	backoffToken  *int               // identifies the pending relaunch
+
+	// ready: proc has answered its readiness check (and not exited since).
+	ready bool
+
+	// awaitingGate (serve): a launch is held until the serve gate opens;
+	// gateCounted says whether that launch counts as a relaunch.
+	awaitingGate bool
+	gateCounted  bool
 }
 
 // event is something the run loop reacts to.
@@ -186,15 +231,25 @@ const (
 	eventExited eventKind = iota + 1
 	eventReady
 	eventRelaunch
+	eventBoundExpired // readiness_bound ran out; no child
 )
 
-func newSupervisor(opts Options, clk Clock, cfg config.SupervisorConfig, exe string, now time.Time) *supervisor {
+func newSupervisor(opts Options, clk Clock, cfg config.SupervisorConfig, now time.Time) *supervisor {
 	bg, cancel := context.WithCancel(context.Background())
+	lookup := opts.LookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	device := opts.DeviceResolver
+	if device == nil {
+		device = ListingDeviceResolver(nil)
+	}
 	s := &supervisor{
 		opts:     opts,
 		clk:      clk,
 		cfg:      cfg,
-		exe:      exe,
+		lookup:   lookup,
+		device:   device,
 		policy:   opts.Policy.orDefault(),
 		limits:   opts.LogLimits.orDefault(),
 		grace:    stopGrace(),
@@ -296,6 +351,7 @@ func (s *supervisor) run(ctx context.Context, sigCh <-chan os.Signal) error {
 	}()
 	go s.enforceLogCaps(hbCtx)
 
+	s.startReadinessBound()
 	for _, c := range s.children {
 		s.startOrAdopt(c, prior.Children[c.spec.name])
 	}
@@ -339,7 +395,7 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 	// Carry the restart accounting across supervisor restarts; the
 	// launch, adoption or backoff below sets the state.
 	s.update(name, func(cs *ChildState) {
-		cs.State, cs.Reason = ChildNotStarted, "supervisor starting"
+		cs.State, cs.Reason = ChildNotStarted, ReasonSupervisorStarting
 		cs.RestartTimes = prior.RestartTimes
 		cs.ConsecutiveFailures = prior.ConsecutiveFailures
 		cs.LastExit = prior.LastExit
@@ -353,27 +409,68 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 				cs.State, cs.Reason = ChildWaiting, ""
 				cs.PID, cs.StartIdentity, cs.Adopted = prior.PID, prior.StartIdentity, true
 				cs.StartedAt, cs.ReadyAt, cs.Backoff = prior.StartedAt, nil, nil
+				// The adopted process's launch record stays with it.
+				cs.StartedDegraded, cs.MissingSidecars = prior.StartedDegraded, prior.MissingSidecars
+				cs.Device = prior.Device
 			})
 			s.logf("%s: adopted recorded pid %d", name, prior.PID)
+			if !c.spec.sidecar {
+				s.openServeGate("serve adopted")
+			}
 			return
 		}
 		s.logf("%s: recorded pid %d is gone or now names another process; it is not signalled", name, prior.PID)
 		s.enterBackoff(c, ExitStatus{Description: "exited while the supervisor was down (status unknown)"}, prior.StartedAt)
 		return
 	}
-	pending := prior.State == ChildBackoff || prior.State == ChildNotStarted
+	pending := prior.State == ChildBackoff || prior.State == ChildNotStarted || prior.State == ChildPortConflict
 	s.launch(c, pending)
 }
 
-// launch starts c's process now. counted records the launch as a
-// relaunch in the restart accounting.
+// launch starts c's process now, unless something holds it back:
+//
+//   - serve while the serve gate is closed: held (not_started,
+//     ReasonAwaitingSidecars) until the gate opens;
+//   - a sidecar whose port another process holds: port_conflict, retried
+//     under the restart backoff;
+//   - the embedder when no device can be used (resolveDevice):
+//     not_started with the resolver's fixed reason, retried under the
+//     restart backoff.
+//
+// counted records the launch as a relaunch in the restart accounting; it
+// is recorded only when a process is actually launched.
 func (s *supervisor) launch(c *child, counted bool) {
 	name := c.spec.name
+	if !c.spec.sidecar && !s.serveGateOpen {
+		c.awaitingGate = true
+		c.gateCounted = c.gateCounted || counted
+		s.update(name, func(cs *ChildState) {
+			cs.State, cs.Reason, cs.Backoff = ChildNotStarted, ReasonAwaitingSidecars, nil
+			cs.clearProcess()
+		})
+		s.logf("%s: held until both sidecars are ready or readiness_bound (%s) expires", name, s.readinessBound())
+		return
+	}
+	spec := c.spec
+	if spec.sidecar && s.refuseHeldPort(c) {
+		return
+	}
+	var device *SelectedDevice
+	if name == ChildEmbedder {
+		d, ok := s.resolveDevice(c)
+		if !ok {
+			return
+		}
+		device = &d
+		spec.env = EmbedderEnvironment(s.cfg, d.UUID, s.lookup)
+	}
+
 	now := s.clk.Now()
 	if counted {
 		s.update(name, func(cs *ChildState) { cs.RecordRelaunch(now) })
 	}
-	p, logErr, err := launchChild(s.exe, c.spec)
+	c.ready = false
+	p, logErr, err := launchChild(spec)
 	if logErr != nil {
 		s.logf("%s: output discarded: %v", name, logErr)
 	}
@@ -381,17 +478,167 @@ func (s *supervisor) launch(c *child, counted bool) {
 		s.logf("%s: %v", name, err)
 		s.enterBackoff(c, ExitStatus{Description: "launch failed"}, nil)
 		s.update(name, func(cs *ChildState) {
-			cs.State, cs.Reason = ChildNotStarted, "launch failed"
+			cs.State, cs.Reason = ChildNotStarted, ReasonLaunchFailed
 		})
 		return
+	}
+	var missing []string
+	if !spec.sidecar {
+		missing = s.sidecarsNotReady()
 	}
 	s.watch(c, p)
 	s.update(name, func(cs *ChildState) {
 		cs.State, cs.Reason = ChildWaiting, ""
 		cs.PID, cs.StartIdentity, cs.Adopted = p.pid, p.identity, false
 		cs.StartedAt, cs.ReadyAt, cs.Backoff = &now, nil, nil
+		cs.StartedDegraded, cs.MissingSidecars = len(missing) > 0, missing
+		cs.Device = device
 	})
+	if len(missing) > 0 {
+		s.logf("%s: launched pid %d degraded (not ready: %s)", name, p.pid, strings.Join(missing, ", "))
+		return
+	}
 	s.logf("%s: launched pid %d", name, p.pid)
+}
+
+// resolveDevice asks the DeviceResolver for the embedder's device before
+// a launch. On failure c is not launched: it is recorded not_started with
+// the resolver's fixed reason, the cause (when any) goes to the supervisor
+// log, and the listing is taken again at the next attempt under the
+// restart backoff. A success with no UUID is treated as a failure, so the
+// embedder never runs without a device.
+func (s *supervisor) resolveDevice(c *child) (SelectedDevice, bool) {
+	name := c.spec.name
+	d, err := s.device(s.bg, s.cfg.Embedder.Device)
+	if err == nil && d.UUID == "" {
+		err = &DeviceError{Reason: ErrDeviceNoneListed, Cause: errors.New("device resolver returned no device")}
+	}
+	if err != nil {
+		var de *DeviceError
+		if errors.As(err, &de) && de.Cause != nil {
+			s.logf("%s: device listing: %v", name, de.Cause)
+		}
+		s.deferLaunch(c, ChildNotStarted, err.Error())
+		return SelectedDevice{}, false
+	}
+	if d.MIGDeviceIndex != nil {
+		s.logf("%s: device %s (GPU %d, MIG device %d)", name, d.UUID, d.GPUIndex, *d.MIGDeviceIndex)
+	} else {
+		s.logf("%s: device %s (GPU %d)", name, d.UUID, d.GPUIndex)
+	}
+	return d, true
+}
+
+// refuseHeldPort checks sidecar c's port before a launch and reports
+// whether the launch must not happen. No launch path has a recorded
+// process for c (adoption of a recorded process happens only at start,
+// in startOrAdopt, which returns without launching), so any listener on
+// the port belongs to a process this supervisor did not start: a port
+// conflict. c is not launched and the check is repeated under the
+// restart backoff. The holder is never signalled. A port whose listeners
+// cannot be read is not treated as held (the sidecar's own bind then
+// decides).
+func (s *supervisor) refuseHeldPort(c *child) bool {
+	name, port := c.spec.name, c.spec.port
+	listening, err := PortListening(port)
+	if err != nil {
+		s.logf("%s: cannot check port %d for another holder: %v", name, port, err)
+		return false
+	}
+	if !listening {
+		return false
+	}
+	s.deferLaunch(c, ChildPortConflict, PortConflictReason(port))
+	return true
+}
+
+// deferLaunch records that c was not launched (state with reason) and
+// schedules the next attempt under the restart backoff: the delay grows
+// with ConsecutiveFailures as after a quick exit. Nothing exited, so the
+// last exit is left as it was.
+func (s *supervisor) deferLaunch(c *child, state ChildStatus, reason string) {
+	var delay time.Duration
+	var b BackoffState
+	s.update(c.spec.name, func(cs *ChildState) {
+		now := s.clk.Now()
+		cs.ConsecutiveFailures++
+		delay = s.policy.Delay(cs.ConsecutiveFailures)
+		cs.State, cs.Reason = state, reason
+		cs.clearProcess()
+		b = BackoffState{Delay: Duration(delay), NextAttempt: now.Add(delay)}
+		cs.Backoff = &b
+		cs.RefreshRestarts(now)
+	})
+	writeLogLine(s.log, s.clk.Now(), FormatNotLaunchedLog(c.spec.name, reason, b))
+	s.scheduleRelaunch(c, delay)
+}
+
+// FormatNotLaunchedLog is the supervisor log line for a launch that was
+// held back (port conflict, no usable device):
+//
+//	<child> not launched (<reason>); backoff <delay>, next attempt at <RFC 3339 time>
+//
+// The substring "; backoff <delay>, next attempt at " is the same as
+// FormatBackoffLog's.
+func FormatNotLaunchedLog(name, reason string, b BackoffState) string {
+	return fmt.Sprintf("%s not launched (%s); backoff %s, next attempt at %s",
+		name, reason, time.Duration(b.Delay), b.NextAttempt.UTC().Format(time.RFC3339Nano))
+}
+
+// readinessBound is the effective readiness_bound.
+func (s *supervisor) readinessBound() time.Duration {
+	if s.cfg.ReadinessBound <= 0 {
+		return config.DefaultReadinessBound
+	}
+	return s.cfg.ReadinessBound
+}
+
+// startReadinessBound starts the readiness_bound timer on the clock; its
+// expiry opens the serve gate.
+func (s *supervisor) startReadinessBound() {
+	ctx, cancel := context.WithCancel(s.bg)
+	s.cancelBound = cancel
+	go func() {
+		t := s.clk.NewTimer(s.readinessBound())
+		defer t.Stop()
+		select {
+		case <-t.C():
+			s.post(event{kind: eventBoundExpired})
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// sidecarsNotReady names the sidecars that are not ready, in start order.
+func (s *supervisor) sidecarsNotReady() []string {
+	var out []string
+	for _, c := range s.children {
+		if c.spec.sidecar && !c.ready {
+			out = append(out, c.spec.name)
+		}
+	}
+	return out
+}
+
+// openServeGate lets serve launch from now on, and launches it if it was
+// held. why is logged.
+func (s *supervisor) openServeGate(why string) {
+	if s.serveGateOpen {
+		return
+	}
+	s.serveGateOpen = true
+	if s.cancelBound != nil {
+		s.cancelBound()
+		s.cancelBound = nil
+	}
+	s.logf("serve gate open: %s", why)
+	for _, c := range s.children {
+		if c.awaitingGate {
+			counted := c.gateCounted
+			c.awaitingGate, c.gateCounted = false, false
+			s.launch(c, counted)
+		}
+	}
 }
 
 // watch makes p c's process and starts its exit and readiness watchers.
@@ -405,7 +652,7 @@ func (s *supervisor) watch(c *child, p *proc) {
 		}
 	}()
 	go func() {
-		if at, ok := waitReady(s.bg, s.clk, p, c.spec.port); ok {
+		if at, ok := waitReady(s.bg, s.clk, p, c.spec); ok {
 			s.post(event{child: c, kind: eventReady, proc: p, at: at})
 		}
 	}()
@@ -413,6 +660,13 @@ func (s *supervisor) watch(c *child, p *proc) {
 
 // handle reacts to one event.
 func (s *supervisor) handle(ev event) {
+	if ev.kind == eventBoundExpired {
+		if !s.serveGateOpen {
+			s.openServeGate(fmt.Sprintf("readiness_bound (%s) expired; not ready: %s",
+				s.readinessBound(), strings.Join(s.sidecarsNotReady(), ", ")))
+		}
+		return
+	}
 	c := ev.child
 	switch ev.kind {
 	case eventExited:
@@ -420,6 +674,7 @@ func (s *supervisor) handle(ev event) {
 			return // a process the supervisor already stopped on purpose
 		}
 		c.proc = nil
+		c.ready = false
 		var started *time.Time
 		s.mu.Lock()
 		started = s.state.Children[c.spec.name].StartedAt
@@ -429,12 +684,16 @@ func (s *supervisor) handle(ev event) {
 		if ev.proc != c.proc || ev.proc.exited() {
 			return // superseded, or exited since; its exit event follows
 		}
+		c.ready = true
 		s.update(c.spec.name, func(cs *ChildState) {
 			cs.State = ChildRunning
 			at := ev.at
 			cs.ReadyAt = &at
 		})
 		s.logf("%s: ready (pid %d)", c.spec.name, ev.proc.pid)
+		if c.spec.sidecar && !s.serveGateOpen && len(s.sidecarsNotReady()) == 0 {
+			s.openServeGate("both sidecars ready")
+		}
 	case eventRelaunch:
 		if ev.token != c.backoffToken || c.proc != nil {
 			return // a relaunch that was cancelled after its timer fired
@@ -485,6 +744,8 @@ func (s *supervisor) stopChild(c *child, why string) {
 	s.cancelPending(c)
 	p := c.proc
 	c.proc = nil
+	c.ready = false
+	c.awaitingGate, c.gateCounted = false, false
 	name := c.spec.name
 	if p == nil {
 		s.update(name, func(cs *ChildState) {
@@ -523,7 +784,8 @@ func (s *supervisor) stopChild(c *child, why string) {
 }
 
 // handleRestartRequests acts on restart requests in the control
-// directory: stop the child and launch it at once.
+// directory: stop the named child and launch it at once. Only that child
+// is touched; a requested serve restart also ends any hold on serve.
 func (s *supervisor) handleRestartRequests() {
 	names, err := takeRestartRequests(s.opts.ControlDir, SupervisedChildren())
 	if err != nil {
@@ -537,16 +799,23 @@ func (s *supervisor) handleRestartRequests() {
 			s.logf("%s: restart requested", name)
 			s.stopChild(c, "restart requested")
 			s.update(name, func(cs *ChildState) { cs.ConsecutiveFailures = 0 })
+			if !c.spec.sidecar {
+				s.openServeGate("serve restart requested")
+			}
 			s.launch(c, true)
 		}
 	}
 }
 
-// shutdown stops every child.
+// shutdown stops every child, in reverse start order (serve first).
 func (s *supervisor) shutdown(why string) {
 	s.logf("supervisor stopping (%s)", why)
-	for _, c := range s.children {
-		s.stopChild(c, "supervisor stopping")
+	if s.cancelBound != nil {
+		s.cancelBound()
+		s.cancelBound = nil
+	}
+	for i := len(s.children) - 1; i >= 0; i-- {
+		s.stopChild(s.children[i], "supervisor stopping")
 	}
 }
 

@@ -21,16 +21,24 @@ package config
 //  5. wrong type (a section that is not a mapping, a value that is not a
 //     scalar, a document root that is not a mapping)
 //  6. empty value
-//  7. path not absolute
-//  8. port outside 1-65535 (including a port that is not an integer)
-//  9. malformed duration
-//  10. non-positive duration
-//  11. heartbeat_staleness not greater than heartbeat_interval
+//  7. required key missing (embedder.binary, embedder.model,
+//     embedder.model_id, chunker.binary, chunker.model)
+//  8. path not absolute
+//  9. port outside 1-65535 (including a port that is not an integer)
+//  10. malformed duration
+//  11. non-positive duration
+//  12. embedder.model_id is a local path (starts with /, . or ~)
+//  13. embedder.device not a GPU or MIG UUID
+//  14. heartbeat_staleness not greater than heartbeat_interval
+//  15. serve.mcp_port, embedder.port and chunker.port not distinct
+//  16. embedder.runtime_lib_dir directly holds a libcuda.so* entry
 //
-// Classes 1-3 stop at the first one found. Class 11 is checked only when
-// classes 1-10 found nothing. New classes are appended to the enum (their
-// numeric value is not their rank) and placed in supervisorConfigPrecedence
-// at their rank.
+// Classes 1-3 stop at the first one found. Classes 1-13 are found by one
+// walk of the document. Classes 14-16 compare resolved values or read the
+// filesystem, so they are checked only when classes 1-13 found nothing, in
+// rank order, stopping at the first. New classes are appended to the enum
+// (their numeric value is not their rank) and placed in
+// supervisorConfigPrecedence at their rank.
 
 import "fmt"
 
@@ -52,6 +60,11 @@ const (
 	SupervisorConfigMalformedDuration
 	SupervisorConfigNonPositiveDuration
 	SupervisorConfigStalenessNotAboveInterval
+	SupervisorConfigRequiredKeyMissing
+	SupervisorConfigPortsNotDistinct
+	SupervisorConfigModelIDLocalPath
+	SupervisorConfigDeviceMalformed
+	SupervisorConfigRuntimeLibDirHoldsLibcuda
 )
 
 // supervisorConfigLabels holds each class's fixed, value-free label.
@@ -67,6 +80,11 @@ var supervisorConfigLabels = map[SupervisorConfigClass]string{
 	SupervisorConfigMalformedDuration:         "malformed duration",
 	SupervisorConfigNonPositiveDuration:       "duration not positive",
 	SupervisorConfigStalenessNotAboveInterval: "heartbeat_staleness not greater than heartbeat_interval",
+	SupervisorConfigRequiredKeyMissing:        "required key missing",
+	SupervisorConfigPortsNotDistinct:          "serve.mcp_port, embedder.port and chunker.port not distinct",
+	SupervisorConfigModelIDLocalPath:          "embedder.model_id is a local path, not a hub model ID",
+	SupervisorConfigDeviceMalformed:           "embedder.device not a GPU or MIG UUID",
+	SupervisorConfigRuntimeLibDirHoldsLibcuda: "embedder.runtime_lib_dir directly holds a libcuda.so* entry",
 }
 
 // supervisorConfigPrecedence ranks the classes: when a file has several
@@ -78,11 +96,16 @@ var supervisorConfigPrecedence = []SupervisorConfigClass{
 	SupervisorConfigUnknownKey,
 	SupervisorConfigWrongType,
 	SupervisorConfigEmptyValue,
+	SupervisorConfigRequiredKeyMissing,
 	SupervisorConfigPathNotAbsolute,
 	SupervisorConfigPortOutOfRange,
 	SupervisorConfigMalformedDuration,
 	SupervisorConfigNonPositiveDuration,
+	SupervisorConfigModelIDLocalPath,
+	SupervisorConfigDeviceMalformed,
 	SupervisorConfigStalenessNotAboveInterval,
+	SupervisorConfigPortsNotDistinct,
+	SupervisorConfigRuntimeLibDirHoldsLibcuda,
 }
 
 // SupervisorConfigClasses returns every class in precedence order.

@@ -12,16 +12,24 @@ package config_test
 // Covered here:
 //   - SupervisorConfigPath: both XDG_CONFIG_HOME branches, and that it
 //     creates nothing; SupervisorConfigPathIn: pure, and agrees with it.
-//   - Defaults: every documented default, staleness as three times an
+//   - Defaults: every documented default (sidecar ports 8080 and 8081,
+//     no device, runtime_lib_dir or args), staleness as three times an
 //     explicit interval, log_dir inside the resolved state directory, and
 //     a default state directory that cannot be resolved.
 //   - Every key honoured, and the accepted boundaries (ports 1 and 65535,
-//     staleness one nanosecond above the interval).
+//     staleness one nanosecond above the interval), GPU- and MIG-form
+//     devices, an empty args list, a runtime_lib_dir holding
+//     libcuda.so* only in a subdirectory or other libraries directly, and
+//     a quoted model_id with whitespace around it (stored trimmed).
 //   - Validation: one row per refused testkit variant, at least one per
-//     class; each gives exactly one fixed-form line naming the file and
-//     the class label, never the variant's sentinel.
-//   - The deploy template: loads to the defaults, documents every key,
-//     holds no user-specific path and no secret-shaped key.
+//     class (serve-only and comments-only files lack required keys;
+//     libcuda.so* directly in runtime_lib_dir; model_id starting with /,
+//     . or ~, also after leading whitespace; ...); each gives exactly one fixed-form line naming the
+//     file and the class label, never the variant's sentinel.
+//   - The deploy template: refused verbatim (empty required values, a
+//     refusal row), accepted once filled in (a defaults row); documents
+//     every key; holds no user-specific path, device UUID or
+//     secret-shaped key.
 //
 // Not covered here: that a refused config starts no child (the supervisor
 // tests) and the respawn loop's backoff on refusal (the loop tests).
@@ -51,6 +59,8 @@ const (
 	documentedHeartbeatInterval = 10 * time.Second
 	documentedStalenessFactor   = 3
 	documentedLogDirName        = "logs"
+	documentedEmbedderPort      = 8080
+	documentedChunkerPort       = 8081
 )
 
 // documentedLabels is each class's operator-facing label.
@@ -66,6 +76,11 @@ var documentedLabels = map[config.SupervisorConfigClass]string{
 	config.SupervisorConfigMalformedDuration:         "malformed duration",
 	config.SupervisorConfigNonPositiveDuration:       "duration not positive",
 	config.SupervisorConfigStalenessNotAboveInterval: "heartbeat_staleness not greater than heartbeat_interval",
+	config.SupervisorConfigRequiredKeyMissing:        "required key missing",
+	config.SupervisorConfigModelIDLocalPath:          "embedder.model_id is a local path, not a hub model ID",
+	config.SupervisorConfigDeviceMalformed:           "embedder.device not a GPU or MIG UUID",
+	config.SupervisorConfigPortsNotDistinct:          "serve.mcp_port, embedder.port and chunker.port not distinct",
+	config.SupervisorConfigRuntimeLibDirHoldsLibcuda: "embedder.runtime_lib_dir directly holds a libcuda.so* entry",
 }
 
 // pinSupervisorEnv points every variable the path helper and the state
@@ -98,10 +113,21 @@ func loadFixture(t *testing.T, v testkit.SupervisorConfigVariant) (testkit.Super
 	return f, cfg, err
 }
 
-// documentedDefaults is the config a file with no keys loads to.
-func documentedDefaults(stateDir string) config.SupervisorConfig {
+// documentedDefaults is the config a file holding only f's sidecar keys
+// loads to: f's written sidecar values, every other key at its documented
+// default (a sidecar port f leaves out at its default too).
+func documentedDefaults(stateDir string, f testkit.SupervisorConfigFixture) config.SupervisorConfig {
+	embedder, chunker := f.Embedder, f.Chunker
+	if embedder.Port == 0 {
+		embedder.Port = documentedEmbedderPort
+	}
+	if chunker.Port == 0 {
+		chunker.Port = documentedChunkerPort
+	}
 	return config.SupervisorConfig{
 		Serve:              config.SupervisorServeConfig{StateDir: stateDir, MCPPort: documentedMCPPort},
+		Embedder:           embedder,
+		Chunker:            chunker,
 		ReadinessBound:     documentedReadinessBound,
 		HeartbeatInterval:  documentedHeartbeatInterval,
 		HeartbeatStaleness: documentedStalenessFactor * documentedHeartbeatInterval,
@@ -206,41 +232,51 @@ func TestLoadSupervisorConfig_Defaults(t *testing.T) {
 		want func(f testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig
 	}{
 		{
-			name:    "comments only: every default, state dir from RECALL_STATE_DIR",
-			variant: testkit.SupervisorVariantNoKeys,
-			want: func(_ testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
-				return documentedDefaults(envStateDir)
+			name:    "required keys only: every default, sidecar ports 8080 and 8081, no device, lib dir or args",
+			variant: testkit.SupervisorVariantRequiredOnly,
+			want: func(f testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
+				return config.SupervisorConfig{
+					Serve: config.SupervisorServeConfig{StateDir: envStateDir, MCPPort: documentedMCPPort},
+					Embedder: config.SupervisorEmbedderConfig{
+						Binary:  f.Embedder.Binary,
+						Model:   f.Embedder.Model,
+						ModelID: testkit.SupervisorFixtureModelID,
+						Port:    documentedEmbedderPort,
+					},
+					Chunker: config.SupervisorChunkerConfig{
+						Binary: f.Chunker.Binary,
+						Model:  f.Chunker.Model,
+						Port:   documentedChunkerPort,
+					},
+					ReadinessBound:     documentedReadinessBound,
+					HeartbeatInterval:  documentedHeartbeatInterval,
+					HeartbeatStaleness: documentedStalenessFactor * documentedHeartbeatInterval,
+					LogDir:             filepath.Join(envStateDir, documentedLogDirName),
+				}
 			},
 		},
 		{
-			name:    "empty file: every default",
-			variant: testkit.SupervisorVariantEmptyFile,
-			want: func(_ testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
-				return documentedDefaults(envStateDir)
-			},
-		},
-		{
-			name:    "state_dir only: log_dir defaults inside it",
+			name:    "state_dir and sidecars only: log_dir defaults inside it",
 			variant: testkit.SupervisorVariantMinimal,
 			want: func(f testkit.SupervisorConfigFixture, _ string) config.SupervisorConfig {
-				return documentedDefaults(f.StateDir)
+				return documentedDefaults(f.StateDir, f)
 			},
 		},
 		{
 			name:    "explicit interval, no staleness: three intervals",
 			variant: testkit.SupervisorVariantIntervalOnly,
 			want: func(f testkit.SupervisorConfigFixture, _ string) config.SupervisorConfig {
-				want := documentedDefaults(f.StateDir)
+				want := documentedDefaults(f.StateDir, f)
 				want.HeartbeatInterval = testkit.SupervisorFixtureHeartbeatInterval
 				want.HeartbeatStaleness = documentedStalenessFactor * testkit.SupervisorFixtureHeartbeatInterval
 				return want
 			},
 		},
 		{
-			name:    "deploy template: every default",
-			variant: testkit.SupervisorVariantTemplate,
-			want: func(_ testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
-				return documentedDefaults(envStateDir)
+			name:    "deploy template filled in: accepted, every default",
+			variant: testkit.SupervisorVariantTemplateFilled,
+			want: func(f testkit.SupervisorConfigFixture, envStateDir string) config.SupervisorConfig {
+				return documentedDefaults(envStateDir, f)
 			},
 		},
 	}
@@ -267,11 +303,11 @@ func TestLoadSupervisorConfig_DefaultStateDir(t *testing.T) {
 		dataHome := t.TempDir()
 		t.Setenv(config.StateDirEnvVar, "")
 		t.Setenv("XDG_DATA_HOME", dataHome)
-		_, got, err := loadFixture(t, testkit.SupervisorVariantNoKeys)
+		f, got, err := loadFixture(t, testkit.SupervisorVariantRequiredOnly)
 		if err != nil {
 			t.Fatalf("LoadSupervisorConfig: %v", err)
 		}
-		if want := documentedDefaults(filepath.Join(dataHome, "recall")); !reflect.DeepEqual(got, want) {
+		if want := documentedDefaults(filepath.Join(dataHome, "recall"), f); !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
@@ -280,7 +316,7 @@ func TestLoadSupervisorConfig_DefaultStateDir(t *testing.T) {
 		pinSupervisorEnv(t)
 		const relative = "relative-state"
 		t.Setenv(config.StateDirEnvVar, relative)
-		_, got, err := loadFixture(t, testkit.SupervisorVariantNoKeys)
+		f, got, err := loadFixture(t, testkit.SupervisorVariantRequiredOnly)
 		if err != nil {
 			t.Fatalf("LoadSupervisorConfig: %v", err)
 		}
@@ -288,14 +324,14 @@ func TestLoadSupervisorConfig_DefaultStateDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("filepath.Abs: %v", err)
 		}
-		if want := documentedDefaults(abs); !reflect.DeepEqual(got, want) {
+		if want := documentedDefaults(abs, f); !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("nothing resolvable: one-line error, not a class", func(t *testing.T) {
 		pinSupervisorEnv(t)
-		f := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantNoKeys)
+		f := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantRequiredOnly)
 		t.Setenv(config.StateDirEnvVar, "")
 		t.Setenv("HOME", "")
 		_, err := config.LoadSupervisorConfig(f.Path)
@@ -313,17 +349,47 @@ func TestLoadSupervisorConfig_DefaultStateDir(t *testing.T) {
 }
 
 // TestLoadSupervisorConfig_Accepted covers every key honoured and the
-// accepted boundaries.
+// accepted boundaries and forms. Each row adjusts the full variant's
+// expected config, which is built from the testkit constants (paths from
+// the fixture's test-owned root).
 func TestLoadSupervisorConfig_Accepted(t *testing.T) {
 	cases := []struct {
-		variant       testkit.SupervisorConfigVariant
-		wantPort      int
-		wantStaleness time.Duration
+		variant testkit.SupervisorConfigVariant
+		// adjust changes the full variant's expectation for this row.
+		adjust func(t *testing.T, f testkit.SupervisorConfigFixture, want *config.SupervisorConfig)
 	}{
-		{testkit.SupervisorVariantFull, testkit.SupervisorFixtureMCPPort, testkit.SupervisorFixtureHeartbeatStaleness},
-		{testkit.SupervisorVariantPortLowest, 1, testkit.SupervisorFixtureHeartbeatStaleness},
-		{testkit.SupervisorVariantPortHighest, 65535, testkit.SupervisorFixtureHeartbeatStaleness},
-		{testkit.SupervisorVariantStalenessJustAbove, testkit.SupervisorFixtureMCPPort, testkit.SupervisorFixtureHeartbeatInterval + time.Nanosecond},
+		{testkit.SupervisorVariantFull, nil},
+		{testkit.SupervisorVariantPortLowest, func(_ *testing.T, _ testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			want.Serve.MCPPort = 1
+		}},
+		{testkit.SupervisorVariantPortHighest, func(_ *testing.T, _ testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			want.Serve.MCPPort = 65535
+		}},
+		{testkit.SupervisorVariantStalenessJustAbove, func(_ *testing.T, _ testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			want.HeartbeatStaleness = testkit.SupervisorFixtureHeartbeatInterval + time.Nanosecond
+		}},
+		{testkit.SupervisorVariantMIGDevice, func(_ *testing.T, _ testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			want.Embedder.Device = testkit.SupervisorFixtureMIGDevice
+		}},
+		{testkit.SupervisorVariantEmptyArgs, func(_ *testing.T, _ testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			want.Embedder.Args, want.Chunker.Args = nil, nil
+		}},
+		// The full row's want already holds the trimmed model_id; this
+		// adjust only proves the file holds it padded.
+		{testkit.SupervisorVariantModelIDPadded, func(t *testing.T, f testkit.SupervisorConfigFixture, _ *config.SupervisorConfig) {
+			padded := strconv.Quote("  " + testkit.SupervisorFixtureModelID + "  ")
+			if data, err := os.ReadFile(f.Path); err != nil || !strings.Contains(string(data), padded) {
+				t.Fatalf("variant %s does not write model_id as %s (read error %v)", f.Variant, padded, err)
+			}
+		}},
+		{testkit.SupervisorVariantRuntimeLibDirSubdir, func(t *testing.T, f testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			requireRuntimeLibDir(t, f.Embedder.RuntimeLibDir, true)
+			want.Embedder.RuntimeLibDir = f.Embedder.RuntimeLibDir
+		}},
+		{testkit.SupervisorVariantRuntimeLibDirOtherLibs, func(t *testing.T, f testkit.SupervisorConfigFixture, want *config.SupervisorConfig) {
+			requireRuntimeLibDir(t, f.Embedder.RuntimeLibDir, false)
+			want.Embedder.RuntimeLibDir = f.Embedder.RuntimeLibDir
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.variant.String(), func(t *testing.T) {
@@ -333,16 +399,72 @@ func TestLoadSupervisorConfig_Accepted(t *testing.T) {
 				t.Fatalf("LoadSupervisorConfig(%s): %v", tc.variant, err)
 			}
 			want := config.SupervisorConfig{
-				Serve:              config.SupervisorServeConfig{StateDir: f.StateDir, MCPPort: tc.wantPort},
+				Serve: config.SupervisorServeConfig{StateDir: f.StateDir, MCPPort: testkit.SupervisorFixtureMCPPort},
+				Embedder: config.SupervisorEmbedderConfig{
+					Binary:        f.Embedder.Binary,
+					Model:         f.Embedder.Model,
+					ModelID:       testkit.SupervisorFixtureModelID,
+					Port:          testkit.SupervisorFixtureEmbedderPort,
+					Device:        testkit.SupervisorFixtureGPUDevice,
+					RuntimeLibDir: filepath.Join(filepath.Dir(f.ConfigHome), testkit.SupervisorFixtureRuntimeLibDirName),
+					Args:          []string{testkit.SupervisorFixtureEmbedderArg},
+				},
+				Chunker: config.SupervisorChunkerConfig{
+					Binary: f.Chunker.Binary,
+					Model:  f.Chunker.Model,
+					Port:   testkit.SupervisorFixtureChunkerPort,
+					Args:   []string{testkit.SupervisorFixtureChunkerArg},
+				},
 				ReadinessBound:     testkit.SupervisorFixtureReadinessBound,
 				HeartbeatInterval:  testkit.SupervisorFixtureHeartbeatInterval,
-				HeartbeatStaleness: tc.wantStaleness,
+				HeartbeatStaleness: testkit.SupervisorFixtureHeartbeatStaleness,
 				LogDir:             f.LogDir,
+			}
+			for _, p := range []string{want.Embedder.Binary, want.Embedder.Model, want.Chunker.Binary, want.Chunker.Model} {
+				if !filepath.IsAbs(p) {
+					t.Fatalf("fixture sidecar path %q is not absolute", p)
+				}
+			}
+			if tc.adjust != nil {
+				tc.adjust(t, f, &want)
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("LoadSupervisorConfig(%s) =\n  %+v\nwant\n  %+v", tc.variant, got, want)
 			}
 		})
+	}
+}
+
+// requireRuntimeLibDir fails the test unless dir is an existing stand-in
+// that directly holds other runtime libraries but no libcuda.so*, and
+// holds libcuda.so* in a subdirectory exactly when wantSubdir: the
+// accepted rows must not pass vacuously.
+func requireRuntimeLibDir(t *testing.T, dir string, wantSubdir bool) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("runtime_lib_dir stand-in %q: %v", dir, err)
+	}
+	direct, subdir, others := false, false, 0
+	for _, e := range entries {
+		switch {
+		case strings.HasPrefix(e.Name(), testkit.RuntimeLibDirLibcudaBareName):
+			direct = true
+		case e.IsDir():
+			sub, err := os.ReadDir(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatalf("read %q: %v", e.Name(), err)
+			}
+			for _, s := range sub {
+				subdir = subdir || strings.HasPrefix(s.Name(), testkit.RuntimeLibDirLibcudaBareName)
+			}
+		default:
+			others++
+		}
+	}
+	if direct || subdir != wantSubdir || others == 0 {
+		t.Fatalf("runtime_lib_dir stand-in %q: libcuda direct=%v, in a subdirectory=%v, %d other libraries; want direct=false, in a subdirectory=%v, other libraries present",
+			dir, direct, subdir, others, wantSubdir)
 	}
 }
 
@@ -418,38 +540,54 @@ func TestLoadSupervisorConfig_RefusalPathIsOneLine(t *testing.T) {
 	}
 }
 
-// templateCommentedKey matches a commented-out key line in the template.
-var templateCommentedKey = regexp.MustCompile(`(?m)^\s*#\s*([a-z_]+):`)
+// templateKeyLine matches a key line in the template, live or commented
+// out: its indentation and its key.
+var templateKeyLine = regexp.MustCompile(`^(\s*)(?:#\s*)?([a-z_]+):`)
 
 // secretShapedKey matches a key name that suggests a credential.
 var secretShapedKey = regexp.MustCompile(`(?i)token|secret|passw|credential|api_?key|auth|private`)
 
-// TestSupervisorConfigTemplate_Content: the template documents every key
-// (live or commented out), names no secret-shaped key and holds no
-// user-specific path. Loading it is covered in the defaults table.
+// documentedTemplateKeys is every key the template must document, by
+// dotted name.
+var documentedTemplateKeys = []string{
+	"serve", "serve.state_dir", "serve.mcp_port",
+	"embedder", "embedder.binary", "embedder.model", "embedder.model_id", "embedder.port",
+	"embedder.device", "embedder.runtime_lib_dir", "embedder.args",
+	"chunker", "chunker.binary", "chunker.model", "chunker.port", "chunker.args",
+	"readiness_bound", "heartbeat_interval", "heartbeat_staleness", "log_dir",
+}
+
+// TestSupervisorConfigTemplate_Content: the template is YAML, documents
+// every key (live or commented out) in its section, names no
+// secret-shaped key and holds no user-specific path or device UUID.
+// Loading it, verbatim and filled in, is covered by the refusal and
+// defaults tables.
 func TestSupervisorConfigTemplate_Content(t *testing.T) {
 	tmpl := deploy.SupervisorConfigTemplate()
 
-	keys := map[string]bool{}
 	var root yaml.Node
 	if err := yaml.Unmarshal(tmpl, &root); err != nil {
 		t.Fatalf("template is not YAML: %v", err)
 	}
-	var collect func(n *yaml.Node)
-	collect = func(n *yaml.Node) {
-		for i, c := range n.Content {
-			if n.Kind == yaml.MappingNode && i%2 == 0 {
-				keys[c.Value] = true
-			}
-			collect(c)
+	// Dotted key names: a key at column 0 opens a section; an indented
+	// key belongs to the last one opened.
+	keys := map[string]bool{}
+	section := ""
+	for _, line := range strings.Split(string(tmpl), "\n") {
+		m := templateKeyLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
 		}
-	}
-	collect(&root)
-	for _, m := range templateCommentedKey.FindAllSubmatch(tmpl, -1) {
-		keys[string(m[1])] = true
+		name := m[2]
+		if m[1] == "" {
+			section = name
+		} else {
+			name = section + "." + name
+		}
+		keys[name] = true
 	}
 
-	for _, key := range []string{"serve", "state_dir", "mcp_port", "readiness_bound", "heartbeat_interval", "heartbeat_staleness", "log_dir"} {
+	for _, key := range documentedTemplateKeys {
 		if !keys[key] {
 			t.Errorf("template does not document key %q", key)
 		}
@@ -458,6 +596,9 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 		if secretShapedKey.MatchString(key) {
 			t.Errorf("template names secret-shaped key %q", key)
 		}
+	}
+	if uuid := regexp.MustCompile(config.DeviceUUIDPattern).Find(tmpl); uuid != nil {
+		t.Errorf("template holds a device UUID %q", uuid)
 	}
 
 	text := string(tmpl)

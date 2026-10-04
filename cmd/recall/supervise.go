@@ -53,8 +53,9 @@ var errSuperviseStateDir = errors.New("supervise: --state-dir does not apply; th
 func newSuperviseCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "supervise",
-		Short: "Keep recall serve running under recall's supervisor (CLI-only)",
-		Long: "Operator commands for recall's supervisor, which keeps the recall processes running: " +
+		Short: "Keep recall serve and its sidecars running under recall's supervisor (CLI-only)",
+		Long: "Operator commands for recall's supervisor, which keeps recall serve and its two sidecars (the embedder " +
+			"and the chunker) running: " +
 			"`run` supervises them in the foreground, `stop` stops the supervisor and every process it started " +
 			"and keeps them stopped until the next start, and `restart <child>` restarts one supervised process. " +
 			"Launch parameters come from the supervisor config file (supervisor.yaml in recall's config directory). " +
@@ -102,7 +103,14 @@ func newSuperviseRunCmd(stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("supervise run: %w", err)
 			}
-			err = supervise.Run(cmd.Context(), supervise.Options{Config: cfg, ControlDir: controlDir, Stderr: stderr})
+			err = supervise.Run(cmd.Context(), supervise.Options{
+				Config:     cfg,
+				ControlDir: controlDir,
+				Stderr:     stderr,
+				// The embedder's device: `nvidia-smi -L` at every launch
+				// (a test build's stand-in under NvidiaSMILinkSymbol).
+				DeviceResolver: supervise.NvidiaSMIDeviceResolver(),
+			})
 			switch {
 			case err == nil:
 				return nil
@@ -168,9 +176,10 @@ func renderStopOutcome(w io.Writer, out supervise.StopOutcome) {
 func newSuperviseRestartCmd(stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "restart <child>",
-		Short: "Restart one supervised process (serve)",
+		Short: "Restart one supervised process (serve, embedder or chunker)",
 		Long: "Ask the running supervisor to stop one child and launch it again at once, and wait until it has " +
-			"a new process. The supervised children are: serve.",
+			"a new process. Only the named child is restarted; the others keep running. " +
+			"The supervised children are: serve, embedder, chunker.",
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,

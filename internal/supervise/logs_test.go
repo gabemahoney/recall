@@ -680,9 +680,14 @@ func TestSupervisorRun_InjectedLogLimitsAndChildCapEachInterval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pick a port: %v", err)
 	}
+	// The sidecar binaries do not exist: both sidecars fail to launch and
+	// back off for an hour, and serve is held until readiness_bound (one
+	// LogCheckInterval of the fake clock) expires.
 	cfg := config.SupervisorConfig{
 		Serve:              config.SupervisorServeConfig{StateDir: filepath.Join(root, "state"), MCPPort: port},
-		ReadinessBound:     time.Minute,
+		Embedder:           config.SupervisorEmbedderConfig{Binary: filepath.Join(root, "absent-embedder"), Port: port + 1},
+		Chunker:            config.SupervisorChunkerConfig{Binary: filepath.Join(root, "absent-chunker"), Port: port + 2},
+		ReadinessBound:     supervise.LogCheckInterval,
 		HeartbeatInterval:  time.Hour,
 		HeartbeatStaleness: 2 * time.Hour,
 		LogDir:             filepath.Join(root, "logs"),
@@ -724,8 +729,10 @@ func TestSupervisorRun_InjectedLogLimitsAndChildCapEachInterval(t *testing.T) {
 		}
 	})
 
-	// The launched child (this binary, see TestMain) exits at once and
-	// serve backs off for an hour of fake time.
+	// Once readiness_bound expires the launched child (this binary, see
+	// TestMain) exits at once and serve backs off for an hour of fake time.
+	// The clock moves in whole LogCheckIntervals, so the log check stays
+	// due exactly one interval after the fake now.
 	deadline := time.Now().Add(realBound)
 	for {
 		st, err := supervise.ReadState(cfg.Serve.StateDir)
@@ -736,6 +743,9 @@ func TestSupervisorRun_InjectedLogLimitsAndChildCapEachInterval(t *testing.T) {
 		}
 		if !time.Now().Before(deadline) {
 			t.Fatalf("serve never recorded in backoff within %s (last read error %v)", realBound, err)
+		}
+		if next, ok := clk.NextDeadline(); ok && !next.After(clk.Now().Add(supervise.LogCheckInterval)) {
+			clk.Advance(supervise.LogCheckInterval)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

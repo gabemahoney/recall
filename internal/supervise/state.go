@@ -37,8 +37,17 @@ package supervise
 //	      "consecutive_failures": quick exits since the last healthy run,
 //	      "last_exit":            {"at", "code" | "signal", "description"},
 //	      "backoff":              {"delay", "next_attempt"} while waiting to relaunch,
+//	      "started_degraded":     serve only: true when its current process was
+//	                              launched before every sidecar was ready,
+//	      "missing_sidecars":     serve only: the sidecars not ready at that
+//	                              launch, in start order (embedder, chunker),
+//	      "device":               embedder only: the device its current process
+//	                              was launched on, {"uuid", "gpu_index",
+//	                              "mig_device_index" (MIG devices only)},
 //	      "updated_at":           when this record last changed
-//	    }
+//	    },
+//	    "embedder": { the same keys, without the serve-only ones },
+//	    "chunker":  { the same keys, without the serve-only and embedder-only ones }
 //	  }
 //	}
 //
@@ -48,9 +57,12 @@ package supervise
 // restarts_last_hour is computed and written by the supervisor, never by
 // readers. The state holds no secret and no environment value.
 //
-// Growth is additive: Epic 4's sidecar children add entries under
-// "children", and its degraded-start fields add keys to a child record.
-// StateSchemaVersion changes only for an incompatible change.
+// Growth is additive: the sidecar children (embedder, chunker) are
+// entries under "children", and serve's degraded-start fields
+// (started_degraded, missing_sidecars) and the embedder's device are keys
+// omitted when unset, so a serve-only state written before them reads the
+// same. StateSchemaVersion
+// changes only for an incompatible change.
 //
 // # Atomicity
 //
@@ -88,8 +100,43 @@ const (
 	stateFilePerm os.FileMode = 0o644
 )
 
-// ChildServe is the serve child's name, the only child in this Epic.
-const ChildServe = "serve"
+// Child names. They are the keys under "children", the names `recall
+// supervise restart` accepts, and (as log writers) the names of the
+// children's log files.
+const (
+	// ChildServe is the recall serve child.
+	ChildServe = "serve"
+
+	// ChildEmbedder is the embedding sidecar (TEI, GPU build).
+	ChildEmbedder = "embedder"
+
+	// ChildChunker is the chunking sidecar (llama-server, CPU).
+	ChildChunker = "chunker"
+)
+
+// Fixed not_started reasons the supervisor records (ChildState.Reason).
+// A device-selection failure records the device resolver's own fixed text
+// (the ReasonDevice* constants in device.go); a port conflict records
+// PortConflictReason.
+const (
+	// ReasonSupervisorStarting: the supervisor is bringing the child under
+	// supervision.
+	ReasonSupervisorStarting = "supervisor starting"
+
+	// ReasonLaunchFailed: the child's executable could not be started; the
+	// supervisor log has the error.
+	ReasonLaunchFailed = "launch failed"
+
+	// ReasonAwaitingSidecars: serve is held until both sidecars answer
+	// their health endpoints or readiness_bound expires.
+	ReasonAwaitingSidecars = "waiting for the sidecars to become ready"
+)
+
+// PortConflictReason is the reason recorded with ChildPortConflict: port
+// is held by a process the supervisor did not start.
+func PortConflictReason(port int) string {
+	return fmt.Sprintf("port %d is held by a process this supervisor did not start", port)
+}
 
 // ChildStatus is one child's supervision state.
 type ChildStatus string
@@ -107,8 +154,9 @@ const (
 	// (ChildState.Backoff says when).
 	ChildBackoff ChildStatus = "backoff"
 
-	// ChildPortConflict: an unknown process holds the child's port.
-	// Defined here; produced by sidecar supervision, never for serve.
+	// ChildPortConflict: an unknown process holds the sidecar's port, so
+	// the sidecar is not launched (ChildState.Reason names the port).
+	// Produced for the sidecars only, never for serve.
 	ChildPortConflict ChildStatus = "port_conflict"
 
 	// ChildNotStarted: the supervisor could not start the child
@@ -176,7 +224,21 @@ type ChildState struct {
 	ConsecutiveFailures int           `json:"consecutive_failures"`
 	LastExit            *ExitStatus   `json:"last_exit,omitempty"`
 	Backoff             *BackoffState `json:"backoff,omitempty"`
-	UpdatedAt           time.Time     `json:"updated_at"`
+
+	// StartedDegraded (serve only) is true when the current process was
+	// launched before every sidecar was ready: readiness_bound expired
+	// first, or serve was relaunched while a sidecar was down.
+	StartedDegraded bool `json:"started_degraded,omitempty"`
+
+	// MissingSidecars (serve only) names the sidecars that were not ready
+	// at that launch, in start order. Empty unless StartedDegraded.
+	MissingSidecars []string `json:"missing_sidecars,omitempty"`
+
+	// Device (embedder only) is the device the current process was
+	// launched on (see device.go). Absent while no process is recorded.
+	Device *SelectedDevice `json:"device,omitempty"`
+
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // ExitStatus is how a child's process ended. Exactly one of Code and

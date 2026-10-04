@@ -12,13 +12,27 @@ package supervise
 // Readiness: a child is ready once it is alive, it (or its process group)
 // owns the listening socket a connection to 127.0.0.1:<port> reaches
 // (childOwnsLoopbackListener, portowner.go — only listeners bound to
-// 127.0.0.1 or a wildcard address count), and that port answers ReadinessProbe — any
-// HTTP response to GET / (serve's MCP Streamable HTTP surface answers
-// every request). An answer from a listener the child does not own — a
-// foreign process holding the port, which makes the child's own bind
-// fail — never makes the child ready, and the foreign holder is never
-// signalled. The supervisor polls every ReadinessPollInterval until the
-// child is ready or exits.
+// 127.0.0.1 or a wildcard address count), and that port answers its
+// health check:
+//
+//   - serve: ReadinessProbe, any HTTP response to GET / (serve's MCP
+//     Streamable HTTP surface answers every request);
+//   - embedder: HealthProbe on EmbedderHealthPath (TEI's /info) answering
+//     2xx;
+//   - chunker: HealthProbe on ChunkerHealthPath (llama-server's /health)
+//     answering 2xx (it answers 503 while the model loads).
+//
+// These are the endpoints serve's own probes use. An answer from a
+// listener the child does not own — a foreign process holding the port,
+// which makes the child's own bind fail — never makes the child ready,
+// and the foreign holder is never signalled. The supervisor polls every
+// ReadinessPollInterval until the child is ready or exits.
+//
+// Programs: serve is recall's own executable (or the test-build
+// substitute, hook.go); the sidecars are the configured embedder.binary
+// and chunker.binary. Both sidecars are always given their loopback host
+// and their configured port explicitly (neither binary's own default
+// port is the configured default), followed by the operator's args.
 //
 // Stopping: SIGTERM to the child's process group, then SIGKILL to the
 // group if it has not exited after the stop grace (DefaultStopGrace).
@@ -63,6 +77,39 @@ const (
 	probeHost = "127.0.0.1"
 )
 
+// Sidecar health paths: the endpoints serve's own probes use.
+const (
+	// EmbedderHealthPath is TEI's model-info endpoint.
+	EmbedderHealthPath = "/info"
+
+	// ChunkerHealthPath is llama-server's health endpoint.
+	ChunkerHealthPath = "/health"
+)
+
+// Sidecar flags the supervisor passes.
+const (
+	// EmbedderModelIDFlag carries embedder.model_id, the hub model ID the
+	// embedder loads and reports.
+	EmbedderModelIDFlag = "--model-id"
+
+	// EmbedderHubCacheFlag carries embedder.model, the recall-owned hub
+	// cache root the embedder loads from.
+	EmbedderHubCacheFlag = "--huggingface-hub-cache"
+
+	// EmbedderHostFlag carries the embedder's bind address.
+	EmbedderHostFlag = "--hostname"
+
+	// ChunkerModelFlag carries chunker.model (for a split model its first
+	// part, which the chunker loads with the rest; never merged).
+	ChunkerModelFlag = "--model"
+
+	// ChunkerHostFlag carries the chunker's bind address.
+	ChunkerHostFlag = "--host"
+
+	// SidecarPortFlag carries embedder.port or chunker.port.
+	SidecarPortFlag = "--port"
+)
+
 // ServeArgs returns serve's argv after the program name, from the
 // supervisor config: serve --state-dir <serve.state_dir> --mcp-port
 // <serve.mcp_port>.
@@ -70,24 +117,92 @@ func ServeArgs(cfg config.SupervisorConfig) []string {
 	return []string{"serve", "--state-dir", cfg.Serve.StateDir, "--mcp-port", strconv.Itoa(cfg.Serve.MCPPort)}
 }
 
+// EmbedderArgs returns the embedder's argv after the program name:
+//
+//	--model-id <embedder.model_id> --huggingface-hub-cache <embedder.model>
+//	--hostname 127.0.0.1 --port <embedder.port> <embedder.args...>
+func EmbedderArgs(cfg config.SupervisorConfig) []string {
+	args := []string{
+		EmbedderModelIDFlag, cfg.Embedder.ModelID,
+		EmbedderHubCacheFlag, cfg.Embedder.Model,
+		EmbedderHostFlag, probeHost,
+		SidecarPortFlag, strconv.Itoa(cfg.Embedder.Port),
+	}
+	return append(args, cfg.Embedder.Args...)
+}
+
+// ChunkerArgs returns the chunker's argv after the program name:
+//
+//	--model <chunker.model> --host 127.0.0.1 --port <chunker.port>
+//	<chunker.args...>
+func ChunkerArgs(cfg config.SupervisorConfig) []string {
+	args := []string{
+		ChunkerModelFlag, cfg.Chunker.Model,
+		ChunkerHostFlag, probeHost,
+		SidecarPortFlag, strconv.Itoa(cfg.Chunker.Port),
+	}
+	return append(args, cfg.Chunker.Args...)
+}
+
 // childSpec says how to launch one child.
 type childSpec struct {
 	name    string
+	program string   // absolute path of the executable
 	args    []string // argv after the program name
-	env     []string // the complete environment
+	env     []string // the complete environment (the embedder's is rebuilt per launch)
 	port    int      // readiness port
 	logPath string
+
+	// healthPath is the sidecar health endpoint answering 2xx when ready;
+	// "" for serve (ReadinessProbe).
+	healthPath string
+
+	// sidecar marks a sidecar: its port is checked for an unknown holder
+	// before every launch, and serve's start waits for its readiness.
+	sidecar bool
 }
 
-// serveSpec builds serve's spec from the config and the supervisor's
+// serveSpec builds serve's spec from the config, the executable to run
+// (recall's own, or the test-build substitute) and the supervisor's
 // environment lookup.
-func serveSpec(cfg config.SupervisorConfig, lookup func(string) (string, bool)) childSpec {
+func serveSpec(cfg config.SupervisorConfig, exe string, lookup func(string) (string, bool)) childSpec {
 	return childSpec{
 		name:    ChildServe,
+		program: exe,
 		args:    ServeArgs(cfg),
-		env:     ServeEnvironment(lookup),
+		env:     ServeEnvironment(cfg, lookup),
 		port:    cfg.Serve.MCPPort,
 		logPath: filepath.Join(cfg.LogDir, LogFileName(LogWriterServe)),
+	}
+}
+
+// embedderSpec builds the embedder's spec. Its environment depends on the
+// device chosen at each launch, so the supervisor sets env per launch
+// (EmbedderEnvironment); here it is the environment with no device.
+func embedderSpec(cfg config.SupervisorConfig, lookup func(string) (string, bool)) childSpec {
+	return childSpec{
+		name:       ChildEmbedder,
+		program:    cfg.Embedder.Binary,
+		args:       EmbedderArgs(cfg),
+		env:        EmbedderEnvironment(cfg, "", lookup),
+		port:       cfg.Embedder.Port,
+		logPath:    filepath.Join(cfg.LogDir, LogFileName(LogWriterEmbedder)),
+		healthPath: EmbedderHealthPath,
+		sidecar:    true,
+	}
+}
+
+// chunkerSpec builds the chunker's spec.
+func chunkerSpec(cfg config.SupervisorConfig, lookup func(string) (string, bool)) childSpec {
+	return childSpec{
+		name:       ChildChunker,
+		program:    cfg.Chunker.Binary,
+		args:       ChunkerArgs(cfg),
+		env:        ChunkerEnvironment(cfg, lookup),
+		port:       cfg.Chunker.Port,
+		logPath:    filepath.Join(cfg.LogDir, LogFileName(LogWriterChunker)),
+		healthPath: ChunkerHealthPath,
+		sidecar:    true,
 	}
 }
 
@@ -112,17 +227,17 @@ func (p *proc) exited() bool {
 	}
 }
 
-// launchChild starts spec's process with exe. Output goes to the child's
-// log; when the log cannot be opened the child's output is discarded and
-// logErr is returned beside the started process, so a log failure never
-// blocks a child.
-func launchChild(exe string, spec childSpec) (p *proc, logErr error, err error) {
+// launchChild starts spec's process. Output goes to the child's log; when
+// the log cannot be opened the child's output is discarded and logErr is
+// returned beside the started process, so a log failure never blocks a
+// child.
+func launchChild(spec childSpec) (p *proc, logErr error, err error) {
 	var out *os.File
 	out, logErr = OpenChildLog(spec.logPath)
 	if logErr != nil {
 		out = nil // exec.Cmd connects a nil Stdout/Stderr to /dev/null
 	}
-	cmd := exec.Command(exe, spec.args...)
+	cmd := exec.Command(spec.program, spec.args...)
 	cmd.Env = append([]string{}, spec.env...) // non-nil: an empty slice means an empty environment
 	cmd.Dir = "/"
 	if out != nil {
@@ -258,6 +373,34 @@ func ReadinessProbe(ctx context.Context, port int) bool {
 	return true
 }
 
+// HealthProbe reports whether GET http://127.0.0.1:<port><path> answers
+// with a 2xx status. Like ReadinessProbe it says nothing about which
+// process answered.
+func HealthProbe(ctx context.Context, port int, path string) bool {
+	ctx, cancel := context.WithTimeout(ctx, readinessProbeTimeout)
+	defer cancel()
+	url := "http://" + net.JoinHostPort(probeHost, strconv.Itoa(port)) + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close() // only the status line matters
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+// probe runs spec's health check against its port.
+func (spec childSpec) probe(ctx context.Context) bool {
+	if spec.healthPath == "" {
+		return ReadinessProbe(ctx, spec.port)
+	}
+	return HealthProbe(ctx, spec.port, spec.healthPath)
+}
+
 // alive reports whether p is still running: its exit has not been
 // observed and its PID still names the same process. A launched child
 // whose identity could not be read is judged by its exit alone.
@@ -271,29 +414,29 @@ func (p *proc) alive() bool {
 	return processMatches(p.pid, p.identity)
 }
 
-// childReady reports whether p is ready on port: alive, owning the
-// listener a probe of 127.0.0.1:port reaches, and that port answering
-// HTTP. Ownership and liveness are checked again after the probe, so an
-// answer from a listener p lost (or never had) in the meantime does not
-// count.
-func childReady(ctx context.Context, p *proc, port int) bool {
-	if !p.alive() || !childOwnsLoopbackListener(p.pid, port) {
+// childReady reports whether p is ready as spec's child: alive, owning
+// the listener a probe of 127.0.0.1:<port> reaches, and that port
+// answering spec's health check. Ownership and liveness are checked again
+// after the probe, so an answer from a listener p lost (or never had) in
+// the meantime does not count.
+func childReady(ctx context.Context, p *proc, spec childSpec) bool {
+	if !p.alive() || !childOwnsLoopbackListener(p.pid, spec.port) {
 		return false
 	}
-	if !ReadinessProbe(ctx, port) {
+	if !spec.probe(ctx) {
 		return false
 	}
-	return p.alive() && childOwnsLoopbackListener(p.pid, port)
+	return p.alive() && childOwnsLoopbackListener(p.pid, spec.port)
 }
 
 // waitReady polls childReady on clk until p is ready (returning the clock
 // time), or p exits or ctx is done (returning false).
-func waitReady(ctx context.Context, clk Clock, p *proc, port int) (time.Time, bool) {
+func waitReady(ctx context.Context, clk Clock, p *proc, spec childSpec) (time.Time, bool) {
 	for {
 		if p.exited() || ctx.Err() != nil {
 			return time.Time{}, false
 		}
-		if childReady(ctx, p, port) {
+		if childReady(ctx, p, spec) {
 			return clk.Now(), true
 		}
 		t := clk.NewTimer(ReadinessPollInterval)
