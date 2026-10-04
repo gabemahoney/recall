@@ -28,7 +28,8 @@ embedder, the chunker and `recall serve`. Then run the
 
 **Operator-only.** Rebuild `embedder.binary`, the GPU build of the embedding
 server, only when the [provisioning](#provisioning) GPU attempt fails on both
-the system CUDA runtime and a fetched runtime. The rebuild needs a machine
+the system CUDA runtime and a fetched runtime, with the recommended
+`embedder.args` (see [Config file](#config-file)). The rebuild needs a machine
 with CUDA 12.8 or later and is never done on the deployment host. Copy the new
 binary to the host, point `embedder.binary` at it, restart the supervisor
 (`recall supervise stop`, then the start command) and repeat the
@@ -247,7 +248,7 @@ embedder:
   model_id: Qwen/Qwen3-Embedding-0.6B
   # device: MIG-<uuid>
   # runtime_lib_dir: <recall sidecar dir>/cuda-runtime
-  # args: ["--max-batch-tokens", "16384"]
+  args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 
 chunker:
   binary: <absolute path of llama-server>
@@ -257,6 +258,14 @@ chunker:
 
 `chunker.args` must include `--n-gpu-layers 0` (see
 [§5](#5-chunking-sidecar-chunker)).
+
+The `embedder.args` above are the ones to use for TEI's flashless GPU build
+on a 24 GB MIG device. With no `--dtype`, TEI runs float16 on CUDA, and
+the embedder dies at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With
+`--dtype float32` alone, TEI's default `--max-batch-tokens` of 16384 makes
+the warm-up batch too large for the device (`CUDA_ERROR_OUT_OF_MEMORY`).
+`--max-batch-tokens 8192 --max-batch-requests 1` fits it. A larger device
+may take a larger batch; the [GPU proof](#gpu-proof) decides.
 
 #### Refusal
 
@@ -1109,14 +1118,16 @@ Check before step 1:
 
 Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
 layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
-and keep the chunker on the CPU with `--n-gpu-layers 0` (see
-[§5](#5-chunking-sidecar-chunker)):
+set the embedder's dtype and batch arguments (see
+[Config file](#config-file) for why), and keep the chunker on the CPU with
+`--n-gpu-layers 0` (see [§5](#5-chunking-sidecar-chunker)):
 
 ```yaml
 embedder:
   binary: <embedder binary>
   model: <recall sidecar dir>/hub
   model_id: Qwen/Qwen3-Embedding-0.6B
+  args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 
 chunker:
   binary: <chunker binary>
@@ -1302,6 +1313,16 @@ When the proof passes, record its evidence and go to step 4. When it fails:
   under it: TEI cannot use a MIG-enabled GPU without a MIG device, and
   neither a CUDA runtime nor a rebuild fixes that. Stop and tell the
   deployment's owner.
+- The embedder log shows `Starting ... on Cuda`, then `Warming up model`,
+  then `DriverError(CUDA_ERROR_INVALID_VALUE, ...)` or
+  `DriverError(CUDA_ERROR_OUT_OF_MEMORY, ...)`, and the embedder exits: check
+  `embedder.args` first. Without `--dtype float32` and a reduced batch size,
+  the flashless GPU build fails its warm-up this way on the system runtime
+  and on a fetched 12.8+ runtime alike (see [Config file](#config-file)). Fix `embedder.args`, then run
+  `recall supervise stop`, take step 2.2's "before" readings again, and run
+  the start command; the supervisor reads its config only at start, so
+  `recall supervise restart embedder` does not apply the change. Go to
+  step 3 only if the error remains with those arguments.
 - Otherwise, the embedder log shows `Using CPU instead` while status shows
   a device (see the [GPU proof](#gpu-proof)), or the embedder exits with a CUDA error,
   or step 2.1 found a library `not found`: go to step 3.
@@ -1449,6 +1470,16 @@ three must pass.
    `on Cuda` line means the launch did not get that far; more than one means
    the embedder was launched more than once since the mark, so check its
    restarts in status and `supervisor.log` before taking the proof again.
+
+   The `on Cuda` line alone is not a pass: TEI logs it before it warms up
+   the model, and warm-up can still fail on the GPU. The same lines after
+   the mark must then show `Warming up model` and `Ready`, with no
+   `Error`, `DriverError` or `CUDA_ERROR` line, and the embedder must stay
+   `running` in status. A warm-up error after the `on Cuda` line means
+   **the proof failed** (see [step 2](#step-2-gpu-attempt-and-proof)'s
+   failure cases). These lines are normal and not failures: `Downloading <file>` for files TEI reads from
+   the hub cache, `Could not find a Sentence Transformers config`, and a
+   warning that input longer than the maximum length is truncated.
 
    TEI's GPU build falls back to the CPU on its own when it finds no usable CUDA device, for example a GPU with MIG
    enabled but no MIG device: it logs `Could not find a compatible CUDA
