@@ -1,12 +1,41 @@
 # recall supervisor config. Read by `recall supervise run` at start; edits apply at the next start.
 # Launch parameters only, never a secret. Durations are Go duration strings (90s, 10m, 1h30m).
-# Unknown keys, empty values, relative paths, bad ports and bad durations are refused.
+# Unknown keys, empty values, missing required keys, relative paths, bad ports and bad durations are refused.
+# The embedder and chunker paths and embedder.model_id are left empty here: this file is refused until you fill them in.
 
 serve:
   # Absolute state directory for serve; default: $RECALL_STATE_DIR, else $XDG_DATA_HOME/recall, else ~/.local/share/recall.
   # state_dir: <absolute path>
   # Loopback TCP port for serve's MCP Streamable HTTP surface (1-65535).
   mcp_port: 7318
+
+# Embedding sidecar (GPU build). serve.mcp_port, embedder.port and chunker.port must all differ.
+embedder:
+  # Required: absolute path of the embedding sidecar's executable.
+  binary:
+  # Required: absolute path of the recall-owned hub cache root holding the embedding model.
+  model:
+  # Required: hub model ID of the embedding model (never a local path: may not start with /, . or ~).
+  model_id:
+  # Loopback TCP port (1-65535).
+  port: 8080
+  # Optional: GPU or MIG device UUID as `nvidia-smi -L` prints it; default: picked at each launch.
+  # device: <GPU or MIG UUID>
+  # Optional: absolute directory of CUDA runtime libraries; must not directly hold a libcuda.so* entry.
+  # runtime_lib_dir: <absolute path>
+  # Optional: extra arguments, one list item each.
+  # args: []
+
+# Chunking sidecar (CPU).
+chunker:
+  # Required: absolute path of the chunking sidecar's executable.
+  binary:
+  # Required: absolute path of the chunking model; for a split model, its first part.
+  model:
+  # Loopback TCP port (1-65535).
+  port: 8081
+  # Optional: extra arguments, one list item each.
+  # args: []
 
 # Readiness time bound (positive duration). Accepted and validated now; takes effect when sidecar supervision is added.
 readiness_bound: 5m

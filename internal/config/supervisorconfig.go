@@ -12,19 +12,48 @@ package config
 //
 // # Schema
 //
-// The file holds launch parameters only. No key carries a secret. Durations
-// are Go duration strings (time.ParseDuration). Every key is optional:
+// The file holds launch parameters only. No key carries a secret, an
+// environment-variable name or a host-specific default. Durations are Go
+// duration strings (time.ParseDuration). Keys marked required must be
+// present and non-empty; every other key is optional:
 //
-//	serve.state_dir      absolute path; default: recall's state-directory
-//	                     rules ($RECALL_STATE_DIR, else the XDG data default)
-//	serve.mcp_port       1-65535; default DefaultMCPPort
-//	readiness_bound      positive duration; default DefaultReadinessBound
-//	heartbeat_interval   positive duration; default DefaultHeartbeatInterval
-//	heartbeat_staleness  positive duration greater than heartbeat_interval;
-//	                     default DefaultHeartbeatStalenessIntervals times
-//	                     the effective heartbeat_interval
-//	log_dir              absolute path; default DefaultSupervisorLogDirName
-//	                     inside the effective state directory
+//	serve.state_dir          absolute path; default: recall's state-directory
+//	                         rules ($RECALL_STATE_DIR, else the XDG data
+//	                         default)
+//	serve.mcp_port           1-65535; default DefaultMCPPort
+//	embedder.binary          required; absolute path of the embedding
+//	                         sidecar's executable
+//	embedder.model           required; absolute path of the recall-owned hub
+//	                         cache root holding the embedding model
+//	embedder.model_id        required; hub model ID, never a local path (it
+//	                         may not start with /, . or ~)
+//	embedder.port            1-65535; default DefaultEmbedderPort
+//	embedder.device          GPU or MIG device UUID (DeviceUUIDPattern);
+//	                         default: picked at each launch
+//	embedder.runtime_lib_dir absolute path whose own entries include no
+//	                         libcuda.so* (subdirectories are not looked at;
+//	                         a missing directory is not a config problem);
+//	                         default: none
+//	embedder.args            list of extra arguments; default: none
+//	chunker.binary           required; absolute path of the chunking
+//	                         sidecar's executable
+//	chunker.model            required; absolute path of the chunking model
+//	                         (for a split model, its first part)
+//	chunker.port             1-65535; default DefaultChunkerPort
+//	chunker.args             list of extra arguments; default: none
+//	readiness_bound          positive duration; default DefaultReadinessBound
+//	heartbeat_interval       positive duration; default
+//	                         DefaultHeartbeatInterval
+//	heartbeat_staleness      positive duration greater than
+//	                         heartbeat_interval; default
+//	                         DefaultHeartbeatStalenessIntervals times the
+//	                         effective heartbeat_interval
+//	log_dir                  absolute path; default
+//	                         DefaultSupervisorLogDirName inside the effective
+//	                         state directory
+//
+// serve.mcp_port, embedder.port and chunker.port, defaults applied, must be
+// pairwise distinct.
 //
 // # Decoding
 //
@@ -90,13 +119,34 @@ const (
 	// DefaultSupervisorLogDirName is the default log_dir, relative to the
 	// effective state directory.
 	DefaultSupervisorLogDirName = "logs"
+
+	// DefaultEmbedderPort is the default embedder.port, as SR-3.5 sets it.
+	// It is not TEI's own default (3000), so the supervisor must pass the
+	// port to the embedder explicitly.
+	DefaultEmbedderPort = 8080
+
+	// DefaultChunkerPort is the default chunker.port, beside the
+	// embedder's.
+	DefaultChunkerPort = 8081
 )
+
+// runtimeLibDirLibcudaPrefix starts the name of every entry
+// embedder.runtime_lib_dir may not hold directly (libcuda.so*): the driver
+// library must come from the host's driver, never from the runtime
+// directory.
+const runtimeLibDirLibcudaPrefix = "libcuda.so"
 
 // SupervisorConfig is a loaded supervisor.yaml with every default filled
 // in. Paths are absolute and cleaned.
 type SupervisorConfig struct {
 	// Serve holds the serve child's launch parameters.
 	Serve SupervisorServeConfig
+
+	// Embedder holds the embedding sidecar's launch parameters.
+	Embedder SupervisorEmbedderConfig
+
+	// Chunker holds the chunking sidecar's launch parameters.
+	Chunker SupervisorChunkerConfig
 
 	// ReadinessBound is readiness_bound.
 	ReadinessBound time.Duration
@@ -120,6 +170,46 @@ type SupervisorServeConfig struct {
 
 	// MCPPort is serve.mcp_port.
 	MCPPort int
+}
+
+// SupervisorEmbedderConfig is the `embedder` section.
+type SupervisorEmbedderConfig struct {
+	// Binary is embedder.binary.
+	Binary string
+
+	// Model is embedder.model, the hub cache root.
+	Model string
+
+	// ModelID is embedder.model_id, a hub model ID.
+	ModelID string
+
+	// Port is embedder.port.
+	Port int
+
+	// Device is embedder.device, or "" when the device is picked at each
+	// launch.
+	Device string
+
+	// RuntimeLibDir is embedder.runtime_lib_dir, or "" when unset.
+	RuntimeLibDir string
+
+	// Args is embedder.args; nil when absent or empty.
+	Args []string
+}
+
+// SupervisorChunkerConfig is the `chunker` section.
+type SupervisorChunkerConfig struct {
+	// Binary is chunker.binary.
+	Binary string
+
+	// Model is chunker.model (for a split model, its first part).
+	Model string
+
+	// Port is chunker.port.
+	Port int
+
+	// Args is chunker.args; nil when absent or empty.
+	Args []string
 }
 
 // SupervisorConfigPath returns the supervisor config's path:
@@ -171,8 +261,9 @@ func LoadSupervisorConfig(path string) (SupervisorConfig, error) {
 }
 
 // ParseSupervisorConfig parses supervisor config content. path is used only
-// to name the file in a refusal; it is never read. Errors are as for
-// LoadSupervisorConfig.
+// to name the file in a refusal; it is never read. The one filesystem access
+// is listing embedder.runtime_lib_dir's own entries, once every other check
+// has passed. Errors are as for LoadSupervisorConfig.
 func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	refuse := func(class SupervisorConfigClass) (SupervisorConfig, error) {
 		return SupervisorConfig{}, &SupervisorConfigError{Path: path, Class: class}
@@ -190,17 +281,34 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 		}
 		p.walkMapping("", root)
 	}
+	for _, name := range supervisorRequiredKeys {
+		if !p.present[name] {
+			p.classes[SupervisorConfigRequiredKeyMissing] = true
+		}
+	}
 	if class, found := firstSupervisorConfigClass(p.classes); found {
 		return refuse(class)
 	}
 
 	cfg := SupervisorConfig{
-		Serve:             SupervisorServeConfig{MCPPort: DefaultMCPPort},
+		Serve: SupervisorServeConfig{MCPPort: p.port(supKeyServeMCPPort, DefaultMCPPort)},
+		Embedder: SupervisorEmbedderConfig{
+			Binary:        p.paths[supKeyEmbedderBinary],
+			Model:         p.paths[supKeyEmbedderModel],
+			ModelID:       p.scalars[supKeyEmbedderModelID],
+			Port:          p.port(supKeyEmbedderPort, DefaultEmbedderPort),
+			Device:        p.scalars[supKeyEmbedderDevice],
+			RuntimeLibDir: p.paths[supKeyEmbedderRuntimeLibDir],
+			Args:          p.lists[supKeyEmbedderArgs],
+		},
+		Chunker: SupervisorChunkerConfig{
+			Binary: p.paths[supKeyChunkerBinary],
+			Model:  p.paths[supKeyChunkerModel],
+			Port:   p.port(supKeyChunkerPort, DefaultChunkerPort),
+			Args:   p.lists[supKeyChunkerArgs],
+		},
 		ReadinessBound:    DefaultReadinessBound,
 		HeartbeatInterval: DefaultHeartbeatInterval,
-	}
-	if v, ok := p.ports[supKeyServeMCPPort]; ok {
-		cfg.Serve.MCPPort = v
 	}
 	if v, ok := p.durations[supKeyReadinessBound]; ok {
 		cfg.ReadinessBound = v
@@ -215,6 +323,12 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 		cfg.HeartbeatStaleness = v
 	} else {
 		cfg.HeartbeatStaleness = defaultHeartbeatStaleness(cfg.HeartbeatInterval)
+	}
+	if cfg.Serve.MCPPort == cfg.Embedder.Port || cfg.Serve.MCPPort == cfg.Chunker.Port || cfg.Embedder.Port == cfg.Chunker.Port {
+		return refuse(SupervisorConfigPortsNotDistinct)
+	}
+	if cfg.Embedder.RuntimeLibDir != "" && dirHoldsLibcuda(cfg.Embedder.RuntimeLibDir) {
+		return refuse(SupervisorConfigRuntimeLibDirHoldsLibcuda)
 	}
 
 	if v, ok := p.paths[supKeyServeStateDir]; ok {
@@ -232,6 +346,24 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 		cfg.LogDir = filepath.Join(cfg.Serve.StateDir, DefaultSupervisorLogDirName)
 	}
 	return cfg, nil
+}
+
+// dirHoldsLibcuda reports whether dir's own entries include one whose name
+// starts with "libcuda.so". Entries of its subdirectories do not count. A
+// directory that cannot be listed (missing, not a directory, unreadable)
+// reports false: that is not a config problem, and surfaces as an embedder
+// start failure instead.
+func dirHoldsLibcuda(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), runtimeLibDirLibcudaPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultHeartbeatStaleness is DefaultHeartbeatStalenessIntervals times
@@ -264,6 +396,21 @@ const (
 	supKeyHeartbeatInterval  = "heartbeat_interval"
 	supKeyHeartbeatStaleness = "heartbeat_staleness"
 	supKeyLogDir             = "log_dir"
+
+	supKeyEmbedder              = "embedder"
+	supKeyEmbedderBinary        = "embedder.binary"
+	supKeyEmbedderModel         = "embedder.model"
+	supKeyEmbedderModelID       = "embedder.model_id"
+	supKeyEmbedderPort          = "embedder.port"
+	supKeyEmbedderDevice        = "embedder.device"
+	supKeyEmbedderRuntimeLibDir = "embedder.runtime_lib_dir"
+	supKeyEmbedderArgs          = "embedder.args"
+
+	supKeyChunker       = "chunker"
+	supKeyChunkerBinary = "chunker.binary"
+	supKeyChunkerModel  = "chunker.model"
+	supKeyChunkerPort   = "chunker.port"
+	supKeyChunkerArgs   = "chunker.args"
 )
 
 // supervisorKeyKind says how a key's value is checked and decoded.
@@ -274,6 +421,9 @@ const (
 	supervisorKeyPath                                  // an absolute path
 	supervisorKeyPort                                  // an integer in 1-65535
 	supervisorKeyDuration                              // a positive Go duration
+	supervisorKeyHubID                                 // a hub model ID, not a local path
+	supervisorKeyDevice                                // a GPU or MIG device UUID
+	supervisorKeyArgs                                  // a list of scalar arguments
 )
 
 // supervisorSchema lists every key the file may hold, by dotted name. A
@@ -286,24 +436,67 @@ var supervisorSchema = map[string]supervisorKeyKind{
 	supKeyHeartbeatInterval:  supervisorKeyDuration,
 	supKeyHeartbeatStaleness: supervisorKeyDuration,
 	supKeyLogDir:             supervisorKeyPath,
+
+	supKeyEmbedder:              supervisorKeySection,
+	supKeyEmbedderBinary:        supervisorKeyPath,
+	supKeyEmbedderModel:         supervisorKeyPath,
+	supKeyEmbedderModelID:       supervisorKeyHubID,
+	supKeyEmbedderPort:          supervisorKeyPort,
+	supKeyEmbedderDevice:        supervisorKeyDevice,
+	supKeyEmbedderRuntimeLibDir: supervisorKeyPath,
+	supKeyEmbedderArgs:          supervisorKeyArgs,
+
+	supKeyChunker:       supervisorKeySection,
+	supKeyChunkerBinary: supervisorKeyPath,
+	supKeyChunkerModel:  supervisorKeyPath,
+	supKeyChunkerPort:   supervisorKeyPort,
+	supKeyChunkerArgs:   supervisorKeyArgs,
 }
+
+// supervisorRequiredKeys lists the keys that must be present. A required key
+// present with an empty value is an empty value, not a missing key.
+var supervisorRequiredKeys = []string{
+	supKeyEmbedderBinary,
+	supKeyEmbedderModel,
+	supKeyEmbedderModelID,
+	supKeyChunkerBinary,
+	supKeyChunkerModel,
+}
+
+// hubIDLocalPathPrefixes are the leading characters that make a model_id a
+// local path rather than a hub model ID.
+const hubIDLocalPathPrefixes = "/.~"
 
 // supervisorParse accumulates the decoded values and every problem class
 // found while walking the document.
 type supervisorParse struct {
 	classes   map[SupervisorConfigClass]bool
+	present   map[string]bool
 	paths     map[string]string
 	ports     map[string]int
 	durations map[string]time.Duration
+	scalars   map[string]string
+	lists     map[string][]string
 }
 
 func newSupervisorParse() *supervisorParse {
 	return &supervisorParse{
 		classes:   map[SupervisorConfigClass]bool{},
+		present:   map[string]bool{},
 		paths:     map[string]string{},
 		ports:     map[string]int{},
 		durations: map[string]time.Duration{},
+		scalars:   map[string]string{},
+		lists:     map[string][]string{},
 	}
+}
+
+// port returns the decoded port name, or def when the key is absent.
+func (p *supervisorParse) port(name string, def int) int {
+	if v, ok := p.ports[name]; ok {
+		return v
+	}
+	return def
 }
 
 // walkMapping checks each key of a mapping node against supervisorSchema.
@@ -333,6 +526,7 @@ func (p *supervisorParse) walkMapping(prefix string, node *yaml.Node) {
 			p.classes[SupervisorConfigUnknownKey] = true
 			continue
 		}
+		p.present[name] = true
 		p.walkValue(name, kind, v)
 	}
 }
@@ -349,6 +543,10 @@ func (p *supervisorParse) walkValue(name string, kind supervisorKeyKind, v *yaml
 			return
 		}
 		p.walkMapping(name, v)
+		return
+	}
+	if kind == supervisorKeyArgs {
+		p.walkArgs(name, v)
 		return
 	}
 	if v.Kind != yaml.ScalarNode {
@@ -380,7 +578,43 @@ func (p *supervisorParse) walkValue(name string, kind supervisorKeyKind, v *yaml
 			return
 		}
 		p.durations[name] = d
+	case supervisorKeyHubID:
+		id := strings.TrimSpace(v.Value)
+		if strings.IndexAny(id, hubIDLocalPathPrefixes) == 0 {
+			p.classes[SupervisorConfigModelIDLocalPath] = true
+			return
+		}
+		p.scalars[name] = id
+	case supervisorKeyDevice:
+		if !IsDeviceUUID(v.Value) {
+			p.classes[SupervisorConfigDeviceMalformed] = true
+			return
+		}
+		p.scalars[name] = v.Value
 	}
+}
+
+// walkArgs checks and decodes an argument list: a sequence whose items are
+// non-empty scalars. An empty sequence decodes to no arguments.
+func (p *supervisorParse) walkArgs(name string, v *yaml.Node) {
+	if v.Kind != yaml.SequenceNode {
+		p.classes[SupervisorConfigWrongType] = true
+		return
+	}
+	var args []string
+	for _, item := range v.Content {
+		item = resolveAlias(item)
+		if isEmptyYAMLValue(item) {
+			p.classes[SupervisorConfigEmptyValue] = true
+			return
+		}
+		if item.Kind != yaml.ScalarNode {
+			p.classes[SupervisorConfigWrongType] = true
+			return
+		}
+		args = append(args, item.Value)
+	}
+	p.lists[name] = args
 }
 
 // decodeSupervisorDocument parses data as exactly one YAML document and

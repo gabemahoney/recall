@@ -220,6 +220,9 @@ recall reads only these inputs:
   channel disallow list and the fake-tier concept table);
 - the supervisor's config file, `supervisor.yaml`, in
   `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
+- paths an operator names in `supervisor.yaml` (the sidecar binaries, the
+  model directories and the directory named by `embedder.runtime_lib_dir`,
+  whose entries the config loader lists);
 - the supervisor control directory, `$XDG_STATE_HOME/recall/supervisor` (or
   `~/.local/state/recall/supervisor`);
 - `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd` links, `/proc/net/tcp` and

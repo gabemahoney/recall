@@ -62,8 +62,11 @@ To keep serve running instead, run it under recall's supervisor. `make
 install` also installs the start command beside `recall`, an autostart entry
 that runs it at login, and the supervisor's config file,
 `~/.config/recall/supervisor.yaml`, which sets the supervised serve's state
-directory and port. Start the supervisor, which launches `recall serve` and
-relaunches it when it exits:
+directory and port and the embedding and chunking sidecars' launch
+parameters. The installed file leaves the required `embedder` and `chunker`
+paths and `embedder.model_id` empty and is refused until you fill them in.
+Then start the supervisor, which launches `recall serve` and relaunches it
+when it exits:
 
 ```
 ~/.local/bin/recall-supervise-start

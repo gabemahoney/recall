@@ -163,33 +163,65 @@ Location:
 
 The file lives in the config directory, outside the state directory (§1) and
 outside every checkout. It holds launch parameters only and never a secret.
+Live, host-specific paths belong only in your own `supervisor.yaml`, never in
+the repo, the template or the docs.
 Edits apply at the next supervisor start; a running supervisor does not reload
 the file.
 
-The repo ships a commented template, `deploy/supervisor.yaml`, that loads
-with every default. `make install` creates the config file from it when none
-exists and never overwrites an existing one (see
-[Supervisor assets](#supervisor-assets)), so edit the installed copy rather
-than writing the file by hand.
+The repo ships a commented template, `deploy/supervisor.yaml`. `make install`
+creates the config file from it when none exists and never overwrites an
+existing one (see [Supervisor assets](#supervisor-assets)), so edit the
+installed copy rather than writing the file by hand. The template leaves the
+required `embedder` and `chunker` keys empty, so the supervisor refuses it
+(`empty value`) until you fill them in.
 
 #### Keys
 
-Every key is optional; an absent key takes its default. An empty file or one
-holding only comments loads every default. Durations are Go duration strings
-such as `90s`, `10m` or `1h30m`.
+The five keys marked required must be present with a value; every other key
+is optional, and an absent optional key takes its default. Durations are Go
+duration strings such as `90s`, `10m` or `1h30m`.
 
 | Key | Format | Default |
 |-----|--------|---------|
 | `serve.state_dir` | Absolute path | recall's state-directory rules without a flag (§1): `RECALL_STATE_DIR`, otherwise the XDG data default |
 | `serve.mcp_port` | Integer, 1-65535 | `7318` |
+| `embedder.binary` | Absolute path of the embedding sidecar's executable | Required |
+| `embedder.model` | Absolute path of the recall-owned hub cache root holding the embedding model | Required |
+| `embedder.model_id` | Hub model ID, such as `example-org/example-embedding-model`; never a local path (may not start with `/`, `.` or `~`); surrounding whitespace is trimmed | Required |
+| `embedder.port` | Integer, 1-65535 | `8080` |
+| `embedder.device` | One GPU or MIG device UUID as `nvidia-smi -L` prints it: `GPU-<uuid>` or `MIG-<uuid>` | None: the device is picked at each launch |
+| `embedder.runtime_lib_dir` | Absolute path of a CUDA runtime library directory; its own entries must include no `libcuda.so*` | None |
+| `embedder.args` | List of extra arguments, one non-empty item each | None |
+| `chunker.binary` | Absolute path of the chunking sidecar's executable | Required |
+| `chunker.model` | Absolute path of the chunking model; for a split model, its first part | Required |
+| `chunker.port` | Integer, 1-65535 | `8081` |
+| `chunker.args` | List of extra arguments, one non-empty item each | None |
 | `readiness_bound` | Positive duration | `5m` |
 | `heartbeat_interval` | Positive duration | `10s` |
 | `heartbeat_staleness` | Positive duration, greater than `heartbeat_interval` | 3 × the effective `heartbeat_interval` (`30s` with the default interval) |
 | `log_dir` | Absolute path | `logs` inside the effective state directory |
 
-`serve.state_dir` and `serve.mcp_port` sit under a `serve:` mapping; the
-other keys are top-level. `serve.mcp_port` is the loopback port of the
-supervised `recall serve`'s MCP surface (see `--mcp-port`, §9).
+The `serve.`, `embedder.` and `chunker.` keys sit under `serve:`,
+`embedder:` and `chunker:` mappings; the other keys are top-level.
+`serve.mcp_port` is the loopback port of the supervised `recall serve`'s MCP
+surface (see `--mcp-port`, §9). `serve.mcp_port`, `embedder.port` and
+`chunker.port`, defaults included, must all differ.
+
+A filled-in `embedder` and `chunker` section looks like this:
+
+```yaml
+embedder:
+  binary: /opt/recall/sidecars/embedder/bin/text-embeddings-router
+  model: /opt/recall/models/hub
+  model_id: example-org/example-embedding-model
+  # device: GPU-<uuid>
+  # runtime_lib_dir: /opt/recall/sidecars/embedder/lib
+  # args: ["--max-batch-tokens", "16384"]
+
+chunker:
+  binary: /opt/recall/sidecars/chunker/bin/llama-server
+  model: /opt/recall/models/chunker/model-00001-of-00002.gguf
+```
 
 #### Refusal
 
@@ -211,13 +243,18 @@ that comes first in this table, wherever the problems sit in the file:
 | `file unreadable` | The file exists but cannot be read |
 | `not parsable as YAML` | The content is not YAML, repeats a key, or holds more than one document |
 | `unknown key` | A key the schema above does not list |
-| `value of the wrong type` | `serve` or the whole file is not a mapping, or a value is a list or mapping instead of a single value |
-| `empty value` | A key with no value (`key:`, `null`, `~`, or blank text) |
-| `path not absolute` | `serve.state_dir` or `log_dir` is a relative path |
-| `port outside 1-65535` | `serve.mcp_port` is not an integer from 1 to 65535 |
+| `value of the wrong type` | `serve`, `embedder`, `chunker` or the whole file is not a mapping; an `args` key is not a list or holds a list or mapping item; or another value is a list or mapping instead of a single value |
+| `empty value` | A key with no value (`key:`, `null`, `~`, or blank text), or an empty `args` item |
+| `required key missing` | One of `embedder.binary`, `embedder.model`, `embedder.model_id`, `chunker.binary` or `chunker.model` is absent |
+| `path not absolute` | A path key (`serve.state_dir`, `log_dir`, `embedder.binary`, `embedder.model`, `embedder.runtime_lib_dir`, `chunker.binary` or `chunker.model`) is a relative path |
+| `port outside 1-65535` | `serve.mcp_port`, `embedder.port` or `chunker.port` is not an integer from 1 to 65535 |
 | `malformed duration` | A duration key does not hold a Go duration string |
 | `duration not positive` | A duration key is zero or negative |
+| `embedder.model_id is a local path, not a hub model ID` | `embedder.model_id` starts with `/`, `.` or `~` |
+| `embedder.device not a GPU or MIG UUID` | `embedder.device` is not exactly one `GPU-<uuid>` or `MIG-<uuid>` |
 | `heartbeat_staleness not greater than heartbeat_interval` | The effective `heartbeat_staleness` does not exceed the effective `heartbeat_interval` |
+| `serve.mcp_port, embedder.port and chunker.port not distinct` | Two of the three effective ports are equal |
+| `embedder.runtime_lib_dir directly holds a libcuda.so* entry` | An entry directly in `embedder.runtime_lib_dir` has a name starting `libcuda.so`; subdirectories are not looked at, and a directory that cannot be listed passes this check |
 
 A file that passes every check above can still be refused when it omits
 `serve.state_dir` and no default state directory resolves (see §1). The
