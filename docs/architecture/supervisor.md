@@ -154,7 +154,44 @@ counted as owned.
 - A state write failure is logged once per run of failures and never stops
   supervision.
 
-## 8. Operator protocol
+## 8. Status integration
+
+The status surfaces report the durable state as a supervisor block. Its
+fields and rendering are in the
+[surface reference](../reference/surfaces.md#supervisor-block).
+
+- **One struct, both surfaces.** The block is a field of the shared
+  `availability.Status` struct, so `recall status --json` and `recall_status`
+  emit it as part of the same JSON encoding of that struct. One-shot `recall status` reads the state
+  directory it is given; `recall serve` reads the state directory it opened.
+  For the same directory both produce the same block, and
+  `CheckStatusEquivalence` compares it field by field like the path states.
+- **Absent state, unchanged output.** A state directory with no supervisor
+  state yields no block and no table line, so status output without a
+  supervisor stays byte-identical to the commit 237ea59 goldens on both
+  surfaces. With state, the block is the only difference: cutting it out
+  leaves the golden bytes. Later additions to the status struct must keep both
+  properties.
+- **Pure read.** The block is a pure function of the recorded state plus the
+  verdict. Only the verdict depends on the read time; times and counts
+  (including `restarts_last_hour`) are copied as recorded, so two surfaces
+  reading the same state differ only if the verdict flipped between reads.
+  Children are sorted by name.
+- **Staleness from the heartbeat.** The verdict applies the staleness rule
+  (§7) with the staleness recorded in the heartbeat: `running`, or
+  `not_running` for a recorded clean stop, a state with no recorded beat, or a
+  beat older than that staleness.
+  The reader never reads `supervisor.yaml`.
+- **Status never fails on supervisor state.** The read goes through the same
+  size-capped reader as the supervisor, inside a probe with the per-probe
+  timeout and panic recovery. A corrupt, unreadable or wrong-version file, a
+  timeout or a panic yields the `unreadable` verdict; the call still answers
+  and the path states are unaffected.
+- **Not an availability signal.** The block plays no part in the query and
+  ingest path states, and the query and ingest refusal gates skip the
+  supervisor read entirely, so queries and ingest writes never pay for it.
+
+## 9. Operator protocol
 
 - **stop:** set the marker; send `SIGTERM` to the identity-verified
   supervisor and wait, bounded, for it to stop its children and release the
@@ -166,7 +203,7 @@ counted as owned.
   bounded, until the child's recorded PID changes. The supervisor stops the
   child and launches it at once, with no backoff.
 
-## 9. Least privilege
+## 10. Least privilege
 
 - serve's environment is built from an empty set using one explicit
   allowlist. Each entry is a fixed value or a pass-through by exact name (only
@@ -179,7 +216,7 @@ counted as owned.
   directory only as an argument.
 - The readiness probe ignores proxy variables and dials loopback only.
 
-## 10. Logs and the 100 MB budget
+## 11. Logs and the 100 MB budget
 
 - Every recall-supervised log writer keeps at most four files of at most
   4 MB: `<writer>.log` and `.1`–`.3`. Five writers are budgeted —
@@ -197,14 +234,14 @@ counted as owned.
 - A log failure is reported and never stops supervision or blocks a child; a
   child whose log cannot be opened runs with its output discarded.
 
-## 11. Failure posture
+## 12. Failure posture
 
 The supervisor recovers no panics. A panic is a process-level fault and
 crashes the supervisor by design. Its children are unaffected (separate
 process groups, output to files), and the next `recall supervise run` adopts
 them. See [Error handling](engineering-best-practices.md#error-handling).
 
-## 12. Test seams
+## 13. Test seams
 
 - **Injectable clock.** Every timer, sleep and timestamp goes through a clock
   interface; a fake clock fires timers when advanced, so backoff, heartbeat

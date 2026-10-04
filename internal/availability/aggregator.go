@@ -157,7 +157,9 @@ type IngestGate interface {
 }
 
 // Status fans the five probes out concurrently under a shared context,
-// waits for all five, and applies Aggregate.
+// waits for all five, and applies Aggregate. When the Supervisor seam is
+// wired, the supervisor block is read alongside them and attached to the
+// result; it plays no part in aggregation.
 //
 // # Concurrency
 //
@@ -170,11 +172,20 @@ type IngestGate interface {
 // call runs in the probes' supervised goroutines, which recover a panic
 // into a failed probe result (recoverProbe).
 func (p Probes) Status(ctx context.Context) Status {
+	return p.status(ctx, true)
+}
+
+// status is the fan-out behind Status and the refusal gates. The gates
+// pass withSupervisor=false: they project only the query and ingest
+// paths, so they skip the supervisor state read that every query and
+// every ingest Emit would otherwise pay for.
+func (p Probes) status(ctx context.Context, withSupervisor bool) Status {
 	var (
 		wg                sync.WaitGroup
 		dbRes, embRes     ProbeResult
 		chunkRes, tailRes ProbeResult
 		upRes             UpgradeProbeResult
+		supRes            *SupervisorStatus
 	)
 
 	wg.Add(5)
@@ -183,16 +194,22 @@ func (p Probes) Status(ctx context.Context) Status {
 	go func() { defer wg.Done(); chunkRes = p.ProbeChunker(ctx) }()
 	go func() { defer wg.Done(); tailRes = p.ProbeTail(ctx) }()
 	go func() { defer wg.Done(); upRes = p.ProbeUpgrade(ctx) }()
+	if withSupervisor && p.Supervisor != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); supRes = p.ProbeSupervisor(ctx) }()
+	}
 	wg.Wait()
 
-	return Aggregate(dbRes, embRes, chunkRes, tailRes, upRes)
+	status := Aggregate(dbRes, embRes, chunkRes, tailRes, upRes)
+	status.Supervisor = supRes
+	return status
 }
 
 // QueryRefusalReason is Probes' QueryGate implementation. It runs the
-// full status fan-out and projects to the (reason, refuse) pair the
-// core gate consumes.
+// status fan-out (without the supervisor block, which no gate reads) and
+// projects to the (reason, refuse) pair the core gate consumes.
 func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
-	return QueryRefusalReason(p.Status(ctx))
+	return QueryRefusalReason(p.status(ctx, false))
 }
 
 // IngestRefusalReason is Probes' IngestGate implementation. Runs the
@@ -201,5 +218,5 @@ func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 // pass Probes to BOTH the query and ingest gates so the two decisions
 // come from a single Status snapshot per call.
 func (p Probes) IngestRefusalReason(ctx context.Context) (string, bool) {
-	return IngestRefusalReason(p.Status(ctx))
+	return IngestRefusalReason(p.status(ctx, false))
 }

@@ -553,6 +553,101 @@ A one-shot `recall status` invocation has no live Slack tail, so the ingest
 path always reports `not_operational` / `ingest tail unavailable` when run
 standalone. `recall serve`'s own status surface reflects live tail signals.
 
+#### Supervisor block
+
+When a [supervisor](#recall-supervise-cli-only) has written its state to the
+queried state directory (`supervisor/state.json`), status adds a supervisor
+block. When it has not, the block is absent and the output is exactly the
+output described above, in both modes. One-shot `recall status` reads the
+block straight from the state directory, so it shows the block even when
+`recall serve` is down.
+
+Table mode prints the block after everything else: a verdict line, then one
+row per child when children are recorded. For example, with serve exited and
+waiting to be relaunched:
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  ingest tail unavailable
+supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAIL
+serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
+```
+
+- The verdict line is `supervisor: <heartbeat>`, followed by
+  `, last heartbeat <time>` when a beat is recorded and `, stopped at <time>`
+  when a clean stop is recorded. An `unreadable` block prints only
+  `supervisor: unreadable`.
+- `LAST_EXIT` is the recorded exit description followed by ` at <time>`, or
+  `-` when the child has not exited.
+- `DETAIL` is the child's reason, its pending relaunch
+  (`backoff <delay>, next attempt at <time>`), or both joined by `; `; `-` when
+  it has neither.
+- Times are RFC 3339 in the zone the supervisor recorded them in. The table
+  prints whole seconds; the JSON carries each time at its full recorded
+  precision (the supervisor records sub-second times), e.g.
+  `2026-10-03T12:00:00.123456789Z`.
+
+JSON shape (`--json`) for the same status:
+
+```json
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "ingest tail unavailable"
+  },
+  "supervisor": {
+    "heartbeat": "running",
+    "last_heartbeat_at": "2026-10-03T12:00:00Z",
+    "children": [
+      {
+        "name": "serve",
+        "state": "backoff",
+        "restarts_last_hour": 3,
+        "last_exit": {
+          "at": "2026-10-03T11:59:55Z",
+          "code": 1,
+          "description": "exit status 1"
+        },
+        "backoff": {
+          "delay": "8s",
+          "next_attempt": "2026-10-03T12:00:03Z"
+        }
+      }
+    ]
+  }
+}
+```
+
+An unreadable state carries the verdict alone:
+
+```json
+"supervisor": {
+  "heartbeat": "unreadable"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `heartbeat` | The supervisor's liveness verdict, taken when status runs. `running`: no clean stop is recorded and the last beat is no older than the staleness recorded with it (`heartbeat_staleness`). `not_running`: the supervisor recorded a clean stop, the state records no beat, or its last beat is older than that staleness (a supervisor that died without stopping). `unreadable`: a state file exists but is corrupt, unreadable, of another schema version, or its read timed out or faulted; liveness is unknown. |
+| `last_heartbeat_at` | Time of the last recorded beat. Absent when `unreadable` or no beat is recorded. |
+| `stopped_at` | Time the supervisor recorded a clean stop. Absent unless one is recorded. |
+| `children` | One entry per supervised child, sorted by `name`. Absent when `unreadable` or no child is recorded. |
+| `children[].name` | The child's name, e.g. `serve`. |
+| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (could not be launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), or `port_conflict` (defined; no current child produces it). |
+| `children[].reason` | Why the child is in its state, for `not_started`. Omitted when empty. |
+| `children[].restarts_last_hour` | Relaunches in the trailing hour, as counted by the supervisor. Always present. |
+| `children[].last_exit` | How the child's last process ended: `at`, then `code` (exit code) or `signal` (signal name), and `description`. Neither `code` nor `signal` is set when the exit status is unknown (an adopted child). Absent when the child has not exited. |
+| `children[].backoff` | The pending relaunch while the child is in `backoff`: `delay` (Go duration string) and `next_attempt`. Absent otherwise. |
+
+Apart from the verdict, every field is copied from the recorded state; status
+computes no ages or counts. The block never changes the `query` and `ingest`
+states, and status still exits 0 whatever the supervisor state is.
+
 ---
 
 ### `recall ingest slack forget` (CLI-only, destructive)
@@ -701,7 +796,11 @@ Attach tags and key/value entries to an item.
 
 ### `recall_status`
 
-Takes no arguments. Returns the `availability.Status` JSON struct.
+Takes no arguments. Returns the `availability.Status` JSON struct — the same
+struct `recall status --json` emits, including the
+[supervisor block](#supervisor-block) under the same presence rule. `recall
+serve` reads the block from its own state directory, so for the same state
+directory both surfaces return the same block.
 
 Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
 a separate tool.

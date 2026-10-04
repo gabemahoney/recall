@@ -22,6 +22,11 @@ package main
 //     ("operational" / "not_operational"), the reason on any down
 //     path, and — during upgrade — a progress line whose counts
 //     match the stubbed UpgradeProgress.
+//   - with a supervisor block: --json carries it verbatim and adds
+//     nothing else; the table prints its verdict line and child rows
+//     after everything else. One case pins the table's exact bytes
+//     against the "Supervisor block" example in
+//     docs/reference/surfaces.md and checks the doc still carries it.
 //
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress and
@@ -35,10 +40,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/testkit"
@@ -335,4 +343,291 @@ func keysOf(m map[string]any) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// Supervisor block (SR-16.4). The cases below carry a block; the cases
+// above carry none, and their unchanged expectations pin that a status
+// without a block renders exactly as before. Every block key, verdict
+// and child state comes from testkit constants.
+
+// supervisorBlockTime is the fixed instant the block cases use.
+var supervisorBlockTime = time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+
+// supervisorTableCase is one block-bearing status plus the supervisor
+// table the renderer must print for it.
+type supervisorTableCase struct {
+	name      string
+	in        availability.Status
+	wantTable testkit.SupervisorTable
+}
+
+func supervisorTableCases() []supervisorTableCase {
+	beat := supervisorBlockTime
+	stamp := func(t time.Time) string { return t.Format(time.RFC3339) }
+	code := 1
+	exitAt := beat.Add(-5 * time.Second)
+	nextAt := beat.Add(3 * time.Second)
+	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
+	progReason := availability.FormatUpgradeReason(prog)
+	return []supervisorTableCase{
+		{
+			name: "stale_with_children",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorNotRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{Name: "embedder", State: testkit.SupervisorChildNotStarted, Reason: "device override not listed"},
+						{
+							Name:             "serve",
+							State:            testkit.SupervisorChildBackoff,
+							Reason:           "port busy",
+							RestartsLastHour: 3,
+							LastExit:         &availability.SupervisorChildExit{At: exitAt, Code: &code, Description: "exit status 1"},
+							Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatNotRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: "embedder", State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: "device override not listed",
+					},
+					{
+						Child: "serve", State: testkit.SupervisorChildBackoff, RestartsLastHour: "3",
+						LastExit: fmt.Sprintf(testkit.SupervisorTableLastExitFormat, "exit status 1", stamp(exitAt)),
+						Detail: "port busy" + testkit.SupervisorTableDetailSeparator +
+							fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "8s", stamp(nextAt)),
+					},
+				},
+			},
+		},
+		{
+			name: "stopped_cleanly",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorNotRunning,
+					LastHeartbeatAt: &beat,
+					StoppedAt:       &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name:     "serve",
+							State:    testkit.SupervisorChildStopped,
+							LastExit: &availability.SupervisorChildExit{At: beat, Signal: "terminated", Description: "signal: terminated"},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatNotRunning,
+				LastHeartbeat: stamp(beat),
+				StoppedAt:     stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: "serve", State: testkit.SupervisorChildStopped, RestartsLastHour: "0",
+						LastExit: fmt.Sprintf(testkit.SupervisorTableLastExitFormat, "signal: terminated", stamp(beat)),
+						Detail:   testkit.SupervisorTableEmptyCell,
+					},
+				},
+			},
+		},
+		{
+			// The block follows the upgrade line; no children means
+			// no child table.
+			name: "running_no_children_during_upgrade",
+			in: availability.Status{
+				Query:      availability.PathStatus{State: availability.StateNotOperational, Reason: progReason},
+				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: progReason},
+				Upgrade:    &prog,
+				Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+			},
+		},
+		{
+			name: "state_unusable",
+			in: availability.Status{
+				Query:      availability.PathStatus{State: availability.StateOperational},
+				Ingest:     availability.PathStatus{State: availability.StateOperational},
+				Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorUnreadable},
+			},
+			wantTable: testkit.SupervisorTable{Verdict: testkit.SupervisorHeartbeatUnreadable},
+		},
+	}
+}
+
+// withoutSupervisor returns s with its block removed.
+func withoutSupervisor(s availability.Status) availability.Status {
+	s.Supervisor = nil
+	return s
+}
+
+// TestStatusCLI_SupervisorJSONRoundTripsAndOnlyAdds proves --json
+// carries the block verbatim (round-trip DeepEqual, top-level keys
+// exactly {query, ingest, [upgrade,] supervisor}) and that the block is
+// the only addition: cutting it out at the byte level leaves exactly the
+// bytes of the same status rendered without it.
+func TestStatusCLI_SupervisorJSONRoundTripsAndOnlyAdds(t *testing.T) {
+	for _, tc := range supervisorTableCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n--- output ---\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip the block\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			wantKeys := testkit.StatusTopLevelKeysWithSupervisor
+			if tc.in.Upgrade != nil {
+				wantKeys = append(append([]string(nil), wantKeys...), testkit.StatusFieldUpgrade)
+			}
+			gotKeys := keysOf(m)
+			sort.Strings(gotKeys)
+			wantSorted := append([]string(nil), wantKeys...)
+			sort.Strings(wantSorted)
+			if !reflect.DeepEqual(gotKeys, wantSorted) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, wantSorted)
+			}
+
+			stripped, err := testkit.StripSupervisorJSON(buf.Bytes())
+			if err != nil {
+				t.Fatalf("StripSupervisorJSON: %v\n--- output ---\n%s", err, buf.String())
+			}
+			var plain bytes.Buffer
+			if err := renderStatusJSON(&plain, withoutSupervisor(tc.in)); err != nil {
+				t.Fatalf("renderStatusJSON(no block): %v", err)
+			}
+			if !bytes.Equal(stripped, plain.Bytes()) {
+				t.Fatalf("--json differs beyond the block\n--- stripped ---\n%s\n--- without block ---\n%s", stripped, plain.Bytes())
+			}
+		})
+	}
+}
+
+// TestStatusCLI_SupervisorTable pins the table's supervisor block: the
+// verdict line with its recorded times, and one aligned row per child
+// with its state, restart count, last exit and detail (or the dash
+// placeholder). The block comes after everything else: cutting it off
+// leaves exactly the table of the same status without a block.
+func TestStatusCLI_SupervisorTable(t *testing.T) {
+	for _, tc := range supervisorTableCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			got, err := testkit.ParseSupervisorTable(buf.Bytes())
+			if err != nil {
+				t.Fatalf("ParseSupervisorTable: %v\n--- output ---\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.wantTable) {
+				t.Fatalf("supervisor table mismatch\nwant: %+v\n got: %+v\n--- output ---\n%s", tc.wantTable, got, buf.String())
+			}
+
+			stripped, err := testkit.StripSupervisorTable(buf.Bytes())
+			if err != nil {
+				t.Fatalf("StripSupervisorTable: %v", err)
+			}
+			var plain bytes.Buffer
+			if err := renderStatusTable(&plain, withoutSupervisor(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(no block): %v", err)
+			}
+			if !bytes.Equal(stripped, plain.Bytes()) {
+				t.Fatalf("table differs beyond the block\n--- stripped ---\n%s\n--- without block ---\n%s", stripped, plain.Bytes())
+			}
+		})
+	}
+}
+
+// TestStatusCLI_NoSupervisorBlockNoSupervisorLine pins that a status
+// without a block prints no supervisor line in table mode.
+func TestStatusCLI_NoSupervisorBlockNoSupervisorLine(t *testing.T) {
+	for _, tc := range statusCases() {
+		var buf bytes.Buffer
+		if err := renderStatusTable(&buf, tc.in); err != nil {
+			t.Fatalf("%s: renderStatusTable: %v", tc.name, err)
+		}
+		if _, err := testkit.ParseSupervisorTable(buf.Bytes()); err == nil {
+			t.Fatalf("%s: table without a block has a supervisor line:\n%s", tc.name, buf.String())
+		}
+	}
+}
+
+// supervisorDocExampleTable is the table example under "Supervisor
+// block" in docs/reference/surfaces.md, byte for byte: serve exited and
+// waiting to be relaunched. The other table tests read the block back
+// through testkit.ParseSupervisorTable; this is the one place its layout
+// (column order, padding, separators, time format) is pinned exactly.
+const supervisorDocExampleTable = `PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  ingest tail unavailable
+supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAIL
+serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
+`
+
+// surfacesDocPath is docs/reference/surfaces.md relative to this
+// package's directory (go test runs with the package dir as cwd).
+const surfacesDocPath = "../../docs/reference/surfaces.md"
+
+// TestStatusCLI_SupervisorTableExactBytes renders the status behind the
+// surfaces.md supervisor example and requires the exact bytes of that
+// example, then requires the doc to still carry those bytes, so neither
+// the renderer nor the doc example can drift alone. The status carries
+// sub-second times, as a supervisor records them, to pin that the table
+// prints whole seconds.
+func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
+	beat := supervisorBlockTime.Add(123456789 * time.Nanosecond)
+	exitAt := supervisorBlockTime.Add(-5*time.Second + 250*time.Millisecond)
+	nextAt := supervisorBlockTime.Add(3*time.Second + 500*time.Millisecond)
+	code := 1
+	in := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+		Supervisor: &availability.SupervisorStatus{
+			Heartbeat:       availability.SupervisorRunning,
+			LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{{
+				Name:             "serve",
+				State:            testkit.SupervisorChildBackoff,
+				RestartsLastHour: 3,
+				LastExit:         &availability.SupervisorChildExit{At: exitAt, Code: &code, Description: "exit status 1"},
+				Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
+			}},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := renderStatusTable(&buf, in); err != nil {
+		t.Fatalf("renderStatusTable: %v", err)
+	}
+	if got := buf.String(); got != supervisorDocExampleTable {
+		t.Fatalf("table bytes mismatch\n--- want ---\n%q\n--- got ---\n%q", supervisorDocExampleTable, got)
+	}
+
+	doc, err := os.ReadFile(surfacesDocPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", surfacesDocPath, err)
+	}
+	if !bytes.Contains(doc, []byte("```\n"+supervisorDocExampleTable+"```\n")) {
+		t.Fatalf("%s no longer carries the supervisor table example as a code block:\n%s", surfacesDocPath, supervisorDocExampleTable)
+	}
 }

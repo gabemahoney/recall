@@ -9,7 +9,9 @@ package main
 // # Two render modes, one logical shape
 //
 // The table mode is the operator affordance: one row per path plus an
-// optional upgrade progress line. The --json mode emits the shared
+// optional upgrade progress line, then, only when a supervisor has
+// written state to the state directory, the supervisor block (verdict
+// line and one row per child). The --json mode emits the shared
 // availability.Status struct verbatim (SR-5.5 single serialization
 // source). Both carry byte-identical logical content — reasons and
 // state names come from availability.Reason* / availability.PathState
@@ -20,7 +22,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -116,7 +120,71 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 			}
 		}
 	}
-	return nil
+	return renderSupervisorTable(w, s.Supervisor)
+}
+
+// renderSupervisorTable appends the supervisor block (SR-16.4) after the
+// path table: one verdict line, then, when children are recorded, a
+// tab-aligned table with one row per child in the block's (name) order.
+// A nil block writes nothing, so a state directory with no supervisor
+// state renders exactly the pre-supervisor table. Times are printed as
+// recorded (RFC 3339); nothing here computes an age.
+func renderSupervisorTable(w io.Writer, sup *availability.SupervisorStatus) error {
+	if sup == nil {
+		return nil
+	}
+	line := "supervisor: " + sup.Heartbeat.String()
+	if sup.LastHeartbeatAt != nil {
+		line += ", last heartbeat " + sup.LastHeartbeatAt.Format(time.RFC3339)
+	}
+	if sup.StoppedAt != nil {
+		line += ", stopped at " + sup.StoppedAt.Format(time.RFC3339)
+	}
+	if _, err := fmt.Fprintln(w, line); err != nil {
+		return err
+	}
+	if len(sup.Children) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CHILD\tSTATE\tRESTARTS_LAST_HOUR\tLAST_EXIT\tDETAIL"); err != nil {
+		return err
+	}
+	for _, c := range sup.Children {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
+			c.Name, c.State, c.RestartsLastHour, supervisorLastExit(c.LastExit), supervisorChildDetail(c)); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// supervisorLastExit renders a child's last exit as its recorded
+// description plus, when recorded, " at <time>"; "-" when the child has
+// not exited.
+func supervisorLastExit(e *availability.SupervisorChildExit) string {
+	if e == nil {
+		return "-"
+	}
+	out := dashIfEmpty(e.Description)
+	if !e.At.IsZero() {
+		out += " at " + e.At.Format(time.RFC3339)
+	}
+	return out
+}
+
+// supervisorChildDetail renders a child's reason and pending backoff
+// ("backoff <delay>, next attempt at <time>"), joined by "; ", or "-"
+// when it has neither.
+func supervisorChildDetail(c availability.SupervisorChild) string {
+	var parts []string
+	if c.Reason != "" {
+		parts = append(parts, c.Reason)
+	}
+	if c.Backoff != nil {
+		parts = append(parts, "backoff "+c.Backoff.Delay+", next attempt at "+c.Backoff.NextAttempt.Format(time.RFC3339))
+	}
+	return dashIfEmpty(strings.Join(parts, "; "))
 }
 
 // dashIfEmpty renders an empty reason as "-" so the human table

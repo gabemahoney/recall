@@ -1,0 +1,3 @@
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  ingest tail unavailable

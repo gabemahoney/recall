@@ -251,7 +251,16 @@ recall serve --state-dir <state dir> --mcp-port <serve.mcp_port>
   for example `recall status --state-dir <serve.state_dir>`.
 
 The supervisor writes its heartbeat and each child's state to
-`supervisor/state.json` inside that state directory.
+`supervisor/state.json` inside that state directory. To see them, run:
+
+```
+recall status --state-dir <serve.state_dir>
+```
+
+Its output ends with a supervisor block: whether the supervisor is running,
+and each child's state, restarts in the last hour and last exit. It works
+while serve is down. The fields are in the
+[surface reference](../reference/surfaces.md#supervisor-block).
 
 ### Relaunch and adoption
 

@@ -139,6 +139,11 @@ type Runtime struct {
 	// (or a test) can override without threading it through Close.
 	workerStopTimeout time.Duration
 
+	// stateDir is the state directory OpenRuntime opened. The
+	// supervisor block reader (BuildAvailabilityProbes) reads the
+	// supervisor's durable state below it.
+	stateDir string
+
 	closed bool
 }
 
@@ -164,7 +169,7 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	if err != nil {
 		return nil, fmt.Errorf("serve.OpenRuntime: %w", err)
 	}
-	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout}
+	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
 
 	// Embedder gates the embed AND chunk workers — both worker
 	// constructors reject a nil Embedder. When the resolver fails,
@@ -406,6 +411,11 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //     which matches the SR-8 contract for an absent ingest tail.
 //   - Upgrade: the canonical upgrade-state reader over the store DB.
 //
+// It also wires the supervisor block reader (SR-16.4) over the runtime's
+// state directory, the same directory the one-shot CLI path reads, so
+// both status surfaces produce the same block. A Runtime built without
+// OpenRuntime (no state directory) carries no block.
+//
 // Sidecar client constructor failures (mis-configured endpoint) log a
 // one-line warning to logSink and leave the seam nil so the probe
 // reports down with the standard reason string. logSink also receives
@@ -436,16 +446,21 @@ func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSin
 		warn(logSink, "status: llama-server health seam disabled: %v", lerr)
 	}
 	var db *sql.DB
+	var supervisor *availability.SupervisorStateReader
 	if rt != nil && rt.Store != nil {
 		db = rt.Store.DB()
 	}
+	if rt != nil && rt.stateDir != "" {
+		supervisor = availability.NewSupervisorStateReader(rt.stateDir, nil)
+	}
 	return &availability.Probes{
-		DB:       db,
-		Embedder: embHealth,
-		Chunker:  chunkHealth,
-		Tail:     tail,
-		Upgrade:  availability.NewUpgradeStateReader(db),
-		Log:      logSink,
+		DB:         db,
+		Embedder:   embHealth,
+		Chunker:    chunkHealth,
+		Tail:       tail,
+		Upgrade:    availability.NewUpgradeStateReader(db),
+		Supervisor: supervisor,
+		Log:        logSink,
 	}
 }
 
