@@ -293,6 +293,9 @@ func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
 			if got := strings.Join(serve.MissingSidecars, ","); got != child {
 				t.Errorf("relaunched serve missing_sidecars = %q, want exactly %q", got, child)
 			}
+			// The state names the relaunch's PID before its fake writes its
+			// record; wait for that record before counting launches.
+			h.FakeRecord(serve.PID)
 			if recs := h.FakeRecords(); len(recs) != 2 {
 				t.Errorf("%d serve launches; want 2 (the first and the relaunch)", len(recs))
 			}
