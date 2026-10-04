@@ -16,10 +16,14 @@
 //     worker quiesced trigger no chunker work.
 //   - Cross-source / cross-scope invariant: adjacent-in-time items in
 //     different sources or different scopes never share a chunk row.
+//   - Concurrent claimers (b.5vp): two claimers on one worker whose
+//     rows share a source+scope write the shared chunk once, not twice.
 //
 // Synchronization is entirely via testkit worker primitives and the
 // ChunkWorker's Drain/DrainN calls — zero time.Sleep, zero polling
-// (the ticket's "NO time.Sleep synchronization allowed" rule).
+// (the ticket's "NO time.Sleep synchronization allowed" rule). Tests
+// that hold a call in flight do it with channel-gated fakes and bound
+// every wait with a timeout.
 package worker_test
 
 import (
@@ -1327,3 +1331,160 @@ func TestChunkWorker_StartRequeuesPriorInProgress(t *testing.T) {
 		t.Fatalf("chunks = %d, want 1 (Start+recover produced the chunk)", got)
 	}
 }
+
+// TestChunkWorker_ConcurrentClaimers_WriteSharedChunkOnce is the b.5vp
+// regression. Two items in one span give two pending rows, and each
+// row derives the same span. Two ProcessOne callers on one worker
+// each claim one row. The first is held inside the chunk embed
+// (after its covered-item read, before its WriteChunk). If the second
+// can derive and write in that window, it reads the same empty
+// covered set and writes the same chunk again.
+//
+// The second claimer gets up to 200ms to reach the embed gate before
+// the first is released; that is the window the race needs. Only the
+// outcome is asserted (one chunk holding both items, both rows done),
+// not whether the second claimer embedded. A slow scheduler can only
+// make the test pass falsely, never fail falsely. The claimers run
+// on a context the t.Cleanup cancels; the cleanup also releases the
+// gate and joins them with a bound, so a mid-test failure cannot
+// leak a goroutine past the store's Close.
+func TestChunkWorker_ConcurrentClaimers_WriteSharedChunkOnce(t *testing.T) {
+	h := newChunkHarness(t)
+	items := h.seedChunkSequence([]testkit.ChunkMsgSpec{
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
+		{Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: 2 * time.Minute},
+	})
+
+	gate := &gatedEmbedder{
+		Embedder: h.emb,
+		entered1: make(chan struct{}),
+		entered2: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	w, err := worker.NewChunkWorker(worker.ChunkOptions{
+		Store:    h.store,
+		Embedder: gate,
+		Clock:    newFakeClock(),
+	})
+	if err != nil {
+		t.Fatalf("NewChunkWorker: %v", err)
+	}
+
+	type result struct {
+		worked bool
+		err    error
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	claim := func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			worked, err := w.ProcessOne(ctx)
+			results <- result{worked, err}
+		}()
+	}
+	// joined reports whether every launched claimer returned within
+	// d. Call it only from the test goroutine, after the last claim.
+	joined := func(d time.Duration) bool {
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			return true
+		case <-time.After(d):
+			return false
+		}
+	}
+	// Registered after newChunkHarness's store Close, so it runs
+	// first: no claimer is still using the store when it closes.
+	t.Cleanup(func() {
+		cancel()
+		gate.open()
+		if !joined(5 * time.Second) {
+			t.Errorf("claimers still running at cleanup; the store closes under them")
+		}
+	})
+
+	claim()
+	select {
+	case <-gate.entered1:
+	case r := <-results:
+		t.Fatalf("first claimer returned (%v, %v) before reaching the chunk embed", r.worked, r.err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first claimer never reached the chunk embed")
+	}
+
+	claim()
+	select {
+	case <-gate.entered2:
+	case <-time.After(200 * time.Millisecond):
+	}
+	gate.open()
+	if !joined(5 * time.Second) {
+		t.Fatalf("claimers did not return within 5s of releasing the embed gate")
+	}
+	close(results)
+
+	for r := range results {
+		if r.err != nil || !r.worked {
+			t.Errorf("ProcessOne = (%v, %v), want (true, nil)", r.worked, r.err)
+		}
+	}
+	chunks := h.listChunks()
+	if len(chunks) != 1 {
+		constituents := make([][]int64, len(chunks))
+		for i, c := range chunks {
+			constituents[i] = c.ConstituentItemIDs
+		}
+		t.Fatalf("chunks = %d (constituents %v), want 1 (concurrent claimers must not double-chunk)", len(chunks), constituents)
+	}
+	got := chunks[0].ConstituentItemIDs
+	if len(got) != 2 || got[0] != items[0].ID || got[1] != items[1].ID {
+		t.Fatalf("constituent ids = %v, want [%d,%d]", got, items[0].ID, items[1].ID)
+	}
+	c, err := h.store.CountPending(h.ctx, coretype.PendingChunk)
+	if err != nil {
+		t.Fatalf("CountPending: %v", err)
+	}
+	if c.Pending != 0 || c.InProgress != 0 || c.Done != 2 {
+		t.Fatalf("pending counts = %+v, want {P:0,IP:0,D:2}", c)
+	}
+	assertSummaryEnqueuedForChunk(t, h)
+}
+
+// gatedEmbedder holds the first EmbedOne call until release closes or
+// its ctx is cancelled, and signals the second call's arrival on
+// entered2. Every other Embedder method, and every later EmbedOne
+// call, passes through.
+type gatedEmbedder struct {
+	core.Embedder
+	calls    atomic.Int32
+	entered1 chan struct{}
+	entered2 chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (g *gatedEmbedder) EmbedOne(ctx context.Context, text string) ([]float32, error) {
+	switch g.calls.Add(1) {
+	case 1:
+		close(g.entered1)
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case 2:
+		close(g.entered2)
+	}
+	return g.Embedder.EmbedOne(ctx, text)
+}
+
+// open closes release exactly once; safe from both the test body and
+// its cleanup.
+func (g *gatedEmbedder) open() { g.once.Do(func() { close(g.release) }) }
