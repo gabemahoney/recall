@@ -461,7 +461,13 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 	}
 
 	text := string(tmpl)
-	userSpecific := []string{"/home/", "/Users/", "/root/"}
+	// The per-user home roots of Linux, macOS and root, each as a
+	// "/<root>/" path fragment. Built from the bare names so no tracked
+	// file spells a home-directory path.
+	var userSpecific []string
+	for _, root := range []string{"home", "Users", "root"} {
+		userSpecific = append(userSpecific, "/"+root+"/")
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
 		userSpecific = append(userSpecific, home)
 	}

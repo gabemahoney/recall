@@ -58,6 +58,32 @@ recall status
 recall query "what are we working on right now?"
 ```
 
+To keep serve running instead, run it under recall's supervisor. `make
+install` also installs the start command beside `recall`, an autostart entry
+that runs it at login, and the supervisor's config file,
+`~/.config/recall/supervisor.yaml`, which sets the supervised serve's state
+directory and port. Start the supervisor, which launches `recall serve` and
+relaunches it when it exits:
+
+```
+~/.local/bin/recall-supervise-start
+```
+
+Stop it and everything it started; nothing is relaunched until the next start:
+
+```
+recall supervise stop
+```
+
+Supervised serve runs without the Slack tail; run `recall serve` in the
+foreground when you need it. Install restarts nothing. After every
+`make install`, stop and start the supervisor to run the new version:
+
+```
+recall supervise stop
+~/.local/bin/recall-supervise-start
+```
+
 Slack is the ingest surface: a Socket Mode tail streams messages in real time
 while `recall serve` runs, with a one-shot backfill on first start. Both
 require Slack credentials to be provisioned before there is anything to

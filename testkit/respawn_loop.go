@@ -1,0 +1,1004 @@
+package testkit
+
+// Respawn-loop launcher (SR-16.2, SR-18.4): runs recall's respawn loop
+// (deploy/recall-supervise-loop) and its start command
+// (deploy/recall-supervise-start) against one SupervisorHarness's
+// test-owned directories, finds every process they start, and reaps them.
+//
+// Scope. One RespawnLoopKit belongs to one SupervisorHarness and shares
+// its environment (test-owned HOME, TMPDIR, XDG_STATE_HOME, XDG_CONFIG_HOME,
+// XDG_DATA_HOME, RECALL_STATE_DIR), so the loop's control directory, lock,
+// log and stop marker are the harness's ControlDir, the supervisor it
+// runs is the harness's hook binary, and serve is the harness's fake on
+// its PickFreePort port. The kit:
+//
+//   - writes the tracked loop script and start command (the embedded
+//     deploy bytes) into a test-owned bin directory, beside a `recall`
+//     symlink to the hook binary, so the start command's documented
+//     no-argument form runs the hook binary;
+//   - starts a loop directly (StartLoop, StartLoopScript, StartLoopBinary:
+//     the test's own child, in a new session, with RespawnLoopTiming's
+//     test-only timing overrides) or through the start command
+//     (RunStartCommand, RunStartCommandAt, RunStartCommandArgs, and
+//     RunRestartCommand, the documented `recall supervise stop &&
+//     recall-supervise-start` step: a detached loop that is not the test's
+//     child);
+//   - reads the loop log for `started (pid N)` and `launched recall
+//     supervise run (pid N)` lines and records each PID with its start
+//     identity (supervise.ProcessIdentity) once the process is confirmed
+//     to be a loop (its command line names a loop script the kit started)
+//     or a supervisor (a child of a loop the kit recorded, or a process
+//     running `... supervise run` whose executable is one the kit's loops
+//     run: the hook binary, the `recall` beside a loop script the kit
+//     started, or a binary given to StartLoopBinary; a real supervisor
+//     elsewhere on the machine never qualifies).
+//
+// Process tracking and cleanup. Cleanup is registered by NewRespawnLoopKit
+// after the harness's own, so it runs first (LIFO), including on failure:
+// it re-reads the log, SIGSTOPs every recorded loop still alive with its
+// identity (so none launches anything more), records every descendant of
+// those loops with its identity, SIGKILLs the loops, then every recorded
+// descendant and every recorded supervisor still alive with its identity,
+// and waits until each is gone. The harness's cleanup then reaps serve
+// fakes through their records. Nothing is ever signalled by name or
+// pattern, and no PID is signalled without its recorded identity.
+//
+// Process inspection helpers used by the loop tests (ReadProcStat,
+// ProcessDescendants, ProcessHoldsFile, ProcessEnviron, ProcessFDTarget)
+// read /proc only.
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/deploy"
+	"github.com/gabemahoney/recall/internal/supervise"
+)
+
+// Respawn-loop file names in the control directory and test-only timing
+// override variables, as the loop script's header documents them.
+const (
+	RespawnLoopLockName = "loop.lock"
+	RespawnLoopLogName  = "loop.log"
+
+	RespawnLoopInitialDelayEnvVar = "RECALL_TEST_LOOP_INITIAL_DELAY_MS"
+	RespawnLoopMaxDelayEnvVar     = "RECALL_TEST_LOOP_MAX_DELAY_MS"
+	RespawnLoopResetAfterEnvVar   = "RECALL_TEST_LOOP_RESET_AFTER_MS"
+	RespawnLoopPollEnvVar         = "RECALL_TEST_LOOP_POLL_MS"
+	RespawnLoopLogCapEnvVar       = "RECALL_TEST_LOOP_LOG_CAP_BYTES"
+)
+
+// Respawn-loop exit codes, as the loop script's header documents them.
+const (
+	RespawnLoopExitStopped = 0
+	RespawnLoopExitSetup   = 1
+	RespawnLoopExitLocked  = 3
+)
+
+// Start command contract: the fixed minimal environment it gives the loop
+// and the variables it carries from its caller when set and non-empty.
+const (
+	RespawnLoopMinimalPath = "/usr/local/bin:/usr/bin:/bin"
+	RespawnLoopMinimalLang = "C.UTF-8"
+)
+
+// RespawnLoopCarriedEnv lists the variables the start command carries
+// from its caller (besides HOME, which it always carries).
+var RespawnLoopCarriedEnv = []string{
+	"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+	"RECALL_STATE_DIR",
+	"TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_QUERY_LOG", "RECALL_INVOCATION_LOG_CAP",
+}
+
+// Stable fragments of the loop's and start command's output.
+const (
+	// RespawnLoopStartedFragment starts the start command's stdout line
+	// after it launched a loop.
+	RespawnLoopStartedFragment = "started the recall respawn loop in a new session"
+	// RespawnLoopAlreadyRunningFragment is in the start command's stdout
+	// when a loop already holds the lock.
+	RespawnLoopAlreadyRunningFragment = "already holds"
+	// RespawnLoopLockedFragment is in a second loop's refusal.
+	RespawnLoopLockedFragment = "another recall respawn loop holds"
+)
+
+// Kit timing.
+const (
+	respawnLoopBinDirName   = "loop-bin"
+	respawnLoopOutputPrefix = "loop-output-"
+	respawnLoopRecallLink   = "recall"
+	respawnLoopStartTimeout = 30 * time.Second
+	respawnLoopWaitPoll     = 20 * time.Millisecond
+	respawnLoopIdentityWait = 2 * time.Second
+	respawnLoopTextBusyWait = 5 * time.Second
+	respawnLoopSupervisorCL = "supervise\x00run\x00"
+)
+
+var (
+	respawnLoopStartedRe  = regexp.MustCompile(`recall respawn loop: started \(pid (\d+)\)`)
+	respawnLoopLaunchedRe = regexp.MustCompile(`recall respawn loop: launched recall supervise run \(pid (\d+)\)`)
+)
+
+// RespawnLoopTiming is the loop's test-only timing. A zero field sets no
+// override, so the zero value runs the loop with its production timing.
+type RespawnLoopTiming struct {
+	InitialDelay, MaxDelay, ResetAfter, Poll time.Duration
+}
+
+// Env returns the "NAME=ms" override entries for the non-zero fields.
+func (tm RespawnLoopTiming) Env() []string {
+	var env []string
+	for _, o := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{RespawnLoopInitialDelayEnvVar, tm.InitialDelay},
+		{RespawnLoopMaxDelayEnvVar, tm.MaxDelay},
+		{RespawnLoopResetAfterEnvVar, tm.ResetAfter},
+		{RespawnLoopPollEnvVar, tm.Poll},
+	} {
+		if o.d > 0 {
+			env = append(env, o.name+"="+strconv.FormatInt(o.d.Milliseconds(), 10))
+		}
+	}
+	return env
+}
+
+// RespawnLoopKit runs respawn loops against one SupervisorHarness. Fields
+// are read-only after NewRespawnLoopKit.
+type RespawnLoopKit struct {
+	tb testing.TB
+	h  *SupervisorHarness
+
+	// BinDir holds LoopScript, StartCommand and a `recall` symlink to the
+	// harness's hook binary.
+	BinDir, LoopScript, StartCommand string
+
+	// ControlDir is the harness's control directory; LockPath, LogPath
+	// and MarkerPath are the loop's files in it.
+	ControlDir, LockPath, LogPath, MarkerPath string
+
+	mu          sync.Mutex
+	scripts     map[string]bool // loop scripts the kit started, by path
+	binaries    map[string]bool // recall binaries the kit's loops run, by path
+	loops       map[int]*RespawnLoop
+	supervisors map[int]string // supervisor pid -> identity
+	settled     map[int]bool   // logged supervisor pids already examined
+	outputs     int
+}
+
+// RespawnLoop is one respawn-loop process the kit knows of.
+type RespawnLoop struct {
+	// PID and Identity are recorded at launch (direct start) or when its
+	// `started (pid N)` line is first read (start command).
+	PID      int
+	Identity string
+	// Script is the loop script it runs.
+	Script string
+
+	// cmd, output and done are set for a loop the test started directly
+	// (the test process is its parent).
+	cmd      *exec.Cmd
+	output   string
+	done     chan struct{}
+	exitCode int
+}
+
+// Direct reports whether the test process is the loop's parent.
+func (l *RespawnLoop) Direct() bool { return l.cmd != nil }
+
+// Alive reports whether the loop is still running with its identity.
+func (l *RespawnLoop) Alive() bool {
+	if l.done != nil {
+		select {
+		case <-l.done:
+			return false
+		default:
+		}
+	}
+	return ProcessMatches(l.PID, l.Identity)
+}
+
+// Exited reports whether a direct loop has exited and been reaped.
+func (l *RespawnLoop) Exited() bool {
+	if l.done == nil {
+		return !l.Alive()
+	}
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Output returns what a direct loop wrote on stdout and stderr.
+func (l *RespawnLoop) Output() string {
+	if l.output == "" {
+		return ""
+	}
+	return readFileOrEmpty(l.output)
+}
+
+// Wait waits up to timeout for a direct loop to exit and returns its exit
+// status (-1 when a signal ended it); it fails the test on timeout or for
+// a loop the test did not start directly.
+func (l *RespawnLoop) Wait(tb testing.TB, timeout time.Duration) int {
+	tb.Helper()
+	if l.done == nil {
+		tb.Fatalf("respawn loop pid %d was not started directly; use WaitGone", l.PID)
+	}
+	select {
+	case <-l.done:
+		return l.exitCode
+	case <-time.After(timeout):
+		tb.Fatalf("respawn loop pid %d did not exit within %s", l.PID, timeout)
+		return 0
+	}
+}
+
+// WaitGone waits up to timeout until the loop no longer runs, failing
+// the test on timeout.
+func (l *RespawnLoop) WaitGone(tb testing.TB, timeout time.Duration) {
+	tb.Helper()
+	if l.done != nil {
+		l.Wait(tb, timeout)
+		return
+	}
+	WaitProcessGone(tb, l.PID, l.Identity, timeout)
+}
+
+// Kill SIGKILLs the loop after checking its identity and waits until it
+// is gone. Its children are not signalled.
+func (l *RespawnLoop) Kill(tb testing.TB) {
+	tb.Helper()
+	if !l.Alive() {
+		tb.Fatalf("respawn loop pid %d is not alive with its recorded identity", l.PID)
+	}
+	if err := syscall.Kill(l.PID, syscall.SIGKILL); err != nil {
+		tb.Fatalf("SIGKILL respawn loop pid %d: %v", l.PID, err)
+	}
+	l.WaitGone(tb, supervisorReapWait)
+}
+
+// NewRespawnLoopKit lays out the bin directory under the harness's root
+// and registers cleanup. It starts nothing.
+func NewRespawnLoopKit(h *SupervisorHarness) *RespawnLoopKit {
+	tb := h.tb
+	tb.Helper()
+	k := &RespawnLoopKit{
+		tb:          tb,
+		h:           h,
+		BinDir:      filepath.Join(h.Root, respawnLoopBinDirName),
+		ControlDir:  h.ControlDir,
+		LockPath:    filepath.Join(h.ControlDir, RespawnLoopLockName),
+		LogPath:     filepath.Join(h.ControlDir, RespawnLoopLogName),
+		MarkerPath:  supervise.StopMarkerPath(h.ControlDir),
+		scripts:     map[string]bool{},
+		binaries:    map[string]bool{h.Bins.RecallHook: true},
+		loops:       map[int]*RespawnLoop{},
+		supervisors: map[int]string{},
+		settled:     map[int]bool{},
+	}
+	k.LoopScript = filepath.Join(k.BinDir, deploy.RespawnLoopFile)
+	k.StartCommand = filepath.Join(k.BinDir, deploy.StartCommandFile)
+	if err := os.MkdirAll(k.BinDir, 0o755); err != nil {
+		tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
+	}
+	for path, content := range map[string][]byte{
+		k.LoopScript:   deploy.RespawnLoopScript(),
+		k.StartCommand: deploy.StartCommandScript(),
+	} {
+		if err := os.WriteFile(path, content, 0o755); err != nil {
+			tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
+		}
+	}
+	if err := os.Symlink(h.Bins.RecallHook, filepath.Join(k.BinDir, respawnLoopRecallLink)); err != nil {
+		tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
+	}
+	tb.Cleanup(k.reap)
+	return k
+}
+
+// StartLoop starts the kit's loop script with the harness's hook binary
+// and returns at once. See StartLoopScript.
+func (k *RespawnLoopKit) StartLoop(timing RespawnLoopTiming, extraEnv ...string) *RespawnLoop {
+	k.tb.Helper()
+	return k.StartLoopScript(k.LoopScript, timing, extraEnv...)
+}
+
+// StartLoopScript starts `script <hook binary>` as the test's own child
+// in a new session (setsid), with the harness's environment, timing's
+// overrides and extraEnv, stdin on /dev/null and stdout and stderr in a
+// test-owned file. It records the PID and identity at launch and returns
+// at once; WaitStarted waits for its start line.
+func (k *RespawnLoopKit) StartLoopScript(script string, timing RespawnLoopTiming, extraEnv ...string) *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoop(script, k.h.Bins.RecallHook, timing, extraEnv)
+}
+
+// StartLoopBinary starts the kit's loop script like StartLoop, but with
+// bin (a test-owned stand-in for recall) as the binary it runs as `bin
+// supervise run`.
+func (k *RespawnLoopKit) StartLoopBinary(bin string, timing RespawnLoopTiming, extraEnv ...string) *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoop(k.LoopScript, bin, timing, extraEnv)
+}
+
+func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming, extraEnv []string) *RespawnLoop {
+	k.tb.Helper()
+	k.mu.Lock()
+	k.scripts[script] = true
+	k.binaries[bin] = true
+	k.outputs++
+	outPath := filepath.Join(k.h.Root, respawnLoopOutputPrefix+strconv.Itoa(k.outputs))
+	k.mu.Unlock()
+	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		k.tb.Fatalf("create loop output file: %v", err)
+	}
+	defer out.Close()
+	cmd := exec.Command(script, bin)
+	cmd.Env = mergeEnv(k.h.Env(), append(timing.Env(), extraEnv...))
+	cmd.Dir = k.h.Root
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	if err := startRetryingTextBusy(cmd); err != nil {
+		k.tb.Fatalf("start respawn loop %s: %v", script, err)
+	}
+	l := &RespawnLoop{PID: cmd.Process.Pid, Script: script, cmd: cmd, output: outPath, done: make(chan struct{})}
+	l.Identity, _ = supervise.ProcessIdentity(l.PID) // "" if it already exited; Wait reaps it either way
+	k.mu.Lock()
+	k.loops[l.PID] = l
+	k.mu.Unlock()
+	go func() {
+		_ = cmd.Wait()
+		l.exitCode = cmd.ProcessState.ExitCode()
+		close(l.done)
+	}()
+	return l
+}
+
+// WaitStarted waits until the loop log holds l's `started (pid N)` line
+// and returns the line. It fails the test if l exits first or the line
+// does not appear within timeout.
+func (k *RespawnLoopKit) WaitStarted(l *RespawnLoop, timeout time.Duration) string {
+	k.tb.Helper()
+	want := fmt.Sprintf("started (pid %d)", l.PID)
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, line := range k.LogLines() {
+			if strings.Contains(line, want) {
+				return line
+			}
+		}
+		if l.Exited() {
+			k.tb.Fatalf("respawn loop pid %d exited before its start line\noutput: %s\nloop log:\n%s", l.PID, l.Output(), k.Log())
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("respawn loop pid %d logged no start line within %s\nloop log:\n%s", l.PID, timeout, k.Log())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
+// StartCommandResult is one finished start-command run.
+type StartCommandResult struct {
+	PID      int
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	// LockHeldAtExit is whether some process held the loop lock when the
+	// command had just exited (probed before anything else is read).
+	LockHeldAtExit bool
+	// Loop is the loop it started (nil when it started none).
+	Loop *RespawnLoop
+}
+
+// RunStartCommand runs the kit's start command with no argument. See
+// RunStartCommandAt.
+func (k *RespawnLoopKit) RunStartCommand(extraEnv ...string) StartCommandResult {
+	k.tb.Helper()
+	return k.RunStartCommandAt(k.StartCommand, extraEnv...)
+}
+
+// RunStartCommandAt runs the start command at path, with no argument and
+// the harness's environment plus extraEnv, to completion. When its stdout
+// says it started a loop, it waits for that loop's start line in the log
+// and records the loop (its script is the recall-supervise-loop beside
+// path).
+func (k *RespawnLoopKit) RunStartCommandAt(path string, extraEnv ...string) StartCommandResult {
+	k.tb.Helper()
+	return k.runStarting(exec.Command(path), path, extraEnv)
+}
+
+// RunStartCommandArgs runs the kit's start command with args (it takes
+// none; this is for its usage refusal). See RunStartCommandAt.
+func (k *RespawnLoopKit) RunStartCommandArgs(args []string, extraEnv ...string) StartCommandResult {
+	k.tb.Helper()
+	return k.runStarting(exec.Command(k.StartCommand, args...), k.StartCommand, extraEnv)
+}
+
+// RunRestartCommand runs the documented restart step as one shell command
+// line, `<BinDir>/recall supervise stop && <StartCommand>` (install prints
+// exactly this form), with nothing between the two. The result is the
+// line's: its exit status, the output of both commands, and the loop the
+// start command started. See RunStartCommandAt.
+func (k *RespawnLoopKit) RunRestartCommand(extraEnv ...string) StartCommandResult {
+	k.tb.Helper()
+	cmd := exec.Command("/bin/sh", "-c", `"$1" supervise stop && "$2"`, "sh",
+		filepath.Join(k.BinDir, respawnLoopRecallLink), k.StartCommand)
+	return k.runStarting(cmd, k.StartCommand, extraEnv)
+}
+
+// runStarting runs cmd, which runs the start command at startPath, to
+// completion (see RunStartCommandAt).
+func (k *RespawnLoopKit) runStarting(cmd *exec.Cmd, startPath string, extraEnv []string) StartCommandResult {
+	k.tb.Helper()
+	script := filepath.Join(filepath.Dir(startPath), deploy.RespawnLoopFile)
+	k.mu.Lock()
+	k.scripts[script] = true
+	k.binaries[filepath.Join(filepath.Dir(startPath), respawnLoopRecallLink)] = true
+	known := map[int]bool{}
+	for pid := range k.loops {
+		known[pid] = true
+	}
+	k.mu.Unlock()
+	for _, pid := range k.loggedPIDs(respawnLoopStartedRe) {
+		known[pid] = true
+	}
+
+	cmd.Env = mergeEnv(k.h.Env(), extraEnv)
+	cmd.Dir = k.h.Root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.WaitDelay = respawnLoopStartTimeout
+	if err := startRetryingTextBusy(cmd); err != nil {
+		k.tb.Fatalf("start %s: %v", startPath, err)
+	}
+	res := StartCommandResult{PID: cmd.Process.Pid}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(respawnLoopStartTimeout):
+		_ = cmd.Process.Kill()
+		<-done
+		k.tb.Fatalf("%s did not return within %s", startPath, respawnLoopStartTimeout)
+	}
+	res.LockHeldAtExit = k.LockHeld()
+	res.ExitCode = cmd.ProcessState.ExitCode()
+	res.Stdout, res.Stderr = stdout.String(), stderr.String()
+	if !strings.Contains(res.Stdout, RespawnLoopStartedFragment) {
+		return res
+	}
+	deadline := time.Now().Add(respawnLoopStartTimeout)
+	for res.Loop == nil {
+		for _, pid := range k.loggedPIDs(respawnLoopStartedRe) {
+			if !known[pid] {
+				res.Loop = k.recordLoggedLoop(pid, script)
+				break
+			}
+		}
+		if res.Loop != nil {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("%s reported a started loop but the loop log has no new start line within %s\nloop log:\n%s",
+				startPath, respawnLoopStartTimeout, k.Log())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+	return res
+}
+
+// recordLoggedLoop records loop pid read from a start line. Its identity
+// is recorded only when its command line names script; a loop already
+// gone is recorded without one (it is reported, never signalled).
+func (k *RespawnLoopKit) recordLoggedLoop(pid int, script string) *RespawnLoop {
+	l := &RespawnLoop{PID: pid, Script: script}
+	if id, err := supervise.ProcessIdentity(pid); err == nil {
+		if args, err := ProcessCmdline(pid); err == nil && containsString(args, script) {
+			l.Identity = id
+		} else {
+			k.tb.Errorf("pid %d from the loop log runs %q, not the loop script %s; it is not tracked", pid, args, script)
+		}
+	}
+	k.mu.Lock()
+	if existing, ok := k.loops[pid]; ok {
+		l = existing
+	} else {
+		k.loops[pid] = l
+	}
+	k.mu.Unlock()
+	return l
+}
+
+// Log returns the loop log's content ("" when absent).
+func (k *RespawnLoopKit) Log() string { return readFileOrEmpty(k.LogPath) }
+
+// LogLines returns the loop log's lines.
+func (k *RespawnLoopKit) LogLines() []string {
+	text := strings.TrimRight(k.Log(), "\n")
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+// WaitLog waits until the loop log contains want and returns the log; it
+// fails the test after timeout.
+func (k *RespawnLoopKit) WaitLog(want string, timeout time.Duration) string {
+	k.tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		k.scan()
+		if log := k.Log(); strings.Contains(log, want) {
+			return log
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("loop log never contained %q within %s\nloop log:\n%s", want, timeout, k.Log())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
+// SupervisorLaunches returns the PIDs of every `launched recall supervise
+// run (pid N)` line in the log, oldest first, recording each supervisor
+// still alive.
+func (k *RespawnLoopKit) SupervisorLaunches() []int {
+	k.tb.Helper()
+	k.scan()
+	return k.loggedPIDs(respawnLoopLaunchedRe)
+}
+
+// WaitSupervisorLaunch waits until the log holds more than n supervisor
+// launches and returns launch n's PID (0-based) once its identity is
+// recorded or it is gone.
+func (k *RespawnLoopKit) WaitSupervisorLaunch(n int, timeout time.Duration) int {
+	k.tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if launches := k.SupervisorLaunches(); len(launches) > n {
+			return launches[n]
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("loop log has no supervisor launch #%d within %s\nloop log:\n%s", n+1, timeout, k.Log())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
+// SupervisorIdentity returns supervisor pid's recorded identity ("" when
+// it was gone before it could be recorded).
+func (k *RespawnLoopKit) SupervisorIdentity(pid int) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.supervisors[pid]
+}
+
+// SupervisorAlive reports whether supervisor pid is alive with its
+// recorded identity.
+func (k *RespawnLoopKit) SupervisorAlive(pid int) bool {
+	return ProcessMatches(pid, k.SupervisorIdentity(pid))
+}
+
+// KillSupervisor SIGKILLs supervisor pid after checking its recorded
+// identity, and waits until it is gone.
+func (k *RespawnLoopKit) KillSupervisor(pid int) {
+	k.tb.Helper()
+	id := k.SupervisorIdentity(pid)
+	if !ProcessMatches(pid, id) {
+		k.tb.Fatalf("supervisor pid %d is not alive with a recorded identity", pid)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		k.tb.Fatalf("SIGKILL supervisor pid %d: %v", pid, err)
+	}
+	WaitProcessGone(k.tb, pid, id, supervisorReapWait)
+}
+
+// LockHeld reports whether some process holds the loop lock: a
+// non-blocking exclusive flock on it fails. An absent lock file is not
+// held. The probe never creates the file and releases at once.
+func (k *RespawnLoopKit) LockHeld() bool {
+	k.tb.Helper()
+	f, err := os.Open(k.LockPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		k.tb.Fatalf("open loop lock: %v", err)
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true
+	}
+	if err != nil {
+		k.tb.Fatalf("probe loop lock: %v", err)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// Loops returns every loop the kit knows of, by PID.
+func (k *RespawnLoopKit) Loops() []*RespawnLoop {
+	k.scan()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	out := make([]*RespawnLoop, 0, len(k.loops))
+	for _, l := range k.loops {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out
+}
+
+// loggedPIDs returns the PIDs of every log line matching re, in order.
+func (k *RespawnLoopKit) loggedPIDs(re *regexp.Regexp) []int {
+	var pids []int
+	for _, m := range re.FindAllStringSubmatch(k.Log(), -1) {
+		if pid, err := strconv.Atoi(m[1]); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// scan records every logged loop and supervisor not yet recorded.
+func (k *RespawnLoopKit) scan() {
+	k.mu.Lock()
+	// known: every loop recorded; parents: those alive with their
+	// recorded identity, whose children are supervisors of ours.
+	known, parents := map[int]bool{}, map[int]bool{}
+	for pid, l := range k.loops {
+		known[pid] = true
+		if l.Alive() {
+			parents[pid] = true
+		}
+	}
+	scripts := make([]string, 0, len(k.scripts))
+	for s := range k.scripts {
+		scripts = append(scripts, s)
+	}
+	binaries := make([]string, 0, len(k.binaries))
+	for b := range k.binaries {
+		binaries = append(binaries, b)
+	}
+	k.mu.Unlock()
+
+	for _, pid := range k.loggedPIDs(respawnLoopStartedRe) {
+		if known[pid] {
+			continue
+		}
+		args, err := ProcessCmdline(pid)
+		for _, s := range scripts {
+			if err == nil && containsString(args, s) {
+				if l := k.recordLoggedLoop(pid, s); l.Alive() {
+					parents[pid] = true
+				}
+				known[pid] = true
+				break
+			}
+		}
+	}
+
+	for _, pid := range k.loggedPIDs(respawnLoopLaunchedRe) {
+		k.mu.Lock()
+		done := k.settled[pid]
+		k.mu.Unlock()
+		if done {
+			continue
+		}
+		deadline := time.Now().Add(respawnLoopIdentityWait)
+		for {
+			id, ok, gone := supervisorIdentity(pid, parents, binaries)
+			if ok || gone || !time.Now().Before(deadline) {
+				k.mu.Lock()
+				if ok {
+					k.supervisors[pid] = id
+				}
+				// Settled either way: a PID still unconfirmed after the
+				// wait names a process that is not a supervisor of ours
+				// (the logged one exited and its PID was reused).
+				k.settled[pid] = true
+				k.mu.Unlock()
+				break
+			}
+			time.Sleep(respawnLoopWaitPoll)
+		}
+	}
+}
+
+// supervisorIdentity returns pid's identity when pid is ours: a child of a
+// loop the kit recorded that is alive with its identity (parents), or a process running `... supervise run` whose
+// executable is one of binaries (the same file as /proc/<pid>/exe, or
+// argv[0] naming it exactly, for a binary since replaced by rename). A
+// command line alone never qualifies, so a supervisor the kit did not
+// start (another installation's on this machine) is never matched. gone
+// is true when pid no longer runs.
+func supervisorIdentity(pid int, parents map[int]bool, binaries []string) (id string, ok, gone bool) {
+	id, err := supervise.ProcessIdentity(pid)
+	if err != nil {
+		return "", false, true
+	}
+	st, err := ReadProcStat(pid)
+	if err == nil && parents[st.PPID] {
+		return id, true, false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || !bytes.HasSuffix(raw, []byte(respawnLoopSupervisorCL)) {
+		return "", false, false
+	}
+	argv0, _, _ := bytes.Cut(raw, []byte{0})
+	exe, exeErr := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	for _, bin := range binaries {
+		if string(argv0) == bin {
+			return id, true, false
+		}
+		if exeErr != nil {
+			continue
+		}
+		if info, err := os.Stat(bin); err == nil && os.SameFile(exe, info) {
+			return id, true, false
+		}
+	}
+	return "", false, false
+}
+
+// reap is the kit's cleanup (see the file comment).
+func (k *RespawnLoopKit) reap() {
+	k.scan()
+	loops := k.Loops()
+	var live []*RespawnLoop
+	for _, l := range loops {
+		if l.Alive() {
+			_ = syscall.Kill(l.PID, syscall.SIGSTOP)
+			live = append(live, l)
+		}
+	}
+	victims := map[int]string{}
+	for _, l := range live {
+		for pid, id := range ProcessDescendants(l.PID) {
+			victims[pid] = id
+		}
+	}
+	for _, l := range live {
+		if l.Alive() {
+			_ = syscall.Kill(l.PID, syscall.SIGKILL)
+		}
+	}
+	for _, l := range live {
+		deadline := time.Now().Add(supervisorReapWait)
+		for l.Alive() && time.Now().Before(deadline) {
+			time.Sleep(supervisorHarnessPoll)
+		}
+		if l.Alive() {
+			k.tb.Errorf("cleanup: respawn loop pid %d still alive after SIGKILL", l.PID)
+		}
+	}
+	k.scan()
+	k.mu.Lock()
+	for pid, id := range k.supervisors {
+		victims[pid] = id
+	}
+	k.mu.Unlock()
+	killed := map[int]string{}
+	for pid, id := range victims {
+		if ProcessMatches(pid, id) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			killed[pid] = id
+		}
+	}
+	for pid, id := range killed {
+		deadline := time.Now().Add(supervisorReapWait)
+		for ProcessMatches(pid, id) && time.Now().Before(deadline) {
+			time.Sleep(supervisorHarnessPoll)
+		}
+		if ProcessMatches(pid, id) {
+			k.tb.Errorf("cleanup: pid %d still alive after SIGKILL", pid)
+		}
+	}
+	k.mu.Lock()
+	loopPIDs := make([]int, 0, len(loops))
+	for _, l := range loops {
+		loopPIDs = append(loopPIDs, l.PID)
+	}
+	supPIDs := make([]int, 0, len(k.supervisors))
+	for pid := range k.supervisors {
+		supPIDs = append(supPIDs, pid)
+	}
+	k.mu.Unlock()
+	sort.Ints(loopPIDs)
+	sort.Ints(supPIDs)
+	k.tb.Logf("respawn loop kit: loops %v, supervisors %v, live loops at cleanup %d, processes killed at cleanup %d",
+		loopPIDs, supPIDs, len(live), len(killed))
+}
+
+// startRetryingTextBusy starts cmd, retrying while exec fails with
+// ETXTBSY. A script written just before (NewRespawnLoopKit) can be
+// briefly "busy": a process forked concurrently by a parallel test
+// inherits the write descriptor until that child execs, which closes it.
+func startRetryingTextBusy(cmd *exec.Cmd) error {
+	deadline := time.Now().Add(respawnLoopTextBusyWait)
+	for {
+		err := cmd.Start()
+		if err == nil || !errors.Is(err, syscall.ETXTBSY) || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(respawnLoopWaitPoll)
+		// A failed Start leaves cmd unusable; rebuild it with the same
+		// settings.
+		fresh := exec.Command(cmd.Path, cmd.Args[1:]...)
+		fresh.Env, fresh.Dir = cmd.Env, cmd.Dir
+		fresh.Stdin, fresh.Stdout, fresh.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+		fresh.SysProcAttr, fresh.WaitDelay = cmd.SysProcAttr, cmd.WaitDelay
+		*cmd = *fresh
+	}
+}
+
+// mergeEnv returns base with every "NAME=value" in extra set, a later
+// entry replacing an earlier one for the same name.
+func mergeEnv(base, extra []string) []string {
+	out := append([]string(nil), base...)
+	for _, kv := range extra {
+		name, _, _ := strings.Cut(kv, "=")
+		kept := out[:0]
+		for _, e := range out {
+			if n, _, _ := strings.Cut(e, "="); n != name {
+				kept = append(kept, e)
+			}
+		}
+		out = append(kept, kv)
+	}
+	return out
+}
+
+func containsString(list []string, s string) bool {
+	for _, e := range list {
+		if e == s {
+			return true
+		}
+	}
+	return false
+}
+
+// ProcStat is the part of /proc/<pid>/stat the loop tests read.
+type ProcStat struct {
+	State                  byte
+	PPID, PGID, SID, TTYNr int
+}
+
+// ReadProcStat reads pid's /proc/<pid>/stat.
+func ReadProcStat(pid int) (ProcStat, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ProcStat{}, err
+	}
+	// The command name (field 2) is parenthesised and may hold spaces.
+	i := bytes.LastIndexByte(raw, ')')
+	if i < 0 {
+		return ProcStat{}, fmt.Errorf("/proc/%d/stat: malformed", pid)
+	}
+	f := strings.Fields(string(raw[i+1:]))
+	if len(f) < 5 || len(f[0]) != 1 {
+		return ProcStat{}, fmt.Errorf("/proc/%d/stat: malformed", pid)
+	}
+	st := ProcStat{State: f[0][0]}
+	for j, dst := range []*int{&st.PPID, &st.PGID, &st.SID, &st.TTYNr} {
+		v, err := strconv.Atoi(f[j+1])
+		if err != nil {
+			return ProcStat{}, fmt.Errorf("/proc/%d/stat: %w", pid, err)
+		}
+		*dst = v
+	}
+	return st, nil
+}
+
+// ProcessDescendants returns every live descendant of pid (children,
+// their children, ...) with its start identity, read from /proc. A
+// process that exits mid-scan is left out.
+func ProcessDescendants(pid int) map[int]string {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	children := map[int][]int{}
+	for _, e := range entries {
+		p, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		st, err := ReadProcStat(p)
+		if err != nil {
+			continue
+		}
+		children[st.PPID] = append(children[st.PPID], p)
+	}
+	out := map[int]string{}
+	queue := []int{pid}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		for _, c := range children[p] {
+			if _, seen := out[c]; seen {
+				continue
+			}
+			if id, err := supervise.ProcessIdentity(c); err == nil {
+				out[c] = id
+				queue = append(queue, c)
+			}
+		}
+	}
+	return out
+}
+
+// ProcessHoldsFile reports whether one of pid's open descriptors is the
+// file at path (same device and inode).
+func ProcessHoldsFile(pid int, path string) (bool, error) {
+	want, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		got, err := os.Stat(filepath.Join(fdDir, e.Name()))
+		if err != nil {
+			continue // closed since the listing, or not a file
+		}
+		if os.SameFile(want, got) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ProcessFDTarget returns where pid's descriptor fd points
+// (readlink /proc/<pid>/fd/<fd>).
+func ProcessFDTarget(pid, fd int) (string, error) {
+	return os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, fd))
+}
+
+// ProcessEnviron returns pid's initial environment
+// (/proc/<pid>/environ), one "NAME=value" per entry, sorted.
+func ProcessEnviron(pid int) ([]string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return nil, err
+	}
+	var env []string
+	for _, e := range strings.Split(string(raw), "\x00") {
+		if e != "" {
+			env = append(env, e)
+		}
+	}
+	sort.Strings(env)
+	return env, nil
+}
+
+// ProcessCmdline returns pid's argv (/proc/<pid>/cmdline).
+func ProcessCmdline(pid int) ([]string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"), nil
+}

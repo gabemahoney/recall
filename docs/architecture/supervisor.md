@@ -1,7 +1,9 @@
 # Supervisor architecture
 
 Scope: the design, invariants and rationale of recall's supervisor
-(`recall supervise`, package `internal/supervise`). Operator usage — the
+(`recall supervise`, package `internal/supervise`), the respawn loop and start
+command that keep it running, and the install assets that put them in place
+(`deploy/`, `make install`). Operator usage — the
 commands, the config keys, relaunch timing, serve's environment and the log
 files — is in the
 [operator setup guide's Supervisor section](../operator/setup.md#supervisor);
@@ -74,6 +76,8 @@ It holds:
 - **Restart requests** (`restart-<child>`): written by `restart`, consumed by
   the supervisor. Requests left by an earlier supervisor are discarded at
   start.
+- **The respawn loop's lock and log** (`loop.lock`, `loop.log`): owned by the
+  loop, not the supervisor (see §14).
 
 ## 4. Process identity, adoption and never-kill-unknown
 
@@ -220,8 +224,9 @@ fields and rendering are in the
 
 - Every recall-supervised log writer keeps at most four files of at most
   4 MB: `<writer>.log` and `.1`–`.3`. Five writers are budgeted —
-  `supervisor` and `serve`, plus `loop`, `embedder` and `chunker`, reserved for
-  writers that do not run yet — 80 MB in total, leaving 20 MB of headroom
+  `supervisor`, `serve` and `loop` (the respawn loop's `loop.log`, §14), plus
+  `embedder` and `chunker`, reserved for writers that do not run yet — 80 MB
+  in total, leaving 20 MB of headroom
   inside the 100 MB budget.
 - The supervisor's own log rotates before a write would pass the cap, so its
   files never exceed it.
@@ -258,3 +263,114 @@ can redirect the child executable, change the stop grace or move the log caps.
 A knob that redirects which binary the supervisor launches would be a way to
 run arbitrary code under recall's supervision; the link-time hook keeps that
 out of every production binary.
+
+## 14. Respawn loop and autostart
+
+Layering, outermost first: recall's autostart entry runs the start command at
+login; the start command starts the respawn loop; the loop keeps
+`recall supervise run` running; the supervisor keeps its children running.
+Each layer only restarts the one below it. The loop and start command are
+recall's own bash scripts (`deploy/recall-supervise-loop`,
+`deploy/recall-supervise-start`), written for recall and depending on no
+other program's scripts or files.
+
+- **Single instance.** The loop takes a non-blocking exclusive `flock` on
+  `loop.lock` in the control directory (§3) before anything else and holds it
+  for life. A second loop exits at once and starts nothing, so the start
+  command and the autostart entry are idempotent. The lock is separate from
+  `supervisor.lock`: the supervisor's own single-instance rule stays intact
+  when a supervisor runs without the loop. The lock file is never removed, so
+  two loops can never lock two different files at the same path.
+- **The lock is never inherited.** The lock descriptor is closed for every
+  command the loop runs, the supervisor above all. Rationale: children
+  outlive the supervisor by design (§4); if one held the lock, an orphaned
+  serve would keep a new loop from starting after the old loop died, and
+  nothing would ever relaunch the supervisor.
+- **Relaunch and backoff.** Every supervisor exit without the stop marker is
+  relaunched, whatever the status. The delay starts at 2 s and doubles after
+  each run shorter than 5 minutes, capped at 2 minutes; a run of 5 minutes or
+  more resets it. The same shape as the child policy (§6) bounds a killed
+  supervisor's absence to 2 minutes and keeps a supervisor that refuses its
+  config from spinning. The loop learns which process ended from
+  `wait -n -p`, so it never probes a dead supervisor's PID, which may have
+  been reused (hence bash 5.1).
+- **Explicit stop.** The loop is never signalled by `recall supervise stop`;
+  stop sets the marker (§3) and stops the supervisor (§9). The loop checks
+  the marker before each launch, after each supervisor exit and every poll
+  interval while it waits out a delay, and exits 0 when it is set. Rationale:
+  the marker is the one durable stop signal shared by the loop, `run` and
+  shell scripts, and it works whether the supervisor is running or the loop
+  is between launches. Neither the loop nor `run` clears it. It is cleared
+  only by the start command, run by hand or by the autostart entry at login,
+  or by the operator before a foreground `run`, with the removal guarded by
+  `flock -n` on `loop.lock` (see the operator guide's
+  [Run in the foreground](../operator/setup.md#run-in-the-foreground)). The
+  guard matters because a loop winding down after a stop may not yet have
+  seen the marker; removing it under that loop would let it relaunch a
+  supervisor instead of exiting. The start command waits for the same lock
+  for the same reason (below).
+- **A signal to the loop ends only the loop.** `SIGTERM`, `SIGINT` or
+  `SIGHUP` ends the loop and leaves a running supervisor and its children in
+  place. A later loop's supervisor is refused by `supervisor.lock` (and backs
+  off) while the old supervisor runs, and adopts its children once it is
+  gone.
+- **Detached start with a minimal environment.** The start command clears
+  the stop marker (first waiting, bounded, for a loop still winding down
+  after a stop to release `loop.lock`, so the old loop cannot miss the
+  marker and relaunch), then starts the loop in a new session (`setsid`) with
+  stdio on `/dev/null` and an environment built from empty: a fixed `PATH`
+  and `LANG`, `HOME`, the XDG base-directory variables, `RECALL_STATE_DIR`,
+  and exactly the variables the supervisor passes on to serve (§10). The
+  supervisor receives the loop's environment unchanged. Rationale: the loop
+  must not die with the terminal or session that started it, must not carry
+  a session's secrets or unrelated variables into recall's processes, and
+  must resolve the same control directory, config and state directory as the
+  operator's later `stop` and `status`. The consequence is deliberate: a
+  login start carries only what the desktop session sets.
+- **The autostart entry runs the start command.** It is recall's own
+  `.desktop` file and does nothing the operator's manual start does not, so
+  a login clears a previous stop.
+- **The loop's log** is `loop.log` in the control directory, the `loop`
+  writer of the log budget (§11). The loop rotates before its own line would
+  pass the cap and copy-truncates the file once the supervisor's appended
+  stdout and stderr have pushed it past.
+
+## 15. Install assets
+
+`make install` installs the loop, the start command, the autostart entry and
+the config template alongside the binary. The assets are tracked files in
+`deploy/`, also embedded by the `deploy` package so tests check the same
+bytes install copies.
+
+- **Write-then-rename.** Each script, the autostart entry and the binary is
+  written in full to a temporary file beside its destination and renamed
+  over it. Rationale: bash reads a script incrementally while it runs, so
+  rewriting the running loop's file in place could make it execute a mix of
+  old and new text; a rename gives the destination a new inode, and a running
+  loop keeps reading the old one. Every temporary file is prepared before the
+  first rename, and a failure after it names what was already replaced.
+- **recall's own autostart entry.** The tracked entry carries a placeholder
+  for the install directory; install substitutes the absolute install
+  directory, so no tracked file holds a user path. An install directory
+  holding a character the quoted `Exec` line cannot carry literally (a
+  newline, `"`, a backtick, `$`, `\` or `%`) is refused before anything is
+  written. Install paths reach the recipe through its environment and are
+  read literally, never as make or shell syntax.
+- **Template only when absent.** `supervisor.yaml` is created from
+  `deploy/supervisor.yaml` only when nothing exists at the config path, and
+  the final move refuses to replace a file that appeared meanwhile. An
+  operator's edited file, or a symlink, even a dangling one, is never
+  overwritten or followed. Rationale: the config is operator-owned; install
+  supplies a starting point only.
+- **Install restarts nothing.** It never starts, stops or signals a process
+  and never touches the control directory or the stop marker. Rationale:
+  install may run while the supervisor is serving; taking the service down is
+  the operator's decision. The documented restart step is
+  `recall supervise stop`, then the start command.
+- **Tests use test-owned locations only.** Install, loop and start-command
+  tests override the install, autostart and config locations and `HOME` and
+  the XDG variables with test-owned directories, so a test never writes the
+  real autostart directory, config or control directory, and reap every
+  process they start by PID. The loop has test-only timing overrides that
+  shrink its delays to milliseconds; the start command and autostart entry
+  never set them, and they are not operator settings.

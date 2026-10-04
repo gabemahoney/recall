@@ -7,28 +7,36 @@ package testkit
 // (test/acceptance/install_test.go, install_refusal_test.go) use:
 //
 //   - InstallFixture / NewInstallFixture: a test-owned checkout holding the
-//     repo's real Makefile (copied from the module root at run time, never
-//     a copy kept in source) and a minimal, dependency-free stand-in main
-//     package at ./cmd/recall, committed on `main` with a placeholder
-//     identity. One call produces each InstallState.
+//     repo's real Makefile and supervisor deploy assets (deploy/: the
+//     respawn loop, the start command, the autostart entry template and
+//     the supervisor.yaml template; each copied from the module root at
+//     run time, never a copy kept in source) and a minimal,
+//     dependency-free stand-in main package at ./cmd/recall, committed on
+//     `main` with a placeholder identity. One call produces each
+//     InstallState.
 //   - RunInstall / RunInstallDefaultDirs: run `make install` with an
 //     environment built from scratch (see installEnv) and return the exit
 //     status, stdout and stderr.
+//   - Supervisor assets: the installed paths (InstalledLoopPath and its
+//     siblings), the checkout's asset bytes (DeployAsset), the autostart
+//     entry install must write for a bin directory
+//     (ExpectedAutostartEntry), and CommitDeployAsset to change an asset
+//     on main between installs.
 //   - ReadBuildInfo: the documented read-back (`go version -m`), parsed
 //     into vcs.revision and vcs.modified.
 //   - SnapshotDir / DirSnapshot.Diff: a recursive listing with content
 //     hashes and file inodes, used to prove "nothing changed" and "nothing
 //     left behind". SnapshotUntouched bundles the snapshots of every
 //     fixture directory an install must not write (checkout, TMPDIR, HOME,
-//     autostart and state directories); SnapshotRefusalUntouched is the
-//     stricter variant for refused runs (.git/index included).
+//     autostart and state directories and the config home, the last two
+//     less the paths install owns there); SnapshotRefusalUntouched is the
+//     stricter variant for refused runs (.git/index and the install-owned
+//     paths included).
 //   - PlaceOldBinary: a known prior executable at the install path.
 //
 // Later work extends this fixture rather than adding a parallel one: the
-// supervisor Epic adds a respawn loop running during a reinstall, an
-// autostart entry and a supervisor template; the visibility Epic adds
-// state-directory and connector-deployment states. Add new InstallState
-// values and helpers here.
+// visibility Epic adds state-directory and connector-deployment states.
+// Add new InstallState values and helpers here.
 //
 // Why a stand-in main package and not recall's sources: the Makefile's
 // mechanics are what is under test. Building the full sources in every
@@ -39,9 +47,12 @@ package testkit
 // Hermeticity:
 //
 //   - Every directory lives under t.TempDir() (no `recall-` name prefix):
-//     the checkout, HOME, TMPDIR and the install, autostart and state
-//     directories. HOME is always test-owned, so even RunInstallDefaultDirs
-//     can never resolve the real ~/.local/bin, autostart or state directory.
+//     the checkout, HOME, TMPDIR, the config home and the install,
+//     autostart and state directories. HOME is always test-owned, so even
+//     RunInstallDefaultDirs can never resolve the real ~/.local/bin,
+//     autostart, config or state directory; RunInstall also points
+//     XDG_CONFIG_HOME at the test-owned config home, where install creates
+//     supervisor.yaml.
 //   - Fixture git calls go through GitRunner; the install runner's
 //     environment goes through HermeticGitEnv, so the Makefile's git calls
 //     and `go build`'s own VCS-stamping git calls read no global or system
@@ -70,6 +81,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gabemahoney/recall/deploy"
+	"github.com/gabemahoney/recall/internal/config"
 )
 
 // InstallBinaryName is the file name `make install` writes in the install
@@ -90,6 +104,16 @@ const (
 	installFixtureRenamedMain   = "install-fixture-trunk"
 	installFixtureMainGo        = "cmd/recall/main.go"
 	installFixtureGitIndex      = ".git/index"
+	installFixtureDeployDir     = "deploy"
+
+	// InstallFixtureForeignAutostartEntry and InstallFixtureForeignConfig
+	// are another program's files the fixture places in the autostart
+	// directory and the config home: install must leave them
+	// byte-identical.
+	InstallFixtureForeignAutostartEntry = "another-program.desktop"
+	InstallFixtureForeignConfig         = "another-program/settings.conf"
+	installFixtureForeignAutostart      = "[Desktop Entry]\nType=Application\nName=another program\nExec=another-program\n"
+	installFixtureForeignConfigContent  = "another program's setting\n"
 
 	installFixtureGoMod = "module example.invalid/installfixture\n\ngo 1.22\n"
 	installFixtureMain  = "// Stand-in for recall's main package (install fixture).\npackage main\n\nfunc main() {}\n"
@@ -135,7 +159,26 @@ const (
 	// InstallMainFailsToBuild: main (and HEAD) at a new, clean commit whose
 	// main package does not compile.
 	InstallMainFailsToBuild
+	// InstallDeployAssetMissing: main (and HEAD) at a new, clean commit
+	// that deletes deploy/recall-supervise-start (InstallMissingDeployAsset).
+	InstallDeployAssetMissing
 )
+
+// InstallMissingDeployAsset is the deploy asset InstallDeployAssetMissing
+// deletes.
+const InstallMissingDeployAsset = deploy.StartCommandFile
+
+// installDeployAssets are the deploy/ files the fixture copies from the
+// module root and commits, each with its mode.
+var installDeployAssets = []struct {
+	name string
+	perm os.FileMode
+}{
+	{deploy.RespawnLoopFile, 0o755},
+	{deploy.StartCommandFile, 0o755},
+	{deploy.AutostartEntryFile, 0o644},
+	{deploy.SupervisorConfigTemplateFile, 0o644},
+}
 
 var installStateNames = map[InstallState]string{
 	InstallClean:                      "clean",
@@ -151,6 +194,7 @@ var installStateNames = map[InstallState]string{
 	InstallDetachedMainCommit:         "HEAD detached at main's commit",
 	InstallNoMainBranch:               "no main branch",
 	InstallMainFailsToBuild:           "main's commit fails to build",
+	InstallDeployAssetMissing:         "deploy asset missing",
 }
 
 // String names the state for subtest and failure messages.
@@ -173,10 +217,42 @@ type InstallFixture struct {
 	Home   string
 	TmpDir string
 	// BinDir, AutostartDir and StateDir are the directory overrides
-	// RunInstall passes. None of them exists until something creates it.
+	// RunInstall passes. BinDir and StateDir do not exist until something
+	// creates them; AutostartDir exists holding only another program's
+	// entry (InstallFixtureForeignAutostartEntry).
 	BinDir       string
 	AutostartDir string
 	StateDir     string
+	// ConfigHome is the XDG_CONFIG_HOME RunInstall passes; install
+	// creates supervisor.yaml under it. It exists holding only another
+	// program's file (InstallFixtureForeignConfig) and Go's telemetry
+	// mode file (off). UseConfigHome points it at another test-owned
+	// config home; a refusal case may set it to a bad value directly.
+	ConfigHome string
+}
+
+// turnOffGoTelemetry writes the file `go telemetry off` writes under
+// configHome (Go's os.UserConfigDir). Otherwise every go command the
+// install runs would create counter files under configHome/go, and the
+// directory could not be snapshot-compared.
+func turnOffGoTelemetry(t testing.TB, configHome string) {
+	t.Helper()
+	telemetry := filepath.Join(configHome, "go", "telemetry")
+	if err := os.MkdirAll(telemetry, 0o755); err != nil {
+		t.Fatalf("install fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(telemetry, "mode"), []byte("off"), 0o644); err != nil {
+		t.Fatalf("install fixture: %v", err)
+	}
+}
+
+// UseConfigHome points ConfigHome (RunInstall's XDG_CONFIG_HOME) at
+// another test-owned directory, such as a WriteSupervisorConfig fixture's
+// config home, and turns Go telemetry off there.
+func (f *InstallFixture) UseConfigHome(t testing.TB, dir string) {
+	t.Helper()
+	turnOffGoTelemetry(t, dir)
+	f.ConfigHome = dir
 }
 
 // NewInstallFixture creates a clean fixture checkout committed on main,
@@ -201,23 +277,29 @@ func NewInstallFixture(t testing.TB, states ...InstallState) *InstallFixture {
 		BinDir:       filepath.Join(base, "dirs", "bin"),
 		AutostartDir: filepath.Join(base, "dirs", "autostart"),
 		StateDir:     filepath.Join(base, "dirs", "state"),
+		ConfigHome:   filepath.Join(base, "dirs", "config-home"),
 	}
 	for _, d := range []string{f.Root, f.Home, f.TmpDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("install fixture: %v", err)
 		}
 	}
-	// Turn Go telemetry off for the throwaway HOME (the file `go telemetry
-	// off` writes). Otherwise every go command the install runs would
-	// create counter files under HOME/.config/go, and HOME could not be
-	// snapshot-compared.
-	telemetry := filepath.Join(f.Home, ".config", "go", "telemetry")
-	if err := os.MkdirAll(telemetry, 0o755); err != nil {
-		t.Fatalf("install fixture: %v", err)
+	for path, content := range map[string]string{
+		filepath.Join(f.AutostartDir, InstallFixtureForeignAutostartEntry): installFixtureForeignAutostart,
+		filepath.Join(f.ConfigHome, InstallFixtureForeignConfig):           installFixtureForeignConfigContent,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("install fixture: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("install fixture: %v", err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(telemetry, "mode"), []byte("off"), 0o644); err != nil {
-		t.Fatalf("install fixture: %v", err)
-	}
+	// Turn Go telemetry off for the throwaway HOME's default config home
+	// and for ConfigHome (RunInstall's XDG_CONFIG_HOME, which Go then
+	// reads instead).
+	turnOffGoTelemetry(t, filepath.Join(f.Home, ".config"))
+	turnOffGoTelemetry(t, f.ConfigHome)
 
 	files := map[string]string{
 		"Makefile":                 makefile,
@@ -230,6 +312,13 @@ func NewInstallFixture(t testing.TB, states ...InstallState) *InstallFixture {
 	}
 	for name, content := range files {
 		f.writeFile(t, name, content)
+	}
+	for _, a := range installDeployAssets {
+		content, err := installRepoFile(filepath.Join(installFixtureDeployDir, a.name))
+		if err != nil {
+			t.Fatalf("install fixture: %v", err)
+		}
+		f.writeFileMode(t, filepath.Join(installFixtureDeployDir, a.name), content, a.perm)
 	}
 	f.git(t, "init", "--quiet", "--initial-branch=main")
 	f.git(t, "add", "--all")
@@ -269,6 +358,10 @@ func (f *InstallFixture) Apply(t testing.TB, states ...InstallState) {
 		f.writeFile(t, installFixtureMainGo, installFixtureBroken)
 		f.git(t, "add", "--", installFixtureMainGo)
 		f.commit(t, "install fixture: main package that does not compile")
+	}
+	if has[InstallDeployAssetMissing] {
+		f.git(t, "rm", "--quiet", "--", filepath.Join(installFixtureDeployDir, InstallMissingDeployAsset))
+		f.commit(t, "install fixture: delete a deploy asset")
 	}
 	main := f.MainCommit(t)
 	wantDetached := false
@@ -372,9 +465,10 @@ func (f *InstallFixture) InstallPath() string {
 	return filepath.Join(f.BinDir, InstallBinaryName)
 }
 
-// DefaultBinDir, DefaultAutostartDir and DefaultStateDir are where the
-// Makefile's defaults resolve under the fixture's HOME (the install runner
-// sets no XDG_* or RECALL_STATE_DIR variable).
+// DefaultBinDir, DefaultAutostartDir, DefaultConfigPath and
+// DefaultStateDir are where the Makefile's defaults resolve under the
+// fixture's HOME (RunInstallDefaultDirs sets no XDG_* or RECALL_STATE_DIR
+// variable).
 func (f *InstallFixture) DefaultBinDir() string {
 	return filepath.Join(f.Home, ".local", "bin")
 }
@@ -389,6 +483,67 @@ func (f *InstallFixture) DefaultStateDir() string {
 	return filepath.Join(f.Home, ".local", "share", "recall")
 }
 
+// DefaultConfigPath: see DefaultBinDir.
+func (f *InstallFixture) DefaultConfigPath() string {
+	return config.SupervisorConfigPathIn(filepath.Join(f.Home, ".config"))
+}
+
+// InstalledLoopPath and InstalledStartPath are where install puts the
+// respawn loop and the start command in binDir.
+func InstalledLoopPath(binDir string) string {
+	return filepath.Join(binDir, deploy.RespawnLoopFile)
+}
+
+// InstalledStartPath: see InstalledLoopPath.
+func InstalledStartPath(binDir string) string {
+	return filepath.Join(binDir, deploy.StartCommandFile)
+}
+
+// InstalledAutostartEntryPath is where install puts recall's autostart
+// entry in autostartDir.
+func InstalledAutostartEntryPath(autostartDir string) string {
+	return filepath.Join(autostartDir, deploy.AutostartEntryFile)
+}
+
+// ConfigPath is supervisor.yaml under ConfigHome, where RunInstall
+// creates it.
+func (f *InstallFixture) ConfigPath() string {
+	return config.SupervisorConfigPathIn(f.ConfigHome)
+}
+
+// DeployAsset returns the bytes of deploy/<name> in the checkout's work
+// tree: what install copies.
+func (f *InstallFixture) DeployAsset(t testing.TB, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.Root, installFixtureDeployDir, name))
+	if err != nil {
+		t.Fatalf("install fixture: %v", err)
+	}
+	return b
+}
+
+// ExpectedAutostartEntry returns the autostart entry install must write
+// for binDir: the checkout's template with every
+// deploy.AutostartBinDirPlaceholder replaced by binDir.
+func (f *InstallFixture) ExpectedAutostartEntry(t testing.TB, binDir string) []byte {
+	t.Helper()
+	return bytes.ReplaceAll(f.DeployAsset(t, deploy.AutostartEntryFile), []byte(deploy.AutostartBinDirPlaceholder), []byte(binDir))
+}
+
+// CommitDeployAsset replaces deploy/<name> with content and commits it on
+// the current branch (HEAD must be on main for install to accept it).
+func (f *InstallFixture) CommitDeployAsset(t testing.TB, name string, content []byte) {
+	t.Helper()
+	rel := filepath.Join(installFixtureDeployDir, name)
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(filepath.Join(f.Root, rel)); err == nil {
+		perm = info.Mode().Perm()
+	}
+	f.writeFileMode(t, rel, string(content), perm)
+	f.git(t, "add", "--", rel)
+	f.commit(t, "install fixture: change "+rel)
+}
+
 // SnapshotCheckout snapshots the fixture checkout. It skips .git/index
 // only: `go build`'s VCS stamping runs a plain `git status`, which may
 // rewrite the index to refresh cached stat data. That is git bookkeeping,
@@ -400,32 +555,40 @@ func (f *InstallFixture) SnapshotCheckout(t testing.TB) DirSnapshot {
 
 // InstallUntouched snapshots every fixture directory `make install` must
 // leave as it was in the override mode (RunInstall): the checkout (see
-// SnapshotCheckout), TMPDIR, HOME, and the autostart and state
-// directories. The install directory is not included.
+// SnapshotCheckout), TMPDIR, HOME, the state directory, and the autostart
+// directory and config home less the paths install owns there (recall's
+// autostart entry; the config home's recall/ directory holding
+// supervisor.yaml), so every other file in them must stay byte-identical.
+// The install directory is not included.
 type InstallUntouched struct {
-	Checkout, TmpDir, Home, Autostart, State DirSnapshot
+	Checkout, TmpDir, Home, Autostart, ConfigHome, State DirSnapshot
 }
 
 // SnapshotUntouched takes an InstallUntouched snapshot.
 func (f *InstallFixture) SnapshotUntouched(t testing.TB) InstallUntouched {
 	t.Helper()
 	return InstallUntouched{
-		Checkout:  f.SnapshotCheckout(t),
-		TmpDir:    SnapshotDir(t, f.TmpDir),
-		Home:      SnapshotDir(t, f.Home),
-		Autostart: SnapshotDir(t, f.AutostartDir),
-		State:     SnapshotDir(t, f.StateDir),
+		Checkout:   f.SnapshotCheckout(t),
+		TmpDir:     SnapshotDir(t, f.TmpDir),
+		Home:       SnapshotDir(t, f.Home),
+		Autostart:  SnapshotDir(t, f.AutostartDir, deploy.AutostartEntryFile),
+		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName),
+		State:      SnapshotDir(t, f.StateDir),
 	}
 }
 
 // SnapshotRefusalUntouched is SnapshotUntouched for runs the gate refuses:
-// the checkout is snapshotted in full, .git/index included. A refusal runs
-// no `go build`, and the gate's only `git status` runs with
-// --no-optional-locks, so not even git's index refresh may write there.
+// every directory is snapshotted in full, the checkout's .git/index and
+// the install-owned paths in the autostart directory and config home
+// included. A refusal runs no `go build`, and the gate's only `git
+// status` runs with --no-optional-locks, so not even git's index refresh
+// may write there.
 func (f *InstallFixture) SnapshotRefusalUntouched(t testing.TB) InstallUntouched {
 	t.Helper()
 	u := f.SnapshotUntouched(t)
 	u.Checkout = SnapshotDir(t, f.Root)
+	u.Autostart = SnapshotDir(t, f.AutostartDir)
+	u.ConfigHome = SnapshotDir(t, f.ConfigHome)
 	return u
 }
 
@@ -441,6 +604,7 @@ func (u InstallUntouched) Diff(after InstallUntouched) []string {
 		{"TMPDIR", u.TmpDir, after.TmpDir},
 		{"HOME", u.Home, after.Home},
 		{"autostart dir", u.Autostart, after.Autostart},
+		{"config home", u.ConfigHome, after.ConfigHome},
 		{"state dir", u.State, after.State},
 	} {
 		for _, line := range d.before.Diff(d.after) {
@@ -483,14 +647,16 @@ type InstallResult struct {
 }
 
 // RunInstall runs `make install` in the checkout with BinDir, AutostartDir
-// and StateDir passed as the directory overrides.
+// and StateDir passed as the directory overrides and XDG_CONFIG_HOME set
+// to ConfigHome.
 func (f *InstallFixture) RunInstall(t testing.TB) InstallResult {
 	t.Helper()
 	return f.runInstall(t, true)
 }
 
-// RunInstallDefaultDirs runs `make install` with no directory overrides,
-// so the Makefile's defaults resolve under the fixture's HOME.
+// RunInstallDefaultDirs runs `make install` with no directory overrides
+// and no XDG_CONFIG_HOME, so the Makefile's defaults (supervisor.yaml's
+// location included) resolve under the fixture's HOME.
 func (f *InstallFixture) RunInstallDefaultDirs(t testing.TB) InstallResult {
 	t.Helper()
 	return f.runInstall(t, false)
@@ -515,6 +681,9 @@ func (f *InstallFixture) runInstall(t testing.TB, overrideDirs bool) InstallResu
 	cmd := exec.CommandContext(ctx, makeBin, args...)
 	cmd.Dir = f.Root
 	cmd.Env = f.installEnv(t)
+	if overrideDirs {
+		cmd.Env = append(cmd.Env, config.ConfigHomeEnvVar+"="+f.ConfigHome)
+	}
 	// Own process group, so a timeout kills make and every child it spawned.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -540,8 +709,9 @@ func (f *InstallFixture) runInstall(t testing.TB, overrideDirs bool) InstallResu
 // installEnv builds the install run's environment from scratch: PATH, the
 // test-owned HOME and TMPDIR, pinned Go caches, Go isolation settings and
 // the hermetic git settings. Nothing else is inherited: no XDG_* or
-// RECALL_STATE_DIR (so defaults resolve under HOME), no MAKEFLAGS or other
-// make variables, no GOFLAGS, no GIT_*.
+// RECALL_STATE_DIR (so defaults resolve under HOME; RunInstall adds only
+// its test-owned XDG_CONFIG_HOME), no MAKEFLAGS or other make variables,
+// no GOFLAGS, no GIT_*.
 func (f *InstallFixture) installEnv(t testing.TB) []string {
 	t.Helper()
 	path := os.Getenv("PATH")
@@ -766,11 +936,21 @@ func (s DirSnapshot) Diff(after DirSnapshot) []string {
 
 func (f *InstallFixture) writeFile(t testing.TB, rel, content string) {
 	t.Helper()
+	f.writeFileMode(t, rel, content, 0o644)
+}
+
+// writeFileMode writes rel in the checkout with mode perm (applied even
+// when the file exists, so git records the mode).
+func (f *InstallFixture) writeFileMode(t testing.TB, rel, content string, perm os.FileMode) {
+	t.Helper()
 	p := filepath.Join(f.Root, rel)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatalf("install fixture: %v", err)
 	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(content), perm); err != nil {
+		t.Fatalf("install fixture: %v", err)
+	}
+	if err := os.Chmod(p, perm); err != nil {
 		t.Fatalf("install fixture: %v", err)
 	}
 }
@@ -808,13 +988,19 @@ func (f *InstallFixture) commitNewFile(t testing.TB) {
 // root. The read happens in-process, so the Go test cache re-runs install
 // tests whenever the Makefile changes.
 func installRepoMakefile() (string, error) {
+	return installRepoFile("Makefile")
+}
+
+// installRepoFile reads rel (slash-separated) from the module root, in
+// process for the same test-cache reason as installRepoMakefile.
+func installRepoFile(rel string) (string, error) {
 	root, err := moduleRootFromRuntime()
 	if err != nil {
 		return "", err
 	}
-	b, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
-		return "", fmt.Errorf("read repo Makefile: %w", err)
+		return "", fmt.Errorf("read repo %s: %w", rel, err)
 	}
 	return string(b), nil
 }

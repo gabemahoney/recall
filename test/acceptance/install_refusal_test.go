@@ -1,25 +1,34 @@
 package acceptance
 
-// Tests: `make install` refusals (SR-16.1, Epic 2 Acceptance Criterion 1).
+// Tests: `make install` refusals (SR-16.1, Epic 2 Acceptance Criterion 1;
+// Epic 3 Acceptance Criterion 2 for the supervisor assets).
 //
 // The install gate refuses when HEAD is not main's commit (another branch
 // or detached at a different commit, or no local main at all), when
-// tracked files have staged or unstaged changes, and when the install
-// directory is relative or inside the checkout, and it changes nothing on
-// disk. Each
-// checkout-state case runs against a throwaway checkout from
-// testkit.NewInstallFixture twice: once with a known prior binary at the
-// install path and once with no install directory at all. Every run must
-// leave the install directory, the checkout (.git/index included: the
-// gate's `git status` takes no optional locks), TMPDIR, HOME and the
-// autostart and state directories snapshot-equal to before
+// tracked files have staged or unstaged changes, when the install
+// directory is relative or inside the checkout, when the autostart
+// directory or supervisor config location is relative or inside the
+// checkout, when the install directory cannot be quoted in the autostart
+// entry's Exec line, and when a deploy asset is missing from the
+// checkout, and it changes nothing on disk. Each checkout-state case runs
+// against a throwaway checkout from testkit.NewInstallFixture three
+// times: with a known prior binary at the install path, with no install
+// directory at all, and after a successful install (so the loop script,
+// start command, autostart entry and supervisor.yaml exist and must stay
+// untouched). Every run must leave the install directory, the checkout
+// (.git/index included: the gate's `git status` takes no optional locks),
+// TMPDIR, HOME, the state directory and the autostart directory and
+// config home in full snapshot-equal to before
 // (testkit.SnapshotRefusalUntouched). An empty TMPDIR and no "building"
 // line on stdout show the refusal happened before any compile.
 //
-// Success paths, atomic replacement and build-failure cleanup are covered
-// in install_test.go, not here.
+// Success paths, atomic replacement, build-failure cleanup and the
+// supervisor assets a successful install writes are covered in
+// install_test.go, not here.
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,17 +60,30 @@ func TestInstallRefusals(t *testing.T) {
 		{"HEAD detached at a different commit", []testkit.InstallState{testkit.InstallDetachedDifferentCommit}, offMain},
 		{"no main branch", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain},
 	}
+	const (
+		priorBinary = "prior binary"
+		noInstall   = "no install dir"
+		priorAssets = "prior supervisor assets"
+	)
 	for _, tc := range cases {
-		for _, prior := range []bool{true, false} {
-			variant := "no install dir"
-			if prior {
-				variant = "prior binary"
-			}
+		for _, variant := range []string{priorBinary, noInstall, priorAssets} {
 			t.Run(tc.name+"/"+variant, func(t *testing.T) {
 				t.Parallel()
-				fx := testkit.NewInstallFixture(t, tc.states...)
-				if prior {
+				var fx *testkit.InstallFixture
+				switch variant {
+				case priorBinary:
+					fx = testkit.NewInstallFixture(t, tc.states...)
 					fx.PlaceOldBinary(t, fx.BinDir)
+				case noInstall:
+					fx = testkit.NewInstallFixture(t, tc.states...)
+				case priorAssets:
+					// Install from the clean checkout first, then move it
+					// into the refused state.
+					fx = testkit.NewInstallFixture(t)
+					if res := fx.RunInstall(t); res.ExitCode != 0 {
+						t.Fatalf("prior make install exit %d\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+					}
+					fx.Apply(t, tc.states...)
 				}
 				binBefore := testkit.SnapshotDir(t, fx.BinDir)
 				before := fx.SnapshotRefusalUntouched(t)
@@ -131,6 +153,136 @@ func TestInstallRefusesBadInstallDir(t *testing.T) {
 				t.Errorf("refusal changed the install dir:\n  %s", strings.Join(diffs, "\n  "))
 			}
 			if diffs := before.Diff(fx.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
+				t.Errorf("refusal changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+			}
+		})
+	}
+}
+
+// TestInstallRefusesBadSupervisorAssetLocations: on an otherwise clean
+// checkout at main, an autostart directory or supervisor config location
+// (XDG_CONFIG_HOME) that is relative or resolves inside the checkout, an
+// install directory holding a character the autostart entry's quoted
+// Exec line cannot carry (a newline, ", `, $, \ or %), and a checkout
+// missing a deploy asset each refuse before anything is created.
+//
+// The install directories are taken literally, never as make or shell
+// syntax: the ", `, $ and newline cases carry a payload that would create
+// a sentinel file if make expanded it ($(shell ...)) or the shell ran it
+// (`...`, $(...), a closed quote, a new command line), and the sentinel
+// must never appear. The autostart-dir payload cases pair the payload
+// with a missing deploy asset, so the gate reads the path, resolves it
+// and checks it against the checkout before refusing.
+func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
+	const unquotable = "install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, \", `, $, \\ or %): "
+	missingAsset := "deploy asset missing from the checkout: deploy/" + testkit.InstallMissingDeployAsset
+	// badBinDir returns an install directory named name beside fx's.
+	badBinDir := func(fx *testkit.InstallFixture, name string) string {
+		return filepath.Dir(fx.BinDir) + "/" + name
+	}
+	cases := []struct {
+		name   string
+		states []testkit.InstallState
+		// adjust points one of fx's locations somewhere bad; sentinel is
+		// an absolute path that must not exist after the run.
+		adjust func(t *testing.T, fx *testkit.InstallFixture, sentinel string)
+		// wantReason is the refusal's stable text; with wantBinDirEcho the
+		// whole refusal line, wantReason then the literal install
+		// directory, must appear.
+		wantReason     string
+		wantBinDirEcho bool
+	}{
+		{name: "relative autostart dir", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.AutostartDir = "autostart"
+		}, wantReason: "autostart directory is not an absolute path"},
+		{name: "autostart dir below the checkout root", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.AutostartDir = filepath.Join(fx.Root, "autostart")
+		}, wantReason: "autostart directory is inside the checkout"},
+		{name: "relative XDG_CONFIG_HOME", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.ConfigHome = "config-home"
+		}, wantReason: "supervisor config path is not an absolute path"},
+		{name: "XDG_CONFIG_HOME below the checkout root", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.ConfigHome = filepath.Join(fx.Root, "config-home")
+		}, wantReason: "supervisor config is inside the checkout"},
+		{name: "install dir holding a percent sign", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.BinDir = badBinDir(fx, "bin%dir")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a backslash", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.BinDir = badBinDir(fx, `bin\dir`)
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a double quote", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.BinDir = badBinDir(fx, `bin"dir`)
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir closing its quote to run a command", adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+			fx.BinDir = badBinDir(fx, `bin"; touch `+sentinel+`; echo "`)
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a backtick command", adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+			fx.BinDir = badBinDir(fx, "bin`touch "+sentinel+"`")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a dollar sign", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.BinDir = badBinDir(fx, "bin$dir")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a make shell call", adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+			fx.BinDir = badBinDir(fx, "bin$(shell touch "+sentinel+")")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a shell command substitution", adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+			fx.BinDir = badBinDir(fx, "bin$$(touch "+sentinel+")")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a newline", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.BinDir = badBinDir(fx, "bin\ndir")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "install dir holding a newline then a command", adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+			fx.BinDir = badBinDir(fx, "bin\ntouch "+sentinel+"\n")
+		}, wantReason: unquotable, wantBinDirEcho: true},
+		{name: "autostart dir holding a backtick command", states: []testkit.InstallState{testkit.InstallDeployAssetMissing},
+			adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+				fx.AutostartDir = filepath.Dir(fx.AutostartDir) + "/autostart`touch " + sentinel + "`"
+			}, wantReason: missingAsset},
+		{name: "autostart dir holding a make shell call", states: []testkit.InstallState{testkit.InstallDeployAssetMissing},
+			adjust: func(t *testing.T, fx *testkit.InstallFixture, sentinel string) {
+				fx.AutostartDir = filepath.Dir(fx.AutostartDir) + "/autostart$(shell touch " + sentinel + ")$(touch " + sentinel + ")"
+			}, wantReason: missingAsset},
+		{name: "deploy asset missing", states: []testkit.InstallState{testkit.InstallDeployAssetMissing},
+			adjust:     func(t *testing.T, fx *testkit.InstallFixture, _ string) {},
+			wantReason: missingAsset},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t, tc.states...)
+			sentinel := filepath.Join(t.TempDir(), "PWNED")
+			// Snapshot the fixture's own directories (in full), whatever
+			// tc points the run at; relative locations resolve against
+			// the checkout, which the snapshot covers. The parent of the
+			// install, autostart and state directories and the config
+			// home is snapshotted too, so no bad location beside them
+			// (or any directory a payload names) may be created.
+			owned := *fx
+			binBefore := testkit.SnapshotDir(t, owned.BinDir)
+			dirsBefore := testkit.SnapshotDir(t, filepath.Dir(owned.BinDir))
+			before := owned.SnapshotRefusalUntouched(t)
+
+			tc.adjust(t, fx, sentinel)
+			res := fx.RunInstall(t)
+			assertInstallRefused(t, res, tc.wantReason)
+			if line := "install: refused: " + tc.wantReason + fx.BinDir + "\n"; tc.wantBinDirEcho && !strings.Contains(res.Stderr, line) {
+				t.Errorf("stderr lacks the refusal naming the literal install directory, %q:\n%s", line, res.Stderr)
+			}
+			if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("sentinel %s exists (err %v): make or the shell ran the payload", sentinel, err)
+			}
+			if diffs := binBefore.Diff(testkit.SnapshotDir(t, owned.BinDir)); len(diffs) > 0 {
+				t.Errorf("refusal changed the install dir:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			if fx.BinDir != owned.BinDir {
+				if snap := testkit.SnapshotDir(t, fx.BinDir); snap.Exists {
+					t.Errorf("refusal created the install dir %s", fx.BinDir)
+				}
+			}
+			if diffs := dirsBefore.Diff(testkit.SnapshotDir(t, filepath.Dir(owned.BinDir))); len(diffs) > 0 {
+				t.Errorf("refusal changed the fixture's directories:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			if diffs := before.Diff(owned.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
 				t.Errorf("refusal changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
 			}
 		})

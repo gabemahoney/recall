@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+# recall-supervise-loop: recall's flock-guarded outer respawn loop (SR-16.2).
+#
+# It keeps `recall supervise run` running. The supervisor in turn keeps
+# `recall serve` running; this loop exists so the supervisor itself comes
+# back after it dies. Start it with the documented start command
+# (recall-supervise-start, installed beside it), never by hand in a
+# terminal session: the start command clears the explicit-stop marker and
+# detaches the loop into a new session with a minimal environment.
+#
+# Usage:
+#
+#   recall-supervise-loop [RECALL_BINARY]
+#
+# RECALL_BINARY is the recall executable to run as `RECALL_BINARY
+# supervise run`. Default: `recall` in the directory holding this script
+# (where `make install` puts both). A relative path is resolved against
+# the working directory at start; the loop then changes to /.
+#
+# Environment (all paths come from here; there is no recall-specific
+# variable and no config key for any of them):
+#
+#   HOME, XDG_STATE_HOME  The control directory is
+#                         ${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor,
+#                         the same directory `recall supervise run` and
+#                         `recall supervise stop` resolve. It must be an
+#                         absolute path.
+#   The supervisor gets the loop's environment exactly as the loop
+#   received it (the start command gives the loop its minimal set): the
+#   loop launches it through `env -u PWD -u OLDPWD -u SHLVL -u _`, so
+#   none of the variables bash adds for the commands it runs reaches it.
+#
+# Files, all in the control directory:
+#
+#   loop.lock  Single-instance lock: the loop holds an exclusive flock(2)
+#              on it for its whole life. It is opened on descriptor 9,
+#              which every command the loop runs (the supervisor above
+#              all) gets closed, so neither the supervisor nor its
+#              children ever hold the lock: an orphaned child never keeps
+#              a new loop from starting. The file is never removed.
+#   loop.log   The loop's own log, plus the supervisor's stdout and
+#              stderr (the supervisor writes its real log to
+#              supervisor.log in its log_dir). It is the `loop` writer of
+#              the supervisor log budget: at most 4 files (loop.log and
+#              loop.log.1 newest to loop.log.3 oldest) of at most
+#              4000000 bytes each. The loop rotates before one of its own
+#              lines would pass the cap, and while a supervisor runs it
+#              checks the live file every poll interval (1 s): once the
+#              supervisor's output has pushed it past the cap, its newest
+#              4000000 bytes become loop.log.1 and the live file is
+#              truncated (copy-truncate; the supervisor's O_APPEND writes
+#              continue at the new end).
+#   stop       Explicit-stop marker, written by `recall supervise stop`
+#              (which then stops the supervisor and every child). The loop
+#              never launches a supervisor while it exists and exits when
+#              it sees it. Only the start command removes it.
+#
+# Behaviour:
+#
+#   - A second loop on the same lock exits at once (code 3, after at most
+#     half a second waiting for the lock), starting nothing.
+#   - Whenever the supervisor exits, for any reason and with any status,
+#     the loop relaunches it after a backoff delay, unless the stop marker
+#     is present. The delay starts at 2 s and doubles after each run
+#     shorter than 5 min, capped at 2 min; a run of 5 min or more resets
+#     it to 2 s. So a killed supervisor is back within 2 min, and a
+#     supervisor that keeps refusing its config is retried at 2 s, 4 s,
+#     8 s ... 2 min, 2 min, never in a tight spin.
+#   - Explicit stop: `recall supervise stop` sets the marker and SIGTERMs
+#     the supervisor; the loop sees the supervisor exit, finds the marker
+#     and exits 0. While it waits out a backoff delay it checks the marker
+#     every poll interval (1 s), so it also ends promptly when stop runs
+#     between two supervisor launches. Nothing is relaunched until the
+#     start command runs again.
+#   - SIGTERM, SIGINT or SIGHUP to the loop itself ends the loop only
+#     (exit 128+signal); a running supervisor and its children keep
+#     running, and the next start adopts them.
+#   - At start the loop logs its effective initial delay, cap and
+#     long-run reset; with no test override these are 2s, 2m0s and 5m0s.
+#
+# Exit codes:
+#
+#   0        Explicit stop: the stop marker was present at start or after
+#            a supervisor exit, or appeared during a backoff wait.
+#   1        Cannot start: bad usage, bash older than 5.1, no absolute
+#            control directory (HOME / XDG_STATE_HOME), the control
+#            directory or lock file cannot be created, a required tool
+#            (env, flock, mv, rm, sleep, stat, tail) is not on PATH, the
+#            recall binary is not an executable file, or an invalid test
+#            override. Nothing was launched.
+#   3        Another respawn loop holds loop.lock. Nothing was launched.
+#   128+n    Ended by signal n (see above).
+#
+# Test-only timing overrides. Hermetic tests set these to run the loop in
+# seconds; the start command and the autostart entry never set them (the
+# start command passes an explicit minimal environment), and they are not
+# operator settings. Each is a positive integer; an invalid value is
+# refused (exit 1). When any is set the start line says so.
+#
+#   RECALL_TEST_LOOP_INITIAL_DELAY_MS  first backoff delay (default 2000)
+#   RECALL_TEST_LOOP_MAX_DELAY_MS      backoff cap (default 120000;
+#                                      must be >= the initial delay)
+#   RECALL_TEST_LOOP_RESET_AFTER_MS    run length that resets the delay
+#                                      (default 300000)
+#   RECALL_TEST_LOOP_POLL_MS           marker / liveness / log-cap poll
+#                                      interval (default 1000)
+#   RECALL_TEST_LOOP_LOG_CAP_BYTES     per-file log cap (default 4000000)
+#
+# Requires bash 5.1 or newer (wait -n -p), flock(1) and setsid(1) from
+# util-linux (setsid is used by the start command), and coreutils.
+
+set -u
+
+readonly EXIT_STOPPED=0
+readonly EXIT_SETUP=1
+readonly EXIT_LOCKED=3
+
+readonly LOCK_FD=9
+readonly LOCK_WAIT_SECS=0.5
+readonly LOG_FILES=4
+readonly DEFAULT_INITIAL_DELAY_MS=2000
+readonly DEFAULT_MAX_DELAY_MS=120000
+readonly DEFAULT_RESET_AFTER_MS=300000
+readonly DEFAULT_POLL_MS=1000
+readonly DEFAULT_LOG_CAP_BYTES=4000000
+
+prog=recall-supervise-loop
+log_path=""
+sleeper_pid=""
+supervisor_pid=""
+
+# --- logging --------------------------------------------------------------
+
+# file_size PATH: print PATH's size in bytes, 0 when it cannot be read.
+file_size() {
+	stat -c %s -- "$1" 2> /dev/null 9>&- || echo 0
+}
+
+# rotate_log: copy-truncate the live log. Generations shift up by one (the
+# oldest is dropped), the newest cap bytes of the live file become
+# generation 1, and the live file is truncated in place so a supervisor
+# writing to it with O_APPEND keeps writing at the new end.
+rotate_log() {
+	local gen
+	rm -f -- "$log_path.$((LOG_FILES - 1))" 9>&-
+	for ((gen = LOG_FILES - 2; gen >= 1; gen--)); do
+		if [ -e "$log_path.$gen" ]; then
+			mv -f -- "$log_path.$gen" "$log_path.$((gen + 1))" 9>&-
+		fi
+	done
+	tail -c "$log_cap" -- "$log_path" > "$log_path.1" 2> /dev/null 9>&-
+	: > "$log_path"
+}
+
+# log MESSAGE...: append one timestamped line to the loop log, rotating
+# first when the line would take the live file past the cap. A log write
+# failure is ignored: it never stops the loop.
+log() {
+	local ts line size bytes
+	printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+	line="$ts recall respawn loop: $*"
+	if [ -n "$log_path" ]; then
+		# ${#line} counts characters; under LC_ALL=C it counts bytes.
+		bytes=$(
+			LC_ALL=C
+			echo "${#line}"
+		)
+		size=$(file_size "$log_path")
+		if ((size > 0 && size + bytes + 1 > log_cap)); then
+			rotate_log 2> /dev/null
+		fi
+		{ printf '%s\n' "$line" >> "$log_path"; } 2> /dev/null
+	fi
+}
+
+# fail CODE MESSAGE: log MESSAGE (when the log is known), print it on
+# stderr, exit CODE.
+fail() {
+	local code=$1
+	shift
+	log "$*"
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit "$code"
+}
+
+# enforce_log_cap: copy-truncate the live log once it has passed the cap
+# (the supervisor's output can push it there between two polls).
+enforce_log_cap() {
+	local size
+	size=$(file_size "$log_path")
+	if ((size > log_cap)); then
+		rotate_log 2> /dev/null
+	fi
+}
+
+# --- time -----------------------------------------------------------------
+
+# now_us: set REPLY to the current time in microseconds since the epoch.
+now_us() {
+	local t=${EPOCHREALTIME/,/.}
+	REPLY=$((${t%.*} * 1000000 + 10#${t#*.}))
+}
+
+# fmt_ms MS: set REPLY to MS milliseconds written as a Go duration string
+# (250ms, 2s, 1.5s, 2m0s, 5m0s).
+fmt_ms() {
+	local ms=$1 secs frac out
+	if ((ms < 1000)); then
+		REPLY="${ms}ms"
+		return
+	fi
+	secs=$((ms / 1000))
+	frac=$((ms % 1000))
+	if ((frac > 0)); then
+		printf -v frac '.%03d' "$frac"
+		while [ "${frac: -1}" = 0 ]; do frac=${frac%0}; done
+	else
+		frac=""
+	fi
+	if ((secs >= 3600)); then
+		out="$((secs / 3600))h$((secs % 3600 / 60))m$((secs % 60))${frac}s"
+	elif ((secs >= 60)); then
+		out="$((secs / 60))m$((secs % 60))${frac}s"
+	else
+		out="${secs}${frac}s"
+	fi
+	REPLY=$out
+}
+
+# ms_to_sleep MS: set REPLY to MS as a sleep(1) argument in seconds.
+ms_to_sleep() {
+	printf -v REPLY '%d.%03d' $(($1 / 1000)) $(($1 % 1000))
+}
+
+# --- signals --------------------------------------------------------------
+
+# on_signal NAME NUMBER: the loop was signalled; end the loop only.
+on_signal() {
+	if [ -n "$sleeper_pid" ]; then
+		kill "$sleeper_pid" 2> /dev/null
+	fi
+	if [ -n "$supervisor_pid" ]; then
+		log "received SIG$1; loop exiting; the running supervisor (pid $supervisor_pid) keeps running"
+	else
+		log "received SIG$1; loop exiting"
+	fi
+	exit $((128 + $2))
+}
+
+# --- setup ----------------------------------------------------------------
+
+if (($# > 1)); then
+	fail "$EXIT_SETUP" "usage: $prog [RECALL_BINARY]; nothing started"
+fi
+
+if (($# == 1)); then
+	recall_bin=$1
+else
+	script_dir=${BASH_SOURCE[0]%/*}
+	if [ "$script_dir" = "${BASH_SOURCE[0]}" ]; then
+		script_dir=.
+	fi
+	recall_bin=$script_dir/recall
+fi
+case $recall_bin in
+	/*) ;;
+	*) recall_bin=$PWD/$recall_bin ;;
+esac
+
+# override NAME DEFAULT: set REPLY to the test override NAME, or DEFAULT
+# when it is unset or empty. A value that is not a positive integer of at
+# most 12 digits is refused.
+overrides_in_effect=""
+override() {
+	local name=$1 value=${!1:-}
+	if [ -z "$value" ]; then
+		REPLY=$2
+		return
+	fi
+	if [[ ! $value =~ ^[0-9]{1,12}$ ]] || ((10#$value == 0)); then
+		fail "$EXIT_SETUP" "test override $name=$value is not a positive integer; nothing started"
+	fi
+	REPLY=$((10#$value))
+	overrides_in_effect+=" $name"
+}
+override RECALL_TEST_LOOP_INITIAL_DELAY_MS "$DEFAULT_INITIAL_DELAY_MS"
+initial_delay_ms=$REPLY
+override RECALL_TEST_LOOP_MAX_DELAY_MS "$DEFAULT_MAX_DELAY_MS"
+max_delay_ms=$REPLY
+override RECALL_TEST_LOOP_RESET_AFTER_MS "$DEFAULT_RESET_AFTER_MS"
+reset_after_ms=$REPLY
+override RECALL_TEST_LOOP_POLL_MS "$DEFAULT_POLL_MS"
+poll_ms=$REPLY
+override RECALL_TEST_LOOP_LOG_CAP_BYTES "$DEFAULT_LOG_CAP_BYTES"
+log_cap=$REPLY
+if ((max_delay_ms < initial_delay_ms)); then
+	fail "$EXIT_SETUP" "test override RECALL_TEST_LOOP_MAX_DELAY_MS=$max_delay_ms is below the initial delay $initial_delay_ms; nothing started"
+fi
+
+state_home=${XDG_STATE_HOME:-}
+if [ -z "$state_home" ]; then
+	if [ -z "${HOME:-}" ]; then
+		fail "$EXIT_SETUP" "cannot resolve the control directory: HOME and XDG_STATE_HOME are both unset; nothing started"
+	fi
+	state_home=$HOME/.local/state
+fi
+case $state_home in
+	/*) ;;
+	*) fail "$EXIT_SETUP" "cannot resolve the control directory: $state_home is not an absolute path (check HOME and XDG_STATE_HOME); nothing started" ;;
+esac
+control_dir=$state_home/recall/supervisor
+lock_path=$control_dir/loop.lock
+marker_path=$control_dir/stop
+
+if ! (umask 077 && mkdir -p -- "$control_dir") 2> /dev/null; then
+	fail "$EXIT_SETUP" "cannot create the control directory $control_dir; nothing started"
+fi
+log_path=$control_dir/loop.log
+
+# Everything up to here, logging included, runs on older bash (4.2 and
+# up), so this refusal reaches loop.log: the start command sends the
+# loop's stderr to /dev/null.
+if ((BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1))); then
+	fail "$EXIT_SETUP" "bash 5.1 or newer is required (this is $BASH_VERSION); nothing started"
+fi
+
+for tool in env flock mv rm sleep stat tail; do
+	if ! command -v "$tool" > /dev/null 2>&1; then
+		fail "$EXIT_SETUP" "$tool not found on PATH ($PATH); nothing started"
+	fi
+done
+
+saved_umask=$(umask)
+umask 077
+if ! { exec 9>> "$lock_path"; } 2> /dev/null; then
+	umask "$saved_umask"
+	fail "$EXIT_SETUP" "cannot open the lock file $lock_path; nothing started"
+fi
+umask "$saved_umask"
+
+# A short wait rather than -n: the start command probes the lock (taking
+# and releasing it at once) while it waits for this loop to take it, and
+# a probe that briefly holds it must not make this loop give up. A loop
+# that really holds the lock holds it far longer than this.
+flock -w "$LOCK_WAIT_SECS" -E 75 "$LOCK_FD"
+lock_status=$?
+if ((lock_status == 75)); then
+	exec 9>&-
+	fail "$EXIT_LOCKED" "another recall respawn loop holds $lock_path; exiting, nothing started"
+elif ((lock_status != 0)); then
+	exec 9>&-
+	fail "$EXIT_SETUP" "cannot lock $lock_path (flock exit $lock_status); nothing started"
+fi
+
+if [ ! -f "$recall_bin" ] || [ ! -x "$recall_bin" ]; then
+	fail "$EXIT_SETUP" "recall binary $recall_bin is not an executable file; nothing started"
+fi
+
+trap 'on_signal TERM 15' TERM
+trap 'on_signal INT 2' INT
+trap 'on_signal HUP 1' HUP
+
+cd / || fail "$EXIT_SETUP" "cannot change to /; nothing started"
+
+# stop_marker_set: true when the explicit-stop marker exists.
+stop_marker_set() {
+	[ -e "$marker_path" ]
+}
+
+fmt_ms "$initial_delay_ms"
+initial_text=$REPLY
+fmt_ms "$max_delay_ms"
+max_text=$REPLY
+fmt_ms "$reset_after_ms"
+reset_text=$REPLY
+start_line="started (pid $$): runs $recall_bin supervise run; initial delay $initial_text, cap $max_text, long-run reset $reset_text; lock $lock_path"
+if [ -n "$overrides_in_effect" ]; then
+	start_line+="; test overrides in effect:$overrides_in_effect"
+fi
+log "$start_line"
+
+if stop_marker_set; then
+	log "stop marker $marker_path present (explicit stop); nothing started; the start command clears it"
+	exit "$EXIT_STOPPED"
+fi
+
+# --- supervision ----------------------------------------------------------
+
+# wait_supervisor: wait for the supervisor to exit, checking the log cap
+# every poll interval; set supervisor_status to its exit status (128+n
+# when killed by signal n). wait -n -p reports which of the supervisor
+# and the poll sleeper finished, so the supervisor's PID is never probed
+# after it may have been reused.
+wait_supervisor() {
+	local done_pid status
+	ms_to_sleep "$poll_ms"
+	local slice=$REPLY
+	while :; do
+		sleep "$slice" 9>&- &
+		sleeper_pid=$!
+		done_pid=""
+		wait -n -p done_pid "$supervisor_pid" "$sleeper_pid"
+		status=$?
+		if [ "$done_pid" = "$supervisor_pid" ]; then
+			kill "$sleeper_pid" 2> /dev/null
+			wait "$sleeper_pid" 2> /dev/null
+			sleeper_pid=""
+			supervisor_status=$status
+			return
+		fi
+		if [ "$done_pid" != "$sleeper_pid" ]; then
+			# Neither was reported (no such job): collect the
+			# supervisor's status directly.
+			kill "$sleeper_pid" 2> /dev/null
+			wait "$sleeper_pid" 2> /dev/null
+			sleeper_pid=""
+			wait "$supervisor_pid"
+			supervisor_status=$?
+			return
+		fi
+		sleeper_pid=""
+		enforce_log_cap
+	done
+}
+
+# backoff_wait MS: wait MS milliseconds in poll-interval slices; return 1
+# as soon as the stop marker appears, 0 when the full delay has passed.
+# The elapsed time is the sum of the slices slept, not a clock reading, so
+# a wall-clock step cannot stretch or cut the wait (each slice takes at
+# least its nominal length, so the wait is never shorter than MS).
+backoff_wait() {
+	local left=$1 slice_ms
+	while :; do
+		if stop_marker_set; then
+			return 1
+		fi
+		if ((left <= 0)); then
+			return 0
+		fi
+		slice_ms=$poll_ms
+		if ((left < slice_ms)); then
+			slice_ms=$left
+		fi
+		ms_to_sleep "$slice_ms"
+		sleep "$REPLY" 9>&- &
+		sleeper_pid=$!
+		wait "$sleeper_pid"
+		sleeper_pid=""
+		left=$((left - slice_ms))
+	done
+}
+
+next_delay_ms=$initial_delay_ms
+while :; do
+	if stop_marker_set; then
+		log "stop marker $marker_path present (explicit stop); loop exiting"
+		exit "$EXIT_STOPPED"
+	fi
+
+	# The supervisor appends its stdout and stderr to the loop log; when
+	# the log cannot be opened it gets /dev/null rather than not running.
+	output=$log_path
+	if ! { : >> "$log_path"; } 2> /dev/null; then
+		output=/dev/null
+	fi
+	now_us
+	launched_us=$REPLY
+	env -u PWD -u OLDPWD -u SHLVL -u _ "$recall_bin" supervise run < /dev/null >> "$output" 2>&1 9>&- &
+	supervisor_pid=$!
+	log "launched recall supervise run (pid $supervisor_pid)"
+
+	wait_supervisor
+	now_us
+	ran_ms=$(((REPLY - launched_us) / 1000))
+	fmt_ms "$ran_ms"
+	ran_text=$REPLY
+	if ((supervisor_status > 128)); then
+		signal_name=$(kill -l "$((supervisor_status - 128))" 2> /dev/null) || signal_name=""
+		outcome="was killed by signal $((supervisor_status - 128))${signal_name:+ (SIG$signal_name)}"
+	else
+		outcome="exited with status $supervisor_status"
+	fi
+	exited_pid=$supervisor_pid
+	supervisor_pid=""
+
+	if stop_marker_set; then
+		log "supervisor (pid $exited_pid) $outcome after $ran_text; stop marker $marker_path present (explicit stop); loop exiting"
+		exit "$EXIT_STOPPED"
+	fi
+
+	if ((ran_ms >= reset_after_ms)); then
+		next_delay_ms=$initial_delay_ms
+	fi
+	delay_ms=$next_delay_ms
+	next_delay_ms=$((next_delay_ms * 2))
+	if ((next_delay_ms > max_delay_ms)); then
+		next_delay_ms=$max_delay_ms
+	fi
+	fmt_ms "$delay_ms"
+	delay_text=$REPLY
+	now_us
+	printf -v next_at '%(%Y-%m-%dT%H:%M:%S%z)T' $(((REPLY / 1000 + delay_ms) / 1000))
+	log "supervisor (pid $exited_pid) $outcome after $ran_text; backoff $delay_text, next launch at $next_at"
+
+	if ! backoff_wait "$delay_ms"; then
+		log "stop marker $marker_path present (explicit stop); loop exiting during backoff"
+		exit "$EXIT_STOPPED"
+	fi
+done
