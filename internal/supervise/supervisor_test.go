@@ -2,29 +2,33 @@ package supervise_test
 
 // Scope: the supervisor as processes (Epic 3 AC 1, SR-16.2, SR-18.4).
 // Every test runs `recall supervise run | stop | restart` from the testkit
-// hook binary against the fake child, in test-owned XDG, config, state and
-// control directories, on a PickFreePort port; testkit's harness reaps
-// every process in cleanup. Covered here:
+// hook binary against the fake child (as serve and as both healthy
+// sidecars), in test-owned XDG, config, state and control directories, on
+// PickFreePort ports; testkit's harness reaps every process in cleanup.
+// Covered here:
 //
 //   - serve relaunch after a SIGKILL (production first delay, within 10 s),
 //     the restart and last exit in the state, the child's output in its
-//     log file in log_dir, and the child log cap enforced by the running
-//     supervisor;
-//   - single instance;
+//     log file in log_dir, and the log cap of every child (serve and both
+//     sidecars) enforced by the running supervisor within the budget;
+//   - single instance (no second serve or sidecar);
 //   - adoption after the supervisor is SIGKILLed; an adopted serve that
 //     later exits relaunched under the normal policy, and stopped by
 //     `supervise stop`; relaunch when serve died while no supervisor ran;
 //   - never signalling a stranger (a reused recorded PID, a foreign holder
 //     of serve's port), and never reading serve ready from a foreign
 //     process's answer on its port;
-//   - explicit stop (children stopped, SIGTERM-to-SIGKILL escalation, no
-//     respawn, orphaned children with a valid and an invalid config);
+//   - explicit stop (every child stopped, SIGTERM-to-SIGKILL escalation,
+//     no respawn, orphaned children with a valid and an invalid config,
+//     stopped and reported serve first, then chunker, then embedder);
 //   - `restart serve` (counted, resets the consecutive failures) and its
 //     no-supervisor refusal, including a stale control record naming a
 //     dead or reused PID;
 //   - run's config refusal for every refused variant.
 //
-// Not here: backoff growth and state persistence with the fake clock
+// Not here: the sidecars' start order, readiness bound, loss, adoption,
+// restart and port conflicts (sidecar_*_test.go); backoff growth and
+// state persistence with the fake clock
 // (backoff_test.go, state_test.go), log rotation units and the in-process
 // supervisor's injected log limits (logs_test.go), port ownership units
 // (portowner_test.go),
@@ -109,7 +113,7 @@ func supRequireUntouched(t *testing.T, f *testkit.ForeignFake) {
 	}
 }
 
-// supRequireStopped fails unless serve is recorded stopped with no
+// supRequireStopped fails unless every child is recorded stopped with no
 // process.
 func supRequireStopped(t *testing.T, h *testkit.SupervisorHarness) supervise.State {
 	t.Helper()
@@ -117,9 +121,11 @@ func supRequireStopped(t *testing.T, h *testkit.SupervisorHarness) supervise.Sta
 	if err != nil {
 		t.Fatalf("read state after stop: %v", err)
 	}
-	cs := st.Children[supervise.ChildServe]
-	if cs.State != supervise.ChildStopped || cs.PID != 0 || cs.Backoff != nil {
-		t.Errorf("serve after stop: state %q pid %d backoff %v; want stopped, no pid, no backoff", cs.State, cs.PID, cs.Backoff)
+	for _, child := range supervise.SupervisedChildren() {
+		cs := st.Children[child]
+		if cs.State != supervise.ChildStopped || cs.PID != 0 || cs.Backoff != nil {
+			t.Errorf("%s after stop: state %q pid %d backoff %v; want stopped, no pid, no backoff", child, cs.State, cs.PID, cs.Backoff)
+		}
 	}
 	if st.Heartbeat.StoppedAt == nil {
 		t.Errorf("heartbeat after stop has no stopped_at; readers would take the supervisor for running")
@@ -180,33 +186,72 @@ func TestSupervisorRelaunchesKilledServe(t *testing.T) {
 	}
 }
 
-func TestSupervisorEnforcesServeLogCap(t *testing.T) {
+func TestSupervisorEnforcesChildLogCaps(t *testing.T) {
 	t.Parallel()
-	// One launch writes more than the production per-file cap; the running
-	// supervisor rotates the live file within a few log checks.
-	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessFakeBehavior(testkit.SupervisorFakeBehavior{
-		OutputBytes: supervise.LogFileCap + supervise.LogFileCap/4,
-	}))
-	supStartRunning(t, h)
+	// One launch of each child writes more than the production per-file
+	// cap; the running supervisor rotates every live file within a few log
+	// checks, and all the children's files together stay inside the
+	// budget.
+	output := testkit.SupervisorFakeBehavior{OutputBytes: supervise.LogFileCap + supervise.LogFileCap/4}
+	var opts []testkit.SupervisorHarnessOption
+	for _, child := range supervise.SupervisedChildren() {
+		opts = append(opts, testkit.WithSupervisorHarnessChildBehavior(child, output))
+	}
+	h := testkit.NewSupervisorHarness(t, opts...)
+	h.StartSupervisor()
+	h.WaitAllRunning(supStartupBound)
 
-	live := filepath.Join(h.LogDir, supervise.LogFileName(supervise.LogWriterServe))
-	rotated := supervise.RotatedLogPath(live, 1)
 	deadline := time.Now().Add(5 * supervise.LogCheckInterval)
 	for {
-		liveInfo, liveErr := os.Stat(live)
-		_, rotErr := os.Stat(rotated)
-		if liveErr == nil && rotErr == nil && liveInfo.Size() <= supervise.LogFileCap {
-			return
+		var pending []string
+		for _, child := range supervise.SupervisedChildren() {
+			live := filepath.Join(h.LogDir, supervise.LogFileName(child))
+			liveInfo, liveErr := os.Stat(live)
+			_, rotErr := os.Stat(supervise.RotatedLogPath(live, 1))
+			if liveErr != nil || rotErr != nil || liveInfo.Size() > supervise.LogFileCap {
+				size := int64(-1)
+				if liveErr == nil {
+					size = liveInfo.Size()
+				}
+				pending = append(pending, fmt.Sprintf("%s (live %d bytes, cap %d, rotated file error %v)", child, size, supervise.LogFileCap, rotErr))
+			}
+		}
+		if len(pending) == 0 {
+			break
 		}
 		if !time.Now().Before(deadline) {
-			size := int64(-1)
-			if liveErr == nil {
-				size = liveInfo.Size()
-			}
-			t.Fatalf("serve log not capped within %s: live size %d (cap %d), rotated file error %v",
-				5*supervise.LogCheckInterval, size, supervise.LogFileCap, rotErr)
+			t.Fatalf("child logs not capped within %s: %v", 5*supervise.LogCheckInterval, pending)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Every capped writer keeps at most LogFilesPerWriter files within its
+	// share, and the children's files together stay inside the budget.
+	var total int64
+	for _, child := range supervise.SupervisedChildren() {
+		live := filepath.Join(h.LogDir, supervise.LogFileName(child))
+		var writer int64
+		for gen := 0; gen <= supervise.LogFilesPerWriter; gen++ {
+			path := live
+			if gen > 0 {
+				path = supervise.RotatedLogPath(live, gen)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if gen >= supervise.LogFilesPerWriter {
+				t.Errorf("%s keeps generation %d; at most %d files per writer", child, gen, supervise.LogFilesPerWriter)
+			}
+			writer += info.Size()
+		}
+		if writer > supervise.LogWriterBudget {
+			t.Errorf("%s logs hold %d bytes, past one writer's budget %d", child, writer, supervise.LogWriterBudget)
+		}
+		total += writer
+	}
+	if total > supervise.LogBudgetTotal {
+		t.Errorf("the children's logs hold %d bytes, past the total budget %d", total, supervise.LogBudgetTotal)
 	}
 }
 
@@ -223,13 +268,6 @@ func TestSupervisorSingleInstance(t *testing.T) {
 		t.Errorf("second supervisor stderr = %q; want it to say %q", second.Stderr(), supervise.ErrSupervisorRunning.Error())
 	}
 
-	if recs := h.FakeRecords(); len(recs) != 1 {
-		t.Errorf("%d serve launches recorded; want exactly 1 (the second supervisor must start nothing)", len(recs))
-	}
-	live := h.LiveFakes()
-	if len(live) != 1 || live[0].PID != serve.PID {
-		t.Errorf("live serve fakes = %d; want exactly the first supervisor's pid %d", len(live), serve.PID)
-	}
 	st, err := h.ReadState()
 	if err != nil {
 		t.Fatalf("read state: %v", err)
@@ -237,6 +275,15 @@ func TestSupervisorSingleInstance(t *testing.T) {
 	if st.Heartbeat.SupervisorPID != sup.PID || st.Children[supervise.ChildServe].PID != serve.PID {
 		t.Errorf("state names supervisor %d serve %d; want %d and %d unchanged",
 			st.Heartbeat.SupervisorPID, st.Children[supervise.ChildServe].PID, sup.PID, serve.PID)
+	}
+	for _, child := range supervise.SupervisedChildren() {
+		if recs := h.FakeRecordsOf(child); len(recs) != 1 {
+			t.Errorf("%d %s launches recorded; want exactly 1 (the second supervisor must start nothing)", len(recs), child)
+		}
+		live := h.LiveFakesOf(child)
+		if want := st.Children[child].PID; len(live) != 1 || live[0].PID != want {
+			t.Errorf("live %s fakes = %d; want exactly the first supervisor's pid %d", child, len(live), want)
+		}
 	}
 	if sup.Exited() {
 		t.Errorf("first supervisor exited (code %d)", sup.ExitCode())
@@ -552,7 +599,8 @@ func TestSupervisorStopStopsEverythingAndNothingRespawns(t *testing.T) {
 	t.Parallel()
 	h := testkit.NewSupervisorHarness(t)
 	bystander := h.StartForeignFake(0)
-	sup, serve := supStartRunning(t, h)
+	sup := h.StartSupervisor()
+	running := h.WaitAllRunning(supStartupBound)
 
 	res := h.RunCLI(supCLIBound, "supervise", "stop")
 	if res.ExitCode != 0 {
@@ -564,9 +612,14 @@ func TestSupervisorStopStopsEverythingAndNothingRespawns(t *testing.T) {
 	if code := sup.Wait(t, supExitBound); code != 0 {
 		t.Errorf("supervisor exited %d after stop; want 0", code)
 	}
-	testkit.WaitProcessGone(t, serve.PID, serve.StartIdentity, supExitBound)
-	if sigs := h.FakeSignals(serve.PID); !supContains(sigs, syscall.SIGTERM.String()) {
-		t.Errorf("serve received %v; want SIGTERM first", sigs)
+	launches := map[string]int{}
+	for _, child := range supervise.SupervisedChildren() {
+		cs := running.Children[child]
+		testkit.WaitProcessGone(t, cs.PID, cs.StartIdentity, supExitBound)
+		if sigs := h.FakeSignalsOf(child, cs.PID); !supContains(sigs, syscall.SIGTERM.String()) {
+			t.Errorf("%s received %v; want SIGTERM first", child, sigs)
+		}
+		launches[child] = len(h.FakeRecordsOf(child))
 	}
 	supRequireStopped(t, h)
 	if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
@@ -574,18 +627,19 @@ func TestSupervisorStopStopsEverythingAndNothingRespawns(t *testing.T) {
 	}
 	supRequireUntouched(t, bystander)
 
-	// Nothing respawns: not serve, and not a new supervisor run.
-	launches := len(h.FakeRecords())
+	// Nothing respawns: no child, and not a new supervisor run.
 	time.Sleep(supWatchWindow)
 	rerun := h.RunCLI(supExitBound, "supervise", "run")
 	if rerun.ExitCode == 0 {
 		t.Errorf("supervise run after stop exited 0; want a refusal while the stop marker is set")
 	}
-	if got := len(h.FakeRecords()); got != launches {
-		t.Errorf("%d serve launches after stop; want none", got-launches)
-	}
-	if live := h.LiveFakes(); len(live) != 0 {
-		t.Errorf("%d serve fakes alive after stop", len(live))
+	for _, child := range supervise.SupervisedChildren() {
+		if got := len(h.FakeRecordsOf(child)); got != launches[child] {
+			t.Errorf("%d %s launches after stop; want none", got-launches[child], child)
+		}
+		if live := h.LiveFakesOf(child); len(live) != 0 {
+			t.Errorf("%d %s fakes alive after stop", len(live), child)
+		}
 	}
 	supRequireStopped(t, h)
 	supRequireUntouched(t, bystander)
@@ -632,7 +686,9 @@ func TestSupervisorStopStopsOrphanedChildren(t *testing.T) {
 			t.Parallel()
 			h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessFakeBehavior(testkit.SupervisorFakeBehavior{IgnoreSIGTERM: tc.ignoreSIGTERM}))
 			bystander := h.StartForeignFake(0)
-			sup, serve := supStartRunning(t, h)
+			sup := h.StartSupervisor()
+			running := h.WaitAllRunning(supStartupBound)
+			serve := running.Children[supervise.ChildServe]
 			sup.Kill(t)
 			if tc.brokenConfig {
 				h.BreakConfig(testkit.SupervisorVariantUnknownKey)
@@ -642,10 +698,22 @@ func TestSupervisorStopStopsOrphanedChildren(t *testing.T) {
 			if res.ExitCode != 0 {
 				t.Fatalf("supervise stop exited %d\nstdout: %s\nstderr: %s", res.ExitCode, res.Stdout, res.Stderr)
 			}
-			if !strings.Contains(res.Stdout, strconv.Itoa(serve.PID)) {
-				t.Errorf("stop stdout %q does not name the orphaned serve pid %d", res.Stdout, serve.PID)
+			// Every orphan is stopped and reported, serve first and then
+			// the sidecars in reverse start order, one line each.
+			var want []string
+			for _, child := range supStopOrder {
+				want = append(want, fmt.Sprintf("%s (pid %d)", child, running.Children[child].PID))
 			}
-			testkit.WaitProcessGone(t, serve.PID, serve.StartIdentity, supExitBound)
+			if got := supStoppedChildLines(res.Stdout); strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("stop reported the orphans as\n%s\nwant, in this order,\n%s\nstdout: %s", strings.Join(got, "\n"), strings.Join(want, "\n"), res.Stdout)
+			}
+			for _, child := range supStopOrder {
+				cs := running.Children[child]
+				testkit.WaitProcessGone(t, cs.PID, cs.StartIdentity, supExitBound)
+				if sigs := h.FakeSignalsOf(child, cs.PID); !supContains(sigs, syscall.SIGTERM.String()) {
+					t.Errorf("orphaned %s received %v; want SIGTERM", child, sigs)
+				}
+			}
 			if sigs := h.FakeSignals(serve.PID); !supContains(sigs, syscall.SIGTERM.String()) {
 				t.Errorf("orphaned serve received %v; want SIGTERM first", sigs)
 			}
@@ -656,6 +724,26 @@ func TestSupervisorStopStopsOrphanedChildren(t *testing.T) {
 			supRequireUntouched(t, bystander)
 		})
 	}
+}
+
+// supStopOrder is the order `supervise stop` stops orphaned children in:
+// the reverse of the start order (embedder, chunker, serve).
+var supStopOrder = []string{supervise.ChildServe, supervise.ChildChunker, supervise.ChildEmbedder}
+
+// supStoppedChildLines returns the "<child> (pid N)" prefix of each line
+// of `supervise stop` output that reports a stopped or killed child, in
+// output order.
+func supStoppedChildLines(stdout string) []string {
+	var out []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(line, "supervisor ") {
+			continue
+		}
+		if i := strings.Index(line, ")"); i > 0 && (strings.HasSuffix(line, ") stopped") || strings.HasSuffix(line, ") killed after the stop grace")) {
+			out = append(out, line[:i+1])
+		}
+	}
+	return out
 }
 
 func TestSupervisorRestartServe(t *testing.T) {

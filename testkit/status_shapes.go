@@ -12,6 +12,11 @@ package testkit
 // literals — SR-10.1's "no literals outside testkit" convention
 // extends to this cross-surface wire contract by policy.
 
+import (
+	"fmt"
+	"strings"
+)
+
 // Top-level Status field names. Match the json tags on
 // internal/availability.Status.
 const (
@@ -107,6 +112,15 @@ const (
 	SupervisorChildFieldLastExit         = "last_exit"
 	SupervisorChildFieldBackoff          = "backoff"
 
+	// SupervisorChildFieldStartedDegraded and
+	// SupervisorChildFieldMissingSidecars are serve's degraded-start
+	// keys: present only when serve's current process was launched
+	// before every sidecar was ready (readiness_bound expired, or a
+	// relaunch while a sidecar was down). missing_sidecars lists the
+	// sidecars that were not ready, in start order (embedder, chunker).
+	SupervisorChildFieldStartedDegraded = "started_degraded"
+	SupervisorChildFieldMissingSidecars = "missing_sidecars"
+
 	SupervisorExitFieldAt          = "at"
 	SupervisorExitFieldCode        = "code"
 	SupervisorExitFieldSignal      = "signal"
@@ -175,6 +189,17 @@ var SupervisorChildKeysBase = []string{
 	SupervisorChildFieldRestartsLastHour,
 }
 
+// SupervisorChildKeysDegraded is the per-child key set for serve
+// started degraded with nothing else to show: the base keys plus both
+// degraded-start keys. A reason, last exit or backoff adds its own key.
+var SupervisorChildKeysDegraded = []string{
+	SupervisorChildFieldName,
+	SupervisorChildFieldState,
+	SupervisorChildFieldRestartsLastHour,
+	SupervisorChildFieldStartedDegraded,
+	SupervisorChildFieldMissingSidecars,
+}
+
 // SupervisorExitKeysCode is the last_exit key set for an exit with a
 // recorded exit code.
 var SupervisorExitKeysCode = []string{
@@ -221,7 +246,27 @@ const (
 	// SupervisorTableDetailSeparator.
 	SupervisorTableBackoffFormat   = "backoff %s, next attempt at %s"
 	SupervisorTableDetailSeparator = "; "
+
+	// SupervisorTableDegraded is the DETAIL part for serve started
+	// degraded. When sidecars are named (they always are when the
+	// supervisor records a degraded start) SupervisorTableDegradedFormat
+	// follows it with them joined by SupervisorTableMissingSeparator.
+	// The part sits between the reason and the backoff part.
+	SupervisorTableDegraded         = "started degraded"
+	SupervisorTableDegradedFormat   = SupervisorTableDegraded + ", not ready: %s"
+	SupervisorTableMissingSeparator = ", "
 )
+
+// SupervisorTableDegradedDetail returns the DETAIL part for serve
+// started degraded with the given sidecars not ready, in the order
+// given: "started degraded, not ready: embedder, chunker", or
+// SupervisorTableDegraded alone when none are named.
+func SupervisorTableDegradedDetail(missing ...string) string {
+	if len(missing) == 0 {
+		return SupervisorTableDegraded
+	}
+	return fmt.Sprintf(SupervisorTableDegradedFormat, strings.Join(missing, SupervisorTableMissingSeparator))
+}
 
 // SupervisorTableColumns is the child table header, in column order.
 var SupervisorTableColumns = []string{"CHILD", "STATE", "RESTARTS_LAST_HOUR", "LAST_EXIT", "DETAIL"}

@@ -23,8 +23,8 @@ go version -m ~/.local/bin/recall
 A clean install shows `vcs.revision` equal to `git rev-parse main` and
 `vcs.modified=false`.
 
-Start the two model sidecars. `recall` never launches or manages them — they
-must be running on loopback before `recall serve` starts:
+Start the two model sidecars. A foreground `recall serve` never launches or
+manages them — they must be running on loopback before `recall serve` starts:
 
 ```
 # Embedding model on :8080
@@ -65,8 +65,10 @@ that runs it at login, and the supervisor's config file,
 directory and port and the embedding and chunking sidecars' launch
 parameters. The installed file leaves the required `embedder` and `chunker`
 paths and `embedder.model_id` empty and is refused until you fill them in.
-Then start the supervisor, which launches `recall serve` and relaunches it
-when it exits:
+Then start the supervisor, which launches the two sidecars and
+`recall serve` from that file and relaunches each one when it exits. Do not
+start the sidecars yourself when using the supervisor; stop any you started
+above first, or the supervisor reports their ports as `port_conflict`:
 
 ```
 ~/.local/bin/recall-supervise-start

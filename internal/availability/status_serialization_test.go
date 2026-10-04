@@ -15,7 +15,8 @@ package availability_test
 //     pointer on the outer struct; all three fields on the inner
 //     sub-object emitted unconditionally).
 //   - Supervisor block (SR-16.4) presence only when set, its key sets
-//     per verdict and per child, and its wire values.
+//     per verdict and per child (sidecar children and serve's
+//     degraded-start keys included), and its wire values.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -485,6 +486,40 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 			wantKeys:    testkit.SupervisorKeysWithChildren,
 		},
 		{
+			// Every child the supervisor runs: serve started degraded
+			// (readiness_bound expired before both sidecars were
+			// ready), the embedder held back by a port conflict, the
+			// chunker in backoff.
+			name: "sidecars_and_degraded_serve",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{
+						Name:             supervise.ChildChunker,
+						State:            testkit.SupervisorChildBackoff,
+						RestartsLastHour: 2,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-2 * time.Second), Signal: "killed", Description: "signal: killed"},
+						Backoff:          &availability.SupervisorChildBackoff{Delay: "4s", NextAttempt: beat.Add(2 * time.Second)},
+					},
+					{
+						Name:    supervise.ChildEmbedder,
+						State:   testkit.SupervisorChildPortConflict,
+						Reason:  supervise.PortConflictReason(41001),
+						Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: beat.Add(time.Second)},
+					},
+					{
+						Name:            supervise.ChildServe,
+						State:           testkit.SupervisorChildRunning,
+						StartedDegraded: true,
+						MissingSidecars: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+					},
+				},
+			},
+			wantVerdict: testkit.SupervisorHeartbeatRunning,
+			wantKeys:    testkit.SupervisorKeysWithChildren,
+		},
+		{
 			name: "clean_stop",
 			block: availability.SupervisorStatus{
 				Heartbeat:       availability.SupervisorNotRunning,
@@ -543,6 +578,9 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 					t.Fatalf("%s: want JSON object, got %T", cl, children[i])
 				}
 				keys := append([]string(nil), testkit.SupervisorChildKeysBase...)
+				if want.StartedDegraded {
+					keys = append([]string(nil), testkit.SupervisorChildKeysDegraded...)
+				}
 				if want.Reason != "" {
 					keys = append(keys, testkit.SupervisorChildFieldReason)
 				}
@@ -558,6 +596,25 @@ func TestStatusJSON_SupervisorBlockShape(t *testing.T) {
 				}
 				if got := mustString(t, cl, c, testkit.SupervisorChildFieldState); got != want.State {
 					t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldState, got, want.State)
+				}
+				if want.Reason != "" {
+					if got := mustString(t, cl, c, testkit.SupervisorChildFieldReason); got != want.Reason {
+						t.Fatalf("%s.%s = %q, want %q", cl, testkit.SupervisorChildFieldReason, got, want.Reason)
+					}
+				}
+				if want.StartedDegraded {
+					if got, ok := c[testkit.SupervisorChildFieldStartedDegraded].(bool); !ok || !got {
+						t.Fatalf("%s.%s = %v, want true", cl, testkit.SupervisorChildFieldStartedDegraded, c[testkit.SupervisorChildFieldStartedDegraded])
+					}
+					missing := mustList(t, cl, c, testkit.SupervisorChildFieldMissingSidecars)
+					if len(missing) != len(want.MissingSidecars) {
+						t.Fatalf("%s.%s = %v, want %q", cl, testkit.SupervisorChildFieldMissingSidecars, missing, want.MissingSidecars)
+					}
+					for j, name := range want.MissingSidecars {
+						if missing[j] != name {
+							t.Fatalf("%s.%s = %v, want %q (start order)", cl, testkit.SupervisorChildFieldMissingSidecars, missing, want.MissingSidecars)
+						}
+					}
 				}
 				if got, ok := c[testkit.SupervisorChildFieldRestartsLastHour].(float64); !ok || int(got) != want.RestartsLastHour {
 					t.Fatalf("%s.%s = %v, want %d", cl, testkit.SupervisorChildFieldRestartsLastHour, c[testkit.SupervisorChildFieldRestartsLastHour], want.RestartsLastHour)
@@ -616,4 +673,49 @@ func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 			t.Fatalf("supervise child state %q has no testkit constant", s)
 		}
 	}
+}
+
+// TestStatusJSON_SupervisorChildJSONTagsMatchTestkit guards the testkit
+// key spellings against the struct tags: every json key a
+// SupervisorChild emits is a testkit constant, and every testkit child
+// key is emitted. A child with every field set emits all of them; serve's
+// degraded-start keys are absent when unset.
+func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
+	code := 1
+	full := availability.SupervisorChild{
+		Name:             supervise.ChildServe,
+		State:            testkit.SupervisorChildRunning,
+		Reason:           supervise.ReasonAwaitingSidecars,
+		RestartsLastHour: 1,
+		LastExit:         &availability.SupervisorChildExit{At: supervisorBlockTime, Code: &code, Description: "exit status 1"},
+		Backoff:          &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: supervisorBlockTime},
+		StartedDegraded:  true,
+		MissingSidecars:  []string{supervise.ChildEmbedder},
+	}
+	want := []string{
+		testkit.SupervisorChildFieldName,
+		testkit.SupervisorChildFieldState,
+		testkit.SupervisorChildFieldReason,
+		testkit.SupervisorChildFieldRestartsLastHour,
+		testkit.SupervisorChildFieldLastExit,
+		testkit.SupervisorChildFieldBackoff,
+		testkit.SupervisorChildFieldStartedDegraded,
+		testkit.SupervisorChildFieldMissingSidecars,
+	}
+	decodeChild := func(c availability.SupervisorChild) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatalf("marshal child: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal child: %v", err)
+		}
+		return m
+	}
+	assertKeySet(t, "SupervisorChild(all fields)", decodeChild(full), want)
+
+	plain := availability.SupervisorChild{Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning}
+	assertKeySet(t, "SupervisorChild(sidecar)", decodeChild(plain), testkit.SupervisorChildKeysBase)
 }

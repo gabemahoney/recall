@@ -306,47 +306,86 @@ func TestStatusMCP_ToolIdentityConstants(t *testing.T) {
 // TestStatusMCP_SupervisorBlockCarriedVerbatim pins that a status with
 // a supervisor block (SR-16.4) comes back verbatim in both
 // StructuredContent and the TextContent JSON, every child field
-// included. The cases in mcpStatusCases carry no block and pin the
-// unchanged no-block rendering. (This internal package cannot import
-// testkit, which imports it, so child states come from internal/supervise
-// and the block's key spellings are pinned in internal/availability's
+// included: a stopped supervisor with serve in backoff, and every child
+// the supervisor runs with serve started degraded (both sidecars named)
+// and the embedder held by a port conflict. The cases in mcpStatusCases
+// carry no block and pin the unchanged no-block rendering. (This
+// internal package cannot import testkit, which imports it, so child
+// names, states and reasons come from internal/supervise and the
+// block's key spellings are pinned in internal/availability's
 // serialization tests instead.)
 func TestStatusMCP_SupervisorBlockCarriedVerbatim(t *testing.T) {
 	beat := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	code := 1
-	in := availability.Status{
-		Query:  availability.PathStatus{State: availability.StateOperational},
-		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
-		Supervisor: &availability.SupervisorStatus{
-			Heartbeat:       availability.SupervisorNotRunning,
-			LastHeartbeatAt: &beat,
-			StoppedAt:       &beat,
-			Children: []availability.SupervisorChild{
-				{Name: "embedder", Reason: "device override not listed", State: string(supervise.ChildNotStarted)},
-				{
-					Name:             "serve",
-					State:            string(supervise.ChildBackoff),
-					RestartsLastHour: 3,
-					LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
-					Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+	cases := []struct {
+		name  string
+		block availability.SupervisorStatus
+	}{
+		{
+			name: "stopped_serve_backoff",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorNotRunning,
+				LastHeartbeatAt: &beat,
+				StoppedAt:       &beat,
+				Children: []availability.SupervisorChild{
+					{Name: supervise.ChildEmbedder, Reason: "device override not listed", State: string(supervise.ChildNotStarted)},
+					{
+						Name:             supervise.ChildServe,
+						State:            string(supervise.ChildBackoff),
+						RestartsLastHour: 3,
+						LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
+						Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+					},
+				},
+			},
+		},
+		{
+			name: "sidecars_serve_started_degraded",
+			block: availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children: []availability.SupervisorChild{
+					{Name: supervise.ChildChunker, State: string(supervise.ChildWaiting)},
+					{
+						Name:    supervise.ChildEmbedder,
+						State:   string(supervise.ChildPortConflict),
+						Reason:  supervise.PortConflictReason(41001),
+						Backoff: &availability.SupervisorChildBackoff{Delay: "2s", NextAttempt: beat.Add(2 * time.Second)},
+					},
+					{
+						Name:            supervise.ChildServe,
+						State:           string(supervise.ChildRunning),
+						StartedDegraded: true,
+						MissingSidecars: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+					},
 				},
 			},
 		},
 	}
-	res, err := handleStatus(context.Background(), emptyReq(), countingStatusStub(in, new(int)))
-	if err != nil || res == nil || res.IsError {
-		t.Fatalf("handleStatus: err=%v res=%+v", err, res)
-	}
-	structured, ok := res.StructuredContent.(availability.Status)
-	if !ok || !reflect.DeepEqual(structured, in) {
-		t.Fatalf("StructuredContent did not carry the block verbatim\nwant: %+v\n got: %+v", in, res.StructuredContent)
-	}
-	body := textOfResult(res)
-	var text availability.Status
-	if err := json.Unmarshal([]byte(body), &text); err != nil {
-		t.Fatalf("decode TextContent JSON: %v\n--- body ---\n%s", err, body)
-	}
-	if !reflect.DeepEqual(text, in) {
-		t.Fatalf("TextContent did not carry the block verbatim\nwant: %+v\n got: %+v\nraw: %s", in, text, body)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			block := tc.block
+			in := availability.Status{
+				Query:      availability.PathStatus{State: availability.StateOperational},
+				Ingest:     availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &block,
+			}
+			res, err := handleStatus(context.Background(), emptyReq(), countingStatusStub(in, new(int)))
+			if err != nil || res == nil || res.IsError {
+				t.Fatalf("handleStatus: err=%v res=%+v", err, res)
+			}
+			structured, ok := res.StructuredContent.(availability.Status)
+			if !ok || !reflect.DeepEqual(structured, in) {
+				t.Fatalf("StructuredContent did not carry the block verbatim\nwant: %+v\n got: %+v", in, res.StructuredContent)
+			}
+			body := textOfResult(res)
+			var text availability.Status
+			if err := json.Unmarshal([]byte(body), &text); err != nil {
+				t.Fatalf("decode TextContent JSON: %v\n--- body ---\n%s", err, body)
+			}
+			if !reflect.DeepEqual(text, in) {
+				t.Fatalf("TextContent did not carry the block verbatim\nwant: %+v\n got: %+v\nraw: %s", in, text, body)
+			}
+		})
 	}
 }

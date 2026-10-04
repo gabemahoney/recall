@@ -6,7 +6,7 @@ package main
 // Covers the command tree and argument handling: `supervise` in root help
 // with exactly its three actions; the restart child-name and argument
 // refusals; an unknown action; the --state-dir refusal on every action;
-// `restart serve` with no supervisor; `stop` with no supervisor; and every
+// `restart <child>` with no supervisor for each supervised child; `stop` with no supervisor; and every
 // `run` refusal that returns before a child could be launched (config
 // refusal, lock held, stop marker set). Each refusal asserts its exact
 // operator line, exit code, that nothing was started (no control record,
@@ -162,8 +162,11 @@ func TestSupervise_GroupHelpListsExactlyItsThreeActions(t *testing.T) {
 	}
 }
 
+// TestSuperviseRestart_RefusesUnsupervisedChild: a name that is not one
+// of the supervised children (serve, embedder, chunker; matched exactly)
+// is a cli_validation refusal listing them, before any supervisor lookup.
 func TestSuperviseRestart_RefusesUnsupervisedChild(t *testing.T) {
-	for _, name := range []string{"embedder", "chunker", "no-such-child"} {
+	for _, name := range []string{"no-such-child", "Embedder", "chunker "} {
 		t.Run(name, func(t *testing.T) {
 			env := isolateSupervise(t)
 
@@ -174,7 +177,7 @@ func TestSuperviseRestart_RefusesUnsupervisedChild(t *testing.T) {
 			if stdout != "" {
 				t.Fatalf("stdout: got %q, want empty", stdout)
 			}
-			wantErr := `supervise restart: "` + name + `" is not a supervised child; restartable: serve`
+			wantErr := `supervise restart: "` + name + `" is not a supervised child; restartable: serve, embedder, chunker`
 			if stderr != "recall: "+wantErr+"\n" {
 				t.Fatalf("stderr:\n got %q\nwant %q", stderr, "recall: "+wantErr+"\n")
 			}
@@ -292,22 +295,29 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 	}
 }
 
-func TestSuperviseRestart_ServeWithNoSupervisorRunning(t *testing.T) {
-	env := isolateSupervise(t)
+// TestSuperviseRestart_ChildWithNoSupervisorRunning: every supervised
+// child name is accepted and, with no supervisor, refused for that reason
+// alone.
+func TestSuperviseRestart_ChildWithNoSupervisorRunning(t *testing.T) {
+	for _, name := range []string{supervise.ChildServe, supervise.ChildEmbedder, supervise.ChildChunker} {
+		t.Run(name, func(t *testing.T) {
+			env := isolateSupervise(t)
 
-	code, stdout, stderr := run(t, "supervise", "restart", "serve")
-	if code != 1 {
-		t.Fatalf("exit: got %d, want 1", code)
+			code, stdout, stderr := run(t, "supervise", "restart", name)
+			if code != 1 {
+				t.Fatalf("exit: got %d, want 1", code)
+			}
+			if stdout != "" {
+				t.Fatalf("stdout: got %q, want empty", stdout)
+			}
+			const want = "recall: supervise restart: no recall supervisor is running\n"
+			if stderr != want {
+				t.Fatalf("stderr:\n got %q\nwant %q", stderr, want)
+			}
+			// No restart request left behind, and (unstamped) no invocation row.
+			env.assertNothingStarted(t)
+		})
 	}
-	if stdout != "" {
-		t.Fatalf("stdout: got %q, want empty", stdout)
-	}
-	const want = "recall: supervise restart: no recall supervisor is running\n"
-	if stderr != want {
-		t.Fatalf("stderr:\n got %q\nwant %q", stderr, want)
-	}
-	// No restart request left behind, and (unstamped) no invocation row.
-	env.assertNothingStarted(t)
 }
 
 // TestSuperviseStop_NoSupervisorRunning: stop works with no supervisor and

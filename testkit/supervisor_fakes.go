@@ -8,7 +8,9 @@ package testkit
 // supervisor_harness.go runs them.
 //
 //   - The fake child is the main package testkit/supervisorfake/fakechild
-//     (protocol: package testkit/supervisorfake).
+//     (protocol: package testkit/supervisorfake). It plays serve (through
+//     the hook below) and both sidecars (the harness's config names it as
+//     embedder.binary and chunker.binary).
 //   - The hook binary is recall built with internal/supervise's two
 //     link-time test-build values: the child executable is the fake, and
 //     the stop grace is SupervisorHookStopGrace, so a test exercises the

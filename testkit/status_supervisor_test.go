@@ -1,25 +1,28 @@
 package testkit
 
-// Self-tests for the two supervisor-block status helpers complex enough
-// to have their own bugs: the CheckStatusEquivalence field paths inside
-// the block, and the byte-level block strip used against the 237ea59
-// goldens. The table parser and StripSupervisorTable are exercised
-// against the real renderer in cmd/recall/status_test.go; the state
-// fixture writer and the goldens are exercised by the acceptance tests
-// that use them.
+// Self-tests for the supervisor-block status helpers complex enough to
+// have their own bugs: the CheckStatusEquivalence field paths inside the
+// block, the byte-level block strip used against the 237ea59 goldens,
+// and the state fixture writer's round trip through the production
+// reader (sidecar children and serve's degraded start included). The
+// table parser, StripSupervisorTable and SupervisorTableDegradedDetail
+// are exercised against the real renderer in cmd/recall/status_test.go;
+// the goldens are exercised by the acceptance tests that use them.
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/supervise"
 )
 
 // supervisorStatusFixture returns a status whose block has two
-// children, one with a code exit and a pending backoff, so every
-// nested field the diff walker names is populated.
+// children, one with a code exit, a pending backoff and a degraded
+// start, so every nested field the diff walker names is populated.
 func supervisorStatusFixture() availability.Status {
 	beat := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	code := 1
@@ -37,6 +40,8 @@ func supervisorStatusFixture() availability.Status {
 					RestartsLastHour: 3,
 					LastExit:         &availability.SupervisorChildExit{At: beat.Add(-5 * time.Second), Code: &code, Description: "exit status 1"},
 					Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: beat.Add(3 * time.Second)},
+					StartedDegraded:  true,
+					MissingSidecars:  []string{"embedder"},
 				},
 			},
 		},
@@ -151,6 +156,26 @@ func TestCheckStatusEquivalence_NamesSupervisorFieldPath(t *testing.T) {
 			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[1]." + SupervisorChildFieldBackoff + "." + SupervisorBackoffFieldDelay,
 			wantVals: []string{"8s", "16s"},
 		},
+		{
+			name:     "started degraded",
+			mutate:   func(s *availability.Status) { s.Supervisor.Children[1].StartedDegraded = false },
+			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[1]." + SupervisorChildFieldStartedDegraded,
+			wantVals: []string{"true", "false"},
+		},
+		{
+			name: "missing sidecars",
+			mutate: func(s *availability.Status) {
+				s.Supervisor.Children[1].MissingSidecars = []string{"embedder", "chunker"}
+			},
+			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[1]." + SupervisorChildFieldMissingSidecars,
+			wantVals: []string{`["embedder"]`, `["embedder" "chunker"]`},
+		},
+		{
+			name:     "missing sidecars presence",
+			mutate:   func(s *availability.Status) { s.Supervisor.Children[1].MissingSidecars = nil },
+			wantPath: StatusFieldSupervisor + "." + SupervisorFieldChildren + "[1]." + SupervisorChildFieldMissingSidecars,
+			wantVals: []string{`["embedder"]`, "nil"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -225,5 +250,44 @@ func TestStripSupervisorJSON_RejectsBlocklessInput(t *testing.T) {
 	}
 	if _, err := StripSupervisorJSON(golden); err == nil {
 		t.Fatalf("StripSupervisorJSON accepted JSON with no supervisor block")
+	}
+}
+
+// TestWriteSupervisorState_RoundTripsSidecarsAndDegradedStart writes
+// every child the supervisor records (serve started degraded, both
+// sidecars) and requires supervise.ReadState to return exactly the state
+// the writer reports, so status tests can compare against it. A child
+// without a degraded start carries neither degraded field.
+func TestWriteSupervisorState_RoundTripsSidecarsAndDegradedStart(t *testing.T) {
+	now := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+	f := FreshSupervisorState(
+		DegradedServeFixture(supervise.ChildEmbedder, supervise.ChildChunker),
+		SupervisorChildFixture{
+			Name:    supervise.ChildEmbedder,
+			State:   supervise.ChildPortConflict,
+			Reason:  supervise.PortConflictReason(41001),
+			Backoff: SupervisorBackoff(2*time.Second, now.Add(2*time.Second)),
+		},
+		SupervisorChildFixture{Name: supervise.ChildChunker, State: supervise.ChildNotStarted, Reason: supervise.ReasonLaunchFailed},
+	)
+	f.Now = now
+	dir := t.TempDir()
+	written := WriteSupervisorState(t, dir, f)
+
+	read, err := supervise.ReadState(dir)
+	if err != nil {
+		t.Fatalf("supervise.ReadState: %v", err)
+	}
+	if !reflect.DeepEqual(read, written) {
+		t.Fatalf("read state differs from the state the writer reported\nwritten: %+v\n   read: %+v", written, read)
+	}
+	serve := read.Children[supervise.ChildServe]
+	if !serve.StartedDegraded || !reflect.DeepEqual(serve.MissingSidecars, []string{supervise.ChildEmbedder, supervise.ChildChunker}) {
+		t.Fatalf("serve degraded start = %v %q, want true [embedder chunker]", serve.StartedDegraded, serve.MissingSidecars)
+	}
+	for _, name := range []string{supervise.ChildEmbedder, supervise.ChildChunker} {
+		if c := read.Children[name]; c.StartedDegraded || c.MissingSidecars != nil {
+			t.Fatalf("%s carries degraded-start fields: %v %q", name, c.StartedDegraded, c.MissingSidecars)
+		}
 	}
 }

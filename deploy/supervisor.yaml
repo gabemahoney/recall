@@ -37,7 +37,7 @@ chunker:
   # Optional: extra arguments, one list item each.
   # args: []
 
-# Readiness time bound (positive duration). Accepted and validated now; takes effect when sidecar supervision is added.
+# Readiness time bound (positive duration): how long serve's launch waits for both sidecars to answer their health endpoints before serve starts degraded.
 readiness_bound: 5m
 # How often the supervisor writes its heartbeat to the state directory.
 heartbeat_interval: 10s

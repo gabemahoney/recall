@@ -77,6 +77,26 @@ type SupervisorChildFixture struct {
 	RestartsLastHour int
 	LastExit         *supervise.ExitStatus
 	Backoff          *supervise.BackoffState
+
+	// StartedDegraded and MissingSidecars are serve's degraded start:
+	// its current process was launched before the named sidecars were
+	// ready. The supervisor records them on serve only, and names
+	// sidecars only with StartedDegraded set.
+	StartedDegraded bool
+	MissingSidecars []string
+}
+
+// DegradedServeFixture returns a running serve child that started
+// degraded with the named sidecars not ready (in start order, as the
+// supervisor records them): what status shows once readiness_bound
+// expired before those sidecars answered their health checks.
+func DegradedServeFixture(missing ...string) SupervisorChildFixture {
+	return SupervisorChildFixture{
+		Name:            supervise.ChildServe,
+		State:           supervise.ChildRunning,
+		StartedDegraded: true,
+		MissingSidecars: append([]string(nil), missing...),
+	}
 }
 
 // FreshSupervisorState returns a fixture whose heartbeat reads running
@@ -148,12 +168,20 @@ func BuildSupervisorState(f SupervisorStateFixture) (supervise.State, error) {
 		if _, dup := st.Children[c.Name]; dup {
 			return supervise.State{}, fmt.Errorf("supervisor state fixture: duplicate child %q", c.Name)
 		}
+		// Absent stays nil, so the built state equals what
+		// supervise.ReadState returns for it.
+		var missing []string
+		if len(c.MissingSidecars) > 0 {
+			missing = append(missing, c.MissingSidecars...)
+		}
 		st.Children[c.Name] = supervise.ChildState{
 			State:            c.State,
 			Reason:           c.Reason,
 			RestartsLastHour: c.RestartsLastHour,
 			LastExit:         c.LastExit,
 			Backoff:          c.Backoff,
+			StartedDegraded:  c.StartedDegraded,
+			MissingSidecars:  missing,
 			UpdatedAt:        beat,
 		}
 	}

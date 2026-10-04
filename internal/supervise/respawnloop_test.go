@@ -32,10 +32,12 @@ package supervise_test
 //     absent), reports it started only once the loop holds the lock, the
 //     supervisor gets exactly the loop's environment, and a second start
 //     while a loop runs starts nothing;
-//   - the start command carries serve's settings (TEI and LLM endpoints,
-//     query log, invocation-log cap) from its caller to the loop and on
-//     to serve, and drops set-but-empty variables; its carried list holds
-//     every serve pass-through (drift check against
+//   - the start command carries serve's settings (query log,
+//     invocation-log cap) from its caller to the loop and on to serve,
+//     and drops set-but-empty variables; it does not carry the caller's
+//     TEI and LLM endpoints (serve gets the loopback URLs of the
+//     configured sidecar ports instead); its carried list holds every
+//     serve pass-through (drift check against
 //     supervise.ServeEnvAllowlist);
 //   - the start command refuses arguments, and reports failure (exit 1,
 //     naming lock and log) when the loop it launched never takes the lock
@@ -731,41 +733,57 @@ func TestRespawnLoopRestartStepAsOneCommand(t *testing.T) {
 
 func TestRespawnLoopStartCommandCarriesServeSettings(t *testing.T) {
 	t.Parallel()
-	serveVars := []string{config.TEIEndpointEnvVar, config.LLMEndpointEnvVar, config.QueryLogEnvVar, config.InvocationLogCapEnvVar}
+	serveVars := []string{config.QueryLogEnvVar, config.InvocationLogCapEnvVar}
+	endpointVars := []string{config.TEIEndpointEnvVar, config.LLMEndpointEnvVar}
 
 	t.Run("set", func(t *testing.T) {
 		t.Parallel()
 		h := testkit.NewSupervisorHarness(t)
 		k := testkit.NewRespawnLoopKit(h)
 		suffix := loopRandHex(t)
-		caller := []string{
-			config.TEIEndpointEnvVar + "=http://127.0.0.1:1/tei-" + suffix,
-			config.LLMEndpointEnvVar + "=http://127.0.0.1:1/llm-" + suffix,
+		carried := []string{
 			config.QueryLogEnvVar + "=" + h.Root + "/query-log-" + suffix,
 			config.InvocationLogCapEnvVar + "=4096",
 		}
-		res := k.RunStartCommand(caller...)
+		endpoints := []string{
+			config.TEIEndpointEnvVar + "=http://127.0.0.1:1/tei-" + suffix,
+			config.LLMEndpointEnvVar + "=http://127.0.0.1:1/llm-" + suffix,
+		}
+		res := k.RunStartCommand(append(append([]string{}, carried...), endpoints...)...)
 		if res.ExitCode != 0 || res.Loop == nil {
 			t.Fatalf("start command exited %d, loop %v\nstdout: %s\nstderr: %s", res.ExitCode, res.Loop, res.Stdout, res.Stderr)
 		}
-		want := append(loopMinimalEnv(h), caller...)
+		// The caller's endpoints are not carried: the loop's environment is
+		// the minimal one plus the carried settings, exactly.
+		want := append(loopMinimalEnv(h), carried...)
 		got, err := testkit.ProcessEnviron(res.Loop.PID)
 		if err != nil {
 			t.Fatalf("read loop environ: %v", err)
 		}
 		loopRequireEnv(t, "loop", got, want)
 
-		// Through the supervisor's allowlist, serve gets them too.
+		// Through the supervisor's allowlist, serve gets the carried
+		// settings, and endpoints on the configured sidecar ports.
 		k.WaitSupervisorLaunch(0, loopEventBound)
 		serve := h.WaitServeRunning(supStartupBound)
 		serveEnv := map[string]bool{}
 		for _, e := range h.FakeRecord(serve.PID).Env {
 			serveEnv[e] = true
 		}
-		for _, e := range caller {
+		derived := []string{
+			config.TEIEndpointEnvVar + "=" + supervise.LoopbackURL(h.EmbedderPort),
+			config.LLMEndpointEnvVar + "=" + supervise.LoopbackURL(h.ChunkerPort),
+		}
+		for _, e := range append(append([]string{}, carried...), derived...) {
 			if !serveEnv[e] {
 				name, _, _ := strings.Cut(e, "=")
-				t.Errorf("serve's environment lacks the caller's %s", name)
+				t.Errorf("serve's environment lacks %s (the caller's setting, or the sidecar port's endpoint)", name)
+			}
+		}
+		for _, e := range endpoints {
+			if serveEnv[e] {
+				name, _, _ := strings.Cut(e, "=")
+				t.Errorf("serve's environment carries the caller's %s; the supervisor derives it from the sidecar port", name)
 			}
 		}
 	})
@@ -774,9 +792,9 @@ func TestRespawnLoopStartCommandCarriesServeSettings(t *testing.T) {
 		t.Parallel()
 		h := testkit.NewSupervisorHarness(t)
 		k := testkit.NewRespawnLoopKit(h)
-		// Every serve setting, plus two variables the harness sets
-		// non-empty, set empty in the caller: none is carried.
-		emptied := append([]string{xdgDataHome, "TMPDIR"}, serveVars...)
+		// Every serve setting and endpoint, plus two variables the harness
+		// sets non-empty, set empty in the caller: none is carried.
+		emptied := append(append([]string{xdgDataHome, "TMPDIR"}, serveVars...), endpointVars...)
 		var caller []string
 		for _, name := range emptied {
 			caller = append(caller, name+"=")
@@ -849,7 +867,8 @@ func loopScriptValue(t *testing.T, script []byte, name string) string {
 // RespawnLoopCarriedEnv, and holds every name serve's allowlist passes
 // through from the supervisor's environment (HOME is always carried), so
 // a pass-through added to supervise.ServeEnvAllowlist cannot silently miss
-// a loop started by the start command.
+// a loop started by the start command; and it holds no name the allowlist
+// derives (the sidecar endpoints), which a caller must not override.
 func TestStartCommandCarriesEveryServePassThrough(t *testing.T) {
 	t.Parallel()
 	script := deploy.StartCommandScript()
@@ -862,6 +881,9 @@ func TestStartCommandCarriesEveryServePassThrough(t *testing.T) {
 		t.Errorf("start command carries %v; testkit.RespawnLoopCarriedEnv is %v", carried, testkit.RespawnLoopCarriedEnv)
 	}
 	for _, e := range supervise.ServeEnvAllowlist {
+		if e.From != "" && containsName(carried, e.Name) {
+			t.Errorf("serve's %s is derived from %s, yet the start command carries it from its caller", e.Name, e.From)
+		}
 		if !e.PassThrough || e.Name == "HOME" {
 			continue
 		}
@@ -1077,11 +1099,16 @@ func TestRespawnLoopLogCap(t *testing.T) {
 		)
 		liveMax := loopTestLogCap + int(overshootWindow/writerInterval+1)*maxLine
 		// A test-owned stand-in for recall: as `supervise run` it waits
-		// until the loop has logged its launch, then writes numbered
-		// lines until it is killed.
-		bin := filepath.Join(t.TempDir(), "recall-writer")
+		// until the test has seen the loop log its launch (the go file
+		// appears), then writes numbered lines until it is killed. Its
+		// output would otherwise rotate the launch line out of the live
+		// log before a slow poll reads it.
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "recall-writer")
+		goFile := filepath.Join(dir, "go")
 		pad := strings.Repeat("x", 80)
-		writer := "#!/bin/sh\n# test-owned stand-in for recall supervise run: writes numbered lines until killed\nsleep 0.5\ni=0\nwhile :; do\n\ti=$((i + 1))\n\tprintf 'writer output seq %d " + pad + "\\n' \"$i\"\n\tsleep 0.02\ndone\n"
+		writer := "#!/bin/sh\n# test-owned stand-in for recall supervise run: writes numbered lines until killed\n" +
+			"while [ ! -e '" + goFile + "' ]; do sleep 0.05; done\ni=0\nwhile :; do\n\ti=$((i + 1))\n\tprintf 'writer output seq %d " + pad + "\\n' \"$i\"\n\tsleep 0.02\ndone\n"
 		if err := os.WriteFile(bin, []byte(writer), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1091,6 +1118,9 @@ func TestRespawnLoopLogCap(t *testing.T) {
 		sup := k.WaitSupervisorLaunch(0, loopEventBound)
 		if !k.SupervisorAlive(sup) {
 			t.Fatalf("writer supervisor %d is not running\nloop log:\n%s", sup, k.Log())
+		}
+		if err := os.WriteFile(goFile, nil, 0o644); err != nil {
+			t.Fatal(err)
 		}
 
 		seqRe := regexp.MustCompile(`writer output seq (\d+) ` + pad + `\n`)

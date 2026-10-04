@@ -141,10 +141,11 @@ directories.
 
 ## Supervisor
 
-The recall supervisor keeps `recall serve` running, and a respawn loop keeps
-the supervisor running. It reads its launch parameters from its own config
-file at every start. It is CLI-only; the command reference is
-[`recall supervise`](../reference/surfaces.md#recall-supervise-cli-only).
+The recall supervisor keeps three children running: `recall serve` and its
+two sidecars, the embedder (embedding model) and the chunker (chunking
+model). A respawn loop keeps the supervisor running. The supervisor reads its
+launch parameters from its own config file at every start. It is CLI-only;
+the command reference is [`recall supervise`](../reference/surfaces.md#recall-supervise-cli-only).
 
 Requirements: bash 5.1 or newer as the first `bash` on
 `/usr/local/bin:/usr/bin:/bin`, and `flock` and `setsid` from util-linux.
@@ -279,8 +280,9 @@ It returns at once, printing
 It clears the stop marker left by a `recall supervise stop`, then starts the
 respawn loop detached from your terminal, in a new session, with a minimal
 environment (see [Start command environment](#start-command-environment)).
-The loop runs `recall supervise run`, and the supervisor launches
-`recall serve`; serve is the only supervised child. When a loop is already
+The loop runs `recall supervise run`, and the supervisor launches the
+embedder, the chunker and `recall serve` (see
+[Children and start order](#children-and-start-order)). When a loop is already
 running, the start command prints that it `keeps running and nothing new was
 started`, and exits 0.
 
@@ -290,22 +292,30 @@ Stop the loop, the supervisor and everything it started:
 recall supervise stop
 ```
 
-Stop waits until the supervisor and serve are down, then prints what it
-stopped and `stop marker set; nothing is relaunched until the next start`. The
+Stop waits until the supervisor and every child are down (serve is stopped
+first, then the chunker, then the embedder; the same order applies to
+children left running by a supervisor that died), then prints what it stopped and
+`stop marker set; nothing is relaunched until the next start`. The
 loop sees the stop marker and exits. Nothing is relaunched until you run the
 start command again or the autostart entry runs it at your next login. Stop
 works when no supervisor is running and when `supervisor.yaml` is missing or
 invalid.
 
-Restart serve under a running supervisor:
+Restart one child under a running supervisor:
 
 ```
 recall supervise restart serve
+recall supervise restart embedder
+recall supervise restart chunker
 ```
 
-The supervisor stops serve and launches it again at once, and the command
-prints `serve restarted: pid <old> -> pid <new>`. With no supervisor running
-it exits 1 with `recall: supervise restart: no recall supervisor is running`.
+The supervisor stops the named child and launches it again at once; the
+other children keep running. The command prints
+`<child> restarted: pid <old> -> pid <new>`. With no supervisor running it
+exits 1 with `recall: supervise restart: no recall supervisor is running`.
+When a sidecar cannot be launched (see [Port conflicts](#port-conflicts)), the
+command exits 1 with
+`recall: supervise restart: <child> was not launched: <reason>; the supervisor retries it under the restart backoff`.
 
 The global `--state-dir` flag does not apply to any `recall supervise`
 command; passing it is refused (see [State directory](#supervised-state-directory)).
@@ -321,23 +331,31 @@ recall status --state-dir <serve.state_dir>
 ```
 
 A healthy start shows a heartbeat no older than `heartbeat_staleness` and
-serve `running`:
+every child `running`:
 
 ```
 supervisor: running, last heartbeat <time>
-CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
-serve  running  0                   -          -
+CHILD     STATE    RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   running  0                   -          -
+embedder  running  0                   -          -
+serve     running  0                   -          -
 ```
 
-serve shows `waiting` until it answers on its port. How to read other states:
+A child shows `waiting` until it answers its health check (see
+[Children and start order](#children-and-start-order)). How to read other
+states:
 
 | Status shows | Meaning |
 |---|---|
 | `supervisor: running` | The supervisor is alive and beating |
 | `supervisor: not_running, ... stopped at <time>` | Stopped on purpose (`recall supervise stop`, or a signal to the supervisor) |
 | `supervisor: not_running, last heartbeat <time>` with no stop time | The heartbeat is stale: the supervisor died. The respawn loop relaunches it within 2 minutes. If it stays stale longer, read `loop.log` (see [Logs](#logs)) for why, and run the start command in case no loop is running |
-| serve `backoff`, `DETAIL` `backoff <delay>, next attempt at <time>` | serve exited and waits to be relaunched (see [Relaunch and adoption](#relaunch-and-adoption)) |
-| serve `stopped` | serve was stopped on purpose; it stays down until the next start |
+| serve `not_started`, `DETAIL` `waiting for the sidecars to become ready` | serve is held until both sidecars are ready or `readiness_bound` expires |
+| serve `DETAIL` `started degraded, not ready: <sidecar>[, <sidecar>]` | serve's current process was launched while the named sidecars were not ready. It serves what it can and recovers on its own once they are back |
+| A child `backoff`, `DETAIL` `backoff <delay>, next attempt at <time>` | The child exited and waits to be relaunched (see [Relaunch and adoption](#relaunch-and-adoption)) |
+| A sidecar `port_conflict`, `DETAIL` `port <n> is held by a process this supervisor did not start; backoff ...` | Another program holds the sidecar's port (see [Port conflicts](#port-conflicts)) |
+| A child `not_started`, `DETAIL` `launch failed` | Its executable could not be started; `supervisor.log` has the error |
+| A child `stopped` | The child was stopped on purpose; it stays down until the next start |
 
 ### Respawn loop
 
@@ -352,7 +370,7 @@ The respawn loop keeps `recall supervise run` running:
   more starts again from 2 s. A killed supervisor is back within 2 minutes,
   and a supervisor that keeps refusing a broken `supervisor.yaml` is retried
   at a slowing pace, never in a tight loop. The relaunched supervisor adopts
-  the serve that is still running.
+  the children that are still running.
 - `recall supervise stop` ends it, also while it waits out a delay.
 
 The loop's log is `loop.log` in the control directory (see [Logs](#logs)).
@@ -392,7 +410,7 @@ the shell or session that ran the start command. Its environment holds only:
 | `HOME` | From the caller; required, and must be an absolute path |
 | `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | From the caller, when set and non-empty |
 | `RECALL_STATE_DIR` | From the caller, when set and non-empty |
-| `TMPDIR`, `RECALL_TEI_ENDPOINT`, `RECALL_LLM_ENDPOINT`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP` | From the caller, when set and non-empty |
+| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP` | From the caller, when set and non-empty |
 
 - The XDG variables locate the control directory, `supervisor.yaml` and the
   default state directory. Run `recall supervise stop` and `recall status`
@@ -400,7 +418,9 @@ the shell or session that ran the start command. Its environment holds only:
 - `RECALL_STATE_DIR` gives the default state directory when
   `supervisor.yaml` has no `serve.state_dir`.
 - The last row is what the supervisor passes on to serve (see
-  [serve's environment](#serves-environment)).
+  [Child environments](#child-environments)). serve's TEI and LLM endpoints
+  are not among them: the supervisor sets them from `embedder.port` and
+  `chunker.port`.
 
 A login start runs with the desktop session's environment, not your shell's.
 A variable you export only in a shell startup file applies when you run the
@@ -417,9 +437,10 @@ respawn loop:
 recall supervise run
 ```
 
-It launches `recall serve` and keeps it running until `recall supervise stop`,
-`SIGTERM` or `SIGINT` (Ctrl-C). On any of those it stops serve, records the
-stop and exits 0. Nothing relaunches it when it exits.
+It launches the sidecars and `recall serve` and keeps them running until
+`recall supervise stop`, `SIGTERM` or `SIGINT` (Ctrl-C). On any of those it
+stops every child, serve first, records the stop and exits 0. Nothing
+relaunches it when it exits.
 
 Only one supervisor runs per control directory, so a foreground `run` while
 the respawn loop's supervisor is running starts nothing and exits 1:
@@ -509,52 +530,157 @@ and each child's state, restarts in the last hour and last exit. It works
 while serve is down. The fields are in the
 [surface reference](../reference/surfaces.md#supervisor-block).
 
+### Children and start order
+
+The supervisor starts its children in this order:
+
+1. **The embedder**, `embedder.binary`, run directly as
+   `--model-id <embedder.model_id> --huggingface-hub-cache <embedder.model>
+   --hostname 127.0.0.1 --port <embedder.port>` followed by `embedder.args`.
+   It is ready once `GET /info` on its port answers 2xx.
+2. **The chunker**, `chunker.binary`, run directly as
+   `--model <chunker.model> --host 127.0.0.1 --port <chunker.port>` followed
+   by `chunker.args`. It is ready once `GET /health` on its port answers 2xx
+   (it answers 503 while the model loads).
+3. **serve**, launched as soon as both sidecars are ready. If
+   `readiness_bound` (default `5m`, measured from the supervisor's start)
+   expires first, serve is launched anyway and starts degraded: status shows
+   `started degraded, not ready: <sidecar>[, <sidecar>]` on serve's row.
+   Until then serve shows `not_started` with
+   `waiting for the sidecars to become ready`.
+
+A child counts as ready only when the answer comes from a listening socket
+the child itself owns. serve is pointed at the sidecars through its
+environment, on the configured `embedder.port` and `chunker.port` (see
+[Child environments](#child-environments)).
+
+The supervisor runs only `recall` itself and the two configured binaries; it
+never runs an external sidecar start script. Starting a sidecar needs no
+network: the embedder loads its model from the hub cache at `embedder.model`
+and every model-hub lookup it attempts fails locally, and the chunker loads
+the local file `chunker.model`. Put the complete model in the hub cache
+before the first start.
+
+Each child has its own relaunch policy:
+
+- A sidecar that exits is relaunched on its own. serve is never stopped or
+  relaunched because of a sidecar; it reports the sidecar as down on its
+  status surfaces and recovers once the sidecar is ready again.
+- Once serve has been launched, the readiness wait never applies again. A
+  later serve relaunch happens at once; if a sidecar is not ready at that
+  moment, serve's row shows `started degraded` naming it.
+- `recall supervise restart serve` while serve is held ends the wait and
+  launches serve at once.
+
+### Port conflicts
+
+Before every sidecar launch the supervisor checks the sidecar's port. Any
+process listening there at that moment is one the supervisor did not start,
+including a sidecar you started by hand; only a sidecar the supervisor
+started itself and finds still running when it starts is taken over (see
+[Relaunch and adoption](#relaunch-and-adoption)). When a process is listening
+on the port:
+
+- the sidecar shows `port_conflict` with
+  `port <n> is held by a process this supervisor did not start`;
+- the supervisor never signals or kills that process and never starts a
+  second sidecar on the port;
+- serve is not held for it: once `readiness_bound` expires serve starts
+  degraded, naming the sidecar;
+- the supervisor checks again under the restart backoff and launches the
+  sidecar as soon as the port is free. Each check is one line in
+  `supervisor.log`:
+
+  ```
+  <child> not launched (<reason>); backoff <delay>, next attempt at <time>
+  ```
+
+To clear a conflict, stop the other program yourself, or set a free
+`embedder.port` or `chunker.port` in `supervisor.yaml` and restart the
+supervisor (`recall supervise stop`, then the start command). To find the
+holder:
+
+```
+ss -ltnp 'sport = :<port>'
+```
+
+After stopping the holder, `recall supervise restart <sidecar>` launches the
+sidecar at once instead of waiting for the next check.
+
+serve's own port is handled differently: serve cannot bind a port another
+process holds, exits, and is relaunched under backoff (see below). The other
+process is never signalled.
+
 ### Relaunch and adoption
 
-- **Relaunch timing.** When serve exits without being asked to, the
+- **Relaunch timing.** When a child exits without being asked to, the
   supervisor relaunches it after a backoff: 2 s after the first quick exit,
   doubling with each further consecutive quick exit (2 s, 4 s, 8 s, 16 s,
-  32 s, 64 s), capped at 2 minutes. A serve that ran for at least 5 minutes
+  32 s, 64 s), capped at 2 minutes. A child that ran for at least 5 minutes
   before exiting starts again from 2 s. Each decision is one line in
   `supervisor.log`:
 
   ```
-  serve exited (<exit description>); backoff <delay>, next attempt at <time>
+  <child> exited (<exit description>); backoff <delay>, next attempt at <time>
   ```
 
 - **Readiness.** serve counts as ready once it answers HTTP on
-  `127.0.0.1:<serve.mcp_port>` from a listening socket it owns. When another
-  process holds that port, serve cannot bind it and exits; the supervisor backs
-  off and retries, and never signals the other process.
-- **Adoption.** serve does not die with the supervisor. When the supervisor
-  stops unexpectedly, the next `recall supervise run` recognises the serve it
-  started and supervises it again instead of launching a second one.
+  `127.0.0.1:<serve.mcp_port>` from a listening socket it owns; the sidecars
+  once their health endpoint answers 2xx from a socket they own.
+- **Adoption.** Children do not die with the supervisor. When the supervisor
+  stops unexpectedly, the next `recall supervise run` recognises the children
+  it started and supervises them again instead of launching second copies.
 - **Never kills an unknown process.** The supervisor and `recall supervise
   stop` signal only processes the supervisor started, checked by PID and
   process start time. A recorded PID that now names another process is never
   signalled.
-- **Stop grace.** Stopping serve sends `SIGTERM`, then `SIGKILL` if serve has
+- **Stop grace.** Stopping a child sends `SIGTERM`, then `SIGKILL` if it has
   not exited 35 s later; serve's own drain (§9) finishes inside that grace.
 
-### serve's environment
+### Child environments
 
-Supervised serve does not inherit the supervisor's environment. Its
-environment holds exactly these variables and nothing else:
+No child inherits the supervisor's environment. Each child's environment is
+built from nothing and holds exactly the variables listed for it, and nothing
+else. A passed-through variable is copied by its exact name, and only when it
+is set and non-empty in the supervisor's environment. A derived variable is
+set by the supervisor from `supervisor.yaml` or the launch. The supervisor
+reads and passes no secret.
+
+serve:
 
 | Variable | Value |
 |----------|-------|
-| `HOME` | Passed through from the supervisor |
+| `HOME` | Passed through |
 | `PATH` | Fixed: `/usr/local/bin:/usr/bin:/bin` |
 | `LANG` | Fixed: `C.UTF-8` |
 | `TMPDIR` | Passed through |
-| `RECALL_TEI_ENDPOINT` | Passed through |
-| `RECALL_LLM_ENDPOINT` | Passed through |
+| `RECALL_TEI_ENDPOINT` | Derived: `http://127.0.0.1:<embedder.port>` |
+| `RECALL_LLM_ENDPOINT` | Derived: `http://127.0.0.1:<chunker.port>` |
 | `RECALL_QUERY_LOG` | Passed through |
 | `RECALL_INVOCATION_LOG_CAP` | Passed through |
 
-A passed-through variable is copied by its exact name, and only when it is
-set and non-empty in the supervisor's environment. The supervisor reads and
-passes no secret.
+The embedder:
+
+| Variable | Value |
+|----------|-------|
+| `HOME` | Passed through (the GPU runtime keeps its per-user cache there) |
+| `PATH` | Fixed: `/usr/local/bin:/usr/bin:/bin` |
+| `LANG` | Fixed: `C.UTF-8` |
+| `HF_ENDPOINT` | Fixed: a closed loopback URL (`http://127.0.0.1:1`), so every model-hub lookup fails locally with no network traffic |
+| `LD_LIBRARY_PATH` | Derived: `embedder.runtime_lib_dir`, and nothing else; absent when the key is unset |
+| `CUDA_VISIBLE_DEVICES` | Derived: the device chosen for the launch (`embedder.device`); absent when none is chosen |
+
+The chunker:
+
+| Variable | Value |
+|----------|-------|
+| `PATH` | Fixed: `/usr/local/bin:/usr/bin:/bin` |
+| `LANG` | Fixed: `C.UTF-8` |
+
+Only the embedder gets a library search path, and only
+`embedder.runtime_lib_dir`. No child's library search path ever includes a
+CUDA `compat` directory: nothing else can add one, and a `runtime_lib_dir`
+that directly holds a `libcuda.so*` entry is refused (see [Refusal](#refusal)).
 
 No Slack token variable reaches supervised serve, so the legacy Slack tail
 (§6) does not run under the supervisor. Foreground `recall serve` (§9)
@@ -566,7 +692,8 @@ Logs go to `log_dir` (default: `logs` inside the state directory):
 
 - `supervisor.log` — the supervisor's own decisions: launches, readiness,
   exits, backoff, adoption and stops;
-- `serve.log` — serve's stdout and stderr.
+- `serve.log` — serve's stdout and stderr;
+- `embedder.log` and `chunker.log` — each sidecar's stdout and stderr.
 
 The respawn loop's log is `loop.log` in the control directory
 (`${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor/loop.log`): the
@@ -578,9 +705,8 @@ Each log rotates at 4 MB into `<name>.log.1` (newest) to `<name>.log.3`
 together stay within a 100 MB total budget.
 
 The supervisor enforces the child log caps, so they hold only while a
-supervisor runs. A `recall serve` left running after its supervisor crashed
-writes to `serve.log` uncapped until the next `recall supervise run` adopts
-it.
+supervisor runs. A child left running after its supervisor crashed writes to
+its log uncapped until the next `recall supervise run` adopts it.
 
 ---
 
@@ -667,8 +793,9 @@ but no data will be ingested until credentials are provided).
 
 ## 4. TEI sidecar (embedding model)
 
-`recall` does not launch or manage the TEI process. The operator is responsible
-for starting it before `recall serve`.
+This section covers a foreground `recall serve` (§9), for which the operator
+starts TEI before `recall serve`. Under the [supervisor](#supervisor), the
+supervisor runs it as the embedder.
 
 **Model:** `Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
 **Port:** `8080` (default; TEI binds `127.0.0.1:8080`)
@@ -748,6 +875,9 @@ offline without a GPU. It is not intended for production deployments.
 ---
 
 ## 5. llama-server sidecar (chunking model)
+
+Under the [supervisor](#supervisor), the supervisor runs llama-server as the
+chunker; the launch below is for a foreground `recall serve` (§9).
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class  
 **Port:** `8081` (default; `recall` defaults to `http://127.0.0.1:8081`)

@@ -361,6 +361,24 @@ func (w *statusDiffWalker) child(path string, a, b availability.SupervisorChild)
 		w.str(bo+SupervisorBackoffFieldDelay, a.Backoff.Delay, b.Backoff.Delay)
 		w.timeAt(bo+SupervisorBackoffFieldNextAttempt, a.Backoff.NextAttempt, b.Backoff.NextAttempt)
 	}
+	w.str(p+SupervisorChildFieldStartedDegraded, fmt.Sprint(a.StartedDegraded), fmt.Sprint(b.StartedDegraded))
+	w.quotedList(p+SupervisorChildFieldMissingSidecars, a.MissingSidecars, b.MissingSidecars)
+}
+
+// quotedList compares two string lists, rendering each as a quoted
+// list ("nil" for an absent one), so an absent list and an empty one
+// are told apart.
+func (w *statusDiffWalker) quotedList(path string, a, b []string) {
+	if w.found == nil && !reflect.DeepEqual(a, b) {
+		w.found = &statusDiff{path: path, a: quotedListString(a), b: quotedListString(b)}
+	}
+}
+
+func quotedListString(l []string) string {
+	if l == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%q", l)
 }
 
 func presenceString(present bool) string {

@@ -8,8 +8,12 @@ package testkit
 // Scope. One SupervisorHarness is one isolated supervisor installation:
 //
 //   - a supervisor config from WriteSupervisorConfig (the full variant by
-//     default) with serve.mcp_port from PickFreePort, so serve's state
-//     directory and log directory are test-owned;
+//     default) with both sidecar binaries pointing at the fake child and
+//     serve.mcp_port, embedder.port and chunker.port three distinct free
+//     ephemeral ports (WithSupervisorFreePorts), so serve's state
+//     directory and log directory are test-owned and the supervisor runs
+//     all three children as fakes: healthy sidecars become ready at once
+//     and serve starts as soon as both are;
 //   - test-owned HOME, TMPDIR, XDG_CONFIG_HOME (the fixture),
 //     XDG_STATE_HOME (so the control directory is test-owned),
 //     XDG_DATA_HOME, XDG_CACHE_HOME and RECALL_STATE_DIR (so nothing
@@ -21,15 +25,20 @@ package testkit
 // runs, foreign fakes) is its direct child, recorded at launch and tied
 // to the test process's life (Pdeathsig). Supervised fakes are the
 // supervisor's children, not the harness's; the harness finds them
-// through the fake's own records and the supervisor's state, both of
-// which carry the start identity. Cleanup (registered by
+// through the fake's own records (one fake directory per child:
+// FakeDirOf) and the supervisor's state, both of which carry the start
+// identity. Cleanup (registered by
 // NewSupervisorHarness, so it runs before the test's temp dirs are
 // removed, including on failure) SIGKILLs the harness's direct children,
 // then every recorded fake still alive with its recorded identity, and
 // waits until each is gone. Nothing is ever signalled by name or pattern.
 //
-// Extending (T4's respawn-loop tests, Epic 4): add methods; keep the
-// environment and cleanup contract above.
+// Per-child access: the methods named ...Of take a child name
+// (supervise.ChildServe, ChildEmbedder, ChildChunker); the older methods
+// without it (FakeRecords, KillFake, SetFakeBehavior, ...) are serve's.
+//
+// Extending: add methods; keep the environment and cleanup contract
+// above.
 
 import (
 	"context"
@@ -90,7 +99,6 @@ const (
 	supervisorHarnessCacheHomeName  = "cache-home"
 	supervisorHarnessDefaultStateNm = "default-state"
 	supervisorHarnessForeignPrefix  = "foreign-"
-	supervisorForeignRole           = "foreign"
 	xdgDataHomeEnvVar               = "XDG_DATA_HOME"
 	xdgCacheHomeEnvVar              = "XDG_CACHE_HOME"
 )
@@ -104,8 +112,10 @@ type SupervisorHarness struct {
 	// Root is the harness's test-owned root.
 	Root string
 
-	// Port is serve.mcp_port (PickFreePort).
-	Port int
+	// Port is serve.mcp_port; EmbedderPort and ChunkerPort are
+	// embedder.port and chunker.port (all PickFreePort, distinct; 0 for a
+	// refused variant that writes none).
+	Port, EmbedderPort, ChunkerPort int
 
 	// Config is the supervisor config fixture in use (BreakConfig
 	// replaces it). ConfigRoot is the fixture's own root (the parent of
@@ -125,8 +135,10 @@ type SupervisorHarness struct {
 	// leaves it to the default state directory).
 	StateDir, LogDir string
 
-	// FakeDir is the supervised fake's directory below StateDir.
-	FakeDir string
+	// FakeDir is the supervised serve fake's directory below StateDir.
+	// EmbedderFakeDir and ChunkerFakeDir are the sidecar fakes'
+	// directories beside their models ("" when the config names none).
+	FakeDir, EmbedderFakeDir, ChunkerFakeDir string
 
 	mu       sync.Mutex
 	env      []string
@@ -139,13 +151,14 @@ type SupervisorHarness struct {
 type SupervisorHarnessOption func(*supervisorHarnessOptions)
 
 type supervisorHarnessOptions struct {
-	variant  SupervisorConfigVariant
-	env      []string
-	behavior *SupervisorFakeBehavior
+	variant        SupervisorConfigVariant
+	env            []string
+	behaviors      map[string]SupervisorFakeBehavior
+	readinessBound time.Duration
 }
 
 // WithSupervisorHarnessVariant writes variant v instead of the full
-// variant (WithSupervisorMCPPort(Port) still applies).
+// variant (the fake sidecar binary and the free ports still apply).
 func WithSupervisorHarnessVariant(v SupervisorConfigVariant) SupervisorHarnessOption {
 	return func(o *supervisorHarnessOptions) { o.variant = v }
 }
@@ -157,10 +170,28 @@ func WithSupervisorHarnessEnv(kv ...string) SupervisorHarnessOption {
 	return func(o *supervisorHarnessOptions) { o.env = append(o.env, kv...) }
 }
 
-// WithSupervisorHarnessFakeBehavior sets the supervised fake's behavior
-// before anything starts (SetFakeBehavior).
+// WithSupervisorHarnessFakeBehavior sets the supervised serve fake's
+// behavior before anything starts (SetFakeBehavior).
 func WithSupervisorHarnessFakeBehavior(b SupervisorFakeBehavior) SupervisorHarnessOption {
-	return func(o *supervisorHarnessOptions) { o.behavior = &b }
+	return WithSupervisorHarnessChildBehavior(supervise.ChildServe, b)
+}
+
+// WithSupervisorHarnessChildBehavior sets child's fake behavior before
+// anything starts (SetFakeBehaviorOf).
+func WithSupervisorHarnessChildBehavior(child string, b SupervisorFakeBehavior) SupervisorHarnessOption {
+	return func(o *supervisorHarnessOptions) {
+		if o.behaviors == nil {
+			o.behaviors = map[string]SupervisorFakeBehavior{}
+		}
+		o.behaviors[child] = b
+	}
+}
+
+// WithSupervisorHarnessReadinessBound writes readiness_bound d instead of
+// the fixture's (SupervisorFixtureReadinessBound), for the cases where it
+// must expire.
+func WithSupervisorHarnessReadinessBound(d time.Duration) SupervisorHarnessOption {
+	return func(o *supervisorHarnessOptions) { o.readinessBound = d }
 }
 
 // NewSupervisorHarness builds the binaries (once per process), writes
@@ -175,17 +206,19 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	if err != nil {
 		tb.Fatalf("testkit.NewSupervisorHarness: build supervisor fakes: %v", err)
 	}
-	port, err := PickFreePort()
-	if err != nil {
-		tb.Fatalf("testkit.NewSupervisorHarness: %v", err)
+	cfgOpts := []SupervisorConfigOption{WithSupervisorFreePorts(), WithSupervisorSidecarBinary(bins.FakeChild)}
+	if o.readinessBound != 0 {
+		cfgOpts = append(cfgOpts, WithSupervisorReadinessBound(o.readinessBound))
 	}
-	cfg := WriteSupervisorConfig(tb, o.variant, WithSupervisorMCPPort(port))
+	cfg := WriteSupervisorConfig(tb, o.variant, cfgOpts...)
 	root := tb.TempDir()
 	h := &SupervisorHarness{
 		tb:              tb,
 		Bins:            bins,
 		Root:            root,
-		Port:            port,
+		Port:            cfg.MCPPort,
+		EmbedderPort:    cfg.Embedder.Port,
+		ChunkerPort:     cfg.Chunker.Port,
 		Config:          cfg,
 		ConfigRoot:      filepath.Dir(cfg.ConfigHome),
 		Home:            filepath.Join(root, supervisorHarnessHomeName),
@@ -204,6 +237,12 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	}
 	if h.StateDir != "" {
 		h.FakeDir = supervisorfake.Dir(h.StateDir)
+	}
+	if cfg.Embedder.Model != "" {
+		h.EmbedderFakeDir = supervisorfake.SidecarDir(cfg.Embedder.Model, supervisorfake.RoleEmbedder)
+	}
+	if cfg.Chunker.Model != "" {
+		h.ChunkerFakeDir = supervisorfake.SidecarDir(cfg.Chunker.Model, supervisorfake.RoleChunker)
 	}
 	for _, d := range []string{h.Home, h.TmpDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -226,8 +265,8 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	// Registered after every temp dir above, so it runs before they are
 	// removed.
 	tb.Cleanup(h.reap)
-	if o.behavior != nil {
-		h.SetFakeBehavior(*o.behavior)
+	for child, b := range o.behaviors {
+		h.SetFakeBehaviorOf(child, b)
 	}
 	return h
 }
@@ -278,7 +317,8 @@ func (h *SupervisorHarness) BreakConfig(v SupervisorConfigVariant) {
 	if !refused {
 		h.tb.Fatalf("testkit.SupervisorHarness.BreakConfig(%s): not a refused variant", v)
 	}
-	cfg := WriteSupervisorConfig(h.tb, v, WithSupervisorMCPPort(h.Port))
+	cfg := WriteSupervisorConfig(h.tb, v, WithSupervisorMCPPort(h.Port),
+		WithSupervisorSidecarPorts(h.EmbedderPort, h.ChunkerPort), WithSupervisorSidecarBinary(h.Bins.FakeChild))
 	h.mu.Lock()
 	h.Config = cfg
 	h.mu.Unlock()
@@ -441,11 +481,17 @@ func (h *SupervisorHarness) WaitState(want string, timeout time.Duration, pred f
 // WaitServe waits until serve's record satisfies pred and returns it.
 func (h *SupervisorHarness) WaitServe(want string, timeout time.Duration, pred func(supervise.ChildState) bool) supervise.ChildState {
 	h.tb.Helper()
-	st := h.WaitState("serve "+want, timeout, func(st supervise.State) bool {
-		cs, ok := st.Children[supervise.ChildServe]
+	return h.WaitChild(supervise.ChildServe, want, timeout, pred)
+}
+
+// WaitChild waits until child's record satisfies pred and returns it.
+func (h *SupervisorHarness) WaitChild(child, want string, timeout time.Duration, pred func(supervise.ChildState) bool) supervise.ChildState {
+	h.tb.Helper()
+	st := h.WaitState(child+" "+want, timeout, func(st supervise.State) bool {
+		cs, ok := st.Children[child]
 		return ok && pred(cs)
 	})
-	return st.Children[supervise.ChildServe]
+	return st.Children[child]
 }
 
 // WaitServeRunning waits until serve is recorded running (ready) with a
@@ -453,13 +499,40 @@ func (h *SupervisorHarness) WaitServe(want string, timeout time.Duration, pred f
 // record.
 func (h *SupervisorHarness) WaitServeRunning(timeout time.Duration) supervise.ChildState {
 	h.tb.Helper()
-	cs := h.WaitServe("running", timeout, func(cs supervise.ChildState) bool {
+	return h.WaitChildRunning(supervise.ChildServe, timeout)
+}
+
+// WaitChildRunning is WaitServeRunning for child.
+func (h *SupervisorHarness) WaitChildRunning(child string, timeout time.Duration) supervise.ChildState {
+	h.tb.Helper()
+	cs := h.WaitChild(child, "running", timeout, func(cs supervise.ChildState) bool {
 		return cs.State == supervise.ChildRunning && cs.PID > 0
 	})
-	if rec := h.FakeRecord(cs.PID); rec.Identity != cs.StartIdentity {
-		h.tb.Fatalf("serve pid %d: state start identity %q, fake's own identity %q", cs.PID, cs.StartIdentity, rec.Identity)
+	if rec := h.FakeRecordOf(child, cs.PID); rec.Identity != cs.StartIdentity {
+		h.tb.Fatalf("%s pid %d: state start identity %q, fake's own identity %q", child, cs.PID, cs.StartIdentity, rec.Identity)
 	}
 	return cs
+}
+
+// WaitAllRunning waits until serve and both sidecars are recorded running
+// and returns the state.
+func (h *SupervisorHarness) WaitAllRunning(timeout time.Duration) supervise.State {
+	h.tb.Helper()
+	st := h.WaitState("every child running", timeout, func(st supervise.State) bool {
+		for _, child := range supervise.SupervisedChildren() {
+			if cs := st.Children[child]; cs.State != supervise.ChildRunning || cs.PID <= 0 {
+				return false
+			}
+		}
+		return true
+	})
+	for _, child := range supervise.SupervisedChildren() {
+		cs := st.Children[child]
+		if rec := h.FakeRecordOf(child, cs.PID); rec.Identity != cs.StartIdentity {
+			h.tb.Fatalf("%s pid %d: state start identity %q, fake's own identity %q", child, cs.PID, cs.StartIdentity, rec.Identity)
+		}
+	}
+	return st
 }
 
 // observeState remembers each recorded child PID for cleanup.
@@ -473,13 +546,38 @@ func (h *SupervisorHarness) observeState(st supervise.State) {
 	}
 }
 
-// SetFakeBehavior sets how every later supervised fake launch behaves.
+// FakeDirOf returns child's fake directory; it fails the test for an
+// unknown child or one the config gives no directory.
+func (h *SupervisorHarness) FakeDirOf(child string) string {
+	h.tb.Helper()
+	var dir string
+	switch child {
+	case supervise.ChildServe:
+		dir = h.FakeDir
+	case supervise.ChildEmbedder:
+		dir = h.EmbedderFakeDir
+	case supervise.ChildChunker:
+		dir = h.ChunkerFakeDir
+	default:
+		h.tb.Fatalf("testkit.SupervisorHarness: %q is not a supervised child", child)
+	}
+	if dir == "" {
+		h.tb.Fatalf("testkit.SupervisorHarness: config %s gives %s no fake directory", h.Config.Variant, child)
+	}
+	return dir
+}
+
+// SetFakeBehavior sets how every later supervised serve fake launch
+// behaves.
 func (h *SupervisorHarness) SetFakeBehavior(b SupervisorFakeBehavior) {
 	h.tb.Helper()
-	if h.FakeDir == "" {
-		h.tb.Fatalf("testkit.SupervisorHarness.SetFakeBehavior: config %s names no state directory", h.Config.Variant)
-	}
-	writeFakeBehavior(h.tb, h.FakeDir, b)
+	h.SetFakeBehaviorOf(supervise.ChildServe, b)
+}
+
+// SetFakeBehaviorOf sets how every later launch of child's fake behaves.
+func (h *SupervisorHarness) SetFakeBehaviorOf(child string, b SupervisorFakeBehavior) {
+	h.tb.Helper()
+	writeFakeBehavior(h.tb, h.FakeDirOf(child), b)
 }
 
 func writeFakeBehavior(tb testing.TB, dir string, b SupervisorFakeBehavior) {
@@ -496,13 +594,33 @@ func writeFakeBehavior(tb testing.TB, dir string, b SupervisorFakeBehavior) {
 	}
 }
 
-// FakeRecords returns every supervised fake launch's record, oldest
+// SetFakeHealth makes launch pid of child's fake answer healthy (200) or
+// unhealthy (503) from now on, whatever its behavior said.
+func (h *SupervisorHarness) SetFakeHealth(child string, pid int, healthy bool) {
+	h.tb.Helper()
+	cmd := supervisorfake.HealthUnhealthy
+	if healthy {
+		cmd = supervisorfake.HealthHealthy
+	}
+	if err := WriteFileAtomic(supervisorfake.HealthCommandPath(h.FakeDirOf(child), pid), []byte(cmd), 0o644); err != nil {
+		h.tb.Fatalf("command %s fake pid %d health: %v", child, pid, err)
+	}
+}
+
+// FakeRecords returns every supervised serve fake launch's record, oldest
 // first.
 func (h *SupervisorHarness) FakeRecords() []SupervisorFakeRecord {
 	h.tb.Helper()
-	recs, err := readFakeRecords(h.FakeDir)
+	return h.FakeRecordsOf(supervise.ChildServe)
+}
+
+// FakeRecordsOf returns every launch record of child's fake, oldest
+// first.
+func (h *SupervisorHarness) FakeRecordsOf(child string) []SupervisorFakeRecord {
+	h.tb.Helper()
+	recs, err := readFakeRecords(h.FakeDirOf(child))
 	if err != nil {
-		h.tb.Fatalf("read supervised fake records: %v", err)
+		h.tb.Fatalf("read supervised %s fake records: %v", child, err)
 	}
 	h.mu.Lock()
 	for _, r := range recs {
@@ -512,12 +630,18 @@ func (h *SupervisorHarness) FakeRecords() []SupervisorFakeRecord {
 	return recs
 }
 
-// LiveFakes returns the records of supervised fake launches still alive
-// with their recorded identity.
+// LiveFakes returns the records of supervised serve fake launches still
+// alive with their recorded identity.
 func (h *SupervisorHarness) LiveFakes() []SupervisorFakeRecord {
 	h.tb.Helper()
+	return h.LiveFakesOf(supervise.ChildServe)
+}
+
+// LiveFakesOf is LiveFakes for child.
+func (h *SupervisorHarness) LiveFakesOf(child string) []SupervisorFakeRecord {
+	h.tb.Helper()
 	var live []SupervisorFakeRecord
-	for _, r := range h.FakeRecords() {
+	for _, r := range h.FakeRecordsOf(child) {
 		if ProcessMatches(r.PID, r.Identity) {
 			live = append(live, r)
 		}
@@ -525,48 +649,74 @@ func (h *SupervisorHarness) LiveFakes() []SupervisorFakeRecord {
 	return live
 }
 
-// FakeRecord waits for supervised fake launch pid's record and returns
-// it.
+// FakeRecord waits for supervised serve fake launch pid's record and
+// returns it.
 func (h *SupervisorHarness) FakeRecord(pid int) SupervisorFakeRecord {
 	h.tb.Helper()
-	rec := waitFakeRecord(h.tb, h.FakeDir, pid)
+	return h.FakeRecordOf(supervise.ChildServe, pid)
+}
+
+// FakeRecordOf is FakeRecord for child.
+func (h *SupervisorHarness) FakeRecordOf(child string, pid int) SupervisorFakeRecord {
+	h.tb.Helper()
+	rec := waitFakeRecord(h.tb, h.FakeDirOf(child), pid)
 	h.mu.Lock()
 	h.observed[rec.PID] = rec.Identity
 	h.mu.Unlock()
 	return rec
 }
 
-// FakeSignals returns the signals supervised fake launch pid recorded,
-// in arrival order (Signal.String() form).
+// FakeSignals returns the signals supervised serve fake launch pid
+// recorded, in arrival order (Signal.String() form).
 func (h *SupervisorHarness) FakeSignals(pid int) []string {
 	h.tb.Helper()
-	return readFakeSignals(h.tb, h.FakeDir, pid)
+	return h.FakeSignalsOf(supervise.ChildServe, pid)
 }
 
-// FakeExit tells supervised fake launch pid to exit with code.
+// FakeSignalsOf is FakeSignals for child.
+func (h *SupervisorHarness) FakeSignalsOf(child string, pid int) []string {
+	h.tb.Helper()
+	return readFakeSignals(h.tb, h.FakeDirOf(child), pid)
+}
+
+// FakeExit tells supervised serve fake launch pid to exit with code.
 func (h *SupervisorHarness) FakeExit(pid, code int) {
 	h.tb.Helper()
-	writeFakeExit(h.tb, h.FakeDir, pid, code)
+	h.FakeExitOf(supervise.ChildServe, pid, code)
 }
 
-// KillFake SIGKILLs supervised fake launch pid after checking it still
-// has its recorded identity, and waits until it is gone.
+// FakeExitOf is FakeExit for child.
+func (h *SupervisorHarness) FakeExitOf(child string, pid, code int) {
+	h.tb.Helper()
+	writeFakeExit(h.tb, h.FakeDirOf(child), pid, code)
+}
+
+// KillFake SIGKILLs supervised serve fake launch pid after checking it
+// still has its recorded identity, and waits until it is gone.
 func (h *SupervisorHarness) KillFake(pid int) {
 	h.tb.Helper()
-	rec := h.FakeRecord(pid)
+	h.KillFakeOf(supervise.ChildServe, pid)
+}
+
+// KillFakeOf is KillFake for child.
+func (h *SupervisorHarness) KillFakeOf(child string, pid int) {
+	h.tb.Helper()
+	rec := h.FakeRecordOf(child, pid)
 	if !ProcessMatches(rec.PID, rec.Identity) {
-		h.tb.Fatalf("fake pid %d is not alive with its recorded identity", pid)
+		h.tb.Fatalf("%s fake pid %d is not alive with its recorded identity", child, pid)
 	}
 	if err := syscall.Kill(rec.PID, syscall.SIGKILL); err != nil {
-		h.tb.Fatalf("SIGKILL fake pid %d: %v", pid, err)
+		h.tb.Fatalf("SIGKILL %s fake pid %d: %v", child, pid, err)
 	}
 	WaitProcessGone(h.tb, rec.PID, rec.Identity, supervisorReapWait)
 }
 
-// ServeLog and SupervisorLog return the live log files' content ("" when
-// absent).
-func (h *SupervisorHarness) ServeLog() string {
-	return readFileOrEmpty(filepath.Join(h.LogDir, supervise.LogFileName(supervise.LogWriterServe)))
+// ServeLog, ChildLog and SupervisorLog return the live log files'
+// content ("" when absent).
+func (h *SupervisorHarness) ServeLog() string { return h.ChildLog(supervise.ChildServe) }
+
+func (h *SupervisorHarness) ChildLog(child string) string {
+	return readFileOrEmpty(filepath.Join(h.LogDir, supervise.LogFileName(child)))
 }
 
 func (h *SupervisorHarness) SupervisorLog() string {
@@ -652,7 +802,7 @@ func (h *SupervisorHarness) StartForeignFakeInGroup(port, pgid int) *ForeignFake
 	h.mu.Lock()
 	stateDir := filepath.Join(h.Root, supervisorHarnessForeignPrefix+strconv.Itoa(len(h.foreign)))
 	h.mu.Unlock()
-	cmd := exec.Command(h.Bins.FakeChild, supervisorForeignRole,
+	cmd := exec.Command(h.Bins.FakeChild, supervisorfake.RoleForeign,
 		supervisorfake.StateDirFlag, stateDir, supervisorfake.PortFlag, strconv.Itoa(port))
 	cmd.Env = h.Env()
 	cmd.Dir = h.Root
@@ -877,9 +1027,11 @@ func (h *SupervisorHarness) fakeCandidates() map[int]string {
 		out[pid] = id
 	}
 	h.mu.Unlock()
-	if recs, err := readFakeRecords(h.FakeDir); err == nil {
-		for _, r := range recs {
-			out[r.PID] = r.Identity
+	for _, dir := range []string{h.FakeDir, h.EmbedderFakeDir, h.ChunkerFakeDir} {
+		if recs, err := readFakeRecords(dir); err == nil {
+			for _, r := range recs {
+				out[r.PID] = r.Identity
+			}
 		}
 	}
 	if h.StateDir != "" {

@@ -16,9 +16,11 @@ package supervise
 //	                   -X '<StopGraceLinkSymbol>=2s'" ./cmd/recall
 //
 //   - ChildBinaryLinkSymbol: absolute path of the executable launched in
-//     place of recall's own executable for every child. The argv after
-//     the program name is unchanged (for serve:
-//     serve --state-dir <dir> --mcp-port <port>).
+//     place of recall's own executable, which only serve runs. The argv
+//     after the program name is unchanged
+//     (serve --state-dir <dir> --mcp-port <port>). The sidecars are not
+//     affected: they always run the configured embedder.binary and
+//     chunker.binary, so a test points those keys at its fakes.
 //   - StopGraceLinkSymbol: a Go duration replacing DefaultStopGrace, so
 //     the SIGTERM-to-SIGKILL escalation is testable without waiting the
 //     production grace. Empty or unparsable means DefaultStopGrace.
@@ -52,7 +54,7 @@ func stopGrace() time.Duration {
 	return DefaultStopGrace
 }
 
-// childExecutable returns the executable to launch for a child: the
+// childExecutable returns the executable to launch for serve: the
 // test-build substitute when set, else self (recall's own executable).
 func childExecutable(self string) string {
 	if testBuildChildBinary != "" {

@@ -20,7 +20,9 @@ package availability_test
 //   - Pass-through: every child state, reason, restarts_last_hour, last
 //     exit (code, signal, unknown) and backoff are copied as recorded,
 //     times keep their recorded offset, and children come back sorted by
-//     name.
+//     name. serve's degraded start (started_degraded, missing_sidecars
+//     in start order) is copied, not shared, and absent on a child that
+//     did not start degraded.
 //   - Probes.Status: the block is attached when the seam is wired and
 //     state exists, absent otherwise; the query/ingest paths and the
 //     QueryRefusalReason/IngestRefusalReason gates are identical with and
@@ -463,6 +465,51 @@ func TestSupervisorReader_ChildrenPassThroughSortedByName(t *testing.T) {
 				t.Errorf("%s: Backoff = delay %q next %s, want delay %q next %s",
 					w.name, c.Backoff.Delay, fmtTime(c.Backoff.NextAttempt), w.backoffDelay, w.backoffNext)
 			}
+		}
+	}
+}
+
+// TestSupervisorReader_DegradedStartPassThrough: serve started degraded
+// with both sidecars missing comes back with the flag and the sidecars
+// in the recorded (start) order; the sidecar entries, which never start
+// degraded, carry neither field. The block owns its MissingSidecars: a
+// later change to the recorded state does not reach it.
+func TestSupervisorReader_DegradedStartPassThrough(t *testing.T) {
+	t.Parallel()
+	recorded := supervise.State{
+		Heartbeat: supHeartbeat(),
+		Children: map[string]supervise.ChildState{
+			supervise.ChildServe: {
+				State:           supervise.ChildRunning,
+				StartedDegraded: true,
+				MissingSidecars: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+			},
+			supervise.ChildEmbedder: {State: supervise.ChildPortConflict, Reason: supervise.PortConflictReason(41001)},
+			supervise.ChildChunker:  {State: supervise.ChildRunning},
+		},
+	}
+	got := readAt(writeSupState(t, recorded), supBeatAt)
+	if got == nil || len(got.Children) != 3 {
+		t.Fatalf("Read() = %+v, want a block with three children", got)
+	}
+	for _, c := range got.Children {
+		switch c.Name {
+		case supervise.ChildServe:
+			if !c.StartedDegraded || strings.Join(c.MissingSidecars, ",") != supervise.ChildEmbedder+","+supervise.ChildChunker {
+				t.Errorf("serve: degraded start = %v %q, want true [embedder chunker]", c.StartedDegraded, c.MissingSidecars)
+			}
+		default:
+			if c.StartedDegraded || c.MissingSidecars != nil {
+				t.Errorf("%s: degraded start = %v %q, want false and absent", c.Name, c.StartedDegraded, c.MissingSidecars)
+			}
+		}
+	}
+
+	block := availability.NewSupervisorStatus(recorded, supBeatAt)
+	recorded.Children[supervise.ChildServe].MissingSidecars[0] = "mutated"
+	for _, c := range block.Children {
+		if c.Name == supervise.ChildServe && c.MissingSidecars[0] != supervise.ChildEmbedder {
+			t.Fatalf("block shares MissingSidecars with the recorded state: %q", c.MissingSidecars)
 		}
 	}
 }

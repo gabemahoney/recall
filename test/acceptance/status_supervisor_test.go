@@ -3,7 +3,7 @@ package acceptance
 // Supervisor block on the status surfaces (SR-16.4; Epic 3 AC 1). The
 // supervisor's state is written into the state directory with
 // testkit.WriteSupervisorState (the production writer); no supervisor
-// runs. Two cases:
+// runs. Three tests:
 //
 //   - Stale heartbeat, resident serve: CLI and MCP status both read the
 //     supervisor as not running, show the recorded child states, and
@@ -11,6 +11,14 @@ package acceptance
 //   - Serve down: with the serve process stopped, one-shot `recall
 //     status --json` and the table still show the block with the
 //     recorded child states, and exit 0.
+//   - Sidecars (Epic 4 AC 1): one resident serve, the state rewritten
+//     per case: both sidecars running, an embedder port conflict, the
+//     chunker in backoff, not_started children with their reasons, and
+//     serve started degraded with the embedder missing and with both
+//     missing (what status shows once readiness_bound expired). Both
+//     surfaces agree field by field and name the missing sidecars; the
+//     table names them in serve's DETAIL; and with the block cut out
+//     every output is the 237ea59 healthy golden byte for byte.
 //
 // The fresh-heartbeat cross-surface case and the 237ea59 byte identity
 // live in cross_surface_status_test.go; the verdict boundary, missing
@@ -20,7 +28,10 @@ package acceptance
 
 import (
 	"context"
+	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +71,13 @@ func assertSupervisorTable(t *testing.T, out []byte, wantVerdict string, written
 		if row.RestartsLastHour != strconv.Itoa(c.RestartsLastHour) {
 			t.Fatalf("child %q: table restarts %q, want %d", name, row.RestartsLastHour, c.RestartsLastHour)
 		}
+		parts := strings.Split(row.Detail, testkit.SupervisorTableDetailSeparator)
+		if c.Reason != "" && !slices.Contains(parts, c.Reason) {
+			t.Fatalf("child %q: table detail %q does not carry the reason %q", name, row.Detail, c.Reason)
+		}
+		if degraded := testkit.SupervisorTableDegradedDetail(c.MissingSidecars...); c.StartedDegraded != slices.Contains(parts, degraded) {
+			t.Fatalf("child %q: table detail %q, want started degraded %v naming %q", name, row.Detail, c.StartedDegraded, c.MissingSidecars)
+		}
 	}
 }
 
@@ -85,6 +103,13 @@ func assertSupervisorChildren(t *testing.T, surface string, got []availability.S
 		}
 		if (c.LastExit == nil) != (w.LastExit == nil) || (c.LastExit != nil && c.LastExit.Description != w.LastExit.Description) {
 			t.Fatalf("surface %q: child %q last exit %+v, want %+v", surface, c.Name, c.LastExit, w.LastExit)
+		}
+		if (c.Backoff == nil) != (w.Backoff == nil) || (c.Backoff != nil && c.Backoff.Delay != time.Duration(w.Backoff.Delay).String()) {
+			t.Fatalf("surface %q: child %q backoff %+v, want %+v", surface, c.Name, c.Backoff, w.Backoff)
+		}
+		if c.StartedDegraded != w.StartedDegraded || !slices.Equal(c.MissingSidecars, w.MissingSidecars) {
+			t.Fatalf("surface %q: child %q degraded start %v %q, want %v %q",
+				surface, c.Name, c.StartedDegraded, c.MissingSidecars, w.StartedDegraded, w.MissingSidecars)
 		}
 	}
 }
@@ -189,4 +214,146 @@ func TestStatusSupervisor_ServeDownCLIStillShowsBlock(t *testing.T) {
 		t.Fatalf("recall status with serve down: %v", err)
 	}
 	assertSupervisorTable(t, table, testkit.SupervisorHeartbeatRunning, written)
+}
+
+// freeLoopbackPort returns a loopback port that was free a moment ago,
+// for a port-conflict reason. Nothing listens on it during the test;
+// status only shows the recorded text.
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind loopback: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+// TestStatusSupervisor_SidecarStatesOnBothSurfaces seeds each sidecar
+// situation into one resident serve's state directory and reads it back
+// through CLI and MCP status. Every case: both surfaces agree field by
+// field and show the children as recorded; the table shows each
+// recorded reason and serve's degraded start; and cutting the block out
+// leaves the healthy goldens byte for byte (SR-17: the block is the only
+// difference). The degraded cases also name the missing sidecars on
+// each surface directly, in start order.
+func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
+	llmSrv := startFakeLlamaServer(t)
+	h := startStatusHarness(t, []string{config.LLMEndpointEnvVar + "=" + llmSrv.URL})
+	now := time.Now().UTC().Truncate(time.Second)
+	conflictPort := freeLoopbackPort(t)
+
+	running := func(name string) testkit.SupervisorChildFixture {
+		return testkit.SupervisorChildFixture{Name: name, State: supervise.ChildRunning}
+	}
+	cases := []struct {
+		name        string
+		children    []testkit.SupervisorChildFixture
+		wantMissing []string // serve's missing sidecars; nil = not degraded
+	}{
+		{
+			name: "both_sidecars_running",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe), running(supervise.ChildEmbedder), running(supervise.ChildChunker),
+			},
+		},
+		{
+			name: "embedder_port_conflict",
+			children: []testkit.SupervisorChildFixture{
+				testkit.DegradedServeFixture(supervise.ChildEmbedder),
+				{
+					Name:    supervise.ChildEmbedder,
+					State:   supervise.ChildPortConflict,
+					Reason:  supervise.PortConflictReason(conflictPort),
+					Backoff: testkit.SupervisorBackoff(2*time.Second, now.Add(2*time.Second)),
+				},
+				running(supervise.ChildChunker),
+			},
+			wantMissing: []string{supervise.ChildEmbedder},
+		},
+		{
+			name: "chunker_backoff",
+			children: []testkit.SupervisorChildFixture{
+				running(supervise.ChildServe),
+				running(supervise.ChildEmbedder),
+				{
+					Name:             supervise.ChildChunker,
+					State:            supervise.ChildBackoff,
+					RestartsLastHour: 2,
+					LastExit:         testkit.SupervisorExitCode(now.Add(-3*time.Second), 1),
+					Backoff:          testkit.SupervisorBackoff(4*time.Second, now.Add(time.Second)),
+				},
+			},
+		},
+		{
+			name: "not_started_reasons",
+			children: []testkit.SupervisorChildFixture{
+				{Name: supervise.ChildServe, State: supervise.ChildNotStarted, Reason: supervise.ReasonAwaitingSidecars},
+				{
+					Name:    supervise.ChildEmbedder,
+					State:   supervise.ChildNotStarted,
+					Reason:  supervise.ReasonLaunchFailed,
+					Backoff: testkit.SupervisorBackoff(time.Second, now.Add(time.Second)),
+				},
+				{Name: supervise.ChildChunker, State: supervise.ChildNotStarted, Reason: supervise.ReasonSupervisorStarting},
+			},
+		},
+		{
+			// readiness_bound expired with the embedder still loading.
+			name: "serve_started_degraded_embedder_missing",
+			children: []testkit.SupervisorChildFixture{
+				testkit.DegradedServeFixture(supervise.ChildEmbedder),
+				{Name: supervise.ChildEmbedder, State: supervise.ChildWaiting},
+				running(supervise.ChildChunker),
+			},
+			wantMissing: []string{supervise.ChildEmbedder},
+		},
+		{
+			// readiness_bound expired with neither sidecar ready.
+			name: "serve_started_degraded_both_missing",
+			children: []testkit.SupervisorChildFixture{
+				testkit.DegradedServeFixture(supervise.ChildEmbedder, supervise.ChildChunker),
+				{Name: supervise.ChildEmbedder, State: supervise.ChildWaiting},
+				{Name: supervise.ChildChunker, State: supervise.ChildWaiting},
+			},
+			wantMissing: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			written := testkit.WriteSupervisorState(t, h.StateDir, testkit.FreshSupervisorState(tc.children...))
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			statuses, err := testkit.Status(ctx, h)
+			if err != nil {
+				t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
+			}
+			for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+				sup := statuses[surface].Supervisor
+				if sup == nil {
+					t.Fatalf("surface %q: no supervisor block", surface)
+				}
+				if sup.Heartbeat.String() != testkit.SupervisorHeartbeatRunning {
+					t.Fatalf("surface %q: verdict %q, want %q", surface, sup.Heartbeat, testkit.SupervisorHeartbeatRunning)
+				}
+				assertSupervisorChildren(t, surface, sup.Children, written)
+				for _, c := range sup.Children {
+					if c.Name != supervise.ChildServe {
+						continue
+					}
+					if c.StartedDegraded != (tc.wantMissing != nil) || !slices.Equal(c.MissingSidecars, tc.wantMissing) {
+						t.Fatalf("surface %q: serve degraded start %v %q, want missing %q",
+							surface, c.StartedDegraded, c.MissingSidecars, tc.wantMissing)
+					}
+				}
+			}
+
+			outs := captureStatusOutputs(ctx, t, h)
+			assertSupervisorTable(t, outs[testkit.StatusGoldenCLITable], testkit.SupervisorHeartbeatRunning, written)
+			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, true)
+		})
+	}
 }

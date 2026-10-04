@@ -103,9 +103,9 @@ const DefaultMCPPort = 7318
 
 // Supervisor config defaults (SR-3.5).
 const (
-	// DefaultReadinessBound bounds how long a supervised child may take
-	// to become ready. Parsed and validated now; sidecar supervision uses
-	// it.
+	// DefaultReadinessBound bounds how long the supervisor holds serve's
+	// launch waiting for both sidecars to answer their health endpoints;
+	// when it expires serve is launched degraded.
 	DefaultReadinessBound = 5 * time.Minute
 
 	// DefaultHeartbeatInterval is how often the supervisor writes its

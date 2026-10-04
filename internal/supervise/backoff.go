@@ -20,7 +20,11 @@ package supervise
 // change and every heartbeat. All times come from the injectable Clock.
 //
 // A serve that exits because another process holds its port is handled
-// like any other exit; the port's holder is never signalled.
+// like any other exit; the port's holder is never signalled. A sidecar
+// launch held back (its port held by an unknown process, or no usable
+// device for the embedder) is retried on the same schedule: each held-back
+// attempt counts as a quick failure, but only an actual launch counts as
+// a relaunch (FormatNotLaunchedLog is its log line).
 
 import (
 	"fmt"
@@ -141,13 +145,16 @@ func (c *ChildState) RefreshRestarts(now time.Time) {
 	c.RestartsLastHour = len(kept)
 }
 
-// clearProcess forgets the recorded process.
+// clearProcess forgets the recorded process, and with it serve's
+// degraded-start record, which describes that process's launch.
 func (c *ChildState) clearProcess() {
 	c.PID = 0
 	c.StartIdentity = ""
 	c.Adopted = false
 	c.StartedAt = nil
 	c.ReadyAt = nil
+	c.StartedDegraded = false
+	c.MissingSidecars = nil
 }
 
 // writeLogLine writes "<RFC 3339 UTC time> <msg>\n" to w; a nil w

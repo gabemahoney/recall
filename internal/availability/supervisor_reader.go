@@ -110,6 +110,10 @@ func newSupervisorChild(name string, c supervise.ChildState) SupervisorChild {
 		State:            string(c.State),
 		Reason:           c.Reason,
 		RestartsLastHour: c.RestartsLastHour,
+		StartedDegraded:  c.StartedDegraded,
+	}
+	if len(c.MissingSidecars) > 0 {
+		child.MissingSidecars = append([]string(nil), c.MissingSidecars...)
 	}
 	if c.LastExit != nil {
 		exit := SupervisorChildExit{

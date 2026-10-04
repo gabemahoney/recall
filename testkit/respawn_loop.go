@@ -100,7 +100,7 @@ const (
 var RespawnLoopCarriedEnv = []string{
 	"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 	"RECALL_STATE_DIR",
-	"TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_QUERY_LOG", "RECALL_INVOCATION_LOG_CAP",
+	"TMPDIR", "RECALL_QUERY_LOG", "RECALL_INVOCATION_LOG_CAP",
 }
 
 // Stable fragments of the loop's and start command's output.

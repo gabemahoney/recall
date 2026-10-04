@@ -21,6 +21,12 @@ package testkit
 //     SupervisorFixtureEmbedderPort and SupervisorFixtureChunkerPort, below
 //     the ephemeral range PickFreePort draws serve's port from, so they
 //     never clash with it.
+//   - A config that starts children (the supervisor harness's) points
+//     both sidecar binaries at the fake child
+//     (WithSupervisorSidecarBinary) and puts every child on its own free
+//     random port (WithSupervisorFreePorts, PickSupervisorPort), so no
+//     fixture port and no production port is ever bound; WithSupervisorReadinessBound gives
+//     the readiness-bound expiry cases a short bound.
 //   - Each refused variant carries a distinctive Sentinel, written into
 //     the file as a value or key wherever the variant's problem allows it
 //     and otherwise as a valid sibling log_dir. A refusal line containing
@@ -41,6 +47,8 @@ package testkit
 
 import (
 	"fmt"
+	"math/rand"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -648,7 +656,11 @@ func (f SupervisorConfigFixture) Setenv(t *testing.T) {
 type SupervisorConfigOption func(*supervisorConfigOptions)
 
 type supervisorConfigOptions struct {
-	mcpPort int
+	mcpPort                   int
+	embedderPort, chunkerPort int
+	freePorts                 bool
+	sidecarBinary             string
+	readinessBound            time.Duration
 }
 
 // WithSupervisorMCPPort sets serve.mcp_port for every variant whose
@@ -660,6 +672,36 @@ func WithSupervisorMCPPort(port int) SupervisorConfigOption {
 	return func(o *supervisorConfigOptions) { o.mcpPort = port }
 }
 
+// WithSupervisorSidecarPorts sets embedder.port and chunker.port in every
+// variant that writes the fixture sidecar ports (Minimal, IntervalOnly and
+// the full-based variants) instead of SupervisorFixtureEmbedderPort and
+// SupervisorFixtureChunkerPort.
+func WithSupervisorSidecarPorts(embedder, chunker int) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.embedderPort, o.chunkerPort = embedder, chunker }
+}
+
+// WithSupervisorFreePorts picks a free port (PickSupervisorPort) for
+// serve and each sidecar, three distinct ports, for every one not set by
+// WithSupervisorMCPPort or WithSupervisorSidecarPorts. The fixture's
+// MCPPort, Embedder.Port and Chunker.Port say which were written.
+func WithSupervisorFreePorts() SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.freePorts = true }
+}
+
+// WithSupervisorSidecarBinary sets embedder.binary and chunker.binary to
+// path in every variant that writes them (the fake child, for a config
+// that starts children).
+func WithSupervisorSidecarBinary(path string) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.sidecarBinary = path }
+}
+
+// WithSupervisorReadinessBound sets readiness_bound to d in the
+// full-based variants (instead of SupervisorFixtureReadinessBound) and
+// adds it to Minimal and IntervalOnly.
+func WithSupervisorReadinessBound(d time.Duration) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.readinessBound = d }
+}
+
 // WriteSupervisorConfig writes variant v into a fresh test-owned config
 // home under tb.TempDir() and returns where it went. It fails the test on
 // any write error or an unknown variant.
@@ -669,8 +711,19 @@ func WriteSupervisorConfig(tb testing.TB, v SupervisorConfigVariant, opts ...Sup
 	for _, opt := range opts {
 		opt(&o)
 	}
-	if o.mcpPort == SupervisorFixtureEmbedderPort || o.mcpPort == SupervisorFixtureChunkerPort {
-		tb.Fatalf("testkit.WriteSupervisorConfig(%s): serve port %d is a fixture sidecar port", v, o.mcpPort)
+	if o.freePorts {
+		if err := pickSupervisorFreePorts(&o); err != nil {
+			tb.Fatalf("testkit.WriteSupervisorConfig(%s): %v", v, err)
+		}
+	}
+	if o.embedderPort == 0 {
+		o.embedderPort = SupervisorFixtureEmbedderPort
+	}
+	if o.chunkerPort == 0 {
+		o.chunkerPort = SupervisorFixtureChunkerPort
+	}
+	if o.mcpPort == o.embedderPort || o.mcpPort == o.chunkerPort || o.embedderPort == o.chunkerPort {
+		tb.Fatalf("testkit.WriteSupervisorConfig(%s): ports serve %d, embedder %d, chunker %d are not distinct", v, o.mcpPort, o.embedderPort, o.chunkerPort)
 	}
 	root := tb.TempDir()
 	f := SupervisorConfigFixture{
@@ -703,6 +756,104 @@ func WriteSupervisorConfig(tb testing.TB, v SupervisorConfigVariant, opts ...Sup
 		tb.Fatalf("testkit.WriteSupervisorConfig(%s): write: %v", v, err)
 	}
 	return f
+}
+
+// pickSupervisorFreePorts fills every unset port in o with
+// PickSupervisorPort, distinct from the others.
+func pickSupervisorFreePorts(o *supervisorConfigOptions) error {
+	for _, slot := range []*int{&o.mcpPort, &o.embedderPort, &o.chunkerPort} {
+		if *slot != 0 {
+			continue
+		}
+		p, err := PickSupervisorPort()
+		if err != nil {
+			return err
+		}
+		*slot = p
+	}
+	return nil
+}
+
+// Supervisor child ports.
+//
+// A supervised child's port is free when the config is written but is
+// bound only later, and again after every relaunch. A port from the
+// kernel's ephemeral range (what PickFreePort returns) can meanwhile
+// become the local end of some outgoing connection (the supervisors'
+// own readiness probes make many), which makes the child's bind fail and
+// a test that counts launches flaky. PickSupervisorPort therefore draws
+// from the unprivileged ports just below that range, which the kernel
+// never hands out on its own.
+const (
+	// supervisorPortSpan is how many ports below the ephemeral range
+	// PickSupervisorPort draws from.
+	supervisorPortSpan = 10000
+
+	// supervisorPortAttempts bounds PickSupervisorPort's tries.
+	supervisorPortAttempts = 200
+
+	// ephemeralRangeFile holds the kernel's ephemeral port range;
+	// ephemeralRangeDefaultLow is its usual lower end.
+	ephemeralRangeFile       = "/proc/sys/net/ipv4/ip_local_port_range"
+	ephemeralRangeDefaultLow = 32768
+)
+
+var (
+	supervisorPortsMu sync.Mutex
+	// supervisorPortsUsed holds every port PickSupervisorPort returned in
+	// this process, so two harnesses never share one.
+	supervisorPortsUsed = map[int]bool{}
+)
+
+// supervisorPortsAvoided are ports PickSupervisorPort never returns: the
+// production defaults (serve, embedder, chunker) and the fixture sidecar
+// ports.
+var supervisorPortsAvoided = map[int]bool{
+	config.DefaultMCPPort:         true,
+	config.DefaultEmbedderPort:    true,
+	config.DefaultChunkerPort:     true,
+	SupervisorFixtureEmbedderPort: true,
+	SupervisorFixtureChunkerPort:  true,
+}
+
+// PickSupervisorPort returns a port for a supervised child: below the
+// kernel's ephemeral range, never a production or fixture port, never
+// returned before in this process, and bindable on 127.0.0.1 and the
+// wildcard address right now.
+func PickSupervisorPort() (int, error) {
+	high := ephemeralRangeDefaultLow
+	if data, err := os.ReadFile(ephemeralRangeFile); err == nil {
+		if f := strings.Fields(string(data)); len(f) == 2 {
+			if low, err := strconv.Atoi(f[0]); err == nil && low > supervisorPortSpan+1024 {
+				high = low
+			}
+		}
+	}
+	low := high - supervisorPortSpan
+	supervisorPortsMu.Lock()
+	defer supervisorPortsMu.Unlock()
+	for i := 0; i < supervisorPortAttempts; i++ {
+		p := low + rand.Intn(supervisorPortSpan)
+		if supervisorPortsUsed[p] || supervisorPortsAvoided[p] || !supervisorPortBindable(p) {
+			continue
+		}
+		supervisorPortsUsed[p] = true
+		return p, nil
+	}
+	return 0, fmt.Errorf("no free supervisor port in %d-%d after %d attempts", low, high-1, supervisorPortAttempts)
+}
+
+// supervisorPortBindable reports whether a listener can be bound on port
+// on both 127.0.0.1 and the wildcard address.
+func supervisorPortBindable(port int) bool {
+	for _, host := range []string{"127.0.0.1", ""} {
+		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			return false
+		}
+		_ = l.Close()
+	}
+	return true
 }
 
 // supervisorDoc is a supervisor config as rendered YAML scalars. A field
@@ -838,8 +989,17 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 		Binary: filepath.Join(root, SupervisorFixtureChunkerBinaryName),
 		Model:  filepath.Join(root, SupervisorFixtureChunkerModelName),
 	}
+	if o.sidecarBinary != "" {
+		requiredEmbedder.Binary, requiredChunker.Binary = o.sidecarBinary, o.sidecarBinary
+	}
 	minimalEmbedder, minimalChunker := requiredEmbedder, requiredChunker
-	minimalEmbedder.Port, minimalChunker.Port = SupervisorFixtureEmbedderPort, SupervisorFixtureChunkerPort
+	minimalEmbedder.Port, minimalChunker.Port = o.embedderPort, o.chunkerPort
+	readinessBound := SupervisorFixtureReadinessBound
+	optionalBound := ""
+	if o.readinessBound != 0 {
+		readinessBound = o.readinessBound
+		optionalBound = o.readinessBound.String()
+	}
 	fullEmbedder, fullChunker := minimalEmbedder, minimalChunker
 	fullEmbedder.Device = SupervisorFixtureGPUDevice
 	fullEmbedder.RuntimeLibDir = filepath.Join(root, SupervisorFixtureRuntimeLibDirName)
@@ -849,7 +1009,7 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 	full := supervisorDoc{
 		stateDir:           quoteYAML(stateDir),
 		mcpPort:            strconv.Itoa(port),
-		readinessBound:     SupervisorFixtureReadinessBound.String(),
+		readinessBound:     readinessBound.String(),
 		heartbeatInterval:  interval.String(),
 		heartbeatStaleness: SupervisorFixtureHeartbeatStaleness.String(),
 		logDir:             quoteYAML(logDir),
@@ -934,11 +1094,11 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 	case SupervisorVariantMinimal:
 		f.StateDir, f.MCPPort = stateDir, o.mcpPort
 		f.Embedder, f.Chunker = minimalEmbedder, minimalChunker
-		return supervisorDoc{stateDir: quoteYAML(stateDir), mcpPort: optionalPort}.withSidecars(minimalEmbedder, minimalChunker).render(), nil
+		return supervisorDoc{stateDir: quoteYAML(stateDir), mcpPort: optionalPort, readinessBound: optionalBound}.withSidecars(minimalEmbedder, minimalChunker).render(), nil
 	case SupervisorVariantIntervalOnly:
 		f.StateDir, f.MCPPort = stateDir, o.mcpPort
 		f.Embedder, f.Chunker = minimalEmbedder, minimalChunker
-		return supervisorDoc{stateDir: quoteYAML(stateDir), mcpPort: optionalPort, heartbeatInterval: interval.String()}.withSidecars(minimalEmbedder, minimalChunker).render(), nil
+		return supervisorDoc{stateDir: quoteYAML(stateDir), mcpPort: optionalPort, readinessBound: optionalBound, heartbeatInterval: interval.String()}.withSidecars(minimalEmbedder, minimalChunker).render(), nil
 	case SupervisorVariantRequiredOnly:
 		f.Embedder, f.Chunker = requiredEmbedder, requiredChunker
 		return supervisorDoc{}.withSidecars(requiredEmbedder, requiredChunker).render(), nil

@@ -24,13 +24,20 @@ package main
 //     match the stubbed UpgradeProgress.
 //   - with a supervisor block: --json carries it verbatim and adds
 //     nothing else; the table prints its verdict line and child rows
-//     after everything else. One case pins the table's exact bytes
-//     against the "Supervisor block" example in
-//     docs/reference/surfaces.md and checks the doc still carries it.
+//     after everything else. Cases cover the sidecar children
+//     (embedder, chunker), a port conflict, the not_started reasons and
+//     serve's degraded start (DETAIL "started degraded, not ready: ...",
+//     between the reason and the backoff). One test pins the table's
+//     exact bytes against both table examples under "Supervisor block"
+//     in docs/reference/surfaces.md (serve in backoff; the three
+//     children with a port conflict and serve degraded) and checks the
+//     doc still carries them.
 //
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress and
-// their constants) that the wire contract requires. It imports
+// their constants) that the wire contract requires, and
+// internal/supervise only for the child names and recorded reason
+// texts the supervisor writes. It imports
 // neither the aggregator entry points nor the probe fan-out (nothing
 // under internal/availability that names Probe*, Aggregate*, or
 // StatusProvider). A future refactor that pulls those symbols into
@@ -49,6 +56,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -409,6 +417,170 @@ func supervisorTableCases() []supervisorTableCase {
 			},
 		},
 		{
+			// readiness_bound expired with the embedder still loading:
+			// serve runs degraded and names it; the chunker was ready.
+			name: "serve_started_degraded_embedder_missing",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{Name: supervise.ChildChunker, State: testkit.SupervisorChildRunning},
+						{Name: supervise.ChildEmbedder, State: testkit.SupervisorChildWaiting},
+						{
+							Name: supervise.ChildServe, State: testkit.SupervisorChildRunning,
+							StartedDegraded: true, MissingSidecars: []string{supervise.ChildEmbedder},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildWaiting, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: testkit.SupervisorTableEmptyCell,
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDegradedDetail(supervise.ChildEmbedder),
+					},
+				},
+			},
+		},
+		{
+			// An unknown process holds the embedder's port and the
+			// chunker keeps crashing: serve started with both missing.
+			name: "embedder_port_conflict_chunker_backoff_serve_degraded_both",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildBackoff, RestartsLastHour: 4,
+							LastExit: &availability.SupervisorChildExit{At: exitAt, Code: &code, Description: "exit status 1"},
+							Backoff:  &availability.SupervisorChildBackoff{Delay: "16s", NextAttempt: nextAt},
+						},
+						{
+							Name: supervise.ChildEmbedder, State: testkit.SupervisorChildPortConflict,
+							Reason:  supervise.PortConflictReason(41001),
+							Backoff: &availability.SupervisorChildBackoff{Delay: "2s", NextAttempt: nextAt},
+						},
+						{
+							Name: supervise.ChildServe, State: testkit.SupervisorChildRunning,
+							StartedDegraded: true, MissingSidecars: []string{supervise.ChildEmbedder, supervise.ChildChunker},
+						},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildBackoff, RestartsLastHour: "4",
+						LastExit: fmt.Sprintf(testkit.SupervisorTableLastExitFormat, "exit status 1", stamp(exitAt)),
+						Detail:   fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "16s", stamp(nextAt)),
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildPortConflict, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail: supervise.PortConflictReason(41001) + testkit.SupervisorTableDetailSeparator +
+							fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "2s", stamp(nextAt)),
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildRunning, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail:   testkit.SupervisorTableDegradedDetail(supervise.ChildEmbedder, supervise.ChildChunker),
+					},
+				},
+			},
+		},
+		{
+			// The supervisor is still bringing children up: serve is
+			// held for the sidecars, and each not_started child shows
+			// its recorded reason.
+			name: "not_started_reasons",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{
+						{
+							Name: supervise.ChildChunker, State: testkit.SupervisorChildNotStarted, Reason: supervise.ReasonLaunchFailed,
+							Backoff: &availability.SupervisorChildBackoff{Delay: "1s", NextAttempt: nextAt},
+						},
+						{Name: supervise.ChildEmbedder, State: testkit.SupervisorChildNotStarted, Reason: supervise.ReasonSupervisorStarting},
+						{Name: supervise.ChildServe, State: testkit.SupervisorChildNotStarted, Reason: supervise.ReasonAwaitingSidecars},
+					},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{
+					{
+						Child: supervise.ChildChunker, State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell,
+						Detail: supervise.ReasonLaunchFailed + testkit.SupervisorTableDetailSeparator +
+							fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "1s", stamp(nextAt)),
+					},
+					{
+						Child: supervise.ChildEmbedder, State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: supervise.ReasonSupervisorStarting,
+					},
+					{
+						Child: supervise.ChildServe, State: testkit.SupervisorChildNotStarted, RestartsLastHour: "0",
+						LastExit: testkit.SupervisorTableEmptyCell, Detail: supervise.ReasonAwaitingSidecars,
+					},
+				},
+			},
+		},
+		{
+			// Render order of the DETAIL parts when a child carries
+			// all three: reason, degraded start, backoff.
+			name: "detail_parts_in_order",
+			in: availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
+				Supervisor: &availability.SupervisorStatus{
+					Heartbeat:       availability.SupervisorRunning,
+					LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{{
+						Name: supervise.ChildServe, State: testkit.SupervisorChildBackoff, Reason: "port busy",
+						StartedDegraded: true, MissingSidecars: []string{supervise.ChildChunker},
+						Backoff: &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
+					}},
+				},
+			},
+			wantTable: testkit.SupervisorTable{
+				Verdict:       testkit.SupervisorHeartbeatRunning,
+				LastHeartbeat: stamp(beat),
+				Children: []testkit.SupervisorTableRow{{
+					Child: supervise.ChildServe, State: testkit.SupervisorChildBackoff, RestartsLastHour: "0",
+					LastExit: testkit.SupervisorTableEmptyCell,
+					Detail: strings.Join([]string{
+						"port busy",
+						testkit.SupervisorTableDegradedDetail(supervise.ChildChunker),
+						fmt.Sprintf(testkit.SupervisorTableBackoffFormat, "8s", stamp(nextAt)),
+					}, testkit.SupervisorTableDetailSeparator),
+				}},
+			},
+		},
+		{
 			name: "stopped_cleanly",
 			in: availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
@@ -574,8 +746,9 @@ func TestStatusCLI_NoSupervisorBlockNoSupervisorLine(t *testing.T) {
 // supervisorDocExampleTable is the table example under "Supervisor
 // block" in docs/reference/surfaces.md, byte for byte: serve exited and
 // waiting to be relaunched. The other table tests read the block back
-// through testkit.ParseSupervisorTable; this is the one place its layout
-// (column order, padding, separators, time format) is pinned exactly.
+// through testkit.ParseSupervisorTable; this and
+// supervisorDocExampleSidecarsBlock are the places its layout (column
+// order, padding, separators, time format) is pinned exactly.
 const supervisorDocExampleTable = `PATH    STATE            REASON
 query   operational      -
 ingest  not_operational  ingest tail unavailable
@@ -584,50 +757,101 @@ CHILD  STATE    RESTARTS_LAST_HOUR  LAST_EXIT                              DETAI
 serve  backoff  3                   exit status 1 at 2026-10-03T11:59:55Z  backoff 8s, next attempt at 2026-10-03T12:00:03Z
 `
 
+// supervisorDocExampleSidecarsBlock is the three-child example in the
+// same section, byte for byte: the embedder's port held by another
+// program and serve launched degraded without it. The doc shows the
+// supervisor block alone (from its verdict line on).
+const supervisorDocExampleSidecarsBlock = `supervisor: running, last heartbeat 2026-10-03T12:00:00Z
+CHILD     STATE          RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   running        0                   -          -
+embedder  port_conflict  0                   -          port 8080 is held by a process this supervisor did not start; backoff 8s, next attempt at 2026-10-03T12:00:03Z
+serve     running        0                   -          started degraded, not ready: embedder
+`
+
 // surfacesDocPath is docs/reference/surfaces.md relative to this
 // package's directory (go test runs with the package dir as cwd).
 const surfacesDocPath = "../../docs/reference/surfaces.md"
 
-// TestStatusCLI_SupervisorTableExactBytes renders the status behind the
-// surfaces.md supervisor example and requires the exact bytes of that
-// example, then requires the doc to still carry those bytes, so neither
-// the renderer nor the doc example can drift alone. The status carries
-// sub-second times, as a supervisor records them, to pin that the table
-// prints whole seconds.
+// TestStatusCLI_SupervisorTableExactBytes renders the status behind each
+// surfaces.md supervisor table example and requires the exact bytes of
+// that example, then requires the doc to still carry those bytes, so
+// neither the renderer nor a doc example can drift alone. The statuses
+// carry sub-second times, as a supervisor records them, to pin that the
+// table prints whole seconds.
 func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 	beat := supervisorBlockTime.Add(123456789 * time.Nanosecond)
 	exitAt := supervisorBlockTime.Add(-5*time.Second + 250*time.Millisecond)
 	nextAt := supervisorBlockTime.Add(3*time.Second + 500*time.Millisecond)
 	code := 1
-	in := availability.Status{
+	paths := availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
 		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown},
-		Supervisor: &availability.SupervisorStatus{
-			Heartbeat:       availability.SupervisorRunning,
-			LastHeartbeatAt: &beat,
-			Children: []availability.SupervisorChild{{
+	}
+	cases := []struct {
+		name     string
+		children []availability.SupervisorChild
+		// blockOnly: the example is the supervisor block alone, so only
+		// the output from the verdict line on is compared.
+		blockOnly bool
+		want      string
+	}{
+		{
+			name: "serve in backoff",
+			children: []availability.SupervisorChild{{
 				Name:             "serve",
 				State:            testkit.SupervisorChildBackoff,
 				RestartsLastHour: 3,
 				LastExit:         &availability.SupervisorChildExit{At: exitAt, Code: &code, Description: "exit status 1"},
 				Backoff:          &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
 			}},
+			want: supervisorDocExampleTable,
+		},
+		{
+			name: "embedder port conflict, serve degraded",
+			children: []availability.SupervisorChild{
+				{Name: "chunker", State: testkit.SupervisorChildRunning},
+				{
+					Name:    "embedder",
+					State:   testkit.SupervisorChildPortConflict,
+					Reason:  supervise.PortConflictReason(8080),
+					Backoff: &availability.SupervisorChildBackoff{Delay: "8s", NextAttempt: nextAt},
+				},
+				{Name: "serve", State: testkit.SupervisorChildRunning, StartedDegraded: true, MissingSidecars: []string{"embedder"}},
+			},
+			blockOnly: true,
+			want:      supervisorDocExampleSidecarsBlock,
 		},
 	}
-
-	var buf bytes.Buffer
-	if err := renderStatusTable(&buf, in); err != nil {
-		t.Fatalf("renderStatusTable: %v", err)
-	}
-	if got := buf.String(); got != supervisorDocExampleTable {
-		t.Fatalf("table bytes mismatch\n--- want ---\n%q\n--- got ---\n%q", supervisorDocExampleTable, got)
-	}
-
 	doc, err := os.ReadFile(surfacesDocPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", surfacesDocPath, err)
 	}
-	if !bytes.Contains(doc, []byte("```\n"+supervisorDocExampleTable+"```\n")) {
-		t.Fatalf("%s no longer carries the supervisor table example as a code block:\n%s", surfacesDocPath, supervisorDocExampleTable)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := paths
+			in.Supervisor = &availability.SupervisorStatus{
+				Heartbeat:       availability.SupervisorRunning,
+				LastHeartbeatAt: &beat,
+				Children:        tc.children,
+			}
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			got := buf.String()
+			if tc.blockOnly {
+				i := strings.Index(got, "\nsupervisor: ")
+				if i < 0 {
+					t.Fatalf("table has no supervisor block:\n%s", got)
+				}
+				got = got[i+1:]
+			}
+			if got != tc.want {
+				t.Fatalf("table bytes mismatch\n--- want ---\n%q\n--- got ---\n%q", tc.want, got)
+			}
+			if !bytes.Contains(doc, []byte("```\n"+tc.want+"```\n")) {
+				t.Fatalf("%s no longer carries this supervisor table example as a code block:\n%s", surfacesDocPath, tc.want)
+			}
+		})
 	}
 }
