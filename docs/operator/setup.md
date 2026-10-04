@@ -260,12 +260,15 @@ chunker:
 [§5](#5-chunking-sidecar-chunker)).
 
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
-on a 24 GB MIG device. With no `--dtype`, TEI runs float16 on CUDA, and
-the embedder dies at model warm-up with `CUDA_ERROR_INVALID_VALUE`. With
-`--dtype float32` alone, TEI's default `--max-batch-tokens` of 16384 makes
-the warm-up batch too large for the device (`CUDA_ERROR_OUT_OF_MEMORY`).
-`--max-batch-tokens 8192 --max-batch-requests 1` fits it. A larger device
-may take a larger batch; the [GPU proof](#gpu-proof) decides.
+on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
+default `--max-batch-tokens` of 16384, and the embedder died at model
+warm-up with `CUDA_ERROR_INVALID_VALUE`. With `--dtype float32` at 16384
+it ran out of memory (`CUDA_ERROR_OUT_OF_MEMORY`). The three arguments
+together are the combination that passed warm-up; other combinations were
+not tried. `--max-batch-tokens 8192` also caps each input at 8192 tokens:
+TEI truncates longer inputs without telling recall. `--max-batch-requests 1`
+makes TEI embed one request at a time, which lowers throughput. A larger
+device may take a larger batch; the [GPU proof](#gpu-proof) decides.
 
 #### Refusal
 
@@ -1537,8 +1540,10 @@ three must pass.
 
 #### CUDA runtime fallback
 
-The embedder binary runs first on the system's CUDA runtime (step 2). Only
-if that fails does step 3 fetch a CUDA runtime of 12.8 or later into a
+The embedder binary runs first on the system's CUDA runtime (step 2). A
+warm-up CUDA error after the `on Cuda` line is checked against
+`embedder.args` first (see [step 2](#step-2-gpu-attempt-and-proof)). Only
+if the failure remains does step 3 fetch a CUDA runtime of 12.8 or later into a
 recall-owned directory, with only its four libraries (`libcudart.so.12`,
 `libcublas.so.12`, `libcublasLt.so.12`, `libcurand.so.10`) and no archives
 left behind. `embedder.runtime_lib_dir` then points the embedder at it. The
