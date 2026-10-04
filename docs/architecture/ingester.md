@@ -1,10 +1,10 @@
 # Ingester architecture
 
-Scope: how a data source plugs into `recall`, and — for the one source
-that exists today — how the Slack Socket Mode tail and its gap-repair
-companion keep the store in sync with the workspace across process
-restarts, network drops, and edits/deletes that land while the tail is
-offline.
+Scope: how a data source plugs into `recall`; the identifiers and
+persisted state that connector instances use (§1b, §1c); and how the
+legacy Slack Socket Mode tail and its gap-repair companion keep the
+store in sync with the workspace across process restarts, network
+drops, and edits/deletes that land while the tail is offline.
 
 Audience: a reader who has NOT read the SRD and needs to explain, out
 loud, (a) when gap repair fires, (b) how a downtime edit is detected,
@@ -138,6 +138,176 @@ both appearing in the same result set.
 chunks table stays empty and the chunk retrieval legs return nothing. A
 `recall serve` that comes up with the ChunkWorker disabled silently degrades
 to item-only retrieval.
+
+---
+
+## 1b. Connector identifiers
+
+Every identifier rule a connector instance relies on lives in one
+package, [`internal/ident`](../../internal/ident/ident.go). It imports
+only the standard library. That keeps it a leaf, so the core cycle,
+every connector, config loading and the CLI and MCP bindings all
+import the same rules. A binding may import it even though bindings
+may not import `internal/ingest`. Its validation errors never echo
+the rejected value. A caller that may show the value adds it itself,
+and config loading never does.
+
+### Instance names
+
+A connector instance is named by the operator. A valid name is 1 to
+32 characters, each a lowercase ASCII letter, a digit, `-` or `_`. So
+a name never contains `:`, which makes the split rule below
+unambiguous. The name `slack` is reserved for the legacy Slack source
+(§2 onward) and is never a valid instance name. Two workspaces of the
+same kind are two instances, each with its own name.
+
+### Poster IDs and conversation references
+
+A poster ID is `<instance>:<native-id>`, for example
+`work:U0EXAMPLE01`. A conversation reference has the same form,
+`<instance>:<native-conversation-id>`, for example
+`work:C0EXAMPLE01`. The native part is the immutable ID the source
+reports.
+
+- **Parsing splits at the first `:`.** The instance part must be a
+  valid instance name. The native part may itself contain `:`; it must
+  be non-empty, valid UTF-8, and contain no whitespace, control or
+  invisible format characters (Unicode `Cf`, such as a zero-width
+  space). `internal/ident` enforces this.
+- **Comparison is bytewise.** No case folding or Unicode normalization
+  is applied, so two IDs are equal only when their bytes are.
+- **Names never produce IDs.** A display name never creates, changes
+  or selects a poster ID.
+
+### Connector external IDs
+
+A connector item's external ID is stable and unique within its
+instance. JSONL items use `<conversation-id>:<message-id>`. That
+composition is unambiguous because JSONL conversation and message IDs
+must not contain `:`, which is stricter than the native-part rule
+above. Slack-sourced items keep the `channelID:ts` composition
+described in [External IDs](#external-ids) under §3.
+
+### Item mapping
+
+A connector item maps onto the existing `items` columns as follows:
+
+| Column   | Value                                    |
+| -------- | ---------------------------------------- |
+| `source` | the instance name                        |
+| `scope`  | the conversation's native ID             |
+| `author` | the author's poster ID                   |
+
+Why this mapping: the existing `--source`, `--scope` and `--author`
+filters ([Filter flags](../reference/surfaces.md#filter-flags)) then
+select by instance, by conversation and by exact poster, with no new
+filter code. `--author work:U0EXAMPLE01` matches exactly that
+poster's messages.
+
+---
+
+## 1c. Connector persistence
+
+Connector state lives in two migrations after `006_invocation_log.sql`:
+[`007_posters.sql`](../../internal/store/migrations/007_posters.sql)
+and
+[`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql).
+Both add new tables only. Migrations 001 to 006 are byte-unchanged,
+and no existing table is rebuilt or altered, so a version-6 database
+migrates forward with every row intact.
+`internal/store/schema_test.go` pins this. Each migration's header
+lists which rules the schema enforces and which it deliberately leaves
+to the application. Read the headers for the full set; this section
+gives the invariants and the reasons for them.
+
+### Posters, names and the observation sequence (007)
+
+- **`posters`**: one row per poster, keyed by its poster ID. The ID,
+  instance and native ID are immutable. The bot flag and the gone flag
+  are each true, false or unknown. `current_name` comes only from the
+  source's poster reports, never from a message's author name. A
+  poster's linked source identities are not stored: by rule they are
+  exactly the poster's own ID.
+- **`poster_names`**: the accrued names, one row per (poster, name).
+  The name is trimmed and NFC-normalized with case kept. Uniqueness is
+  bytewise, so `Alice` and `alice` are two entries. Each entry holds
+  first-seen and last-seen times and first-seen and last-seen
+  observation sequence numbers. It also holds `lookup_form`, the
+  SR-8.6 lookup normalization of the name: NFKC, case folding,
+  combining accents removed, trimmed, internal whitespace collapsed,
+  one leading `@` removed. Name lookup applies the same function to
+  queries. `lookup_form` is the only stored normalized form. Later
+  name-lookup work that needs other forms adds them in its own
+  additive migration.
+- **`observation_sequence`**: a single durable counter that only ever
+  increases. It is never reset or reused across restarts. Every
+  observation takes its next value. First-seen and last-seen order
+  comes from these sequence numbers, not from timestamps, so
+  observations within the same second still order correctly. Times are
+  recall's observation times in UTC unix seconds, not the source's.
+
+### Conversations, ingest state, items, memberships and health (008)
+
+- **`conversations`**: one row per conversation reference, with
+  instance, native ID, current name, kind (`public_channel`,
+  `private_channel`, `dm` or `group_dm`) and `included`, which records
+  whether the connector's selection rules currently include it.
+- **`conversation_ingest_state`**: one row per conversation. It holds
+  the connector's cursor, which recall stores verbatim and never
+  interprets; whether backfill is complete; the last successful sync;
+  the last error class; and `fetched_count`. The fetched count is the
+  number of distinct messages fetched from the source and not since
+  seen deleted, thread replies included. It excludes exactly the
+  messages the connector skips, so it equals the stored count when
+  nothing is lost.
+- **`connector_items`**: one row per connector-ingested item, holding
+  the hash of the item's raw source text and the author name recorded
+  at ingest. The hash is what connector edit detection compares: an
+  edit replaces the searchable text only when the raw text's hash
+  differs. The row is written in the same transaction as the item and
+  is removed with it when the item is deleted. Nothing remains after
+  the delete, so a later re-delivery of the same message is a new
+  message. Legacy items have no row.
+- **`memberships`**: one row per (conversation, poster), within one
+  instance, with first-seen, last-seen and a current flag.
+  **`membership_snapshots`** keeps per-conversation snapshot state:
+  the last successful snapshot and its completeness, and the time,
+  result and error class of the last attempt. A failed snapshot
+  records the attempt and leaves memberships unchanged. After an
+  incomplete report, a poster the report neither lists nor confirms
+  absent is not current.
+- **`connector_health`**: one row per instance, with its state (`ok`,
+  `backfilling` or an error class), an optional error detail, the last
+  successful cycle, and the last full poster refresh.
+
+The schema enforces only part of these rules. The rest, such as closed
+value sets, identifier well-formedness and lifetimes, are checked by
+the application. The headers of
+[`007_posters.sql`](../../internal/store/migrations/007_posters.sql)
+and
+[`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql)
+list which rules the schema enforces and which it leaves to the
+application, and why.
+
+### Lifetimes
+
+- Posters, names and memberships are never deleted. Item deletion,
+  `recall ingest slack forget`, connector reconfiguration and a poster
+  going gone all leave them in place. Conversations are kept too,
+  because memberships and per-conversation state reference them.
+- A name entry is never removed or rewritten. "Never rewritten" covers
+  the name, its poster, and its first-seen time and sequence number; a
+  trigger rejects any change to them. On each observation the entry
+  gets a new last-seen time and sequence number. The trigger also
+  rejects a last-seen sequence number that moves backwards, but leaves
+  the last-seen time unchecked, so a clock stepping backwards cannot
+  abort an observation. The stored lookup form is also outside the
+  trigger, because a later change to lookup normalization rewrites it
+  in place.
+- A member who leaves keeps its membership row with the current flag
+  false.
+- Per connector item data lives exactly as long as its item (see
+  `connector_items` above).
 
 ---
 
@@ -387,7 +557,11 @@ a warning line naming the channel and the oldest ts returned. Rationale:
 - The reconciler's window discipline (§4.6) is what keeps a truncated
   fetch from mis-tombstoning half the channel.
 
-### 4.5 Edit detection — hash-based reconciliation (no persisted hash)
+### 4.5 Edit detection — hash-based reconciliation (legacy gap repair: no persisted hash)
+
+This section covers the legacy Slack gap-repair path only. Connector
+instances compare against a persisted raw-text hash instead (see
+`connector_items` in §1c).
 
 For every fetched message whose external ID matches a stored item,
 the reconciler compares the STORED verbatim text's SHA-256 against
@@ -395,8 +569,9 @@ the FETCHED text's SHA-256. Different hash → dispatch `ClassEdit`
 through `DispatchClassified` (the same disallow → resolve →
 permalinker → sink pipeline live events use). Same hash → no event.
 
-The hashes are computed **on the fly at reconciliation time**. Neither
-the store schema nor the `MetadataJSON` blob carries a hash column.
+On this path the hashes are computed **on the fly at reconciliation
+time**. Legacy Slack items carry no stored hash: they have no
+`connector_items` row, and the `MetadataJSON` blob holds no hash.
 Rationale (recorded in the file header of
 [`reconcile.go`](../../internal/ingest/slack/reconcile.go)):
 

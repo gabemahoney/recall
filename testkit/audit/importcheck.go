@@ -23,8 +23,9 @@
 //
 // The Default* helpers below encode the SR-7.1 binding rule:
 // binding packages may import internal/core, internal/coretype,
-// internal/config, internal/serve, stdlib, and the MCP SDK — nothing
-// else in the internal/ tree. Callers who want a stricter allow-list
+// internal/config, internal/serve, internal/ident (the stdlib-only
+// SR-1 identifier rules), stdlib, and the MCP SDK — nothing else in
+// the internal/ tree. Callers who want a stricter allow-list
 // pass their own Config.Forbidden set (the analyzer treats a match on
 // Forbidden as the failure signal; there is no "allowed" list check
 // because that would inhibit legitimate stdlib / SDK dependencies).
