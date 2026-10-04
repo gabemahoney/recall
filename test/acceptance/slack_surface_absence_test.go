@@ -102,8 +102,14 @@ var bannedCLISubstrings = []string{
 // path an operator would type.
 func TestSlackSurfaceAbsence_CLI(t *testing.T) {
 	bin := requireRecallBin(t)
+	// Every child runs hermetically: `recall backfill --help` is an unknown
+	// command, rejected before cobra parses any --state-dir, so its cli_parse
+	// invocation-log row resolves the state dir from the environment. The
+	// inherited env would put that row in the developer's real default state
+	// dir; hermeticCLIEnv pins it into this test's temp dir.
+	env := hermeticCLIEnv(t)
 
-	tree, err := walkCLICommandTree(bin)
+	tree, err := walkCLICommandTree(bin, env)
 	if err != nil {
 		t.Fatalf("walk CLI command tree: %v", err)
 	}
@@ -124,7 +130,9 @@ func TestSlackSurfaceAbsence_CLI(t *testing.T) {
 		t.Run("unknown_command/"+banned, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			out, err := exec.CommandContext(ctx, bin, banned, "--help").CombinedOutput()
+			cmd := exec.CommandContext(ctx, bin, banned, "--help")
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Errorf("`recall %s --help` unexpectedly exited 0\n--- output ---\n%s",
 					banned, out)
@@ -156,8 +164,9 @@ type cliCommand struct {
 // and each child enqueued for its own `--help` invocation. The `help`
 // pseudo-command that cobra registers on every level is skipped —
 // it's not a recall subcommand and it exists at every level, which
-// would blow up the enumeration for no signal gain.
-func walkCLICommandTree(bin string) ([]cliCommand, error) {
+// would blow up the enumeration for no signal gain. Every `--help` child
+// runs with env (see hermeticCLIEnv), never the caller's inherited one.
+func walkCLICommandTree(bin string, env []string) ([]cliCommand, error) {
 	var out []cliCommand
 	type frame struct{ path []string }
 	queue := []frame{{path: nil}}
@@ -171,6 +180,7 @@ func walkCLICommandTree(bin string) ([]cliCommand, error) {
 		args = append(args, "--help")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = env
 		raw, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil {
