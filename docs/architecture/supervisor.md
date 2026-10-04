@@ -417,7 +417,11 @@ bytes install copies.
 ## 16. Sidecar children
 
 The embedder (an embedding server on the GPU) and the chunker (an LLM server
-on the CPU) are supervised children like serve. Operator steps and the
+on the CPU) are supervised children like serve. The supervisor does not
+itself force the chunker onto the CPU: the operator's `chunker.args` carries
+llama-server's `--n-gpu-layers 0`, which keeps every layer on the CPU with a
+CPU or a CUDA build (see the operator guide's
+[§5](../operator/setup.md#5-chunking-sidecar-chunker)). Operator steps and the
 allowlist contents are in the operator guide's
 [Children and start order](../operator/setup.md#children-and-start-order),
 [Port conflicts](../operator/setup.md#port-conflicts) and
@@ -523,7 +527,7 @@ allowlist contents are in the operator guide's
     Rationale: the CPU embedder build wedged under the chunk-drain load,
     which is worse than a visible outage. The supervisor cannot see an
     embedder falling back to the CPU inside its own process; the
-    operator's GPU proof (the provisioning procedure) catches that.
+    operator's [GPU proof](../operator/setup.md#gpu-proof) catches that.
   - **No hard-coded UUID.** Device UUIDs are per host; nothing in recall
     names one. The only source of a device is the listing, optionally
     narrowed by `embedder.device`.

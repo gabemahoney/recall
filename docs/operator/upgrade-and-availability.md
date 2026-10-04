@@ -29,49 +29,66 @@ duration. Progress is visible via `recall status` (CLI) or `recall_status` (MCP)
 
 Before starting an upgrade:
 
-- Both sidecars must be running (TEI and llama-server).
-- The new TEI model must be already loaded and serving. `recall serve` probes
-  TEI at startup; an unresponsive or wrong-model TEI produces a startup
-  refusal before any upgrade state is written (see startup-refusal cases in the
-  [operator setup guide](setup.md#four-startup-refusal-cases)).
+- The supervisor and all three children are running (see the
+  [health check](setup.md#health-check)).
+- The new model is in the embedder's hub cache. Put it there the way
+  [provisioning step 1](setup.md#step-1-embedding-model) does, with the new
+  hub ID and that step's disk pre-flight. The new model must produce
+  1024-dimensional vectors (see case (iv) under
+  [Configuration refusal cases](#configuration-refusal-cases)).
 - Run `make release-validate` now. Record the result. You will re-run it after
   the upgrade to confirm correctness.
 
+The supervisor launches the embedder; never stop or start a sidecar by hand.
+
 ### Step 1 — Edit `model_config.yaml`
 
-In the state directory, update `embedding_model` to the new model name:
+In the state directory, update `embedding_model` to the new model's hub ID:
 
 ```yaml
-embedding_model: <new-model-name>
+embedding_model: <new hub ID>
 ```
 
-The value must match the model ID that TEI will report from its `/info`
-endpoint. The comparison is byte-for-byte.
+The value must equal the `embedder.model_id` you set in Step 2, which the
+embedder reports from its `/info` endpoint (see
+[Model identity](setup.md#model-identity)). The comparison is byte-for-byte.
 
-### Step 2 — Restart the TEI sidecar with the new model
+### Step 2 — Point the supervisor at the new model
 
-Stop the running TEI process and start it with the new model. The exact flags
-depend on the new model, but the port must remain `8080` (or your configured
-`RECALL_TEI_ENDPOINT` override).
+In `supervisor.yaml` (see the
+[supervisor config](setup.md#config-file)), set `embedder.model_id` to the
+same hub ID. Change `embedder.model` too if the new model sits in a
+different hub cache root.
 
-### Step 3 — Restart `recall serve`
+### Step 3 — Restart the supervisor
+
+The supervisor reads `supervisor.yaml` only when it starts, and
+`recall supervise restart embedder` does not re-read it. Stop the supervisor
+and start it again (see
+[Start, stop and restart](setup.md#start-stop-and-restart)):
 
 ```
-recall serve [--state-dir <path>]
+recall supervise stop
+~/.local/bin/recall-supervise-start
 ```
 
-On startup:
+The supervisor launches the embedder with the new model, then the chunker,
+then `recall serve`. When serve starts:
 
-1. `model_config.yaml` is read and TEI is probed.
+1. `model_config.yaml` is read and the embedder is probed.
 2. The active model in the database is compared to `model_config.yaml`.
 3. Mismatch is detected automatically — no additional flag or command is
    needed.
-4. `recall serve` logs a startup routing decision to stderr:
+4. `recall serve` logs a startup routing decision to stderr, which the
+   supervisor writes to `serve.log` (see [Logs](setup.md#logs)):
    ```
    recall serve: startup routing: upgrade required (old="<old>", new="<new>"); will run upgrade engine concurrently with host
    ```
 5. The MCP surface starts immediately and responds to status queries
    while the upgrade runs in the background.
+
+Then run the [post-provisioning check](setup.md#post-provisioning-check):
+the embedder must report the new hub ID.
 
 ### During the upgrade window
 
@@ -97,9 +114,6 @@ While the upgrade is running:
   and fills in any messages that arrived at Slack during the outage.
 
 Expected downtime is proportional to corpus size and backend throughput.
-Observed on reference hardware (CPU sidecars, 2026-09-18): the upgrade
-finishes within the `make release-validate` run budget. For large corpora on
-GPU-backed sidecars, plan for 5–10 minutes.
 
 ### Completion
 

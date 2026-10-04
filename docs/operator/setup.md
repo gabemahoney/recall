@@ -9,6 +9,33 @@ directly from the shipped implementation.
 
 ---
 
+## Operator-only steps
+
+Only the operator performs the steps in this section. Agents never perform
+them, even when they can perform every step around them. Every other step in
+this guide can be done by an agent.
+
+### Pod resume
+
+**Operator-only.** Resume the pod that runs recall. Nothing else is needed to
+bring recall back: the desktop session's autostart runs the start command
+(see [Autostart at login](#autostart-at-login)), the start command starts the
+respawn loop, the loop starts the supervisor, and the supervisor starts the
+embedder, the chunker and `recall serve`. Then run the
+[post-provisioning check](#post-provisioning-check).
+
+### Rebuilding the GPU embedding binary
+
+**Operator-only.** Rebuild `embedder.binary`, the GPU build of the embedding
+server, only when the [provisioning](#provisioning) GPU attempt fails on both
+the system CUDA runtime and a fetched runtime. The rebuild needs a machine
+with CUDA 12.8 or later and is never done on the deployment host. Copy the new
+binary to the host, point `embedder.binary` at it, restart the supervisor
+(`recall supervise stop`, then the start command) and repeat the
+[GPU proof](#gpu-proof).
+
+---
+
 ## Install
 
 Prerequisites: Go, git and make. From a checkout whose HEAD is `main`'s
@@ -188,7 +215,7 @@ duration strings such as `90s`, `10m` or `1h30m`.
 | `serve.mcp_port` | Integer, 1-65535 | `7318` |
 | `embedder.binary` | Absolute path of the embedding sidecar's executable | Required |
 | `embedder.model` | Absolute path of the recall-owned hub cache root holding the embedding model | Required |
-| `embedder.model_id` | Hub model ID, such as `example-org/example-embedding-model`; never a local path (may not start with `/`, `.` or `~`); surrounding whitespace is trimmed | Required |
+| `embedder.model_id` | Hub model ID, such as `Qwen/Qwen3-Embedding-0.6B`; never a local path (may not start with `/`, `.` or `~`); surrounding whitespace is trimmed. Must equal `embedding_model` in `model_config.yaml` (see [Model identity](#model-identity)) | Required |
 | `embedder.port` | Integer, 1-65535 | `8080` |
 | `embedder.device` | One GPU or MIG device UUID as `nvidia-smi -L` prints it: `GPU-<uuid>` or `MIG-<uuid>`. Checked against `nvidia-smi -L` at every embedder launch: an unlisted device holds the embedder back (`not_started`, see [Health check](#health-check)) and is never replaced by another | None: at every embedder launch, the first MIG device `nvidia-smi -L` lists, else its first GPU |
 | `embedder.runtime_lib_dir` | Absolute path of a CUDA runtime library directory; its own entries must include no `libcuda.so*` | None |
@@ -208,21 +235,28 @@ The `serve.`, `embedder.` and `chunker.` keys sit under `serve:`,
 surface (see `--mcp-port`, §9). `serve.mcp_port`, `embedder.port` and
 `chunker.port`, defaults included, must all differ.
 
-A filled-in `embedder` and `chunker` section looks like this:
+A filled-in `embedder` and `chunker` section looks like this. The
+`<...>` values are placeholders for absolute paths on your host; the
+directory layout under `<recall sidecar dir>` is the one
+[provisioning](#provisioning) creates:
 
 ```yaml
 embedder:
-  binary: /opt/recall/sidecars/embedder/bin/text-embeddings-router
-  model: /opt/recall/models/hub
-  model_id: example-org/example-embedding-model
-  # device: GPU-<uuid>
-  # runtime_lib_dir: /opt/recall/sidecars/embedder/lib
+  binary: <absolute path of the GPU build of text-embeddings-router>
+  model: <recall sidecar dir>/hub
+  model_id: Qwen/Qwen3-Embedding-0.6B
+  # device: MIG-<uuid>
+  # runtime_lib_dir: <recall sidecar dir>/cuda-runtime
   # args: ["--max-batch-tokens", "16384"]
 
 chunker:
-  binary: /opt/recall/sidecars/chunker/bin/llama-server
-  model: /opt/recall/models/chunker/model-00001-of-00002.gguf
+  binary: <absolute path of llama-server>
+  model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
+  args: ["--n-gpu-layers", "0"]
 ```
+
+`chunker.args` must include `--n-gpu-layers 0` (see
+[§5](#5-chunking-sidecar-chunker)).
 
 #### Refusal
 
@@ -366,6 +400,41 @@ read other states:
 | embedder `not_started`, `DETAIL` `nvidia-smi -L output is not in the recognised format; backoff ...` | The listing has a GPU or MIG line recall does not parse, such as the legacy `MIG-GPU-<uuid>/<gi>/<ci>` form (conditions: [device selection](../architecture/supervisor.md#16-sidecar-children)). `supervisor.log` names the line number and quotes the line |
 | embedder `DETAIL` `device <uuid> (GPU <i>[, MIG device <j>])` | The device the embedder's current process was launched on, as `nvidia-smi -L` lists it: its UUID, its GPU index and, for a MIG device, its MIG device index. The operator's GPU proof matches the embedder's process against this device |
 | A child `stopped` | The child was stopped on purpose; it stays down until the next start |
+
+#### Post-provisioning check
+
+After [provisioning](#provisioning), after a model upgrade and after a pod
+resume, check three things. Replace `<embedder.port>` with the configured
+port (default `8080`).
+
+1. **Every child is running.** `recall status --state-dir <serve.state_dir>`
+   shows `supervisor: running` with a heartbeat no older than
+   `heartbeat_staleness`, and `chunker`, `embedder` and `serve` all
+   `running`, as in the healthy start above.
+2. **The embedder serves the configured model.** Both commands print the
+   same hub ID, byte for byte (see [Model identity](#model-identity)):
+
+   ```
+   curl -fsS http://127.0.0.1:<embedder.port>/info | python3 -c 'import json,sys; print(json.load(sys.stdin)["model_id"])'
+   sed -n 's/^embedding_model: *//p' <serve.state_dir>/model_config.yaml
+   ```
+
+   serve makes the same comparison when it starts with the embedder ready.
+   A serve that [started degraded](#children-and-start-order) skipped it, so
+   this check is the one that catches a mismatch. On a mismatch, correct
+   `embedder.model_id` or `embedding_model`, then run `recall supervise stop`
+   and the start command.
+3. **Free space is at or above the 8 GB floor**
+   ([Requirement B](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite)):
+
+   ```
+   df -h <serve.state_dir>
+   ```
+
+   `Avail` should be at least `8.0G`. Free space below the floor is reported
+   to the deployment's owner and stops nothing: recall keeps running and
+   ingesting. Record the reading in the rollout notes or the ticket, never in
+   a tracked file.
 
 ### Respawn loop
 
@@ -568,8 +637,8 @@ The supervisor runs only `recall` itself and the two configured binaries; it
 never runs an external sidecar start script. Starting a sidecar needs no
 network: the embedder loads its model from the hub cache at `embedder.model`
 and every model-hub lookup it attempts fails locally, and the chunker loads
-the local file `chunker.model`. Put the complete model in the hub cache
-before the first start.
+the local file `chunker.model`. [Provisioning](#provisioning) puts both
+models in place before the sidecars need them.
 
 Each child has its own relaunch policy:
 
@@ -752,11 +821,13 @@ No upgrade state is written until after the file is accepted.
 ### Schema
 
 ```yaml
-embedding_model: Qwen3-Embedding-0.6B
+embedding_model: Qwen/Qwen3-Embedding-0.6B
 ```
 
-The only required field is `embedding_model`. The value is compared
-byte-for-byte against the model identity reported by the TEI sidecar.
+The only required field is `embedding_model`. Its value is the embedding
+model's hub ID, the same value as `embedder.model_id` in `supervisor.yaml`
+(see [Model identity](#model-identity)). serve compares it byte for byte
+against the model identity the embedder reports.
 
 ### Four startup-refusal cases
 
@@ -768,14 +839,14 @@ to the database.
 |------|---------|----------------------|
 | (i) Missing file | `model_config.yaml` absent from the state directory | `model_config.yaml is missing: expected at <absolute-path>` |
 | (ii) Unparsable | File exists but is not valid YAML, or `embedding_model` is missing or empty | `model_config.yaml at <path> is unparsable: <reason>` |
-| (iii) Unservable | TEI backend responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
-| (iii) Unservable | TEI backend responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
+| (iii) Unservable | The embedder responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
+| (iii) Unservable | The embedder responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
 | (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is out of scope for v1 — pick a model with dimension 1024 or plan a full rebuild` |
 
-If the TEI backend is simply unreachable at startup (connection refused, 5xx,
+If the embedder is simply unreachable at startup (connection refused, 5xx,
 timeout), the process accepts the config and comes up with the embedder
 reported as down on the availability surface. Faults (iii) and (iv) only fire
-when the backend responds definitively.
+when the embedder responds definitively.
 
 ---
 
@@ -801,42 +872,44 @@ but no data will be ingested until credentials are provided).
 
 ---
 
-## 4. TEI sidecar (embedding model)
+## 4. Embedding sidecar (embedder)
 
-This section covers a foreground `recall serve` (§9), for which the operator
-starts TEI before `recall serve`. Under the [supervisor](#supervisor), the
-supervisor runs it as the embedder.
+**Model:** `Qwen/Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
+**Server:** the GPU build of TEI (`text-embeddings-router`)  
+**Port:** `embedder.port`, default `8080`, on `127.0.0.1`
 
-**Model:** `Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
-**Port:** `8080` (default; TEI binds `127.0.0.1:8080`)
+The [supervisor](#supervisor) launches the embedder from the `embedder` keys
+of its [config file](#config-file) and keeps it running. It runs on the GPU,
+on the device the [device rule](#device-rule) picks at each launch: one MIG
+device of a GPU partitioned into MIG devices, or a whole GPU when the host
+lists no MIG device. There is no CPU fallback. When the embedder cannot be
+started, status shows why (see [Health check](#health-check)), the
+supervisor retries under the restart backoff, and serve runs degraded.
 
-Example launch with GPU (L40):
+The embedder loads its model offline from the recall-owned hub cache at
+`embedder.model`; starting it downloads nothing.
+[Provisioning](#provisioning) fills that cache and proves the embedder runs
+on the GPU.
+
+The embedder's health endpoint is `GET /info`. The supervisor uses it for
+readiness, and serve's availability probe uses it to report the embedder up
+or down.
+
+The embedder is stateless with respect to the recall corpus. Restarting it
+(`recall supervise restart embedder`) loses no data.
+
+The supervisor points supervised serve at the embedder on `embedder.port`
+(see [Child environments](#child-environments)); to move it, change
+`embedder.port` and restart the supervisor. `RECALL_TEI_ENDPOINT` applies
+only to a foreground `recall serve` (§9) and one-shot commands such as
+`recall query` and `recall status`, when the embedder is not on the default
+port:
 
 ```
-text-embeddings-router \
-  --model-id Qwen3-Embedding-0.6B \
-  --port 8080
+export RECALL_TEI_ENDPOINT=http://127.0.0.1:<embedder.port>
 ```
 
-Example launch on CPU (float32, as observed in CI on 2026-09-18):
-
-```
-text-embeddings-router \
-  --model-id Qwen3-Embedding-0.6B \
-  --port 8080 \
-  --dtype float32
-```
-
-TEI is stateless with respect to the recall corpus. Killing and restarting it
-loses no data; `recall serve` detects availability via the `/info` health probe.
-
-Override the endpoint when TEI is on a non-default port:
-
-```
-export RECALL_TEI_ENDPOINT=http://127.0.0.1:9080
-```
-
-The TEI endpoint must be a loopback URL (`127.0.0.1`, `::1`, or `localhost`).
+The endpoint must be a loopback URL (`127.0.0.1`, `::1`, or `localhost`).
 Non-loopback endpoints are refused at construction.
 
 ### Embedder tier selection
@@ -884,13 +957,45 @@ offline without a GPU. It is not intended for production deployments.
 
 ---
 
-## 5. llama-server sidecar (chunking model)
+## 5. Chunking sidecar (chunker)
 
-Under the [supervisor](#supervisor), the supervisor runs llama-server as the
-chunker; the launch below is for a foreground `recall serve` (§9).
+**Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class, in two split
+parts  
+**Server:** llama-server, on the CPU  
+**Port:** `chunker.port`, default `8081`, on `127.0.0.1`
 
-**Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class  
-**Port:** `8081` (default; `recall` defaults to `http://127.0.0.1:8081`)
+The [supervisor](#supervisor) launches the chunker on the CPU from the
+`chunker` keys of its [config file](#config-file) and keeps it running.
+Nothing in the supervisor forces llama-server onto the CPU, and the
+llama-server binary on a host may be a CUDA build, which by default puts
+model layers on the GPU. `chunker.args` must therefore include
+`--n-gpu-layers 0`, which keeps every layer on the CPU with either build
+(llama-server's `-ngl, --gpu-layers, --n-gpu-layers N` option):
+
+```yaml
+chunker:
+  args: ["--n-gpu-layers", "0"]
+```
+
+Confirm a CPU-only start in `chunker.log` (see [Logs](#logs)) after the
+chunker reaches `running`:
+
+```
+grep -E 'offloaded [0-9]+/[0-9]+ layers to GPU|model buffer size' <log_dir>/chunker.log | tail -n 5
+```
+
+Read the lines from the latest start, the last ones printed. Every
+`model buffer size` line must name a CPU buffer (`CPU`, `CPU_Mapped` or
+`CPU_REPACK`), never a `CUDA` one. A CUDA build also prints
+`offloaded 0/<n> layers to GPU`; a CPU build prints no `offloaded` line. Any
+other count means layers went to the GPU: fix `chunker.args`, then run
+`recall supervise stop` and the start command (the supervisor reads its
+config only at start).
+
+`chunker.model` is the model's first part; llama-server finds and loads the
+other part itself. The parts stay as [provisioning](#provisioning) downloads
+them and are never merged. The chunker's health endpoint is `GET /health`,
+which answers 503 while the model loads.
 
 The chunker is a background pipeline worker that produces chunk rows (FTS and
 vector) from ingested items. Those chunk rows are used by the query path for
@@ -910,22 +1015,556 @@ chunker started (or while the chunker was lagged) accumulates a `pending_chunk`
 row that is processed on the next ChunkWorker drain cycle — no separate backfill
 path or operator action is required.
 
-Example launch:
+Like the embedder, the chunker is stateless. Restarting it
+(`recall supervise restart chunker`) loses no data.
+
+The supervisor points supervised serve at the chunker on `chunker.port`; to
+move it, change `chunker.port` and restart the supervisor.
+`RECALL_LLM_ENDPOINT` applies only to a foreground `recall serve` (§9) and
+one-shot commands such as `recall status`, when the chunker is not on the
+default port:
 
 ```
-llama-server \
-  --model Qwen2.5-7B-Instruct-Q5_K_M.gguf \
-  --port 8081 \
-  --host 127.0.0.1
+export RECALL_LLM_ENDPOINT=http://127.0.0.1:<chunker.port>
 ```
 
-Like TEI, llama-server is stateless. Killing and restarting it loses no data.
+---
 
-Override the endpoint when the server is on a non-default port:
+## Provisioning
+
+Provisioning puts in place exactly what the two sidecars need, in this order:
+
+1. [the embedding model](#step-1-embedding-model), into the recall-owned hub
+   cache;
+2. [the GPU attempt and proof](#step-2-gpu-attempt-and-proof), with the
+   embedding binary on the system's CUDA runtime;
+3. [a CUDA runtime of 12.8 or later](#step-3-cuda-runtime-only-if-step-2-failed),
+   only if step 2 failed, then the GPU attempt and proof again;
+4. [the chunking model](#step-4-chunking-model), as its split parts.
+
+The procedure is repeatable and idempotent: each step starts by checking
+whether it is already done, and a finished step changes nothing when run
+again. It reuses the sidecar binaries already on the host and leaves no
+archives and no build intermediates. It is the only thing that downloads
+anything; starting a sidecar never does. The [rules](#provisioning-rules)
+the steps follow are listed after them.
+
+### Before you start
+
+The commands below use these placeholders. Replace them with absolute paths
+on your host; they go into your own `supervisor.yaml`, never into a tracked
+file:
+
+| Placeholder | What it is |
+|-------------|------------|
+| `<recall sidecar dir>` | A recall-owned directory for the models and, if fetched, the CUDA runtime. Put it outside the state directory and outside every checkout, on the filesystem that holds the state directory |
+| `<embedder binary>` | The GPU build of TEI's `text-embeddings-router` already on the host (`embedder.binary`) |
+| `<chunker binary>` | llama-server already on the host (`chunker.binary`) |
+| `<serve.state_dir>` | The supervised state directory (see [Supervised state directory](#supervised-state-directory)) |
+| `<log_dir>` | The supervisor's log directory (see [Logs](#logs)) |
+
+Provisioning creates this layout:
 
 ```
-export RECALL_LLM_ENDPOINT=http://127.0.0.1:9081
+<recall sidecar dir>/
+  hub/            embedder.model, the embedding model's hub cache root
+  chunker/        the chunking model's two parts; chunker.model is the first
+  cuda-runtime/   embedder.runtime_lib_dir; only if step 3 runs
+  cuda-download/  step 3's archives; transient, deleted by step 3
 ```
+
+Check before step 1:
+
+- `curl`, `python3`, `tar` with xz support and `ldd` are installed.
+- `nvidia-smi` is found on the supervisor's minimal `PATH`. The supervisor
+  finds it only there, with no fixed-location fallback; when it is missing,
+  the embedder is never launched (`nvidia-smi -L could not be run`). This
+  must print a path:
+
+  ```
+  env -i PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v nvidia-smi'
+  ```
+
+- `nvidia-smi -L` lists the GPU, and its MIG devices when MIG is on.
+- recall is installed (see [Install](#install)). If a respawn loop is
+  already running, for example from the autostart entry, stop it first with
+  `recall supervise stop`; step 2 starts it.
+- Nothing listens on `embedder.port` or `chunker.port` (defaults `8080` and
+  `8081`). The supervisor never launches a sidecar on a port another process
+  holds (see [Port conflicts](#port-conflicts)). Check each port:
+
+  ```
+  ss -ltnp 'sport = :<embedder.port>'
+  ss -ltnp 'sport = :<chunker.port>'
+  ```
+
+  Each command prints only its header line
+  (`State Recv-Q Send-Q Local Address:Port Peer Address:Port Process`) when
+  the port is free. A `LISTEN` row means the port is held; its `Process`
+  column, as `users:(("<name>",pid=<pid>,fd=<fd>))`, names the holder (only
+  for processes you own; for another user's process it is empty). If the
+  holder is a sidecar you started by hand, stop it. Never stop or kill a
+  process you cannot identify as your own: tell the deployment's owner, or
+  set a free port in `supervisor.yaml`.
+
+Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
+layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
+and keep the chunker on the CPU with `--n-gpu-layers 0` (see
+[§5](#5-chunking-sidecar-chunker)):
+
+```yaml
+embedder:
+  binary: <embedder binary>
+  model: <recall sidecar dir>/hub
+  model_id: Qwen/Qwen3-Embedding-0.6B
+
+chunker:
+  binary: <chunker binary>
+  model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
+  args: ["--n-gpu-layers", "0"]
+```
+
+Write `model_config.yaml` (§2) into the state directory with the same hub
+ID, and create `<recall sidecar dir>`:
+
+```
+mkdir -p <recall sidecar dir> <serve.state_dir>
+echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > <serve.state_dir>/model_config.yaml
+```
+
+If `<serve.state_dir>` already holds a database that recorded a different
+`embedding_model`, for example a bare name without the `<org>/` prefix
+such as `Qwen3-Embedding-0.6B`, the
+first supervised start treats this as a model change and re-embeds
+everything (see the [upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does)).
+Use a fresh state directory, or accept that upgrade knowingly.
+
+### Disk pre-flight
+
+Run the pre-flight before every step. The free space on the filesystem that
+holds `<recall sidecar dir>` must be at least:
+
+```
+required = 8 GB floor + 0.5 GB projected database + 0.1 GB log cap + the step's own size
+         = 8.6 GB + the step's own size
+```
+
+The 8 GB floor is
+[Requirement B](../architecture/engineering-best-practices.md#requirement-b--pre-flight-disk-check-before-a-long-suite).
+The step's own size includes anything it downloads and deletes again. GB
+here is 2^30 bytes, the unit `df -h` reports. Read the free space as
+`Avail`:
+
+```
+df -h <recall sidecar dir>
+```
+
+| Step | Step's own size | Required free space |
+|------|-----------------|--------------------|
+| 1. Embedding model | 1.2 GB | 8.6 + 1.2 = **9.8 GB** |
+| 2. GPU attempt and proof | 0 GB (downloads nothing) | 8.6 + 0 = **8.6 GB** |
+| 3. CUDA runtime | 2.0 GB: about 1 GB of archives plus about 1 GB of extracted libraries | 8.6 + 2.0 = **10.6 GB** |
+| 4. Chunking model | 5.4 GB | 8.6 + 5.4 = **14.0 GB** |
+
+`Avail` already reflects the earlier steps, so each step only adds its own
+size. When `Avail` is below the step's requirement, the step does not run:
+stop and tell the deployment's owner. No step sweeps `~/.cache/go-build` or
+any other owner's cache to make room. Before a step that would take the
+filesystem past 70% used (used space plus the step's size, as a share of
+the size `df -h` reports), the disk watchdog's alert level, tell the
+deployment's owner first.
+
+Record each reading in the rollout notes or the ticket, never in a tracked
+file.
+
+### Footprint and peak
+
+| Item | Size on disk |
+|------|--------------|
+| Embedding model | about 1.2 GB |
+| Chunking model | about 5.4 GB, in two parts |
+| CUDA runtime | about 1 GB, only if step 3 fetched it |
+| Database | about 0.5 GB at 50,000 messages |
+| Logs | at most 0.1 GB |
+
+The CUDA runtime's archives (about 1 GB) exist only during step 3, beside the
+embedding model and the extracted libraries: about 3.2 GB in all. The peak
+added use is therefore the final footprint of the models and runtime: about
+**7.6 GB with the CUDA runtime** and about **6.6 GB without**, before
+database growth.
+
+### Step 1: embedding model
+
+Pre-flight: **9.8 GB** free.
+
+The step is done when the model's `refs/main` exists; it is written last,
+only after every file has arrived. Set the variables, then check:
+
+```
+model_id=Qwen/Qwen3-Embedding-0.6B
+hub=<recall sidecar dir>/hub
+repo="$hub/models--$(printf %s "$model_id" | sed 's#/#--#g')"
+ls -l "$repo/refs/main"
+```
+
+If it is missing, download every file of the model's hub repo at the
+current commit into the [hub-cache layout](#hub-cache-layout), then write
+`refs/main`. The subshell stops at the first failure, before `refs/main` is
+written:
+
+```
+(
+  set -euo pipefail
+  commit=$(curl -fsS "https://huggingface.co/api/models/$model_id/revision/main" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+  snap="$repo/snapshots/$commit"
+  curl -fsS "https://huggingface.co/api/models/$model_id/revision/$commit" \
+    | python3 -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' \
+    | while IFS= read -r f; do
+        mkdir -p "$(dirname "$snap/$f")"
+        curl -fsSL --retry 3 -o "$snap/$f" "https://huggingface.co/$model_id/resolve/$commit/$f"
+      done
+  mkdir -p "$repo/refs"
+  printf %s "$commit" > "$repo/refs/main"
+)
+```
+
+Check the result. `refs/main` holds the 40-character commit with no trailing
+newline, and the snapshot holds the model's files:
+
+```
+wc -c < "$repo/refs/main"
+ls -R "$repo/snapshots"
+```
+
+The first command prints `40`. If a download was interrupted before
+`refs/main` was written, remove the partial model by its exact path and run
+the step again:
+
+```
+rm -rf -- "$repo"
+```
+
+### Step 2: GPU attempt and proof
+
+Pre-flight: **8.6 GB** free.
+
+The step is done when the [GPU proof](#gpu-proof) has passed and is recorded.
+
+1. Check that the embedder binary's CUDA libraries resolve on the system
+   runtime, and none from a CUDA `compat` directory (see
+   [No `compat` directory](#no-compat-directory)):
+
+   ```
+   env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r <embedder binary> | grep -E 'libcudart|libcublas|libcurand|compat|not found'
+   ```
+
+   Each of `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` and
+   `libcurand.so.10` must resolve to a path, no line may read `not found`,
+   and no path may contain `compat`.
+2. Take the "before" readings of the [GPU proof](#gpu-proof) while the
+   embedder is not running (before the start below; when running the step
+   again, after `recall supervise stop`): run plain `nvidia-smi`, and record
+   how many lines `embedder.log` already holds. The log is appended to
+   across launches with no per-launch marker, so the proof reads only the
+   lines after this mark (0 when there is no log yet). Run the proof in the
+   same shell, or note the value and set `embedder_log_mark` to it again:
+
+   ```
+   nvidia-smi
+   embedder_log_mark=$(wc -l 2>/dev/null < <log_dir>/embedder.log || echo 0)
+   ```
+3. Start the supervisor:
+
+   ```
+   ~/.local/bin/recall-supervise-start
+   ```
+
+   The chunker cannot start yet: its model arrives in step 4. Until then it
+   shows `backoff` in status, and serve starts degraded once
+   `readiness_bound` expires. That is expected.
+4. Wait for the embedder to show `running` in
+   `recall status --state-dir <serve.state_dir>`, then run the
+   [GPU proof](#gpu-proof).
+
+When the proof passes, record its evidence and go to step 4. When it fails:
+
+- The embedder is `not_started` with a device reason: fix the cause the
+  [health check](#health-check) table names. A CUDA runtime does not help.
+- The embedder (or the chunker) shows `port_conflict`: another process
+  holds its port (see [Port conflicts](#port-conflicts) and
+  [Before you start](#before-you-start)). Stop a sidecar you started by
+  hand, then run `recall supervise restart <sidecar>`. Never stop or kill a
+  process you cannot identify as your own: tell the deployment's owner.
+- Status shows a whole GPU (`device GPU-<uuid> (GPU <i>)`, no MIG device)
+  and plain `nvidia-smi` shows MIG enabled on that GPU (`Enabled` in the
+  upper table's `MIG M.` column) while `nvidia-smi -L` lists no MIG device
+  under it: TEI cannot use a MIG-enabled GPU without a MIG device, and
+  neither a CUDA runtime nor a rebuild fixes that. Stop and tell the
+  deployment's owner.
+- Otherwise, the embedder log shows `Using CPU instead` while status shows
+  a device (see the [GPU proof](#gpu-proof)), or the embedder exits with a CUDA error,
+  or step 2.1 found a library `not found`: go to step 3.
+
+### Step 3: CUDA runtime (only if step 2 failed)
+
+Pre-flight: **10.6 GB** free.
+
+Skip this step when step 2 passed. It fetches a CUDA runtime of version 12.8
+or later, without root, into the recall-owned `<recall sidecar dir>/cuda-runtime`.
+Only the four libraries the embedder needs are extracted, and the downloaded
+archives are deleted. The step is done when that directory holds the four
+libraries and the download directory is gone.
+
+Set the variables. `<release>` is a CUDA release of 12.8 or later that has a
+`redistrib_<release>.json` manifest at the `base` URL, such as `12.8.1`:
+
+```
+rt=<recall sidecar dir>/cuda-runtime
+dl=<recall sidecar dir>/cuda-download
+release=<release>
+base=https://developer.download.nvidia.com/compute/cuda/redist
+```
+
+Download the three archives that hold the four libraries:
+
+```
+(
+  set -euo pipefail
+  mkdir -p "$rt" "$dl"
+  curl -fsS "$base/redistrib_$release.json" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d[k]["linux-x86_64"]["relative_path"] for k in ("cuda_cudart","libcublas","libcurand")))' \
+    | while IFS= read -r p; do
+        curl -fsSL --retry 3 -o "$dl/$(basename "$p")" "$base/$p"
+      done
+)
+```
+
+Extract only the four libraries, then delete the archives and the download
+directory. The subshell stops at the first failure, so a failed extract
+leaves the archives in place; fix the cause and run this block again:
+
+```
+(
+  set -eu
+  tar -xJf "$dl"/cuda_cudart-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcudart.so.12*'
+  tar -xJf "$dl"/libcublas-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcublas.so.12*' '*/lib/libcublasLt.so.12*'
+  tar -xJf "$dl"/libcurand-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcurand.so.10*'
+  rm -- "$dl"/*.tar.xz
+  rmdir -- "$dl"
+)
+```
+
+Check that the directory holds only those libraries (each as its `.so.N`
+name and its full version name), no `libcuda.so*` entry, and that the
+embedder binary resolves them from there:
+
+```
+ls "$rt"
+env -i PATH=/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH="$rt" ldd -r <embedder binary> | grep -E 'libcudart|libcublas|libcurand|compat|not found'
+```
+
+Every one of the four must resolve inside `$rt`, with no `not found` and no
+`compat` line. Then set `embedder.runtime_lib_dir` in `supervisor.yaml`:
+
+```yaml
+embedder:
+  runtime_lib_dir: <recall sidecar dir>/cuda-runtime
+```
+
+The supervisor reads its config only at start, so restart it, taking
+step 2.2's "before" readings again (both `nvidia-smi` and
+`embedder_log_mark`) between the stop and the start, then repeat step 2's
+[GPU proof](#gpu-proof):
+
+```
+recall supervise stop
+nvidia-smi
+embedder_log_mark=$(wc -l 2>/dev/null < <log_dir>/embedder.log || echo 0)
+~/.local/bin/recall-supervise-start
+```
+
+If the proof fails again, stop and tell the deployment's owner: the embedder
+binary needs a [rebuild](#rebuilding-the-gpu-embedding-binary), which is
+operator-only.
+
+### Step 4: chunking model
+
+Pre-flight: **14.0 GB** free.
+
+Download the chunking model's two split GGUF parts. llama-server loads the
+parts directly from the first one; never merge them. Each part is written
+under a `.partial` name and renamed when complete, so the step is done when
+both parts exist under their own names, and running it again downloads only
+what is missing:
+
+```
+chunker_dir=<recall sidecar dir>/chunker
+gguf_repo=Qwen/Qwen2.5-7B-Instruct-GGUF
+(
+  set -eu
+  mkdir -p "$chunker_dir"
+  for part in qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf qwen2.5-7b-instruct-q5_k_m-00002-of-00002.gguf; do
+    [ -e "$chunker_dir/$part" ] && continue
+    curl -fsSL --retry 3 -o "$chunker_dir/$part.partial" "https://huggingface.co/$gguf_repo/resolve/main/$part"
+    mv -- "$chunker_dir/$part.partial" "$chunker_dir/$part"
+  done
+)
+ls -l "$chunker_dir"
+```
+
+`chunker.model` already names the first part. Launch the chunker at once
+instead of waiting for its next backoff attempt:
+
+```
+recall supervise restart chunker
+```
+
+The chunker shows `waiting` while the model loads, then `running`. Then
+confirm in `chunker.log` that it started CPU-only (see
+[§5](#5-chunking-sidecar-chunker)).
+
+### GPU proof
+
+The GPU proof shows that the embedder serves from the GPU device the
+supervisor picked. Record all three checks as evidence in the rollout notes
+or the ticket (device UUIDs and readings never go into a tracked file). All
+three must pass.
+
+1. **The embedder log names CUDA.** The embedder's log (`embedder.log`, see
+   [Logs](#logs)) is appended to across launches, so earlier launches' lines
+   stay in it. Read only the lines written after `embedder_log_mark`, the
+   line count recorded with the "before" reading (step 2.2). If the log has
+   rotated since then (it now holds fewer lines than the mark), read the
+   whole current file instead:
+
+   ```
+   embedder_log_lines=$(wc -l < <log_dir>/embedder.log)
+   if [ "$embedder_log_lines" -lt "$embedder_log_mark" ]; then embedder_log_from=1; else embedder_log_from=$((embedder_log_mark + 1)); fi
+   tail -n +"$embedder_log_from" <log_dir>/embedder.log \
+     | grep -E 'Starting .* on Cuda|on Cpu|Could not find a compatible CUDA device|Using CPU instead'
+   ```
+
+   Exactly one line may appear, TEI's `Starting ... on Cuda` line. No
+   `on Cuda` line means the launch did not get that far; more than one means
+   the embedder was launched more than once since the mark, so check its
+   restarts in status and `supervisor.log` before taking the proof again.
+
+   TEI's GPU build falls back to the CPU on its own when it finds no usable CUDA device, for example a GPU with MIG
+   enabled but no MIG device: it logs `Could not find a compatible CUDA
+   device on host` and then `Using CPU instead`, and keeps serving. The
+   supervisor cannot see that from outside the process, so either line means
+   **the proof failed**, even though status shows the embedder `running`.
+2. **The selected device's used memory rises.** Find the device the
+   embedder was launched on in status: the embedder's `DETAIL`
+   `device <uuid> (GPU <i>, MIG device <j>)`, or in
+   `recall status --state-dir <serve.state_dir> --json` the embedder's
+   `device` object (`uuid`, `gpu_index`, `mig_device_index`). Confirm with
+   `nvidia-smi -L` that this UUID is listed as `MIG ... Device <j>` under
+   `GPU <i>`. Then run plain `nvidia-smi`:
+
+   ```
+   nvidia-smi
+   ```
+
+   In its "MIG devices" table, read the row whose `GPU` column is `<i>` and
+   whose `MIG Dev` column is `<j>`. Its used `Memory-Usage` must have risen,
+   by roughly the model's size (about 1.2 GB) or more, compared with the
+   reading taken before the embedder started. For a whole GPU (no `mig_device_index`)
+   read GPU `<i>`'s `Memory-Usage` in the upper table instead.
+
+   These `nvidia-smi` forms do not work in a pod that exposes the GPU as MIG
+   devices, so the proof never uses them: `nvidia-smi --query-compute-apps`
+   (it returns `[Insufficient Permissions]`), `--query-gpu=memory.used`,
+   `-q -d MEMORY` and `-i <MIG-UUID>`.
+3. **A test embed returns a 1024-dimensional vector.** This prints `1024`:
+
+   ```
+   curl -fsS http://127.0.0.1:<embedder.port>/embed -H 'Content-Type: application/json' -d '{"inputs":"recall GPU proof"}' \
+     | python3 -c 'import json,sys; print(len(json.load(sys.stdin)[0]))'
+   ```
+
+### Provisioning rules
+
+#### Device rule
+
+- At every embedder launch, the supervisor runs `nvidia-smi -L` and picks the
+  first MIG device it lists, or its first GPU when it lists no MIG device.
+- `embedder.device` overrides the pick with one GPU or MIG UUID. The override
+  is used only when `nvidia-smi -L` lists it.
+- An override `nvidia-smi -L` does not list, or a listing with no device,
+  leaves the embedder `not_started` with the reason in status (see the
+  [health check](#health-check) table). The supervisor never moves the
+  embedder to another device. It checks again at each relaunch attempt,
+  under the restart backoff, and serve starts degraded once
+  `readiness_bound` expires.
+- The supervisor never runs a CPU build of the embedder and never falls back
+  to the CPU. TEI's own CPU fallback inside its process is caught by the
+  [GPU proof](#gpu-proof).
+- No device UUID is written anywhere but your own `supervisor.yaml`, and
+  only when you set the override.
+
+#### CUDA runtime fallback
+
+The embedder binary runs first on the system's CUDA runtime (step 2). Only
+if that fails does step 3 fetch a CUDA runtime of 12.8 or later into a
+recall-owned directory, with only its four libraries (`libcudart.so.12`,
+`libcublas.so.12`, `libcublasLt.so.12`, `libcurand.so.10`) and no archives
+left behind. `embedder.runtime_lib_dir` then points the embedder at it. The
+supervisor never fetches anything. If the fetched runtime fails too, the
+binary is rebuilt on another machine, an
+[operator-only step](#rebuilding-the-gpu-embedding-binary).
+
+#### No `compat` directory
+
+No child's library search path ever includes a CUDA `compat` directory. A
+`compat` directory holds a forward-compatibility `libcuda` that overrides the
+host driver's own and breaks GPU start-up when the two do not match. The
+supervisor gives only the embedder a library search path, and only
+`embedder.runtime_lib_dir`; it refuses a `runtime_lib_dir` that directly
+holds a `libcuda.so*` entry (see [Refusal](#refusal)). Never point
+`runtime_lib_dir` at a `compat` directory and never copy `libcuda.so*` into
+it.
+
+#### Model identity
+
+- `embedding_model` in `model_config.yaml` equals `embedder.model_id` in
+  `supervisor.yaml`: the embedding model's hub ID, such as
+  `Qwen/Qwen3-Embedding-0.6B`, never a filesystem path.
+- The supervisor passes `embedder.model_id` as the embedder's `--model-id`,
+  and the embedder reports that value verbatim as `model_id` on `/info`. Its
+  identity therefore stays the same wherever the hub cache sits.
+- serve compares `embedding_model` with the reported identity byte for byte
+  at start. A degraded start skips that compare, so the
+  [post-provisioning health check](#post-provisioning-check) compares them
+  too.
+
+#### Hub-cache layout
+
+`embedder.model` is a hub cache root, passed to the embedder as
+`--huggingface-hub-cache`. For a model with hub ID `<org>/<name>` it holds:
+
+- `models--<org>--<name>/refs/main`: exactly the commit hash the model was
+  fetched at, with no trailing newline (the embedder uses the file's content
+  verbatim);
+- `models--<org>--<name>/snapshots/<commit>/`: every file in the model's hub
+  repo at that commit, subdirectories included.
+
+The embedder takes every file from the cache. At each start it also asks for
+`sentence_bert_config.json` and other `sentence_*_config.json` files the
+model does not ship; with the hub endpoint closed (see
+[Child environments](#child-environments)), those lookups fail locally and
+download nothing. Never write a stub `sentence_*_config.json` into the cache
+to silence them: the embedder takes `max_seq_length` from such a file, so a
+stub would silently cap the length of embedded text.
+
+### After provisioning
+
+Run the [post-provisioning health check](#post-provisioning-check): all three
+children running, the embedder's identity equal to `model_config.yaml`, and
+free space against the floor. Then run the [drain run](#drain-run), before any
+Slack connector is enabled. At its full size it needs **9.81 GB** free; it
+has its own [pre-flight](#pre-flight).
 
 ---
 
@@ -943,7 +1582,7 @@ and chunks them while the driver times both queues.
 
 ### When and where
 
-Run it once, right after provisioning the sidecars (§4, §5), and before any
+Run it once, right after [provisioning](#provisioning), and before any
 Slack connector is enabled.
 
 The run never touches production:
@@ -1321,7 +1960,7 @@ environment variable can move it off the loopback interface.
 
 On first startup with a fresh state directory:
 
-1. `model_config.yaml` is read and TEI is probed.
+1. `model_config.yaml` is read and the embedder is probed.
 2. The database is opened and the active model ID is initialized.
 3. A cold-start Slack backfill runs (if `slackdump` is configured and no
    Slack items exist).
@@ -1371,30 +2010,26 @@ make release-validate
 
 This command:
 
-1. Probes TEI (`http://127.0.0.1:8080/info`) and llama-server
+1. Probes the embedder (`http://127.0.0.1:8080/info`) and the chunker
    (`http://127.0.0.1:8081/health`) — fails within ~10 s if either is
    unreachable.
 2. Builds the `recall` binary.
-3. Runs the release-tagged acceptance suite against the live sidecars.
+3. Runs the release-tagged acceptance suite against the live sidecars the
+   supervisor runs: the embedder on the GPU and the chunker on the CPU.
 
-Override endpoints or the drain budget when sidecars are on non-default
-ports or a slower box needs more time:
+Override endpoints or the drain budget when `embedder.port` or
+`chunker.port` is not the default, or a slower box needs more time:
 
 ```
 make release-validate \
-  RECALL_TEI_ENDPOINT=http://127.0.0.1:9080 \
-  RECALL_LLM_ENDPOINT=http://127.0.0.1:9081 \
+  RECALL_TEI_ENDPOINT=http://127.0.0.1:<embedder.port> \
+  RECALL_LLM_ENDPOINT=http://127.0.0.1:<chunker.port> \
   RECALL_RELEASE_DRAIN_TIMEOUT=1h
 ```
 
 `RECALL_RELEASE_DRAIN_TIMEOUT` is a Go duration string (e.g. `"1h"`,
 `"45m"`) that overrides the testkit corpus load-and-drain default budget
 at process scope. See the Makefile header for authoritative wording.
-
-Observed runtimes:
-
-- GPU-backed (TEI on L40, llama-server GPU-offloaded): ~5–10 minutes
-- CPU-backed (TEI v1.9.4 CPU float32, llama.cpp CPU-only): ~1 m 37 s
 
 `make release-validate` exiting 0 is the authoritative gate: every
 release-tagged test passed and the deployment is valid to ship.

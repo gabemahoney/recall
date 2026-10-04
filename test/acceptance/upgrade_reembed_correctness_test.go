@@ -135,7 +135,12 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	// the DB has flipped to newModel AND upgrade_state is absent so
 	// the Phase-3 assertions below operate on stable post-upgrade
 	// state. See waitForUpgradeAbsent for the full race analysis.
+	// waitForOldModelRowsGone bridges the window between the flip
+	// transaction (which clears upgrade_state) and the deferred
+	// DeleteSupersededVectors pass; a deletion that never lands still
+	// fails, via its deadline.
 	waitForUpgradeAbsent(t, h, newModel)
+	waitForOldModelRowsGone(t, h, oldModel)
 
 	// Phase 3: assertions.
 

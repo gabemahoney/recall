@@ -25,23 +25,20 @@
 # Exit codes: zero if every release-tagged acceptance test passes; non-zero
 # on any failure (sidecar unreachable, build failure, test failure).
 #
+# Deployment validated: the sidecars the recall supervisor runs — the
+# embedder (TEI) on a GPU (a MIG device or a whole GPU; never on the CPU)
+# and the chunker (llama-server) on the CPU. Both MUST be live before this
+# target runs; release validation needs the embedder and the chunker.
+#
 # Runtime: the reachability probe returns in ~1s on a warm loopback backend
 # and fails fast within ~10s when a backend is missing. Full test-suite
-# runtime depends on the corpus + real backend throughput:
-#
-#   - GPU-backed sidecars (TEI on L40, llama-server GPU-offloaded):
-#     ~5-10 minutes end to end.
-#   - CPU-backed sidecars (TEI CPU float32, llama-cpp CPU-only): observed
-#     1m37s wall-clock on this box (2026-09-18; TEI v1.9.4 CPU float32
-#     Qwen3-Embedding-0.6B on :8080, llama.cpp llama-server Qwen2.5-7B-
-#     Instruct Q5_K_M on :8081; test phase 97s, 370 subtests). Runtime
-#     scales with corpus size and backend throughput; the RELEASE_TEST_TIMEOUT
-#     ceiling below is deliberately generous to accommodate slower boxes
-#     or larger corpora.
+# runtime scales with corpus size and backend throughput; the
+# RELEASE_TEST_TIMEOUT ceiling below is deliberately generous to accommodate
+# slower hosts or larger corpora.
 #
 # Drain-budget override: set RECALL_RELEASE_DRAIN_TIMEOUT (Go duration
 # string, e.g. "1h", "45m") to override the testkit default at process
-# scope. Prefer this over editing constants when tuning on a specific box.
+# scope. Prefer this over editing constants when tuning for a given host.
 #
 # ---------------------------------------------------------------------------
 # Build-tag isolation
@@ -65,9 +62,8 @@ RELEASE_PROBE_TIMEOUT ?= 5
 # query so the budget is generous; a wedged test still surfaces via this
 # ceiling rather than hanging CI indefinitely. The target requires real local
 # sidecars and is NOT part of untagged CI runs (untagged `go test ./...`
-# never dials backends). Observed CPU-sidecar runtime is ~1m37s on reference
-# hardware (see Runtime note above); 90m is deliberately generous so slower
-# boxes or larger corpora do not false-trip the timeout.
+# never dials backends). 90m is deliberately generous so slower hosts or
+# larger corpora do not false-trip the timeout (see Runtime note above).
 RELEASE_TEST_TIMEOUT ?= 90m
 
 # The release-tagged acceptance package.
