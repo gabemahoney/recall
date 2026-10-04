@@ -10,6 +10,12 @@ package testkit_test
 //     without wedging /embed.
 //   - FakeLlamaServer.SetHealthy flips ProbeChunker up/down.
 //   - FakeLlamaServer.SetHang blocks longer than DefaultProbeTimeout.
+//   - FakeLlamaServer /completion: answers the boundary-decision and
+//     summary schemas through the production llm client in
+//     llama-server's wire shape, deterministically; rejects a non-POST
+//     (405) and a bad body, empty prompt, missing or unknown schema
+//     (400) in llama-server's error envelope; ignores SetHealthy and
+//     SetHang; Completions counts only answered requests.
 //   - FakeTail.SetConnected / SetGapRepairComplete flip ProbeTail.
 //   - SeedUpgradeState round-trips through the availability reader.
 //   - DBFault.SetDown flips ProbeDB up/down while other probes still
@@ -22,6 +28,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +36,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/llm"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -134,6 +142,215 @@ func TestFakeLlamaServer_SetHang_ExceedsProbeTimeout(t *testing.T) {
 	}
 	if elapsed < availability.DefaultProbeTimeout {
 		t.Fatalf("hang returned in %s; want >= DefaultProbeTimeout=%s", elapsed, availability.DefaultProbeTimeout)
+	}
+}
+
+// decisionsSchema and summarySchema have the shape of the chunker's
+// boundary-batch and topic-summary schemas (internal/worker), which
+// the fake dispatches on.
+func decisionsSchema(n int) map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"decisions": map[string]any{
+				"type": "array", "minItems": n, "maxItems": n,
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"index": map[string]any{"type": "integer", "minimum": 1, "maximum": n},
+						"split": map[string]any{"type": "boolean"},
+					},
+					"required": []string{"index", "split"},
+				},
+			},
+		},
+		"required": []string{"decisions"},
+	}
+}
+
+func summarySchema() map[string]any {
+	return map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"summary": map[string]any{"type": "string"}},
+		"required":   []string{"summary"},
+	}
+}
+
+// completionClient is the production llama-server client pointed at f.
+func completionClient(t *testing.T, f *testkit.FakeLlamaServer) *llm.HTTPClient {
+	t.Helper()
+	c, err := llm.New(llm.Options{BaseURL: f.URL})
+	if err != nil {
+		t.Fatalf("llm.New(%s): %v", f.URL, err)
+	}
+	return c
+}
+
+type decisionsAnswer struct {
+	Decisions []struct {
+		Index int  `json:"index"`
+		Split bool `json:"split"`
+	} `json:"decisions"`
+}
+
+type summaryAnswer struct {
+	Summary string `json:"summary"`
+}
+
+func TestFakeLlamaServer_Completion_AnswersWorkerSchemas(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeLlamaServer(t)
+	c := completionClient(t, f)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	var d decisionsAnswer
+	if err := c.Complete(ctx, llm.CompletionRequest{Prompt: "boundary batch prompt", Schema: decisionsSchema(3)}, &d); err != nil {
+		t.Fatalf("Complete(decisions): %v", err)
+	}
+	if len(d.Decisions) != 3 {
+		t.Fatalf("decisions = %+v; want exactly minItems (3)", d.Decisions)
+	}
+	for i, dec := range d.Decisions {
+		if dec.Index != i+1 || !dec.Split {
+			t.Fatalf("decision %d = %+v; want index %d, split true", i, dec, i+1)
+		}
+	}
+
+	prompt := "summarise the alpha bravo charlie exchange"
+	var s1, s2, other summaryAnswer
+	for _, call := range []struct {
+		prompt string
+		dst    *summaryAnswer
+	}{{prompt, &s1}, {prompt, &s2}, {"summarise the delta echo foxtrot exchange", &other}} {
+		if err := c.Complete(ctx, llm.CompletionRequest{Prompt: call.prompt, Schema: summarySchema()}, call.dst); err != nil {
+			t.Fatalf("Complete(summary, %q): %v", call.prompt, err)
+		}
+	}
+	if s1.Summary == "" || strings.ContainsAny(s1.Summary, "\r\n") {
+		t.Fatalf("summary %q; want a non-empty single line", s1.Summary)
+	}
+	if s1 != s2 {
+		t.Fatalf("one prompt, two summaries: %q vs %q", s1.Summary, s2.Summary)
+	}
+	if other == s1 {
+		t.Fatalf("different prompts gave the same summary %q; it must derive from the prompt", s1.Summary)
+	}
+	if got := f.Completions(); got != 4 {
+		t.Fatalf("Completions() = %d; want 4", got)
+	}
+}
+
+func TestFakeLlamaServer_Completion_WireShape(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeLlamaServer(t)
+	body, _ := json.Marshal(map[string]any{"prompt": "p", "json_schema": decisionsSchema(2), "n_predict": 64})
+	resp, err := http.Post(f.URL+"/completion", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /completion: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("status %d, content type %q; want 200 application/json", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var wire struct {
+		Content    *string `json:"content"`
+		Stop       bool    `json:"stop"`
+		StoppedEOS bool    `json:"stopped_eos"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&wire); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if wire.Content == nil || !wire.Stop || !wire.StoppedEOS {
+		t.Fatalf("response %+v; want a content string with stop and stopped_eos true", wire)
+	}
+	var d decisionsAnswer
+	if err := json.Unmarshal([]byte(*wire.Content), &d); err != nil || len(d.Decisions) != 2 {
+		t.Fatalf("content %q is not two decisions as a JSON string (err %v)", *wire.Content, err)
+	}
+}
+
+func TestFakeLlamaServer_Completion_RejectsBadRequests(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeLlamaServer(t)
+	cases := []struct {
+		name   string
+		method string
+		body   string
+		want   int
+	}{
+		{"GET", http.MethodGet, "", http.StatusMethodNotAllowed},
+		{"PUT", http.MethodPut, `{"prompt":"p","json_schema":{}}`, http.StatusMethodNotAllowed},
+		{"undecodable body", http.MethodPost, `{"prompt":`, http.StatusBadRequest},
+		{"empty prompt", http.MethodPost, `{"prompt":"","json_schema":{"properties":{"summary":{"type":"string"}}}}`, http.StatusBadRequest},
+		{"missing json_schema", http.MethodPost, `{"prompt":"p"}`, http.StatusBadRequest},
+		{"null json_schema", http.MethodPost, `{"prompt":"p","json_schema":null}`, http.StatusBadRequest},
+		{"schema with neither property", http.MethodPost, `{"prompt":"p","json_schema":{"properties":{"other":{"type":"string"}}}}`, http.StatusBadRequest},
+		{"decisions schema without a count", http.MethodPost, `{"prompt":"p","json_schema":{"properties":{"decisions":{"type":"array"}}}}`, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, f.URL+"/completion", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /completion: %v", tc.method, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status %d; want %d", resp.StatusCode, tc.want)
+			}
+			if tc.want == http.StatusMethodNotAllowed && resp.Header.Get("Allow") != http.MethodPost {
+				t.Fatalf("Allow header %q; want POST", resp.Header.Get("Allow"))
+			}
+			var env struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || env.Error.Message == "" {
+				t.Fatalf("body is not llama-server's error envelope with a message (err %v)", err)
+			}
+		})
+	}
+	if got := f.Completions(); got != 0 {
+		t.Fatalf("Completions() = %d after only rejected requests; want 0", got)
+	}
+
+	// The production client sees a rejection, not a malformed answer.
+	err := completionClient(t, f).Complete(context.Background(), llm.CompletionRequest{
+		Prompt: "p", Schema: map[string]any{"properties": map[string]any{"other": map[string]any{}}},
+	}, &summaryAnswer{})
+	if !llm.IsBackendRejectedRequest(err) {
+		t.Fatalf("client error for an unknown schema = %v; want a backend-rejected-request error", err)
+	}
+}
+
+func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeLlamaServer(t)
+	f.SetHealthy(false)
+	f.SetHang(true)
+	defer f.SetHang(false)
+	c := completionClient(t, f)
+
+	// Well under the hang's safety bound: a hung /completion would miss it.
+	ctx, cancel := context.WithTimeout(context.Background(), availability.DefaultProbeTimeout)
+	defer cancel()
+	var s summaryAnswer
+	if err := c.Complete(ctx, llm.CompletionRequest{Prompt: "still answering", Schema: summarySchema()}, &s); err != nil {
+		t.Fatalf("Complete while /health is down and hung: %v", err)
+	}
+	if f.Completions() != 1 {
+		t.Fatalf("Completions() = %d; want 1", f.Completions())
+	}
+	// The faults still hold on /health.
+	hctx, hcancel := probeCtx(t)
+	defer hcancel()
+	if got := (&availability.Probes{Chunker: f.HealthChecker()}).ProbeChunker(hctx); got.Up {
+		t.Fatalf("ProbeChunker = %+v while down and hung; want down", got)
 	}
 }
 
