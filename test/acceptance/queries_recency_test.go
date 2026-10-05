@@ -78,7 +78,7 @@ func runQueryPage(t *testing.T, h *testkit.Handle, spec core.FilterSpec, mode co
 		Text:         text,
 		Mode:         mode,
 		HalfLifeDays: halfLifeDays,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.QueryPage: %v", err)
 	}

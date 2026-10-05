@@ -90,7 +90,7 @@ func TestQueryPage_EmptyResultSet(t *testing.T) {
 		MaxTotal:  20,
 		Text:      testkit.TokenAbsent,
 		Mode:      coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestQueryPage_ExactlyOnePage(t *testing.T) {
 		MaxTotal:  50,
 		Text:      testkit.TokenSolo,
 		Mode:      coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestQueryPage_DeliveredCountAccumulation(t *testing.T) {
 	pages := 0
 	ctx := context.Background()
 	for {
-		page, err := core.QueryPage(ctx, h.Store, req)
+		page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 		if err != nil {
 			t.Fatalf("QueryPage page %d: %v", pages+1, err)
 		}
@@ -225,7 +225,7 @@ func TestQueryPage_QuotaExhaustedResume_ReturnsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeCursor: %v", err)
 	}
-	page, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: token})
+	page, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: token}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage(over-cap cursor): %v", err)
 	}
@@ -319,7 +319,7 @@ func TestQueryPage_HasMoreLogic(t *testing.T) {
 				KHasValue: true,
 				MaxTotal:  tc.maxTotal,
 				Mode:      coretype.RetrievalModeBrowse,
-			})
+			}, testkit.OpenVisibility)
 			if err != nil {
 				t.Fatalf("QueryPage: %v", err)
 			}

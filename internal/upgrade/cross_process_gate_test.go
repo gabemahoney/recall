@@ -174,7 +174,7 @@ func dummyIngestEvent() ingest.Event {
 func assertQueryRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov availability.Probes, wantReason string) {
 	t.Helper()
 	req := core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}
-	envs, err := core.Query(ctx, nil, req, core.WithAvailability(prov))
+	envs, err := core.Query(ctx, nil, req, testkit.OpenVisibility, core.WithAvailability(prov))
 	if envs != nil {
 		t.Fatalf("query: expected nil envelopes on refusal, got %d", len(envs))
 	}
@@ -428,7 +428,7 @@ func TestCrossProcess_DurableGate_ClearAllowsSecondHandleAgain(t *testing.T) {
 func assertQueryRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov availability.Probes) {
 	t.Helper()
 	req := core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}
-	envs, err := core.Query(ctx, nil, req, core.WithAvailability(prov))
+	envs, err := core.Query(ctx, nil, req, testkit.OpenVisibility, core.WithAvailability(prov))
 	if envs != nil {
 		t.Fatalf("query (churn): expected nil envelopes on refusal, got %d", len(envs))
 	}

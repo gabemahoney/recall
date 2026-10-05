@@ -55,7 +55,17 @@ import (
 // zero-length slice, per the same invariant Query holds). NextCursor
 // is nil on the final page so JSON serialization omits the key
 // entirely (design pin: cursor field ABSENT, not present-but-empty).
-func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...QueryOption) (*Page, error) {
+//
+// vis is the required visibility decision (visibility.go). The access gate
+// runs first, then the missing-decision check (the zero Visibility returns
+// *MissingVisibilityError), and both run before validation, cursor decode,
+// request-id minting, the availability gate, any store read, any embed
+// call and any query_log write. The decision restricts every item leg's
+// candidate population, so k, max_total, has_more, more_beyond_budget and
+// total_matching count visible results only. Cursors carry no visibility:
+// a resumed page is evaluated under the decision passed with that call
+// (SR-12.5), and the internal Query call carries the same decision.
+func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// Monotonic entry instant for the SR-1.1 latency_ms measurement,
 	// captured BEFORE validation so a fresh-gate refusal's latency also
 	// covers the full entry-to-refusal span. time.Since reads the
@@ -69,6 +79,13 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// gate and any store read or write, so a refusal carries nothing
 	// and writes no query_log row. No-op in open mode.
 	if err := queryAccessGate(opts); err != nil {
+		return nil, err
+	}
+	// SR-12.1 missing-decision check, right after the access gate. restr
+	// serves the browse total below; Query converts the same decision
+	// itself for its legs.
+	restr, err := vis.StoreRestriction()
+	if err != nil {
 		return nil, err
 	}
 
@@ -227,7 +244,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 			page.TotalMatching = pairsTotal
 			return page, nil
 		}
-		total, terr := browseNoPairsTotal(ctx, s, filter)
+		total, terr := browseNoPairsTotal(ctx, s, filter, restr)
 		if terr != nil {
 			return nil, terr
 		}
@@ -331,7 +348,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 		widened = append(widened, withBrowseTotalSink(&pairsTotal))
 	}
 
-	all, err := Query(ctx, s, qreq, widened...)
+	all, err := Query(ctx, s, qreq, vis, widened...)
 	if err != nil {
 		// Stamp the SR-2.3 request-id onto a refusal surfacing from Query.
 		// checkAvailabilityGate builds *QueryRefusalError with no request-id
@@ -480,12 +497,22 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	return page, nil
 }
 
-// QueryPageStateDir is the pagination analogue of QueryStateDir: opens
-// the store, runs QueryPage, closes. This is the seam the CLI imports
-// so cmd/recall stays clear of internal/store (SR-7.1).
-func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, opts ...QueryOption) (*Page, error) {
+// QueryPageStateDir opens the store for stateDir, runs QueryPage, and
+// closes. This is the seam the CLI imports so cmd/recall stays clear of
+// internal/store (SR-7.1: cmd/ has zero store imports; grep-audited).
+// Options forward verbatim to QueryPage so the CLI can inject the TEI
+// embedder without this function knowing anything about backends.
+//
+// vis is the required visibility decision, forwarded to QueryPage. The
+// access gate and then the missing-decision check both refuse before the
+// store is opened, so a refused call creates no database.
+func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// The access gate refuses before the store is opened.
 	if err := queryAccessGate(opts); err != nil {
+		return nil, err
+	}
+	// So does a missing decision.
+	if _, err := vis.StoreRestriction(); err != nil {
 		return nil, err
 	}
 	s, err := store.Open(stateDir)
@@ -493,7 +520,7 @@ func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, op
 		return nil, err
 	}
 	defer func() { _ = s.Close() }()
-	return QueryPage(ctx, s, req, opts...)
+	return QueryPage(ctx, s, req, vis, opts...)
 }
 
 // validatePageRequest applies the SR-5.4 surface contract to a

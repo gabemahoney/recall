@@ -726,7 +726,13 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		// start. Core runs it before everything else, the availability
 		// gate included; open mode is a no-op.
 		opts = append(opts, core.WithDeployment(rt.Deployment))
-		return core.QueryPage(ctx, rt.Store, req, opts...)
+		// SR-12.1 visibility decision: this is the MCP surface's one seam
+		// for it. Until callers are resolved (Epics 12-13 substitute the
+		// caller's decision here) every query passes the explicit open
+		// decision. The binding only chooses the decision; core enforces
+		// it, and the access gate above still runs first.
+		vis := core.OpenVisibility()
+		return core.QueryPage(ctx, rt.Store, req, vis, opts...)
 	}
 }
 

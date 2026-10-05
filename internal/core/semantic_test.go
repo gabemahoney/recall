@@ -82,7 +82,7 @@ func runSemanticSM(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text s
 		K:      k,
 		Text:   text,
 		Mode:   coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query(semantic, %q): %v", text, err)
 	}
@@ -396,7 +396,7 @@ func TestSemantic_EmptyFilteredPopulationEmptyNilError(t *testing.T) {
 		Filter: f,
 		Text:   testkit.ConceptQueryCostSurprise,
 		Mode:   coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}

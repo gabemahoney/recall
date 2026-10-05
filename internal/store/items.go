@@ -159,27 +159,44 @@ type ItemIdentifier struct {
 // unscoped items; passing "" here is NOT overloaded to mean "any
 // scope". Empty source is rejected because every caller has a source.
 func (s *Store) ListItemIdentifiersBySourceScope(ctx context.Context, source, scope string) ([]ItemIdentifier, error) {
+	return s.ListItemIdentifiersBySourceScopeWithin(ctx, source, scope, Unrestricted())
+}
+
+// ListItemIdentifiersBySourceScopeWithin is ListItemIdentifiersBySourceScope
+// under a conversation restriction (SR-12.4 item 12, the operator forget
+// enumeration). The restriction is applied in the same statement, so a
+// (source, scope) outside a restricted set yields exactly what a
+// nonexistent one yields: an empty, non-nil slice. Unrestricted issues the
+// same SQL as ListItemIdentifiersBySourceScope always has.
+func (s *Store) ListItemIdentifiersBySourceScopeWithin(ctx context.Context, source, scope string, r ConversationRestriction) ([]ItemIdentifier, error) {
 	if source == "" {
-		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: source is required")
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScopeWithin: source is required")
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	q := `
 		SELECT id, source, external_id FROM items
-		WHERE source = ? AND scope = ?
-		ORDER BY id ASC`, source, scope)
+		WHERE source = ? AND scope = ?`
+	args := []any{source, scope}
+	if pred, pargs := r.sqlPredicate("source", "scope"); pred != "" {
+		q += " AND " + pred
+		args = append(args, pargs...)
+	}
+	q += `
+		ORDER BY id ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: query: %w", err)
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScopeWithin: query: %w", err)
 	}
 	defer rows.Close()
 	out := make([]ItemIdentifier, 0)
 	for rows.Next() {
 		var it ItemIdentifier
 		if err := rows.Scan(&it.ID, &it.Source, &it.ExternalID); err != nil {
-			return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: scan: %w", err)
+			return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScopeWithin: scan: %w", err)
 		}
 		out = append(out, it)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScope: rows: %w", err)
+		return nil, fmt.Errorf("store.ListItemIdentifiersBySourceScopeWithin: rows: %w", err)
 	}
 	return out, nil
 }
@@ -275,6 +292,14 @@ type ListFilter struct {
 	// row. It costs one extra query total (batched, not per-row) so
 	// it's cheap to ask for.
 	WithAnnotations bool
+
+	// Conversations restricts rows to a conversation set (SR-12.4). It is
+	// applied in the shared item predicates (itemPredicates), so ListItems,
+	// CountItems, the lexical search and the chunk constituent existence
+	// check all inherit it from one construction, before ORDER BY, LIMIT
+	// and COUNT. The zero value is unrestricted and adds no SQL; see
+	// ConversationRestriction for the invariant.
+	Conversations ConversationRestriction
 }
 
 // whereClause builds the shared first-class WHERE fragment (and its
@@ -294,12 +319,14 @@ func whereClause(f ListFilter) (string, []any) {
 }
 
 // itemPredicates is the one construction of the five first-class item
-// predicates (source/scope/after/before/author) and their positional
-// args, each column qualified with prefix ("" for the bare items table,
-// "i." for an aliased join). whereClause composes it for ListItems and
-// CountItems; constituentExists composes it to evaluate the same
-// predicates per chunk constituent, so the item paths and the chunk
-// admission pre-filter cannot drift.
+// predicates (source/scope/after/before/author), plus the conversation
+// restriction (f.Conversations, last, and only when restricted), and their
+// positional args, each column qualified with prefix ("" for the bare
+// items table, "items." in the lexical join, "i." for an aliased join).
+// whereClause composes it for ListItems and CountItems; lexicalSearchImpl
+// composes it for the lexical item search; constituentExists composes it
+// to evaluate the same predicates per chunk constituent, so the item paths
+// and the chunk admission pre-filter cannot drift.
 func itemPredicates(f ListFilter, prefix string) ([]string, []any) {
 	var (
 		conds []string
@@ -324,6 +351,10 @@ func itemPredicates(f ListFilter, prefix string) ([]string, []any) {
 	if f.Author != "" {
 		conds = append(conds, prefix+"author = ?")
 		args = append(args, f.Author)
+	}
+	if pred, pargs := f.Conversations.sqlPredicate(prefix+"source", prefix+"scope"); pred != "" {
+		conds = append(conds, pred)
+		args = append(args, pargs...)
 	}
 	return conds, args
 }

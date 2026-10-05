@@ -188,19 +188,19 @@ func TestSR9_QueryQueueRowCountsIdentical(t *testing.T) {
 	ctx := context.Background()
 
 	// Browse.
-	if _, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f}); err != nil {
+	if _, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("browse: %v", err)
 	}
 	// Lexical.
 	if _, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.TokenBeacon, Mode: coretype.RetrievalModeLexical,
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("lexical: %v", err)
 	}
 	// Semantic: even with no vectors indexed, must not touch the queue.
 	if _, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise, Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder)); err != nil {
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder)); err != nil {
 		t.Fatalf("semantic: %v", err)
 	}
 
@@ -258,7 +258,7 @@ func TestSR9_ExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
 	if _, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise,
 		Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(gw)); err != nil {
+	}, testkit.OpenVisibility, core.WithEmbedder(gw)); err != nil {
 		t.Fatalf("semantic query: %v", err)
 	}
 
@@ -328,7 +328,7 @@ func TestSR9_WedgedWorkerNonBlockingQueries(t *testing.T) {
 	}
 	run := func(name string, req core.QueryRequest, opts ...core.QueryOption) {
 		defer wg.Done()
-		if _, err := core.Query(qctx, h.Store, req, opts...); err != nil {
+		if _, err := core.Query(qctx, h.Store, req, testkit.OpenVisibility, opts...); err != nil {
 			errs <- fmt.Errorf("%s: %w", name, err)
 		}
 	}
@@ -390,7 +390,7 @@ func TestSR9_QueryTimeEmbedderFailureTypedError(t *testing.T) {
 	_, err = core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise,
 		Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(gw))
+	}, testkit.OpenVisibility, core.WithEmbedder(gw))
 	if err == nil {
 		t.Fatalf("semantic query: expected typed backend-unreachable error, got nil")
 	}
@@ -405,10 +405,10 @@ func TestSR9_QueryTimeEmbedderFailureTypedError(t *testing.T) {
 	// Lexical + browse remain unaffected.
 	if _, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.TokenBeacon, Mode: coretype.RetrievalModeLexical,
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Errorf("lexical must be unaffected by semantic embedder failure: %v", err)
 	}
-	if _, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f}); err != nil {
+	if _, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f}, testkit.OpenVisibility); err != nil {
 		t.Errorf("browse must be unaffected by semantic embedder failure: %v", err)
 	}
 }

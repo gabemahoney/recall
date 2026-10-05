@@ -114,28 +114,18 @@ func (s *Store) lexicalSearchImpl(ctx context.Context, text string, f ListFilter
 	// bm25(search_fts) is lower-is-better; we negate it once here.
 	// ORDER BY score DESC, id DESC: best relevance first, item-ID tie-
 	// break for total ordering (see package-level discipline).
+	//
+	// The item predicates (source/scope/after/before/author and the
+	// conversation restriction f.Conversations) come from itemPredicates,
+	// the same construction ListItems and CountItems use, so the lexical
+	// population and the browse population cannot drift. The restriction
+	// lands in the same WHERE as MATCH, so it narrows the population
+	// before ranking and LIMIT.
 	conds := []string{"search_fts.kind = 'item'", "search_fts MATCH ?"}
 	args := []any{matchExpr}
-	if f.Source != "" {
-		conds = append(conds, "items.source = ?")
-		args = append(args, f.Source)
-	}
-	if f.Scope != "" {
-		conds = append(conds, "items.scope = ?")
-		args = append(args, f.Scope)
-	}
-	if !f.After.IsZero() {
-		conds = append(conds, "items.timestamp >= ?")
-		args = append(args, f.After.Unix())
-	}
-	if !f.Before.IsZero() {
-		conds = append(conds, "items.timestamp <= ?")
-		args = append(args, f.Before.Unix())
-	}
-	if f.Author != "" {
-		conds = append(conds, "items.author = ?")
-		args = append(args, f.Author)
-	}
+	itemConds, itemArgs := itemPredicates(f, "items.")
+	conds = append(conds, itemConds...)
+	args = append(args, itemArgs...)
 
 	q := `SELECT items.id, items.source, items.external_id, items.scope,
 	              items.timestamp, items.author, items.source_ref,

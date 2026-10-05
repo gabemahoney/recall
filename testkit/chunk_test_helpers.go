@@ -47,7 +47,10 @@ func ExternalIDsByInternalID(h *Handle) map[int64]string {
 //
 // The req Cursor MUST be empty on entry; WalkAllPages populates it on
 // each subsequent call from the prior page's NextCursor.
-func WalkAllPages(ctx context.Context, tb testing.TB, h *Handle, req core.PageRequest, maxPages int, opts ...core.QueryOption) []*core.Page {
+//
+// vis is the visibility decision every page is queried under (cursors
+// carry none, SR-12.5). Pass OpenVisibility for an open walk.
+func WalkAllPages(ctx context.Context, tb testing.TB, h *Handle, req core.PageRequest, vis core.Visibility, maxPages int, opts ...core.QueryOption) []*core.Page {
 	tb.Helper()
 	if req.Cursor != "" {
 		tb.Fatalf("testkit.WalkAllPages: req.Cursor must be empty on entry")
@@ -57,7 +60,7 @@ func WalkAllPages(ctx context.Context, tb testing.TB, h *Handle, req core.PageRe
 	}
 	pages := make([]*core.Page, 0, 4)
 	for i := 0; i < maxPages; i++ {
-		p, err := core.QueryPage(ctx, h.Store, req, opts...)
+		p, err := core.QueryPage(ctx, h.Store, req, vis, opts...)
 		if err != nil {
 			tb.Fatalf("testkit.WalkAllPages: page %d: %v", i+1, err)
 		}

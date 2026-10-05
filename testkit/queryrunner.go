@@ -184,7 +184,7 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 	}
 
 	req := buildRequest(entry)
-	envs, err := core.Query(ctx, h.Store, req, queryOpts...)
+	envs, err := core.Query(ctx, h.Store, req, OpenVisibility, queryOpts...)
 	if err != nil {
 		return RunResult{
 			Entry: entry,
@@ -592,7 +592,7 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		}
 	}
 
-	page1, err := core.QueryPage(ctx, h.Store, baseReq, queryOpts...)
+	page1, err := core.QueryPage(ctx, h.Store, baseReq, OpenVisibility, queryOpts...)
 	if err != nil {
 		return fail(fmt.Sprintf("core.QueryPage(page 1) returned error: %v", err))
 	}
@@ -610,7 +610,7 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	page2Req.Cursor = *page1.NextCursor
 	// Cursor-resume replays the codec-carried k/max_total; belt-and-
 	// braces we drop the shaping fields the CLI would have to omit.
-	page2, err := core.QueryPage(ctx, h.Store, page2Req, queryOpts...)
+	page2, err := core.QueryPage(ctx, h.Store, page2Req, OpenVisibility, queryOpts...)
 	if err != nil {
 		return fail(fmt.Sprintf("core.QueryPage(page 2, resumed) returned error: %v", err))
 	}
@@ -809,11 +809,11 @@ func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts
 
 	biasedReq := baseReq
 	biasedReq.HalfLifeDays = entry.HalfLifeDays
-	biasedPage, err := core.QueryPage(ctx, h.Store, biasedReq, queryOpts...)
+	biasedPage, err := core.QueryPage(ctx, h.Store, biasedReq, OpenVisibility, queryOpts...)
 	if err != nil {
 		return fail(fmt.Sprintf("core.QueryPage(biased) returned error: %v", err))
 	}
-	unbiasedPage, err := core.QueryPage(ctx, h.Store, baseReq, queryOpts...)
+	unbiasedPage, err := core.QueryPage(ctx, h.Store, baseReq, OpenVisibility, queryOpts...)
 	if err != nil {
 		return fail(fmt.Sprintf("core.QueryPage(unbiased) returned error: %v", err))
 	}
@@ -970,7 +970,7 @@ func runMaxTotalCapEntry(ctx context.Context, h *Handle, entry QueryEntry, query
 	total := 0
 	req := baseReq
 	for i := 0; i < maxPages; i++ {
-		page, err := core.QueryPage(ctx, h.Store, req, queryOpts...)
+		page, err := core.QueryPage(ctx, h.Store, req, OpenVisibility, queryOpts...)
 		if err != nil {
 			return fail(fmt.Sprintf("core.QueryPage(page %d) returned error: %v", i+1, err))
 		}
@@ -1014,7 +1014,7 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 		}
 	}
 	req := core.PageRequest{Cursor: entry.InvalidCursor}
-	_, err := core.QueryPage(ctx, h.Store, req, queryOpts...)
+	_, err := core.QueryPage(ctx, h.Store, req, OpenVisibility, queryOpts...)
 	if err == nil {
 		return fail(fmt.Sprintf(
 			"cursor_rejection: core.QueryPage returned nil error on invalid_cursor=%q; "+
@@ -1124,7 +1124,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	deps := mcp.Deps{
 		Diagnostics: os.Stderr,
 		Query: func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
-			return core.QueryPage(qctx, h.Store, req, queryOpts...)
+			return core.QueryPage(qctx, h.Store, req, OpenVisibility, queryOpts...)
 		},
 		Annotate: func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
 			return core.AnnotateResult{}, nil

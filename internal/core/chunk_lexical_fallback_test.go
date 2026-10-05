@@ -50,6 +50,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // openFallbackStore opens a fresh bare store for the fallback integration
@@ -178,7 +179,7 @@ func TestChunkLexicalFallback_BoundarySpanningPhrase(t *testing.T) {
 				Mode:      coretype.RetrievalModeLexical,
 				K:         10,
 				KHasValue: true,
-			})
+			}, testkit.OpenVisibility)
 			if err != nil {
 				t.Fatalf("QueryPage: %v", err)
 			}

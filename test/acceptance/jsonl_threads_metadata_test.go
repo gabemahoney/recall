@@ -346,7 +346,7 @@ func TestJSONLMetadata_FilterOnEachNeutralKey(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFilter: %v", err)
 		}
-		envs, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f, K: 100})
+		envs, err := core.Query(ctx, h.Store, core.QueryRequest{Filter: f, K: 100}, testkit.OpenVisibility)
 		if err != nil {
 			t.Fatalf("Query: %v", err)
 		}

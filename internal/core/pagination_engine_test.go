@@ -58,7 +58,7 @@ func walkPageYg(t *testing.T, h *testkit.Handle, filter core.Filter, k, maxTotal
 	var all []coretype.Envelope
 	pages := 0
 	for {
-		page, err := core.QueryPage(ctx, h.Store, req)
+		page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 		if err != nil {
 			t.Fatalf("QueryPage page %d: %v", pages+1, err)
 		}
@@ -143,7 +143,7 @@ func TestQueryPage_LexicalFullPopulationWalk(t *testing.T) {
 		K:      core.MaxK,
 		Text:   testkit.TokenBeacon,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("baseline lexical Query: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestQueryPage_CleanBoundary_MaxTotalAtPageEnd(t *testing.T) {
 		KHasValue: true,
 		MaxTotal:  8,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestQueryPage_CleanBoundary_MaxTotalAtPageEnd(t *testing.T) {
 			len(page1.Results), page1.HasMore, page1.NextCursor)
 	}
 	// Page 2 — MUST land exactly on the boundary.
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor})
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 2: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestQueryPage_MidPageCap_TruncatesPage(t *testing.T) {
 		KHasValue: true,
 		MaxTotal:  3,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestQueryPage_ValidatePageRequest(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := core.QueryPage(ctx, h.Store, tc.req)
+			_, err := core.QueryPage(ctx, h.Store, tc.req, testkit.OpenVisibility)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want error, got nil")
@@ -366,7 +366,7 @@ func freshBrowsePageG5(t *testing.T, h *testkit.Handle, k, maxTotal int) *core.P
 		KHasValue: k > 0,
 		MaxTotal:  maxTotal,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage fresh page: %v", err)
 	}
@@ -439,7 +439,7 @@ func TestQueryPage_ChainRequestID_ConsistentAcrossPages(t *testing.T) {
 	page := page1
 	seenPages := 1
 	for page.HasMore {
-		next, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page.NextCursor})
+		next, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page.NextCursor}, testkit.OpenVisibility)
 		if err != nil {
 			t.Fatalf("continuation after page %d: %v", seenPages, err)
 		}
@@ -522,7 +522,7 @@ func TestQueryPage_QuotaExhaustedEarlyReturn_EchoesChainID(t *testing.T) {
 		t.Fatalf("re-encode exhausted cursor: %v", err)
 	}
 
-	early, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: exhausted})
+	early, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: exhausted}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("quota-exhausted resume: %v", err)
 	}
@@ -582,7 +582,7 @@ func TestQueryPage_PreFeatureCursor_ServesWithoutRequestID(t *testing.T) {
 	}
 
 	// Continuation serves normally.
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: preFeature})
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: preFeature}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("pre-feature continuation: %v", err)
 	}
@@ -622,7 +622,7 @@ func TestQueryPage_PreFeatureCursor_ServesWithoutRequestID(t *testing.T) {
 			t.Fatalf("downstream pre-feature cursor minted an id %q; continuations must never mint",
 				payloadN.RequestID)
 		}
-		next, nerr := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page.NextCursor})
+		next, nerr := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page.NextCursor}, testkit.OpenVisibility)
 		if nerr != nil {
 			t.Fatalf("downstream pre-feature continuation: %v", nerr)
 		}

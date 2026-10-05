@@ -610,9 +610,10 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*core
 // without one.
 type ConstituentFilter struct {
 	// Items carries the first-class predicates (source, scope, after,
-	// before, author), evaluated per constituent against the items table
-	// through the same construction as ListItems (itemPredicates). Limit
-	// and WithAnnotations are ignored.
+	// before, author) and the conversation restriction (Conversations),
+	// evaluated per constituent against the items table through the same
+	// construction as ListItems (itemPredicates). Limit and
+	// WithAnnotations are ignored.
 	Items ListFilter
 
 	// ItemIDs, when non-nil, additionally requires the constituent to be

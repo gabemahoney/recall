@@ -83,7 +83,7 @@ func TestQueryRefusal_AllModesReturnIdenticalReason(t *testing.T) {
 
 	got := make(map[coretype.RetrievalMode]string, len(allFourModes))
 	for _, m := range allFourModes {
-		envs, err := core.Query(context.Background(), nil, requestForMode(m), core.WithAvailability(stub))
+		envs, err := core.Query(context.Background(), nil, requestForMode(m), testkit.OpenVisibility, core.WithAvailability(stub))
 		if envs != nil {
 			t.Fatalf("mode %s: expected nil envelopes on refusal, got %d", m, len(envs))
 		}
@@ -136,7 +136,7 @@ func TestQueryRefusal_ChangingReasonPropagatesToEveryMode(t *testing.T) {
 			t.Parallel()
 			stub := &stubAvailability{reason: want, refuse: true}
 			for _, m := range allFourModes {
-				_, err := core.Query(context.Background(), nil, requestForMode(m), core.WithAvailability(stub))
+				_, err := core.Query(context.Background(), nil, requestForMode(m), testkit.OpenVisibility, core.WithAvailability(stub))
 				var refusal *core.QueryRefusalError
 				if !errors.As(err, &refusal) {
 					t.Fatalf("mode %s: expected refusal, got %v", m, err)
@@ -162,7 +162,7 @@ func TestQueryRefusal_OperationalReachesStore(t *testing.T) {
 	op := &stubAvailability{refuse: false}
 	envs, err := core.Query(
 		context.Background(), h.Store,
-		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse},
+		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility,
 		core.WithAvailability(op),
 	)
 	if err != nil {
@@ -188,7 +188,7 @@ func TestQueryRefusal_NoProviderSkipsGate(t *testing.T) {
 	h := testkit.Load(t)
 
 	envs, err := core.Query(context.Background(), h.Store,
-		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse})
+		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("no provider: unexpected err %v", err)
 	}
@@ -253,7 +253,7 @@ func TestQueryRefusal_FreshQueryPageStampsRequestID(t *testing.T) {
 	stub := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
 	req := core.PageRequest{K: 3, KHasValue: true, Mode: coretype.RetrievalModeBrowse}
 
-	_, err := core.QueryPage(context.Background(), nil, req, core.WithAvailability(stub))
+	_, err := core.QueryPage(context.Background(), nil, req, testkit.OpenVisibility, core.WithAvailability(stub))
 	refusal := asRefusal(t, err)
 
 	if !testkit.WellFormedRequestID(refusal.RequestID) {
@@ -280,7 +280,7 @@ func TestQueryRefusal_BareQueryLeavesRequestIDEmpty(t *testing.T) {
 
 	stub := &stubAvailability{reason: availability.ReasonDatabaseUnavailable, refuse: true}
 	_, err := core.Query(context.Background(), nil,
-		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse},
+		core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility,
 		core.WithAvailability(stub))
 	refusal := asRefusal(t, err)
 
@@ -307,7 +307,7 @@ func TestQueryRefusal_ContinuationEchoesCursorRequestID(t *testing.T) {
 	gate := &stubAvailability{refuse: false}
 	page1, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{
 		K: 1, KHasValue: true, Mode: coretype.RetrievalModeBrowse, MaxTotal: 5,
-	}, core.WithAvailability(gate))
+	}, testkit.OpenVisibility, core.WithAvailability(gate))
 	if err != nil {
 		t.Fatalf("fresh page under operational gate: unexpected err %v", err)
 	}
@@ -324,7 +324,7 @@ func TestQueryRefusal_ContinuationEchoesCursorRequestID(t *testing.T) {
 	gate.reason = availability.ReasonEmbedderDown
 	gate.refuse = true
 	_, err = core.QueryPage(context.Background(), h.Store,
-		core.PageRequest{Cursor: *page1.NextCursor},
+		core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility,
 		core.WithAvailability(gate))
 	refusal := asRefusal(t, err)
 
@@ -366,7 +366,7 @@ func TestQueryRefusal_PreFeatureCursorContinuationEmptyID(t *testing.T) {
 
 	stub := &stubAvailability{reason: availability.ReasonTailDown, refuse: true}
 	_, err = core.QueryPage(context.Background(), nil,
-		core.PageRequest{Cursor: preFeature},
+		core.PageRequest{Cursor: preFeature}, testkit.OpenVisibility,
 		core.WithAvailability(stub))
 	refusal := asRefusal(t, err)
 

@@ -97,7 +97,7 @@ func hybridQueryIDSet(
 		K:      10,
 		Text:   text,
 		Mode:   mode,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query mode=%q text=%q: %v", string(mode), text, err)
 	}
@@ -209,7 +209,7 @@ func TestAcceptance_HybridEmptyTextIsBrowse(t *testing.T) {
 		envs, err := core.Query(ctx, h.Store, core.QueryRequest{
 			Filter: f,
 			Mode:   mode,
-		}, core.WithEmbedder(h.Embedder))
+		}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 		if err != nil {
 			t.Fatalf("core.Query mode=%q no-text: %v", string(mode), err)
 		}

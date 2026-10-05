@@ -93,6 +93,19 @@ llama-server sidecars carry the `release` build tag and run only through
   deliberately does not. Read the target file's docstring before adding a
   test to it; add to an existing file whose scope matches before creating
   a new one.
+- **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
+  test that calls `core.Query`, `core.QueryPage`,
+  `core.QueryPageStateDir` or `serve.ForgetSlackChannel` with the open
+  decision passes `testkit.OpenVisibility`, never its own
+  `core.OpenVisibility()`. Visibility tests build restricted and empty
+  decisions only through `core.RestrictedVisibility`, with conversation
+  keys from testkit constants (`testkit.NonexistentConversation` for a
+  conversation that exists nowhere) or from the test's own seeded
+  fixture. The zero `core.Visibility{}` appears only in tests that
+  assert the missing-decision failure. Store-package tests of the
+  restriction itself use `store.Unrestricted` and
+  `store.RestrictToConversations`. The rules are in
+  [read-path-visibility.md](../architecture/read-path-visibility.md).
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes

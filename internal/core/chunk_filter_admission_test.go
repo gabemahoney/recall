@@ -81,6 +81,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 const (
@@ -313,7 +314,7 @@ func TestChunkAdmission_DirectLegsHonorAuthorAndFilter(t *testing.T) {
 						emb := &countingEmbedderCA{}
 						envs, err := core.Query(context.Background(), s, core.QueryRequest{
 							Filter: f, K: 10, Text: sc.text, Mode: sc.mode,
-						}, core.WithEmbedder(emb))
+						}, testkit.OpenVisibility, core.WithEmbedder(emb))
 						if err != nil {
 							t.Fatalf("core.Query: %v", err)
 						}
@@ -494,7 +495,7 @@ func queryFF(t *testing.T, s *store.Store, labels map[int64]string, f core.Filte
 	t.Helper()
 	envs, err := core.Query(context.Background(), s, core.QueryRequest{
 		Filter: f, K: k, Text: m.text, Mode: m.mode,
-	}, core.WithEmbedder(unitEmbedderCA{}))
+	}, testkit.OpenVisibility, core.WithEmbedder(unitEmbedderCA{}))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}

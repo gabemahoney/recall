@@ -94,7 +94,11 @@ import (
 // field; a hybrid input yields hybrid chunk envelopes, a semantic input
 // yields semantic chunk envelopes, and so on. Score aggregation is MAX
 // across scored constituents (see file header).
-func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Envelope, mode coretype.RetrievalMode) ([]coretype.Envelope, error) {
+//
+// restr is the converted visibility decision. INTERIM (Epic 8): it is
+// threaded here but not yet enforced; T2 (t2.4oh.9c.ye) enforces it on the
+// hydration below and removes this note.
+func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Envelope, mode coretype.RetrievalMode, restr store.ConversationRestriction) ([]coretype.Envelope, error) {
 	if len(envs) == 0 {
 		return envs, nil
 	}

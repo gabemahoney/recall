@@ -341,7 +341,7 @@ func makeQueryReq(t *testing.T, spec core.FilterSpec, text string, mode coretype
 
 func itemInResults(t *testing.T, h *testkit.Handle, req core.QueryRequest, wantExtID string) bool {
 	t.Helper()
-	envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+	envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}

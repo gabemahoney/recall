@@ -58,7 +58,7 @@ func runLexicalL(t *testing.T, h *testkit.Handle, text string, k int) []coretype
 		K:      k,
 		Text:   text,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Query(lexical, %q): %v", text, err)
 	}
@@ -332,7 +332,7 @@ func TestLexical_EqualScoreTiebreakItemIDDesc(t *testing.T) {
 		Filter: f,
 		Text:   synthToken,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -399,7 +399,7 @@ func TestLexical_AbsentTokenReturnsEmptyNilError(t *testing.T) {
 		Filter: f,
 		Text:   testkit.TokenAbsent,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}

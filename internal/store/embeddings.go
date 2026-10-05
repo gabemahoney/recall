@@ -387,19 +387,27 @@ type KNNHit struct {
 //     upgrade in progress): they are dropped from the IN-set inside the
 //     KNN statement, so the result is the top-K of the embedded
 //     candidates, and an all-unembedded set yields no hits and no
-//     error. An empty slice means "no candidate-set constraint" —
-//     callers who want zero candidates must short-circuit BEFORE
-//     calling KNNSearch (semantic.go does).
+//     error. A nil or empty slice is an empty population: KNNSearch
+//     returns no hits without touching vec0 (SR-12.4: an empty
+//     candidate set never means an unconstrained search). A nil and an
+//     empty slice behave the same, because a filtered population that
+//     collects zero IDs may yield either.
+//   - Unconstrained is the explicit, distinct intent to rank every
+//     embedding of Kind with no candidate-set constraint. It is the
+//     ONLY way to get an unconstrained KNN, and it requires an empty
+//     CandidateIDs (setting both is an error). No query path sets it;
+//     store tests that mean an unconstrained KNN do.
 //   - K is the number of nearest neighbours to request. Must be > 0.
 //     With CandidateIDs any K is served, including one past vec0MaxK
-//     (KNNSearch pages it); without them K must be <= vec0MaxK.
+//     (KNNSearch pages it); an Unconstrained KNN needs K <= vec0MaxK.
 type KNNQuery struct {
-	Vector       []float32
-	Kind         EmbeddingKind
-	Source       string
-	Scope        string
-	CandidateIDs []int64
-	K            int
+	Vector        []float32
+	Kind          EmbeddingKind
+	Source        string
+	Scope         string
+	CandidateIDs  []int64
+	Unconstrained bool
+	K             int
 }
 
 // KNNSearch is the SINGLE construction site for the vec0 KNN SQL.
@@ -431,7 +439,12 @@ type KNNQuery struct {
 // A candidate set that is non-empty but contains no embedded key
 // returns an empty slice and no error: the IN constraint stays on the
 // query over an empty set, so vec0 ranks an empty population. It never
-// widens to an unconstrained KNN.
+// widens to an unconstrained KNN. A nil or empty candidate set without
+// q.Unconstrained returns an empty slice and no error before any read
+// (no active-model read, no vec0 statement): there is no call shape in
+// which an empty candidate set reaches vec0 unconstrained. Only
+// q.Unconstrained, with no candidates, issues the KNN without the IN
+// predicate.
 //
 // # Paging (b.e4t)
 //
@@ -451,14 +464,16 @@ type KNNQuery struct {
 // statement that returns fewer rows than its k has exhausted the
 // population, and paging stops there.
 //
-// Without a candidate set there is no IN-set to page over, so a K above
+// An Unconstrained KNN has no IN-set to page over, so a K above
 // vec0MaxK is an error naming the limit. KNNSearch never truncates it to
 // vec0MaxK, because the caller would take that short result for the
 // exact top-K.
 //
 // If no active model ID is recorded, KNNSearch returns
-// ErrActiveModelUnset. If K <= 0 or Kind is empty or Vector has the
-// wrong dimension, it errors rather than issuing a silent no-op.
+// ErrActiveModelUnset (except on the empty-candidate return above, which
+// reads nothing). If K <= 0 or Kind is empty or Vector has the wrong
+// dimension, or Unconstrained is set alongside CandidateIDs, it errors
+// rather than issuing a silent no-op.
 func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	if q.K <= 0 {
 		return nil, fmt.Errorf("store.KNNSearch: k must be > 0, got %d", q.K)
@@ -469,9 +484,17 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	if len(q.Vector) != EmbeddingDim {
 		return nil, fmt.Errorf("store.KNNSearch: vector has %d dims, want %d", len(q.Vector), EmbeddingDim)
 	}
+	if q.Unconstrained && len(q.CandidateIDs) > 0 {
+		return nil, fmt.Errorf("store.KNNSearch: Unconstrained and CandidateIDs are mutually exclusive")
+	}
+	// An empty candidate set is an empty population, never "no
+	// constraint" (SR-12.4): no hits, and nothing is read.
+	if !q.Unconstrained && len(q.CandidateIDs) == 0 {
+		return []KNNHit{}, nil
+	}
 	// k is the most hits this call can return (see Paging above).
 	k := q.K
-	if len(q.CandidateIDs) == 0 {
+	if q.Unconstrained {
 		if k > vec0MaxK {
 			return nil, fmt.Errorf("store.KNNSearch: k %d exceeds vec0's per-query limit of %d, and a KNN without a candidate set cannot be paged past it; pass CandidateIDs or request k <= %d", k, vec0MaxK, vec0MaxK)
 		}

@@ -102,7 +102,9 @@ func newIngestSlackForgetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.
 			if err != nil {
 				return err
 			}
-			count, err := serve.ForgetSlackChannel(cmd.Context(), stateDir, channelID, stderr)
+			// SR-12.4 item 12: the forget enumeration takes an explicit
+			// visibility decision; the operator command passes open.
+			count, err := serve.ForgetSlackChannel(cmd.Context(), stateDir, channelID, core.OpenVisibility(), stderr)
 			if err != nil {
 				if errors.Is(err, serve.ErrForgetNoItems) {
 					return fmt.Errorf("channel %s: no items to forget", channelID)

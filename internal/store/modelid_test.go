@@ -208,11 +208,12 @@ func TestKNN_RefusesStaleEvenWhenNearest(t *testing.T) {
 	}
 
 	hits, err := s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0), // = the stale row's vector
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      5,
+		Vector:        vecMID(0, 1.0), // = the stale row's vector
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             5,
 	})
 	if err != nil {
 		t.Fatalf("KNNSearch: %v", err)
@@ -274,11 +275,12 @@ func TestKNN_AllStalePopulationReturnsEmpty(t *testing.T) {
 	}
 
 	hits, err := s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      10,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             10,
 	})
 	if err != nil {
 		t.Fatalf("KNNSearch on all-stale population err = %v, want nil (pinned contract: empty, not error)", err)
@@ -334,11 +336,12 @@ func TestKNN_FlipActiveIDFlipsReachabilityNoRowRewrites(t *testing.T) {
 
 	// Phase 1: active = A. KNN reaches A, refuses B.
 	hits, err := s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      5,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             5,
 	})
 	if err != nil {
 		t.Fatalf("phase-1 KNNSearch: %v", err)
@@ -355,11 +358,12 @@ func TestKNN_FlipActiveIDFlipsReachabilityNoRowRewrites(t *testing.T) {
 
 	// Phase 2: same query, opposite reachability.
 	hits, err = s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      5,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             5,
 	})
 	if err != nil {
 		t.Fatalf("phase-2 KNNSearch: %v", err)
@@ -402,9 +406,10 @@ func TestKNN_RefusesWhenActiveUnset(t *testing.T) {
 	ctx := context.Background()
 
 	_, err = s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		K:      5,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Unconstrained: true,
+		K:             5,
 	})
 	if !errors.Is(err, ErrActiveModelUnset) {
 		t.Fatalf("KNNSearch on unset-active DB err = %v, want ErrActiveModelUnset", err)
@@ -418,11 +423,12 @@ func TestKNN_RejectsInvalidQueryInputs(t *testing.T) {
 	s, ctx := openMIDStore(t)
 
 	good := KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      3,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             3,
 	}
 
 	// Sanity: baseline query succeeds (with an empty population, hit
@@ -485,11 +491,12 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 	}
 
 	itemHits, err := s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindItem,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      10,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindItem,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             10,
 	})
 	if err != nil {
 		t.Fatalf("KNNSearch item: %v", err)
@@ -499,11 +506,12 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 	}
 
 	chunkHits, err := s.KNNSearch(ctx, KNNQuery{
-		Vector: vecMID(0, 1.0),
-		Kind:   EmbeddingKindChunk,
-		Source: sourceMID,
-		Scope:  scopeMID,
-		K:      10,
+		Vector:        vecMID(0, 1.0),
+		Kind:          EmbeddingKindChunk,
+		Source:        sourceMID,
+		Scope:         scopeMID,
+		Unconstrained: true,
+		K:             10,
 	})
 	if err != nil {
 		t.Fatalf("KNNSearch chunk: %v", err)
@@ -602,12 +610,13 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					hits, err := s.KNNSearch(ctx, KNNQuery{
-						Vector:       vecMID(0, 1.0),
-						Kind:         kind,
-						Source:       sourceMID,
-						Scope:        scopeMID,
-						CandidateIDs: tc.candidates,
-						K:            2,
+						Vector:        vecMID(0, 1.0),
+						Kind:          kind,
+						Source:        sourceMID,
+						Scope:         scopeMID,
+						CandidateIDs:  tc.candidates,
+						Unconstrained: tc.candidates == nil,
+						K:             2,
 					})
 					if err != nil {
 						t.Fatalf("KNNSearch err = %v, want nil (an unembedded candidate is not an error)", err)
@@ -757,12 +766,13 @@ func TestKNN_KBeyondVec0Limit(t *testing.T) {
 						}
 					}()
 					hits, err := s.KNNSearch(ctx, KNNQuery{
-						Vector:       vecMID(0, 1.0),
-						Kind:         kind,
-						Source:       sourceMID,
-						Scope:        scopeMID,
-						CandidateIDs: tc.candidates,
-						K:            tc.k,
+						Vector:        vecMID(0, 1.0),
+						Kind:          kind,
+						Source:        sourceMID,
+						Scope:         scopeMID,
+						CandidateIDs:  tc.candidates,
+						Unconstrained: tc.candidates == nil,
+						K:             tc.k,
 					})
 					if tc.wantErr {
 						if err == nil || !strings.Contains(err.Error(), strconv.Itoa(vec0KMaxMID)) {

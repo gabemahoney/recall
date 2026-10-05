@@ -156,6 +156,10 @@ func appendChunkLexicalHits(
 	k int,
 	anyToken bool,
 	cf *store.ConstituentFilter,
+	// restr is the converted visibility decision. INTERIM (Epic 8): it is
+	// threaded here but not yet enforced; T2 (t2.4oh.9c.ye) enforces it
+	// on this leg and removes this note.
+	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, error) {
 	// Trivial-empty short-circuit mirrors the item legs: an After>Before
 	// filter admits no constituent, so skip the FTS scan entirely.
@@ -344,6 +348,10 @@ func appendChunkSemanticHits(
 	envs []coretype.Envelope,
 	k int,
 	cf *store.ConstituentFilter,
+	// restr is the converted visibility decision. INTERIM (Epic 8): it is
+	// threaded here but not yet enforced; T2 (t2.4oh.9c.ye) enforces it
+	// on this leg and removes this note.
+	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, error) {
 	// Resolve the KNN candidate chunk IDs before ranking, as querySemantic
 	// resolves its candidate items: chunk-level source, scope and time-span
@@ -537,7 +545,14 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 // items passing every filter. passingIDs is that population when the item
 // semantic leg already resolved it (semantic and hybrid modes); when nil it
 // is resolved here through the same filteredItems path.
-func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, passingIDs []int64) (*store.ConstituentFilter, error) {
+//
+// restr is the converted visibility decision. INTERIM (Epic 8): the
+// returned restriction does not carry it yet; T2 (t2.4oh.9c.ye) enforces it
+// on the chunk legs and removes this note. It already reaches filteredItems
+// below, since every store read on the query path takes the converted
+// decision, so a pairs-bearing ItemIDs set holds visible items only (as
+// passingIDs from the item semantic leg already does).
+func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, restr store.ConversationRestriction, passingIDs []int64) (*store.ConstituentFilter, error) {
 	if f.TrivialEmpty() || (f.author == "" && !f.HasPairs()) {
 		return nil, nil
 	}
@@ -552,7 +567,7 @@ func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, passi
 		return cf, nil
 	}
 	if passingIDs == nil {
-		items, err := filteredItems(ctx, s, f)
+		items, err := filteredItems(ctx, s, f, restr)
 		if err != nil {
 			return nil, fmt.Errorf("core.chunkConstituentFilter: list items: %w", err)
 		}

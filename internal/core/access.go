@@ -84,8 +84,8 @@ func (d Deployment) CheckMessageAccess() error {
 }
 
 // WithDeployment installs the access gate on a query (QueryPage,
-// QueryPageStateDir, Query, QueryStateDir). The gate runs before
-// anything else the query does; see the file comment.
+// QueryPageStateDir, Query). The gate runs before anything else the
+// query does; see the file comment.
 func WithDeployment(d Deployment) QueryOption {
 	return func(c *queryConfig) { c.deployment = &d }
 }

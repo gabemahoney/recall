@@ -316,7 +316,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
-			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq,
+			// SR-12.1 visibility decision: the CLI query's one seam for
+			// it. Until callers are resolved (Epics 12-13 substitute the
+			// caller's decision here) it is the explicit open decision.
+			// The binding only chooses the decision; core enforces it,
+			// after the access gate.
+			vis := core.OpenVisibility()
+			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, vis,
 				core.WithDeployment(deployment),
 				core.WithSurface(core.SurfaceCLI),
 				core.WithEmbedder(embedder),

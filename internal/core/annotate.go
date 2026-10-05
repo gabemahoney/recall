@@ -319,7 +319,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 }
 
 // AnnotateStateDir opens the store for stateDir, runs Annotate, and
-// closes. Symmetric with QueryStateDir so cmd/recall never imports
+// closes. Symmetric with QueryPageStateDir so cmd/recall never imports
 // internal/store directly (SR-7.1). The variadic opts thread through
 // verbatim — the CLI passes WithIngestAvailability to inherit the
 // SR-8 gate in a standalone `recall annotate` process.

@@ -1,0 +1,192 @@
+# Read-path visibility
+
+Scope: the visibility decision every core message read takes, where it
+is enforced, and the rules it holds on each read path. The decision is
+defined in [`internal/core`](../../internal/core/visibility.go); the
+store-level restriction it converts to is in
+[`internal/store`](../../internal/store/visibility.go). Who the caller
+is, and how a caller's visible set is computed, are not covered here.
+
+The deployment modes, the enforcement latch and the access gate's
+refusal order are in
+[ingester.md §1i](ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+and are not repeated here.
+
+Coverage is being built up per read path. The item legs, the query
+surfaces and the operator forget path enforce the decision today. The
+chunk legs, annotate and status message counts are listed as pending
+in the [inventory](#8-inventory) and do not enforce it yet.
+
+---
+
+## 1. The decision
+
+A visibility decision (`core.Visibility`) is one of two things:
+
+- **Open** (`core.OpenVisibility`): every row is visible. Open is an
+  explicit choice; there is no implicit see-everything default.
+- **Restricted** (`core.RestrictedVisibility`): only the rows of a set
+  of conversations are visible. A conversation is keyed by
+  (source, scope): for a connector item, the instance name and the
+  conversation's native ID; for legacy and corpus items, their existing
+  source and scope. An empty set is a valid decision that sees nothing.
+  A key with an empty scope matches nothing, and an item with no scope
+  belongs to no conversation, so a restricted decision never sees it.
+
+The zero value is "no decision". It is never read as open.
+
+A decision carries no deployment state and the deployment carries no
+decision. They are separate inputs to a read.
+
+## 2. Fail closed
+
+`core.Query`, `core.QueryPage` and `core.QueryPageStateDir` take the
+decision as a required parameter, as does the operator forget path
+(`serve.ForgetSlackChannel`). Given no decision, each returns
+`*core.MissingVisibilityError` (which unwraps to
+`core.ErrVisibilityMissing`) and reads no data. Its text is fixed and
+carries no message-derived data and no conversation identifier. It is
+not an access refusal: it does not unwrap to `core.ErrAccessRefused`.
+
+## 3. Check order
+
+On every query entry point:
+
+1. The access gate runs first
+   ([ingester.md §1i, The refusal order](ingester.md#the-refusal-order)).
+2. The missing-decision check runs right after it.
+3. Everything else follows: request validation, cursor decode, the
+   availability gate, opening the store and any data read.
+
+`QueryPageStateDir` runs both checks before it opens the store, so a
+refused call creates no database. An open decision never bypasses the
+access gate; it only decides which rows a read that passed the gate
+may see.
+
+The operator forget path has no access gate. Its decision is checked
+before argument validation and before the store is opened.
+
+## 4. One enforcement point
+
+Visibility is enforced in core and in store query construction, and
+nowhere else. Core converts the decision at each entry point, through the one
+conversion (`Visibility.StoreRestriction`), and passes the
+resulting `store.ConversationRestriction` to every store call on the
+read path.
+
+Surface bindings (the serve query closure behind both MCP transports,
+the CLI query command), the operator forget command and the eval
+`score-probe` tool only choose which decision to pass. They compute no
+visibility. Every one of them passes the explicit open decision today,
+so user-visible behaviour is the same as without the decision. Both
+surfaces reach the same core entry points, as
+[Surface parity](engineering-best-practices.md#surface-parity)
+requires.
+
+## 5. The store restriction
+
+`store.ConversationRestriction` holds these invariants on every store
+primitive that accepts it:
+
+- **Zero value is unrestricted.** Non-caller paths (the workers, gap
+  repair, backfill, propagate, ingest, the upgrade engine) never set it
+  and read every row. Unrestricted adds no SQL text and no bind
+  parameter, so their statements are unchanged.
+- **Restricted-ness is explicit.** It is set by
+  `store.RestrictToConversations` and never inferred from the set's
+  size. A restricted value with an empty set matches nothing; it never
+  means "no restriction".
+- **Unscoped rows never match.** A key with an empty scope is dropped,
+  and a row whose scope is NULL never matches a restricted value.
+- **Core never relies on the zero value.** Every store call on a core
+  read path receives the value `StoreRestriction` produced. The open
+  decision converts through the explicit `store.Unrestricted`
+  constructor, not by omission.
+
+The restriction is one SQL predicate on the row's (source, scope) pair,
+bound as a single parameter whatever the set size, so a large set stays
+within SQLite's bind-parameter limit and the planner can use the
+(source, scope) indexes.
+
+## 6. Item-leg rules
+
+These hold on browse, lexical, semantic and hybrid:
+
+- **Restriction before ranking.** The restriction is part of the same
+  query that selects candidates: the browse list and its count share
+  one filter construction; the lexical search applies it in the same
+  statement as the full-text match; the semantic leg's candidate
+  population (`filteredItems`) is restricted before the KNN; hybrid
+  passes it to both legs, so fusion never sees an invisible item.
+- **Counts are visible-only.** `k`, `max_total`, `has_more`,
+  `more_beyond_budget` and `total_matching` count visible results
+  only. An invisible match never takes a slot or sets a flag.
+- **An empty restriction never widens.** An empty visible population
+  returns nothing on every leg. In the semantic leg it short-circuits
+  before any embed call or vector read. At the store, a KNN with an
+  empty candidate set returns no hits and reads nothing; an
+  unconstrained KNN needs the separate, explicit `Unconstrained`
+  intent, which no query path sets.
+- **Invisible looks nonexistent.** A filter that names an invisible
+  conversation, or that selects only invisible messages, returns a page
+  byte-identical to the page for a nonexistent conversation.
+- **Paging and budget rules hold within the visible population.** KNN
+  pages past the vector index's per-statement limit (4096) within the
+  visible candidates (b.e4t). Unembedded visible candidates are dropped
+  without blanking the rest (b.xtx). `max_total` at the max int
+  delivers the whole visible population and ends with
+  `more_beyond_budget` false (b.im2).
+
+The operator forget path applies the restriction to its enumeration of
+the channel's items, so a channel outside a restricted set behaves
+exactly like a nonexistent channel: nothing is forgotten and the
+high-water mark is untouched.
+
+## 7. Cursors
+
+Cursors carry no visibility (SR-12.5). A decision holds no caller
+identity and is never serialised: `Visibility.MarshalJSON` always
+returns an error. A resumed page is evaluated under the decision passed
+with that call, whoever presents the cursor.
+
+## 8. Inventory
+
+### Paths that take a decision
+
+| Path | Where enforced | State |
+|------|----------------|-------|
+| `QueryPage` / `QueryPageStateDir`, browse total (`browseNoPairsTotal` → `store.CountItems`) | `ListFilter.Conversations` in the count's WHERE | Enforced |
+| `Query` → `browseQueryWithTotal` → `ListItems` | `ListFilter.Conversations` in the list's WHERE, before LIMIT | Enforced |
+| Lexical (`queryLexicalImpl` → `LexicalSearch` / `LexicalSearchAny`) | Same statement as the full-text match | Enforced |
+| Semantic (`filteredItems` → `ListItems` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
+| Hybrid (`queryHybrid`) | Both legs, as above | Enforced |
+| Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Receives the restriction | Pending |
+| Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits`) | Receives the restriction | Pending |
+| Chunk semantic leg (`appendChunkSemanticHits`) | Receives the restriction | Pending |
+| `Annotate` / `AnnotateStateDir` | Takes no decision yet | Pending |
+| `Status` message counts | Takes no decision yet | Pending |
+| MCP query (serve closure, both transports) and CLI `query` | Pass open; core enforces | Enforced in core |
+| Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE | Enforced; command passes open |
+| Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
+
+The stdio MCP transport is a bridge that forwards every tool call to
+the serve process, so it reaches the same serve closure and holds no
+query logic.
+
+### Paths that deliberately take no decision
+
+These paths are not caller reads, or return no message-derived data, so
+they take no decision and read through the unrestricted zero value:
+
+- the workers (embed, chunk), gap repair, backfill, propagate, ingest
+  and the upgrade engine;
+- the connector cycle's `ConnectorCore` and `ConnectorInstance`
+  operations;
+- the deployment resolver (`ResolveDeployment` /
+  `ResolveDeploymentStateDir`) and the read-only instance-data probe
+  (`InstanceDataStateDir`);
+- the enforcement latch reads;
+- status connector health;
+- `store.ItemExistsByID`, whose only callers are tests;
+- the write-only `query_log` and `invocation_log` tables, which no
+  read path returns.

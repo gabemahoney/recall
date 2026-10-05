@@ -135,7 +135,7 @@ func runBrowseEI(t *testing.T, h *testkit.Handle, spec core.FilterSpec) []corety
 	}
 	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{
 		Filter: f, K: core.MaxK,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Query(browse): %v", err)
 	}
@@ -155,7 +155,7 @@ func runLexicalEI(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text st
 	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{
 		Filter: f, K: core.MaxK,
 		Text: text, Mode: coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Query(lexical, %q): %v", text, err)
 	}
@@ -176,7 +176,7 @@ func runSemanticEI(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text s
 	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{
 		Filter: f, K: core.MaxK,
 		Text: text, Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query(semantic, %q): %v", text, err)
 	}
