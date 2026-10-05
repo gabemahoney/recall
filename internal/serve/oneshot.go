@@ -33,7 +33,10 @@ package serve
 // A one-shot CLI has no Slack tail — Probes.Tail is nil, which makes
 // ProbeTail report down with ReasonTailDown. That is the correct
 // SR-8 answer for a CLI-only inspection: the ingest tail is not
-// running in this process. It never triggers query refusal (D5 splits
+// running in this process. The exception is SR-14.3's tail rule: in a
+// connector deployment whose legacy tail is not configured (the same
+// environment check serve uses), the tail signal does not apply
+// (WithOneshotDeployment). It never triggers query refusal (D5 splits
 // query vs ingest; tail-down is an ingest signal). If a resident
 // `recall serve` is running against the same state directory, its
 // SR-8 status is the one an operator queries via `recall status` or
@@ -85,7 +88,11 @@ type OneshotAvailability struct {
 // logSink receives one-line warnings at construction and, at probe time,
 // one entry per recovered probe panic (Probes.Log); pass io.Discard to
 // suppress. A nil logSink is treated as io.Discard.
-func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvailability, error) {
+func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...OneshotOption) (*OneshotAvailability, error) {
+	var oc oneshotConfig
+	for _, o := range opts {
+		o(&oc)
+	}
 	if stateDir == "" {
 		return nil, errors.New("serve.OpenOneshotAvailability: state directory is required")
 	}
@@ -128,7 +135,32 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer) (*OneshotAvaila
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
 		Log:        logSink,
 	}
+	if oc.deployment != nil {
+		// SR-14.3: the connector health of the enabled instances, from
+		// the same durable rows serve's status reads, and the tail rule
+		// (a one-shot process never has a tail, so without it a
+		// connector deployment would always report ReasonTailDown).
+		probes.Connectors = newConnectorHealthSource(s, *oc.deployment)
+		probes.TailNotApplicable = tailNotApplicable(*oc.deployment)
+	}
 	return &OneshotAvailability{Provider: probes, store: s}, nil
+}
+
+// OneshotOption tunes OpenOneshotAvailability.
+type OneshotOption func(*oneshotConfig)
+
+type oneshotConfig struct {
+	deployment *core.Deployment
+}
+
+// WithOneshotDeployment passes the deployment the one-shot command
+// resolved. In a connector deployment the provider then carries the
+// connector health of its enabled instances and the tail rule
+// (SR-14.3); under a config error (the enabled set is unknown) and in
+// open mode it adds nothing. Without it the provider is the pre-
+// connector one.
+func WithOneshotDeployment(d core.Deployment) OneshotOption {
+	return func(c *oneshotConfig) { c.deployment = &d }
 }
 
 // Close releases the underlying store handle. Idempotent — a second

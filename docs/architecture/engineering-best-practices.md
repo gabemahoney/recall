@@ -127,8 +127,14 @@ actionable.
   request path that runs code that can panic must recover for itself. The
   `Status` fan-out goroutines deliberately have none: every dependency call
   they make runs inside a recovering probe goroutine.
+- The one exception off the request path is serve's per-instance connector
+  cycle loop (`internal/serve/connectors.go`). A recovered panic is logged
+  once with its stack; the instance's connector and runner are rebuilt after
+  one `cycle_interval`; the scheduler writes no health; other instances are
+  unaffected. See
+  [Connectors in serve](ingester.md#1j-connectors-in-serve).
 - Everything else crashes by design: startup and model-config checks, runtime
-  open, ingest and background workers, cold-start backfill, the Slack tail,
+  open, other ingest and background workers, cold-start backfill, the Slack tail,
   dispatcher and gap repair, the upgrade engine and orphan cleanup, the serve
   host and the transport shutdown watcher. Do not add `recover` there: a panic
   in those paths is a process-level fault, and crashing is the intended

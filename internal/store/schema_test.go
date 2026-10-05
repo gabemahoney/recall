@@ -923,8 +923,9 @@ func TestSchema006_InvocationLogHasNoForeignKey(t *testing.T) {
 //
 // Schema-level assertions on the raw DB handle: pinned digests of
 // 001-006, fresh-migrate tables/columns/indexes/triggers, the forward
-// migration of a version-6 (237ea59) database with every pre-existing
-// row and schema object intact, and every uniqueness, CHECK, foreign
+// migration of a version-6 (237ea59) and a pre-latch (version 8)
+// database with every pre-existing row and schema object intact, and
+// every uniqueness, CHECK, foreign
 // key and trigger the 007/008 headers list as schema-enforced. The
 // application-enforced rules those headers list are not asserted here.
 //
@@ -1229,71 +1230,117 @@ func TestSchema008_FreshMigrate(t *testing.T) {
 	}
 }
 
-// TestSchema008_ForwardMigrationFromVersion6 covers SR-2.1: a version-6
-// (237ea59) database with a row in every pre-existing table opens
-// through Open, reaches the latest version with every row, rowid,
-// AUTOINCREMENT counter and schema object intact (no table rebuilt),
-// and a reopen is a no-op.
-func TestSchema008_ForwardMigrationFromVersion6(t *testing.T) {
-	dir := t.TempDir()
-
-	pre := rawOpenMigratedTo(t, dir, 6)
-	if v := csUserVersion(t, pre); v != 6 {
-		t.Fatalf("precondition: user_version %d, want 6", v)
-	}
-	var v6Tables []string
-	for _, r := range csDumpRows(t, pre, `SELECT name FROM sqlite_master WHERE type = 'table'
+// csTableNames returns the database's tables, sorted, without SQLite's
+// own and the vec0/FTS5 shadow tables.
+func csTableNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var names []string
+	for _, r := range csDumpRows(t, db, `SELECT name FROM sqlite_master WHERE type = 'table'
 		AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'embeddings_%' AND name NOT LIKE 'search_fts_%' ORDER BY name`) {
-		v6Tables = append(v6Tables, r[0].(string))
+		names = append(names, r[0].(string))
 	}
-	if !reflect.DeepEqual(v6Tables, csPreexistingTables) {
-		t.Fatalf("precondition: version-6 tables %v, test seeds %v", v6Tables, csPreexistingTables)
-	}
-	for tbl := range csConnectorTables {
-		if tableExists(t, pre, tbl) {
-			t.Fatalf("precondition: %s must not exist at version 6", tbl)
-		}
-	}
+	return names
+}
 
-	csSeedVersion6(t, pre)
-	before := csTakeSnapshot(t, pre, csPreexistingTables)
-	for _, tbl := range csPreexistingTables {
-		if len(before.rows[tbl]) == 0 {
-			t.Fatalf("precondition: seeded no row in %s", tbl)
-		}
-	}
-	if err := pre.Close(); err != nil {
-		t.Fatalf("close version-6 db: %v", err)
-	}
+// csPreLatchVersion is the last version before 009 added the
+// enforcement latch.
+const csPreLatchVersion = latchSchemaVersion - 1
 
-	s1 := openStoreBAt(t, dir)
-	if v, want := csUserVersion(t, s1.DB()), latestMigrationVersion(t); v != want {
-		t.Errorf("user_version after forward migration: got %d want %d", v, want)
-	}
+// csPreLatchTables lists every non-shadow table a pre-latch database
+// holds: the version-6 tables and those 007 and 008 add.
+func csPreLatchTables() []string {
+	tables := append([]string(nil), csPreexistingTables...)
 	for tbl := range csConnectorTables {
-		if !tableExists(t, s1.DB(), tbl) {
-			t.Errorf("expected table %q after forward migration", tbl)
-		}
+		tables = append(tables, tbl)
 	}
-	allTables := append([]string(nil), csPreexistingTables...)
-	for tbl := range csConnectorTables {
-		allTables = append(allTables, tbl)
-	}
-	sort.Strings(allTables)
-	migrated := csTakeSnapshot(t, s1.DB(), allTables)
-	csAssertPreserved(t, before, migrated)
-	if err := s1.Close(); err != nil {
-		t.Fatalf("Close s1: %v", err)
-	}
+	sort.Strings(tables)
+	return tables
+}
 
-	s2 := openStoreBAt(t, dir)
-	defer s2.Close()
-	reopened := csTakeSnapshot(t, s2.DB(), allTables)
-	if !reflect.DeepEqual(reopened, migrated) {
-		t.Errorf("reopen changed the database\n got:  %+v\n want: %+v", reopened, migrated)
+// csSeedPreLatch writes at least one row into every table of a
+// pre-latch database through raw SQL.
+func csSeedPreLatch(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedVersion6(t, db)
+	csSeedConnectorRows(t, db)
+}
+
+// csAssertLatchUnset fails unless the enforcement latch table holds no
+// row and the store reads the latch as unset.
+func csAssertLatchUnset(t *testing.T, s *Store) {
+	t.Helper()
+	if n := roCount(t, s.DB(), csLatchTable); n != 0 {
+		t.Errorf("%s holds %d rows, want 0", csLatchTable, n)
 	}
-	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
-		t.Errorf("user_version after reopen: got %d want %d", v, want)
+	got, err := s.EnforcementLatch(context.Background())
+	if err != nil || got != (EnforcementLatch{}) {
+		t.Errorf("EnforcementLatch = (%+v, %v), want unset and no error", got, err)
+	}
+}
+
+// TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
+// (237ea59) database and a pre-latch (version 8) database, each with a
+// row in every table it holds, open through Open and reach the latest
+// version with exactly a fresh database's tables, every row, rowid,
+// AUTOINCREMENT counter and schema object intact (no table rebuilt),
+// and the enforcement latch unset. A reopen is a no-op.
+func TestSchema_ForwardMigration(t *testing.T) {
+	latest := latestMigrationVersion(t)
+	freshTables := csTableNames(t, openStoreB(t).DB())
+	cases := []struct {
+		name    string
+		version int
+		tables  []string // every non-shadow table at version
+		seed    func(t *testing.T, db *sql.DB)
+	}{
+		{"237ea59 database (version 6)", 6, csPreexistingTables, csSeedVersion6},
+		{"pre-latch database (version 8)", csPreLatchVersion, csPreLatchTables(), csSeedPreLatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			pre := rawOpenMigratedTo(t, dir, tc.version)
+			if v := csUserVersion(t, pre); v != tc.version {
+				t.Fatalf("precondition: user_version %d, want %d", v, tc.version)
+			}
+			if got := csTableNames(t, pre); !reflect.DeepEqual(got, tc.tables) {
+				t.Fatalf("precondition: version-%d tables %v, test seeds %v", tc.version, got, tc.tables)
+			}
+			tc.seed(t, pre)
+			before := csTakeSnapshot(t, pre, tc.tables)
+			for _, tbl := range tc.tables {
+				if len(before.rows[tbl]) == 0 {
+					t.Fatalf("precondition: seeded no row in %s", tbl)
+				}
+			}
+			if err := pre.Close(); err != nil {
+				t.Fatalf("close version-%d db: %v", tc.version, err)
+			}
+
+			s1 := openStoreBAt(t, dir)
+			if v := csUserVersion(t, s1.DB()); v != latest {
+				t.Errorf("user_version after forward migration: got %d want %d", v, latest)
+			}
+			if got := csTableNames(t, s1.DB()); !reflect.DeepEqual(got, freshTables) {
+				t.Errorf("tables after forward migration %v, a fresh database has %v", got, freshTables)
+			}
+			migrated := csTakeSnapshot(t, s1.DB(), freshTables)
+			csAssertPreserved(t, before, migrated)
+			csAssertLatchUnset(t, s1)
+			if err := s1.Close(); err != nil {
+				t.Fatalf("Close s1: %v", err)
+			}
+
+			s2 := openStoreBAt(t, dir)
+			defer s2.Close()
+			reopened := csTakeSnapshot(t, s2.DB(), freshTables)
+			if !reflect.DeepEqual(reopened, migrated) {
+				t.Errorf("reopen changed the database\n got:  %+v\n want: %+v", reopened, migrated)
+			}
+			if v := csUserVersion(t, s2.DB()); v != latest {
+				t.Errorf("user_version after reopen: got %d want %d", v, latest)
+			}
+		})
 	}
 }
 
@@ -1611,4 +1658,51 @@ func TestSchema008_DefaultsAndItemLifetime(t *testing.T) {
 			t.Errorf("%s changed when an item was deleted\n got:  %v\n want: %v", tbl, after.rows[tbl], before.rows[tbl])
 		}
 	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 009 (the enforcement latch) — SR-13.2, SR-2.1, SR-2.2.
+//
+// The table, its columns and the schema-enforced rules 009's header
+// lists, plus the rules it deliberately leaves to the application. The
+// forward migration into 009 is TestSchema_ForwardMigration; the
+// accessors are latch_test.go.
+// ---------------------------------------------------------------------
+
+// csLatchTable is the table 009 adds.
+const csLatchTable = "enforcement_latch"
+
+// TestSchema009_FreshMigrate covers 009 on a fresh database: the latch
+// table with exactly its documented columns, no row (the latch starts
+// unset) and the latest user_version.
+func TestSchema009_FreshMigrate(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	if !tableExists(t, db, csLatchTable) {
+		t.Fatalf("expected table %q after fresh migrate", csLatchTable)
+	}
+	if got, want := columnNames(t, db, csLatchTable), []string{"id", "set_at"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns mismatch\n got:  %v\n want: %v", csLatchTable, got, want)
+	}
+	csAssertLatchUnset(t, s)
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema009_Constraints covers the primary key and NOT NULL 009's
+// header lists as schema-enforced, and the one-row and never-cleared
+// rules it leaves to the application (no CHECK, no trigger).
+func TestSchema009_Constraints(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	csExec(t, db, `INSERT INTO enforcement_latch (id, set_at) VALUES (1, 100)`)
+	insertLatch := `INSERT INTO enforcement_latch (id, set_at) VALUES (?, ?)`
+	csRunCases(t, db, []csCase{
+		{"second row with the same id", insertLatch, []any{1, 200}, "UNIQUE constraint failed: enforcement_latch.id"},
+		{"row without a set time", insertLatch, []any{2, nil}, "NOT NULL constraint failed: enforcement_latch.set_at"},
+		{"row with another id is not checked", insertLatch, []any{2, 200}, ""},
+		{"set time rewrite is not blocked", `UPDATE enforcement_latch SET set_at = 50`, nil, ""},
+		{"latch row delete is not blocked", `DELETE FROM enforcement_latch`, nil, ""},
+	})
 }

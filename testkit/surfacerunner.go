@@ -177,6 +177,14 @@ type ServeOptions struct {
 	// ephemeral port from :0"; pinning is useful for the startup-
 	// failure scenario where a test pre-occupies the port.
 	MCPPort int
+
+	// Connectors, when non-nil, is the connectors.yaml fixture (see
+	// connectors_fixture.go). StartServe writes it into StateDir
+	// before launching serve, right after the model-config auto-write,
+	// replacing whatever connectors.yaml is there (an Absent fixture
+	// removes it). Nil leaves the state directory's connectors.yaml
+	// untouched.
+	Connectors *ConnectorsFixture
 }
 
 // ServeHarness owns one live `recall serve` subprocess plus the
@@ -378,6 +386,11 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	// WithUnparsableConfig / WithConfigModel BEFORE StartServe — the
 	// helper is a no-op when the file already exists.
 	ensureFakeModelConfigForStartServe(tb, opts.StateDir, opts.Env)
+	if opts.Connectors != nil {
+		if err := opts.Connectors.WriteTo(opts.StateDir); err != nil {
+			return nil, err
+		}
+	}
 
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,

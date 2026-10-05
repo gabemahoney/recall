@@ -76,6 +76,8 @@ func (rt *Runtime) SetSinkAvailability(g core.IngestChecker) {
 		rt.ingestSink = core.NewIngestSink(rt.Store)
 	}
 	rt.ingestSink.SetIngestAvailability(g)
+	// StartConnectors refuses to start before the gate is bound.
+	rt.sinkGateBound = g != nil
 }
 
 // MaybeColdStartBackfill runs `backfill` exactly once on a fresh state

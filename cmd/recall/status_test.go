@@ -39,11 +39,32 @@ package main
 //     under "Health check" in docs/operator/setup.md (heartbeat time
 //     shown as "<time>").
 //
+// Deployment fields (SR-14.2, SR-3.4): a status carrying the mode and
+// a config problem round-trips through --json with exactly the testkit
+// key sets, and the table adds only the "mode: " line and the
+// "config problem: " line, after the path table and any upgrade line
+// and before the supervisor block. Every open-mode status (no mode, no
+// config problem) emits neither key nor line. The real `recall status`
+// against a config-error state directory is covered in
+// connectors_config_error_test.go.
+//
+// Connector health block (SR-14.3, SR-17): a status carrying the block
+// round-trips through --json with the testkit top-level and per-entry
+// key sets; the table adds only the connector table (header, then one
+// row per instance with its state, line and last successful cycle, "-"
+// where absent), after the deployment lines and before the supervisor
+// block. A status without the block (every open-mode and config-problem
+// case above) emits neither the key nor the table. `recall status
+// --help` keeps its text and adds the tail-rule sentence.
+//
 // Structural render-only check: this file imports internal/availability
-// only for the shared types (Status, PathStatus, UpgradeProgress and
-// their constants) that the wire contract requires, and
-// internal/supervise only for the child names and recorded reason
-// texts the supervisor writes. It imports
+// only for the shared types (Status, PathStatus, UpgradeProgress,
+// ConnectorStatus and their constants) that the wire contract requires,
+// and internal/supervise only for the child names and recorded reason
+// texts the supervisor writes, and internal/config only for the
+// connectors config error and its formatter, which the config-problem
+// cases build their status from, and internal/ingest only for the error
+// class names a connector state carries. It imports
 // neither the aggregator entry points nor the probe fan-out (nothing
 // under internal/availability that names Probe*, Aggregate*, or
 // StatusProvider). A future refactor that pulls those symbols into
@@ -62,6 +83,8 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -1002,5 +1025,516 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Deployment fields (SR-14.2, SR-3.4). The cases below carry a mode and
+// possibly a config problem; every case above is open mode and carries
+// neither.
+
+// deploymentStatusCase is one status with deployment fields, the
+// top-level and config_problem key sets --json must emit for it, and
+// the deployment lines the table must print.
+type deploymentStatusCase struct {
+	name        string
+	in          availability.Status
+	wantKeys    []string
+	problemKeys []string
+	wantLines   []string
+}
+
+// deploymentConfigProblem builds the status form of a config problem
+// the way serve and the CLI do: the message is the formatter's text.
+func deploymentConfigProblem(e *config.ConnectorsConfigError) *availability.ConfigProblem {
+	return &availability.ConfigProblem{
+		File:     e.Path,
+		Problem:  e.Problem.Code(),
+		Key:      e.Key,
+		Line:     e.Line,
+		Instance: e.Instance,
+		Message:  config.FormatConnectorsConfigError(e),
+	}
+}
+
+func deploymentStatusCases() []deploymentStatusCase {
+	path := config.ConnectorsConfigPath(os.TempDir())
+	keyLine := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigMalformedDuration, Key: "cycle_interval", Line: 4,
+	})
+	lineOnly := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigUnknownKey, Line: 7,
+	})
+	fileOnly := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigFileUnreadable,
+	})
+	missing := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigMissingWithInstanceData, Instance: testkit.ConnectorsInstanceWork,
+	})
+	up := availability.PathStatus{State: availability.StateOperational}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
+	progDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	beat := supervisorBlockTime
+	sup := &availability.SupervisorStatus{
+		Heartbeat:       availability.SupervisorRunning,
+		LastHeartbeatAt: &beat,
+		Children:        []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}},
+	}
+	modeLine := func(m string) string { return testkit.StatusTableModePrefix + m }
+	problemLine := func(p *availability.ConfigProblem) string { return testkit.StatusTableConfigProblemPrefix + p.Message }
+	withKeys := func(base []string, extra ...string) []string {
+		return append(append([]string(nil), base...), extra...)
+	}
+	return []deploymentStatusCase{
+		{
+			name:      "connector_deployment",
+			in:        availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced},
+			wantKeys:  testkit.StatusTopLevelKeysConnectorDeployment,
+			wantLines: []string{modeLine(testkit.StatusModeEnforced)},
+		},
+		{
+			name: "connector_deployment_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced,
+			},
+			wantKeys:  withKeys(testkit.StatusTopLevelKeysConnectorDeployment, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			wantLines: []string{modeLine(testkit.StatusModeEnforced)},
+		},
+		{
+			name:        "config_problem_key_and_line",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: keyLine},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(keyLine)},
+		},
+		{
+			name:        "config_problem_line_only",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: lineOnly},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysLineOnly,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(lineOnly)},
+		},
+		{
+			name:        "config_problem_file_only",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: fileOnly},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysFileOnly,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(fileOnly)},
+		},
+		{
+			name: "config_problem_instance_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup,
+				Mode: availability.ModeUndetermined, ConfigProblem: missing,
+			},
+			wantKeys:    withKeys(testkit.StatusTopLevelKeysConfigProblem, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			problemKeys: testkit.ConfigProblemKeysInstance,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(missing)},
+		},
+	}
+}
+
+// withoutDeployment returns s with its mode and config problem removed:
+// the open-mode status for the same service state.
+func withoutDeployment(s availability.Status) availability.Status {
+	s.Mode = ""
+	s.ConfigProblem = nil
+	return s
+}
+
+// TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys proves --json
+// carries the mode and config problem verbatim (round-trip DeepEqual),
+// with exactly the testkit top-level and config_problem key sets and
+// the testkit mode spelling.
+func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range deploymentStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			if mode, _ := m[testkit.StatusFieldMode].(string); mode != tc.in.Mode.String() {
+				t.Fatalf("--json %s = %q, want %q", testkit.StatusFieldMode, mode, tc.in.Mode)
+			}
+			if tc.problemKeys == nil {
+				return
+			}
+			cp, ok := m[testkit.StatusFieldConfigProblem].(map[string]any)
+			if !ok {
+				t.Fatalf("--json %s is %T, want an object", testkit.StatusFieldConfigProblem, m[testkit.StatusFieldConfigProblem])
+			}
+			if gotKeys, want := sortedKeys(cp), sortedCopy(tc.problemKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldConfigProblem, gotKeys, want)
+			}
+			if msg, _ := cp[testkit.ConfigProblemFieldMessage].(string); msg != tc.in.ConfigProblem.Message {
+				t.Fatalf("--json %s.%s = %q, want %q", testkit.StatusFieldConfigProblem, testkit.ConfigProblemFieldMessage, msg, tc.in.ConfigProblem.Message)
+			}
+		})
+	}
+}
+
+// TestStatusCLI_DeploymentTableLines pins the table's deployment lines:
+// "mode: <mode>" and, under a config problem, "config problem: <message>",
+// in that order, after the path table and any upgrade line and before
+// the supervisor block. Removing them leaves exactly the open-mode table
+// of the same service state, so they are the only addition.
+func TestStatusCLI_DeploymentTableLines(t *testing.T) {
+	for _, tc := range deploymentStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			var open bytes.Buffer
+			if err := renderStatusTable(&open, withoutDeployment(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(open): %v", err)
+			}
+			// The deployment lines sit where the supervisor block (or the
+			// end) begins in the open-mode table.
+			openOut := open.String()
+			cut := len(openOut)
+			if i := strings.Index(openOut, "\nsupervisor: "); i >= 0 {
+				cut = i + 1
+			}
+			want := openOut[:cut] + strings.Join(tc.wantLines, "\n") + "\n" + openOut[cut:]
+			if got := buf.String(); got != want {
+				t.Fatalf("table mismatch\n--- want ---\n%s\n--- got ---\n%s", want, got)
+			}
+		})
+	}
+}
+
+// TestStatusCLI_OpenModeHasNoDeploymentFields pins that an open-mode
+// status (every case above: no mode, no config problem, with or without
+// an upgrade or a supervisor block) emits neither deployment key in
+// --json and neither deployment line in the table.
+func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
+	var open []availability.Status
+	for _, tc := range statusCases() {
+		open = append(open, tc.in)
+	}
+	for _, tc := range supervisorTableCases() {
+		open = append(open, tc.in)
+	}
+	for i, s := range open {
+		var js bytes.Buffer
+		if err := renderStatusJSON(&js, s); err != nil {
+			t.Fatalf("case %d: renderStatusJSON: %v", i, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(js.Bytes(), &m); err != nil {
+			t.Fatalf("case %d: decode --json: %v", i, err)
+		}
+		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem} {
+			if _, ok := m[k]; ok {
+				t.Fatalf("case %d: open-mode --json has %q:\n%s", i, k, js.String())
+			}
+		}
+		var tb bytes.Buffer
+		if err := renderStatusTable(&tb, s); err != nil {
+			t.Fatalf("case %d: renderStatusTable: %v", i, err)
+		}
+		for _, l := range strings.Split(tb.String(), "\n") {
+			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) {
+				t.Fatalf("case %d: open-mode table has deployment line %q:\n%s", i, l, tb.String())
+			}
+		}
+	}
+}
+
+// Connector health block (SR-14.3). The cases below carry the block, as
+// a connector deployment with an enabled instance does; every case above
+// carries none.
+
+// connectorCycleAt is the fixed last-successful-cycle instant the block
+// cases use.
+var connectorCycleAt = time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
+
+// connectorStatusCase is one status with a connector block, the
+// top-level and per-entry key sets --json must emit for it, and the
+// connector table rows (cells in ConnectorTableColumns order) the table
+// must print. wantBlock, when set, is the connector table's exact bytes.
+type connectorStatusCase struct {
+	name      string
+	in        availability.Status
+	wantKeys  []string
+	entryKeys [][]string
+	wantRows  [][]string
+	wantBlock string
+}
+
+func connectorStatusCases() []connectorStatusCase {
+	up := availability.PathStatus{State: availability.StateOperational}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
+	progDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	beat := supervisorBlockTime
+	sup := &availability.SupervisorStatus{
+		Heartbeat:       availability.SupervisorRunning,
+		LastHeartbeatAt: &beat,
+		Children:        []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}},
+	}
+	last := connectorCycleAt
+	// A recorded instant with a fraction: the table shows whole seconds.
+	lastFrac := connectorCycleAt.Add(250 * time.Millisecond)
+	stamp := connectorCycleAt.Format(time.RFC3339)
+	malformed := string(ingest.ClassMalformedSource)
+	auth := string(ingest.ClassAuth)
+	dash := testkit.ConnectorTableEmptyCell
+	home, work, renamed := testkit.ConnectorsInstanceHome, testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceRenamed
+	withKeys := func(base []string, extra ...string) []string {
+		return append(append([]string(nil), base...), extra...)
+	}
+	return []connectorStatusCase{
+		{
+			name: "ok_malformed_with_line_and_unrecorded",
+			in: availability.Status{
+				Query:  up,
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatConnectorStaleReason(renamed, "")},
+				Mode:   availability.ModeEnforced,
+				Connectors: []availability.ConnectorStatus{
+					{Name: home, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last},
+					{Name: work, State: malformed, Line: 12, LastSuccessfulCycleAt: &last},
+					{Name: renamed},
+				},
+			},
+			wantKeys:  testkit.StatusTopLevelKeysConnectorHealth,
+			entryKeys: [][]string{testkit.ConnectorKeysSucceeded, testkit.ConnectorKeysMalformedLine, testkit.ConnectorKeysUnrecorded},
+			wantRows: [][]string{
+				{home, testkit.ConnectorStateOK, dash, stamp},
+				{work, malformed, "12", stamp},
+				{renamed, dash, dash, dash},
+			},
+			wantBlock: "CONNECTOR     STATE             LINE  LAST_SUCCESSFUL_CYCLE\n" +
+				"home          ok                -     2026-10-05T09:30:15Z\n" +
+				"work          malformed_source  12    2026-10-05T09:30:15Z\n" +
+				"work-renamed  -                 -     -\n",
+		},
+		{
+			name: "backfilling_and_auth_with_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced,
+				Connectors: []availability.ConnectorStatus{
+					{Name: home, State: testkit.ConnectorStateBackfilling, LastSuccessfulCycleAt: &lastFrac},
+					{Name: work, State: auth},
+				},
+			},
+			wantKeys:  withKeys(testkit.StatusTopLevelKeysConnectorHealth, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			entryKeys: [][]string{testkit.ConnectorKeysSucceeded, testkit.ConnectorKeysNeverSucceeded},
+			wantRows: [][]string{
+				{home, testkit.ConnectorStateBackfilling, dash, stamp},
+				{work, auth, dash, dash},
+			},
+		},
+	}
+}
+
+// withoutConnectors returns s with its connector block removed.
+func withoutConnectors(s availability.Status) availability.Status {
+	s.Connectors = nil
+	return s
+}
+
+// TestStatusCLI_ConnectorJSONRoundTripsWithTestkitKeys proves --json
+// carries the block verbatim (round-trip DeepEqual), with exactly the
+// testkit top-level key set and, per entry, the testkit key set, name,
+// state and line.
+func TestStatusCLI_ConnectorJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range connectorStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			block, ok := m[testkit.StatusFieldConnectors].([]any)
+			if !ok || len(block) != len(tc.in.Connectors) {
+				t.Fatalf("--json %s = %v, want %d entries", testkit.StatusFieldConnectors, m[testkit.StatusFieldConnectors], len(tc.in.Connectors))
+			}
+			for i, want := range tc.in.Connectors {
+				label := fmt.Sprintf("--json %s[%d]", testkit.StatusFieldConnectors, i)
+				e, ok := block[i].(map[string]any)
+				if !ok {
+					t.Fatalf("%s is %T, want an object", label, block[i])
+				}
+				if gotKeys, wantKeys := sortedKeys(e), sortedCopy(tc.entryKeys[i]); !reflect.DeepEqual(gotKeys, wantKeys) {
+					t.Fatalf("%s keys = %v, want %v", label, gotKeys, wantKeys)
+				}
+				if name, _ := e[testkit.ConnectorFieldName].(string); name != want.Name {
+					t.Fatalf("%s.%s = %q, want %q", label, testkit.ConnectorFieldName, name, want.Name)
+				}
+				if state, _ := e[testkit.ConnectorFieldState].(string); state != want.State {
+					t.Fatalf("%s.%s = %q, want %q", label, testkit.ConnectorFieldState, state, want.State)
+				}
+				if line, _ := e[testkit.ConnectorFieldLine].(float64); int(line) != want.Line {
+					t.Fatalf("%s.%s = %v, want %d", label, testkit.ConnectorFieldLine, e[testkit.ConnectorFieldLine], want.Line)
+				}
+			}
+		})
+	}
+}
+
+// connectorTableHeader reports whether line is the connector table's
+// header row.
+func connectorTableHeader(line string) bool {
+	return reflect.DeepEqual(strings.Fields(line), testkit.ConnectorTableColumns)
+}
+
+// TestStatusCLI_ConnectorTable pins the table's connector block: the
+// header, then one row per instance in block order with its state, line
+// and last successful cycle (RFC 3339, whole seconds), "-" where absent.
+// It follows the deployment lines and precedes the supervisor block, and
+// cutting it out leaves exactly the table of the same status without a
+// block.
+func TestStatusCLI_ConnectorTable(t *testing.T) {
+	for _, tc := range connectorStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			out := buf.String()
+			lines := strings.SplitAfter(out, "\n")
+			start := -1
+			for i, l := range lines {
+				if connectorTableHeader(l) {
+					if start >= 0 {
+						t.Fatalf("two connector table headers:\n%s", out)
+					}
+					start = i
+				}
+			}
+			if start < 0 {
+				t.Fatalf("no connector table header %v:\n%s", testkit.ConnectorTableColumns, out)
+			}
+			end := start + 1 + len(tc.wantRows)
+			if end > len(lines) {
+				t.Fatalf("connector table has fewer than %d rows:\n%s", len(tc.wantRows), out)
+			}
+			for i, want := range tc.wantRows {
+				if got := strings.Fields(lines[start+1+i]); !reflect.DeepEqual(got, want) {
+					t.Fatalf("connector row %d = %q, want %q\n%s", i, got, want, out)
+				}
+			}
+			if !strings.HasPrefix(lines[start-1], testkit.StatusTableModePrefix) {
+				t.Fatalf("connector table does not follow the mode line:\n%s", out)
+			}
+			if tc.in.Supervisor != nil && !strings.HasPrefix(lines[end], "supervisor: ") {
+				t.Fatalf("connector table is not followed by the supervisor block:\n%s", out)
+			}
+			if tc.wantBlock != "" {
+				if got := strings.Join(lines[start:end], ""); got != tc.wantBlock {
+					t.Fatalf("connector table bytes mismatch\n--- want ---\n%q\n--- got ---\n%q", tc.wantBlock, got)
+				}
+			}
+
+			var plain bytes.Buffer
+			if err := renderStatusTable(&plain, withoutConnectors(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(no block): %v", err)
+			}
+			if cut := strings.Join(lines[:start], "") + strings.Join(lines[end:], ""); cut != plain.String() {
+				t.Fatalf("table differs beyond the connector block\n--- cut ---\n%s\n--- without block ---\n%s", cut, plain.String())
+			}
+		})
+	}
+}
+
+// TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable pins SR-17: every
+// status above without a block (open mode, with or without an upgrade
+// or a supervisor block, a connector deployment without an enabled
+// instance and each config problem) emits no `connectors` key and no
+// connector table, and an empty block renders byte-identically to none.
+func TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable(t *testing.T) {
+	var cases []availability.Status
+	for _, tc := range statusCases() {
+		cases = append(cases, tc.in)
+	}
+	for _, tc := range supervisorTableCases() {
+		cases = append(cases, tc.in)
+	}
+	for _, tc := range deploymentStatusCases() {
+		cases = append(cases, tc.in)
+	}
+	for i, s := range cases {
+		var js bytes.Buffer
+		if err := renderStatusJSON(&js, s); err != nil {
+			t.Fatalf("case %d: renderStatusJSON: %v", i, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(js.Bytes(), &m); err != nil {
+			t.Fatalf("case %d: decode --json: %v", i, err)
+		}
+		if _, ok := m[testkit.StatusFieldConnectors]; ok {
+			t.Fatalf("case %d: --json without a block has %q:\n%s", i, testkit.StatusFieldConnectors, js.String())
+		}
+		var tb bytes.Buffer
+		if err := renderStatusTable(&tb, s); err != nil {
+			t.Fatalf("case %d: renderStatusTable: %v", i, err)
+		}
+		for _, l := range strings.Split(tb.String(), "\n") {
+			if connectorTableHeader(l) {
+				t.Fatalf("case %d: table without a block has a connector table:\n%s", i, tb.String())
+			}
+		}
+
+		empty := s
+		empty.Connectors = []availability.ConnectorStatus{}
+		var ejs, etb bytes.Buffer
+		if err := renderStatusJSON(&ejs, empty); err != nil {
+			t.Fatalf("case %d: renderStatusJSON(empty block): %v", i, err)
+		}
+		if err := renderStatusTable(&etb, empty); err != nil {
+			t.Fatalf("case %d: renderStatusTable(empty block): %v", i, err)
+		}
+		if !bytes.Equal(ejs.Bytes(), js.Bytes()) || !bytes.Equal(etb.Bytes(), tb.Bytes()) {
+			t.Fatalf("case %d: an empty block changed the output\n--json:\n%s\nvs\n%s\ntable:\n%s\nvs\n%s", i, ejs.String(), js.String(), etb.String(), tb.String())
+		}
+	}
+}
+
+// statusHelpTailSentence is the sentence the connector work added to
+// `recall status --help`; statusHelpPriorEnd is how the help ended
+// before it.
+const (
+	statusHelpTailSentence = "The tail signal does not apply when only connector instances are configured (no legacy Slack tail)."
+	statusHelpPriorEnd     = "a resident `recall serve` against the same state directory serves live tail signals via its own status surface."
+)
+
+// TestStatusCLI_HelpAddsTailRuleSentence pins that `recall status
+// --help` keeps its existing text and appends the tail-rule sentence
+// right after it.
+func TestStatusCLI_HelpAddsTailRuleSentence(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := run(t, "status", "--help")
+	if code != 0 {
+		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, statusHelpPriorEnd+" "+statusHelpTailSentence) {
+		t.Fatalf("recall status --help lacks the tail-rule sentence right after its existing text:\n%s", stdout)
 	}
 }

@@ -2,7 +2,9 @@ package ingest_test
 
 // Scope: the connector contract's value helpers (SR-4.1, SR-4.3):
 // MembershipReport.IsZero, which tells a failed Membership read with no
-// report from a partial one, and the health detail an *Error records.
+// report from a partial one, the health detail an *Error records, and
+// HealthDetailLine, its reader (the line status shows for a
+// malformed_source instance).
 //
 // Not here: how the runner acts on either (internal/connector/
 // runner_test.go) and the legacy ingester seam (ingester_test.go).
@@ -58,5 +60,48 @@ func TestError_HealthDetailJoinsLineRetryAndDetail(t *testing.T) {
 				t.Fatalf("HealthDetailOf = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestHealthDetailLine pins HealthDetail's reader: the line round-trips
+// from every detail HealthDetail writes with one, and anything else, a
+// detail whose free text merely starts like a line included, reads 0.
+func TestHealthDetailLine(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail string
+		want   int
+	}{
+		{"empty", "", 0},
+		{"no line, retry and detail", (&ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: time.Second, Detail: "page"}).HealthDetail(), 0},
+		{"free text starting like a line", (&ingest.Error{Class: ingest.ClassMalformedSource, Detail: "line 5 is bad"}).HealthDetail(), 0},
+		{"zero", "line 0", 0},
+		{"negative", "line -3", 0},
+		{"signed", "line +3", 0},
+		{"leading zero", "line 07", 0},
+		{"not a number", "line x", 0},
+		{"trailing junk", "line 12x", 0},
+		{"no number", "line ", 0},
+		{"leading space", " line 3", 0},
+		{"wrong separator", "line 3, page", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ingest.HealthDetailLine(tc.detail); got != tc.want {
+				t.Fatalf("HealthDetailLine(%q) = %d, want %d", tc.detail, got, tc.want)
+			}
+		})
+	}
+
+	roundTrip := []*ingest.Error{
+		{Class: ingest.ClassMalformedSource, Line: 1},
+		{Class: ingest.ClassMalformedSource, Line: 12, Detail: "unterminated record"},
+		{Class: ingest.ClassRateLimited, Line: 2, RetryAfter: 30 * time.Second, Detail: "page"},
+	}
+	for _, e := range roundTrip {
+		detail := e.HealthDetail()
+		if got := ingest.HealthDetailLine(detail); got != e.Line {
+			t.Errorf("HealthDetailLine(%q) = %d, want the written line %d", detail, got, e.Line)
+		}
 	}
 }

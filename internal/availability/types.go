@@ -98,11 +98,122 @@ type UpgradeProgress struct {
 // Supervisor is the supervisor block (SR-16.4): a pointer for the same
 // reason, so a state directory no supervisor has written to leaves the
 // JSON encoding byte-identical to the pre-supervisor shape (SR-14.1).
+//
+// Mode and ConfigProblem (SR-14.2, SR-3.4) appear only in a connector
+// deployment or under a recall config problem: Mode is "enforced" in a
+// connector deployment and "undetermined" when a config problem leaves
+// the mode undecided, and ConfigProblem describes that problem. Both are
+// omitted in open mode, so open-mode status stays byte-identical
+// (SR-14.1).
+//
+// Connectors is the per-instance connector health block (SR-14.3): one
+// entry per enabled instance, sorted by name. It is present only in a
+// connector deployment with at least one enabled instance, so open mode
+// (and a config problem, where the enabled set is unknown) leaves it
+// out.
 type Status struct {
-	Query      PathStatus        `json:"query"`
-	Ingest     PathStatus        `json:"ingest"`
-	Upgrade    *UpgradeProgress  `json:"upgrade,omitempty"`
-	Supervisor *SupervisorStatus `json:"supervisor,omitempty"`
+	Query         PathStatus        `json:"query"`
+	Ingest        PathStatus        `json:"ingest"`
+	Upgrade       *UpgradeProgress  `json:"upgrade,omitempty"`
+	Supervisor    *SupervisorStatus `json:"supervisor,omitempty"`
+	Mode          DeploymentMode    `json:"mode,omitempty"`
+	ConfigProblem *ConfigProblem    `json:"config_problem,omitempty"`
+	Connectors    []ConnectorStatus `json:"connectors,omitempty"`
+}
+
+// ConnectorStatus is one enabled connector instance's health as status
+// reports it (SR-14.3). It is a pure function of the instance's durable
+// health, so the CLI and MCP surfaces report the same entry for the
+// same state. It carries no conversation identity and no free-text
+// detail.
+type ConnectorStatus struct {
+	// Name is the instance name.
+	Name string `json:"name"`
+
+	// State is the recorded health state: ConnectorStateOK,
+	// ConnectorStateBackfilling or a connector error class (auth,
+	// rate_limited, conversation_unavailable, source_unavailable,
+	// malformed_source, internal). Absent while the instance has no
+	// recorded health (no cycle has finished yet).
+	State string `json:"state,omitempty"`
+
+	// Line is the 1-based source line of a malformed_source state, when
+	// the recorded detail carries one. Absent otherwise.
+	Line int `json:"line,omitempty"`
+
+	// LastSuccessfulCycleAt is the end of the instance's last successful
+	// cycle as recorded (UTC, to the second). Absent when no cycle has
+	// succeeded.
+	LastSuccessfulCycleAt *time.Time `json:"last_successful_cycle_at,omitempty"`
+}
+
+// Connector health states besides the error classes (SR-14.3). They
+// match internal/core's ConnectorStateOK and ConnectorStateBackfilling,
+// the values the cycle runner records.
+const (
+	ConnectorStateOK          = "ok"
+	ConnectorStateBackfilling = "backfilling"
+
+	// ConnectorStateAuth is the auth error class (ingest.ClassAuth). An
+	// enabled instance in it makes the ingest path not operational.
+	ConnectorStateAuth = "auth"
+)
+
+// ConnectorStaleAfter is SR-14.3's 5-minute rule: an enabled instance
+// whose last successful cycle is older than this, or that has none
+// recorded, makes the ingest path not operational. There is no startup
+// grace: right after serve starts, the ingest path reads not
+// operational until each enabled instance's first successful cycle.
+const ConnectorStaleAfter = 5 * time.Minute
+
+// DeploymentMode is the enforcement mode status reports (SR-13.1,
+// SR-14.2). The zero value (open mode) is never emitted.
+type DeploymentMode string
+
+// Deployment modes on the wire. A later visibility config adds
+// "disabled".
+const (
+	// ModeEnforced: a connector deployment (an instance is configured,
+	// or the enforcement latch is set).
+	ModeEnforced DeploymentMode = "enforced"
+
+	// ModeUndetermined: a recall config file is invalid, or
+	// connectors.yaml is missing while the database holds instance
+	// data, so the mode cannot be decided (SR-3.4).
+	ModeUndetermined DeploymentMode = "undetermined"
+)
+
+// String returns the wire spelling of m.
+func (m DeploymentMode) String() string { return string(m) }
+
+// ConfigProblem is a recall config problem as status reports it
+// (SR-3.4): the file, the kind of problem and where it is. It never
+// carries a value from the file.
+type ConfigProblem struct {
+	// File is the path of the file with the problem.
+	File string `json:"file"`
+
+	// Problem is the problem kind's stable code, for example
+	// "unknown_key" (config.ConnectorsConfigProblem.Code).
+	Problem string `json:"problem"`
+
+	// Key is the schema key the problem is at, for example
+	// "instances[0].name". Absent when none applies.
+	Key string `json:"key,omitempty"`
+
+	// Line is the 1-based line of the problem. Absent when none
+	// applies or is known.
+	Line int `json:"line,omitempty"`
+
+	// Instance is, for a name-permanence problem, the instance that
+	// holds data in the database but has no entry in the file. The
+	// name comes from the database, not the file. Absent otherwise.
+	Instance string `json:"instance,omitempty"`
+
+	// Message is the problem's one-line text, the same text serve's
+	// refusal and the CLI and MCP read refusals show
+	// (config.FormatConnectorsConfigError).
+	Message string `json:"message"`
 }
 
 // SupervisorVerdict is the supervisor heartbeat verdict on the wire.
@@ -253,7 +364,48 @@ const (
 	// operator-facing string with FormatUpgradeReason so the "X of Y"
 	// progress is rendered identically across every surface.
 	ReasonUpgradeInProgress = "upgrade in progress"
+
+	// ReasonConnectorHealthUnavailable: the connector health of a
+	// connector deployment could not be read (the read failed, timed out
+	// or panicked), so whether its enabled instances are cycling is
+	// unknown. Only the ingest path is affected.
+	ReasonConnectorHealthUnavailable = "connector health unavailable"
 )
+
+// Connector ingest-path reasons (SR-14.3). Fixed text that names the
+// instance and, where there is one, its state; never a conversation.
+// Callers format them with FormatConnectorAuthReason and
+// FormatConnectorStaleReason.
+const (
+	// ReasonConnectorAuthFormat: an enabled instance is in auth error.
+	ReasonConnectorAuthFormat = "connector instance %q: auth error"
+
+	// ReasonConnectorStaleFormat: an enabled instance has no recorded
+	// state and no successful cycle (none has finished yet).
+	ReasonConnectorStaleFormat = "connector instance %q: no successful cycle within 5 minutes"
+
+	// ReasonConnectorStaleStateFormat: an enabled instance has had no
+	// successful cycle within 5 minutes; the second verb is its
+	// recorded state (an error class, or ok / backfilling when cycles
+	// stopped, for example while serve is down).
+	ReasonConnectorStaleStateFormat = "connector instance %q: no successful cycle within 5 minutes (state %s)"
+)
+
+// FormatConnectorAuthReason renders the ingest reason for an enabled
+// instance in auth error.
+func FormatConnectorAuthReason(instance string) string {
+	return fmt.Sprintf(ReasonConnectorAuthFormat, instance)
+}
+
+// FormatConnectorStaleReason renders the ingest reason for an enabled
+// instance with no successful cycle within ConnectorStaleAfter. state is
+// its recorded state, or "" when none is recorded.
+func FormatConnectorStaleReason(instance, state string) string {
+	if state == "" {
+		return fmt.Sprintf(ReasonConnectorStaleFormat, instance)
+	}
+	return fmt.Sprintf(ReasonConnectorStaleStateFormat, instance, state)
+}
 
 // FormatUpgradeReason renders the operator-facing reason string used
 // while an upgrade is running. When Total is positive the string

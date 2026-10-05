@@ -10,8 +10,12 @@ exist:
   every connector the same way (§1d), how posters, names and
   memberships are recorded (§1e), the JSONL connector's format mapping
   and its reading and error semantics (§1f), connector item metadata
-  and thread keys (§1g), and connector ingest during an upgrade window
-  (§7.1).
+  and thread keys (§1g), how instances and their cycle settings are
+  configured (§1h), how configured instances decide a state
+  directory's deployment mode and when message reads and annotate are
+  refused (§1i), how serve runs every enabled instance and how their
+  health decides the ingest path in status (§1j), and connector ingest
+  during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
   store in sync with a Slack workspace across process restarts,
@@ -29,7 +33,15 @@ loud:
   harmless; how a connector edit is detected; what each error class
   means and how far a failure reaches; what thread key a message gets
   and why a root stored before its replies is re-keyed without being
-  edited; what connector ingest does during an upgrade window; and,
+  edited; where `connectors.yaml` lives and when it is read, how its
+  cycle settings constrain each other and why instance names are
+  permanent; what makes a connector deployment, what sets the latch
+  and when, what removing `connectors.yaml` does, and what `query` or
+  `annotate` returns in a connector deployment or under a config
+  error; which instances serve runs and what happens when one fails
+  or panics; what status shows for each instance's health and when
+  connector health makes the ingest path not operational; what
+  connector ingest does during an upgrade window; and,
   for the JSONL connector, where a
   cycle resumes reading, why a restart or a rewritten file never
   duplicates an item, and what a malformed line stops;
@@ -722,7 +734,8 @@ hashes computed on the fly instead; see
 
 A failure in one conversation never stops other conversations, and a
 failure in one instance never reaches another: each instance has its
-own runner, and `RunAll` runs them independently.
+own runner, and `RunAll` runs them independently. Serve does not use
+`RunAll`: it runs each instance in its own recovered loop (§1j).
 
 | Failure                                                                    | What is recorded                                                                                                                         | Effect on the cycle                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
@@ -742,7 +755,9 @@ conversation is still backfilling, or the class of the cycle's first
 instance-wide failure, with its detail. A cycle with no instance-wide
 failure is a successful cycle and stamps the last successful cycle; a
 successful full poster refresh stamps its own time. An ingest-gate
-refusal is not an error class and does not change health (§7.1).
+refusal is not an error class and does not change health (§7.1). How
+status reads health, and when it makes the ingest path not
+operational, is in §1j.
 
 ---
 
@@ -915,7 +930,9 @@ and like every connector it imports nothing from the store (§1.6).
 most records one `Fetch` page holds (500 by default). This section is
 the canonical statement of how the format maps onto the contract and
 of the connector's reading and error semantics. Configuring an
-instance is operator documentation and is not repeated here.
+instance is operator documentation
+([`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format))
+and is not repeated here.
 
 Format v1 is not the testingester and seed-corpus format
 ([`testingester/format.go`](../../internal/ingest/testingester/format.go)).
@@ -1218,6 +1235,348 @@ item of the same (source, scope) already carries its ID as thread key.
 That lookup reads the metadata of every item in the scope, because no
 index covers the thread key. Its cost grows with the conversation's
 size.
+
+---
+
+## 1h. Connector configuration
+
+Connector instances and the settings of their cycle are configured in
+`connectors.yaml`. Its field-by-field schema is written for operators,
+in [`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format),
+and is not repeated here. This section covers the invariants the
+loader in [`internal/config`](../../internal/config/connectors.go)
+enforces, and why.
+
+### Where it lives and when it is read
+
+- **One file, one path helper.** The file sits at the state-directory
+  root, beside `model_config.yaml`. `config.ConnectorsConfigPath`
+  is the only place its path is spelled, next to
+  `config.ModelConfigPath`. The loader, error text and testkit all
+  resolve it through that helper.
+- **One loader.** `config.LoadConnectorsConfig` reads and validates
+  the file and applies the name-permanence check below. Every caller
+  uses it, so serve and the CLI cannot disagree about what is valid.
+- **Read at start, not watched.** The loader serves a read-once
+  design: serve reads the file when it starts, and a one-shot CLI
+  command reads it on each invocation. Nothing watches it, so an edit
+  reaches serve only after a restart.
+- **An absent file is not an empty one.** No file means no instances
+  and every default, unless the database already holds instance data.
+  `ConnectorsConfig.Present` tells the two apart.
+
+### The cycle settings
+
+The three global settings map onto the core cycle (§1d):
+`cycle_interval` is the runner's interval, measured start to start,
+and `backfill_budget` and `poster_refresh_period` become the runner's
+`connector.Settings`. The runner itself reads no configuration (§1.6).
+
+They constrain each other:
+
+- **The budget is positive and below the cycle.** A budget at or above
+  the interval would let backfill fill every cycle. When the budget is
+  not set it defaults to half of the effective interval, so changing
+  only the interval keeps the budget valid.
+- **The cycle is at least 1s.** The floor keeps a mistyped interval
+  from re-reading every source continuously.
+- **The cycle is below the default 15-minute membership max age.**
+  Membership is refreshed once per cycle (§1d). An interval at or
+  above the max age would let a healthy instance's membership go
+  stale between two refreshes.
+
+The cross-value checks run only when every value is otherwise valid,
+so they never judge a value that was itself rejected.
+
+### Instance names are permanent
+
+An instance's name is stored as the `source` of every item it ingests
+and is the prefix of every poster ID and conversation reference it
+creates (§1b). Renaming an instance would leave all of that data under
+a name no configured instance owns. So once the database holds
+instance data for a name, the file must keep an entry for it:
+
+- a missing file while the database holds instance data is invalid;
+- a file with no entry for an instance that holds instance data is
+  invalid.
+
+Retiring an instance means setting `enabled: false`, never removing or
+renaming its entry, and the error says so.
+
+**Instance data** is any connector item (found through
+`connector_items` to the item's `source`), poster, or membership of
+that instance. Only these connector-owned tables count, so legacy Slack
+items never make a name permanent. The probe,
+`core.InstanceDataStateDir` over `store.InstanceDataNames`, lists the
+distinct item sources, skips every source that is not a valid instance
+name (so the legacy `slack` source is never scanned), and checks each
+remaining source for a connector item; every poster and membership
+instance counts as found. It opens the existing database read-only,
+never migrates it and never creates it.
+Like any SQLite reader, a read-only open can leave empty `-wal`/`-shm`
+companion files beside an existing database, so "nothing written"
+means the database file's bytes and `user_version` are unchanged, not
+the directory listing; no database is created where none existed.
+A caller can therefore decide before anything is written. A missing
+database, or one older than the connector tables, holds no instance
+data.
+
+**`slack` is reserved.** It is the `source` of legacy Slack items
+(§2 onward). An instance named `slack` would share that source with
+the legacy tail. The reserved-name rule is in `internal/ident` (§1b),
+and `slack` is also not a valid `kind`.
+
+### Config errors never echo a value
+
+A config error names the file, the kind of problem, and, where one
+applies, the schema key (such as `instances[1].name`) and the 1-based
+line. It never carries a value from the file: no configured value, no
+key the operator typed, no YAML fragment and no parser message. The
+only name it may carry is the instance named by a name-permanence
+error, because that name comes from the database, not the file.
+
+- **One problem per file.** A file with several problems reports one,
+  chosen by the highest-precedence problem kind first, then the
+  earliest position in the file (line, then column; a problem with no
+  line sorts last). The name-permanence check runs last, on an
+  otherwise valid file.
+- **One formatter.** `config.FormatConnectorsConfigError` builds the
+  text, so every surface that shows a config error shows the same
+  words.
+
+---
+
+## 1i. Deployment modes, the latch and the refusal order
+
+A state directory is either open or a connector deployment. The mode
+decides what a message read or an annotate does before anything else
+it does. One resolver in
+[`internal/core`](../../internal/core/deployment.go) decides it from
+`connectors.yaml` (through the §1h loader and its instance-data probe)
+and the enforcement latch. `recall serve` resolves once, at start;
+one-shot `query`, `annotate` and `status` resolve on every invocation.
+Nothing else, environment variables and Slack credentials included,
+is an input.
+
+### The two modes
+
+- **Open mode:** no instance is configured and the latch is unset.
+  Every surface behaves exactly as it does without connectors: no
+  refusal, no extra status output, and resolving writes nothing.
+- **Connector deployment:** an instance is configured, enabled or not,
+  or the latch is set.
+
+The legacy Slack tail never counts. Legacy items, a running tail or
+Slack credentials never make a directory a connector deployment.
+
+### The latch
+
+The latch is stored in its own table (migration 009). Any recall
+process that resolves a valid `connectors.yaml` declaring at least one
+instance sets it: serve at start, and one-shot `query`, `annotate` and
+`status` on every invocation. Setting it again changes nothing; its
+time is the first set.
+
+The latch is never cleared. Removing `connectors.yaml`, or every
+instance from it, never returns the directory to open mode. An invalid
+file never sets the latch. A missing database, or one older than
+migration 009, reads as unset, and that read opens the database
+read-only and creates nothing.
+
+### Invalid or missing config never widens access
+
+A config error is an invalid `connectors.yaml`, or a missing one while
+the database holds instance data (§1h). Under a config error the mode
+is undetermined, and no surface treats it as open:
+
+- **Serve** refuses to start. It validates before anything is written,
+  prints one stderr line, `recall: <text>` with the §1h formatter's
+  text, and exits 1. No invocation-log row is written and the database
+  is unchanged (a read-only probe may leave empty `-wal`/`-shm` files,
+  §1h).
+- **CLI `query` and `annotate`** refuse with the config error's text,
+  for every caller (the refusal order below).
+- **`status`** exits 0 and reports mode `undetermined` and the config
+  problem, so an operator can see what to fix. It still fails, like a
+  store that cannot be opened, if the resolver's database probe itself
+  fails.
+
+Serve fixes its mode at start. A later edit to `connectors.yaml`, or a
+latch set by another process, does not change a running serve; it
+takes effect at the next start. Serve's `recall_status` reports the
+state resolved at start, so only the CLI ever reports `undetermined`.
+
+Status shows `mode` (`enforced` or `undetermined`) and
+`config_problem` only in a connector deployment or under a config
+error, and the connector health block (§1j) only in a connector
+deployment with an enabled instance. Open-mode status output is
+unchanged.
+
+### The refusal order
+
+Every message read (`query` in every mode, fresh and continued) and
+every `annotate` passes one gate first. In order:
+
+1. Under a config error, the refusal text is the config error's §1h
+   formatter text, for every caller.
+2. In a connector deployment, the refusal text is
+   `caller identity missing`. No caller can identify itself, so every
+   message read and annotate in a connector deployment stops here.
+
+In open mode the gate does nothing.
+
+What a refusal carries:
+
+- **Fixed text only.** The texts echo no value: the config error text
+  carries none (§1h), and `caller identity missing` is constant.
+- **Nothing else.** No items, no counts, no `request_id` line. A
+  refused query writes no `query_log` row, and a refusal is not an
+  invocation-log rejection.
+- **One text, two renderings.** MCP returns the text as a tool error;
+  the CLI prints `recall: <text>` on stderr and exits 1. The two are
+  byte-identical apart from the `recall: ` prefix, as
+  [Surface parity](engineering-best-practices.md#surface-parity)
+  requires.
+- **First.** The gate runs before the availability gate, before the
+  ingest gate on annotate, before cursor decode and before any message
+  is read. A continued query with a cursor issued in open mode is
+  refused once the directory becomes a connector deployment.
+
+---
+
+## 1j. Connectors in serve
+
+`recall serve` runs the core cycle (§1d) for every enabled instance
+and status reports each instance's health. The scheduler is in
+[`internal/serve`](../../internal/serve/connectors.go); the health read
+and the ingest-path rules are in
+[`internal/availability`](../../internal/availability/aggregator.go).
+
+### What serve runs
+
+- **One loop per enabled instance**, from the configuration loaded at
+  start (§1h, §1i). Each loop is the runner's own loop, with the
+  configured `cycle_interval`, and with `backfill_budget` and
+  `poster_refresh_period` as its settings. An edit to
+  `connectors.yaml` reaches serve only after a restart.
+- **Disabled instances** are configured: they count toward the mode
+  (§1i) but are never run and never shown in health.
+- **Connectors coexist with the legacy tail.** A directory may have
+  both; the tail starts as before, independently of the instances.
+- **Messages pass the ingest gate.** Every loop emits through serve's
+  one ingest sink, so the upgrade-window gate applies (§7.1).
+- **Start and stop order.** Serve resolves the deployment, decides the
+  tail, builds the status probes and binds the ingest gate; only then
+  does the scheduler start, so no cycle can emit before the gate
+  exists. This holds on the normal and the upgrade startup paths. Each
+  started instance logs one line,
+  `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
+  On shutdown the scheduler is stopped first, before the chunk and
+  embed workers, within the per-worker stop budget.
+
+### Isolation and restart
+
+Each instance runs in its own goroutine, so one instance's failure or
+panic never reaches another. The runner's `RunAll` is not used,
+because it recovers no panic.
+
+- **A panic** in an instance's loop is recovered and logged with its
+  stack (the line contains `recovered panic`).
+- **A connector or runner that cannot be built**, and **a loop that
+  returns an error**, are logged.
+- **Restart.** In every case the instance waits one `cycle_interval`,
+  then builds a fresh connector and runner and starts its loop again,
+  so no state from the failed loop is reused. The wait ends early only
+  when serve stops.
+- **The scheduler writes no health.** The runner records it (§1d). A
+  failed health write is logged as
+  `recall connector: instance "<name>": <error>`.
+
+### Health is durable state
+
+Each instance's health is the `connector_health` row its cycle writes
+(§1c, §1d). Status reads those rows on every call; nothing is held in
+serve's memory. So serve's `recall_status` and one-shot
+`recall status` report the same health for the same state directory,
+and one-shot status reports it while serve is down.
+
+For each enabled instance, sorted by name, status shows:
+
+- **name**;
+- **state**: `ok`, `backfilling`, or an error class (§1.4);
+- **line**: the 1-based line, only for `malformed_source` when the
+  stored detail carries one. It is parsed from the detail by
+  `ingest.HealthDetailLine`, beside the function that writes it. The
+  detail's text is not shown;
+- **last successful cycle**, in UTC.
+
+An enabled instance with no health row yet shows its name only.
+
+The block carries no conversation, poster or member identity, so it
+is the same for every caller. It appears as the JSON key `connectors`
+(the last key) and as a table after the mode lines, before the
+supervisor block, with `-` for a missing value. It is omitted in open
+mode, under a config error (the enabled set is unknown, mode
+`undetermined`), when no instance is enabled, and when the health read
+fails.
+
+### The ingest-path rules
+
+In a connector deployment status reports the ingest path not
+operational when an enabled instance:
+
+- **is in `auth` error**:
+  `connector instance "<name>": auth error`; or
+- **has had no successful cycle within 5 minutes**, measured from the
+  status call. Stale means strictly older than 5 minutes; exactly 5
+  minutes is still within. An instance with no row, or with a row but
+  no successful cycle yet, counts as having had none. There is no
+  startup grace: right after serve starts, the ingest path reads not
+  operational until each enabled instance's first successful cycle.
+  The reason is
+  `connector instance "<name>": no successful cycle within 5 minutes`,
+  with ` (state <state>)` appended when a row exists.
+
+Backfill alone never makes the path not operational: a `backfilling`
+instance with a recent successful cycle is healthy. Disabled instances
+are ignored.
+
+- **Choosing the reason.** The existing conditions (upgrade window,
+  database, embedder, chunker, tail) keep their reasons and take
+  precedence. Among instances the first by name that breaks a rule
+  gives the reason, and within one instance `auth` is named before
+  staleness.
+- **The health read fails.** If reading the rows fails, times out or
+  panics, the block is omitted and, unless an existing condition
+  already holds, the reason is `connector health unavailable`.
+- **The interval and the window.** The 5-minute window is fixed. With
+  a `cycle_interval` of 5 minutes or more, a healthy instance reads
+  not operational between cycles.
+- **Status only.** These rules decide what status reports. The query
+  and ingest refusal gates never read connector health, so a stale or
+  failing instance never refuses a query, an annotate or another
+  instance's messages.
+
+### The tail signal
+
+The legacy tail's signal (§5) applies unless at least one instance is
+configured, enabled or not, and the legacy tail is not configured.
+Then status does not report `ingest tail unavailable`. Serve and
+one-shot status apply the same check that decides whether serve starts
+the tail. Two consequences of this literal rule:
+
+- a directory that is a connector deployment only through the latch
+  (§1i), with no instance configured and no legacy tail, still
+  reports `ingest tail unavailable`;
+- under a config error the instances are unknown, so the tail signal
+  keeps applying.
+
+### Malformed-source recovery
+
+A malformed JSONL source shows as `malformed_source` with its line
+until the file is fixed; the next cycle then resumes and, once it
+succeeds, the instance is healthy again. What each error stops and
+applies is in [JSONL errors](#jsonl-errors).
 
 ---
 
@@ -1584,6 +1943,9 @@ older than the HWM should run cold backfill.
 
 ## 5. Health signals of the legacy Slack tail (D5)
 
+This section covers only the legacy tail; connector health and when
+the tail signal applies are in §1j.
+
 **Design decision D5.** The ingester package exposes exactly two
 independent booleans plus their composite, and NOTHING else. See
 [`health.go`](../../internal/ingest/slack/health.go): the
@@ -1736,3 +2098,17 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction; a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing. |
 | D25  | A chunk already written is never reopened by a later reply (§1a, §1g). | Same covered-items rule as every chunk; a thread's late replies chunk after it rather than rewriting settled chunks. |
 | D26  | The chunker's thread wall compares thread keys for connector items (marked by `conversation_kind`) and `thread_ts` for legacy items; a mixed pair always walls (§1a). | Connector threads chunk the way Slack threads do; legacy items keep their `thread_ts` grouping. |
+| D27  | `connectors.yaml` is read at start by serve and on each invocation by a one-shot CLI command, through one loader and one path helper in `internal/config`; nothing watches it (§1h). | Serve and the CLI apply the same rules; a running serve never changes its instances under itself. |
+| D28  | Once the database holds instance data (connector items, posters or memberships) for a name, the file must keep an entry for it; retiring means `enabled: false`; the probe is read-only, no-migrate, no-create (§1h). | The name is the stored `source` and the prefix of every poster ID and conversation reference; the check runs before anything is written. |
+| D29  | Config errors report one problem by fixed precedence and name the file, problem kind, schema key and line, never a value from the file (§1h). | Errors are safe to show on every surface; the same file always gives the same error. |
+| D30  | A state directory is a connector deployment when an instance is configured, enabled or not, or the latch is set; otherwise it is open. The legacy Slack tail never counts (§1i). | A configured multi-poster source never exposes messages before callers can be identified; legacy-only and open directories behave as before. |
+| D31  | The latch is set by any recall process that resolves a valid `connectors.yaml` declaring an instance (serve at start; one-shot `query`, `annotate`, `status` on every invocation) and is never cleared (§1i). | Removing or emptying the file can never reopen a directory that has been a connector deployment. |
+| D32  | A config error never widens access: serve refuses to start, CLI `query` and `annotate` refuse for every caller, and `status` exits 0 reporting mode `undetermined` and the problem (§1i). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
+| D33  | Serve resolves its deployment once, at start; edits and latches set by other processes take effect at the next start (§1i). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself. |
+| D34  | Message reads and annotate pass one gate first: the config error, then `caller identity missing`. Refusals are fixed text with no items, counts or `request_id`, write no `query_log` row, are not invocation-log rejections, and run before the availability gate and cursor decode (§1i). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability or a cursor. |
+| D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
+| D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
+| D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only (§1j). | CLI and MCP status agree for the same state with no new persisted field, and every caller may see the block. |
+| D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
+| D39  | The tail signal is skipped only when at least one instance is configured, enabled or not, and the legacy tail is not configured; a latch-only directory with no tail and a config error keep it (§1j). | A connector-only deployment is not reported broken for a tail it never had; the rule stays literal where the instances are unknown. |
+| D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |

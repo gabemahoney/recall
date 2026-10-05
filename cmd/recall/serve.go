@@ -197,6 +197,22 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// SR-3.4 connectors.yaml gate, BEFORE the store is opened or
+			// migrated, before startup routing and before any worker,
+			// tail or listener starts. The load is read-only: the
+			// instance-data probe opens an existing database read-only
+			// and never migrates or creates it. An invalid file, or a
+			// missing one while the database holds instance data,
+			// returns the *config.ConnectorsConfigError itself: main
+			// prints its one formatter line ("recall: connectors config
+			// ... invalid: ...", naming the file and the problem, never
+			// a value from the file) and exits non-zero, and nothing has
+			// been written. Serve reads the file once, here (SR-3.2).
+			deploymentConfig, err := core.LoadDeploymentConfig(cmd.Context(), stateDir)
+			if err != nil {
+				return err
+			}
+
 			mcProber, err := resolveEmbedder()
 			if err != nil {
 				return fmt.Errorf("resolve embedder for model_config probe: %w", err)
@@ -240,6 +256,16 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// Close is idempotent; ensure we never leak the store
 			// even if a panic escapes the coordinator.
 			defer func() { _ = rt.Close() }()
+
+			// SR-13 deployment, resolved ONCE for the process lifetime
+			// from the config validated above: a valid file declaring an
+			// instance sets the enforcement latch durably. The result
+			// stays on rt.Deployment, fixed until the next start: the
+			// MCP query and annotate closures gate on it and
+			// recall_status reports its mode.
+			if _, err := rt.ResolveDeployment(runCtx, deploymentConfig); err != nil {
+				return err
+			}
 
 			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
 			// switch as the query log: the recorder is built ONLY when
@@ -441,7 +467,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// surfaces. Built AFTER the tail so its live composite is
 			// available; a nil tailHealth (no Slack credentials
 			// configured) probes down with ReasonTailDown, which is
-			// the correct "ingest not running" answer.
+			// the correct "ingest not running" answer — except in a
+			// connector deployment, where the tail signal does not
+			// apply without a configured tail (SR-14.3) and the
+			// enabled instances' durable health drives the ingest
+			// path instead.
 			availProbes := rt.BuildAvailabilityProbes(tailHealth, stderr)
 
 			// Query gate wiring (SR-4.2): the serve path's query
@@ -460,6 +490,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// D5 ordering below; this gate is the belt-and-braces
 			// backstop for any Emit that races the durable state.
 			rt.SetSinkAvailability(availProbes)
+
+			// SR-4.2 connector scheduler: one cycle loop per enabled
+			// instance of the config loaded at start, emitting through
+			// the sink whose gate was just bound (on the upgrade paths
+			// too: the gate holds messages back during the window while
+			// membership and poster refresh continue, SR-4.4). Open
+			// mode starts nothing. The scheduler is a runtime worker,
+			// so rt.Close stops it first, within the shutdown grace.
+			if err := rt.StartConnectors(runCtx, stderr); err != nil {
+				return err
+			}
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,
@@ -681,6 +722,10 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
+		// SR-11.3 access gate on the deployment serve resolved at
+		// start. Core runs it before everything else, the availability
+		// gate included; open mode is a no-op.
+		opts = append(opts, core.WithDeployment(rt.Deployment))
 		return core.QueryPage(ctx, rt.Store, req, opts...)
 	}
 }
@@ -698,7 +743,9 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 // provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-		var opts []core.AnnotateOption
+		// SR-11.3 access gate on the deployment serve resolved at
+		// start, ahead of the ingest gate; open mode is a no-op.
+		opts := []core.AnnotateOption{core.WithWriteDeployment(rt.Deployment)}
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
@@ -721,7 +768,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 	return mcp.Deps{
 		Query:           buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
 		Annotate:        buildAnnotateClosure(rt),
-		Status:          buildStatusClosure(prov),
+		Status:          buildStatusClosure(prov, rt.Deployment),
 		RecordRejection: recordRejection,
 		Diagnostics:     diag,
 	}
@@ -730,10 +777,12 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 // buildStatusClosure binds the SR-8 provider into the shared
 // core.Status closure the MCP surface consumes. Kept alongside the
 // query / annotate closure builders so the surface Deps types stay
-// symmetric and the provider is threaded through a single seam.
-func buildStatusClosure(prov core.StatusProvider) func(ctx context.Context) availability.Status {
+// symmetric and the provider is threaded through a single seam. dep is
+// the deployment serve resolved at start: recall_status reports its
+// mode (absent in open mode), never a state resolved later.
+func buildStatusClosure(prov core.StatusProvider, dep core.Deployment) func(ctx context.Context) availability.Status {
 	return func(ctx context.Context) availability.Status {
-		return core.Status(ctx, prov)
+		return core.Status(ctx, prov, core.WithStatusDeployment(dep))
 	}
 }
 

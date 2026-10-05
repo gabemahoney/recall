@@ -118,6 +118,16 @@ type Runtime struct {
 	// serves those modes.
 	Embedder core.Embedder
 
+	// Deployment is the deployment state serve resolved once, at start
+	// (ResolveDeployment): the mode, the loaded and validated
+	// connectors.yaml (Deployment.Config.Connectors, for the connector
+	// scheduler) and the latch. It is fixed for the process lifetime:
+	// neither a later file edit nor a latch set by another process
+	// changes it (SR-3.2, SR-13). The query and annotate closures pass
+	// it to the core access gate, and recall_status reports its mode.
+	// The zero value (not yet resolved) is open mode.
+	Deployment core.Deployment
+
 	// ingestSink is the canonical core-side ingest sink lazily built
 	// on the first NewIngestSink() call. Cached so a late
 	// SetSinkAvailability call (cmd/recall/serve.go after the tail
@@ -126,6 +136,12 @@ type Runtime struct {
 	// ingest-refusal gate must apply to every ingest entry point
 	// including ones constructed before Availability is assembled).
 	ingestSink *core.IngestSink
+
+	// sinkGateBound reports that SetSinkAvailability bound a non-nil
+	// ingest gate on ingestSink. The connector scheduler starts only
+	// once it is set (StartConnectors), so no connector emission can
+	// bypass the gate.
+	sinkGateBound bool
 
 	// workers holds the started background workers in construction
 	// order. Close stops them in REVERSE order (summary before
@@ -215,6 +231,24 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 		warn(logSink, "delete-propagate worker disabled: %v", err)
 	}
 	return rt, nil
+}
+
+// ResolveDeployment resolves the deployment once over the runtime's
+// store from cfg, which the caller loaded and validated with
+// core.LoadDeploymentConfig before OpenRuntime (so an invalid config
+// was refused before anything was written). When cfg declares an
+// instance the enforcement latch is set durably. The result is kept on
+// rt.Deployment and returned.
+func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentConfig) (core.Deployment, error) {
+	if rt == nil || rt.Store == nil {
+		return core.Deployment{}, errors.New("serve.Runtime.ResolveDeployment: runtime has no open store")
+	}
+	dep, err := core.ResolveDeployment(ctx, rt.Store, cfg)
+	if err != nil {
+		return core.Deployment{}, fmt.Errorf("serve.Runtime.ResolveDeployment: %w", err)
+	}
+	rt.Deployment = dep
+	return dep, nil
 }
 
 // Close stops the background workers (in reverse start order) and
@@ -411,6 +445,13 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //     which matches the SR-8 contract for an absent ingest tail.
 //   - Upgrade: the canonical upgrade-state reader over the store DB.
 //
+// In a connector deployment (rt.Deployment, resolved at start, so call
+// this after ResolveDeployment) it also wires the connector health of
+// the enabled instances (SR-14.3), read from the store's durable rows,
+// and marks the tail signal not applicable when the legacy tail is not
+// configured and at least one instance is. Open mode wires neither, so
+// its status is unchanged.
+//
 // It also wires the supervisor block reader (SR-16.4) over the runtime's
 // state directory, the same directory the one-shot CLI path reads, so
 // both status surfaces produce the same block. A Runtime built without
@@ -447,20 +488,28 @@ func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSin
 	}
 	var db *sql.DB
 	var supervisor *availability.SupervisorStateReader
+	var connectors availability.ConnectorHealthSource
+	var noTail bool
 	if rt != nil && rt.Store != nil {
 		db = rt.Store.DB()
+		connectors = newConnectorHealthSource(rt.Store, rt.Deployment)
+	}
+	if rt != nil {
+		noTail = tailNotApplicable(rt.Deployment)
 	}
 	if rt != nil && rt.stateDir != "" {
 		supervisor = availability.NewSupervisorStateReader(rt.stateDir, nil)
 	}
 	return &availability.Probes{
-		DB:         db,
-		Embedder:   embHealth,
-		Chunker:    chunkHealth,
-		Tail:       tail,
-		Upgrade:    availability.NewUpgradeStateReader(db),
-		Supervisor: supervisor,
-		Log:        logSink,
+		DB:                db,
+		Embedder:          embHealth,
+		Chunker:           chunkHealth,
+		Tail:              tail,
+		TailNotApplicable: noTail,
+		Upgrade:           availability.NewUpgradeStateReader(db),
+		Supervisor:        supervisor,
+		Connectors:        connectors,
+		Log:               logSink,
 	}
 }
 

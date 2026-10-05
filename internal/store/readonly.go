@@ -1,0 +1,206 @@
+package store
+
+// Read-only, no-migrate, no-create access to the database (SR-1.1,
+// SR-3.1, SR-3.4, SR-13).
+//
+// # Why this file exists
+//
+// Some decisions must be made before anything is written: `recall
+// serve` refuses an invalid connector configuration with "nothing
+// written", and a missing connectors.yaml is a config error only while
+// the database already holds instance data. Open cannot answer those
+// questions: it creates a missing database file, switches the journal
+// to WAL and runs every pending migration. The helpers here open an
+// existing database file read-only and never migrate, so a probe
+// leaves the file's bytes and user_version as it found them and
+// creates no database where none existed.
+//
+// withReadOnlyDB is the shared open: the instance-data probe below and
+// the read-only enforcement-latch read (latch.go) use it.
+//
+// The database is in WAL mode, and SQLite reads a WAL database through
+// its -wal and -shm companion files. When they are absent (no process
+// has the database open), a read-only open creates them empty, as any
+// reader does. They hold no data, the main file is untouched, and the
+// next Open uses them as it would its own.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"sort"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/ident"
+)
+
+// connectorSchemaVersion is the user_version at which the connector
+// tables the instance-data probe reads (007 posters, 008
+// connector_items and memberships) all exist. A database below it
+// predates connectors and holds no instance data.
+const connectorSchemaVersion = 8
+
+// withReadOnlyDB opens the existing database of stateDir read-only and
+// calls fn with the handle and the database's user_version. It runs no
+// migration, sets no persistent pragma and never creates a file: when
+// the database file does not exist it returns found=false without
+// calling fn. Any other failure to open or read the version is an
+// error.
+func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Context, db *sql.DB, version int) error) (found bool, err error) {
+	if stateDir == "" {
+		return false, errors.New("empty state directory")
+	}
+	dbPath := config.DBPath(stateDir)
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %q: %w", dbPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%q is not a regular file", dbPath)
+	}
+
+	// mode=ro opens without SQLITE_OPEN_CREATE, so a file removed
+	// between the stat and the open is an error, never a new database.
+	// Only per-connection pragmas are set: busy_timeout so a probe
+	// waits out a writer's lock like every other reader, and
+	// query_only as a second guard against any write.
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
+	q.Add("_pragma", "query_only(1)")
+	db, err := sql.Open(DriverName, "file:"+dbPath+"?"+q.Encode())
+	if err != nil {
+		return true, fmt.Errorf("open %q read-only: %w", dbPath, err)
+	}
+	defer func() { _ = db.Close() }()
+
+	version, err := currentUserVersion(ctx, db)
+	if err != nil {
+		return true, fmt.Errorf("%q: %w", dbPath, err)
+	}
+	return true, fn(ctx, db, version)
+}
+
+// InstanceDataNames returns, sorted and without duplicates, the names
+// of the connector instances for which the database of stateDir holds
+// instance data: any connector item, poster or membership (SR-1.1).
+//
+// It reads only the connector-owned tables: a connector item's
+// instance is its items.source, reached through connector_items;
+// posters and memberships carry the instance directly. Legacy items
+// (the Slack source, testingester corpora) have no connector_items row
+// and never count, whatever their source. Conversations, ingest state
+// and connector health alone do not count either: an instance whose
+// cycles only ever failed holds no instance data.
+//
+// The database is opened read-only and never migrated or created
+// (withReadOnlyDB). A missing database file, or one whose schema
+// predates the connector tables (user_version below 8), yields an
+// empty set and no error.
+//
+// # Cost
+//
+// One-shot CLI commands run this probe on every invocation (through the
+// deployment resolver), so it never scans every connector item. Item
+// sources are enumerated by a skip-scan over the items (source,
+// external_id) index, one index seek per distinct source. Only a source
+// that is a valid instance name (internal/ident) can be a connector
+// instance (core stores a connector item under its validated instance
+// name), so other sources, the reserved legacy Slack source among them,
+// are skipped without reading their items. For each remaining source an
+// EXISTS stops at its first connector item. Posters are read through
+// their instance index; memberships, which have none, are scanned.
+func InstanceDataNames(ctx context.Context, stateDir string) ([]string, error) {
+	var names []string
+	_, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
+		if version < connectorSchemaVersion {
+			return nil
+		}
+		var err error
+		names, err = instanceDataNames(ctx, db)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceDataNames: %w", err)
+	}
+	if names == nil {
+		names = make([]string, 0)
+	}
+	return names, nil
+}
+
+// instanceDataNames is InstanceDataNames over an open handle at schema
+// version 8 or later.
+func instanceDataNames(ctx context.Context, db *sql.DB) ([]string, error) {
+	found := map[string]bool{}
+
+	sources, err := queryStrings(ctx, db, `
+		WITH RECURSIVE src(s) AS (
+			SELECT MIN(source) FROM items
+			UNION ALL
+			SELECT (SELECT MIN(source) FROM items WHERE source > src.s) FROM src WHERE src.s IS NOT NULL
+		)
+		SELECT s FROM src WHERE s IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("item sources: %w", err)
+	}
+	for _, source := range sources {
+		if ident.ValidateInstanceName(source) != nil {
+			continue
+		}
+		var has bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM items i JOIN connector_items ci ON ci.item_id = i.id
+				WHERE i.source = ?)`, source).Scan(&has); err != nil {
+			return nil, fmt.Errorf("connector items of a source: %w", err)
+		}
+		if has {
+			found[source] = true
+		}
+	}
+
+	others, err := queryStrings(ctx, db, `
+		SELECT DISTINCT instance FROM posters
+		UNION
+		SELECT DISTINCT instance FROM memberships`)
+	if err != nil {
+		return nil, fmt.Errorf("poster and membership instances: %w", err)
+	}
+	for _, name := range others {
+		found[name] = true
+	}
+
+	names := make([]string, 0, len(found))
+	for name := range found {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// queryStrings runs a one-column query and returns its values in row
+// order.
+func queryStrings(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}

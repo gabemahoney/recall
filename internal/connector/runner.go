@@ -71,6 +71,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -104,6 +105,14 @@ func WithCycleHook(f func(CycleReport)) Option {
 	return func(r *Runner) { r.hook = f }
 }
 
+// WithLog installs a writer that receives one line per failed health
+// write (a store failure: the health of that cycle is lost, and the
+// next cycle writes health again). The line names the instance and the
+// store error, never source data. Nil, the default, discards them.
+func WithLog(w io.Writer) Option {
+	return func(r *Runner) { r.log = w }
+}
+
 // Runner runs the cycles of one connector instance. Construct with
 // NewRunner. Cycle and Run must not be called concurrently on one
 // Runner.
@@ -113,6 +122,7 @@ type Runner struct {
 	conn     ingest.Connector
 	settings Settings
 	hook     func(CycleReport)
+	log      io.Writer
 
 	// lastFullRefresh is when the last full poster refresh succeeded,
 	// on the core clock. Zero after a start, so the first cycle does a
@@ -369,8 +379,11 @@ func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state strin
 	}
 	rep.State = h.State
 	// A health write failure is a store failure; the next cycle writes
-	// health again.
-	_ = r.ci.RecordHealth(ctx, h)
+	// health again. It is logged when a log is installed (WithLog).
+	if err := r.ci.RecordHealth(ctx, h); err != nil && r.log != nil {
+		// One Write per line; a failed write has nowhere else to go.
+		_, _ = fmt.Fprintf(r.log, "recall connector: instance %q: %v\n", r.ci.Name(), err)
+	}
 }
 
 // refreshMembership applies one conversation's membership report. A

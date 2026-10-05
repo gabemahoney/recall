@@ -1,0 +1,611 @@
+package config
+
+// connectors.yaml: the connector instances and their cycle settings
+// (SR-3.1, SR-3.2, SR-1.1).
+//
+// # Location
+//
+// The file lives at the state-directory root, beside model_config.yaml.
+// ConnectorsConfigPath is the one place its path is spelled; loaders,
+// error text, testkit and docs all go through it.
+//
+// # Schema
+//
+//	instances              list of instance entries; default none
+//	  - name               required; the instance name (SR-1.1, checked by
+//	                       internal/ident): 1-32 of [a-z0-9_-], never the
+//	                       reserved name; unique among the entries
+//	    kind               required; jsonl (the only kind until a later
+//	                       connector adds one: any other kind, slack
+//	                       included, is unknown)
+//	    enabled            boolean; default true
+//	    path               jsonl only, required: absolute path of the JSONL
+//	                       source file. A path that does not exist is not a
+//	                       config problem; at run time it is the instance's
+//	                       source_unavailable error (SR-6.3)
+//	cycle_interval         duration, at least MinConnectorCycleInterval and
+//	                       less than DefaultMembershipMaxAge; default
+//	                       DefaultConnectorCycleInterval
+//	backfill_budget        positive duration less than the effective
+//	                       cycle_interval; default DefaultBackfillBudget of
+//	                       the effective cycle_interval (half of it)
+//	poster_refresh_period  positive duration; default
+//	                       DefaultPosterRefreshPeriod
+//
+// Durations are Go duration strings (time.ParseDuration). An empty file
+// (or one holding only comments or null) is valid: no instances, every
+// default. `instances:` with no value is also no instances. An absent
+// file is told apart from an empty one by ConnectorsConfig.Present.
+//
+// # Decoding
+//
+// The file is parsed into a yaml.Node tree and walked; decoding is
+// strict. Unknown keys at any level, duplicate keys, a second document,
+// a value of the wrong shape, and every rule above are problems, each of
+// its own kind (connectorsrefusal.go). Problems are classified, never
+// described: the error names the file, the kind, the schema key and the
+// line, and never a value from the file. The kind-specific keys of an
+// entry whose kind is missing or unknown are not judged: that entry is
+// already invalid, and its kind is the problem to report.
+//
+// # Name permanence
+//
+// LoadConnectorsConfig also takes the names of the instances that hold
+// instance data in the database (the caller probes it read-only through
+// core.InstanceDataStateDir; this package imports no store). A missing
+// file while that set is non-empty, or a valid file without an entry
+// for a member, is invalid, and the error tells the operator to set
+// enabled: false instead of removing or renaming the instance.
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/ident"
+	"gopkg.in/yaml.v3"
+)
+
+// ConnectorsConfigFileName is the connectors config's file name at the
+// state-directory root.
+const ConnectorsConfigFileName = "connectors.yaml"
+
+// ConnectorsConfigPath returns the path of connectors.yaml for a
+// resolved state directory. It is the one spelling of that path. Pure:
+// no environment, no filesystem.
+func ConnectorsConfigPath(stateDir string) string {
+	return filepath.Join(stateDir, ConnectorsConfigFileName)
+}
+
+// ConnectorKindJSONL is the JSONL connector's kind (SR-6).
+const ConnectorKindJSONL = "jsonl"
+
+// Connector cycle defaults and bounds (SR-3.2).
+const (
+	// DefaultConnectorCycleInterval is the default cycle_interval.
+	DefaultConnectorCycleInterval = 2 * time.Minute
+
+	// MinConnectorCycleInterval is the smallest valid cycle_interval.
+	MinConnectorCycleInterval = time.Second
+
+	// DefaultPosterRefreshPeriod is the default poster_refresh_period.
+	DefaultPosterRefreshPeriod = 30 * time.Minute
+
+	// DefaultMembershipMaxAge is visibility.yaml's default
+	// membership_max_age (SR-3.3). cycle_interval must be less than it
+	// (SR-3.4); until visibility.yaml exists, the bound is this
+	// default.
+	DefaultMembershipMaxAge = 15 * time.Minute
+)
+
+// DefaultBackfillBudget returns the default backfill_budget for an
+// effective cycle interval: half of it.
+func DefaultBackfillBudget(cycleInterval time.Duration) time.Duration {
+	return cycleInterval / 2
+}
+
+// ConnectorsConfig is a loaded connectors.yaml with every default
+// filled in.
+type ConnectorsConfig struct {
+	// File is the file's path (ConnectorsConfigPath).
+	File string
+
+	// Present reports whether the file exists. An absent file yields
+	// no instances and every default.
+	Present bool
+
+	// Instances are the entries, in file order.
+	Instances []ConnectorInstanceConfig
+
+	// CycleInterval is cycle_interval.
+	CycleInterval time.Duration
+
+	// BackfillBudget is backfill_budget; always positive and less than
+	// CycleInterval.
+	BackfillBudget time.Duration
+
+	// PosterRefreshPeriod is poster_refresh_period.
+	PosterRefreshPeriod time.Duration
+}
+
+// ConnectorInstanceConfig is one instance entry.
+type ConnectorInstanceConfig struct {
+	// Name is the instance name, valid under SR-1.1.
+	Name string
+
+	// Kind is the connector kind (ConnectorKindJSONL).
+	Kind string
+
+	// Enabled is enabled (default true). A disabled instance is still
+	// configured: it counts for the deployment mode and name
+	// permanence, but serve runs no cycle for it.
+	Enabled bool
+
+	// Path is the jsonl source file: absolute and cleaned.
+	Path string
+}
+
+// Configured reports whether any instance is configured, enabled or
+// not.
+func (c ConnectorsConfig) Configured() bool { return len(c.Instances) > 0 }
+
+// Enabled returns the enabled instances, in file order.
+func (c ConnectorsConfig) Enabled() []ConnectorInstanceConfig {
+	out := make([]ConnectorInstanceConfig, 0, len(c.Instances))
+	for _, in := range c.Instances {
+		if in.Enabled {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+// Names returns every configured instance name, sorted.
+func (c ConnectorsConfig) Names() []string {
+	out := make([]string, 0, len(c.Instances))
+	for _, in := range c.Instances {
+		out = append(out, in.Name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// defaultConnectorsConfig is the configuration of an absent or empty
+// file at path.
+func defaultConnectorsConfig(path string) ConnectorsConfig {
+	return ConnectorsConfig{
+		File:                path,
+		Instances:           []ConnectorInstanceConfig{},
+		CycleInterval:       DefaultConnectorCycleInterval,
+		BackfillBudget:      DefaultBackfillBudget(DefaultConnectorCycleInterval),
+		PosterRefreshPeriod: DefaultPosterRefreshPeriod,
+	}
+}
+
+// LoadConnectorsConfig is the one connectors.yaml loader: it reads the
+// file of stateDir (ReadConnectorsConfig) and applies the
+// name-permanence check against instanceData, the names of the
+// instances holding instance data (CheckConnectorNamePermanence).
+// Every problem is a *ConnectorsConfigError.
+func LoadConnectorsConfig(stateDir string, instanceData []string) (ConnectorsConfig, error) {
+	cfg, err := ReadConnectorsConfig(stateDir)
+	if err != nil {
+		return ConnectorsConfig{}, err
+	}
+	if err := CheckConnectorNamePermanence(cfg, instanceData); err != nil {
+		return ConnectorsConfig{}, err
+	}
+	return cfg, nil
+}
+
+// ReadConnectorsConfig reads and parses the connectors.yaml of
+// stateDir, without the name-permanence check. An absent file is not an
+// error: it yields Present false, no instances and every default. Every
+// problem with a present file is a *ConnectorsConfigError.
+func ReadConnectorsConfig(stateDir string) (ConnectorsConfig, error) {
+	path := ConnectorsConfigPath(stateDir)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return defaultConnectorsConfig(path), nil
+		}
+		return ConnectorsConfig{}, &ConnectorsConfigError{Path: path, Problem: ConnectorsConfigFileUnreadable}
+	}
+	return ParseConnectorsConfig(path, data)
+}
+
+// ParseConnectorsConfig parses connectors.yaml content. path names the
+// file in the result and in errors; it is never read. The result has
+// Present true. Every problem is a *ConnectorsConfigError.
+func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
+	refuse := func(f connectorsFinding) (ConnectorsConfig, error) {
+		return ConnectorsConfig{}, &ConnectorsConfigError{Path: path, Problem: f.problem, Key: f.key, Line: f.line}
+	}
+
+	root, line, ok := decodeConnectorsDocument(data)
+	if !ok {
+		return refuse(connectorsFinding{problem: ConnectorsConfigUnparsable, line: line})
+	}
+	cfg := defaultConnectorsConfig(path)
+	cfg.Present = true
+
+	p := &connectorsParse{}
+	if root != nil {
+		if root.Kind != yaml.MappingNode {
+			return refuse(connectorsFinding{problem: ConnectorsConfigWrongType, line: root.Line})
+		}
+		p.walkRoot(root)
+	}
+	if f, found := firstConnectorsFinding(p.found); found {
+		return refuse(f)
+	}
+
+	cfg.Instances = append(cfg.Instances, p.instances...)
+	if p.cycle.set {
+		cfg.CycleInterval = p.cycle.value
+	}
+	cfg.BackfillBudget = DefaultBackfillBudget(cfg.CycleInterval)
+	if p.budget.set {
+		cfg.BackfillBudget = p.budget.value
+	}
+	if p.refresh.set {
+		cfg.PosterRefreshPeriod = p.refresh.value
+	}
+
+	// Cross-value rules, checked only on an otherwise valid file, in
+	// rank order. With a valid cycle the default budget (half of it) is
+	// always positive and below it, so only an explicit budget fails.
+	switch {
+	case cfg.CycleInterval < MinConnectorCycleInterval:
+		return refuse(connectorsFinding{problem: ConnectorsConfigCycleBelowMinimum, key: connKeyCycleInterval, line: p.cycle.line})
+	case cfg.BackfillBudget >= cfg.CycleInterval:
+		return refuse(connectorsFinding{problem: ConnectorsConfigBudgetNotBelowCycle, key: connKeyBackfillBudget, line: p.budget.line})
+	case cfg.CycleInterval >= DefaultMembershipMaxAge:
+		return refuse(connectorsFinding{problem: ConnectorsConfigCycleNotBelowMembershipMaxAge, key: connKeyCycleInterval, line: p.cycle.line})
+	}
+	return cfg, nil
+}
+
+// CheckConnectorNamePermanence applies the SR-1.1 name-permanence rule
+// to a loaded configuration: instanceData holds the names of the
+// instances with instance data in the database (any order; duplicates
+// allowed). It is invalid for the file to be absent while instanceData
+// is non-empty (ConnectorsConfigMissingWithInstanceData), or to have no
+// entry, enabled or not, for a member (ConnectorsConfigInstanceOmitted).
+// The error names the first (bytewise) such instance; that name comes
+// from the database, not the file.
+func CheckConnectorNamePermanence(cfg ConnectorsConfig, instanceData []string) error {
+	if len(instanceData) == 0 {
+		return nil
+	}
+	names := append([]string(nil), instanceData...)
+	sort.Strings(names)
+	if !cfg.Present {
+		return &ConnectorsConfigError{Path: cfg.File, Problem: ConnectorsConfigMissingWithInstanceData, Instance: names[0]}
+	}
+	configured := make(map[string]bool, len(cfg.Instances))
+	for _, in := range cfg.Instances {
+		configured[in.Name] = true
+	}
+	for _, name := range names {
+		if !configured[name] {
+			return &ConnectorsConfigError{Path: cfg.File, Problem: ConnectorsConfigInstanceOmitted, Instance: name}
+		}
+	}
+	return nil
+}
+
+// Schema key names.
+const (
+	connKeyInstances           = "instances"
+	connKeyCycleInterval       = "cycle_interval"
+	connKeyBackfillBudget      = "backfill_budget"
+	connKeyPosterRefreshPeriod = "poster_refresh_period"
+
+	connKeyName    = "name"
+	connKeyKind    = "kind"
+	connKeyEnabled = "enabled"
+	connKeyPath    = "path"
+)
+
+// connectorsKindKeys lists, per known kind, the kind-specific keys an
+// entry of that kind may hold.
+var connectorsKindKeys = map[string]map[string]bool{
+	ConnectorKindJSONL: {connKeyPath: true},
+}
+
+// connectorsDuration is one decoded duration key.
+type connectorsDuration struct {
+	set   bool
+	value time.Duration
+	line  int
+}
+
+// connectorsParse accumulates the decoded values and every problem
+// found while walking the document.
+type connectorsParse struct {
+	found     []connectorsFinding
+	instances []ConnectorInstanceConfig
+
+	cycle, budget, refresh connectorsDuration
+}
+
+// add records a problem at node's position. Findings are recorded in
+// walk order, which is not always document order (an absent required
+// key is recorded after the rest of its entry); firstConnectorsFinding
+// orders them by position.
+func (p *connectorsParse) add(problem ConnectorsConfigProblem, key string, at *yaml.Node) {
+	p.found = append(p.found, connectorsFinding{problem: problem, key: key, line: at.Line, column: at.Column})
+}
+
+// mappingEntries returns a mapping node's key/value pairs with aliases
+// resolved. A key that is not a plain scalar is reported as an unknown
+// key (with the enclosing key, scope) and a repeated key as unparsable
+// (YAML 1.2 forbids duplicate keys); neither is returned.
+func (p *connectorsParse) mappingEntries(scope string, node *yaml.Node) (keys []*yaml.Node, values []*yaml.Node) {
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k, v := resolveAlias(node.Content[i]), resolveAlias(node.Content[i+1])
+		if k.Kind != yaml.ScalarNode {
+			p.add(ConnectorsConfigUnknownKey, scope, k)
+			continue
+		}
+		if seen[k.Value] {
+			p.add(ConnectorsConfigUnparsable, scope, k)
+			continue
+		}
+		seen[k.Value] = true
+		keys = append(keys, k)
+		values = append(values, v)
+	}
+	return keys, values
+}
+
+// walkRoot checks the root mapping.
+func (p *connectorsParse) walkRoot(root *yaml.Node) {
+	keys, values := p.mappingEntries("", root)
+	for i, k := range keys {
+		v := values[i]
+		switch k.Value {
+		case connKeyInstances:
+			p.walkInstances(k, v)
+		case connKeyCycleInterval:
+			p.cycle = p.duration(connKeyCycleInterval, k, v)
+		case connKeyBackfillBudget:
+			p.budget = p.duration(connKeyBackfillBudget, k, v)
+		case connKeyPosterRefreshPeriod:
+			p.refresh = p.duration(connKeyPosterRefreshPeriod, k, v)
+		default:
+			p.add(ConnectorsConfigUnknownKey, "", k)
+		}
+	}
+}
+
+// duration decodes one duration key's value.
+func (p *connectorsParse) duration(key string, k, v *yaml.Node) connectorsDuration {
+	if isEmptyYAMLValue(v) {
+		p.add(ConnectorsConfigEmptyValue, key, k)
+		return connectorsDuration{}
+	}
+	if v.Kind != yaml.ScalarNode {
+		p.add(ConnectorsConfigWrongType, key, v)
+		return connectorsDuration{}
+	}
+	d, err := time.ParseDuration(v.Value)
+	if err != nil {
+		p.add(ConnectorsConfigMalformedDuration, key, v)
+		return connectorsDuration{}
+	}
+	if d <= 0 {
+		p.add(ConnectorsConfigNonPositiveDuration, key, v)
+		return connectorsDuration{}
+	}
+	return connectorsDuration{set: true, value: d, line: v.Line}
+}
+
+// walkInstances checks the instances list. A null value is no
+// instances.
+func (p *connectorsParse) walkInstances(k, v *yaml.Node) {
+	if v.Kind == yaml.ScalarNode && v.ShortTag() == "!!null" {
+		return
+	}
+	if v.Kind != yaml.SequenceNode {
+		p.add(ConnectorsConfigWrongType, connKeyInstances, v)
+		return
+	}
+	seenNames := map[string]bool{}
+	for i, item := range v.Content {
+		item = resolveAlias(item)
+		scope := fmt.Sprintf("%s[%d]", connKeyInstances, i)
+		if isEmptyYAMLValue(item) {
+			p.add(ConnectorsConfigEmptyValue, scope, item)
+			continue
+		}
+		if item.Kind != yaml.MappingNode {
+			p.add(ConnectorsConfigWrongType, scope, item)
+			continue
+		}
+		in, ok := p.walkInstance(scope, item)
+		if !ok {
+			continue
+		}
+		if seenNames[in.Name] {
+			p.add(ConnectorsConfigDuplicateName, scope+"."+connKeyName, in.nameNode)
+			continue
+		}
+		seenNames[in.Name] = true
+		p.instances = append(p.instances, in.ConnectorInstanceConfig)
+	}
+}
+
+// decodedInstance is an entry that decoded without a problem, with its
+// name's node, whose position the duplicate check reports.
+type decodedInstance struct {
+	ConnectorInstanceConfig
+	nameNode *yaml.Node
+}
+
+// walkInstance checks one entry. ok is false when the entry has a
+// problem (already recorded).
+func (p *connectorsParse) walkInstance(scope string, node *yaml.Node) (decodedInstance, bool) {
+	before := len(p.found)
+	keys, values := p.mappingEntries(scope, node)
+	byKey := map[string]int{}
+	for i, k := range keys {
+		byKey[k.Value] = i
+	}
+
+	// The kind decides which further keys are valid, so it is read
+	// first; its problems are recorded with the other keys' below.
+	kind, kindKnown := "", false
+	if i, ok := byKey[connKeyKind]; ok {
+		if v := values[i]; v.Kind == yaml.ScalarNode && !isEmptyYAMLValue(v) {
+			kind = v.Value
+			_, kindKnown = connectorsKindKeys[kind]
+		}
+	}
+
+	in := decodedInstance{ConnectorInstanceConfig: ConnectorInstanceConfig{Kind: kind, Enabled: true}}
+	for i, k := range keys {
+		v := values[i]
+		switch k.Value {
+		case connKeyName:
+			key := scope + "." + connKeyName
+			switch {
+			case isEmptyYAMLValue(v):
+				p.add(ConnectorsConfigRequiredKeyMissing, key, k)
+			case v.Kind != yaml.ScalarNode:
+				p.add(ConnectorsConfigWrongType, key, v)
+			default:
+				if err := ident.ValidateInstanceName(v.Value); err != nil {
+					if errors.Is(err, ident.ErrInstanceReserved) {
+						p.add(ConnectorsConfigReservedName, key, v)
+					} else {
+						p.add(ConnectorsConfigMalformedName, key, v)
+					}
+					continue
+				}
+				in.Name, in.nameNode = v.Value, v
+			}
+		case connKeyKind:
+			key := scope + "." + connKeyKind
+			switch {
+			case isEmptyYAMLValue(v):
+				p.add(ConnectorsConfigRequiredKeyMissing, key, k)
+			case v.Kind != yaml.ScalarNode:
+				p.add(ConnectorsConfigWrongType, key, v)
+			case !kindKnown:
+				p.add(ConnectorsConfigUnknownKind, key, v)
+			}
+		case connKeyEnabled:
+			key := scope + "." + connKeyEnabled
+			switch {
+			case isEmptyYAMLValue(v):
+				p.add(ConnectorsConfigEmptyValue, key, k)
+			case v.Kind != yaml.ScalarNode || v.ShortTag() != "!!bool":
+				p.add(ConnectorsConfigWrongType, key, v)
+			default:
+				b, err := strconv.ParseBool(strings.ToLower(v.Value))
+				if err != nil {
+					p.add(ConnectorsConfigWrongType, key, v)
+					continue
+				}
+				in.Enabled = b
+			}
+		default:
+			if !kindKnown {
+				// Not judged: the entry's kind is missing or unknown,
+				// which is the problem reported for it.
+				continue
+			}
+			if !connectorsKindKeys[kind][k.Value] {
+				p.add(ConnectorsConfigUnknownKey, scope, k)
+				continue
+			}
+			key := scope + "." + connKeyPath
+			switch {
+			case isEmptyYAMLValue(v):
+				p.add(ConnectorsConfigRequiredKeyMissing, key, k)
+			case v.Kind != yaml.ScalarNode:
+				p.add(ConnectorsConfigWrongType, key, v)
+			case !filepath.IsAbs(v.Value):
+				p.add(ConnectorsConfigPathNotAbsolute, key, v)
+			default:
+				in.Path = filepath.Clean(v.Value)
+			}
+		}
+	}
+
+	// Required keys that are absent are reported at the entry's line.
+	if _, ok := byKey[connKeyName]; !ok {
+		p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyName, node)
+	}
+	if _, ok := byKey[connKeyKind]; !ok {
+		p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyKind, node)
+	}
+	if kind == ConnectorKindJSONL {
+		if _, ok := byKey[connKeyPath]; !ok {
+			p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyPath, node)
+		}
+	}
+	return in, len(p.found) == before
+}
+
+// yamlErrorLine matches the line number yaml.v3 puts at the start of a
+// syntax error ("yaml: line 3: ..."). Only the number is kept: the rest
+// of the message may quote the file.
+var yamlErrorLine = regexp.MustCompile(`^yaml: line (\d+):`)
+
+// decodeConnectorsDocument parses data as exactly one YAML document and
+// returns its root node, or nil for an empty document (no content, only
+// comments, or an explicit null). ok is false when data is not parsable
+// YAML or holds more than one document; line is then the 1-based line
+// of the failure when known, else 0.
+func decodeConnectorsDocument(data []byte) (root *yaml.Node, line int, ok bool) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, 0, true
+		}
+		return nil, yamlErrorLineOf(err), false
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, yamlErrorLineOf(err), false
+		}
+		return nil, extra.Line, false
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return nil, 0, true
+	}
+	root = resolveAlias(doc.Content[0])
+	if root.Kind == yaml.ScalarNode && root.ShortTag() == "!!null" {
+		return nil, 0, true
+	}
+	return root, 0, true
+}
+
+// yamlErrorLineOf returns the line number of a yaml.v3 syntax error, or
+// 0 when the error carries none.
+func yamlErrorLineOf(err error) int {
+	m := yamlErrorLine.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+	n, convErr := strconv.Atoi(m[1])
+	if convErr != nil {
+		return 0
+	}
+	return n
+}

@@ -91,6 +91,20 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Entries: entries,
 			}
 
+			// SR-13 deployment, resolved on EVERY invocation (SR-3.2),
+			// then the SR-11.3 access gate before the availability
+			// provider is opened or consulted. A refusal prints exactly
+			// "recall: <text>" and exits 1, unstamped (no
+			// invocation-log row); no annotation is written. The deployment
+			// also rides into core, whose gate makes the same decision.
+			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
+			if err != nil {
+				return err
+			}
+			if err := deployment.CheckMessageAccess(); err != nil {
+				return err
+			}
+
 			// SR-8 ingest-refusal gate (E15 D4): every process that
 			// runs an annotate must consult the SR-8 provider BEFORE
 			// touching the store so a down ingest path — most
@@ -109,6 +123,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req,
+				core.WithWriteDeployment(deployment),
 				core.WithIngestAvailability(av.Provider),
 			)
 			if err != nil {

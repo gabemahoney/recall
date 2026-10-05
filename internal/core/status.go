@@ -58,18 +58,51 @@ type StatusProvider interface {
 // (SR-7.2). The core does no work here beyond delegating; the fan-out
 // discipline (concurrency, per-probe timeouts, aggregation) is owned
 // by the availability package.
-func Status(ctx context.Context, prov StatusProvider) availability.Status {
+//
+// opts add the deployment state (WithStatusDeployment): the mode and
+// any config problem, present only in a connector deployment or under a
+// config error (SR-14.2). Without it, or in open mode, the status is
+// exactly the provider's (SR-14.1).
+func Status(ctx context.Context, prov StatusProvider, opts ...StatusOption) availability.Status {
+	var cfg statusConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+	var st availability.Status
 	if prov == nil {
 		// A nil provider means the binding has not wired availability
 		// yet. Report the safest defensible status: both paths down
 		// with the database reason, because a status query with no
 		// provider cannot make the "everything is up" claim.
-		return availability.Status{
+		st = availability.Status{
 			Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
 			Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
 		}
+	} else {
+		st = prov.Status(ctx)
 	}
-	return prov.Status(ctx)
+	if cfg.deployment != nil {
+		st.Mode = cfg.deployment.Mode()
+		st.ConfigProblem = cfg.deployment.StatusConfigProblem()
+	}
+	return st
+}
+
+// StatusOption tunes one Status call.
+type StatusOption func(*statusConfig)
+
+type statusConfig struct {
+	// deployment, when non-nil, is the resolved deployment whose mode
+	// and config problem the status reports.
+	deployment *Deployment
+}
+
+// WithStatusDeployment adds the resolved deployment's mode and config
+// problem to the status. One-shot `recall status` passes the state it
+// resolved for this invocation; serve's recall_status passes the state
+// serve resolved at start.
+func WithStatusDeployment(d Deployment) StatusOption {
+	return func(c *statusConfig) { c.deployment = &d }
 }
 
 // AvailabilityChecker is the narrow interface the query-refusal gate

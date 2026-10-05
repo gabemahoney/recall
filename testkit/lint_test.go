@@ -180,6 +180,12 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllJSONLTextLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: connectors.yaml fixture planted values
+	// (connectors_constants.go): the stem every planted string carries
+	// and the planted durations; never a generic instance name.
+	for _, s := range AllConnectorsFixtureLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

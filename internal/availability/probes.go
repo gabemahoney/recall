@@ -71,6 +71,46 @@ type TailSignals interface {
 	GapRepairComplete() bool
 }
 
+// ConnectorHealthSource is the connector-health seam (SR-14.3): it
+// reads the durable per-instance health of the deployment's enabled
+// instances. The serve package implements it over the store (this
+// package imports neither core nor store). It returns one record per
+// enabled instance, sorted by name, including instances with no
+// recorded health; disabled instances are never returned.
+type ConnectorHealthSource interface {
+	ConnectorHealth(ctx context.Context) ([]ConnectorHealthRecord, error)
+}
+
+// ConnectorHealthRecord is one enabled instance's durable health as the
+// source reads it.
+type ConnectorHealthRecord struct {
+	// Name is the instance name.
+	Name string
+
+	// Recorded reports whether the instance has recorded health. When
+	// false, State, Line and LastSuccessfulCycleAt are zero.
+	Recorded bool
+
+	// State is the recorded state: ConnectorStateOK,
+	// ConnectorStateBackfilling or an error class.
+	State string
+
+	// Line is the source line of a malformed_source state, or 0.
+	Line int
+
+	// LastSuccessfulCycleAt is zero when no cycle has succeeded.
+	LastSuccessfulCycleAt time.Time
+}
+
+// ConnectorProbeResult is the connector-health probe's outcome: the
+// records, the probe clock's time they are judged against, and a
+// probe-level error when the read failed, timed out or panicked.
+type ConnectorProbeResult struct {
+	Records []ConnectorHealthRecord
+	Now     time.Time
+	Err     error
+}
+
 // TailControl is the narrow control-plane interface the E15 upgrade
 // wiring uses to pause / release the ingest tail across an upgrade
 // window (E15 Task 3 D5). The concrete *slack.Tail satisfies this
@@ -119,8 +159,25 @@ type Probes struct {
 	Chunker HealthChecker
 
 	// Tail exposes the E13 ingest tail composite. When nil, ProbeTail
-	// reports down with ReasonTailDown.
+	// reports down with ReasonTailDown, unless TailNotApplicable.
 	Tail TailSignals
+
+	// TailNotApplicable reports that the tail signal does not apply
+	// (SR-14.3): the legacy tail is not configured and at least one
+	// connector instance is. ProbeTail then reports up whatever Tail
+	// holds, so a connector deployment never reports a permanent
+	// ReasonTailDown. False (the zero value) keeps the tail signal.
+	TailNotApplicable bool
+
+	// Connectors reads the connector health of a connector deployment
+	// (SR-14.3). When nil there is no connector health block and no
+	// connector ingest rule: open mode, and a config problem where the
+	// enabled set is unknown.
+	Connectors ConnectorHealthSource
+
+	// Now is the clock the connector-health rules are judged on. Nil
+	// uses time.Now. Tests inject a fixed clock.
+	Now func() time.Time
 
 	// Upgrade reads the canonical durable upgrade record. When nil,
 	// ProbeUpgrade reports "no upgrade in progress" with no error.
@@ -272,7 +329,13 @@ func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
 // through runBool anyway so a pathological signal source that blocks
 // on TailConnected cannot stall the fan-out. Down when either signal
 // is false; reason is ReasonTailDown.
+//
+// When TailNotApplicable is set the signal does not apply and the probe
+// reports up without reading Tail.
 func (p Probes) ProbeTail(ctx context.Context) ProbeResult {
+	if p.TailNotApplicable {
+		return ProbeResult{Up: true}
+	}
 	if p.Tail == nil {
 		return ProbeResult{Up: false, Reason: ReasonTailDown}
 	}
@@ -315,5 +378,47 @@ func (p Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
 		return UpgradeProbeResult{Row: o.row, Err: o.err}
 	case <-probeCtx.Done():
 		return UpgradeProbeResult{Err: errors.New("upgrade probe: timeout")}
+	}
+}
+
+// now returns the connector-health clock's time.
+func (p Probes) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+// ProbeConnectors reads the connector health under the per-probe
+// deadline. A nil seam returns the zero result (no block, no rule). A
+// read error, timeout or recovered panic is reported in Err; the
+// aggregator then leaves the block out and reports the ingest path not
+// operational with ReasonConnectorHealthUnavailable.
+func (p Probes) ProbeConnectors(ctx context.Context) ConnectorProbeResult {
+	if p.Connectors == nil {
+		return ConnectorProbeResult{}
+	}
+	to := p.timeout()
+	probeCtx, cancel := context.WithTimeout(ctx, to)
+	defer cancel()
+
+	type outcome struct {
+		records []ConnectorHealthRecord
+		err     error
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		defer p.recoverProbe("connector health", func() {
+			ch <- outcome{err: errors.New("connector health probe: recovered panic")}
+		})
+		records, err := p.Connectors.ConnectorHealth(probeCtx)
+		ch <- outcome{records: records, err: err}
+	}()
+
+	select {
+	case o := <-ch:
+		return ConnectorProbeResult{Records: o.records, Now: p.now(), Err: o.err}
+	case <-probeCtx.Done():
+		return ConnectorProbeResult{Now: p.now(), Err: errors.New("connector health probe: timeout")}
 	}
 }
