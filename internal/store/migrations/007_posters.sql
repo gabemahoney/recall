@@ -46,7 +46,7 @@
 --     last_seen_seq backwards, aborts (trigger poster_names_append_only).
 --     last_seen_seq >= first_seen_seq on every row (CHECK).
 --     Exactly two columns are deliberately outside that guard:
---     lookup_form, which a later re-normalization (Epic 16) rewrites in
+--     lookup_form, which a later re-normalization rewrites in
 --     place when the SR-8.6 lookup normalization changes, and last_seen
 --     (the time), which may be set to any value so that a wall-clock
 --     step backwards does not abort an observation (see the last
@@ -173,7 +173,7 @@ CREATE INDEX poster_names_by_poster_seq
 CREATE INDEX poster_names_by_lookup_form
     ON poster_names(lookup_form);
 
--- Guards everything but lookup_form (re-normalized in place by Epic 16)
+-- Guards everything but lookup_form (re-normalized in place later)
 -- and last_seen (the time; not checked so a wall-clock step backwards
 -- cannot abort an observation). Both are deliberately updatable.
 CREATE TRIGGER poster_names_append_only

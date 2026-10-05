@@ -250,6 +250,8 @@ type DeletePropagation struct {
 //  5. Delete every annotation for the item. The FK carries
 //     ON DELETE CASCADE, but the explicit DELETE keeps the write
 //     ordering deterministic (and independent of PRAGMA foreign_keys).
+//     The item's connector data (connector_items) is deleted the same
+//     way.
 //  6. Delete the item row itself. items.id is AUTOINCREMENT so
 //     sqlite_sequence guarantees the id is never reused — no
 //     application-level retirement table is needed (PM decision:
@@ -345,6 +347,18 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 		`DELETE FROM annotations WHERE item_id = ?`, d.ItemID,
 	); err != nil {
 		return fmt.Errorf("store.PropagateDelete: delete annotations: %w", err)
+	}
+
+	// 5b) Delete the item's connector data (raw-text hash, author name
+	//     at ingest). Same reasoning as step 5: the FK cascades, but the
+	//     explicit DELETE keeps the order deterministic and independent
+	//     of PRAGMA foreign_keys. No tombstone is kept, so a later
+	//     re-delivery of the message is new (SR-4.2). Legacy items have
+	//     no row; the DELETE is then a no-op.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM connector_items WHERE item_id = ?`, d.ItemID,
+	); err != nil {
+		return fmt.Errorf("store.PropagateDelete: delete connector item data: %w", err)
 	}
 
 	// 6) Delete the item row. AUTOINCREMENT guarantees allocator-only

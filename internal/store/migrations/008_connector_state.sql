@@ -108,15 +108,17 @@
 -- and is_current follow the SR-4.1 membership-report rules (complete vs
 -- incomplete reports, confirmed non-members), applied by the
 -- application. A failed snapshot leaves memberships unchanged and
--- records only the attempt in membership_snapshots. For an incomplete
--- report, a poster that the report neither lists as a member nor
--- confirms absent is unknown (SR-4.1) and must not be treated as
--- current (SR-12.2): its is_current is never newly set to 1, and after
--- the report it is 0, because no column records which posters a
--- snapshot listed and readers take is_current = 1 as "listed by the
--- last successful snapshot". The membership recorder (Task 2) enforces
--- this; the schema cannot tell a complete report from an incomplete
--- one.
+-- records only the attempt in membership_snapshots, unless the source
+-- produced a partial report before its read failed: that report's rows
+-- are applied as a successful report's are, and the attempt is still
+-- recorded as failed (the last successful snapshot is kept). For an
+-- incomplete report, a poster that the report neither lists as a
+-- member nor confirms absent is unknown (SR-4.1) and must not be
+-- treated as current (SR-12.2): its is_current is never newly set to 1,
+-- and after the report it is 0, because no column records which
+-- posters a report listed and readers take is_current = 1 as "listed
+-- by the last applied report". The membership recorder enforces this;
+-- the schema cannot tell a complete report from an incomplete one.
 --
 -- Not here: the enforcement latch (its own later migration), the
 -- per-thread-root state and per-method request counts of a later

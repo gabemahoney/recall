@@ -1,15 +1,37 @@
 # Ingester architecture
 
-Scope: how a data source plugs into `recall`; the identifiers and
-persisted state that connector instances use (§1b, §1c); and how the
-legacy Slack Socket Mode tail and its gap-repair companion keep the
-store in sync with the workspace across process restarts, network
-drops, and edits/deletes that land while the tail is offline.
+Scope: how a data source plugs into `recall`. Two kinds of source
+exist:
+
+- **Connector instances.** Every operator-configured source is a
+  connector instance. This document covers the source-agnostic
+  connector contract (§1.1 to §1.4), the identifiers and persisted
+  state instances use (§1b, §1c), the generic core cycle that drives
+  every connector the same way (§1d), how posters, names and
+  memberships are recorded (§1e), and connector ingest during an
+  upgrade window (§7.1).
+- **The legacy Slack paths.** The Slack Socket Mode tail, its
+  gap-repair companion and the slackdump cold-start backfill keep the
+  store in sync with a Slack workspace across process restarts,
+  network drops, and edits and deletes that land while the tail is
+  offline (§1.5, §2 to §6, §7.2). They are not connectors, do not use
+  the connector core, and are unchanged by it. Their sections are
+  labelled legacy.
 
 Audience: a reader who has NOT read the SRD and needs to explain, out
-loud, (a) when gap repair fires, (b) how a downtime edit is detected,
-and (c) how a downtime delete is detected. If you cannot answer those
-three after reading this document, the document has failed.
+loud:
+
+- for connectors: the four outputs a connector reports and why it
+  reports only the present; the cycle order and why it is that order;
+  what the backfill budget bounds; why re-delivering a message is
+  harmless; how a connector edit is detected; what each error class
+  means and how far a failure reaches; and what connector ingest does
+  during an upgrade window;
+- for the legacy tail: (a) when gap repair fires, (b) how a downtime
+  edit is detected, and (c) how a downtime delete is detected.
+
+If you cannot answer those after reading this document, the document
+has failed.
 
 Operator setup (env vars, tokens, app manifest) is not repeated here —
 see [Operator setup §6](../operator/setup.md#6-slack-app-provisioning) and
@@ -17,26 +39,163 @@ see [Operator setup §6](../operator/setup.md#6-slack-app-provisioning) and
 
 ---
 
-## 1. The ingester contract (SR-2.1)
+## 1. The ingest contract
 
-The service core exposes ONE Go interface to which every data source
-must conform. It lives in [`internal/ingest/ingest.go`](../../internal/ingest/ingest.go):
+`recall` has one ingest seam, the package
+[`internal/ingest`](../../internal/ingest/ingest.go). Sources enter it
+in one of two shapes. Connectors are **pulled**: they implement the
+`ingest.Connector` interface and the generic cycle runner calls them
+(§1.1 to §1.4). The legacy Slack paths **push**: they implement
+`ingest.Ingester` and emit events into a sink (§1.5). Both shapes end
+at the same `core.IngestSink`, and neither knows the store exists
+(§1.6).
 
-```go
-type Ingester interface {
-    Run(ctx context.Context, sink Sink) error
-}
+### 1.1 The connector contract
 
-type Sink interface {
-    Emit(ctx context.Context, ev Event) error
-}
-```
+The contract is `ingest.Connector` in
+[`internal/ingest/connector.go`](../../internal/ingest/connector.go).
+A connector does not run itself. The cycle runner in
+`internal/connector` (§1d) calls it once per cycle, from one goroutine
+at a time. A connector never sees the store, the sink or the clock,
+and keeps no history. Its methods, in the order a cycle calls them:
 
-The shape is deliberately **push**: the core hands the ingester a
-`Sink`, the ingester produces `Event`s and calls `Sink.Emit` per event,
-and the sink — implemented in `internal/core` — performs ALL store
-effects (canonical item write, FTS write, pending-work enqueue for
-propagation). The ingester does not know the store exists.
+| Method          | What it returns                                                                                                                                                                 | A failure affects        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| `StartCycle`    | Nothing. It prepares the cycle, for example by re-reading the source.                                                                                                           | the instance             |
+| `Conversations` | A conversation descriptor for every conversation the connector currently includes.                                                                                              | the instance             |
+| `Membership`    | The membership report of one included conversation. A read that fails part-way returns the partial report together with its error: the rows are applied and the snapshot attempt is recorded as failed with the error's class, leaving the last successful snapshot time and its completeness unchanged. The zero report with an error means nothing was read, and nothing is applied ([Membership](#membership)). | that conversation        |
+| `Posters`       | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` already knows for the instance, so a connector that cannot or should not list its whole source can still refresh the known posters; one that can list everything may ignore `IDs`. Otherwise `IDs` lists exactly the posters wanted. Posters it cannot report are omitted. Reports come in the order the connector observed them. | the instance             |
+| `Fetch`         | One page of messages for one conversation, read from an opaque cursor (an empty cursor means the start of its history). A `FetchResult` holds the messages in source order, the cursor after them, and `CaughtUp`, which says there is nothing more to fetch right now. | that conversation        |
+| `EndCycle`      | Nothing. A failure here reports an instance-wide problem found during the cycle that did not stop it, for example a malformed record after which nothing more was served. This is the error recorded as the instance's health, for example `malformed_source` with the detail `line 12`. | the instance             |
+| `ExternalID`    | The item external ID composed from a conversation ID and a message ID ([Connector external IDs](#connector-external-ids)).                                                      | that conversation        |
+
+A source that fails part-way through a read, such as a file with a
+malformed record in the middle, keeps the records before the failure.
+Its connector does not fail `StartCycle`, which would apply nothing
+that cycle. It serves what it read before the failure from each
+method, returns the failure with each partial membership report, and
+returns it again from `EndCycle`, which makes it the instance's
+health. The rules are in the "A read that fails part-way" section of
+the `ingest.Connector` comment in
+[`connector.go`](../../internal/ingest/connector.go).
+
+### 1.2 The four outputs
+
+A connector reports four kinds of fact. The required and optional
+fields are listed here; the type comments in
+[`connector.go`](../../internal/ingest/connector.go) are the
+reference.
+
+**Messages** (`ingest.Message`). Each has a kind: `MessageNew`,
+`MessageEdit` or `MessageDelete`.
+
+- A new message is the message as it is now. It requires the
+  conversation's native ID, the message's stable native ID, the
+  author's native ID (exactly one author), the time it was posted, and
+  `Text`, the raw source text. `Text` may be empty only when the
+  source text is. Optional fields are `SearchText`, the searchable text
+  `recall` stores (empty means `Text`); `SourceRef`, a source reference
+  such as a link; `ThreadRootID`, the native ID of the root it replies
+  to; `MentionIDs`, the native IDs of the posters it mentions; and
+  `AuthorName`, the author's current name as the connector knows it
+  when it emits the message.
+- An edit carries the conversation ID, the message ID and the new raw
+  text, and optionally new searchable text and mentions. No other field
+  is read.
+- A delete carries only the conversation ID and the message ID.
+
+**Poster reports** (`ingest.PosterReport`). The native ID is required.
+The name is optional: empty, or only whitespace, means unknown. An
+unknown name is never accrued and leaves the current name as it was.
+`IsBot` and `Gone` are tri-state `ingest.Flag` values: `FlagUnknown`
+(the zero value, meaning the connector does not report the flag),
+`FlagFalse` or `FlagTrue`. An unknown flag keeps the stored value.
+Poster reports are the only source of a poster's current name (§1e).
+
+**Conversation descriptors** (`ingest.Conversation`). The native ID
+and the kind are required. The kind is one of the four
+`ingest.ConversationKind` values: `public_channel`, `private_channel`,
+`dm` or `group_dm`. The name is optional; empty keeps the last known
+name. The list `Conversations` returns is the instance's **included
+set**. A conversation the connector stops listing keeps its stored
+rows but is no longer included, and messages and membership reports
+for it are refused.
+
+**Membership reports** (`ingest.MembershipReport`), one per included
+conversation. A report holds the current members, a `Complete` flag,
+and, when it is incomplete, `NonMembers`, the posters the connector
+confirms are not members.
+
+- When the report is **complete**, anyone not listed is not a member.
+- When it is **incomplete**, the listed posters are members, the
+  confirmed non-members are not, and anyone else is unknown.
+
+How each case is recorded is in [Membership](#membership).
+
+### 1.3 Report the present; recall keeps history
+
+Every output describes what is true now. No contract type has a field
+for name history, membership history or change timestamps. `recall`
+records when it observed each fact. Names accrue with first-seen and
+last-seen times and sequence numbers, and a member who leaves keeps
+its row with the current flag false (§1e).
+
+Why:
+
+- **History rules are written once.** Rename handling (A→B→A),
+  same-second ordering, leavers and flag defaults live in core and are
+  tested once. Every source gets the same behaviour, and a new
+  connector cannot get them subtly wrong.
+- **Connectors stay small and stateless.** Most sources expose only
+  their present state: a current display name, a current member list.
+  A connector that tried to reconstruct history would have to invent
+  it, or keep state of its own that could drift from `recall`'s.
+- **The limits are honest and uniform.** `recall` knows only what it
+  observed. The consequences are stated once, in
+  [Honest limits](#honest-limits).
+
+### 1.4 Error classes
+
+A connector reports a failure as an `*ingest.Error` carrying one class
+from the closed `ingest.ErrorClass` set in
+[`connector_errors.go`](../../internal/ingest/connector_errors.go).
+Any other error, and an `*ingest.Error` with a class outside the set,
+counts as `internal` (`ingest.ClassOf`). Health, ingest state and
+membership snapshots store the class string.
+
+| Class                      | Meaning                                                                                                                    |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `auth`                     | The source refused the connector's credentials.                                                                            |
+| `rate_limited`             | The source asked the connector to slow down. `RetryAfter` carries the source's retry instruction, if it gave one.           |
+| `conversation_unavailable` | One conversation cannot be read, for example because it was archived or access to it was removed.                          |
+| `source_unavailable`       | The source as a whole cannot be read, for example a missing file or an unreachable service.                                |
+| `malformed_source`         | The source returned data the connector or core refuses. `Line` carries a 1-based line number where the source has lines.   |
+| `internal`                 | Anything else, including a failure inside `recall` and any error that is not an `*ingest.Error`.                           |
+
+Core raises `malformed_source` itself for a message, poster report,
+membership report or conversation list that lacks a required field,
+carries an invalid ID or repeats a conversation ID. Its detail text is
+fixed and never echoes the rejected value.
+
+Health records the class with a short detail (`HealthDetail`: the
+line, the retry hint and the error's `Detail`). The detail is shown to
+operators, so it must never carry message-derived data such as message
+text or names. The text of an error that is not an `*ingest.Error` is
+never used as a detail, because it may carry source data.
+
+How far each failure reaches is in
+[Errors and isolation](#errors-and-isolation).
+
+### 1.5 The push seam (legacy Slack paths)
+
+The legacy Slack ingester and the `testingester` test source
+implement `ingest.Ingester` in
+[`ingest.go`](../../internal/ingest/ingest.go). Its single `Run`
+method receives an `ingest.Sink`. The ingester produces `ingest.Event`
+values and calls `Sink.Emit` once per event. Legacy gap repair and
+cold-start backfill emit into the same `Sink`. The sink, `core.IngestSink`
+in `internal/core`, performs all store effects: the canonical item
+write, the FTS write, and the pending-work enqueue for propagation.
 
 An `Event` is one of three kinds, and exactly one of the three inner
 pointers is populated:
@@ -48,21 +207,45 @@ pointers is populated:
 | `KindDelete`     | `Delete`  | Enqueue a delete-propagate pending row. No in-place removal.                         |
 
 Edits and deletes are **enqueue-only** at ingest time by architectural
-decision: propagation is E11's job and its input contract is that
-queue. The ingester's job ends at `Emit`.
+decision, on this path and on the connector path alike: propagation's
+input contract is that queue. Ingestion ends at the sink.
 
-### Why the ingester never imports the store
+### 1.6 Why no connector code imports the store
 
-`internal/ingest/ingest.go` deliberately imports nothing from
-`internal/store` — you can grep the tree and see it. That constraint
-carries the SR-2.1 extensibility promise: adding a new source is
-"implement `Ingester`, wire it in `cmd/recall`", and nothing else.
-Query, filter, propagation, and index-maintenance code never change
-when a new source lands, because they all live behind the sink in
-core. The Slack tail obeys this by taking a `StoredItemsLister`
-interface for its reconciler (see §5); the store-touching adapter that
-satisfies it lives in [`internal/serve/slackgap.go`](../../internal/serve/slackgap.go),
+`internal/ingest`, every package beneath it (every connector package,
+the legacy Slack packages included), and the cycle runner
+`internal/connector` and every package beneath it import nothing from
+`internal/store`. `TestIngester_StructuralNoStoreImport` in
+[`internal/ingest/ingester_test.go`](../../internal/ingest/ingester_test.go)
+enforces this. It walks every production package under both roots,
+so a new connector package is covered without editing the test. It
+parses files ignoring build constraints, so a store import behind a
+build tag is still caught. It fails if the walk covers fewer packages
+than it should, so it cannot pass vacuously.
+
+Why: all persistence lives behind core. Adding a source means
+implementing `ingest.Connector` and configuring an instance. Query,
+filter, propagation and index-maintenance code never change when a
+new source lands, because they all live behind core. The legacy Slack
+tail obeys the same rule by taking a `StoredItemsLister` interface for
+its reconciler (see §4). The store-touching adapter that satisfies it
+lives in [`internal/serve/slackgap.go`](../../internal/serve/slackgap.go),
 where importing `internal/store` is allowed.
+
+The runner has two more structural rules:
+
+- **It reads no file and no environment variable.**
+  `TestConnector_StructuralNoFileNoEnv`, in the same test file,
+  forbids its production code every import through which Go reaches
+  files, directories, environment variables or other processes, and
+  `recall`'s own `internal/config`. Its settings are passed in by its
+  caller.
+- **No CLI or MCP binding may import it.** `internal/connector` is in
+  `audit.DefaultBindingForbidden`
+  ([`testkit/audit/importcheck.go`](../../testkit/audit/importcheck.go)).
+  The runner is background ingest wired at the composition root; a
+  binding that imported it could drive connector cycles from a request
+  path.
 
 ---
 
@@ -273,7 +456,10 @@ gives the invariants and the reasons for them.
   **`membership_snapshots`** keeps per-conversation snapshot state:
   the last successful snapshot and its completeness, and the time,
   result and error class of the last attempt. A failed snapshot
-  records the attempt and leaves memberships unchanged. After an
+  records the attempt and leaves memberships unchanged, unless the
+  read failed part-way and returned a partial report: its rows are
+  applied, and the attempt is still recorded as failed with the last
+  successful snapshot kept. After an
   incomplete report, a poster the report neither lists nor confirms
   absent is not current.
 - **`connector_health`**: one row per instance, with its state (`ok`,
@@ -311,7 +497,372 @@ application, and why.
 
 ---
 
-## 2. Why Socket Mode
+## 1d. The generic connector core
+
+Scheduling, backfill, per-conversation cursors, catch-up after
+downtime, idempotent re-delivery, edit detection and per-instance
+health live in core, never in a connector. Every connector is driven
+the same way, whatever its source.
+
+### What lives where
+
+- **The cycle runner**,
+  [`internal/connector`](../../internal/connector/runner.go). One
+  `connector.Runner` per instance, built by `connector.NewRunner` from
+  the connector core, the instance name, the connector and its
+  `connector.Settings`: `BackfillBudget` and `PosterRefreshPeriod`.
+  It owns the cycle order, the backfill budget, the choice of poster
+  refresh, and failure isolation. `Runner.Run` runs cycles until its
+  context ends, one every interval, measured start to start on the
+  core clock; a cycle that overruns the interval is followed at once
+  by the next. `connector.RunAll` runs every instance's loop
+  concurrently, and `connector.CycleAll` runs one cycle of each in
+  turn. The caller supplies the settings and the interval; the runner
+  reads no configuration (§1.6).
+- **The connector core**, `core.ConnectorCore` and its per-instance
+  handle `core.ConnectorInstance` in `internal/core`
+  (`connector.go`, `connector_messages.go`, `connector_posters.go`).
+  Every store effect of a cycle goes through it: the message path, the
+  poster and membership recorder, conversations and their included
+  flag, ingest state and cursors, the posters observed since the last
+  refresh, and health. So the runner needs no store access.
+- **The clock.** `core.Clock` stamps every observation: name times,
+  memberships, snapshots, ingest state and health. The runner measures
+  its backfill budget, poster refresh period and loop interval on the
+  same clock. Production uses `core.WallClock`; tests inject a clock
+  with `core.WithConnectorClock`, which lets several observations share
+  one second.
+- **The connector** reads its source and reports the present (§1.3).
+  Nothing else.
+
+### The cycle
+
+Each cycle of one instance does the following, in this order:
+
+1. **Membership and posters.** `StartCycle`, then `Conversations`;
+   the listed conversations become the instance's included set. Then
+   a membership refresh for every included conversation, in ascending
+   ID order; a partial report that comes with an error is applied and
+   its attempt recorded as failed ([Membership](#membership)). Then a
+   poster refresh:
+   - a **full** refresh on the first cycle after the process starts,
+     and whenever `PosterRefreshPeriod` has elapsed since the last
+     successful full refresh (a period of zero means every cycle). Its
+     `PosterRequest` sets `All` and carries every poster ID `recall`
+     knows for the instance, so a stateless connector can refresh the
+     known posters without listing everyone;
+   - otherwise, reports for only the **posters observed** since their
+     last refresh: authors and mentions of messages stored or edited,
+     and members that became current. When none were observed, no
+     request is made.
+
+   The observed set lives in memory, which is why the first cycle
+   after a start refreshes every poster. A failed refresh keeps the
+   set, so the next cycle asks again.
+2. **Polling.** Every included conversation whose backfill is
+   complete is fetched from its stored cursor, page after page, until
+   the connector reports `CaughtUp` or a page makes no progress.
+3. **Backfill.** Conversations still backfilling are fetched one page
+   each per round, round-robin in ascending ID order, until all have
+   caught up or made no progress, or the backfill budget is spent. A
+   conversation with no
+   stored state starts at the beginning of its history (an empty
+   cursor) and backfills until a page reports `CaughtUp`. It is then
+   backfill-complete, and from the next cycle it is polled in step 2.
+4. **End.** `EndCycle`, then the instance's health is recorded.
+
+**No progress.** A page whose cursor equals the cursor it was fetched
+from makes no progress, whatever it holds. Its messages are stored,
+and that conversation is fetched no further this cycle, in polling and
+in backfill alike. The next cycle fetches it again from the same
+cursor. This keeps a connector that keeps returning the same position
+from looping within one cycle.
+
+Why this order:
+
+- **Membership stays fresh while backfill runs.** Membership and
+  poster refresh come first and run in every cycle, however much
+  backfill remains, so a long history load never delays them. Their
+  freshness depends only on the cycle interval, never on the source
+  kind or the backfill state.
+- **Live conversations stay live.** Polling runs before backfill, so
+  conversations that have caught up keep receiving new messages while
+  a large history loads elsewhere. Backfill gets what remains of the
+  cycle, within its bound.
+
+### The backfill budget
+
+`BackfillBudget` bounds the clock time of step 3, measured on the core
+clock from the start of that step. Before each backfill page the
+runner checks the time spent, and once it has reached the budget no
+further backfill page starts this cycle. A page already in flight is
+fetched and stored to the end, so a cycle can overrun the budget by up
+to one page. A budget of zero means no backfill page starts. The
+budget bounds step 3 only. Membership, poster refresh and polling are
+never cut short by it.
+
+### Cursors and catch-up
+
+Each conversation has one durable, opaque cursor in
+`conversation_ingest_state` (§1c), stored verbatim and never
+interpreted by `recall`. After a page, core stores its cursor
+(`ConnectorInstance.RecordProgress`) only once every message in the
+page is stored, and marks backfill complete when the page reports
+`CaughtUp`. A failed page leaves the cursor where it was, and the page
+is fetched again next cycle.
+
+After any outage, whether of serve, a sidecar, or an upgrade window,
+the next cycles resume from the stored cursors and ingest everything
+missed. A page that was partly stored before a crash is fetched again,
+and idempotent re-delivery makes that harmless.
+
+**Backfill and polling share one path.** Both call the same `Fetch`
+with the same cursor, and both store through the same message path.
+The only difference is whether the conversation's backfill is
+complete, which decides the step that fetches it and whether the
+budget applies.
+
+### The message path
+
+Every connector message goes through `ConnectorInstance.ApplyMessage`,
+which emits it through `core.IngestSink`, the sink the legacy push
+seam uses. The sink's ingest gate is checked before any store read or
+write (§7.1). An item is identified by (source, external ID), where
+the source is the instance name and the external ID comes from the
+connector's `ExternalID`. The outcomes (`core.MessageOutcome`):
+
+| Message        | Stored state                         | Effect                                                                                                                                                                                                               | Outcome     |
+| -------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| new            | not held                             | In one transaction: a new item (items row, FTS row, chunk and embed pending work), its `connector_items` row with the raw-text hash and the author name at ingest, posters for the author and mentions, the author-name accrual, and the conversation's fetched count + 1. | `created`   |
+| new or edit    | held, same raw-text hash             | Nothing, and no error: an idempotent re-delivery.                                                                                                                                                                    | `unchanged` |
+| new or edit    | held, different raw-text hash        | One edit-propagate row, with the new hash stored in the same transaction.                                                                                                                                           | `edited`    |
+| delete         | held                                 | One delete-propagate row and the fetched count − 1.                                                                                                                                                                  | `deleted`   |
+| delete         | held, delete already recorded        | Nothing. A delete is counted once.                                                                                                                                                                                   | `unchanged` |
+| edit or delete | not held                             | Nothing: `recall` never held the message, or its item is already deleted.                                                                                                                                            | `ignored`   |
+
+- **Idempotent re-delivery.** Re-delivering a message whose (source,
+  external ID) already exists creates no second item and returns no
+  error. That is what makes durable cursors safe: re-fetching a page
+  after a crash, or a source that can only re-read a window, never
+  duplicates anything.
+- **A deleted message leaves no trace.** Delete propagation removes
+  the item and its `connector_items` row; there is no tombstone. A
+  message re-delivered after its item was deleted is therefore new
+  again, exactly once.
+- **The author name at ingest is recorded only on creation.** A later
+  edit or re-delivery never changes it.
+- **Only included conversations.** A message for a conversation that
+  is unknown or not included is refused (`core.ErrConversationNotIncluded`)
+  and nothing is recorded, no poster included.
+
+### Connector edit detection
+
+Connector edits are decided on the **raw source text**. Core hashes a
+message's `Text` with `core.RawTextHash` (SHA-256, hex-encoded) and
+compares it with the hash stored in the item's `connector_items` row
+(§1c). Only when the hashes differ is the searchable text replaced,
+through an edit-propagate row exactly like any other edit. The new
+hash is stored in the same transaction as that enqueue, so
+re-delivering the edited text before propagation runs enqueues nothing
+more. This applies to a `MessageNew` that re-delivers a held message
+just as it does to a `MessageEdit`, so a connector that can only
+re-read the present still has its edits detected.
+
+Why the raw text and not the searchable text: the searchable text is
+derived by the connector, and that derivation can change when the
+message has not. The raw text changes only when the message does.
+
+Why the hash is persisted: the comparison runs on every re-delivery,
+and `recall` stores only the searchable text, not the raw text, so the
+raw text's hash must be kept. The legacy gap-repair path compares
+hashes computed on the fly instead; see
+[§4.5](#45-edit-detection--hash-based-reconciliation-legacy-gap-repair-no-persisted-hash).
+
+### Errors and isolation
+
+A failure in one conversation never stops other conversations, and a
+failure in one instance never reaches another: each instance has its
+own runner, and `RunAll` runs them independently.
+
+| Failure                                                                    | What is recorded                                                                                                                         | Effect on the cycle                                                   |
+| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `StartCycle` or `Conversations` (including an invalid conversation list)   | The instance's health. A failed membership snapshot for every stored included conversation, with membership rows unchanged.               | The cycle stops. `EndCycle` still runs after a `Conversations` failure. |
+| The poster refresh (`Posters`, applying its reports, or listing the known posters for a full refresh) | The instance's health, set to the failure's class. The observed-poster set is kept for the next cycle.                    | The rest of the cycle runs; the cycle is not successful.              |
+| `EndCycle`                                                                 | The instance's health, with the error's detail (for example `line 12`).                                                                  | Work already done stands; the cycle is not successful.                |
+| `Membership` with no report, or an invalid membership report               | That conversation's snapshot: a failed attempt with its class. Membership rows unchanged.                                                | Other conversations continue.                                         |
+| `Membership` with a partial report                                         | The report's rows, as for a successful report. That conversation's snapshot: a failed attempt with its class; the last successful snapshot time and completeness unchanged. | Other conversations continue.                                         |
+| `Fetch`, an invalid message, or a store failure while storing a page       | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
+
+A message whose conversation ID differs from the conversation being
+fetched is `malformed_source`.
+
+**Health.** Each instance has one health row (`connector_health`,
+§1c). Its state is `ok`, `backfilling` while any included
+conversation is still backfilling, or the class of the cycle's first
+instance-wide failure, with its detail. A cycle with no instance-wide
+failure is a successful cycle and stamps the last successful cycle; a
+successful full poster refresh stamps its own time. An ingest-gate
+refusal is not an error class and does not change health (§7.1).
+
+---
+
+## 1e. Posters, names and membership
+
+These are the invariants for poster, name and membership recording.
+The recorder is in
+[`internal/core/connector_posters.go`](../../internal/core/connector_posters.go)
+and the message path; name writes are in
+[`internal/store/posters.go`](../../internal/store/posters.go). None
+of it is gated by the ingest gate (§7.1). The schema and lifetimes are
+in §1c.
+
+### Creation
+
+- A poster exists for every native ID seen as a poster report, a
+  message author, a conversation member or a mention. Authors,
+  members and mentions count only from conversations the connector
+  includes: core refuses messages and membership reports for any other
+  conversation, so they create nothing.
+- Confirmed non-members in a membership report create no poster.
+- A new poster has no current name and unknown flags until a poster
+  report says otherwise.
+- The poster's ID is composed from the instance name and the native ID
+  ([Poster IDs and conversation references](#poster-ids-and-conversation-references)).
+
+### Name accrual
+
+- Every non-empty name from a poster report, and every non-empty
+  author name at ingest, **accrues** to its poster.
+- Names are accrued in the compare form `namenorm.Compare`: trimmed
+  and Unicode NFC, with case kept. `Alice` and `alice` are two
+  entries. Each entry also stores its lookup form, `namenorm.Lookup`
+  (§1c). A name that is empty after normalization is unknown and never
+  accrues.
+- [`internal/namenorm`](../../internal/namenorm/namenorm.go) is the
+  one normalization implementation. The store applies both forms on
+  every name write, and name lookup applies `Lookup` to queries. A
+  second implementation would let stored rows and queries drift apart.
+- A name already known to the poster is not duplicated. Only its
+  last-seen time and sequence number move forward.
+- An author name accrues when the message's item is created. A
+  re-delivery or an edit of the message does not accrue it again.
+
+### Observation times and order
+
+- Name times are `recall`'s observation times, read from the core
+  clock (§1d) and stored in UTC unix seconds. They are never the
+  source's times.
+- Every name observation takes the next value of the durable
+  `observation_sequence` (§1c), in the same transaction as the name
+  write. All ordering by first-seen or last-seen uses sequence
+  numbers, so observations within the same second order correctly and
+  a restart never reuses a number.
+- A batch of poster reports is applied in one transaction, in the
+  connector's report order, each report taking the next sequence
+  number. So within one cycle, observations follow the connector's
+  report order.
+
+### The current name
+
+- **Only a poster report sets the current name.** The current name is
+  the name in the poster's most recent poster report that carried a
+  name. A report with an empty name leaves it as it was.
+- **An author name never sets or changes the current name.** It
+  accrues as a name entry and nothing more, so backfilling old messages
+  can never flip a poster's current name to an old one.
+- **A poster with no poster report has no current name**, even when it
+  has names accrued from messages it authored.
+
+### Renames: A→B→A
+
+Poster reports naming a poster A, then B, then A again leave exactly
+two name entries, A and B. A is current, and A's last-seen sequence
+number is later than B's. This holds even when all three reports fall
+within one second, because order comes from sequence numbers, not
+times.
+
+### Flags
+
+- The bot flag and the gone flag take the latest reported value. A
+  report with `FlagUnknown` keeps the stored value, so each flag stays
+  unknown until something reports it.
+- Where a rule needs a value, an unknown bot flag counts as not a bot
+  and an unknown gone flag counts as not gone (`EffectiveIsBot` and
+  `EffectiveGone` on `core.Poster`).
+
+### Identity
+
+- Each poster has exactly one linked source identity: its own poster
+  ID.
+- Posters are never merged by name, and any number of posters may
+  share a name. Nothing in recording looks a poster up by name, and a
+  name never produces, changes or selects a poster ID.
+- Item authors, memberships and name entries all reference the
+  poster ID, never a name, so a rename changes only the poster's name
+  entries and current name.
+
+### Membership
+
+`ConnectorInstance.ApplyMembership` applies one successful report for
+an included conversation, in one transaction:
+
+- **Listed members are current.** A new member gets a row with its
+  first-seen and last-seen times, and its poster is created if absent.
+  A known member's last-seen time moves forward.
+- **Every other row of that conversation is not current**, whether
+  the report is complete or incomplete. After a complete report the
+  unlisted posters are non-members. After an incomplete report they are
+  non-members if confirmed absent and unknown otherwise, and an unknown
+  poster is never stored as current. A current row therefore always
+  means "listed by the most recent report applied", whether that report
+  came from a successful snapshot or a partial one.
+- **The snapshot records a successful attempt**, with its time and
+  the report's completeness.
+
+Joins and leaves are the current flag flipping between snapshots. A
+leaver keeps its row with the current flag false, and a member who
+rejoins becomes current again on the same row. Rows are never
+deleted. Members that became current join the observed-poster set, so
+the next poster refresh reports them.
+
+**A failed read with no report leaves rows unchanged.** When
+`Membership` fails with the zero report, its report is invalid, or the
+cycle fails at `StartCycle` or `Conversations`, the conversation's
+membership rows are not touched. The snapshot records a failed attempt
+with its time and error class, and the time of the last successful
+snapshot does not advance. Stale membership therefore shows as stale
+and is never cleared by a failure.
+
+**A read that fails part-way applies what it read.** When `Membership`
+returns a non-zero report together with an error, the report holds
+what was read before the failure.
+`ConnectorInstance.ApplyPartialMembership` applies its rows exactly as
+for a successful report and, in the same transaction, records the
+snapshot attempt as failed with the error's class. The last successful
+snapshot time and its completeness do not change, so the snapshot
+still shows the read as failed. A partial view in which nobody is a
+member is reported as complete with no members, because the zero
+report means "no report".
+
+### Honest limits
+
+These follow from the present-only rule (§1.3), and engineering
+changes must keep them true rather than paper over them:
+
+- **`recall` knows a past name only if it observed that name while it
+  was in use.** A name adopted and dropped between two observations is
+  never accrued.
+- **Name times are `recall`'s observation times, not the source's.**
+  A name's first-seen time is when `recall` first saw it, not when the
+  poster adopted it.
+- **The author name recorded at ingest is the name the connector knew
+  when it emitted the message.** For a backfilled message that is the
+  name at backfill time, not the name in use when the message was
+  posted.
+
+---
+
+## 2. Why Socket Mode (legacy Slack tail)
 
 Slack offers two ways to receive events: an HTTP webhook the app
 publishes at a public URL, and Socket Mode — an **outbound-only
@@ -356,7 +907,7 @@ credential Slack rejected.
 
 ---
 
-## 3. Event classification and permalink construction
+## 3. Event classification and permalink construction (legacy Slack tail)
 
 The tail receives raw `socketmode.Event` envelopes. `Classify` in
 [`event.go`](../../internal/ingest/slack/event.go) is a pure function
@@ -437,7 +988,7 @@ Rationale:
 
 ---
 
-## 4. Gap repair — the full sequence
+## 4. Gap repair — the full sequence (legacy Slack tail)
 
 The tail is not enough on its own: any downtime (process restart,
 network drop, planned upgrade window) creates a gap during which new
@@ -561,7 +1112,7 @@ a warning line naming the channel and the oldest ts returned. Rationale:
 
 This section covers the legacy Slack gap-repair path only. Connector
 instances compare against a persisted raw-text hash instead (see
-`connector_items` in §1c).
+[Connector edit detection](#connector-edit-detection) in §1d).
 
 For every fetched message whose external ID matches a stored item,
 the reconciler compares the STORED verbatim text's SHA-256 against
@@ -677,7 +1228,7 @@ older than the HWM should run cold backfill.
 
 ---
 
-## 5. Health signals (D5)
+## 5. Health signals of the legacy Slack tail (D5)
 
 **Design decision D5.** The ingester package exposes exactly two
 independent booleans plus their composite, and NOTHING else. See
@@ -729,7 +1280,7 @@ path.
 
 ---
 
-## 6. Reuse of the dispatch pipeline
+## 6. Reuse of the dispatch pipeline (legacy Slack tail)
 
 Live events (from the tail) and reconciler events (from gap repair)
 BOTH flow through the same
@@ -751,7 +1302,37 @@ downtime edits and deletes.
 
 ---
 
-## 7. Interaction with the E15 upgrade window
+## 7. The upgrade window
+
+During a model-upgrade window (E15) the ingest gate refuses message
+ingestion. Connector instances and the legacy Slack tail meet it
+differently.
+
+### 7.1 Connector instances
+
+- **Messages are gated.** Every connector message passes through
+  `core.IngestSink` and its ingest gate, `core.IngestChecker` (§1d).
+  The runner asks the gate (`ConnectorCore.MessageGate`) after the
+  membership and poster step. While it refuses, polling and backfill
+  do nothing: no page is fetched, no message is stored and no cursor
+  moves. If the window opens part-way through a page, core refuses
+  the next message before any store read or write, the page's cursor
+  is not stored, and the cycle emits no more messages.
+- **Catch-up afterwards comes from the cursors.** Once the window
+  ends, the next cycles resume from the stored cursors. A page cut
+  short by the window is fetched again, and idempotent re-delivery
+  makes that harmless.
+- **A refusal is not a failure.** It is not an error class and does
+  not change health.
+- **Membership and poster refresh continue.** They are not gated, so
+  they run in every cycle during the window, and a long upgrade never
+  by itself makes membership or names stale.
+- **Ingestion needs no sidecar.** The gate refuses only during an
+  upgrade window. With the chunker or the embedder down, connector
+  messages are still stored, and their chunk and embed pending work
+  waits until the sidecar returns.
+
+### 7.2 The legacy Slack tail
 
 E15 introduces a controlled upgrade window during which the tail is
 taken offline WITHOUT tearing the process down. The Tail exposes
@@ -786,3 +1367,16 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D3 (amended) | Eligible channels = stored-HWM channels + no-HWM bot-visible channels; no-HWM channels get a bounded initial fetch (default `now − 30d` via `UnknownJoinResolver`, pluggable via `ChannelJoinResolver`), capped by D2. | Slack does not expose bot-join time; bounded window keeps first-touch scans finite.                 |
 | D4   | Live events are BUFFERED during a repair pass and DRAINED in arrival order once the pass completes, under a mutex that also gates the `repairing` flag. | Prevents `ClassNew` (from reconciler) racing a live `ClassEdit` on the same external ID.            |
 | D5   | The ingester exposes `TailConnected`, `GapRepairComplete`, and their `&&` composite — nothing more. E14 owns aggregation and rendering. | Signals-only keeps E13 stable; E14 builds whatever operator surface it wants without re-touching E13. |
+| D6   | Connectors report only the present (messages, poster reports, conversation descriptors, membership reports); the contract has no history fields, and `recall` records observation times itself (§1.3). | History rules are written and tested once in core; connectors stay stateless and cannot invent history. |
+| D7   | Connectors are pulled by one generic runner (`internal/connector`); scheduling, backfill, cursors, catch-up, idempotency, edit detection and health live in core (§1d). | Every source behaves the same; a new connector implements only reading its source. |
+| D8   | The runner and every package under `internal/ingest` import nothing from `internal/store`; the runner reads no file or environment variable and no binding may import it (§1.6). | Persistence stays behind core; settings come from the caller; request paths cannot drive cycles. Enforced by structural tests. |
+| D9   | Cycle order: membership and poster refresh, then polling, then backfill within a clock-time budget (§1d). | Membership and names stay fresh and live conversations stay live however much backfill remains. |
+| D10  | Backfill and polling share one fetch path and one durable cursor per conversation, stored only after the page's messages are stored (§1d). | Catch-up after any outage resumes from the cursor; re-fetched pages are harmless because re-delivery is idempotent. |
+| D11  | Connector edits are decided on a persisted SHA-256 of the raw source text, not the searchable text (§1d). | Only a real source change is an edit; the raw text is not stored, so its hash must be. |
+| D12  | Connector failures use a closed six-class set; a per-conversation failure stays with that conversation and an instance's failure never reaches another (§1.4, §1d). | Health and status can name every failure generically; one bad conversation or source never stops the rest. |
+| D13  | Membership and poster refresh bypass the ingest gate; messages do not (§7.1). | A long upgrade window never by itself makes membership or names stale. |
+| D14  | Only poster reports set a poster's current name; author names at ingest only accrue (§1e). | Backfilling old messages can never flip a current name. |
+| D15  | Name order comes from a durable observation sequence, not timestamps (§1e). | A→B→A within one second still leaves A current and ordered after B. |
+| D16  | One normalization package, `internal/namenorm`, provides both the compare form and the lookup form (§1e). | Stored names and queries cannot drift apart. |
+| D17  | Posters are never merged by name; each has exactly one linked identity, its own ID (§1e). | Names are not identities; any number of posters may share one. |
+| D18  | After any applied membership report, complete or not, only the listed members are current; rows are never deleted. A failed read with no report changes no row; a read that fails part-way applies the rows it read and still records the attempt as failed, without advancing the last successful snapshot time (§1e). | A current row always means "listed by the most recent report applied"; leavers stay on record; a failure with no report never clears membership, and rows read before a failure are not lost. |

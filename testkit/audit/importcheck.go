@@ -53,7 +53,8 @@ import (
 // The list is exhaustive with respect to the CURRENT below-core tree:
 // internal/store (persistence), internal/worker (async drain),
 // internal/ingest (write-path), internal/embed and its backends
-// (vector generation), and internal/llm (LLM sidecar). A future new
+// (vector generation), internal/llm (LLM sidecar) and
+// internal/connector (the connector cycle runner). A future new
 // below-core package must be added here explicitly — an omission is
 // caught during code review, not silently by the analyzer.
 var DefaultBindingForbidden = []Rule{
@@ -88,6 +89,10 @@ var DefaultBindingForbidden = []Rule{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/llm",
 		Reason: "SR-7.1: LLM sidecar access belongs behind the async chunker/summariser, not in the query/annotate binding.",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/connector",
+		Reason: "SR-7.1 / SR-4.2: the connector cycle runner is background ingest wired at the composition root; a binding that imported it would drive connector cycles from a request path.",
 	},
 }
 

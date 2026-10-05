@@ -164,6 +164,12 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllContractIDLiterals {
 		set[s] = struct{}{}
 	}
+	// Connector-contract message texts, poster names and SR-8.6
+	// lookup inputs (connector_contract.go), by their distinctive stem
+	// and non-ASCII forms.
+	for _, s := range AllContractTextLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

@@ -1,0 +1,512 @@
+package testkit
+
+// The scripted fake connector and its rig: the hermetic source every
+// connector-core test drives.
+//
+// FakeConnector implements ingest.Connector over a mutable script of
+// what the source holds NOW: the conversations it includes, each
+// conversation's membership, the poster reports it can give, and each
+// conversation's message log. A test changes the script between
+// cycles, the way a real source changes between polls; the connector
+// never keeps history (SR-4.1).
+//
+//   - Messages are an append-only log per conversation (new, edited and
+//     deleted messages, in source order). Fetch pages through it from
+//     an opaque cursor, FakePageSize messages at a time, and reports
+//     CaughtUp at the end of the log, so a long log backfills across
+//     several pages and cycles and later appends are what polling sees.
+//     SetStalled makes a conversation's pages leave the cursor where it
+//     was (a source making no progress).
+//   - Any contract method can be made to fail, per conversation
+//     (Membership, Fetch) or per instance (the rest), with any error.
+//     SetMembershipFailure scripts a Membership read that fails
+//     part-way: a partial report returned together with the error.
+//   - Every contract call is logged in order (TakeCalls), so a test
+//     asserts the cycle order from the calls, not from timing.
+//   - WithFakeFetchClock advances a TestClock on every Fetch, so a
+//     budget test gets exactly one page per step of budget.
+//
+// ConnectorRig bundles the store, the test clock, a switchable ingest
+// gate and the connector core over them, so tests share one setup.
+//
+// Everything is built from Go values and the contract constants; there
+// is no inline JSON.
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// FakeOp names one ingest.Connector method in the fake's call log and
+// in SetError.
+type FakeOp string
+
+// The contract methods the fake logs.
+const (
+	FakeOpStartCycle    FakeOp = "StartCycle"
+	FakeOpConversations FakeOp = "Conversations"
+	FakeOpMembership    FakeOp = "Membership"
+	FakeOpPosters       FakeOp = "Posters"
+	FakeOpFetch         FakeOp = "Fetch"
+	FakeOpEndCycle      FakeOp = "EndCycle"
+)
+
+// FakeCall is one logged contract call.
+type FakeCall struct {
+	Op FakeOp
+	// ConversationID is set for Membership and Fetch.
+	ConversationID string
+	// Cursor is the cursor a Fetch was called with.
+	Cursor string
+	// Request is the request a Posters call was made with.
+	Request ingest.PosterRequest
+}
+
+// FakePageSize is the most messages one Fetch page holds.
+const FakePageSize = 2
+
+// FakeConnector is the scripted ingest.Connector. Safe for concurrent
+// use. Construct with NewFakeConnector.
+type FakeConnector struct {
+	mu sync.Mutex
+
+	clock     *TestClock
+	fetchStep time.Duration
+
+	conversations []ingest.Conversation
+	membership    map[string]ingest.MembershipReport
+	partial       map[string]ingest.MembershipReport
+	posters       []ingest.PosterReport
+	logs          map[string][]ingest.Message
+	stalled       map[string]bool
+	errs          map[fakeErrKey]error
+
+	calls []FakeCall
+}
+
+type fakeErrKey struct {
+	op             FakeOp
+	conversationID string
+}
+
+var _ ingest.Connector = (*FakeConnector)(nil)
+
+// FakeConnectorOption tunes NewFakeConnector.
+type FakeConnectorOption func(*FakeConnector)
+
+// WithFakeFetchClock advances clock by step on every Fetch call, before
+// it returns: one page costs step of clock time.
+func WithFakeFetchClock(clock *TestClock, step time.Duration) FakeConnectorOption {
+	return func(f *FakeConnector) {
+		f.clock = clock
+		f.fetchStep = step
+	}
+}
+
+// NewFakeConnector returns a fake that includes no conversation, knows
+// no poster and holds no message.
+func NewFakeConnector(opts ...FakeConnectorOption) *FakeConnector {
+	f := &FakeConnector{
+		membership: make(map[string]ingest.MembershipReport),
+		partial:    make(map[string]ingest.MembershipReport),
+		logs:       make(map[string][]ingest.Message),
+		stalled:    make(map[string]bool),
+		errs:       make(map[fakeErrKey]error),
+	}
+	for _, o := range opts {
+		o(f)
+	}
+	return f
+}
+
+// ---------------------------------------------------------------------
+// Script
+// ---------------------------------------------------------------------
+
+// SetConversations replaces the included conversations.
+func (f *FakeConnector) SetConversations(convs ...ingest.Conversation) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.conversations = append([]ingest.Conversation(nil), convs...)
+}
+
+// SetMembership replaces one conversation's membership report. A
+// conversation with none reports an empty, incomplete membership.
+func (f *FakeConnector) SetMembership(conversationID string, r ingest.MembershipReport) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.membership[conversationID] = r
+}
+
+// SetPosterReports replaces the poster reports, in the order the
+// source observed them. Posters returns them in this order.
+func (f *FakeConnector) SetPosterReports(reports ...ingest.PosterReport) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.posters = append([]ingest.PosterReport(nil), reports...)
+}
+
+// Append adds messages to the end of their conversations' logs, in
+// order. Each message goes to the log of its ConversationID.
+func (f *FakeConnector) Append(msgs ...ingest.Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range msgs {
+		f.logs[m.ConversationID] = append(f.logs[m.ConversationID], m)
+	}
+}
+
+// SetStalled makes Fetch of one conversation make no progress while
+// stalled is true: each page holds the messages after the cursor it was
+// fetched from, as usual, but returns that same cursor and never
+// reports CaughtUp.
+func (f *FakeConnector) SetStalled(conversationID string, stalled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stalled[conversationID] = stalled
+}
+
+// SetError makes op fail with err until cleared with a nil err.
+// conversationID scopes Membership and Fetch failures to one
+// conversation and is ignored (use "") for the instance-wide methods.
+// A failing Membership returns the zero report (no report) unless
+// SetMembershipFailure scripted a partial one.
+func (f *FakeConnector) SetError(op FakeOp, conversationID string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if op != FakeOpMembership && op != FakeOpFetch {
+		conversationID = ""
+	}
+	k := fakeErrKey{op: op, conversationID: conversationID}
+	if err == nil {
+		delete(f.errs, k)
+		if op == FakeOpMembership {
+			delete(f.partial, conversationID)
+		}
+		return
+	}
+	f.errs[k] = err
+}
+
+// SetMembershipFailure makes Membership of one conversation fail
+// part-way: it returns partial together with err, until cleared with
+// SetError(FakeOpMembership, conversationID, nil).
+func (f *FakeConnector) SetMembershipFailure(conversationID string, partial ingest.MembershipReport, err error) {
+	f.SetError(FakeOpMembership, conversationID, err)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil {
+		f.partial[conversationID] = copyMembership(partial)
+	}
+}
+
+// TakeCalls returns the calls logged since the last TakeCalls, in
+// order, and clears the log.
+func (f *FakeConnector) TakeCalls() []FakeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.calls
+	f.calls = nil
+	return out
+}
+
+// ---------------------------------------------------------------------
+// ingest.Connector
+// ---------------------------------------------------------------------
+
+// StartCycle logs the call.
+func (f *FakeConnector) StartCycle(context.Context) error {
+	return f.record(FakeCall{Op: FakeOpStartCycle})
+}
+
+// Conversations returns the scripted conversations.
+func (f *FakeConnector) Conversations(context.Context) ([]ingest.Conversation, error) {
+	if err := f.record(FakeCall{Op: FakeOpConversations}); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ingest.Conversation(nil), f.conversations...), nil
+}
+
+// Membership returns the conversation's scripted report, or its
+// scripted failure with the partial report scripted for it, if any.
+func (f *FakeConnector) Membership(_ context.Context, conversationID string) (ingest.MembershipReport, error) {
+	err := f.record(FakeCall{Op: FakeOpMembership, ConversationID: conversationID})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil {
+		return copyMembership(f.partial[conversationID]), err
+	}
+	return copyMembership(f.membership[conversationID]), nil
+}
+
+func copyMembership(r ingest.MembershipReport) ingest.MembershipReport {
+	return ingest.MembershipReport{
+		Members:    append([]string(nil), r.Members...),
+		Complete:   r.Complete,
+		NonMembers: append([]string(nil), r.NonMembers...),
+	}
+}
+
+// Posters returns the scripted reports the request selects, in script
+// order. Requested posters with no report are omitted.
+func (f *FakeConnector) Posters(_ context.Context, req ingest.PosterRequest) ([]ingest.PosterReport, error) {
+	logged := ingest.PosterRequest{All: req.All, IDs: append([]string(nil), req.IDs...)}
+	if err := f.record(FakeCall{Op: FakeOpPosters, Request: logged}); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	want := make(map[string]struct{}, len(req.IDs))
+	for _, id := range req.IDs {
+		want[id] = struct{}{}
+	}
+	out := make([]ingest.PosterReport, 0, len(f.posters))
+	for _, p := range f.posters {
+		if _, ok := want[p.ID]; req.All || ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// Fetch returns the next page of the conversation's log after cursor.
+func (f *FakeConnector) Fetch(_ context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
+	err := f.record(FakeCall{Op: FakeOpFetch, ConversationID: conversationID, Cursor: cursor})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.clock != nil {
+		f.clock.Advance(f.fetchStep)
+	}
+	if err != nil {
+		return ingest.FetchResult{}, err
+	}
+	pos, perr := parseFakeCursor(cursor)
+	log := f.logs[conversationID]
+	if perr != nil || pos > len(log) {
+		return ingest.FetchResult{}, ingest.NewError(ingest.ClassMalformedSource, "fake connector: unknown cursor")
+	}
+	end := pos + FakePageSize
+	if end > len(log) {
+		end = len(log)
+	}
+	res := ingest.FetchResult{
+		Messages: append([]ingest.Message(nil), log[pos:end]...),
+		Cursor:   fakeCursor(end),
+		CaughtUp: end == len(log),
+	}
+	if f.stalled[conversationID] {
+		res.Cursor, res.CaughtUp = cursor, false
+	}
+	return res, nil
+}
+
+// EndCycle logs the call.
+func (f *FakeConnector) EndCycle(context.Context) error {
+	return f.record(FakeCall{Op: FakeOpEndCycle})
+}
+
+// ExternalID composes `<conversation-id>:<message-id>`, the JSONL
+// composition (SR-1.3).
+func (f *FakeConnector) ExternalID(conversationID, messageID string) (string, error) {
+	return FakeExternalID(conversationID, messageID), nil
+}
+
+// FakeExternalID is the external ID FakeConnector composes for a
+// message.
+func FakeExternalID(conversationID, messageID string) string {
+	return conversationID + ":" + messageID
+}
+
+// record logs c and returns the scripted error of its method, if any.
+func (f *FakeConnector) record(c FakeCall) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, c)
+	return f.errs[fakeErrKey{op: c.Op, conversationID: c.ConversationID}]
+}
+
+const fakeCursorPrefix = "fake-pos-"
+
+// FakeCursor is the cursor FakeConnector returns after the first pos
+// messages of a conversation's log (pos >= 1). The start of the log is
+// the empty cursor.
+func FakeCursor(pos int) string { return fakeCursor(pos) }
+
+func fakeCursor(pos int) string { return fakeCursorPrefix + strconv.Itoa(pos) }
+
+func parseFakeCursor(c string) (int, error) {
+	if c == "" {
+		return 0, nil
+	}
+	if !strings.HasPrefix(c, fakeCursorPrefix) {
+		return 0, fmt.Errorf("fake connector: cursor %q", c)
+	}
+	return strconv.Atoi(strings.TrimPrefix(c, fakeCursorPrefix))
+}
+
+// ---------------------------------------------------------------------
+// Contract value builders
+// ---------------------------------------------------------------------
+
+// FakeConversation is an included public channel with no name.
+func FakeConversation(id string) ingest.Conversation {
+	return ingest.Conversation{ID: id, Kind: ingest.ConversationPublicChannel}
+}
+
+// FakeNewMessage is a MessageNew in conversationID with id, author and
+// raw text, posted at ContractEpoch. Optional fields (thread root,
+// mentions, author name) are set on the returned value.
+func FakeNewMessage(conversationID, id, authorID, text string) ingest.Message {
+	return ingest.Message{
+		Kind:           ingest.MessageNew,
+		ConversationID: conversationID,
+		ID:             id,
+		AuthorID:       authorID,
+		Timestamp:      ContractEpoch,
+		Text:           text,
+	}
+}
+
+// FakeEditMessage is a MessageEdit carrying a message's new raw text.
+func FakeEditMessage(conversationID, id, text string) ingest.Message {
+	return ingest.Message{Kind: ingest.MessageEdit, ConversationID: conversationID, ID: id, Text: text}
+}
+
+// FakeDeleteMessage is a MessageDelete of a message.
+func FakeDeleteMessage(conversationID, id string) ingest.Message {
+	return ingest.Message{Kind: ingest.MessageDelete, ConversationID: conversationID, ID: id}
+}
+
+// ---------------------------------------------------------------------
+// Ingest gate
+// ---------------------------------------------------------------------
+
+// FakeIngestGateReason is the refusal reason FakeIngestGate reports.
+const FakeIngestGateReason = "test ingest gate: upgrade window"
+
+// FakeIngestGate is a switchable core.IngestChecker: it refuses while
+// closed (an upgrade window) and admits while open. It starts open.
+type FakeIngestGate struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+var _ core.IngestChecker = (*FakeIngestGate)(nil)
+
+// Close makes the gate refuse.
+func (g *FakeIngestGate) Close() { g.set(true) }
+
+// Open makes the gate admit.
+func (g *FakeIngestGate) Open() { g.set(false) }
+
+func (g *FakeIngestGate) set(closed bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = closed
+}
+
+// IngestRefusalReason implements core.IngestChecker.
+func (g *FakeIngestGate) IngestRefusalReason(context.Context) (string, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return FakeIngestGateReason, true
+	}
+	return "", false
+}
+
+// ---------------------------------------------------------------------
+// Store and rig
+// ---------------------------------------------------------------------
+
+// OpenEmptyStore opens a fresh store with no items in a temp state
+// directory and returns it as a Handle (Store, Sink, StateDir), so
+// Restart works on it. Cleanup closes the store.
+func OpenEmptyStore(tb testing.TB) *Handle {
+	tb.Helper()
+	dir := tb.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		tb.Fatalf("testkit.OpenEmptyStore: open store at %q: %v", dir, err)
+	}
+	tb.Cleanup(func() { _ = s.Close() })
+	return &Handle{Store: s, Sink: core.NewIngestSink(s), StateDir: dir}
+}
+
+// ConnectorRig is the connector core over an empty store, with the
+// test clock and a switchable ingest gate wired in.
+type ConnectorRig struct {
+	Handle *Handle
+	Clock  *TestClock
+	Gate   *FakeIngestGate
+	Core   *core.ConnectorCore
+}
+
+// NewConnectorRig opens an empty store and builds the connector core
+// over its sink, with a TestClock at ContractEpoch and an open gate.
+func NewConnectorRig(tb testing.TB) *ConnectorRig {
+	tb.Helper()
+	r := &ConnectorRig{
+		Handle: OpenEmptyStore(tb),
+		Clock:  NewTestClock(time.Time{}),
+		Gate:   &FakeIngestGate{},
+	}
+	r.buildCore(tb)
+	return r
+}
+
+// Restart closes and reopens the store (testkit.Restart) and rebuilds
+// the connector core over the new sink with the same clock and gate.
+// Handles from the old core (instances, runners) must be rebuilt: the
+// in-memory state they kept is gone, as after a process restart.
+func (r *ConnectorRig) Restart(tb testing.TB) {
+	tb.Helper()
+	Restart(tb, r.Handle)
+	r.buildCore(tb)
+}
+
+// Instance returns the core handle of one instance, fataling on error.
+func (r *ConnectorRig) Instance(tb testing.TB, name string) *core.ConnectorInstance {
+	tb.Helper()
+	ci, err := r.Core.Instance(name)
+	if err != nil {
+		tb.Fatalf("testkit.ConnectorRig.Instance(%q): %v", name, err)
+	}
+	return ci
+}
+
+// MemberRows returns a conversation's membership rows as native poster
+// ID -> current, fataling on error.
+func MemberRows(tb testing.TB, ci *core.ConnectorInstance, conversationID string) map[string]bool {
+	tb.Helper()
+	ms, err := ci.Memberships(context.Background(), conversationID)
+	if err != nil {
+		tb.Fatalf("testkit.MemberRows(%q): %v", conversationID, err)
+	}
+	out := make(map[string]bool, len(ms))
+	for _, m := range ms {
+		out[strings.TrimPrefix(m.PosterID, ci.Name()+":")] = m.IsCurrent
+	}
+	return out
+}
+
+func (r *ConnectorRig) buildCore(tb testing.TB) {
+	tb.Helper()
+	r.Handle.Sink.SetIngestAvailability(r.Gate)
+	cc, err := core.NewConnectorCore(r.Handle.Sink, core.WithConnectorClock(r.Clock))
+	if err != nil {
+		tb.Fatalf("testkit.ConnectorRig: %v", err)
+	}
+	r.Core = cc
+}
