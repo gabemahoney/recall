@@ -41,11 +41,35 @@ llama-server sidecars carry the `release` build tag and run only through
 
 ## Repo-specific contracts
 
-- **No corpus literals outside testkit (SR-10.1).** Scope: the testkit
-  acceptance corpus (enforced by `testkit/lint_test.go`). Never embed a
-  corpus channel name, author, external ID, timestamp, or distinctive text
-  fragment as a literal in a test file outside `testkit/`. Use (or add) a
-  named constant exported by `testkit`. A meta-test enforces this.
+- **No fixture literals outside testkit (SR-10.1).** Scope: the testkit
+  acceptance corpus (`testkit/testdata/corpus/`) and the JSONL connector
+  fixtures (`testkit/testdata/jsonl/`), enforced by `testkit/lint_test.go`.
+  Never embed a corpus channel name, author, external ID, timestamp, or
+  distinctive text fragment, or a JSONL fixture poster, conversation or
+  message ID, name, or conversation token, as a literal in a test file
+  outside `testkit/`. Use (or add) a named constant exported by
+  `testkit` (`testkit/constants.go`, `testkit/jsonl_fixtures.go`). A new
+  fixture family registers its distinctive literals in the meta-test's
+  deny-set (`buildDenySet`), as the JSONL family does with
+  `AllJSONLIDLiterals` and `AllJSONLTextLiterals`.
+- **No inline YAML, JSON or JSONL in test files.** Scope: config files
+  and JSONL connector sources. Build JSONL records as
+  `testkit.JSONLRecord` values from constants and render them with
+  `testkit.RenderJSONLRecords` (records to append) or
+  `testkit.RenderJSONLFile` (a whole file with its header); use the
+  `JSONLScript*` append scripts and `testkit.JSONLMalformedCases` for
+  the scripted and malformed cases. A JSONL fixture file changes
+  together with its spec in `testkit/jsonl_fixtures.go`, or the
+  two-way drift check fails. Review enforces this rule; no lint does.
+- **Connector tests run in-process on the test clock.** A test that
+  needs connector state loads it with `testkit.Load` and
+  `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,
+  rewrites, `Restart`, `DrainQueues`), never a `recall serve` process
+  or the wall clock. Time moves only through the harness's
+  `testkit.TestClock`. Contract and runner tests that need a scripted
+  source use `testkit.FakeConnector` and `testkit.ConnectorRig`. The
+  harness and its abilities are described in the `testkit` package
+  comment (`testkit/doc.go`).
 - **Derive expected corpus IDs from the loaded fixture, never pin them
   (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
   loaded manifest — the named-constant rule of SR-10.1 does not apply here,

@@ -157,6 +157,29 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllSurfaceIntentLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: connector-contract fixture IDs (connector_contract.go).
+	// Testkit-authored placeholders with no corpus counterpart; only the
+	// distinctive native IDs are listed, and they cover the composed
+	// poster IDs and conversation references by substring.
+	for _, s := range AllContractIDLiterals {
+		set[s] = struct{}{}
+	}
+	// Connector-contract message texts, poster names and SR-8.6
+	// lookup inputs (connector_contract.go), by their distinctive stem
+	// and non-ASCII forms.
+	for _, s := range AllContractTextLiterals {
+		set[s] = struct{}{}
+	}
+	// SR-18.2: JSONL connector fixture IDs, names and conversation
+	// tokens (jsonl_fixtures.go). The distinctive IDs and the
+	// message-ID prefix, the shared name stem and the tokens every
+	// message text carries; never a generic value such as the instance.
+	for _, s := range AllJSONLIDLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range AllJSONLTextLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

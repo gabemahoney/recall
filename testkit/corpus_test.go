@@ -93,6 +93,9 @@ func isEmptyMetadata(s string) bool {
 // on.
 func TestLoad_ParsesAllChannelsIntoHandle(t *testing.T) {
 	h := Load(t)
+	if h.JSONL != nil {
+		t.Fatalf("Handle.JSONL = %+v without Options.JSONL, want nil (corpus path unchanged)", h.JSONL)
+	}
 
 	if got, want := len(h.Items), len(AllItemExternalIDs); got != want {
 		t.Fatalf("Handle.Items size = %d, want %d", got, want)

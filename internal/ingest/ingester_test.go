@@ -17,7 +17,15 @@ package ingest_test
 //     the same internal item id (per-source uniqueness);
 //   - edit/delete for an unknown external id still durably enqueue with
 //     the documented "unresolved":true marker (pins the SR-2.1 contract);
-//   - structural rule: internal/ingest does NOT import internal/store.
+//   - structural rule (SR-4.1): no production file in internal/ingest,
+//     in any package beneath it (legacy slack packages, testingester,
+//     future connector packages), or in the connector cycle runner
+//     (internal/connector and beneath) imports internal/store. The walk
+//     discovers packages itself, so new connector packages are covered
+//     with no edit here;
+//   - structural rule (PM, SR-4.2): no production file in the connector
+//     cycle runner (internal/connector and beneath) imports a package
+//     that reads files or environment variables.
 //
 // The sink under test is core.IngestSink; the ingester under test is
 // testingester.TestIngester. Both packages are exercised together on
@@ -27,7 +35,15 @@ package ingest_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/build"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -422,47 +438,200 @@ func TestIngester_UnknownExternalIDDeleteEnqueuedUnresolved(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Structural: internal/ingest must not import internal/store
+// Structural: no package under internal/ingest, and not the connector
+// cycle runner, may import internal/store
 // ---------------------------------------------------------------------
 
-// TestIngester_StructuralNoStoreImport is the grep-auditable rule from
-// internal/ingest's package doc: the ingester package MUST NOT import
-// internal/store. If it ever does, the SR-2.1 "core owns effects" seam
-// has been silently punctured. Uses go/build so the check works without
-// shelling out to `go list`.
+// noStoreRootsY9 are the trees the SR-4.1 no-store rule covers. Every
+// Go package at or below each root is checked, so a new connector
+// package (nested or not) is covered without editing this test.
+var noStoreRootsY9 = []string{
+	"github.com/gabemahoney/recall/internal/ingest",
+	"github.com/gabemahoney/recall/internal/connector",
+}
+
+// minNoStorePackagesY9 is the number of packages the walk found when
+// this test was last raised (ingest, ingest/jsonl, ingest/slack,
+// ingest/slack/backfill, ingest/testingester, connector). Fewer means
+// the walk silently lost coverage — a moved root or a broken skip rule
+// — and must fail rather than pass vacuously. Packages may be added freely; raise this when
+// one is removed on purpose.
+const minNoStorePackagesY9 = 6
+
+// TestIngester_StructuralNoStoreImport is the grep-auditable SR-4.1
+// rule: internal/ingest, every package beneath it, and the connector
+// cycle runner (internal/connector and beneath) MUST NOT import
+// internal/store. If one does, the "core owns effects" seam has been
+// silently punctured; all persistence goes through internal/core.
+//
+// Every non-test .go file is parsed directly with go/parser rather than
+// loaded through go/build, so a store import hidden behind a build tag
+// is still caught. _test.go files are exempt: tests (this file
+// included) open real stores to assert durable effects. Directories the
+// go tool ignores (testdata, and names starting with "." or "_") are
+// skipped.
 func TestIngester_StructuralNoStoreImport(t *testing.T) {
-	// Resolve internal/ingest's on-disk directory via go/build. This
-	// works from an external test package (we're in ingest_test) and
-	// does not depend on the current working directory of `go test`.
-	pkg, err := build.Default.Import(
-		"github.com/gabemahoney/recall/internal/ingest",
-		"", build.ImportComment,
-	)
-	if err != nil {
-		t.Fatalf("build.Import(internal/ingest): %v", err)
-	}
 	const forbidden = "github.com/gabemahoney/recall/internal/store"
-	for _, imp := range pkg.Imports {
-		if imp == forbidden {
-			t.Fatalf("internal/ingest imports %s — the SR-2.1 core-owned-effects seam is punctured. "+
-				"All store effects must go through internal/core.IngestSink.", forbidden)
-		}
+
+	checked := 0
+	for _, root := range noStoreRootsY9 {
+		checked += walkProductionPackagesY9(t, root, func(importPath string, imports []importY9) {
+			for _, imp := range imports {
+				if imp.path == forbidden || strings.HasPrefix(imp.path, forbidden+"/") {
+					t.Errorf("package %s imports %s (in %s) — the SR-4.1 core-owned-effects seam is punctured. "+
+						"Connector and runner packages must persist only through internal/core.", importPath, imp.path, imp.file)
+				}
+			}
+		})
 	}
-	// Guard against subpackages accidentally importing store from a
-	// file that ingest itself re-exports. testingester is under
-	// internal/ingest/testingester and is checked separately below,
-	// but assert here too so a future refactor cannot slip past.
-	sub, err := build.Default.Import(
-		"github.com/gabemahoney/recall/internal/ingest/testingester",
-		"", build.ImportComment,
-	)
+	if checked < minNoStorePackagesY9 {
+		t.Fatalf("no-store walk checked %d packages, want at least %d — the walk has lost coverage",
+			checked, minNoStorePackagesY9)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Structural: the connector cycle runner reads no file and no
+// environment variable
+// ---------------------------------------------------------------------
+
+// connectorRootY9 is the connector cycle runner's tree.
+const connectorRootY9 = "github.com/gabemahoney/recall/internal/connector"
+
+// noFileNoEnvForbiddenY9 are the imports through which Go code reaches
+// files, directories, environment variables or other processes. Each
+// entry also forbids every package beneath it. path/filepath and io/fs
+// are included because the runner has no path to build and no tree to
+// walk; recall's internal/config is included because it is the package
+// that resolves settings from files and the environment, so importing
+// it would read them on the runner's behalf.
+var noFileNoEnvForbiddenY9 = []string{
+	"os",            // files, env, os/exec, os/user
+	"io/ioutil",     // file reads and writes
+	"io/fs",         // file-system trees
+	"path/filepath", // on-disk paths and directory walks
+	"embed",         // files baked in at build time
+	"syscall",       // raw open and getenv
+	"golang.org/x/sys",
+	"plugin", // loads shared-object files
+	"C",      // cgo
+	"github.com/gabemahoney/recall/internal/config",
+}
+
+// TestConnector_StructuralNoFileNoEnv is the grep-auditable PM rule for
+// the connector cycle runner: no production file in internal/connector,
+// or in any package beneath it, may import a package through which it
+// could read a file or an environment variable. Its settings are passed
+// in by its caller (Epic 10), never read by the runner itself.
+//
+// The check is on direct imports only: internal/core, which the runner
+// does import, legitimately owns the store's files. Like the no-store
+// rule, files are parsed ignoring build constraints and _test.go files
+// are exempt.
+func TestConnector_StructuralNoFileNoEnv(t *testing.T) {
+	walkProductionPackagesY9(t, connectorRootY9, func(importPath string, imports []importY9) {
+		for _, imp := range imports {
+			for _, bad := range noFileNoEnvForbiddenY9 {
+				if imp.path == bad || strings.HasPrefix(imp.path, bad+"/") {
+					t.Errorf("package %s imports %s (in %s) — the connector cycle runner must read no file "+
+						"and no environment variable; its settings are passed in.", importPath, imp.path, imp.file)
+				}
+			}
+		}
+	})
+}
+
+// walkProductionPackagesY9 calls visit with the production imports of
+// every Go package at or below root (an import path) and returns how
+// many packages it visited. It fails the test if root itself holds no
+// production Go file, so a moved root cannot make a rule pass
+// vacuously. Directories the go tool ignores (testdata, and names
+// starting with "." or "_") are skipped.
+func walkProductionPackagesY9(t *testing.T, root string, visit func(importPath string, imports []importY9)) int {
+	t.Helper()
+	// Resolve the root's on-disk directory via go/build. This works
+	// from an external test package and does not depend on the
+	// working directory of `go test`.
+	rootPkg, err := build.Default.Import(root, "", build.FindOnly)
 	if err != nil {
-		t.Fatalf("build.Import(internal/ingest/testingester): %v", err)
+		t.Fatalf("build.Import(%s): %v", root, err)
 	}
-	for _, imp := range sub.Imports {
-		if imp == forbidden {
-			t.Fatalf("internal/ingest/testingester imports %s — testingester must remain "+
-				"store-agnostic; it only produces events.", forbidden)
+	checked := 0
+	rootFound := false
+	err = filepath.WalkDir(rootPkg.Dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if path != rootPkg.Dir && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(rootPkg.Dir, path)
+		if err != nil {
+			return err
+		}
+		importPath := root
+		if rel != "." {
+			importPath = root + "/" + filepath.ToSlash(rel)
+		}
+		imports, isPkg, err := productionImportsY9(path)
+		if err != nil {
+			return err
+		}
+		if !isPkg {
+			return nil
+		}
+		checked++
+		if path == rootPkg.Dir {
+			rootFound = true
+		}
+		visit(importPath, imports)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", rootPkg.Dir, err)
+	}
+	if !rootFound {
+		t.Errorf("root %s has no production Go files; the structural rule is not checking it", root)
+	}
+	return checked
+}
+
+// importY9 is one import of one production file.
+type importY9 struct{ file, path string }
+
+// productionImportsY9 parses the import block of every non-test .go
+// file in dir, ignoring build constraints. It returns each import with
+// its file, so a failure names the offending file, and whether dir
+// holds any production Go file at all.
+func productionImportsY9(dir string) ([]importY9, bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	var imports []importY9
+	isPkg := false
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		isPkg = true
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.ImportsOnly)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, spec := range f.Imports {
+			p, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return nil, false, fmt.Errorf("%s: bad import %s: %w", name, spec.Path.Value, err)
+			}
+			imports = append(imports, importY9{file: name, path: p})
 		}
 	}
+	return imports, isPkg, nil
 }

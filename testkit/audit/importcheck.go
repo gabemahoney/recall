@@ -23,8 +23,9 @@
 //
 // The Default* helpers below encode the SR-7.1 binding rule:
 // binding packages may import internal/core, internal/coretype,
-// internal/config, internal/serve, stdlib, and the MCP SDK — nothing
-// else in the internal/ tree. Callers who want a stricter allow-list
+// internal/config, internal/serve, internal/ident (the stdlib-only
+// SR-1 identifier rules), stdlib, and the MCP SDK — nothing else in
+// the internal/ tree. Callers who want a stricter allow-list
 // pass their own Config.Forbidden set (the analyzer treats a match on
 // Forbidden as the failure signal; there is no "allowed" list check
 // because that would inhibit legitimate stdlib / SDK dependencies).
@@ -51,8 +52,10 @@ import (
 //
 // The list is exhaustive with respect to the CURRENT below-core tree:
 // internal/store (persistence), internal/worker (async drain),
-// internal/ingest (write-path), internal/embed and its backends
-// (vector generation), and internal/llm (LLM sidecar). A future new
+// internal/ingest (write-path) and the JSONL connector
+// internal/ingest/jsonl, internal/embed and its backends
+// (vector generation), internal/llm (LLM sidecar) and
+// internal/connector (the connector cycle runner). A future new
 // below-core package must be added here explicitly — an omission is
 // caught during code review, not silently by the analyzer.
 var DefaultBindingForbidden = []Rule{
@@ -73,6 +76,10 @@ var DefaultBindingForbidden = []Rule{
 		Reason: "SR-7.1: testingester is a test-only ingester and must not appear in production sources.",
 	},
 	{
+		Path:   "github.com/gabemahoney/recall/internal/ingest/jsonl",
+		Reason: "SR-7.1 / SR-6: the JSONL connector is a write-path source driven by the connector cycle runner at the composition root, not by a binding.",
+	},
+	{
 		Path:   "github.com/gabemahoney/recall/internal/embed",
 		Reason: "SR-7.1: embedder selection lives at the composition root; a binding importing embed pulls backend selection into the wrong layer.",
 	},
@@ -87,6 +94,10 @@ var DefaultBindingForbidden = []Rule{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/llm",
 		Reason: "SR-7.1: LLM sidecar access belongs behind the async chunker/summariser, not in the query/annotate binding.",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/connector",
+		Reason: "SR-7.1 / SR-4.2: the connector cycle runner is background ingest wired at the composition root; a binding that imported it would drive connector cycles from a request path.",
 	},
 }
 

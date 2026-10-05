@@ -1,0 +1,126 @@
+package testkit
+
+// Store seeding and inspection helpers for the late-root re-key tests
+// (SR-4.5): a chunk over stored items with chunk-kind vectors under two
+// models (an upgrade window's coexistence, so "every model" is
+// observable), an item-kind vector, and a per-item count of pending
+// work. They write through the store's own APIs; no chunker runs.
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// seedVector is a valid unit vector of the store's dimension.
+func seedVector() []float32 {
+	v := make([]float32, store.EmbeddingDim)
+	v[0] = 1
+	return v
+}
+
+// ensureActiveModel makes UpgradeFakeModelIDAlpha the active model
+// when none is set, and returns the active model ID.
+func ensureActiveModel(tb testing.TB, s *store.Store) string {
+	tb.Helper()
+	ctx := context.Background()
+	id, ok, err := s.GetActiveModelID(ctx)
+	if err != nil {
+		tb.Fatalf("testkit: GetActiveModelID: %v", err)
+	}
+	if ok && id != "" {
+		return id
+	}
+	if err := s.SetActiveModelID(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatalf("testkit: SetActiveModelID: %v", err)
+	}
+	return UpgradeFakeModelIDAlpha
+}
+
+// SeedChunk writes one chunk over items (two or more, one source and
+// scope, in order) with its FTS row and a chunk-kind vector under the
+// active model (UpgradeFakeModelIDAlpha when none is set), plus a
+// second chunk-kind vector under another model, as an upgrade window
+// leaves it. It returns the chunk.
+func SeedChunk(tb testing.TB, s *store.Store, items ...coretype.Item) coretype.Chunk {
+	tb.Helper()
+	if len(items) < 2 {
+		tb.Fatalf("testkit.SeedChunk: %d items, want two or more", len(items))
+	}
+	active := ensureActiveModel(tb, s)
+	other := UpgradeFakeModelIDBeta
+	if active == other {
+		other = UpgradeFakeModelIDAlpha
+	}
+	ids := make([]int64, len(items))
+	texts := make([]string, len(items))
+	for i, it := range items {
+		ids[i], texts[i] = it.ID, it.Text
+	}
+	first := items[0]
+	ch, err := s.WriteChunk(context.Background(), store.ChunkWrite{
+		Source:             string(first.Source),
+		Scope:              first.Scope,
+		ConstituentItemIDs: ids,
+		ChunkText:          strings.Join(texts, "\n"),
+		TSStart:            first.Timestamp,
+		TSEnd:              items[len(items)-1].Timestamp,
+		ModelID:            active,
+		Vector:             seedVector(),
+	})
+	if err != nil {
+		tb.Fatalf("testkit.SeedChunk: WriteChunk: %v", err)
+	}
+	if err := s.WriteUpgradeEmbeddings(context.Background(), other, []store.UpgradeEmbedding{{
+		Kind: store.EmbeddingKindChunk, ID: ch.ID, Source: string(first.Source), Scope: first.Scope, Vector: seedVector(),
+	}}); err != nil {
+		tb.Fatalf("testkit.SeedChunk: second-model chunk vector: %v", err)
+	}
+	return ch
+}
+
+// SeedItemEmbedding writes an item-kind vector for it under the active
+// model (UpgradeFakeModelIDAlpha when none is set).
+func SeedItemEmbedding(tb testing.TB, s *store.Store, it coretype.Item) {
+	tb.Helper()
+	if err := s.WriteEmbedding(context.Background(), store.Embedding{
+		ID: it.ID, Kind: store.EmbeddingKindItem, Source: string(it.Source), Scope: it.Scope,
+		ModelID: ensureActiveModel(tb, s), Vector: seedVector(),
+	}); err != nil {
+		tb.Fatalf("testkit.SeedItemEmbedding: %v", err)
+	}
+}
+
+// PendingRowsFor counts the pending-work rows of kind, in any status,
+// whose payload names (source, externalID).
+func PendingRowsFor(tb testing.TB, s *store.Store, kind coretype.PendingKind, source, externalID string) int {
+	tb.Helper()
+	rows, err := s.DB().QueryContext(context.Background(),
+		`SELECT payload_json FROM pending_work WHERE kind = ?`, string(kind))
+	if err != nil {
+		tb.Fatalf("testkit.PendingRowsFor: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			tb.Fatalf("testkit.PendingRowsFor: scan: %v", err)
+		}
+		var p struct {
+			Source     string `json:"source"`
+			ExternalID string `json:"external_id"`
+		}
+		if json.Unmarshal([]byte(raw), &p) == nil && p.Source == source && p.ExternalID == externalID {
+			n++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatalf("testkit.PendingRowsFor: rows: %v", err)
+	}
+	return n
+}

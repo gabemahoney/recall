@@ -1,0 +1,3 @@
+{"kind":"header","format":"recall-jsonl","version":1}
+{"kind":"conversation","id":"C0EXAMPLE19:EXTRA","name":"corvantine-lounge","conversation_kind":"public_channel","members":["U0EXAMPLE11","U0EXAMPLE13"]}
+{"kind":"poster","id":"U0EXAMPLE11","name":"Corvantine Relay","is_bot":true}

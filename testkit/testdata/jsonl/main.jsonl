@@ -1,0 +1,25 @@
+{"kind":"header","format":"recall-jsonl","version":1}
+{"kind":"poster","id":"U0EXAMPLE11","name":"Corvantine Relay","is_bot":true}
+{"kind":"poster","id":"U0EXAMPLE12","name":"Corvantine Beacon","is_bot":true}
+{"kind":"poster","id":"U0EXAMPLE13","name":"Corvantine Hale","is_bot":false}
+{"kind":"poster","id":"U0EXAMPLE14","name":"Corvantine Ember","is_bot":true,"gone":true}
+{"kind":"poster","id":"U0EXAMPLE15","name":"Corvantine Drift"}
+
+{"kind":"conversation","id":"C0EXAMPLE11","name":"corvantine-lounge","conversation_kind":"public_channel","members":["U0EXAMPLE11","U0EXAMPLE13","U0EXAMPLE14","U0EXAMPLE15"]}
+{"kind":"conversation","id":"C0EXAMPLE12","name":"corvantine-vault","conversation_kind":"private_channel","members":["U0EXAMPLE12","U0EXAMPLE13"]}
+{"kind":"conversation","id":"D0EXAMPLE11","conversation_kind":"dm","members":["U0EXAMPLE11","U0EXAMPLE13"]}
+{"kind":"conversation","id":"C0EXAMPLE13","conversation_kind":"group_dm","members":["U0EXAMPLE13","U0EXAMPLE15"]}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL01","author":"U0EXAMPLE11","ts":"2026-01-02T03:05:05Z","text":"relay status for the pellucidfjord rollout"}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL02","author":"U0EXAMPLE13","ts":"2026-01-02T03:06:05Z","text":"thanks for the pellucidfjord update","mentions":["U0EXAMPLE11"],"author_name":"Corvantine H."}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL03","author":"U0EXAMPLE16","ts":"2026-01-02T03:07:05Z","text":"visitor note about pellucidfjord","author_name":"Corvantine Visitor"}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL04","author":"U0EXAMPLE14","ts":"2026-01-02T03:08:05Z","text":"ember draft on pellucidfjord"}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL05","author":"U0EXAMPLE15","ts":"2026-01-02T03:09:05Z","text":"drift aside on pellucidfjord"}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL06","author":"U0EXAMPLE13","ts":"2026-01-02T03:10:05Z","text":"pellucidfjord question awaiting a reply"}
+{"kind":"message","conversation":"C0EXAMPLE12","id":"M0JSONL07","author":"U0EXAMPLE12","ts":"2026-01-02T03:11:05Z","text":"beacon thread on quartzmeridian"}
+{"kind":"message","conversation":"C0EXAMPLE12","id":"M0JSONL08","author":"U0EXAMPLE13","ts":"2026-01-02T03:12:05Z","text":"reply in the quartzmeridian thread","thread_root":"M0JSONL07"}
+{"kind":"message","conversation":"D0EXAMPLE11","id":"M0JSONL09","author":"U0EXAMPLE13","ts":"2026-01-02T03:13:05Z","text":"saffronlattice private question"}
+{"kind":"message","conversation":"D0EXAMPLE11","id":"M0JSONL10","author":"U0EXAMPLE11","ts":"2026-01-02T03:14:05Z","text":"saffronlattice private answer"}
+{"kind":"message","conversation":"C0EXAMPLE13","id":"M0JSONL11","author":"U0EXAMPLE13","ts":"2026-01-02T03:15:05Z","text":"tamarindvortex plans for the week"}
+{"kind":"message","conversation":"C0EXAMPLE13","id":"M0JSONL12","author":"U0EXAMPLE15","ts":"2026-01-02T03:16:05Z","text":"tamarindvortex reply about the plans"}
+{"kind":"edit","conversation":"C0EXAMPLE11","id":"M0JSONL04","text":"ember final on pellucidfjord"}
+{"kind":"delete","conversation":"C0EXAMPLE11","id":"M0JSONL05"}

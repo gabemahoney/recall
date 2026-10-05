@@ -2,15 +2,20 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -908,5 +913,702 @@ func TestSchema006_InvocationLogHasNoForeignKey(t *testing.T) {
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate foreign_key_list: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migrations 007 (posters, accrued names, observation sequence) and 008
+// (conversations, ingest state, connector item data, memberships,
+// snapshot state, connector health) — SR-2.1, SR-2.2, SR-2.3.
+//
+// Schema-level assertions on the raw DB handle: pinned digests of
+// 001-006, fresh-migrate tables/columns/indexes/triggers, the forward
+// migration of a version-6 (237ea59) database with every pre-existing
+// row and schema object intact, and every uniqueness, CHECK, foreign
+// key and trigger the 007/008 headers list as schema-enforced. The
+// application-enforced rules those headers list are not asserted here.
+//
+// Values are schema-local placeholders (package store cannot import
+// testkit, and none of these equals a testkit deny-set literal).
+// ---------------------------------------------------------------------
+
+const (
+	csInstance      = "work"
+	csInstanceOther = "home"
+	csPosterNative  = "U0SCHEMA01"
+	csConvNative    = "C0SCHEMA01"
+	csPoster        = csInstance + ":" + csPosterNative
+	csPoster2       = csInstance + ":U0SCHEMA02"
+	csConv          = csInstance + ":" + csConvNative
+	csConv2         = csInstance + ":C0SCHEMA02"
+)
+
+// csPinnedDigests are the SHA-256 digests of migrations 001-006 at
+// 237ea59. SR-2.1: these files stay byte-unchanged forever.
+var csPinnedDigests = map[string]string{
+	"001_initial.sql":         "b899c0a444e6b6efc2e766527cd4ae123e3d514dbff0f9eac8f116aab4e84a43",
+	"002_embeddings.sql":      "39ad5fd69400af26bf5ec7440b58e5a6263f4f3a3eae2008ac07d44156d9194f",
+	"003_chunks.sql":          "41b87c2c0f5f7766f9987f45ddaada67abfc73eecc2b2ea48932e27a86ae3218",
+	"004_pending_summary.sql": "b8661b35c02612fe35dd05c42ee6e5d74a7791163e1e75e0c75a1d18c164a94f",
+	"005_query_log.sql":       "914bfa8c1e28523c9c49499ef62165491ac9e38095aa120dd6e6eee1c7a8c380",
+	"006_invocation_log.sql":  "b7dc8d2b5183cb2717e34c4ac29355b91c2f704b74276dd871ba235085615919",
+}
+
+// csPreexistingTables lists every non-shadow table a version-6 database
+// holds. The forward-migration test fails if the v6 schema has a table
+// missing from this list, so a seeded row exists in every one.
+var csPreexistingTables = []string{
+	"annotations", "chunks", "embeddings", "invocation_log", "items",
+	"pending_work", "query_log", "query_results", "search_fts",
+	"service_metadata",
+}
+
+// csConnectorTables maps every table 007 and 008 add to its documented
+// column set (sorted).
+var csConnectorTables = map[string][]string{
+	"posters":                   {"current_name", "gone", "id", "instance", "is_bot", "native_id"},
+	"poster_names":              {"first_seen", "first_seen_seq", "id", "last_seen", "last_seen_seq", "lookup_form", "name", "poster_id"},
+	"observation_sequence":      {"id", "last_value"},
+	"conversations":             {"current_name", "included", "instance", "kind", "native_id", "ref"},
+	"conversation_ingest_state": {"backfill_complete", "conversation_ref", "cursor", "fetched_count", "last_error_class", "last_successful_sync_at"},
+	"connector_items":           {"author_name", "item_id", "raw_text_hash"},
+	"memberships":               {"conversation_ref", "first_seen", "instance", "is_current", "last_seen", "poster_id"},
+	"membership_snapshots":      {"complete", "conversation_ref", "last_attempt_at", "last_attempt_ok", "last_error_class", "last_successful_at"},
+	"connector_health":          {"error_detail", "instance", "last_full_poster_refresh_at", "last_successful_cycle_at", "state"},
+}
+
+// csExec runs one statement and fails the test on error.
+func csExec(t *testing.T, db *sql.DB, query string, args ...any) sql.Result {
+	t.Helper()
+	res, err := db.ExecContext(context.Background(), query, args...)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return res
+}
+
+// csUserVersion reads PRAGMA user_version.
+func csUserVersion(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var v int
+	if err := db.QueryRowContext(context.Background(), "PRAGMA user_version").Scan(&v); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	return v
+}
+
+// csDumpRows returns every row of query as a slice of column values.
+func csDumpRows(t *testing.T, db *sql.DB, query string) [][]any {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), query)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns of %s: %v", query, err)
+	}
+	var out [][]any
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatalf("scan %s: %v", query, err)
+		}
+		out = append(out, vals)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate %s: %v", query, err)
+	}
+	return out
+}
+
+// csSnapshot captures every row (with its rowid) of the given tables,
+// the sqlite_sequence counters, and each sqlite_master entry keyed by
+// type and name, including its root page: a rebuilt table gets a new
+// root page even when its SQL text is unchanged.
+type csSnapshot struct {
+	rows     map[string][][]any
+	sequence map[string]any
+	master   map[string][]any
+}
+
+func csTakeSnapshot(t *testing.T, db *sql.DB, tables []string) csSnapshot {
+	t.Helper()
+	s := csSnapshot{rows: map[string][][]any{}, sequence: map[string]any{}, master: map[string][]any{}}
+	for _, tbl := range tables {
+		q := "SELECT rowid, * FROM " + tbl + " ORDER BY rowid"
+		if tbl == "embeddings" {
+			// vec0 with a TEXT primary key exposes no rowid column;
+			// its internal rowids live in the embeddings_rowids shadow.
+			q = "SELECT * FROM embeddings ORDER BY row_key"
+			s.rows["embeddings_rowids"] = csDumpRows(t, db, "SELECT rowid, * FROM embeddings_rowids ORDER BY rowid")
+		}
+		s.rows[tbl] = csDumpRows(t, db, q)
+	}
+	for _, r := range csDumpRows(t, db, "SELECT name, seq FROM sqlite_sequence") {
+		s.sequence[r[0].(string)] = r[1]
+	}
+	for _, r := range csDumpRows(t, db, "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master") {
+		s.master[r[0].(string)+" "+r[1].(string)] = r
+	}
+	return s
+}
+
+// csAssertPreserved fails unless every row, sequence counter and schema
+// object in before is present and identical in after.
+func csAssertPreserved(t *testing.T, before, after csSnapshot) {
+	t.Helper()
+	for tbl, want := range before.rows {
+		if got := after.rows[tbl]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s rows changed\n got:  %v\n want: %v", tbl, got, want)
+		}
+	}
+	for name, want := range before.sequence {
+		if got, ok := after.sequence[name]; !ok || !reflect.DeepEqual(got, want) {
+			t.Errorf("sqlite_sequence[%s] changed: got %v want %v", name, got, want)
+		}
+	}
+	for key, want := range before.master {
+		if got, ok := after.master[key]; !ok || !reflect.DeepEqual(got, want) {
+			t.Errorf("schema object %q changed or rebuilt\n got:  %v\n want: %v", key, got, want)
+		}
+	}
+}
+
+// csSeedVersion6 writes at least one row into every pre-existing table
+// of a version-6 database through raw SQL (the typed APIs may assume a
+// later schema).
+func csSeedVersion6(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var itemIDs []int64
+	for i, text := range []string{"forward migration first", "forward migration second", "forward migration third"} {
+		res := csExec(t, db,
+			`INSERT INTO items (source, external_id, scope, timestamp, author, source_ref, text, metadata_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			"unit-test", fmt.Sprintf("ext-fwd-%d", i), "chan-a", int64(1_700_000_000+i), "alice",
+			"https://example.test/fwd", text, `{"k":"v"}`)
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("LastInsertId: %v", err)
+		}
+		itemIDs = append(itemIDs, id)
+		csExec(t, db, `INSERT INTO search_fts (rowid, text, kind, ref_id) VALUES (?, ?, 'item', ?)`, id, text, id)
+	}
+	// Delete the last item so sqlite_sequence runs ahead of max(id).
+	last := itemIDs[len(itemIDs)-1]
+	csExec(t, db, `DELETE FROM search_fts WHERE rowid = ?`, last)
+	csExec(t, db, `DELETE FROM items WHERE id = ?`, last)
+
+	res := csExec(t, db,
+		`INSERT INTO chunks (constituent_item_ids, source, scope, topic_summary, chunk_text, ts_start, ts_end)
+		 VALUES (?, 'unit-test', 'chan-a', 'a summary', 'chunk body', ?, ?)`,
+		fmt.Sprintf("[%d,%d]", itemIDs[0], itemIDs[1]), int64(1_700_000_000), int64(1_700_000_001))
+	chunkID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId: %v", err)
+	}
+	csExec(t, db, `INSERT INTO search_fts (rowid, text, kind, ref_id) VALUES (?, 'chunk body', 'chunk', ?)`, -chunkID, chunkID)
+
+	blob, err := sqlitevec.SerializeFloat32(mkVec(3, 1))
+	if err != nil {
+		t.Fatalf("serialize vector: %v", err)
+	}
+	csExec(t, db,
+		`INSERT INTO embeddings (row_key, source, scope, kind, model_id, embedding) VALUES (?, 'unit-test', 'chan-a', 'item', ?, ?)`,
+		fmt.Sprintf("item:%d:fwd-model", itemIDs[0]), "fwd-model", blob)
+	csExec(t, db, `UPDATE service_metadata SET value = 'fwd-model' WHERE key = 'active_embedding_model_id'`)
+
+	csExec(t, db, `INSERT INTO annotations (item_id, kind, key, value, attached_at) VALUES (?, 'tag', 'fwd-tag', NULL, ?)`,
+		itemIDs[0], int64(1_700_000_100))
+	csExec(t, db, `INSERT INTO annotations (item_id, kind, key, value, attached_at) VALUES (?, 'kv', 'fwd-key', 'fwd-value', ?)`,
+		itemIDs[1], int64(1_700_000_101))
+	csExec(t, db, `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES ('summary', '{"chunk_id":1}', ?, 'pending')`,
+		int64(1_700_000_200))
+
+	logID := insertQueryLog(t, db, "req-forward-1", "cli")
+	csExec(t, db, `INSERT INTO query_results (query_log_id, rank, item_id, score) VALUES (?, 1, ?, 0.75)`, logID, itemIDs[0])
+	insertInvocationLog(t, db, "mcp", "boom-forward")
+}
+
+// TestSchema_Migrations001To006MatchPinnedDigests proves migrations
+// 001-006 are byte-identical to 237ea59 and that no other embedded
+// file claims a version at or below 6.
+func TestSchema_Migrations001To006MatchPinnedDigests(t *testing.T) {
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, m := range ms {
+		if m.version > 6 {
+			continue
+		}
+		want, ok := csPinnedDigests[m.name]
+		if !ok {
+			t.Errorf("unexpected migration %q at version %d (001-006 are frozen)", m.name, m.version)
+			continue
+		}
+		seen[m.name] = true
+		sum := sha256.Sum256([]byte(m.sql))
+		if got := hex.EncodeToString(sum[:]); got != want {
+			t.Errorf("%s changed: sha256 %s, pinned %s", m.name, got, want)
+		}
+	}
+	for name := range csPinnedDigests {
+		if !seen[name] {
+			t.Errorf("pinned migration %s is missing from the embedded set", name)
+		}
+	}
+}
+
+// csAssertObjects fails unless each named table has exactly its
+// documented columns and each named index and trigger exists.
+func csAssertObjects(t *testing.T, db *sql.DB, tables []string, indexes, triggers []string) {
+	t.Helper()
+	for _, tbl := range tables {
+		if !tableExists(t, db, tbl) {
+			t.Errorf("expected table %q", tbl)
+			continue
+		}
+		if got, want := columnNames(t, db, tbl), csConnectorTables[tbl]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s columns mismatch\n got:  %v\n want: %v", tbl, got, want)
+		}
+	}
+	for typ, names := range map[string][]string{"index": indexes, "trigger": triggers} {
+		for _, name := range names {
+			var n int
+			if err := db.QueryRowContext(context.Background(),
+				`SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?`, typ, name,
+			).Scan(&n); err != nil {
+				t.Fatalf("sqlite_master lookup for %s %q: %v", typ, name, err)
+			}
+			if n != 1 {
+				t.Errorf("expected %s %q", typ, name)
+			}
+		}
+	}
+}
+
+// TestSchema007_FreshMigrate covers 007 on a fresh database: tables,
+// exact columns, indexes, triggers, the seeded sequence row and the
+// latest user_version.
+func TestSchema007_FreshMigrate(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	csAssertObjects(t, db,
+		[]string{"posters", "poster_names", "observation_sequence"},
+		[]string{"posters_by_instance", "poster_names_by_poster_seq", "poster_names_by_lookup_form"},
+		[]string{"posters_identity_immutable", "poster_names_append_only",
+			"observation_sequence_monotonic", "observation_sequence_no_delete"})
+
+	got := csDumpRows(t, db, `SELECT id, last_value FROM observation_sequence`)
+	if want := [][]any{{int64(1), int64(0)}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("observation_sequence seed: got %v want %v", got, want)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema008_FreshMigrate covers 008 on a fresh database: tables,
+// exact columns, the membership index and the latest user_version.
+func TestSchema008_FreshMigrate(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	csAssertObjects(t, db,
+		[]string{"conversations", "conversation_ingest_state", "connector_items",
+			"memberships", "membership_snapshots", "connector_health"},
+		[]string{"memberships_by_poster"}, nil)
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema008_ForwardMigrationFromVersion6 covers SR-2.1: a version-6
+// (237ea59) database with a row in every pre-existing table opens
+// through Open, reaches the latest version with every row, rowid,
+// AUTOINCREMENT counter and schema object intact (no table rebuilt),
+// and a reopen is a no-op.
+func TestSchema008_ForwardMigrationFromVersion6(t *testing.T) {
+	dir := t.TempDir()
+
+	pre := rawOpenMigratedTo(t, dir, 6)
+	if v := csUserVersion(t, pre); v != 6 {
+		t.Fatalf("precondition: user_version %d, want 6", v)
+	}
+	var v6Tables []string
+	for _, r := range csDumpRows(t, pre, `SELECT name FROM sqlite_master WHERE type = 'table'
+		AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'embeddings_%' AND name NOT LIKE 'search_fts_%' ORDER BY name`) {
+		v6Tables = append(v6Tables, r[0].(string))
+	}
+	if !reflect.DeepEqual(v6Tables, csPreexistingTables) {
+		t.Fatalf("precondition: version-6 tables %v, test seeds %v", v6Tables, csPreexistingTables)
+	}
+	for tbl := range csConnectorTables {
+		if tableExists(t, pre, tbl) {
+			t.Fatalf("precondition: %s must not exist at version 6", tbl)
+		}
+	}
+
+	csSeedVersion6(t, pre)
+	before := csTakeSnapshot(t, pre, csPreexistingTables)
+	for _, tbl := range csPreexistingTables {
+		if len(before.rows[tbl]) == 0 {
+			t.Fatalf("precondition: seeded no row in %s", tbl)
+		}
+	}
+	if err := pre.Close(); err != nil {
+		t.Fatalf("close version-6 db: %v", err)
+	}
+
+	s1 := openStoreBAt(t, dir)
+	if v, want := csUserVersion(t, s1.DB()), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after forward migration: got %d want %d", v, want)
+	}
+	for tbl := range csConnectorTables {
+		if !tableExists(t, s1.DB(), tbl) {
+			t.Errorf("expected table %q after forward migration", tbl)
+		}
+	}
+	allTables := append([]string(nil), csPreexistingTables...)
+	for tbl := range csConnectorTables {
+		allTables = append(allTables, tbl)
+	}
+	sort.Strings(allTables)
+	migrated := csTakeSnapshot(t, s1.DB(), allTables)
+	csAssertPreserved(t, before, migrated)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	reopened := csTakeSnapshot(t, s2.DB(), allTables)
+	if !reflect.DeepEqual(reopened, migrated) {
+		t.Errorf("reopen changed the database\n got:  %+v\n want: %+v", reopened, migrated)
+	}
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after reopen: got %d want %d", v, want)
+	}
+}
+
+// csSeedConnectorRows writes one row into every 007/008 table and
+// returns the connector item's items.id.
+func csSeedConnectorRows(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	csExec(t, db, `INSERT INTO posters (id, instance, native_id) VALUES (?, ?, ?)`, csPoster, csInstance, csPosterNative)
+	csExec(t, db, `INSERT INTO poster_names (poster_id, name, lookup_form, first_seen, last_seen, first_seen_seq, last_seen_seq)
+		VALUES (?, 'Alice', 'alice', 100, 200, 1, 2)`, csPoster)
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind, included) VALUES (?, ?, ?, 'public_channel', 1)`,
+		csConv, csInstance, csConvNative)
+	csExec(t, db, `INSERT INTO conversation_ingest_state (conversation_ref) VALUES (?)`, csConv)
+	res := csExec(t, db, `INSERT INTO items (source, external_id, scope, timestamp, author, text)
+		VALUES (?, 'C0SCHEMA01:1', ?, 1700000000, ?, 'connector text')`, csInstance, csConvNative, csPoster)
+	itemID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId: %v", err)
+	}
+	csExec(t, db, `INSERT INTO connector_items (item_id, raw_text_hash, author_name) VALUES (?, 'abc123', 'Alice')`, itemID)
+	csExec(t, db, `INSERT INTO memberships (instance, conversation_ref, poster_id, first_seen, last_seen, is_current)
+		VALUES (?, ?, ?, 100, 200, 1)`, csInstance, csConv, csPoster)
+	csExec(t, db, `INSERT INTO membership_snapshots (conversation_ref, last_successful_at, complete, last_attempt_at, last_attempt_ok)
+		VALUES (?, 100, 1, 100, 1)`, csConv)
+	csExec(t, db, `INSERT INTO connector_health (instance, state) VALUES (?, 'ok')`, csInstance)
+	return itemID
+}
+
+// csCase is one statement run against the seeded connector rows inside
+// a transaction that is always rolled back, so cases never interact.
+// An empty want means the statement must succeed; otherwise its error
+// must contain want.
+type csCase struct {
+	name string
+	stmt string
+	args []any
+	want string
+}
+
+func csRunCases(t *testing.T, db *sql.DB, cases []csCase) {
+	t.Helper()
+	ctx := context.Background()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, tc.stmt, tc.args...)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("expected success, got %v", err)
+			case tc.want != "" && err == nil:
+				t.Fatalf("expected an error containing %q, got success", tc.want)
+			case tc.want != "" && !strings.Contains(err.Error(), tc.want):
+				t.Fatalf("error %q does not contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// csSeededStore opens a fresh store with one row in every 007/008
+// table and returns its handle and the connector item's id.
+func csSeededStore(t *testing.T) (*sql.DB, int64) {
+	t.Helper()
+	s := openStoreB(t)
+	return s.DB(), csSeedConnectorRows(t, s.DB())
+}
+
+// TestSchema007_UniquenessConstraints covers the schema-enforced
+// uniqueness of poster IDs and of accrued names per (poster, name),
+// compared bytewise so case variants coexist.
+func TestSchema007_UniquenessConstraints(t *testing.T) {
+	db, _ := csSeededStore(t)
+	insertName := `INSERT INTO poster_names (poster_id, name, lookup_form, first_seen, last_seen, first_seen_seq, last_seen_seq)
+		VALUES (?, ?, 'alice', 300, 300, 5, 5)`
+	csRunCases(t, db, []csCase{
+		{"duplicate poster ID", `INSERT INTO posters (id, instance, native_id) VALUES (?, ?, ?)`,
+			[]any{csPoster, csInstance, csPosterNative}, "UNIQUE constraint failed: posters.id"},
+		{"same native ID in another instance coexists", `INSERT INTO posters (id, instance, native_id) VALUES (?, ?, ?)`,
+			[]any{csInstanceOther + ":" + csPosterNative, csInstanceOther, csPosterNative}, ""},
+		{"duplicate (poster, name)", insertName, []any{csPoster, "Alice"},
+			"UNIQUE constraint failed: poster_names.poster_id, poster_names.name"},
+		{"case variant of a name coexists", insertName, []any{csPoster, "alice"}, ""},
+		{"name with a combining accent coexists (no normalization in SQL)", insertName, []any{csPoster, "Alice\u0301"}, ""},
+	})
+}
+
+// TestSchema008_UniquenessConstraints covers one conversation per
+// (instance, native ID), one membership per (instance, conversation,
+// poster), and one ingest-state, snapshot, per-item and health row per
+// key.
+func TestSchema008_UniquenessConstraints(t *testing.T) {
+	db, itemID := csSeededStore(t)
+	csExec(t, db, `INSERT INTO posters (id, instance, native_id) VALUES (?, ?, 'U0SCHEMA02')`, csPoster2, csInstance)
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, 'C0SCHEMA02', 'dm')`, csConv2, csInstance)
+	insertMembership := `INSERT INTO memberships (instance, conversation_ref, poster_id, first_seen, last_seen, is_current)
+		VALUES (?, ?, ?, 300, 300, 0)`
+	csRunCases(t, db, []csCase{
+		{"duplicate conversation", `INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, ?, 'dm')`,
+			[]any{csConv, csInstance, csConvNative}, "UNIQUE constraint failed: conversations."},
+		{"same native conversation ID in another instance coexists",
+			`INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, ?, 'dm')`,
+			[]any{csInstanceOther + ":" + csConvNative, csInstanceOther, csConvNative}, ""},
+		{"duplicate membership", insertMembership, []any{csInstance, csConv, csPoster},
+			"UNIQUE constraint failed: memberships.conversation_ref, memberships.poster_id"},
+		{"same poster in another conversation coexists", insertMembership, []any{csInstance, csConv2, csPoster}, ""},
+		{"another poster in the same conversation coexists", insertMembership, []any{csInstance, csConv, csPoster2}, ""},
+		{"second ingest-state row for a conversation", `INSERT INTO conversation_ingest_state (conversation_ref) VALUES (?)`,
+			[]any{csConv}, "UNIQUE constraint failed: conversation_ingest_state.conversation_ref"},
+		{"second snapshot row for a conversation",
+			`INSERT INTO membership_snapshots (conversation_ref, last_attempt_at, last_attempt_ok) VALUES (?, 300, 1)`,
+			[]any{csConv}, "UNIQUE constraint failed: membership_snapshots.conversation_ref"},
+		{"second per-item row for an item", `INSERT INTO connector_items (item_id, raw_text_hash) VALUES (?, 'def456')`,
+			[]any{itemID}, "UNIQUE constraint failed: connector_items.item_id"},
+		{"second health row for an instance", `INSERT INTO connector_health (instance, state) VALUES (?, 'backfilling')`,
+			[]any{csInstance}, "UNIQUE constraint failed: connector_health.instance"},
+	})
+}
+
+// TestSchema007_ChecksAndTriggers covers every CHECK, NOT NULL, foreign
+// key and trigger 007's header lists as schema-enforced, each with the
+// accepted counterpart where one exists.
+func TestSchema007_ChecksAndTriggers(t *testing.T) {
+	db, _ := csSeededStore(t)
+	insertPoster := `INSERT INTO posters (id, instance, native_id, is_bot, gone, current_name) VALUES (?, ?, ?, ?, ?, ?)`
+	insertName := `INSERT INTO poster_names (poster_id, name, lookup_form, first_seen, last_seen, first_seen_seq, last_seen_seq)
+		VALUES (?, ?, ?, 300, 300, ?, ?)`
+	const immutable = "posters: id, instance and native_id are immutable"
+	const appendOnly = "poster_names: an entry only ever gets a later last-seen time and sequence number"
+	const monotonic = "observation_sequence: the value only ever increases"
+	csRunCases(t, db, []csCase{
+		// posters
+		{"poster with unknown flags and name", insertPoster, []any{csPoster2, csInstance, "U0SCHEMA02", nil, nil, nil}, ""},
+		{"poster with known flags and name", insertPoster, []any{csPoster2, csInstance, "U0SCHEMA02", 1, 0, "Bob"}, ""},
+		{"poster ID not instance:native", insertPoster, []any{csPoster2, csInstance, csPosterNative, nil, nil, nil}, "CHECK constraint failed"},
+		{"poster with empty instance", insertPoster, []any{":U0SCHEMA02", "", "U0SCHEMA02", nil, nil, nil}, "CHECK constraint failed"},
+		{"poster with empty native ID", insertPoster, []any{csInstance + ":", csInstance, "", nil, nil, nil}, "CHECK constraint failed"},
+		{"poster is_bot outside 0/1", insertPoster, []any{csPoster2, csInstance, "U0SCHEMA02", 2, nil, nil}, "CHECK constraint failed"},
+		{"poster gone outside 0/1", insertPoster, []any{csPoster2, csInstance, "U0SCHEMA02", nil, -1, nil}, "CHECK constraint failed"},
+		{"poster with empty current name", insertPoster, []any{csPoster2, csInstance, "U0SCHEMA02", nil, nil, ""}, "CHECK constraint failed"},
+		{"poster flags and current name update", `UPDATE posters SET is_bot = 0, gone = 1, current_name = 'Alice' WHERE id = ?`,
+			[]any{csPoster}, ""},
+		{"poster re-keyed consistently", `UPDATE posters SET id = ?, native_id = 'U0SCHEMA02' WHERE id = ?`,
+			[]any{csPoster2, csPoster}, immutable},
+		{"poster moved to another instance", `UPDATE posters SET id = ?, instance = ? WHERE id = ?`,
+			[]any{csInstanceOther + ":" + csPosterNative, csInstanceOther, csPoster}, immutable},
+		{"poster with names deleted", `DELETE FROM posters WHERE id = ?`, []any{csPoster}, "FOREIGN KEY constraint failed"},
+
+		// poster_names
+		{"name with empty lookup form", insertName, []any{csPoster, "@", "", 3, 3}, ""},
+		{"name for an unknown poster", insertName, []any{csPoster2, "Bob", "bob", 3, 3}, "FOREIGN KEY constraint failed"},
+		{"name without a lookup form", insertName, []any{csPoster, "Bob", nil, 3, 3}, "NOT NULL constraint failed: poster_names.lookup_form"},
+		{"empty name", insertName, []any{csPoster, "", "", 3, 3}, "CHECK constraint failed"},
+		{"last-seen sequence before first-seen", insertName, []any{csPoster, "Bob", "bob", 4, 3}, "CHECK constraint failed"},
+		{"name last-seen moves forward", `UPDATE poster_names SET last_seen = 400, last_seen_seq = 9, lookup_form = 'alice2' WHERE poster_id = ?`,
+			[]any{csPoster}, ""},
+		{"name last-seen sequence unchanged", `UPDATE poster_names SET last_seen = 400 WHERE poster_id = ?`, []any{csPoster}, ""},
+		{"name last-seen sequence moves backwards", `UPDATE poster_names SET last_seen_seq = 1 WHERE poster_id = ?`,
+			[]any{csPoster}, appendOnly},
+		{"name rewritten", `UPDATE poster_names SET name = 'Alicia' WHERE poster_id = ?`, []any{csPoster}, appendOnly},
+		{"name first-seen rewritten", `UPDATE poster_names SET first_seen = 50 WHERE poster_id = ?`, []any{csPoster}, appendOnly},
+		{"name first-seen sequence rewritten", `UPDATE poster_names SET first_seen_seq = 0 WHERE poster_id = ?`, []any{csPoster}, appendOnly},
+		{"name moved to another poster", `UPDATE poster_names SET poster_id = ? WHERE poster_id = ?`,
+			[]any{csInstanceOther + ":" + csPosterNative, csPoster}, appendOnly},
+
+		// observation_sequence
+		{"sequence advances", `UPDATE observation_sequence SET last_value = last_value + 1`, nil, ""},
+		{"sequence unchanged", `UPDATE observation_sequence SET last_value = last_value`, nil, monotonic},
+		{"sequence moves backwards", `UPDATE observation_sequence SET last_value = -1`, nil, monotonic},
+		{"sequence row re-keyed", `UPDATE observation_sequence SET id = 2, last_value = last_value + 1`, nil, monotonic},
+		{"second sequence row", `INSERT INTO observation_sequence (id, last_value) VALUES (2, 0)`, nil, "CHECK constraint failed"},
+		{"sequence row deleted", `DELETE FROM observation_sequence`, nil, "observation_sequence: the counter is never deleted"},
+	})
+}
+
+// TestSchema007_ObservationSequenceDurableAcrossReopen covers SR-7.2's
+// durable counter: an advanced value survives close and reopen, and the
+// migration does not re-seed it.
+func TestSchema007_ObservationSequenceDurableAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s1 := openStoreBAt(t, dir)
+	for i := 0; i < 3; i++ {
+		csExec(t, s1.DB(), `UPDATE observation_sequence SET last_value = last_value + 1`)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	got := csDumpRows(t, s2.DB(), `SELECT id, last_value FROM observation_sequence`)
+	if want := [][]any{{int64(1), int64(3)}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("observation_sequence after reopen: got %v want %v", got, want)
+	}
+}
+
+// TestSchema008_ChecksAndForeignKeys covers every CHECK, NOT NULL and
+// foreign key 008's header lists as schema-enforced, plus the kind and
+// error-class columns it deliberately leaves unchecked.
+func TestSchema008_ChecksAndForeignKeys(t *testing.T) {
+	db, _ := csSeededStore(t)
+	insertConv := `INSERT INTO conversations (ref, instance, native_id, current_name, kind, included) VALUES (?, ?, ?, ?, ?, ?)`
+	insertState := `INSERT INTO conversation_ingest_state (conversation_ref, backfill_complete, fetched_count) VALUES (?, ?, ?)`
+	insertItemData := `INSERT INTO connector_items (item_id, raw_text_hash, author_name) VALUES (?, ?, ?)`
+	insertMembership := `INSERT INTO memberships (instance, conversation_ref, poster_id, first_seen, last_seen, is_current)
+		VALUES (?, ?, ?, 300, 300, ?)`
+	insertSnapshot := `INSERT INTO membership_snapshots
+		(conversation_ref, last_successful_at, complete, last_attempt_at, last_attempt_ok, last_error_class)
+		VALUES (?, ?, ?, 300, ?, ?)`
+	insertHealth := `INSERT INTO connector_health (instance, state) VALUES (?, ?)`
+	// A fresh item with no connector_items row, for the per-item cases.
+	res := csExec(t, db, `INSERT INTO items (source, external_id, timestamp, text) VALUES (?, 'C0SCHEMA01:2', 1700000001, 'second')`, csInstance)
+	freeItem, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId: %v", err)
+	}
+	// A second conversation with no state, snapshot or membership rows.
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, 'C0SCHEMA02', 'dm')`, csConv2, csInstance)
+	otherConv := csInstanceOther + ":" + csConvNative
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, ?, 'dm')`, otherConv, csInstanceOther, csConvNative)
+	// A poster with a membership but no names, for the delete case.
+	const csPoster3 = csInstance + ":U0SCHEMA03"
+	csExec(t, db, `INSERT INTO posters (id, instance, native_id) VALUES (?, ?, 'U0SCHEMA03')`, csPoster3, csInstance)
+	csExec(t, db, `INSERT INTO memberships (instance, conversation_ref, poster_id, first_seen, last_seen, is_current)
+		VALUES (?, ?, ?, 100, 100, 1)`, csInstance, csConv, csPoster3)
+	csRunCases(t, db, []csCase{
+		// conversations
+		{"conversation kind is not enum-checked", insertConv, []any{"work:C0SCHEMA03", csInstance, "C0SCHEMA03", nil, "not-a-kind", 0}, ""},
+		{"conversation ref not instance:native", insertConv, []any{"work:C0SCHEMA03", csInstance, "C0SCHEMA04", nil, "dm", 0}, "CHECK constraint failed"},
+		{"conversation with empty instance", insertConv, []any{":C0SCHEMA03", "", "C0SCHEMA03", nil, "dm", 0}, "CHECK constraint failed"},
+		{"conversation with empty native ID", insertConv, []any{csInstance + ":", csInstance, "", nil, "dm", 0}, "CHECK constraint failed"},
+		{"conversation with empty current name", insertConv, []any{"work:C0SCHEMA03", csInstance, "C0SCHEMA03", "", "dm", 0}, "CHECK constraint failed"},
+		{"conversation without a kind", insertConv, []any{"work:C0SCHEMA03", csInstance, "C0SCHEMA03", nil, nil, 0}, "NOT NULL constraint failed: conversations.kind"},
+		{"conversation included outside 0/1", insertConv, []any{"work:C0SCHEMA03", csInstance, "C0SCHEMA03", nil, "dm", 2}, "CHECK constraint failed"},
+
+		// conversation_ingest_state
+		{"ingest state for an unknown conversation", insertState, []any{"work:C0SCHEMA09", 0, 0}, "FOREIGN KEY constraint failed"},
+		{"backfill flag outside 0/1", insertState, []any{csConv2, 2, 0}, "CHECK constraint failed"},
+		{"negative fetched count", insertState, []any{csConv2, 1, -1}, "CHECK constraint failed"},
+		{"error class is not enum-checked", `UPDATE conversation_ingest_state SET last_error_class = 'not-a-class' WHERE conversation_ref = ?`,
+			[]any{csConv}, ""},
+
+		// connector_items
+		{"per-item row for an unknown item", insertItemData, []any{freeItem + 1000, "abc", nil}, "FOREIGN KEY constraint failed"},
+		{"empty raw-text hash", insertItemData, []any{freeItem, "", nil}, "CHECK constraint failed"},
+		{"empty author name", insertItemData, []any{freeItem, "abc", ""}, "CHECK constraint failed"},
+		{"per-item row without author name", insertItemData, []any{freeItem, "abc", nil}, ""},
+
+		// memberships
+		{"membership in an unknown conversation", insertMembership, []any{csInstance, "work:C0SCHEMA09", csPoster, 1}, "FOREIGN KEY constraint failed"},
+		{"membership of an unknown poster", insertMembership, []any{csInstance, csConv2, csPoster2, 1}, "FOREIGN KEY constraint failed"},
+		{"membership conversation in another instance", insertMembership, []any{csInstance, otherConv, csPoster, 1}, "CHECK constraint failed"},
+		{"membership instance not the poster's", insertMembership, []any{csInstanceOther, otherConv, csPoster, 1}, "CHECK constraint failed"},
+		{"membership with empty instance", insertMembership, []any{"", csConv2, csPoster, 1}, "CHECK constraint failed"},
+		{"membership current flag outside 0/1", insertMembership, []any{csInstance, csConv2, csPoster, 2}, "CHECK constraint failed"},
+		{"member leaves", `UPDATE memberships SET is_current = 0, last_seen = 300 WHERE poster_id = ?`, []any{csPoster}, ""},
+		{"poster with memberships deleted", `DELETE FROM posters WHERE id = ?`, []any{csPoster3}, "FOREIGN KEY constraint failed"},
+		{"conversation with state deleted", `DELETE FROM conversations WHERE ref = ?`, []any{csConv}, "FOREIGN KEY constraint failed"},
+
+		// membership_snapshots
+		{"snapshot never succeeded, last attempt failed", insertSnapshot, []any{csConv2, nil, nil, 0, "auth"}, ""},
+		{"snapshot for an unknown conversation", insertSnapshot, []any{"work:C0SCHEMA09", nil, nil, 0, "auth"}, "FOREIGN KEY constraint failed"},
+		{"snapshot success time without completeness", insertSnapshot, []any{csConv2, 100, nil, 1, nil}, "CHECK constraint failed"},
+		{"snapshot completeness without success time", insertSnapshot, []any{csConv2, nil, 1, 1, nil}, "CHECK constraint failed"},
+		{"snapshot completeness outside 0/1", insertSnapshot, []any{csConv2, 100, 2, 1, nil}, "CHECK constraint failed"},
+		{"snapshot attempt flag outside 0/1", insertSnapshot, []any{csConv2, nil, nil, 2, "auth"}, "CHECK constraint failed"},
+		{"successful attempt with an error class", insertSnapshot, []any{csConv2, 100, 1, 1, "auth"}, "CHECK constraint failed"},
+		{"failed attempt without an error class", insertSnapshot, []any{csConv2, nil, nil, 0, nil}, "CHECK constraint failed"},
+
+		// connector_health
+		{"health state is not enum-checked", insertHealth, []any{csInstanceOther, "not-a-state"}, ""},
+		{"health with empty instance", insertHealth, []any{"", "ok"}, "CHECK constraint failed"},
+		{"health with empty state", insertHealth, []any{csInstanceOther, ""}, "CHECK constraint failed"},
+		{"health without a state", insertHealth, []any{csInstanceOther, nil}, "NOT NULL constraint failed: connector_health.state"},
+	})
+}
+
+// TestSchema008_DefaultsAndItemLifetime covers 008's column defaults
+// and SR-4.2's per-item lifetime: deleting an item removes its
+// connector_items row (no tombstone) and nothing else.
+func TestSchema008_DefaultsAndItemLifetime(t *testing.T) {
+	db, itemID := csSeededStore(t)
+
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind) VALUES (?, ?, 'C0SCHEMA02', 'dm')`, csConv2, csInstance)
+	csExec(t, db, `INSERT INTO conversation_ingest_state (conversation_ref) VALUES (?)`, csConv2)
+	var included, backfill, fetched int
+	var cursor sql.NullString
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT c.included, s.backfill_complete, s.fetched_count, s.cursor
+		 FROM conversations c JOIN conversation_ingest_state s ON s.conversation_ref = c.ref WHERE c.ref = ?`, csConv2,
+	).Scan(&included, &backfill, &fetched, &cursor); err != nil {
+		t.Fatalf("read defaults: %v", err)
+	}
+	if included != 0 || backfill != 0 || fetched != 0 || cursor.Valid {
+		t.Errorf("defaults: included=%d backfill_complete=%d fetched_count=%d cursor=%v; want 0, 0, 0, NULL",
+			included, backfill, fetched, cursor)
+	}
+
+	keep := []string{"posters", "poster_names", "conversations", "conversation_ingest_state",
+		"memberships", "membership_snapshots", "connector_health"}
+	before := csTakeSnapshot(t, db, keep)
+	csExec(t, db, `DELETE FROM items WHERE id = ?`, itemID)
+	var n int
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM connector_items WHERE item_id = ?`, itemID).Scan(&n); err != nil {
+		t.Fatalf("count connector_items: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("connector_items row survived its item's deletion (%d rows)", n)
+	}
+	after := csTakeSnapshot(t, db, keep)
+	for _, tbl := range keep {
+		if !reflect.DeepEqual(after.rows[tbl], before.rows[tbl]) {
+			t.Errorf("%s changed when an item was deleted\n got:  %v\n want: %v", tbl, after.rows[tbl], before.rows[tbl])
+		}
 	}
 }

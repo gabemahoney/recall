@@ -39,6 +39,21 @@ func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...Pen
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	it, err = s.insertItemTx(ctx, tx, it, pending...)
+	if err != nil {
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return coretype.Item{}, fmt.Errorf("store.InsertItem: commit: %w", err)
+	}
+	return it, nil
+}
+
+// insertItemTx is InsertItem's body inside a caller-owned transaction:
+// the items row, its FTS row and the pending rows. Shared with
+// InsertConnectorItem so both write an item identically.
+func (s *Store) insertItemTx(ctx context.Context, tx *sql.Tx, it coretype.Item, pending ...PendingWork) (coretype.Item, error) {
 	metadata := it.MetadataJSON
 	if metadata == "" {
 		metadata = "{}"
@@ -52,11 +67,11 @@ func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...Pen
 		it.Text, metadata,
 	)
 	if err != nil {
-		return coretype.Item{}, fmt.Errorf("store.InsertItem: insert item: %w", err)
+		return coretype.Item{}, fmt.Errorf("insert item: %w", err)
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return coretype.Item{}, fmt.Errorf("store.InsertItem: last insert id: %w", err)
+		return coretype.Item{}, fmt.Errorf("last insert id: %w", err)
 	}
 	it.ID = id
 
@@ -67,17 +82,13 @@ func (s *Store) InsertItem(ctx context.Context, it coretype.Item, pending ...Pen
 		VALUES (?, ?, ?, ?)`,
 		id, it.Text, searchKindItem, id,
 	); err != nil {
-		return coretype.Item{}, fmt.Errorf("store.InsertItem: insert FTS: %w", err)
+		return coretype.Item{}, fmt.Errorf("insert FTS: %w", err)
 	}
 
 	for _, p := range pending {
 		if err := s.enqueuePendingTx(ctx, tx, p); err != nil {
-			return coretype.Item{}, fmt.Errorf("store.InsertItem: enqueue pending: %w", err)
+			return coretype.Item{}, fmt.Errorf("enqueue pending: %w", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return coretype.Item{}, fmt.Errorf("store.InsertItem: commit: %w", err)
 	}
 	return it, nil
 }

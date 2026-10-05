@@ -31,6 +31,28 @@
 // Edits and deletes are enqueue-only in E1 by architectural decision:
 // the queue is the audit trail and E11 will consume it. This keeps E1
 // small and gives E11 a well-defined input contract.
+//
+// # Connectors (SR-4.1)
+//
+// A connector instance (an operator-named, configured source) plugs in
+// through the Connector interface in connector.go, which extends this
+// seam; there is no second ingest framework. The rule is: report the
+// present, recall keeps history. A connector reports what is true now
+// — messages (new, edited, deleted), poster reports, conversation
+// descriptors and membership reports — and recall records when it
+// observed each fact. No contract type has a field for name history,
+// membership history or change timestamps.
+//
+// A connector is pulled, not pushed: the core cycle runner
+// (internal/connector) asks it for conversations, membership, posters
+// and pages of messages, and core owns scheduling, backfill, cursors,
+// catch-up, idempotency, edit detection and health. Message emissions
+// reach the store only through core.IngestSink and its ingest gate.
+// Failures are reported in the closed ErrorClass set
+// (connector_errors.go).
+//
+// This package and every connector package import nothing from
+// internal/store.
 package ingest
 
 import (

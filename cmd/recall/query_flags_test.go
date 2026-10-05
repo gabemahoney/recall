@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -200,6 +201,24 @@ func TestParseFilterPairs_ThreeShapes_B(t *testing.T) {
 		if _, err := parseFilterPairs([]string{bad}); err == nil {
 			t.Errorf("parseFilterPairs(%q): want empty-key error, got nil", bad)
 		}
+	}
+}
+
+// TestParseFilterPairs_MentionsPosterIDKeepsColon_B pins that
+// `--filter mentions=<poster-id>` splits only at the first `=`: a
+// poster ID's `<instance>:<native>` colon must survive intact in the
+// value (placeholder poster from testkit, REQ-0).
+func TestParseFilterPairs_MentionsPosterIDKeepsColon_B(t *testing.T) {
+	got, err := parseFilterPairs([]string{coretype.MetaMentions + "=" + testkit.ContractPosterID})
+	if err != nil {
+		t.Fatalf("parseFilterPairs: %v", err)
+	}
+	want := core.KV{Key: coretype.MetaMentions, Value: testkit.ContractPosterID, ValueSet: true}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("parseFilterPairs = %+v, want [%+v]", got, want)
+	}
+	if !strings.Contains(got[0].Value, ":") {
+		t.Fatalf("value %q lost the poster-ID colon", got[0].Value)
 	}
 }
 

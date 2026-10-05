@@ -187,11 +187,13 @@ const (
 //     never fires this — same-author runs of length 1..3 followed
 //     by an author change are treated as normal dialogue.
 //
-//  3. Slack structural marker: if the two items disagree on their
-//     Slack thread grouping (metadata_json.thread_ts), one item
-//     belongs to a thread and the other doesn't (or the two
-//     threads differ). Thread walls are hard structural boundaries
-//     in Slack semantics — a threaded reply is a sub-conversation.
+//  3. Thread wall: if the two items disagree on their thread
+//     grouping, one item belongs to a thread and the other doesn't
+//     (or the two threads differ). Thread walls are hard structural
+//     boundaries — a threaded reply is a sub-conversation. The
+//     grouping is read by itemThreadSignal: a connector item's
+//     source-neutral thread key, a legacy item's Slack thread_ts
+//     (metadata_json.thread_ts), unchanged for legacy items.
 //
 // The borderline (Unresolved) rule:
 //
@@ -206,8 +208,8 @@ const (
 // finally chimed in" pattern the tier-1 signals cannot rule on —
 // signal 1 abstained because the pause did not cross the topic-shift
 // threshold, signal 2 abstained because the preceding stretch was
-// dialogue-shaped, signal 3 abstained because there is no Slack
-// marker. Tier-1 splits at an Unresolved boundary: the current span
+// dialogue-shaped, signal 3 abstained because there is no thread
+// wall. Tier-1 splits at an Unresolved boundary: the current span
 // closes and a new one opens at right, and each side still becomes
 // its own chunk when its span holds two or more items (only a
 // one-item side stays a singleton). The pair is then escalated to a
@@ -230,11 +232,10 @@ func decideBoundary(left, right coretype.Item, runLen int) BoundaryDecision {
 	if left.Author != right.Author && runLen >= ChunkAuthorMonologueRunLen {
 		return ConfidentBoundary
 	}
-	// Signal 3: Slack thread marker mismatch. Absent metadata is
-	// treated as "no thread"; a bare mismatch (either side has a
-	// thread_ts the other lacks, or the two thread_ts values differ)
-	// fires.
-	if slackThreadKey(left) != slackThreadKey(right) {
+	// Signal 3: thread wall. Absent metadata is treated as "no
+	// thread"; a bare mismatch (either side has a thread the other
+	// lacks, or the two threads differ) fires. See itemThreadSignal.
+	if itemThreadSignal(left) != itemThreadSignal(right) {
 		return ConfidentBoundary
 	}
 	// Borderline rule: sub-confident gap + author change + short
@@ -250,29 +251,64 @@ func decideBoundary(left, right coretype.Item, runLen int) BoundaryDecision {
 	return ConfidentContinuation
 }
 
-// slackThreadKey extracts the item's Slack thread grouping key from
-// its opaque MetadataJSON blob. Returns "" when the item has no
-// thread_ts (either not a Slack message, or a top-level channel
-// message). Malformed metadata is treated as "" — the chunker
-// doesn't want a JSON parse error to fail a chunk decision.
-func slackThreadKey(it coretype.Item) string {
+// legacyThreadKey is the Slack thread marker legacy items carry in
+// their metadata (SR-4.5, SR-17: legacy items keep it unchanged).
+const legacyThreadKey = "thread_ts"
+
+// threadSignal is one item's thread grouping for signal 3. Two items
+// are in the same thread grouping exactly when their signals are
+// equal.
+type threadSignal struct {
+	// connector marks a connector item: its metadata carries the
+	// source-neutral conversation-kind key (coretype.MetaConversationKind),
+	// which the connector message path writes on every connector item
+	// and legacy items never carry.
+	connector bool
+	// key is the thread grouping: a connector item's thread key
+	// (coretype.MetaThreadKey), or a legacy item's thread_ts. "" means
+	// "no thread".
+	key string
+}
+
+// itemThreadSignal reads the item's thread grouping from its opaque
+// MetadataJSON blob, parsing it once:
+//
+//   - a connector item (see threadSignal.connector) is grouped by its
+//     thread key alone; its thread_ts, if any, is ignored, and no
+//     thread key means "no thread";
+//   - any other (legacy) item is grouped by thread_ts exactly as
+//     before: "" when it has none (not a Slack message, or a
+//     top-level channel message) or when the value is not a string.
+//
+// Malformed or absent metadata is a legacy item with no thread — the
+// chunker doesn't want a JSON parse error to fail a chunk decision.
+//
+// Because the connector flag is part of the signal, a pair of one
+// connector item and one legacy item always differs and fires the
+// wall. Such a pair cannot occur within one (source, scope) — a
+// connector's source is its instance name, never the legacy source —
+// but the outcome is deterministic either way. Legacy pairs compare
+// exactly as before (both flags false).
+func itemThreadSignal(it coretype.Item) threadSignal {
 	if it.MetadataJSON == "" {
-		return ""
+		return threadSignal{}
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(it.MetadataJSON), &m); err != nil {
-		return ""
+		return threadSignal{}
 	}
-	v, ok := m["thread_ts"]
-	if !ok {
-		return ""
+	if _, ok := m[coretype.MetaConversationKind]; ok {
+		return threadSignal{connector: true, key: metaString(m, coretype.MetaThreadKey)}
 	}
-	switch s := v.(type) {
-	case string:
+	return threadSignal{key: metaString(m, legacyThreadKey)}
+}
+
+// metaString returns m[key] when it is a string, else "".
+func metaString(m map[string]any, key string) string {
+	if s, ok := m[key].(string); ok {
 		return s
-	default:
-		return ""
 	}
+	return ""
 }
 
 // span is an accumulator for a confident-continuation run of items

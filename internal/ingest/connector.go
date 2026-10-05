@@ -1,0 +1,335 @@
+package ingest
+
+// The source-agnostic connector contract (SR-4.1). See the package
+// comment's "Connectors" section for the rules every implementation
+// follows; this file holds the types and the interface.
+
+import (
+	"context"
+	"time"
+)
+
+// ConversationKind is one of the four conversation kinds (SR-2.2).
+type ConversationKind string
+
+const (
+	ConversationPublicChannel  ConversationKind = "public_channel"
+	ConversationPrivateChannel ConversationKind = "private_channel"
+	ConversationDM             ConversationKind = "dm"
+	ConversationGroupDM        ConversationKind = "group_dm"
+)
+
+// Valid reports whether k is one of the four kinds.
+func (k ConversationKind) Valid() bool {
+	switch k {
+	case ConversationPublicChannel, ConversationPrivateChannel, ConversationDM, ConversationGroupDM:
+		return true
+	}
+	return false
+}
+
+// Conversation describes one conversation the connector includes, as
+// it is now.
+type Conversation struct {
+	// ID is the native conversation ID. Required.
+	ID string
+	// Name is the conversation's current name. Optional: empty means
+	// unknown, and the last known name is kept.
+	Name string
+	// Kind is required and must be Valid.
+	Kind ConversationKind
+}
+
+// Flag is a tri-state poster flag. The zero value is FlagUnknown, so a
+// report that does not set a flag leaves it unknown ("absent").
+type Flag uint8
+
+const (
+	// FlagUnknown: the connector does not report this flag. The stored
+	// value is kept (unknown until something reports it).
+	FlagUnknown Flag = iota
+	// FlagFalse: the connector reports the flag as false.
+	FlagFalse
+	// FlagTrue: the connector reports the flag as true.
+	FlagTrue
+)
+
+// FlagOf converts a known boolean to a Flag.
+func FlagOf(v bool) Flag {
+	if v {
+		return FlagTrue
+	}
+	return FlagFalse
+}
+
+// Known reports whether the flag carries a value.
+func (f Flag) Known() bool { return f == FlagTrue || f == FlagFalse }
+
+// Value returns the flag's value and whether it is known. An unknown
+// flag returns (false, false).
+func (f Flag) Value() (value, known bool) {
+	return f == FlagTrue, f.Known()
+}
+
+// PosterReport is what a connector currently knows about one poster.
+// Poster reports are the only source of a poster's current name
+// (SR-7.2).
+type PosterReport struct {
+	// ID is the poster's native ID. Required.
+	ID string
+	// Name is the poster's current name. Optional: empty (or only
+	// whitespace) means unknown; it is never accrued and leaves the
+	// current name as it was.
+	Name string
+	// IsBot and Gone are tri-state; FlagUnknown keeps the stored value.
+	IsBot Flag
+	Gone  Flag
+}
+
+// PosterRequest selects the posters a Posters call reports.
+type PosterRequest struct {
+	// All asks for a full poster refresh: every poster the source can
+	// report. With All set, IDs lists every poster recall already
+	// knows for the instance (possibly none), so a connector that
+	// cannot or should not list its whole source may report just
+	// those; a connector that can list everything may ignore IDs. A
+	// poster the connector reports and IDs omits is new to recall and
+	// is created.
+	All bool
+	// IDs are the native IDs to report. When All is false they are
+	// exactly the posters wanted (the posters observed since the last
+	// refresh, together with any the connector reported changed through
+	// PosterChangeReporter), and the runner never sends an empty
+	// request.
+	IDs []string
+}
+
+// MembershipReport is one conversation's membership as it is now.
+type MembershipReport struct {
+	// Members are the native IDs of the current members.
+	Members []string
+	// Complete reports whether Members is the full current set. When
+	// true, anyone not listed is not a member.
+	Complete bool
+	// NonMembers are native IDs the connector confirms are not members.
+	// Meaningful only when Complete is false; when Complete is true
+	// everyone not listed is already a non-member.
+	NonMembers []string
+}
+
+// IsZero reports whether r is the zero report: no members, not
+// complete, no confirmed non-members. Returned with an error from
+// Connector.Membership it means "no report"; see Membership.
+func (r MembershipReport) IsZero() bool {
+	return len(r.Members) == 0 && !r.Complete && len(r.NonMembers) == 0
+}
+
+// MessageKind discriminates the three message shapes.
+type MessageKind string
+
+const (
+	// MessageNew is a message as it is now. Delivering one that recall
+	// already holds is a re-delivery: nothing happens unless its raw
+	// text changed, which recall treats as an edit.
+	MessageNew MessageKind = "new"
+	// MessageEdit carries a message's new raw text. Only
+	// ConversationID, ID and Text (plus optional SearchText and
+	// MentionIDs) are read. An edit of a message recall does not hold
+	// is ignored.
+	MessageEdit MessageKind = "edit"
+	// MessageDelete says the message is gone. Only ConversationID and
+	// ID are read.
+	MessageDelete MessageKind = "delete"
+)
+
+// Message is one message emission (SR-4.1). A MessageNew has exactly
+// one author, one conversation, a timestamp and raw source text.
+type Message struct {
+	Kind MessageKind
+	// ConversationID is the native ID of the conversation. Required.
+	ConversationID string
+	// ID is the stable native message ID; the connector's ExternalID
+	// composes the item's external ID from ConversationID and ID.
+	// Required.
+	ID string
+	// AuthorID is the author's native ID. Required for MessageNew.
+	AuthorID string
+	// Timestamp is when the message was posted. Required for
+	// MessageNew.
+	Timestamp time.Time
+	// Text is the raw source text. Edits are decided on its hash
+	// (SR-4.2). Required for MessageNew and MessageEdit (it may be
+	// empty only when the source text is empty).
+	Text string
+	// SearchText is the searchable text recall stores. Optional:
+	// empty means Text.
+	SearchText string
+	// SourceRef is an optional source reference (for example a link).
+	SourceRef string
+	// ThreadRootID is the native message ID of the thread root this
+	// message replies to. A value equal to the message's own ID marks
+	// the message as a thread root. Optional: empty means the message
+	// names no thread root.
+	ThreadRootID string
+	// MentionIDs are the native IDs of the posters the message
+	// mentions. Optional.
+	MentionIDs []string
+	// AuthorName is the author's current name as the connector knows
+	// it when it emits the message. Optional: empty means none.
+	AuthorName string
+}
+
+// FetchResult is one page of messages from Connector.Fetch.
+type FetchResult struct {
+	// Messages are in source order.
+	Messages []Message
+	// Cursor is the opaque position after Messages. The runner stores
+	// it durably and passes it to the next Fetch for the conversation
+	// once every message in the page is stored.
+	Cursor string
+	// CaughtUp reports that there is nothing more to fetch right now:
+	// a backfilling conversation has reached the present.
+	CaughtUp bool
+}
+
+// Connector is the source-agnostic connector contract (SR-4.1). The
+// core cycle runner (internal/connector) drives it; a connector never
+// sees the store, the sink or the clock, and keeps no history.
+//
+// Every error a method returns should be an *Error carrying one of the
+// closed classes; any other error counts as ClassInternal.
+//
+// The runner calls a connector from one goroutine at a time, in this
+// order each cycle: StartCycle, Conversations, Membership for each
+// included conversation, ChangedPosters (only for a connector that
+// implements PosterChangeReporter, and only when the cycle's poster
+// refresh is not a full one), Posters, Fetch (polling, then backfill),
+// and EndCycle.
+//
+// # A read that fails part-way
+//
+// A source can fail part-way through a read (for example a malformed
+// record in the middle of a file) yet still have records before the
+// failure that recall should keep. Such a connector does not fail
+// StartCycle, because a StartCycle failure applies nothing that cycle.
+// It serves the records before the failure and none at or after it:
+//
+//   - Conversations lists the conversations declared before the
+//     failure, with no error. A connector that re-read its source from
+//     the start, and whose failure came before a conversation it listed
+//     in the previous cycle, keeps listing that conversation too, so the
+//     failure does not stop it being included;
+//   - Membership returns, for every included conversation, the
+//     membership read before the failure (a non-zero MembershipReport)
+//     together with the failure's *Error. The runner applies the rows
+//     and records the conversation's snapshot attempt as failed with
+//     the error's class, so the last successful snapshot time and its
+//     completeness do not change. For a conversation kept listed though
+//     the read did not reach it, it returns the zero report with the
+//     error: the rows stay unchanged and the attempt is recorded as
+//     failed;
+//   - Posters reports the posters read before the failure, with no
+//     error;
+//   - Fetch returns the messages before the failure, with a cursor at
+//     the failure and no error (an error would discard the page), and
+//     reports CaughtUp once nothing before the failure is left. For a
+//     conversation kept listed though the read did not reach it, it
+//     returns the failure's *Error, so the cursor does not advance;
+//   - EndCycle returns the failure's *Error, with Line set where the
+//     source has lines. This is the error the runner records as the
+//     instance's health (class and HealthDetail, for example
+//     "malformed_source" and "line 12"); the Membership errors are
+//     recorded against the snapshots only.
+//
+// Once the source is fixed, the next cycle reads on from the stored
+// cursors and every method succeeds again.
+type Connector interface {
+	// StartCycle is called once at the top of every cycle. A non-nil
+	// error is an instance-wide failure: the runner records it as the
+	// instance's health, records a failed membership snapshot for
+	// every included conversation, leaves membership rows unchanged
+	// and skips the rest of the cycle, so nothing from the source is
+	// applied that cycle. A source that can still serve the records
+	// before a failure reports it as described in "A read that fails
+	// part-way" instead.
+	StartCycle(ctx context.Context) error
+
+	// Conversations lists the conversations the connector currently
+	// includes. A conversation it stops listing keeps its rows but is
+	// no longer included. An error is instance-wide, as for StartCycle.
+	Conversations(ctx context.Context) ([]Conversation, error)
+
+	// Membership reports one included conversation's current
+	// membership. An error is that conversation's alone:
+	//
+	//   - with the zero MembershipReport (IsZero), the read produced
+	//     nothing: the runner leaves the membership rows unchanged and
+	//     records a failed snapshot attempt with the error's class;
+	//   - with a non-zero report, the read failed part-way and the
+	//     report is what was read before the failure: the runner
+	//     applies its rows as for a successful report and records a
+	//     failed snapshot attempt with the error's class, keeping the
+	//     last successful snapshot time and completeness. A partial
+	//     view in which nobody is a member is reported as Complete with
+	//     no Members, since the zero report means "no report".
+	Membership(ctx context.Context, conversationID string) (MembershipReport, error)
+
+	// Posters reports the requested posters (see PosterRequest) as they
+	// are now, in the order the connector observed them. Posters the
+	// connector cannot report are omitted. A connector whose source
+	// recorded several successive states of one poster since it last
+	// reported that poster (for example a rename and a rename back,
+	// each restated in a file) may report the poster once per state,
+	// in the order the states were recorded: the runner applies the
+	// reports in order, so every name reported accrues and the last
+	// report is the current state. An error, like a failure
+	// listing the known posters for a full refresh, is instance-wide:
+	// the runner sets the instance's health to the error's class (the
+	// cycle's first instance-wide failure wins) and does not mark the
+	// cycle successful; the observed-poster set is kept for the next
+	// refresh, and the rest of the cycle still runs.
+	Posters(ctx context.Context, req PosterRequest) ([]PosterReport, error)
+
+	// Fetch returns the next page of messages for one included
+	// conversation, from the opaque cursor the previous page returned
+	// (empty: the start of the conversation's history). Backfill and
+	// polling share this one path and cursor. A page whose cursor
+	// equals the cursor passed in counts as no progress: the runner
+	// stores its messages but fetches that conversation no further
+	// this cycle. An error is that conversation's alone; the result is
+	// then ignored and the cursor does not advance.
+	Fetch(ctx context.Context, conversationID, cursor string) (FetchResult, error)
+
+	// EndCycle is called once after a cycle's work, in every cycle
+	// whose StartCycle succeeded. A non-nil error is an instance-wide
+	// failure found during the cycle that did not stop it (for example
+	// a malformed record after which nothing was served; see "A read
+	// that fails part-way"): the runner records it as the instance's
+	// health, with its HealthDetail (the line, where set), unless an
+	// earlier instance-wide failure in the same cycle was recorded
+	// instead; work already done stands.
+	EndCycle(ctx context.Context) error
+
+	// ExternalID composes the item external ID of a message
+	// (SR-1.3). It is stable and unique within the instance.
+	ExternalID(conversationID, messageID string) (string, error)
+}
+
+// PosterChangeReporter is an optional interface for a Connector whose
+// source says which posters changed between poster refreshes (for
+// example a file that restates a poster record, or a source that sends
+// profile-change events). Between full refreshes the runner asks
+// Posters only for the posters recall observed since the last refresh
+// (authors, mentions and members that became current), so without this
+// interface a changed poster recall has not otherwise observed is
+// refreshed only at the next full refresh.
+type PosterChangeReporter interface {
+	// ChangedPosters returns the native IDs of the posters whose state
+	// changed since the connector last reported them through Posters.
+	// The runner calls it once per cycle, after Membership, when that
+	// cycle's poster refresh is not a full one, and adds the IDs to the
+	// Posters request (PosterRequest.IDs). It reports what the
+	// connector already knows and does not fail; a connector forgets a
+	// change once Posters has reported it.
+	ChangedPosters(ctx context.Context) []string
+}

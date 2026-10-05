@@ -1,27 +1,46 @@
-// Package testkit is recall's canonical test scaffolding: it loads the
-// seed corpus at testkit/testdata/corpus/*.jsonl into a fresh state
-// directory and returns a handle whose named constants are the ONLY
-// way non-testkit test files may refer to corpus content.
+// Package testkit is recall's canonical test scaffolding. Load prepares
+// a fresh state directory from one of two fixture families and returns
+// a Handle whose named constants are the ONLY way non-testkit test
+// files may refer to fixture content:
+//
+//   - the seed corpus at testkit/testdata/corpus/*.jsonl, in the
+//     testingester event format, ingested through the testingester
+//     (the default);
+//   - the JSONL connector fixtures at testkit/testdata/jsonl/*.jsonl,
+//     in JSONL connector format v1, ingested by running JSONL connector
+//     cycles in-process (Options.JSONL).
+//
+// The two formats differ; the README in each testdata directory says
+// which is which.
 //
 // # No-literals-outside-testkit contract (SR-10.1)
 //
 // No test file outside this package may embed a corpus channel name,
-// author, external ID, timestamp, or distinctive text fragment as a
-// literal. Every such reference goes through a named constant exported
-// here (or a field on the Handle). A meta-test enforces this by
-// deriving a deny-set from the corpus and failing any non-testkit test
-// file that contains those literals — so if you find yourself typing
-// "corp-..." in a test, add or use a constant instead.
+// author, external ID, timestamp, or distinctive text fragment, or a
+// JSONL fixture ID, name or conversation token, as a literal. Every
+// such reference goes through a named constant exported here (or a
+// field on the Handle). A meta-test enforces this by building a
+// deny-set from the corpus and from the registered literal slices
+// (AllJSONLIDLiterals and AllJSONLTextLiterals among them) and failing
+// any non-testkit test file that contains one, so if you find yourself
+// typing a fixture value in a test, add or use a constant instead.
 //
-// # Corpus location
+// Test files also contain no inline JSONL. JSONL records are built as
+// JSONLRecord values from constants and rendered by RenderJSONLRecords
+// or RenderJSONLFile (jsonl_records.go); malformed variants come from
+// JSONLMalformedCases or a JSONLRecord's Omit and Extra fields.
 //
-// The corpus lives at testkit/testdata/corpus/<channel>.jsonl and is
-// embedded into the package binary via //go:embed. This choice (over
-// runtime.Caller path resolution) makes Load work identically from any
-// test in the module, from any working directory, and requires no
-// absolute paths. The trade-off is that a corpus edit requires a
-// package rebuild — acceptable, because corpus edits are rare and every
-// test against them should be re-run anyway.
+// # Fixture location
+//
+// Both families are embedded into the package binary via //go:embed:
+// the corpus as testdata/corpus/*.jsonl and the JSONL fixtures as
+// testdata/jsonl/*.jsonl, so a README beside the fixtures is neither
+// embedded nor checked. This choice (over runtime.Caller path
+// resolution) makes Load work identically from any test in the
+// module, from any working directory, and requires no absolute paths.
+// The trade-off is that a fixture edit requires a package rebuild,
+// which is acceptable because fixture edits are rare and every test
+// against them should be re-run anyway.
 //
 // # Drift enforcement
 //
@@ -32,19 +51,81 @@
 //   - an Item* constant not present in the corpus
 //   - a corpus row whose external ID has no Item* constant
 //
-// This tightens SR-10.1 into a runtime invariant: the corpus and the
-// exported constant surface are always synchronized.
+// The JSONL fixtures have the same two-way check, run every time one
+// is loaded (Load with Options.JSONL, or JSONLFixtureBytes). Each
+// fixture file has a JSONLFixtureSpec in JSONLFixtureSpecs
+// (jsonl_fixtures.go), and the check fails when the file set differs
+// from the spec set, when a file line differs from its spec's rendered
+// record (compared as JSON values), or when the parser does not report
+// exactly a failure fixture's declared line and reason.
+//
+// This tightens SR-10.1 into a runtime invariant: each fixture family
+// and its exported constant surface are always synchronized.
+//
+// # The JSONL fixture family
+//
+// jsonl_fixtures.go holds every constant of the family: poster,
+// conversation and message IDs, names, one distinctive token per
+// conversation, the expected posters, conversations and items after a
+// load (JSONLExpectedPosters, JSONLExpectedConversations,
+// JSONLExpectedItems), the failure fixtures and their line numbers,
+// and the append scripts (JSONLScript* values, listed in
+// AllJSONLScripts): a rename A->B->A, as two appends or one, a join, a
+// leave, a poster going gone, and the late-root thread's first reply.
+// JSONLFixture* constants name the fixtures, including
+// JSONLFixtureTestingesterCorpus, which is not a file of the family but
+// the first seed-corpus file, for the refusal tests.
+// JSONLFixtureBytes returns a fixture's bytes and WriteJSONLSource
+// writes bytes to a test-owned source file, for a test that builds its
+// own connector.
+//
+// # The JSONL harness
+//
+// Load with Options.JSONL (a JSONLOptions) loads no corpus. It copies
+// a fixture into a test-owned temp directory and runs connector cycles
+// through the cycle runner and the real core sink, with no serve
+// process and no wall clock, and sets Handle.JSONL to the
+// JSONLHarness that drives the rest of the test:
+//
+//   - Cycle and Cycles run further cycles; Reports keeps every cycle's
+//     report.
+//   - Append and AppendScript append records between cycles, the way a
+//     source grows while time passes.
+//   - RewriteSource and RewriteFixture rewrite the file in place,
+//     ReplaceSource and ReplaceFixture rename a new file over it, and
+//     RemoveSource deletes it (JSONLOptions.NoFile starts without one).
+//   - Restart models a process restart: it reopens the store and
+//     rebuilds the connector core, connector and runner. Use it, not
+//     the bare Restart, on a JSONL Handle, so the connector's in-memory
+//     view is lost too.
+//   - Clock is a TestClock (JSONLOptions.Clock, or a new one): time
+//     moves only when the test advances it, so several cycles can
+//     observe within one second.
+//   - DrainQueues drains propagation, embedding and chunking with the
+//     existing in-process workers and fakes, so the prepared state
+//     directory can then be served with StartServe.
+//   - Gate closes and opens the ingest gate; Item and Items read the
+//     stored items.
+//
+// For contract and runner tests that need a scripted source rather
+// than a file, FakeConnector (connector_fake.go) implements the
+// connector contract over Go values, and ConnectorRig wires the
+// connector core over an empty store with a TestClock and a switchable
+// ingest gate.
 //
 // # Parallel isolation
 //
-// Load calls testing.TB.TempDir() for the SQLite state directory and
-// registers testing.TB.Cleanup for the store handle, so parallel
-// subtests each get an isolated database automatically.
+// Load calls testing.TB.TempDir() for the SQLite state directory (and,
+// on the JSONL path, for the source file) and registers
+// testing.TB.Cleanup for the store handle, so parallel subtests each
+// get an isolated database automatically.
 //
-// # Options and forward-compat
+// # Options
 //
-// The Options struct is intentionally small in E1 (StateDir override,
-// Channels filter) but is the anchor point for the SR-10.2 harness
-// factory (fake embedder / fake chunker / cross-surface handle) that
-// later Epics will grow around Load.
+// Options selects the fixture family (JSONL), overrides the state
+// directory (StateDir), filters or extends the corpus channels
+// (Channels, IncludeOptionalChannels; corpus path only), and builds the
+// fake embedder, drain and chunker seams (Embedder, Drain, Chunker) on
+// either path. The JSONL path always has an embedder: the deterministic
+// fake unless Embedder is set.
 package testkit
