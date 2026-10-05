@@ -60,16 +60,23 @@ llama-server sidecars carry the `release` build tag and run only through
   `JSONLScript*` append scripts and `testkit.JSONLMalformedCases` for
   the scripted and malformed cases. A JSONL fixture file changes
   together with its spec in `testkit/jsonl_fixtures.go`, or the
-  two-way drift check fails. Review enforces this rule; no lint does.
-- **Connector tests run in-process on the test clock.** A test that
-  needs connector state loads it with `testkit.Load` and
+  two-way drift check fails. Build `connectors.yaml` with the
+  `testkit.Connectors*` builders and pass it to serve through
+  `ServeOptions.Connectors` (the family is described in the `testkit`
+  package comment). Review enforces this rule; no lint does.
+- **Connector logic is tested in-process on the test clock.** A test
+  of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,
   rewrites, `Restart`, `DrainQueues`), never a `recall serve` process
   or the wall clock. Time moves only through the harness's
   `testkit.TestClock`. Contract and runner tests that need a scripted
   source use `testkit.FakeConnector` and `testkit.ConnectorRig`. The
   harness and its abilities are described in the `testkit` package
-  comment (`testkit/doc.go`).
+  comment (`testkit/doc.go`). The one exception is an acceptance test
+  of serve's connector wiring (the scheduler, config refusals,
+  status): it runs real serve through `testkit.StartServe` with a short
+  `cycle_interval`, and waits by bounded polling on observable state
+  only, never by sleeping a fixed time.
 - **Derive expected corpus IDs from the loaded fixture, never pin them
   (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
   loaded manifest — the named-constant rule of SR-10.1 does not apply here,

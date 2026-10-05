@@ -10,7 +10,8 @@ exist:
   every connector the same way (§1d), how posters, names and
   memberships are recorded (§1e), the JSONL connector's format mapping
   and its reading and error semantics (§1f), connector item metadata
-  and thread keys (§1g), and connector ingest during an upgrade window
+  and thread keys (§1g), how instances and their cycle settings are
+  configured (§1h), and connector ingest during an upgrade window
   (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
@@ -29,7 +30,9 @@ loud:
   harmless; how a connector edit is detected; what each error class
   means and how far a failure reaches; what thread key a message gets
   and why a root stored before its replies is re-keyed without being
-  edited; what connector ingest does during an upgrade window; and,
+  edited; where `connectors.yaml` lives and when it is read, how its
+  cycle settings constrain each other and why instance names are
+  permanent; what connector ingest does during an upgrade window; and,
   for the JSONL connector, where a
   cycle resumes reading, why a restart or a rewritten file never
   duplicates an item, and what a malformed line stops;
@@ -1221,6 +1224,109 @@ size.
 
 ---
 
+## 1h. Connector configuration
+
+Connector instances and the settings of their cycle are configured in
+`connectors.yaml`. Its field-by-field schema is written for operators
+and is not repeated here. This section covers the invariants the
+loader in [`internal/config`](../../internal/config/connectors.go)
+enforces, and why.
+
+### Where it lives and when it is read
+
+- **One file, one path helper.** The file sits at the state-directory
+  root, beside `model_config.yaml`. `config.ConnectorsConfigPath`
+  is the only place its path is spelled, next to
+  `config.ModelConfigPath`. The loader, error text and testkit all
+  resolve it through that helper.
+- **One loader.** `config.LoadConnectorsConfig` reads and validates
+  the file and applies the name-permanence check below. Every caller
+  uses it, so serve and the CLI cannot disagree about what is valid.
+- **Read at start, not watched.** The loader serves a read-once
+  design: serve reads the file when it starts, and a one-shot CLI
+  command reads it on each invocation. Nothing watches it, so an edit
+  reaches serve only after a restart.
+- **An absent file is not an empty one.** No file means no instances
+  and every default, unless the database already holds instance data.
+  `ConnectorsConfig.Present` tells the two apart.
+
+### The cycle settings
+
+The three global settings map onto the core cycle (§1d):
+`cycle_interval` is the runner's interval, measured start to start,
+and `backfill_budget` and `poster_refresh_period` become the runner's
+`connector.Settings`. The runner itself reads no configuration (§1.6).
+
+They constrain each other:
+
+- **The budget is positive and below the cycle.** A budget at or above
+  the interval would let backfill fill every cycle. When the budget is
+  not set it defaults to half of the effective interval, so changing
+  only the interval keeps the budget valid.
+- **The cycle is at least 1s.** The floor keeps a mistyped interval
+  from re-reading every source continuously.
+- **The cycle is below the default 15-minute membership max age.**
+  Membership is refreshed once per cycle (§1d). An interval at or
+  above the max age would let a healthy instance's membership go
+  stale between two refreshes.
+
+The cross-value checks run only when every value is otherwise valid,
+so they never judge a value that was itself rejected.
+
+### Instance names are permanent
+
+An instance's name is stored as the `source` of every item it ingests
+and is the prefix of every poster ID and conversation reference it
+creates (§1b). Renaming an instance would leave all of that data under
+a name no configured instance owns. So once the database holds
+instance data for a name, the file must keep an entry for it:
+
+- a missing file while the database holds instance data is invalid;
+- a file with no entry for an instance that holds instance data is
+  invalid.
+
+Retiring an instance means setting `enabled: false`, never removing or
+renaming its entry, and the error says so.
+
+**Instance data** is any connector item (found through
+`connector_items` to the item's `source`), poster, or membership of
+that instance. Only these connector-owned tables count, so legacy Slack
+items never make a name permanent. The probe,
+`core.InstanceDataStateDir` over `store.InstanceDataNames`, opens the
+existing database read-only, never migrates it and never creates it.
+Like any SQLite reader, a read-only open can leave empty `-wal`/`-shm`
+companion files beside an existing database, so "nothing written"
+means the database file's bytes and `user_version` are unchanged, not
+the directory listing; no database is created where none existed.
+A caller can therefore decide before anything is written. A missing
+database, or one older than the connector tables, holds no instance
+data.
+
+**`slack` is reserved.** It is the `source` of legacy Slack items
+(§2 onward). An instance named `slack` would share that source with
+the legacy tail. The reserved-name rule is in `internal/ident` (§1b),
+and `slack` is also not a valid `kind`.
+
+### Config errors never echo a value
+
+A config error names the file, the kind of problem, and, where one
+applies, the schema key (such as `instances[1].name`) and the 1-based
+line. It never carries a value from the file: no configured value, no
+key the operator typed, no YAML fragment and no parser message. The
+only name it may carry is the instance named by a name-permanence
+error, because that name comes from the database, not the file.
+
+- **One problem per file.** A file with several problems reports one,
+  chosen by the highest-precedence problem kind first, then the
+  earliest position in the file (line, then column; a problem with no
+  line sorts last). The name-permanence check runs last, on an
+  otherwise valid file.
+- **One formatter.** `config.FormatConnectorsConfigError` builds the
+  text, so every surface that shows a config error shows the same
+  words.
+
+---
+
 ## 2. Why Socket Mode (legacy Slack tail)
 
 Slack offers two ways to receive events: an HTTP webhook the app
@@ -1736,3 +1842,6 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction; a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing. |
 | D25  | A chunk already written is never reopened by a later reply (§1a, §1g). | Same covered-items rule as every chunk; a thread's late replies chunk after it rather than rewriting settled chunks. |
 | D26  | The chunker's thread wall compares thread keys for connector items (marked by `conversation_kind`) and `thread_ts` for legacy items; a mixed pair always walls (§1a). | Connector threads chunk the way Slack threads do; legacy items keep their `thread_ts` grouping. |
+| D27  | `connectors.yaml` is read at start by serve and on each invocation by a one-shot CLI command, through one loader and one path helper in `internal/config`; nothing watches it (§1h). | Serve and the CLI apply the same rules; a running serve never changes its instances under itself. |
+| D28  | Once the database holds instance data (connector items, posters or memberships) for a name, the file must keep an entry for it; retiring means `enabled: false`; the probe is read-only, no-migrate, no-create (§1h). | The name is the stored `source` and the prefix of every poster ID and conversation reference; the check runs before anything is written. |
+| D29  | Config errors report one problem by fixed precedence and name the file, problem kind, schema key and line, never a value from the file (§1h). | Errors are safe to show on every surface; the same file always gives the same error. |

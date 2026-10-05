@@ -113,6 +113,31 @@
 // connector core over an empty store with a TestClock and a switchable
 // ingest gate.
 //
+// # The connectors.yaml fixture family
+//
+// connectors_fixture.go builds every connectors.yaml state a test
+// needs as a ConnectorsFixture, rendered from the constants in
+// connectors_constants.go (or from a ConnectorsSpec), so test files
+// hold no inline YAML. The valid variants are ConnectorsAbsent,
+// ConnectorsEmpty, ConnectorsSingle, ConnectorsSingleDisabled,
+// ConnectorsMulti (two enabled instances and one disabled),
+// ConnectorsWithSettings, ConnectorsWithCycleOnly and ConnectorsRenamed.
+// Every invalid variant is available by name as a ConnectorsInvalid*
+// builder, one per file-level config.ConnectorsConfigProblem kind plus
+// an unknown key inside an entry and a slack-kind entry, and all of
+// them are listed by AllConnectorsInvalidFixtures. Each records the
+// Problem and schema Key config reports for it and the Planted values
+// no error or status text may contain (registered in the SR-10.1
+// deny-set as AllConnectorsFixtureLiterals). The missing-file-over-
+// instance-data state is PrepareConnectorInstanceData: a state
+// directory whose database holds instance data for
+// ConnectorsInstanceWork and which has no connectors.yaml.
+//
+// A fixture is written into a state directory with Write or WriteTo,
+// or handed to StartServe as ServeOptions.Connectors, which writes it
+// before serve launches. Use these builders rather than writing
+// connectors.yaml in a test; add a variant here when one is missing.
+//
 // # Parallel isolation
 //
 // Load calls testing.TB.TempDir() for the SQLite state directory (and,
