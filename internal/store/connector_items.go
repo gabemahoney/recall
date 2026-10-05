@@ -57,6 +57,21 @@ type ConnectorItemInsert struct {
 	ObservedAt time.Time
 	// Pending rows are enqueued in the same transaction.
 	Pending []PendingWork
+	// ThreadRoot, when set, names the thread root the new item replies
+	// to. After the insert, in the same transaction, the root is
+	// re-keyed when it is a stored connector item (its metadata is a
+	// JSON object with the conversation-kind key) with no thread key
+	// yet (see thread_keys.go). A root that is not stored, whose
+	// metadata is not a JSON object, that is not a connector item, or
+	// that is already keyed is left alone.
+	ThreadRoot *ThreadRootRekey
+	// RegroupThreadKey, when non-empty, is the new item's own thread
+	// key as the root of replies already stored. After the insert, in
+	// the same transaction, every chunk containing another item of the
+	// new item's (source, scope) whose thread key is RegroupThreadKey
+	// is dissolved (see thread_keys.go); the replies themselves are not
+	// touched. The new item's PendingChunk in Pending regroups them.
+	RegroupThreadKey string
 }
 
 // ConnectorEdit is one raw-text change of a stored connector item.
@@ -98,7 +113,10 @@ func (s *Store) LookupConnectorItem(ctx context.Context, source, externalID stri
 // InsertConnectorItem inserts a new connector item in one transaction:
 // the posters (author and mentions) if absent, the items row, its FTS
 // row and pending rows (as InsertItem), its connector data, the
-// author-name accrual, and the conversation's fetched count + 1.
+// author-name accrual, the conversation's fetched count + 1, the
+// late-root re-key of the root it replies to when in.ThreadRoot is set,
+// and the dissolve of its stored replies' chunks when
+// in.RegroupThreadKey is set.
 func (s *Store) InsertConnectorItem(ctx context.Context, in ConnectorItemInsert) (coretype.Item, error) {
 	if in.RawTextHash == "" {
 		return coretype.Item{}, fmt.Errorf("store.InsertConnectorItem: raw text hash is required")
@@ -138,6 +156,16 @@ func (s *Store) InsertConnectorItem(ctx context.Context, in ConnectorItemInsert)
 	}
 	if err := adjustFetchedCountTx(ctx, tx, in.ConversationRef, 1); err != nil {
 		return coretype.Item{}, fmt.Errorf("store.InsertConnectorItem: %w", err)
+	}
+	if in.ThreadRoot != nil {
+		if _, err := s.rekeyThreadRootTx(ctx, tx, it.Source, *in.ThreadRoot); err != nil {
+			return coretype.Item{}, fmt.Errorf("store.InsertConnectorItem: %w", err)
+		}
+	}
+	if in.RegroupThreadKey != "" {
+		if _, err := regroupThreadTx(ctx, tx, it.Source, it.Scope, in.RegroupThreadKey, it.ID); err != nil {
+			return coretype.Item{}, fmt.Errorf("store.InsertConnectorItem: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return coretype.Item{}, fmt.Errorf("store.InsertConnectorItem: commit: %w", err)

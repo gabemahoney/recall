@@ -132,7 +132,9 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 {
 		return nil, errors.New("connector.NewRunner: backfill budget and poster refresh period must not be negative")
 	}
-	ci, err := cc.Instance(instance)
+	// The instance composes external IDs as the connector does, so the
+	// message path finds a reply's stored thread root (SR-4.5).
+	ci, err := cc.Instance(instance, core.WithExternalIDs(conn.ExternalID))
 	if err != nil {
 		return nil, fmt.Errorf("connector.NewRunner: %w", err)
 	}

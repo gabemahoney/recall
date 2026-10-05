@@ -25,6 +25,8 @@ package testkit
 //     asserts the cycle order from the calls, not from timing.
 //   - WithFakeFetchClock advances a TestClock on every Fetch, so a
 //     budget test gets exactly one page per step of budget.
+//   - WithFakeExternalIDs swaps the external-ID composition, so a test
+//     can tell the connector's composition from the core's default.
 //
 // ConnectorRig bundles the store, the test clock, a switchable ingest
 // gate and the connector core over them, so tests share one setup.
@@ -79,8 +81,9 @@ const FakePageSize = 2
 type FakeConnector struct {
 	mu sync.Mutex
 
-	clock     *TestClock
-	fetchStep time.Duration
+	clock      *TestClock
+	fetchStep  time.Duration
+	externalID func(conversationID, messageID string) (string, error)
 
 	conversations []ingest.Conversation
 	membership    map[string]ingest.MembershipReport
@@ -110,6 +113,18 @@ func WithFakeFetchClock(clock *TestClock, step time.Duration) FakeConnectorOptio
 		f.clock = clock
 		f.fetchStep = step
 	}
+}
+
+// WithFakeExternalIDs makes ExternalID compose with f instead of
+// FakeExternalID.
+func WithFakeExternalIDs(f func(conversationID, messageID string) (string, error)) FakeConnectorOption {
+	return func(c *FakeConnector) { c.externalID = f }
+}
+
+// FakeExternalIDReversed is a composition other than the core's
+// default (`<message-id>@<conversation-id>`), for WithFakeExternalIDs.
+func FakeExternalIDReversed(conversationID, messageID string) (string, error) {
+	return messageID + "@" + conversationID, nil
 }
 
 // NewFakeConnector returns a fake that includes no conversation, knows
@@ -317,8 +332,11 @@ func (f *FakeConnector) EndCycle(context.Context) error {
 }
 
 // ExternalID composes `<conversation-id>:<message-id>`, the JSONL
-// composition (SR-1.3).
+// composition (SR-1.3), or with the WithFakeExternalIDs function.
 func (f *FakeConnector) ExternalID(conversationID, messageID string) (string, error) {
+	if f.externalID != nil {
+		return f.externalID(conversationID, messageID)
+	}
 	return FakeExternalID(conversationID, messageID), nil
 }
 

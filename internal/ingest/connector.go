@@ -167,7 +167,9 @@ type Message struct {
 	// SourceRef is an optional source reference (for example a link).
 	SourceRef string
 	// ThreadRootID is the native message ID of the thread root this
-	// message replies to. Optional.
+	// message replies to. A value equal to the message's own ID marks
+	// the message as a thread root. Optional: empty means the message
+	// names no thread root.
 	ThreadRootID string
 	// MentionIDs are the native IDs of the posters the message
 	// mentions. Optional.

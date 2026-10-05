@@ -21,6 +21,11 @@ package core
 //     shared function (matchesPair); SR-1.6's "by construction" is
 //     satisfied because there is exactly one code path, evaluated in
 //     Go over the store's ListItems(WithAnnotations:true) result.
+//   - Metadata values are compared by their textual form; a JSON list
+//     is compared as one formatted value, except under the
+//     mentioned-poster-IDs key (coretype.MetaMentions), where an
+//     equality pair matches when any element equals the value
+//     (SR-4.5). Annotation values are always compared exactly.
 //   - AND-composition across all dimensions.
 //   - An unknown key (or a key/value pair no item carries) yields an
 //     empty result, never an error.
@@ -209,11 +214,12 @@ func (f Filter) admitsItem(it coretype.Item) bool {
 // Two shapes (C1): ValueSet=false is any-value key-exists — key
 // present in metadata (any value) or on any annotation row (any kind,
 // any value, so a tag's empty value and a --set k=v row both match).
-// ValueSet=true is strict equality as before.
+// ValueSet=true is strict equality as before, except that a metadata
+// list under the mentions key matches element-wise (metaValueMatches).
 func matchesPair(meta map[string]any, anns []coretype.Annotation, p KV) bool {
 	if meta != nil {
 		if raw, ok := meta[p.Key]; ok {
-			if !p.ValueSet || metaValueEquals(raw, p.Value) {
+			if !p.ValueSet || metaValueMatches(p.Key, raw, p.Value) {
 				return true
 			}
 		}
@@ -227,6 +233,28 @@ func matchesPair(meta map[string]any, anns []coretype.Annotation, p KV) bool {
 		}
 	}
 	return false
+}
+
+// metaValueMatches is the equality-pair test of one metadata value.
+// Under the mentioned-poster-IDs key (coretype.MetaMentions, SR-4.5) a
+// JSON list matches when ANY element equals want (each element through
+// metaValueEquals), so `--filter mentions=work:U0EXAMPLE01` selects the
+// items mentioning that poster. That is the only key with element
+// matching: every other key, and a non-list value under the mentions
+// key, goes through metaValueEquals exactly as before, so a list under
+// any other key still matches only its formatted form (SR-17).
+func metaValueMatches(key string, raw any, want string) bool {
+	if key == coretype.MetaMentions {
+		if list, ok := raw.([]any); ok {
+			for _, el := range list {
+				if metaValueEquals(el, want) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return metaValueEquals(raw, want)
 }
 
 // metaValueEquals coerces JSON scalar values to the string form the

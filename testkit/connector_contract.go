@@ -128,6 +128,9 @@ const (
 	// ContractNameBlank is a whitespace-only name: unknown, never
 	// accrued.
 	ContractNameBlank = " \t "
+	// ContractConversationName is a conversation's name (SR-4.5
+	// metadata cases).
+	ContractConversationName = "quillon-commons"
 )
 
 // SR-8.6 lookup-form cases: each input exercises one transformation of
@@ -212,6 +215,9 @@ var AllContractIDLiterals = []string{
 // deliberately not listed.
 var AllContractTextLiterals = []string{
 	"Quillon",
+	// The lower-case stem covers the text tokens, ContractNameACaseVariant
+	// and ContractConversationName (the lint matches case-sensitively).
+	"quillon",
 	ContractLookupPlain,
 	ContractLookupInUpper,
 	ContractLookupInFullwidth,

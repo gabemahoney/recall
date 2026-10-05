@@ -8,8 +8,9 @@ package connector_test
 // cursors and catch-up across a restart, a page that leaves the
 // cursor unchanged, per-conversation and per-instance error isolation
 // over every error class, failed and partial membership reads, a read
-// that fails part-way, the ingest gate, ingest with no sidecar, and the
-// loop entry points.
+// that fails part-way, the ingest gate, ingest with no sidecar, the
+// connector's own external-ID composition reaching the late-root re-key,
+// and the loop entry points.
 //
 // Not here: what a message does to the store (internal/core/
 // connector_messages_test.go) and the poster and membership rules
@@ -17,6 +18,7 @@ package connector_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"sync"
@@ -853,6 +855,42 @@ func TestCycle_StoresMessagesWithNoSidecar(t *testing.T) {
 		if n := pendingTotal(t, rig, k); n != 1 {
 			t.Fatalf("%s rows = %d, want 1 queued", k, n)
 		}
+	}
+}
+
+// TestCycle_ReplyFindsItsRootThroughTheConnectorsExternalIDs: the
+// runner hands the core its connector's external-ID composition, so a
+// reply re-keys a stored root whose external ID the core's default
+// composition would not find (SR-4.5).
+func TestCycle_ReplyFindsItsRootThroughTheConnectorsExternalIDs(t *testing.T) {
+	ctx := context.Background()
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector(testkit.WithFakeExternalIDs(testkit.FakeExternalIDReversed))
+	fake.SetConversations(testkit.FakeConversation(convA))
+	root := testkit.FakeNewMessage(convA, testkit.ContractMessageID(1), userA, testkit.ContractMessageText)
+	fake.Append(root)
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	r.Cycle(ctx)
+
+	reply := testkit.FakeNewMessage(convA, testkit.ContractMessageID(2), userB, testkit.ContractMessageTextOther)
+	reply.ThreadRootID = root.ID
+	fake.Append(reply)
+	r.Cycle(ctx)
+
+	ext, err := testkit.FakeExternalIDReversed(convA, root.ID)
+	if err != nil {
+		t.Fatalf("FakeExternalIDReversed: %v", err)
+	}
+	it, err := rig.Handle.Store.LookupItemByExternalID(ctx, testkit.ContractInstance, ext)
+	if err != nil {
+		t.Fatalf("root %s: %v", ext, err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(it.MetadataJSON), &meta); err != nil {
+		t.Fatalf("root metadata %q: %v", it.MetadataJSON, err)
+	}
+	if got := meta[coretype.MetaThreadKey]; got != root.ID {
+		t.Fatalf("root thread key = %v, want its own ID %s after its reply", got, root.ID)
 	}
 }
 

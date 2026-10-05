@@ -9,8 +9,9 @@ exist:
   state instances use (§1b, §1c), the generic core cycle that drives
   every connector the same way (§1d), how posters, names and
   memberships are recorded (§1e), the JSONL connector's format mapping
-  and its reading and error semantics (§1f), and connector ingest
-  during an upgrade window (§7.1).
+  and its reading and error semantics (§1f), connector item metadata
+  and thread keys (§1g), and connector ingest during an upgrade window
+  (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
   store in sync with a Slack workspace across process restarts,
@@ -26,8 +27,10 @@ loud:
   reports only the present; the cycle order and why it is that order;
   what the backfill budget bounds; why re-delivering a message is
   harmless; how a connector edit is detected; what each error class
-  means and how far a failure reaches; what connector ingest does
-  during an upgrade window; and, for the JSONL connector, where a
+  means and how far a failure reaches; what thread key a message gets
+  and why a root stored before its replies is re-keyed without being
+  edited; what connector ingest does during an upgrade window; and,
+  for the JSONL connector, where a
   cycle resumes reading, why a restart or a rewritten file never
   duplicates an item, and what a malformed line stops;
 - for the legacy tail: (a) when gap repair fires, (b) how a downtime
@@ -117,7 +120,7 @@ reference.
   source text is. Optional fields are `SearchText`, the searchable text
   `recall` stores (empty means `Text`); `SourceRef`, a source reference
   such as a link; `ThreadRootID`, the native ID of the root it replies
-  to; `MentionIDs`, the native IDs of the posters it mentions; and
+  to, or its own ID for a root ([Thread keys](#thread-keys)); `MentionIDs`, the native IDs of the posters it mentions; and
   `AuthorName`, the author's current name as the connector knows it
   when it emits the message.
 - An edit carries the conversation ID, the message ID and the new raw
@@ -285,9 +288,18 @@ For each `pending_chunk` row the ChunkWorker:
 2. Re-derives the full source+scope batch (all canonical items for that
    source+scope, chronologically ascending) so boundary decisions have
    both neighbours.
-3. Applies tier-1 heuristics (time-gap, participant-change thresholds)
-   to partition the uncovered suffix of the batch into confident spans and
-   unresolved boundaries.
+3. Applies tier-1 heuristics to partition the uncovered suffix of the
+   batch into confident spans and unresolved boundaries. Three signals
+   decide a confident boundary between two adjacent items (see
+   `decideBoundary` in `chunk.go`): a time gap, a participant change
+   after a monologue, and a **thread wall**. The thread wall fires when
+   the two items disagree on their thread: one is in a thread and the
+   other is not, or the threads differ. A connector item's thread is
+   its thread key ([Thread keys](#thread-keys)); a legacy item's is its
+   Slack `thread_ts`. A pair
+   of one connector item and one legacy item always walls; such a pair
+   cannot share a (source, scope), so this only keeps the outcome
+   deterministic.
 4. Confident spans of two or more items become **chunk rows**
    (`store.WriteChunk`), which record `chunk_text`, `ts_start`, `ts_end`,
    constituent item IDs, and a chunk embedding (produced by the same
@@ -308,7 +320,11 @@ same `RequeueInProgress` backstop on restart.
 
 Re-draining a row is idempotent. Step 3 skips items that a prior chunker
 run already grouped (`ChunkCoveredItemIDs`), so no duplicate chunk row
-appears. The covered-item read and the `WriteChunk` commit run in separate
+appears, and a written chunk is never reopened to take in a later item.
+Only dissolving a chunk (an edit, a delete, or a thread regroup,
+[§1g](#thread-keys))
+makes its items uncovered again, for the next derivation to regroup.
+The covered-item read and the `WriteChunk` commit run in separate
 transactions, so this holds only while derivations run one at a time.
 The worker therefore serializes each whole derivation (covered read →
 partition → Resolver → embed → write) behind one per-worker lock. That
@@ -657,7 +673,7 @@ connector's `ExternalID`. The outcomes (`core.MessageOutcome`):
 
 | Message        | Stored state                         | Effect                                                                                                                                                                                                               | Outcome     |
 | -------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| new            | not held                             | In one transaction: a new item (items row, FTS row, chunk and embed pending work), its `connector_items` row with the raw-text hash and the author name at ingest, posters for the author and mentions, the author-name accrual, and the conversation's fetched count + 1. | `created`   |
+| new            | not held                             | In one transaction: a new item (items row with its source-neutral metadata, FTS row, chunk and embed pending work), any thread regroup or late-root re-key ([§1g](#thread-keys)), its `connector_items` row with the raw-text hash and the author name at ingest, posters for the author and mentions, the author-name accrual, and the conversation's fetched count + 1. | `created`   |
 | new or edit    | held, same raw-text hash             | Nothing, and no error: an idempotent re-delivery.                                                                                                                                                                    | `unchanged` |
 | new or edit    | held, different raw-text hash        | One edit-propagate row, with the new hash stored in the same transaction.                                                                                                                                           | `edited`    |
 | delete         | held                                 | One delete-propagate row and the fetched count − 1.                                                                                                                                                                  | `deleted`   |
@@ -933,7 +949,7 @@ testingester corpus ([Errors](#jsonl-errors)).
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `poster`       | `id`; optional `name`, `is_bot`, `gone`                                                                                             | A poster report.                                                                                                                                             |
 | `conversation` | `id`, `members` (the full current set); optional `name`; `conversation_kind`, required on the conversation's first record           | The conversation descriptor, and that conversation's membership report.                                                                                      |
-| `message`      | `conversation`, `id`, `author`, `ts`, `text`; optional `thread_root`, `mentions`, `author_name`                                     | A new message: `ts` is its posted time, `text` its raw text, `thread_root` the `id` of the root it replies to, `mentions` the mentioned posters' native IDs. |
+| `message`      | `conversation`, `id`, `author`, `ts`, `text`; optional `thread_root`, `mentions`, `author_name`                                     | A new message: `ts` is its posted time, `text` its raw text, `thread_root` the `id` of the root it replies to (its thread key, [§1g](#thread-keys)), `mentions` the mentioned posters' native IDs. |
 | `edit`         | `conversation`, `id`, `text`                                                                                                        | An edit carrying the new raw text. Core decides whether it changes anything ([Connector edit detection](#connector-edit-detection)).                         |
 | `delete`       | `conversation`, `id`                                                                                                                | A delete.                                                                                                                                                    |
 
@@ -1097,8 +1113,111 @@ fails part-way (§1.1):
   in memory, so the first cycle after a start has none to carry. A
   previously included conversation declared after the bad line stops
   being included until the file is fixed. Its stored rows, items and
-  membership are kept, but its membership snapshot goes stale, so
-  access to it fails closed until a successful read lists it again.
+  membership are kept, and its membership snapshot goes stale until a
+  successful read lists it again.
+
+---
+
+## 1g. Thread keys and item metadata
+
+This section covers connector items only. Legacy Slack items keep their
+existing metadata, including `thread_ts`, and none of the rules below
+apply to them. The rules live in the file comments of
+[`connector_messages.go`](../../internal/core/connector_messages.go)
+(where a key is decided) and
+[`thread_keys.go`](../../internal/store/thread_keys.go) (what a
+re-key or regroup writes).
+
+### Item metadata
+
+When the message path (§1d) creates a connector item, it writes the
+item's metadata once, with a fixed set of source-neutral keys: the
+conversation's name and kind, the thread key, the mentioned poster IDs
+and the author name at ingest. The key names, their values and how
+`--filter` matches them are listed once, in
+[Connector metadata keys](../reference/surfaces.md#connector-metadata-keys).
+The names are defined in
+[`internal/coretype/connector_metadata.go`](../../internal/coretype/connector_metadata.go)
+and never collide with the legacy Slack keys.
+
+- **Absent optional values are omitted**, never written as an empty
+  string or an empty list.
+- **The conversation kind is always written.** Its presence is what
+  marks an item as a connector item, for the chunker's thread signal
+  ([ChunkWorker](#1a-chunkworker--pending_chunk--chunks-table--query-path))
+  and for the late-root re-key below.
+- **Edits and re-deliveries do not rewrite metadata.** The only later
+  metadata change is recording a late root's thread key.
+
+Why source-neutral keys: later surfaces filter and display connector
+items by conversation, thread and mention without knowing which kind
+of source stored them, and the legacy Slack keys stay untouched.
+
+### Thread keys
+
+A thread key is a native message ID: the thread root's. A root's ID
+is unique within its conversation, which is the item's (source,
+scope), the only range the chunker compares keys in. At ingest:
+
+- **A reply** (its `ThreadRootID` names another message) gets its
+  root's message ID.
+- **A root** gets its own ID. A message is a root when it reports its
+  own ID as `ThreadRootID`, or when a stored item in the same (source,
+  scope) already carries its ID as thread key, whatever the two
+  timestamps.
+- **A message that is neither** gets no key.
+
+JSONL's `thread_root` is the `id` of the root a message replies to, so
+it becomes the reply's thread key directly (§1f).
+
+**Keys do not depend on arrival order.** A root and its replies may
+arrive in either order, in one cycle or many, and end with the same
+keys. Whichever of the root and its first stored reply arrives second
+does the regrouping work, inside its own insert transaction:
+
+- **Root stored after its replies.** The root is keyed with its own ID
+  because a stored reply already carries it. Every chunk holding one of
+  those replies is dissolved, and the root's own pending chunk work
+  re-chunks them. The replies are otherwise untouched.
+- **Root stored before its replies (a late root).** When a reply is
+  stored and names a stored connector root that has no thread key yet,
+  the root's key is recorded in its metadata, every chunk containing
+  the root is dissolved (the chunk's FTS row, its chunk vectors and the
+  chunk row, exactly as an edit dissolves a chunk), and one re-chunk is
+  queued for the root.
+
+**A regroup does not force the thread into one chunk.** The re-chunk
+walks the uncovered items of the (source, scope) in time order and
+compares neighbours, as for legacy `thread_ts` threads
+([ChunkWorker](#1a-chunkworker--pending_chunk--chunks-table--query-path)).
+The root and a reply share a chunk only when no uncovered item outside
+their thread sits between them and no time-gap boundary separates them.
+Otherwise the thread wall keeps them apart: for a root R, a channel
+message Y, then a late reply A, R, Y and A land in separate chunks.
+
+**A late-root re-key is not an edit.** The root's text, FTS row,
+annotations, item embedding and connector data are unchanged, and no
+edit-propagate or embed work is queued: the text did not change, so
+nothing downstream of the text needs redoing. Only the chunk grouping,
+which depends on the key, is recomputed.
+
+**It runs once per thread.** Both regroupings ride the new message's
+insert, so they run only for a message the ingest gate admitted and
+only when an item is created. A re-delivered reply creates nothing and
+re-keys nothing, and a root that already has a key is never re-keyed.
+
+**A written chunk is not reopened by a later reply.** As for legacy
+items, the chunker skips items already covered by a chunk
+([Idempotency and serialization](#idempotency-and-serialization)). A
+reply stored after its thread's chunk was written is keyed with the
+root's ID but is chunked outside that chunk.
+
+**Limit: finding a root of stored replies scans the conversation.**
+For every new message that is not a reply, core asks whether a stored
+item of the same (source, scope) already carries its ID as thread key.
+That lookup reads the metadata of every item in the scope, because no
+index covers the thread key. Its cost grows with the conversation's
+size.
 
 ---
 
@@ -1257,15 +1376,10 @@ OnConnect hook exactly once per successful connect. That means:
 Progress is tracked per-channel in a `MarkStore` (production wires
 `*backfill.Marks`, shared with the E12 cold-start backfill so there
 is ONE HWM file, ONE staging directory, and one operator surface).
-The store implements three operations the repairer needs:
-
-```go
-type MarkStore interface {
-    Get(channelID string) time.Time
-    Set(channelID string, ts time.Time) error
-    Snapshot() map[string]time.Time
-}
-```
+The repairer needs three operations from it (the `MarkStore`
+interface in [`gaprepair.go`](../../internal/ingest/slack/gaprepair.go)):
+`Get` a channel's mark, `Set` a channel's mark, and `Snapshot` every
+channel's mark.
 
 Invariants:
 
@@ -1472,22 +1586,16 @@ older than the HWM should run cold backfill.
 
 **Design decision D5.** The ingester package exposes exactly two
 independent booleans plus their composite, and NOTHING else. See
-[`health.go`](../../internal/ingest/slack/health.go):
-
-```go
-type HealthSignals interface {
-    TailConnected() bool
-    GapRepairComplete() bool
-    IngestHealthy() bool // TailConnected && GapRepairComplete
-}
-```
+[`health.go`](../../internal/ingest/slack/health.go): the
+`HealthSignals` interface has `TailConnected`, `GapRepairComplete`,
+and `IngestHealthy`, which is true exactly when both are.
 
 `Tail.TailConnected` is backed by an `atomic.Bool` flipped in
 `observeEvent`. `GapRepairer.GapRepairComplete` is likewise atomic.
 Both are lock-free reads on the hot polling path.
 
-E14 is the consumer. E14 will aggregate signals across sources,
-render human-facing reason strings, and decide when a transition
+E14 is the consumer. E14 aggregates signals across sources,
+renders human-facing reason strings, and decides when a transition
 constitutes an operator alert — none of which is E13's job. Keeping
 the ingester at "one interface, three booleans" is what lets E14
 build whatever surface it wants without re-touching E13.
@@ -1623,3 +1731,8 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D19  | A connector may report which posters changed (`ingest.PosterChangeReporter`); the runner adds them to every non-full poster refresh, and `Posters` may report one poster once per recorded state, in order (§1.1, §1d). | A source that restates posters gets renames and flag changes recorded every cycle, intermediate names included, without waiting for a full refresh. |
 | D20  | The JSONL connector keeps its view in memory and its position as a byte offset with a fingerprint of the content before it; it rebuilds the view from the whole file on start and on a shrink or replacement, and relies on stored cursors and idempotent re-delivery to emit nothing twice (§1f). | Restarts and rewrites never lose posters or membership and never duplicate items, with no connector state outside the core's cursors. |
 | D21  | A malformed JSONL record is a part-way failure: records before it are applied, nothing at or after it is, snapshots are recorded as errors and health carries the 1-based line; a conversation listed before a re-read from the start that the failed read did not reach is carried (still included, no membership report, `Fetch` fails) until a successful read; header problems fail `StartCycle` and apply nothing (§1f). | Valid history is not held hostage to one bad line, a bad line never by itself drops a conversation the connector already includes, the failure stays visible until the file is fixed, and an unknown format is never half-read. |
+| D22  | Connector items carry a fixed set of source-neutral metadata keys, written at creation with absent values omitted (a late-root re-key later adds only the thread key); the canonical list is in `surfaces.md`, and `mentions` is the only key `--filter` matches element by element (§1g). | Later surfaces filter and display by conversation, thread and mention without knowing the source; legacy items keep their own keys and matching. |
+| D23  | A thread key is the root's native message ID: a reply gets its root's ID, a root its own, anything else none; a message becomes a root when stored items already carry its ID, whatever the timestamps (§1g). | Keys are the same whatever order a root and its replies arrive in. |
+| D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction; a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing. |
+| D25  | A chunk already written is never reopened by a later reply (§1a, §1g). | Same covered-items rule as every chunk; a thread's late replies chunk after it rather than rewriting settled chunks. |
+| D26  | The chunker's thread wall compares thread keys for connector items (marked by `conversation_kind`) and `thread_ts` for legacy items; a mixed pair always walls (§1a). | Connector threads chunk the way Slack threads do; legacy items keep their `thread_ts` grouping. |

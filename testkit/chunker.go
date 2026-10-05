@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/worker"
 )
 
@@ -68,6 +69,24 @@ const (
 	ChunkThreadA = "1700000001.000100"
 	ChunkThreadB = "1700000002.000200"
 )
+
+// ChunkConnectorRootA / ChunkConnectorRootB are two distinct
+// source-neutral thread keys (coretype.MetaThreadKey) for connector
+// items. A thread key is the native message ID of the thread's root,
+// so each value also names that root message: a spec for root A
+// itself carries ChunkConnectorRootA as its own key. Deliberately not
+// thread_ts-shaped, so a test can never pass because a key happened
+// to equal a ChunkThread* marker.
+const (
+	ChunkConnectorRootA = "chunker-fixture-root-alpha"
+	ChunkConnectorRootB = "chunker-fixture-root-beta"
+)
+
+// ChunkConnectorKind is the conversation kind
+// (coretype.MetaConversationKind) BuildChunkSequence stamps on every
+// connector item. Its presence, not its value, is what marks an item
+// as a connector item to the chunker.
+const ChunkConnectorKind = string(ingest.ConversationPublicChannel)
 
 // Chunker-fixture message body texts. Named A-H so a boundary sequence
 // with up to eight messages can address every message uniquely without
@@ -126,8 +145,16 @@ var ChunkBaseTime = time.Date(2029, 6, 1, 12, 0, 0, 0, time.UTC)
 //   - ID == 0           → position+1 within the input slice
 //   - ExternalID == ""  → "chunker-fixture-msg-<ID>"
 //
-// ThreadTS == "" leaves MetadataJSON empty (no Slack thread marker);
-// a non-empty value produces `{"thread_ts":"<value>"}` verbatim.
+// A legacy spec (Connector false, ThreadKey "") is built exactly as
+// before connector items existed: ThreadTS == "" leaves MetadataJSON
+// empty (no Slack thread marker); a non-empty value produces
+// `{"thread_ts":"<value>"}` verbatim.
+//
+// A connector spec (Connector true, or ThreadKey non-empty) produces a
+// connector item: MetadataJSON carries coretype.MetaConversationKind
+// (ChunkConnectorKind), plus coretype.MetaThreadKey when ThreadKey is
+// set, plus thread_ts when ThreadTS is set (so a test can prove the
+// chunker ignores a connector item's thread_ts).
 type ChunkMsgSpec struct {
 	// ID pins the item's in-memory ID. Zero uses the 1-based position.
 	// Callers rarely set this — the position default keeps the
@@ -148,9 +175,19 @@ type ChunkMsgSpec struct {
 	OffsetFromBase time.Duration
 
 	// ThreadTS, if non-empty, stamps a Slack thread_ts marker on the
-	// item's MetadataJSON. Empty leaves the item metadata blank so the
-	// chunker's slackThreadKey returns "".
+	// item's MetadataJSON. On a legacy spec, empty leaves the item
+	// metadata blank so the chunker reads "no thread".
 	ThreadTS string
+
+	// Connector makes the item a connector item (see the type doc).
+	// Set it alone for a connector item with no thread key ("no
+	// thread"); ThreadKey implies it.
+	Connector bool
+
+	// ThreadKey, if non-empty, makes the item a connector item and
+	// stamps it as the source-neutral thread key. Assign one of the
+	// ChunkConnectorRoot* constants.
+	ThreadKey string
 
 	// Source and Scope override the fixture defaults. Setting either
 	// (or both) is how the per-source and per-scope isolation tests
@@ -197,7 +234,9 @@ func BuildChunkSequence(specs []ChunkMsgSpec) []coretype.Item {
 			ext = fmt.Sprintf("chunker-fixture-msg-%d", id)
 		}
 		var meta string
-		if s.ThreadTS != "" {
+		if s.Connector || s.ThreadKey != "" {
+			meta = chunkConnectorMetadata(s)
+		} else if s.ThreadTS != "" {
 			b, _ := json.Marshal(map[string]string{"thread_ts": s.ThreadTS})
 			meta = string(b)
 		}
@@ -213,6 +252,20 @@ func BuildChunkSequence(specs []ChunkMsgSpec) []coretype.Item {
 		})
 	}
 	return out
+}
+
+// chunkConnectorMetadata renders a connector spec's MetadataJSON: the
+// conversation kind always, the thread key and thread_ts when set.
+func chunkConnectorMetadata(s ChunkMsgSpec) string {
+	m := map[string]string{coretype.MetaConversationKind: ChunkConnectorKind}
+	if s.ThreadKey != "" {
+		m[coretype.MetaThreadKey] = s.ThreadKey
+	}
+	if s.ThreadTS != "" {
+		m["thread_ts"] = s.ThreadTS
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 // -----------------------------------------------------------------------

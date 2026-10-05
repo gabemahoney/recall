@@ -218,12 +218,39 @@ All filter flags are conjunctive (AND). All are mutually exclusive with
 
 - `--filter urgent` — bare key: matches any item where the key `urgent` is
   present in either ingest-time metadata or annotations, with any value.
-- `--filter urgent=high` — key/value: strict equality.
+- `--filter urgent=high` — key/value: strict equality (the one exception is
+  the `mentions` key, see [Connector metadata keys](#connector-metadata-keys)).
 - `--filter urgent=` — strict empty-string equality (narrow subset of bare).
 
 Keys may come from either ingest-time metadata (author, channel name, etc.) or
 from caller-attached annotations. Both are evaluated through one shared filter
 path.
+
+##### Connector metadata keys
+
+Items stored by a connector instance carry these source-neutral metadata keys,
+written once when the item is stored. This is the canonical list; the MCP
+`filters` parameter matches the same keys.
+
+| Key | Meaning |
+|-----|---------|
+| `conversation_name` | The conversation's name when the item was stored. Absent when the name was unknown. |
+| `conversation_kind` | The conversation's kind: `public_channel`, `private_channel`, `dm` or `group_dm`. Present on every connector item. |
+| `thread_key` | The native message ID of the thread's root (a root carries its own ID). Absent when the message is neither a reply nor a root. |
+| `mentions` | The poster IDs the message mentions, such as `work:U0EXAMPLE01`. Absent when it mentions nobody. |
+| `author_name` | The author's name when the item was stored, trimmed and NFC-normalized. Absent when the connector gave none. |
+
+- `--filter mentions=work:U0EXAMPLE01` matches an item when any of its
+  mentioned poster IDs equals the value. `mentions` is the only key matched
+  element by element. Every other key keeps strict equality, and a list value
+  under any other key matches only its formatted form.
+- An absent value is omitted, never written as an empty string or empty list,
+  so the bare key `--filter thread_key` selects threaded connector messages
+  and `--filter conversation_kind` selects connector items (plus any item
+  annotated with a key of the same name).
+- Items from the legacy Slack ingest keep their existing metadata (`channel`,
+  `author_user_id`, `permalink`, `subtype`, `thread_ts`) and carry none of
+  these keys.
 
 ##### Filters on chunk envelopes
 
@@ -830,7 +857,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `author` | string | — | Filter by author. |
 | `after` | string (RFC3339) | — | Lower timestamp bound. |
 | `before` | string (RFC3339) | — | Upper timestamp bound. |
-| `filters` | array of `{key, value?}` | — | Metadata-or-annotation predicates. Absent `value` = any-value key-exists; present `value` (including `""`) = strict equality. |
+| `filters` | array of `{key, value?}` | — | Metadata-or-annotation predicates. Absent `value` = any-value key-exists; present `value` (including `""`) = strict equality. Same keys and matching as the CLI `--filter`, including the [connector metadata keys](#connector-metadata-keys) and their `mentions` rule. |
 | `half_life_days` | number | Disabled | Recency-bias half-life in days. Same validation as CLI. |
 | `intent` | string | **required on fresh queries** | The underlying natural-language question this query serves; pass it verbatim. **Required on every fresh query (no cursor)** — a fresh call that omits it or supplies only whitespace is rejected (see the breaking-change callout above). **Forbidden with `cursor`**: supplying both names `intent` in the cursor-exclusivity offender list. Diagnostics-only — whitespace-trimmed, stored in `query_log.intent`, no ranking effect; empty-after-trim = SQL NULL. |
 | `k` | integer | `25` | Page size (max `1000`). |

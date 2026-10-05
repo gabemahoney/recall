@@ -155,28 +155,8 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 	}
 
 	// 3) Dissolve every chunk containing this item.
-	chunkIDs, err := chunkIDsContainingItemTx(ctx, tx, e.ItemID)
-	if err != nil {
+	if _, err := dissolveChunksContainingItemTx(ctx, tx, e.ItemID, "store.PropagateEdit"); err != nil {
 		return err
-	}
-	for _, cid := range chunkIDs {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM search_fts WHERE rowid = ?`, -cid,
-		); err != nil {
-			return fmt.Errorf("store.PropagateEdit: delete chunk FTS %d: %w", cid, err)
-		}
-		// row_key now embeds model_id (E15 upgrade coexistence); a
-		// chunk may have rows under multiple models during an upgrade
-		// window, and dissolving the chunk must remove all of them so
-		// no orphan vector survives the canonical row's disappearance.
-		if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindChunk, cid); err != nil {
-			return fmt.Errorf("store.PropagateEdit: delete chunk embedding %d: %w", cid, err)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM chunks WHERE id = ?`, cid,
-		); err != nil {
-			return fmt.Errorf("store.PropagateEdit: delete chunk row %d: %w", cid, err)
-		}
 	}
 
 	// 4) Delete the item's own vector across every model. Idempotent —
@@ -479,12 +459,47 @@ func chunksContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64) ([]ch
 	return out, nil
 }
 
+// dissolveChunksContainingItemTx dissolves every chunk whose
+// constituent set contains itemID, inside the caller's transaction:
+// for each such chunk it deletes the chunk's FTS row (rowid = -id),
+// every chunk-kind embedding row for the chunk across every model, and
+// the chunk row. It touches nothing of the item itself. op prefixes
+// the error texts (the calling operation). Returns the dissolved chunk
+// IDs. Shared by PropagateEdit (step 3), the late-root re-key and the
+// regroup of a root stored after its replies (thread_keys.go).
+func dissolveChunksContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64, op string) ([]int64, error) {
+	chunkIDs, err := chunkIDsContainingItemTx(ctx, tx, itemID, op)
+	if err != nil {
+		return nil, err
+	}
+	for _, cid := range chunkIDs {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM search_fts WHERE rowid = ?`, -cid,
+		); err != nil {
+			return nil, fmt.Errorf("%s: delete chunk FTS %d: %w", op, cid, err)
+		}
+		// row_key now embeds model_id (E15 upgrade coexistence); a
+		// chunk may have rows under multiple models during an upgrade
+		// window, and dissolving the chunk must remove all of them so
+		// no orphan vector survives the canonical row's disappearance.
+		if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindChunk, cid); err != nil {
+			return nil, fmt.Errorf("%s: delete chunk embedding %d: %w", op, cid, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM chunks WHERE id = ?`, cid,
+		); err != nil {
+			return nil, fmt.Errorf("%s: delete chunk row %d: %w", op, cid, err)
+		}
+	}
+	return chunkIDs, nil
+}
+
 // chunkIDsContainingItemTx returns the ids of every chunk row whose
 // constituent_item_ids JSON array contains itemID. Uses json_each,
 // which the store already relies on for ChunksForItems. Executed
 // inside the caller's transaction so the read/write are one atomic
-// step against a concurrent chunker.
-func chunkIDsContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64) ([]int64, error) {
+// step against a concurrent chunker. op prefixes the error texts.
+func chunkIDsContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64, op string) ([]int64, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT c.id FROM chunks c
 		WHERE EXISTS (
@@ -492,19 +507,19 @@ func chunkIDsContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int64) ([]
 		    WHERE je.value = ?
 		)`, itemID)
 	if err != nil {
-		return nil, fmt.Errorf("store.PropagateEdit: find containing chunks: %w", err)
+		return nil, fmt.Errorf("%s: find containing chunks: %w", op, err)
 	}
 	defer rows.Close()
 	var out []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("store.PropagateEdit: scan chunk id: %w", err)
+			return nil, fmt.Errorf("%s: scan chunk id: %w", op, err)
 		}
 		out = append(out, id)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store.PropagateEdit: iterate chunks: %w", err)
+		return nil, fmt.Errorf("%s: iterate chunks: %w", op, err)
 	}
 	return out, nil
 }

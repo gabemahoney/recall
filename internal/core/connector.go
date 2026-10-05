@@ -109,15 +109,40 @@ func (cc *ConnectorCore) MessageGate(ctx context.Context) error {
 	return checkIngestGate(ctx, cc.sink.ingest)
 }
 
+// ExternalIDFunc composes the item external ID of a message from its
+// native conversation and message IDs (ingest.Connector.ExternalID).
+type ExternalIDFunc func(conversationID, messageID string) (string, error)
+
+// InstanceOption tunes ConnectorCore.Instance.
+type InstanceOption func(*ConnectorInstance)
+
+// WithExternalIDs sets the instance's external-ID composition, which
+// the message path uses to find a reply's stored thread root (SR-4.5).
+// It must be the composition the external IDs passed to ApplyMessage
+// were made with; the cycle runner passes its connector's ExternalID.
+// Nil keeps the default, ident.ExternalID (`<conversation-id>:
+// <message-id>`, SR-1.3).
+func WithExternalIDs(f ExternalIDFunc) InstanceOption {
+	return func(ci *ConnectorInstance) {
+		if f != nil {
+			ci.externalID = f
+		}
+	}
+}
+
 // Instance returns the handle for one connector instance. The name
 // must be valid (SR-1.1). The handle keeps, in memory, the set of
 // posters observed since the last poster refresh; use one handle per
 // instance for the life of the process.
-func (cc *ConnectorCore) Instance(name string) (*ConnectorInstance, error) {
+func (cc *ConnectorCore) Instance(name string, opts ...InstanceOption) (*ConnectorInstance, error) {
 	if err := ident.ValidateInstanceName(name); err != nil {
 		return nil, fmt.Errorf("core.ConnectorCore.Instance: %w", err)
 	}
-	return &ConnectorInstance{cc: cc, name: name, observed: make(map[string]struct{})}, nil
+	ci := &ConnectorInstance{cc: cc, name: name, observed: make(map[string]struct{}), externalID: ident.ExternalID}
+	for _, o := range opts {
+		o(ci)
+	}
+	return ci, nil
 }
 
 // ConnectorInstance is the connector core scoped to one instance.
@@ -125,6 +150,8 @@ func (cc *ConnectorCore) Instance(name string) (*ConnectorInstance, error) {
 type ConnectorInstance struct {
 	cc   *ConnectorCore
 	name string
+	// externalID composes a message's external ID (WithExternalIDs).
+	externalID ExternalIDFunc
 
 	mu       sync.Mutex
 	observed map[string]struct{}
@@ -239,24 +266,34 @@ func (ci *ConnectorInstance) descriptor(c ingest.Conversation) (store.Conversati
 	}, nil
 }
 
-// includedRef returns the reference of an included conversation, or
+// includedConversation returns a stored, included conversation, or
 // ErrConversationNotIncluded.
-func (ci *ConnectorInstance) includedRef(ctx context.Context, conversationID string) (string, error) {
+func (ci *ConnectorInstance) includedConversation(ctx context.Context, conversationID string) (store.Conversation, error) {
 	ref, err := ci.ConversationRef(conversationID)
 	if err != nil {
-		return "", err
+		return store.Conversation{}, err
 	}
 	conv, err := ci.store().GetConversation(ctx, ref)
 	if errors.Is(err, store.ErrNotFound) {
-		return "", ErrConversationNotIncluded
+		return store.Conversation{}, ErrConversationNotIncluded
 	}
 	if err != nil {
-		return "", fmt.Errorf("core: read conversation: %w", err)
+		return store.Conversation{}, fmt.Errorf("core: read conversation: %w", err)
 	}
 	if !conv.Included {
-		return "", ErrConversationNotIncluded
+		return store.Conversation{}, ErrConversationNotIncluded
 	}
-	return ref, nil
+	return conv, nil
+}
+
+// includedRef returns the reference of an included conversation, or
+// ErrConversationNotIncluded.
+func (ci *ConnectorInstance) includedRef(ctx context.Context, conversationID string) (string, error) {
+	conv, err := ci.includedConversation(ctx, conversationID)
+	if err != nil {
+		return "", err
+	}
+	return conv.Ref, nil
 }
 
 // ---------------------------------------------------------------------

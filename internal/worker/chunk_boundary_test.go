@@ -12,8 +12,14 @@
 //   - Author-run monologue-length semantics (run extends, monologue
 //     ending fires, author return starts a new run — asserted by
 //     absence of a subsequent boundary within the new run).
-//   - Slack thread markers: mismatch bounds; adjacent same-thread
-//     items DO NOT double-bound.
+//   - Slack thread markers (legacy items): mismatch bounds; adjacent
+//     same-thread items DO NOT double-bound. These legacy cases are
+//     the SR-17 proof that legacy chunking is unchanged.
+//   - Connector thread keys (SR-4.5): same key stays together;
+//     different keys, or keyed next to unkeyed, bound; unkeyed
+//     connector items share "no thread"; a root groups with its
+//     replies; a connector item's thread_ts is ignored; a mixed
+//     connector/legacy pair always bounds.
 //   - Multi-signal pair produces exactly ONE boundary.
 //   - Borderline (Unresolved) rule: sub-confident gap + author change
 //   - short preceding run. Confident signals override borderline.
@@ -105,6 +111,13 @@ func TestDecideBoundary_TimeGapAtThreshold_IsContinuation(t *testing.T) {
 // Fixture time offsets use conservative separations well inside the
 // intended band so an off-by-second in the threshold never masks a
 // signal misclassification.
+//
+// The thread-wall cases come in two families: legacy items grouped by
+// their Slack thread_ts (unchanged since before connector items, the
+// SR-17 proof), and connector items grouped by their source-neutral
+// thread key. Every connector case also stamps a thread_ts that would
+// group the items differently, so a connector signal that read
+// thread_ts would fail it.
 func TestPartitionSpans_TableDriven(t *testing.T) {
 	// Convenience shorthands so the table stays legible.
 	const shortGap = 3 * time.Minute                                 // < ChunkBorderlineGapThreshold
@@ -290,6 +303,87 @@ func TestPartitionSpans_TableDriven(t *testing.T) {
 				{ID: 5, Author: testkit.ChunkAuthorBeta, Text: testkit.ChunkTextE, OffsetFromBase: 3*shortGap + borderline},
 			},
 			wantSpans: [][]int64{{1, 2, 3, 4}, {5}},
+		},
+
+		// Connector thread keys (SR-4.5). Same author and short gaps
+		// throughout, so signal 3 is the only signal that can fire.
+		// Every connector item also carries a thread_ts that would
+		// group the sequence differently, so each case fails if the
+		// connector signal reads thread_ts.
+		{
+			name: "connector_same_thread_key_stays_together_despite_differing_thread_ts",
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadB},
+				{ID: 3, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextC, OffsetFromBase: 2 * shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+			},
+			wantSpans: [][]int64{{1, 2, 3}},
+		},
+		{
+			name: "connector_different_thread_keys_bound_despite_shared_thread_ts",
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, ThreadKey: testkit.ChunkConnectorRootB, ThreadTS: testkit.ChunkThreadA},
+			},
+			wantSpans: [][]int64{{1}, {2}},
+		},
+		{
+			name: "connector_keyed_next_to_unkeyed_bounds_despite_shared_thread_ts",
+			// [key A, no key, key A]: both the keyed→unkeyed and the
+			// unkeyed→keyed pair fire, though all three share thread_ts.
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, Connector: true, ThreadTS: testkit.ChunkThreadA},
+				{ID: 3, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextC, OffsetFromBase: 2 * shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+			},
+			wantSpans: [][]int64{{1}, {2}, {3}},
+		},
+		{
+			name: "connector_unkeyed_items_share_no_thread_despite_differing_thread_ts",
+			// Two or more connector items without a thread key are all
+			// "no thread": no wall between them, whatever thread_ts
+			// they carry (or lack).
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, Connector: true, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, Connector: true, ThreadTS: testkit.ChunkThreadB},
+				{ID: 3, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextC, OffsetFromBase: 2 * shortGap, Connector: true},
+			},
+			wantSpans: [][]int64{{1, 2, 3}},
+		},
+		{
+			name: "connector_root_groups_with_its_replies",
+			// [unkeyed, root A, reply A, reply A]. Item 2 is root A, so
+			// its key is its own ID (ChunkConnectorRootA), the same key
+			// its replies carry: one wall before the root, none after.
+			// The thread_ts values would instead pair 1 with 2 and 3
+			// with 4.
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, Connector: true, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+				{ID: 3, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextC, OffsetFromBase: 2 * shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadB},
+				{ID: 4, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextD, OffsetFromBase: 3 * shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadB},
+			},
+			wantSpans: [][]int64{{1}, {2, 3, 4}},
+		},
+		{
+			name: "mixed_connector_legacy_pair_bounds_despite_shared_thread_ts",
+			// A legacy item and a connector item with the same
+			// thread_ts are never one thread grouping.
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0, ThreadTS: testkit.ChunkThreadA},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, ThreadKey: testkit.ChunkConnectorRootA, ThreadTS: testkit.ChunkThreadA},
+			},
+			wantSpans: [][]int64{{1}, {2}},
+		},
+		{
+			name: "mixed_connector_legacy_pair_bounds_with_neither_threaded",
+			// Both sides are "no thread", but the connector flag still
+			// differs, so the pair fires the wall.
+			specs: []testkit.ChunkMsgSpec{
+				{ID: 1, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextA, OffsetFromBase: 0},
+				{ID: 2, Author: testkit.ChunkAuthorAlpha, Text: testkit.ChunkTextB, OffsetFromBase: shortGap, Connector: true},
+			},
+			wantSpans: [][]int64{{1}, {2}},
 		},
 	}
 
