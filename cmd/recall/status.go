@@ -9,9 +9,10 @@ package main
 // # Two render modes, one logical shape
 //
 // The table mode is the operator affordance: one row per path plus an
-// optional upgrade progress line, then, only when a supervisor has
-// written state to the state directory, the supervisor block (verdict
-// line and one row per child). The --json mode emits the shared
+// optional upgrade progress line, then, only in a connector deployment
+// or under a config problem, the mode line and any config-problem line,
+// then, only when a supervisor has written state to the state
+// directory, the supervisor block (verdict line and one row per child). The --json mode emits the shared
 // availability.Status struct verbatim (SR-5.5 single serialization
 // source). Both carry byte-identical logical content — reasons and
 // state names come from availability.Reason* / availability.PathState
@@ -59,13 +60,22 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// SR-13 deployment, resolved on every invocation like any
+			// one-shot command (it may set the latch). Status never
+			// refuses on it (SR-14.1): a config problem is reported,
+			// with the mode undetermined. Open mode adds nothing.
+			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
+			if err != nil {
+				return err
+			}
+
 			av, err := serve.OpenOneshotAvailability(stateDir, stderr)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = av.Close() }()
 
-			status := core.Status(cmd.Context(), av.Provider)
+			status := core.Status(cmd.Context(), av.Provider, core.WithStatusDeployment(deployment))
 			if asJSON {
 				return renderStatusJSON(stdout, status)
 			}
@@ -120,7 +130,29 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 			}
 		}
 	}
+	if err := renderDeploymentTable(w, s); err != nil {
+		return err
+	}
 	return renderSupervisorTable(w, s.Supervisor)
+}
+
+// renderDeploymentTable appends the deployment lines (SR-14.2) after
+// the path table and any upgrade line: "mode: <mode>" in a connector
+// deployment or under a config problem, then, under a config problem,
+// "config problem: <message>", the same one-line text the read
+// refusals show. Open mode writes nothing, so its table is unchanged.
+func renderDeploymentTable(w io.Writer, s availability.Status) error {
+	if s.Mode != "" {
+		if _, err := fmt.Fprintln(w, "mode: "+s.Mode.String()); err != nil {
+			return err
+		}
+	}
+	if s.ConfigProblem != nil {
+		if _, err := fmt.Fprintln(w, "config problem: "+s.ConfigProblem.Message); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // renderSupervisorTable appends the supervisor block (SR-16.4) after the

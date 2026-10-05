@@ -1,0 +1,337 @@
+package main
+
+// CLI behaviour under a connectors.yaml config error (SR-3.4, SR-3.2,
+// SR-14.1, SR-14.2), driven in-process through Execute with isolate().
+//
+// A representative subset of the config-error states (the full set of
+// file-level problem kinds is pinned by internal/config's tests):
+//
+//   - two file-content classes with planted values, one reported at a
+//     schema key and line, one at a line alone;
+//   - an instance omitted from the file while the database holds its
+//     data (the renamed variant over instance data);
+//   - no file while the database holds instance data.
+//
+// For each state:
+//
+//   - `recall query` in every mode (browse, lexical, semantic, hybrid,
+//     and a continuation with --cursor) and `recall annotate` exit
+//     non-zero, stderr is exactly the one line `recall: <config message>`,
+//     stdout is empty, and no planted value appears anywhere;
+//   - `recall status`, table and --json, exits 0 and reports the mode
+//     `undetermined` and the config problem (file, problem code, key or
+//     line or instance, and the same message the refusals show), with no
+//     planted value.
+//
+// The re-read test proves the per-invocation re-read (SR-3.2) in both
+// directions: fixing the file turns the next query's refusal into
+// "caller identity missing", and breaking it again brings the config
+// error back.
+//
+// One test covers a valid connector deployment instead: with the latch
+// already set, `recall status` exits 0 and reports the mode enforced
+// while another connection holds the write lock (SR-14.1).
+//
+// Out of scope here: the core gate's ordering against the availability
+// gate (internal/core), serve's start refusal and the MCP tools
+// (test/acceptance), and the status render of hand-built statuses
+// (status_test.go).
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// configErrorQueryText is the query text of the ranked-mode
+// invocations; generic, not corpus content.
+const configErrorQueryText = "deployment notes"
+
+// configErrorBogusCursor is a --cursor value that does not decode: a
+// continuation must still be refused with the config error, because the
+// gate runs before the cursor is decoded.
+const configErrorBogusCursor = "not-a-cursor"
+
+// configErrorState is one config-error state of a state directory.
+type configErrorState struct {
+	name string
+	// setup prepares the state directory and returns it with the
+	// values that must never be echoed.
+	setup func(t *testing.T) (stateDir string, planted []string)
+	// problem is the problem kind config reports.
+	problem config.ConnectorsConfigProblem
+	// key is the schema key reported; empty when none applies.
+	key string
+	// instance is the instance name reported (a name-permanence
+	// problem); empty otherwise.
+	instance string
+	// problemKeys is the expected config_problem key set in --json.
+	problemKeys []string
+}
+
+// fileContentState writes the invalid fixture f into a fresh state
+// directory with no database.
+func fileContentState(f testkit.ConnectorsFixture, problemKeys []string) configErrorState {
+	return configErrorState{
+		name: f.Name,
+		setup: func(t *testing.T) (string, []string) {
+			dir := t.TempDir()
+			f.Write(t, dir)
+			return dir, f.Planted
+		},
+		problem:     f.Problem,
+		key:         f.Key,
+		problemKeys: problemKeys,
+	}
+}
+
+func configErrorStates() []configErrorState {
+	return []configErrorState{
+		fileContentState(testkit.ConnectorsInvalidMalformedDuration(), testkit.ConfigProblemKeysKeyAndLine),
+		fileContentState(testkit.ConnectorsInvalidUnknownKey(), testkit.ConfigProblemKeysLineOnly),
+		{
+			name: "instance-omitted-over-data",
+			setup: func(t *testing.T) (string, []string) {
+				st := testkit.PrepareConnectorInstanceData(t)
+				testkit.ConnectorsRenamed(st.JSONLPath).Write(t, st.StateDir)
+				return st.StateDir, []string{testkit.ConnectorsInstanceRenamed, st.JSONLPath}
+			},
+			problem:     config.ConnectorsConfigInstanceOmitted,
+			instance:    testkit.ConnectorsInstanceWork,
+			problemKeys: testkit.ConfigProblemKeysInstance,
+		},
+		{
+			name: "missing-over-data",
+			setup: func(t *testing.T) (string, []string) {
+				st := testkit.PrepareConnectorInstanceData(t)
+				return st.StateDir, []string{st.JSONLPath}
+			},
+			problem:     config.ConnectorsConfigMissingWithInstanceData,
+			instance:    testkit.ConnectorsInstanceWork,
+			problemKeys: testkit.ConfigProblemKeysInstance,
+		},
+	}
+}
+
+// messageReadInvocations are the refused commands: query in every mode,
+// fresh and continued, and annotate. Each runs after
+// "--state-dir <dir>".
+var messageReadInvocations = []struct {
+	name string
+	args []string
+}{
+	{"query browse", []string{"query"}},
+	{"query browse json", []string{"query", "--json"}},
+	{"query lexical", []string{"query", configErrorQueryText, "--mode", "lexical", "--json"}},
+	{"query semantic", []string{"query", configErrorQueryText, "--json"}},
+	{"query hybrid", []string{"query", configErrorQueryText, "--mode", "hybrid"}},
+	{"query continued", []string{"query", "--cursor", configErrorBogusCursor, "--json"}},
+	{"annotate", []string{"annotate", "1", "--tag", "reviewed"}},
+}
+
+// assertNothingPlanted fails when any planted value appears in out.
+func assertNothingPlanted(t *testing.T, label, out string, planted []string) {
+	t.Helper()
+	for _, p := range planted {
+		if strings.Contains(out, p) {
+			t.Fatalf("%s echoes planted value %q:\n%s", label, p, out)
+		}
+	}
+}
+
+// statusJSON runs `recall status --json` and returns the decoded status
+// and its top-level key map; it fails unless status exits 0.
+func statusJSON(t *testing.T, stateDir string, planted []string) (availability.Status, map[string]any) {
+	t.Helper()
+	code, stdout, stderr := run(t, "--state-dir", stateDir, "status", "--json")
+	if code != 0 {
+		t.Fatalf("status --json exit %d, want 0; stderr=%q", code, stderr)
+	}
+	assertNothingPlanted(t, "status --json stdout", stdout, planted)
+	assertNothingPlanted(t, "status --json stderr", stderr, planted)
+	var st availability.Status
+	if err := json.Unmarshal([]byte(stdout), &st); err != nil {
+		t.Fatalf("decode status --json: %v\n%s", err, stdout)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(stdout), &m); err != nil {
+		t.Fatalf("decode status --json into map: %v\n%s", err, stdout)
+	}
+	return st, m
+}
+
+// sortedKeys returns m's keys, sorted.
+func sortedKeys(m map[string]any) []string {
+	k := keysOf(m)
+	sort.Strings(k)
+	return k
+}
+
+// sortedCopy returns a sorted copy of s.
+func sortedCopy(s []string) []string {
+	out := append([]string(nil), s...)
+	sort.Strings(out)
+	return out
+}
+
+// TestConnectorsConfigError_CLI runs every refused command and both
+// status renders against each config-error state.
+func TestConnectorsConfigError_CLI(t *testing.T) {
+	for _, sc := range configErrorStates() {
+		t.Run(sc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir, planted := sc.setup(t)
+			if len(planted) == 0 {
+				t.Fatalf("state %q plants no value to check", sc.name)
+			}
+
+			// Status first: it reports the problem whose message every
+			// refusal must show.
+			st, m := statusJSON(t, stateDir, planted)
+			if got, want := sortedKeys(m), sortedCopy(testkit.StatusTopLevelKeysConfigProblem); !reflect.DeepEqual(got, want) {
+				t.Fatalf("status --json top-level keys = %v, want %v", got, want)
+			}
+			if got := st.Mode.String(); got != testkit.StatusModeUndetermined {
+				t.Fatalf("status --json %s = %q, want %q", testkit.StatusFieldMode, got, testkit.StatusModeUndetermined)
+			}
+			cpMap, ok := m[testkit.StatusFieldConfigProblem].(map[string]any)
+			if !ok {
+				t.Fatalf("status --json %s is %T, want an object", testkit.StatusFieldConfigProblem, m[testkit.StatusFieldConfigProblem])
+			}
+			if got, want := sortedKeys(cpMap), sortedCopy(sc.problemKeys); !reflect.DeepEqual(got, want) {
+				t.Fatalf("status --json %s keys = %v, want %v", testkit.StatusFieldConfigProblem, got, want)
+			}
+			cp := st.ConfigProblem
+			file := config.ConnectorsConfigPath(stateDir)
+			if cp.File != file || cp.Problem != sc.problem.Code() || cp.Key != sc.key || cp.Instance != sc.instance {
+				t.Fatalf("config problem = %+v, want file %q, problem %q, key %q, instance %q",
+					*cp, file, sc.problem.Code(), sc.key, sc.instance)
+			}
+			if sc.instance == "" && cp.Line <= 0 {
+				t.Fatalf("file-content problem has no line: %+v", *cp)
+			}
+			// The message names the file and the problem kind (and the
+			// key or instance where one applies).
+			msg := cp.Message
+			for _, want := range []string{file, sc.problem.String(), sc.key, sc.instance} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("config problem message %q does not name %q", msg, want)
+				}
+			}
+
+			code, table, stderr := run(t, "--state-dir", stateDir, "status")
+			if code != 0 {
+				t.Fatalf("status exit %d, want 0; stderr=%q", code, stderr)
+			}
+			assertNothingPlanted(t, "status stdout", table, planted)
+			assertNothingPlanted(t, "status stderr", stderr, planted)
+			lines := strings.Split(table, "\n")
+			for _, want := range []string{
+				testkit.StatusTableModePrefix + testkit.StatusModeUndetermined,
+				testkit.StatusTableConfigProblemPrefix + msg,
+			} {
+				found := false
+				for _, l := range lines {
+					found = found || l == want
+				}
+				if !found {
+					t.Fatalf("status table has no line %q:\n%s", want, table)
+				}
+			}
+
+			for _, inv := range messageReadInvocations {
+				t.Run(inv.name, func(t *testing.T) {
+					code, stdout, stderr := run(t, append([]string{"--state-dir", stateDir}, inv.args...)...)
+					if code == 0 {
+						t.Fatalf("exit 0, want non-zero; stdout=%q", stdout)
+					}
+					if want := "recall: " + msg + "\n"; stderr != want {
+						t.Fatalf("stderr = %q, want exactly %q", stderr, want)
+					}
+					if stdout != "" {
+						t.Fatalf("stdout = %q, want empty", stdout)
+					}
+					assertNothingPlanted(t, "stderr", stderr, planted)
+				})
+			}
+		})
+	}
+}
+
+// TestConnectorsConfigError_ReReadPerInvocation proves one-shot
+// commands re-read connectors.yaml on every invocation (SR-3.2): each
+// step rewrites the file in a state directory holding instance data,
+// and the very next query reflects it, in both directions.
+func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
+	isolate(t)
+	st := testkit.PrepareConnectorInstanceData(t)
+	steps := []struct {
+		name    string
+		fixture testkit.ConnectorsFixture
+		// problem is the config error the query must show; zero means
+		// the file is valid and the query is refused for the caller.
+		problem config.ConnectorsConfigProblem
+	}{
+		{"broken file", testkit.ConnectorsInvalidMalformedDuration(), config.ConnectorsConfigMalformedDuration},
+		{"fixed", testkit.ConnectorsSingle(st.JSONLPath), 0},
+		{"instance renamed", testkit.ConnectorsRenamed(st.JSONLPath), config.ConnectorsConfigInstanceOmitted},
+		{"fixed again", testkit.ConnectorsSingle(st.JSONLPath), 0},
+		{"file removed", testkit.ConnectorsAbsent(), config.ConnectorsConfigMissingWithInstanceData},
+	}
+	for _, step := range steps {
+		step.fixture.Write(t, st.StateDir)
+		code, stdout, stderr := run(t, "--state-dir", st.StateDir, "query", "--json")
+		if code == 0 || stdout != "" {
+			t.Fatalf("%s: query exit %d stdout %q, want a refusal", step.name, code, stdout)
+		}
+		if step.problem == 0 {
+			if want := "recall: " + core.RefusalCallerIdentityMissing + "\n"; stderr != want {
+				t.Fatalf("%s: stderr = %q, want exactly %q", step.name, stderr, want)
+			}
+			s, _ := statusJSON(t, st.StateDir, nil)
+			if s.Mode.String() != testkit.StatusModeEnforced || s.ConfigProblem != nil {
+				t.Fatalf("%s: status mode %q config problem %+v, want %q and none", step.name, s.Mode, s.ConfigProblem, testkit.StatusModeEnforced)
+			}
+			continue
+		}
+		prefix := "recall: connectors config "
+		if !strings.HasPrefix(stderr, prefix) || !strings.Contains(stderr, step.problem.String()) || strings.Count(stderr, "\n") != 1 {
+			t.Fatalf("%s: stderr = %q, want one config-error line naming %q", step.name, stderr, step.problem)
+		}
+	}
+}
+
+// TestStatus_LatchedDeploymentUnderHeldWriteLock: in a connector
+// deployment whose latch is already set, `recall status` exits 0 and
+// reports the mode enforced while another connection holds the write
+// lock, as a running serve's writer can (SR-14.1: status never
+// refuses). The latch keeps its first-set time.
+func TestStatus_LatchedDeploymentUnderHeldWriteLock(t *testing.T) {
+	isolate(t)
+	stateDir := t.TempDir()
+	testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl")).Write(t, stateDir)
+	statusJSON(t, stateDir, nil) // the first invocation sets the latch
+	before, err := core.EnforcementLatchStateDir(context.Background(), stateDir)
+	if err != nil || !before.Set {
+		t.Fatalf("precondition: latch %+v, err %v; want set", before, err)
+	}
+
+	testkit.HoldStoreWriteLock(t, stateDir)
+	st, _ := statusJSON(t, stateDir, nil)
+	if st.Mode.String() != testkit.StatusModeEnforced || st.ConfigProblem != nil {
+		t.Fatalf("status mode %q config problem %+v, want %q and none", st.Mode, st.ConfigProblem, testkit.StatusModeEnforced)
+	}
+	after, err := core.EnforcementLatchStateDir(context.Background(), stateDir)
+	if err != nil || after != before {
+		t.Fatalf("latch after status = %+v (err %v), want the first-set latch %+v", after, err, before)
+	}
+}

@@ -141,6 +141,100 @@ const (
 	SupervisorBackoffFieldNextAttempt = "next_attempt"
 )
 
+// Deployment fields (SR-14.2, SR-3.4). The `mode` and `config_problem`
+// top-level fields are present only in a connector deployment or under
+// a recall config problem, never in open mode (SR-14.1). Their
+// spellings match the json tags on internal/availability.Status and
+// ConfigProblem. Tests outside testkit name these keys and values only
+// through these constants.
+const (
+	StatusFieldMode          = "mode"
+	StatusFieldConfigProblem = "config_problem"
+
+	ConfigProblemFieldFile     = "file"
+	ConfigProblemFieldProblem  = "problem"
+	ConfigProblemFieldKey      = "key"
+	ConfigProblemFieldLine     = "line"
+	ConfigProblemFieldInstance = "instance"
+	ConfigProblemFieldMessage  = "message"
+)
+
+// Deployment mode wire values: enforced in a connector deployment,
+// undetermined when a config problem leaves the mode undecided.
+const (
+	StatusModeEnforced     = "enforced"
+	StatusModeUndetermined = "undetermined"
+)
+
+// StatusTopLevelKeysConnectorDeployment is the expected top-level key
+// set in a connector deployment with no upgrade and no supervisor state:
+// the paths and the mode.
+var StatusTopLevelKeysConnectorDeployment = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+}
+
+// StatusTopLevelKeysConfigProblem is the expected top-level key set
+// under a config problem with no upgrade and no supervisor state: the
+// paths, the (undetermined) mode and the config problem.
+var StatusTopLevelKeysConfigProblem = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldConfigProblem,
+}
+
+// ConfigProblemKeysKeyAndLine is the config_problem key set for a
+// problem at a schema key on a known line (for example an empty value
+// or a malformed duration).
+var ConfigProblemKeysKeyAndLine = []string{
+	ConfigProblemFieldFile,
+	ConfigProblemFieldProblem,
+	ConfigProblemFieldKey,
+	ConfigProblemFieldLine,
+	ConfigProblemFieldMessage,
+}
+
+// ConfigProblemKeysLineOnly is the config_problem key set for a problem
+// with a line and no schema key (for example an unparsable file, or an
+// unknown key at the root).
+var ConfigProblemKeysLineOnly = []string{
+	ConfigProblemFieldFile,
+	ConfigProblemFieldProblem,
+	ConfigProblemFieldLine,
+	ConfigProblemFieldMessage,
+}
+
+// ConfigProblemKeysFileOnly is the config_problem key set for a problem
+// with neither key nor line (an unreadable file).
+var ConfigProblemKeysFileOnly = []string{
+	ConfigProblemFieldFile,
+	ConfigProblemFieldProblem,
+	ConfigProblemFieldMessage,
+}
+
+// ConfigProblemKeysInstance is the config_problem key set for a
+// name-permanence problem (the file missing while the database holds
+// instance data, or an instance omitted): the instance comes from the
+// database.
+var ConfigProblemKeysInstance = []string{
+	ConfigProblemFieldFile,
+	ConfigProblemFieldProblem,
+	ConfigProblemFieldInstance,
+	ConfigProblemFieldMessage,
+}
+
+// Deployment table rendering (`recall status` without --json). After
+// the path table and any upgrade line, and before the supervisor block:
+// one line StatusTableModePrefix + mode, then under a config problem one
+// line StatusTableConfigProblemPrefix + the problem's message. Open mode
+// prints neither.
+const (
+	StatusTableModePrefix          = "mode: "
+	StatusTableConfigProblemPrefix = "config problem: "
+)
+
 // Supervisor heartbeat verdict wire values.
 const (
 	SupervisorHeartbeatRunning    = "running"

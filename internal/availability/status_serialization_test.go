@@ -19,6 +19,13 @@ package availability_test
 //     degraded-start keys and the embedder's selected device included),
 //     and its wire values, including the four device not_started
 //     reasons.
+//   - Deployment fields (SR-14.2, SR-3.4): the `mode` and
+//     `config_problem` keys appear only when set (a connector deployment
+//     or a config problem), with the testkit key sets and mode
+//     spellings; the config problem has no field that could carry a
+//     value from the file; such statuses round-trip through JSON. The
+//     open-mode tests above stay as they were and keep pinning the
+//     open-mode key sets.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -27,12 +34,14 @@ package availability_test
 
 import (
 	"encoding/json"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -835,4 +844,152 @@ func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
 
 	plain := availability.SupervisorChild{Name: supervise.ChildEmbedder, State: testkit.SupervisorChildRunning}
 	assertKeySet(t, "SupervisorChild(sidecar)", decodeChild(plain), testkit.SupervisorChildKeysBase)
+}
+
+// Deployment fields (SR-14.2, SR-3.4). Mode and ConfigProblem are
+// omitempty: absent in open mode, present in a connector deployment
+// (mode only) or under a config problem (both).
+
+// configProblemOf builds the status form of a connectors config error,
+// its message the shared formatter's text.
+func configProblemOf(e *config.ConnectorsConfigError) *availability.ConfigProblem {
+	return &availability.ConfigProblem{
+		File:     e.Path,
+		Problem:  e.Problem.Code(),
+		Key:      e.Key,
+		Line:     e.Line,
+		Instance: e.Instance,
+		Message:  config.FormatConnectorsConfigError(e),
+	}
+}
+
+// TestStatusJSON_DeploymentFieldsOnlyWhenSet pins the top-level key
+// set, the mode value and the config_problem key set for open mode, a
+// connector deployment and each config-problem shape, and that each
+// status round-trips through JSON unchanged.
+func TestStatusJSON_DeploymentFieldsOnlyWhenSet(t *testing.T) {
+	path := config.ConnectorsConfigPath(t.TempDir())
+	up := availability.PathStatus{State: availability.StateOperational}
+	cases := []struct {
+		name        string
+		mode        availability.DeploymentMode
+		problem     *config.ConnectorsConfigError
+		wantKeys    []string
+		wantMode    string
+		problemKeys []string
+	}{
+		{name: "open", wantKeys: testkit.StatusTopLevelKeysNoUpgrade},
+		{
+			name: "connector_deployment", mode: availability.ModeEnforced,
+			wantKeys: testkit.StatusTopLevelKeysConnectorDeployment, wantMode: testkit.StatusModeEnforced,
+		},
+		{
+			name: "config_problem_key_and_line", mode: availability.ModeUndetermined,
+			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigNonPositiveDuration, Key: "backfill_budget", Line: 3},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+		},
+		{
+			name: "config_problem_line_only", mode: availability.ModeUndetermined,
+			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigUnparsable, Line: 5},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysLineOnly,
+		},
+		{
+			name: "config_problem_file_only", mode: availability.ModeUndetermined,
+			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigFileUnreadable},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysFileOnly,
+		},
+		{
+			name: "config_problem_instance_omitted", mode: availability.ModeUndetermined,
+			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigInstanceOmitted, Instance: testkit.ConnectorsInstanceWork},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysInstance,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := availability.Status{Query: up, Ingest: up, Mode: tc.mode}
+			if tc.problem != nil {
+				s.ConfigProblem = configProblemOf(tc.problem)
+			}
+			raw, m := decode(t, s)
+			assertKeySet(t, "Status", m, tc.wantKeys)
+			if tc.wantMode == "" {
+				for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem} {
+					if strings.Contains(raw, `"`+k+`"`) {
+						t.Fatalf("open-mode Status emits %q: raw=%s", k, raw)
+					}
+				}
+			} else if got := mustString(t, "Status", m, testkit.StatusFieldMode); got != tc.wantMode {
+				t.Fatalf("Status.%s = %q, want %q", testkit.StatusFieldMode, got, tc.wantMode)
+			}
+			if tc.problem != nil {
+				label := "Status." + testkit.StatusFieldConfigProblem
+				cp := mustPath(t, "Status", m, testkit.StatusFieldConfigProblem)
+				assertKeySet(t, label, cp, tc.problemKeys)
+				for field, want := range map[string]string{
+					testkit.ConfigProblemFieldFile:    tc.problem.Path,
+					testkit.ConfigProblemFieldProblem: tc.problem.Problem.Code(),
+					testkit.ConfigProblemFieldMessage: tc.problem.Error(),
+				} {
+					if got := mustString(t, label, cp, field); got != want {
+						t.Fatalf("%s.%s = %q, want %q", label, field, got, want)
+					}
+				}
+				if tc.problem.Line > 0 {
+					if got, ok := cp[testkit.ConfigProblemFieldLine].(float64); !ok || int(got) != tc.problem.Line {
+						t.Fatalf("%s.%s = %v, want the number %d", label, testkit.ConfigProblemFieldLine, cp[testkit.ConfigProblemFieldLine], tc.problem.Line)
+					}
+				}
+			}
+			var back availability.Status
+			if err := json.Unmarshal([]byte(raw), &back); err != nil {
+				t.Fatalf("json.Unmarshal back into Status: %v", err)
+			}
+			if !reflect.DeepEqual(back, s) {
+				t.Fatalf("Status did not round-trip\nwant: %+v\n got: %+v\nraw: %s", s, back, raw)
+			}
+		})
+	}
+}
+
+// TestStatusJSON_ConfigProblemJSONTagsMatchTestkit guards the
+// config_problem keys against the struct tags: ConfigProblem's json
+// tags are exactly the testkit field constants, so it has no field that
+// could carry a value from the file, and a field added without a
+// testkit constant fails here.
+func TestStatusJSON_ConfigProblemJSONTagsMatchTestkit(t *testing.T) {
+	var got []string
+	typ := reflect.TypeOf(availability.ConfigProblem{})
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+	}
+	want := []string{
+		testkit.ConfigProblemFieldFile,
+		testkit.ConfigProblemFieldProblem,
+		testkit.ConfigProblemFieldKey,
+		testkit.ConfigProblemFieldLine,
+		testkit.ConfigProblemFieldInstance,
+		testkit.ConfigProblemFieldMessage,
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ConfigProblem json keys = %v, want %v", got, want)
+	}
+}
+
+// TestStatusJSON_DeploymentModeWireValuesMatchTestkit guards the
+// testkit mode spellings against the production ones.
+func TestStatusJSON_DeploymentModeWireValuesMatchTestkit(t *testing.T) {
+	for mode, want := range map[availability.DeploymentMode]string{
+		availability.ModeEnforced:     testkit.StatusModeEnforced,
+		availability.ModeUndetermined: testkit.StatusModeUndetermined,
+	} {
+		if mode.String() != want {
+			t.Fatalf("mode %q has testkit spelling %q", mode, want)
+		}
+	}
 }

@@ -138,6 +138,10 @@
 // before serve launches. Use these builders rather than writing
 // connectors.yaml in a test; add a variant here when one is missing.
 //
+// HoldStoreWriteLock (store_writelock.go) makes another connection hold
+// a state directory's write lock, as a running serve's writer can, for
+// tests that pin a path which must not wait on it.
+//
 // # Parallel isolation
 //
 // Load calls testing.TB.TempDir() for the SQLite state directory (and,

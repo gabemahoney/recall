@@ -39,11 +39,22 @@ package main
 //     under "Health check" in docs/operator/setup.md (heartbeat time
 //     shown as "<time>").
 //
+// Deployment fields (SR-14.2, SR-3.4): a status carrying the mode and
+// a config problem round-trips through --json with exactly the testkit
+// key sets, and the table adds only the "mode: " line and the
+// "config problem: " line, after the path table and any upgrade line
+// and before the supervisor block. Every open-mode status (no mode, no
+// config problem) emits neither key nor line. The real `recall status`
+// against a config-error state directory is covered in
+// connectors_config_error_test.go.
+//
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress and
 // their constants) that the wire contract requires, and
 // internal/supervise only for the child names and recorded reason
-// texts the supervisor writes. It imports
+// texts the supervisor writes, and internal/config only for the
+// connectors config error and its formatter, which the config-problem
+// cases build their status from. It imports
 // neither the aggregator entry points nor the probe fan-out (nothing
 // under internal/availability that names Probe*, Aggregate*, or
 // StatusProvider). A future refactor that pulls those symbols into
@@ -62,6 +73,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -1002,5 +1014,232 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Deployment fields (SR-14.2, SR-3.4). The cases below carry a mode and
+// possibly a config problem; every case above is open mode and carries
+// neither.
+
+// deploymentStatusCase is one status with deployment fields, the
+// top-level and config_problem key sets --json must emit for it, and
+// the deployment lines the table must print.
+type deploymentStatusCase struct {
+	name        string
+	in          availability.Status
+	wantKeys    []string
+	problemKeys []string
+	wantLines   []string
+}
+
+// deploymentConfigProblem builds the status form of a config problem
+// the way serve and the CLI do: the message is the formatter's text.
+func deploymentConfigProblem(e *config.ConnectorsConfigError) *availability.ConfigProblem {
+	return &availability.ConfigProblem{
+		File:     e.Path,
+		Problem:  e.Problem.Code(),
+		Key:      e.Key,
+		Line:     e.Line,
+		Instance: e.Instance,
+		Message:  config.FormatConnectorsConfigError(e),
+	}
+}
+
+func deploymentStatusCases() []deploymentStatusCase {
+	path := config.ConnectorsConfigPath(os.TempDir())
+	keyLine := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigMalformedDuration, Key: "cycle_interval", Line: 4,
+	})
+	lineOnly := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigUnknownKey, Line: 7,
+	})
+	fileOnly := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigFileUnreadable,
+	})
+	missing := deploymentConfigProblem(&config.ConnectorsConfigError{
+		Path: path, Problem: config.ConnectorsConfigMissingWithInstanceData, Instance: testkit.ConnectorsInstanceWork,
+	})
+	up := availability.PathStatus{State: availability.StateOperational}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 2, Total: 5}
+	progDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	beat := supervisorBlockTime
+	sup := &availability.SupervisorStatus{
+		Heartbeat:       availability.SupervisorRunning,
+		LastHeartbeatAt: &beat,
+		Children:        []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}},
+	}
+	modeLine := func(m string) string { return testkit.StatusTableModePrefix + m }
+	problemLine := func(p *availability.ConfigProblem) string { return testkit.StatusTableConfigProblemPrefix + p.Message }
+	withKeys := func(base []string, extra ...string) []string {
+		return append(append([]string(nil), base...), extra...)
+	}
+	return []deploymentStatusCase{
+		{
+			name:      "connector_deployment",
+			in:        availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced},
+			wantKeys:  testkit.StatusTopLevelKeysConnectorDeployment,
+			wantLines: []string{modeLine(testkit.StatusModeEnforced)},
+		},
+		{
+			name: "connector_deployment_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced,
+			},
+			wantKeys:  withKeys(testkit.StatusTopLevelKeysConnectorDeployment, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			wantLines: []string{modeLine(testkit.StatusModeEnforced)},
+		},
+		{
+			name:        "config_problem_key_and_line",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: keyLine},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(keyLine)},
+		},
+		{
+			name:        "config_problem_line_only",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: lineOnly},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysLineOnly,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(lineOnly)},
+		},
+		{
+			name:        "config_problem_file_only",
+			in:          availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: fileOnly},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblem,
+			problemKeys: testkit.ConfigProblemKeysFileOnly,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(fileOnly)},
+		},
+		{
+			name: "config_problem_instance_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup,
+				Mode: availability.ModeUndetermined, ConfigProblem: missing,
+			},
+			wantKeys:    withKeys(testkit.StatusTopLevelKeysConfigProblem, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			problemKeys: testkit.ConfigProblemKeysInstance,
+			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(missing)},
+		},
+	}
+}
+
+// withoutDeployment returns s with its mode and config problem removed:
+// the open-mode status for the same service state.
+func withoutDeployment(s availability.Status) availability.Status {
+	s.Mode = ""
+	s.ConfigProblem = nil
+	return s
+}
+
+// TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys proves --json
+// carries the mode and config problem verbatim (round-trip DeepEqual),
+// with exactly the testkit top-level and config_problem key sets and
+// the testkit mode spelling.
+func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range deploymentStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			if mode, _ := m[testkit.StatusFieldMode].(string); mode != tc.in.Mode.String() {
+				t.Fatalf("--json %s = %q, want %q", testkit.StatusFieldMode, mode, tc.in.Mode)
+			}
+			if tc.problemKeys == nil {
+				return
+			}
+			cp, ok := m[testkit.StatusFieldConfigProblem].(map[string]any)
+			if !ok {
+				t.Fatalf("--json %s is %T, want an object", testkit.StatusFieldConfigProblem, m[testkit.StatusFieldConfigProblem])
+			}
+			if gotKeys, want := sortedKeys(cp), sortedCopy(tc.problemKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldConfigProblem, gotKeys, want)
+			}
+			if msg, _ := cp[testkit.ConfigProblemFieldMessage].(string); msg != tc.in.ConfigProblem.Message {
+				t.Fatalf("--json %s.%s = %q, want %q", testkit.StatusFieldConfigProblem, testkit.ConfigProblemFieldMessage, msg, tc.in.ConfigProblem.Message)
+			}
+		})
+	}
+}
+
+// TestStatusCLI_DeploymentTableLines pins the table's deployment lines:
+// "mode: <mode>" and, under a config problem, "config problem: <message>",
+// in that order, after the path table and any upgrade line and before
+// the supervisor block. Removing them leaves exactly the open-mode table
+// of the same service state, so they are the only addition.
+func TestStatusCLI_DeploymentTableLines(t *testing.T) {
+	for _, tc := range deploymentStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			var open bytes.Buffer
+			if err := renderStatusTable(&open, withoutDeployment(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(open): %v", err)
+			}
+			// The deployment lines sit where the supervisor block (or the
+			// end) begins in the open-mode table.
+			openOut := open.String()
+			cut := len(openOut)
+			if i := strings.Index(openOut, "\nsupervisor: "); i >= 0 {
+				cut = i + 1
+			}
+			want := openOut[:cut] + strings.Join(tc.wantLines, "\n") + "\n" + openOut[cut:]
+			if got := buf.String(); got != want {
+				t.Fatalf("table mismatch\n--- want ---\n%s\n--- got ---\n%s", want, got)
+			}
+		})
+	}
+}
+
+// TestStatusCLI_OpenModeHasNoDeploymentFields pins that an open-mode
+// status (every case above: no mode, no config problem, with or without
+// an upgrade or a supervisor block) emits neither deployment key in
+// --json and neither deployment line in the table.
+func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
+	var open []availability.Status
+	for _, tc := range statusCases() {
+		open = append(open, tc.in)
+	}
+	for _, tc := range supervisorTableCases() {
+		open = append(open, tc.in)
+	}
+	for i, s := range open {
+		var js bytes.Buffer
+		if err := renderStatusJSON(&js, s); err != nil {
+			t.Fatalf("case %d: renderStatusJSON: %v", i, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(js.Bytes(), &m); err != nil {
+			t.Fatalf("case %d: decode --json: %v", i, err)
+		}
+		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem} {
+			if _, ok := m[k]; ok {
+				t.Fatalf("case %d: open-mode --json has %q:\n%s", i, k, js.String())
+			}
+		}
+		var tb bytes.Buffer
+		if err := renderStatusTable(&tb, s); err != nil {
+			t.Fatalf("case %d: renderStatusTable: %v", i, err)
+		}
+		for _, l := range strings.Split(tb.String(), "\n") {
+			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) {
+				t.Fatalf("case %d: open-mode table has deployment line %q:\n%s", i, l, tb.String())
+			}
+		}
 	}
 }

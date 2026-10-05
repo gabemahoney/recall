@@ -193,6 +193,10 @@ type annotateConfig struct {
 	// IngestRefusalError contract. A nil checker is a no-op so unit
 	// tests that dial Annotate directly stay green.
 	ingest IngestChecker
+	// deployment, when non-nil, is the resolved deployment the access
+	// gate (access.go) checks first. Nil is open mode's no-op. Set via
+	// WithWriteDeployment by every surface.
+	deployment *Deployment
 }
 
 // WithIngestAvailability installs the SR-8 ingest-refusal gate on an
@@ -225,6 +229,12 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 	var cfg annotateConfig
 	for _, o := range opts {
 		o(&cfg)
+	}
+	// SR-11.3 access gate (steps 1 and 4): before the ingest gate,
+	// validation, item-reference resolution and any store access. No-op
+	// in open mode.
+	if err := checkAccessGate(cfg.deployment); err != nil {
+		return AnnotateResult{}, err
 	}
 	// SR-8 ingest-refusal gate (E15 D4). Runs FIRST so a caller hitting
 	// the gate never sees a downstream validation error mask the real
@@ -314,6 +324,10 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 // verbatim — the CLI passes WithIngestAvailability to inherit the
 // SR-8 gate in a standalone `recall annotate` process.
 func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, opts ...AnnotateOption) (AnnotateResult, error) {
+	// The access gate refuses before the store is opened.
+	if err := annotateAccessGate(opts); err != nil {
+		return AnnotateResult{}, err
+	}
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return AnnotateResult{}, err

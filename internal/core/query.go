@@ -183,6 +183,10 @@ type queryConfig struct {
 	// WithQueryLogging so only config + surfaces change there; the core
 	// capture wiring reads the resolved flag via queryLoggingEnabled().
 	loggingDisabled bool
+	// deployment, when non-nil, is the resolved deployment the access
+	// gate (access.go) checks before anything else the query does. Nil
+	// is open mode's no-op. Set via WithDeployment by every surface.
+	deployment *Deployment
 }
 
 // queryLoggingEnabled reports whether the SR-3 capture stage should run
@@ -284,6 +288,11 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	var cfg queryConfig
 	for _, o := range opts {
 		o(&cfg)
+	}
+	// SR-11.3 access gate (steps 1 and 4): before the availability gate,
+	// mode resolution and any store read. No-op in open mode.
+	if err := checkAccessGate(cfg.deployment); err != nil {
+		return nil, err
 	}
 	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
 	// modes — semantic, lexical, hybrid, browse — refuse with byte-
@@ -611,6 +620,10 @@ func browseNoPairsTotal(ctx context.Context, s *store.Store, f Filter) (int64, e
 // Options forward verbatim to Query so the CLI can inject the TEI
 // embedder without QueryStateDir knowing anything about backends.
 func QueryStateDir(ctx context.Context, stateDir string, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
+	// The access gate refuses before the store is opened.
+	if err := queryAccessGate(opts); err != nil {
+		return nil, err
+	}
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return nil, err

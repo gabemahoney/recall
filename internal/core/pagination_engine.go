@@ -64,6 +64,14 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 	// not the latency origin).
 	entry := time.Now()
 
+	// SR-11.3 access gate (steps 1 and 4). First of all: before
+	// validation, cursor decode, request-id minting, the availability
+	// gate and any store read or write, so a refusal carries nothing
+	// and writes no query_log row. No-op in open mode.
+	if err := queryAccessGate(opts); err != nil {
+		return nil, err
+	}
+
 	k, maxTotal, err := validatePageRequest(req)
 	if err != nil {
 		return nil, err
@@ -476,6 +484,10 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, opts ...Que
 // the store, runs QueryPage, closes. This is the seam the CLI imports
 // so cmd/recall stays clear of internal/store (SR-7.1).
 func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, opts ...QueryOption) (*Page, error) {
+	// The access gate refuses before the store is opened.
+	if err := queryAccessGate(opts); err != nil {
+		return nil, err
+	}
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return nil, err

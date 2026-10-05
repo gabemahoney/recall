@@ -867,6 +867,16 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		// second content block. Empty id (refused continuation of a
 		// pre-feature cursor) → no line, payload byte-identical to today.
 		// Non-refusal errors keep flowing through reshapeQueryError.
+		//
+		// SR-11.3 access refusal (config error, caller identity
+		// missing): the bare fixed text — no tool-name prefix, no
+		// request_id line — byte-identical to the CLI's text after its
+		// "recall: " prefix. A closure return, so never recorded as an
+		// mcp_handler rejection.
+		var access *core.AccessRefusalError
+		if errors.As(qerr, &access) {
+			return toolError(access.Text), nil
+		}
 		var refusal *core.QueryRefusalError
 		if errors.As(qerr, &refusal) {
 			msg := refusal.Reason
@@ -916,6 +926,12 @@ func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFu
 		Entries: entries,
 	})
 	if aerr != nil {
+		// SR-11.3 access refusal: the bare fixed text, as in
+		// handleQuery (no prefix, no request_id line, not recorded).
+		var access *core.AccessRefusalError
+		if errors.As(aerr, &access) {
+			return toolError(access.Text), nil
+		}
 		// SR-8 ingest-refusal (E15 D4): return the bare reason string
 		// with NO "recall_annotate:" prefix so the tool error text
 		// carries the reason CONSTANT verbatim. Same identity property

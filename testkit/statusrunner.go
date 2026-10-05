@@ -28,8 +28,9 @@ package testkit
 // by path (query.state, query.reason, ingest.state, ingest.reason,
 // upgrade presence and fields, supervisor presence, and inside the
 // supervisor block down to one child's field, such as
-// supervisor.children[0].backoff.delay) — the SR-10.2 acceptance rule
-// "reports which surface diverged" answered concretely.
+// supervisor.children[0].backoff.delay; then mode, and config_problem
+// presence and fields, such as config_problem.line) — the SR-10.2
+// acceptance rule "reports which surface diverged" answered concretely.
 //
 // # Raw output
 //
@@ -209,11 +210,12 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade, Supervisor). The diff walker below refines
-// a DeepEqual=false verdict into the first diverging field's path —
-// inside the supervisor block too, down to one child's field (for
-// example "supervisor.children[0].last_exit.code" or
-// "supervisor.children[0].device.mig_device_index") — so the diagnostic
+// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem). The diff
+// walker below refines a DeepEqual=false verdict into the first
+// diverging field's path — inside the supervisor block too, down to one
+// child's field (for example "supervisor.children[0].last_exit.code" or
+// "supervisor.children[0].device.mig_device_index"), and inside the
+// config problem (for example "config_problem.key") — so the diagnostic
 // tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
@@ -258,7 +260,8 @@ type statusDiff struct {
 }
 
 // firstStatusDiff walks the availability.Status shape in JSON
-// serialization order (query, ingest, upgrade, supervisor) and returns
+// serialization order (query, ingest, upgrade, supervisor, mode,
+// config_problem) and returns
 // the first diverging field. Optional sub-objects are checked for
 // presence before their fields; a presence difference reports
 // "nil" / "present".
@@ -276,6 +279,10 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	}
 	if w.presence(StatusFieldSupervisor, a.Supervisor != nil, b.Supervisor != nil) {
 		w.supervisor(StatusFieldSupervisor, a.Supervisor, b.Supervisor)
+	}
+	w.quoted(StatusFieldMode, a.Mode.String(), b.Mode.String())
+	if w.presence(StatusFieldConfigProblem, a.ConfigProblem != nil, b.ConfigProblem != nil) {
+		w.configProblem(StatusFieldConfigProblem, a.ConfigProblem, b.ConfigProblem)
 	}
 	if w.found != nil {
 		return *w.found
@@ -372,6 +379,16 @@ func (w *statusDiffWalker) child(path string, a, b availability.SupervisorChild)
 			w.str(d+SupervisorDeviceFieldMIGDeviceIndex, fmt.Sprint(*a.Device.MIGDeviceIndex), fmt.Sprint(*b.Device.MIGDeviceIndex))
 		}
 	}
+}
+
+func (w *statusDiffWalker) configProblem(path string, a, b *availability.ConfigProblem) {
+	p := path + "."
+	w.quoted(p+ConfigProblemFieldFile, a.File, b.File)
+	w.quoted(p+ConfigProblemFieldProblem, a.Problem, b.Problem)
+	w.quoted(p+ConfigProblemFieldKey, a.Key, b.Key)
+	w.str(p+ConfigProblemFieldLine, fmt.Sprint(a.Line), fmt.Sprint(b.Line))
+	w.quoted(p+ConfigProblemFieldInstance, a.Instance, b.Instance)
+	w.quoted(p+ConfigProblemFieldMessage, a.Message, b.Message)
 }
 
 // quotedList compares two string lists, rendering each as a quoted

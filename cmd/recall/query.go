@@ -283,6 +283,23 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Intent: intent,
 			}
 
+			// SR-13 deployment, resolved on EVERY invocation (SR-3.2):
+			// connectors.yaml and the latch are read now, and a valid
+			// file declaring an instance sets the latch. Then the
+			// SR-11.3 access gate, before the availability provider is
+			// opened or consulted: a refusal prints exactly
+			// "recall: <text>" (no request_id line) and exits 1, and is
+			// left unstamped so no invocation-log row is written. The
+			// same deployment rides into core below, whose gate makes
+			// the same decision. Open mode passes straight through.
+			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
+			if err != nil {
+				return err
+			}
+			if err := deployment.CheckMessageAccess(); err != nil {
+				return err
+			}
+
 			// SR-4.2 availability gate: every process that runs a
 			// query must consult the SR-8 provider before mode
 			// dispatch so a down query path refuses ALL modes with
@@ -300,6 +317,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq,
+				core.WithDeployment(deployment),
 				core.WithSurface(core.SurfaceCLI),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),

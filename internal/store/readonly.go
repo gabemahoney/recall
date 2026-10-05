@@ -15,8 +15,8 @@ package store
 // leaves the file's bytes and user_version as it found them and
 // creates no database where none existed.
 //
-// withReadOnlyDB is the shared open: the instance-data probe below
-// uses it, and later read-only reads (the enforcement latch) reuse it.
+// withReadOnlyDB is the shared open: the instance-data probe below and
+// the read-only enforcement-latch read (latch.go) use it.
 //
 // The database is in WAL mode, and SQLite reads a WAL database through
 // its -wal and -shm companion files. When they are absent (no process
@@ -32,8 +32,10 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"sort"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/ident"
 )
 
 // connectorSchemaVersion is the user_version at which the connector
@@ -102,34 +104,103 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 // (withReadOnlyDB). A missing database file, or one whose schema
 // predates the connector tables (user_version below 8), yields an
 // empty set and no error.
+//
+// # Cost
+//
+// One-shot CLI commands run this probe on every invocation (through the
+// deployment resolver), so it never scans every connector item. Item
+// sources are enumerated by a skip-scan over the items (source,
+// external_id) index, one index seek per distinct source. Only a source
+// that is a valid instance name (internal/ident) can be a connector
+// instance (core stores a connector item under its validated instance
+// name), so other sources, the reserved legacy Slack source among them,
+// are skipped without reading their items. For each remaining source an
+// EXISTS stops at its first connector item. Posters are read through
+// their instance index; memberships, which have none, are scanned.
 func InstanceDataNames(ctx context.Context, stateDir string) ([]string, error) {
-	names := make([]string, 0)
+	var names []string
 	_, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
 		if version < connectorSchemaVersion {
 			return nil
 		}
-		rows, err := db.QueryContext(ctx, `
-			SELECT i.source FROM connector_items ci JOIN items i ON i.id = ci.item_id
-			UNION
-			SELECT instance FROM posters
-			UNION
-			SELECT instance FROM memberships
-			ORDER BY 1 ASC`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return fmt.Errorf("scan: %w", err)
-			}
-			names = append(names, name)
-		}
-		return rows.Err()
+		var err error
+		names, err = instanceDataNames(ctx, db)
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store.InstanceDataNames: %w", err)
 	}
+	if names == nil {
+		names = make([]string, 0)
+	}
 	return names, nil
+}
+
+// instanceDataNames is InstanceDataNames over an open handle at schema
+// version 8 or later.
+func instanceDataNames(ctx context.Context, db *sql.DB) ([]string, error) {
+	found := map[string]bool{}
+
+	sources, err := queryStrings(ctx, db, `
+		WITH RECURSIVE src(s) AS (
+			SELECT MIN(source) FROM items
+			UNION ALL
+			SELECT (SELECT MIN(source) FROM items WHERE source > src.s) FROM src WHERE src.s IS NOT NULL
+		)
+		SELECT s FROM src WHERE s IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("item sources: %w", err)
+	}
+	for _, source := range sources {
+		if ident.ValidateInstanceName(source) != nil {
+			continue
+		}
+		var has bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM items i JOIN connector_items ci ON ci.item_id = i.id
+				WHERE i.source = ?)`, source).Scan(&has); err != nil {
+			return nil, fmt.Errorf("connector items of a source: %w", err)
+		}
+		if has {
+			found[source] = true
+		}
+	}
+
+	others, err := queryStrings(ctx, db, `
+		SELECT DISTINCT instance FROM posters
+		UNION
+		SELECT DISTINCT instance FROM memberships`)
+	if err != nil {
+		return nil, fmt.Errorf("poster and membership instances: %w", err)
+	}
+	for _, name := range others {
+		found[name] = true
+	}
+
+	names := make([]string, 0, len(found))
+	for name := range found {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// queryStrings runs a one-column query and returns its values in row
+// order.
+func queryStrings(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }

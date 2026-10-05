@@ -98,11 +98,70 @@ type UpgradeProgress struct {
 // Supervisor is the supervisor block (SR-16.4): a pointer for the same
 // reason, so a state directory no supervisor has written to leaves the
 // JSON encoding byte-identical to the pre-supervisor shape (SR-14.1).
+//
+// Mode and ConfigProblem (SR-14.2, SR-3.4) appear only in a connector
+// deployment or under a recall config problem: Mode is "enforced" in a
+// connector deployment and "undetermined" when a config problem leaves
+// the mode undecided, and ConfigProblem describes that problem. Both are
+// omitted in open mode, so open-mode status stays byte-identical
+// (SR-14.1).
 type Status struct {
-	Query      PathStatus        `json:"query"`
-	Ingest     PathStatus        `json:"ingest"`
-	Upgrade    *UpgradeProgress  `json:"upgrade,omitempty"`
-	Supervisor *SupervisorStatus `json:"supervisor,omitempty"`
+	Query         PathStatus        `json:"query"`
+	Ingest        PathStatus        `json:"ingest"`
+	Upgrade       *UpgradeProgress  `json:"upgrade,omitempty"`
+	Supervisor    *SupervisorStatus `json:"supervisor,omitempty"`
+	Mode          DeploymentMode    `json:"mode,omitempty"`
+	ConfigProblem *ConfigProblem    `json:"config_problem,omitempty"`
+}
+
+// DeploymentMode is the enforcement mode status reports (SR-13.1,
+// SR-14.2). The zero value (open mode) is never emitted.
+type DeploymentMode string
+
+// Deployment modes on the wire. A later visibility config adds
+// "disabled".
+const (
+	// ModeEnforced: a connector deployment (an instance is configured,
+	// or the enforcement latch is set).
+	ModeEnforced DeploymentMode = "enforced"
+
+	// ModeUndetermined: a recall config file is invalid, or
+	// connectors.yaml is missing while the database holds instance
+	// data, so the mode cannot be decided (SR-3.4).
+	ModeUndetermined DeploymentMode = "undetermined"
+)
+
+// String returns the wire spelling of m.
+func (m DeploymentMode) String() string { return string(m) }
+
+// ConfigProblem is a recall config problem as status reports it
+// (SR-3.4): the file, the kind of problem and where it is. It never
+// carries a value from the file.
+type ConfigProblem struct {
+	// File is the path of the file with the problem.
+	File string `json:"file"`
+
+	// Problem is the problem kind's stable code, for example
+	// "unknown_key" (config.ConnectorsConfigProblem.Code).
+	Problem string `json:"problem"`
+
+	// Key is the schema key the problem is at, for example
+	// "instances[0].name". Absent when none applies.
+	Key string `json:"key,omitempty"`
+
+	// Line is the 1-based line of the problem. Absent when none
+	// applies or is known.
+	Line int `json:"line,omitempty"`
+
+	// Instance is, for a name-permanence problem, the instance that
+	// holds data in the database but has no entry in the file. The
+	// name comes from the database, not the file. Absent otherwise.
+	Instance string `json:"instance,omitempty"`
+
+	// Message is the problem's one-line text, the same text serve's
+	// refusal and the CLI and MCP read refusals show
+	// (config.FormatConnectorsConfigError).
+	Message string `json:"message"`
 }
 
 // SupervisorVerdict is the supervisor heartbeat verdict on the wire.

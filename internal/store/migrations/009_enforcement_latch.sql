@@ -1,0 +1,53 @@
+-- 009_enforcement_latch.sql — the enforcement latch (SR-13.2, SR-2.1,
+-- SR-2.2).
+--
+-- One new table. No existing table is touched.
+--
+--   enforcement_latch  holds the latch. A row present means the latch is
+--                      set: the state directory is a connector
+--                      deployment from then on, whatever connectors.yaml
+--                      later says (SR-13.1). No row means unset.
+--
+-- recall sets the latch the first time any recall process resolves the
+-- deployment from a valid connectors.yaml that declares at least one
+-- instance, enabled or not (store.SetEnforcementLatch). It is never
+-- cleared: removing connectors.yaml never returns the state directory to
+-- open mode.
+--
+-- Timestamps are UTC unix seconds, the repo convention (001, 005, 006,
+-- 007, 008). set_at is the time the latch was FIRST set; setting it
+-- again changes nothing.
+--
+-- A database that predates this migration has no latch table and reads
+-- as unset (store.ReadEnforcementLatch); the read-only read runs no
+-- migration and creates nothing.
+--
+-- # Enforced by the schema
+--
+--   • id is the PRIMARY KEY, so a second set of the same row is a
+--     conflict the setter ignores (INSERT ... ON CONFLICT DO NOTHING),
+--     and set_at keeps the first value.
+--   • set_at is NOT NULL.
+--
+-- # DELIBERATELY UNENFORCED CONSTRAINTS (application-enforced)
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: the table holds at most one row,
+-- with id = 1. The setter writes only that row; there is no CHECK on
+-- id, so the readers treat ANY row as "set" (and the earliest set_at as
+-- the first-set time) rather than relying on id = 1. A CHECK can never
+-- be relaxed without a table rebuild, and tables are never rebuilt
+-- (SR-2.1).
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: the latch is never cleared
+-- (SR-13.2). No code path deletes or updates the row: the store exposes
+-- a set and two reads and nothing else. There is no DELETE or UPDATE
+-- trigger; the never-clear rule is the application's, as 008's
+-- never-deleted memberships are.
+
+------------------------------------------------------------------------
+-- Enforcement latch (SR-13.2)
+------------------------------------------------------------------------
+CREATE TABLE enforcement_latch (
+    id      INTEGER PRIMARY KEY,   -- always 1 (application-enforced)
+    set_at  INTEGER NOT NULL       -- unix seconds, the first set
+);
