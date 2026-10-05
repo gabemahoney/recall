@@ -1,7 +1,8 @@
 package main
 
 // CLI behaviour under a connectors.yaml config error (SR-3.4, SR-3.2,
-// SR-14.1, SR-14.2), driven in-process through Execute with isolate().
+// SR-14.1, SR-14.2), driven in-process through Execute with
+// isolateConnectorCLI().
 //
 // A representative subset of the config-error states (the full set of
 // file-level problem kinds is pinned by internal/config's tests):
@@ -49,8 +50,22 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// isolateConnectorCLI is isolate plus the env of a connector CLI test:
+// status's chunker probe dials a fake llama-server rather than the
+// loopback default, and the legacy Slack tail is unconfigured whatever
+// the parent env holds.
+func isolateConnectorCLI(t *testing.T) {
+	t.Helper()
+	isolate(t)
+	t.Setenv(config.LLMEndpointEnvVar, testkit.StartFakeLlamaServer(t).URL)
+	t.Setenv(slack.AppTokenEnvVar, "")
+	t.Setenv(slack.BotTokenEnvVar, "")
+	t.Setenv(slack.BackfillTokenEnvVar, "")
+}
 
 // configErrorQueryText is the query text of the ranked-mode
 // invocations; generic, not corpus content.
@@ -188,7 +203,7 @@ func sortedCopy(s []string) []string {
 func TestConnectorsConfigError_CLI(t *testing.T) {
 	for _, sc := range configErrorStates() {
 		t.Run(sc.name, func(t *testing.T) {
-			isolate(t)
+			isolateConnectorCLI(t)
 			stateDir, planted := sc.setup(t)
 			if len(planted) == 0 {
 				t.Fatalf("state %q plants no value to check", sc.name)
@@ -272,7 +287,7 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 // step rewrites the file in a state directory holding instance data,
 // and the very next query reflects it, in both directions.
 func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
-	isolate(t)
+	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
 	steps := []struct {
 		name    string
@@ -316,7 +331,7 @@ func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
 // lock, as a running serve's writer can (SR-14.1: status never
 // refuses). The latch keeps its first-set time.
 func TestStatus_LatchedDeploymentUnderHeldWriteLock(t *testing.T) {
-	isolate(t)
+	isolateConnectorCLI(t)
 	stateDir := t.TempDir()
 	testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl")).Write(t, stateDir)
 	statusJSON(t, stateDir, nil) // the first invocation sets the latch

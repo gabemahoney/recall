@@ -1,0 +1,928 @@
+package serve_test
+
+// Scope: the connector scheduler (SR-4.2 serve wiring) through its
+// seams: the runner factory, the scheduler clock and log, and
+// Runtime.StartConnectors. Pinned here:
+//
+//   - settings pass-through: the configured cycle_interval,
+//     backfill_budget and poster_refresh_period (or their defaults)
+//     reach every enabled instance's runner, and the production factory
+//     hands them, and the scheduler clock, to the real cycle runner;
+//   - isolation: a panicking, failing or unbuildable instance is
+//     logged (a panic with its stack), rebuilt one cycle_interval
+//     later, and never disturbs another instance's loop;
+//   - stop: the loops end when the start context ends or Stop is
+//     called, a restart wait included, and Stop is bounded by its own
+//     context even when a loop ignores cancellation;
+//   - nothing runs with no enabled instance, in open mode or under a
+//     config error, and StartConnectors refuses until the ingest gate
+//     is bound; Runtime.Close stops the loops.
+//
+// End-to-end cycling of real instances, disabled instances and health
+// in status are pinned in test/acceptance. The runner's own cycle
+// rules (budget, poster refresh, health) are Epic 9's, pinned in
+// internal/connector.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/connector"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// waitBudget bounds every wait on a scheduler goroutine. Tests finish
+// far sooner; it only turns a hang into a failure.
+const waitBudget = 5 * time.Second
+
+// testCycle is the non-default cycle_interval the tests configure.
+const testCycle = 3 * time.Second
+
+// ---------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------
+
+// lockedBuffer is a log writer safe to read while scheduler goroutines
+// write to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// loopFunc adapts a function to serve.ConnectorLoop.
+type loopFunc func(ctx context.Context, interval time.Duration) error
+
+func (f loopFunc) Run(ctx context.Context, interval time.Duration) error { return f(ctx, interval) }
+
+// parkedLoop reports the interval it was run with, then runs until its
+// context ends, as a healthy *connector.Runner loop does.
+type parkedLoop struct {
+	running  chan time.Duration
+	returned chan struct{}
+}
+
+func newParkedLoop() *parkedLoop {
+	return &parkedLoop{running: make(chan time.Duration, 1), returned: make(chan struct{})}
+}
+
+func (l *parkedLoop) Run(ctx context.Context, interval time.Duration) error {
+	l.running <- interval
+	<-ctx.Done()
+	close(l.returned)
+	return nil
+}
+
+// build is one call of the recording factory.
+type build struct {
+	sink     *core.IngestSink
+	settings serve.ConnectorInstanceSettings
+	clock    core.Clock
+	log      io.Writer
+}
+
+// recordingFactory is a serve.ConnectorRunnerFactory that records each
+// call and returns the loop behave picks for an instance's nth build
+// (1-based).
+type recordingFactory struct {
+	behave func(name string, n int) (serve.ConnectorLoop, error)
+
+	mu     sync.Mutex
+	builds []build
+	counts map[string]int
+}
+
+func (f *recordingFactory) factory(sink *core.IngestSink, s serve.ConnectorInstanceSettings, clock core.Clock, log io.Writer) (serve.ConnectorLoop, error) {
+	f.mu.Lock()
+	f.builds = append(f.builds, build{sink: sink, settings: s, clock: clock, log: log})
+	if f.counts == nil {
+		f.counts = map[string]int{}
+	}
+	f.counts[s.Instance.Name]++
+	n := f.counts[s.Instance.Name]
+	f.mu.Unlock()
+	return f.behave(s.Instance.Name, n)
+}
+
+func (f *recordingFactory) Builds() []build {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]build(nil), f.builds...)
+}
+
+func (f *recordingFactory) Count(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counts[name]
+}
+
+// parkedFactory returns a factory whose first build of each named
+// instance is that instance's parked loop; any rebuild is a test
+// failure.
+func parkedFactory(t *testing.T, loops map[string]*parkedLoop) *recordingFactory {
+	return &recordingFactory{behave: func(name string, n int) (serve.ConnectorLoop, error) {
+		l, ok := loops[name]
+		if !ok || n != 1 {
+			t.Errorf("unexpected build %d of instance %q", n, name)
+			return nil, errors.New("unexpected build")
+		}
+		return l, nil
+	}}
+}
+
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+
+// connectorsSpec is two enabled jsonl instances, work then home, and
+// one disabled one, with the given durations (empty = unset).
+func connectorsSpec(t *testing.T, cycle, budget, refresh string) testkit.ConnectorsSpec {
+	t.Helper()
+	dir := t.TempDir()
+	in := func(name string, enabled *bool) testkit.ConnectorsInstanceSpec {
+		return testkit.ConnectorsInstanceSpec{
+			Name: name, Kind: config.ConnectorKindJSONL, Enabled: enabled,
+			Path: filepath.Join(dir, name+".jsonl"),
+		}
+	}
+	return testkit.ConnectorsSpec{
+		Instances: []testkit.ConnectorsInstanceSpec{
+			in(testkit.ConnectorsInstanceWork, nil),
+			in(testkit.ConnectorsInstanceHome, nil),
+			in(testkit.ConnectorsInstanceDisabled, testkit.JSONLBool(false)),
+		},
+		CycleInterval: cycle, BackfillBudget: budget, PosterRefreshPeriod: refresh,
+	}
+}
+
+// parseConnectors loads spec the way serve does (defaults filled in).
+func parseConnectors(t *testing.T, spec testkit.ConnectorsSpec) config.ConnectorsConfig {
+	t.Helper()
+	cfg, err := config.ParseConnectorsConfig(config.ConnectorsConfigPath(t.TempDir()), spec.Render())
+	if err != nil {
+		t.Fatalf("ParseConnectorsConfig: %v\n%s", err, spec.Render())
+	}
+	return cfg
+}
+
+// threeInstances is connectorsSpec with a 3s cycle_interval and default
+// budget and refresh.
+func threeInstances(t *testing.T) config.ConnectorsConfig {
+	t.Helper()
+	return parseConnectors(t, connectorsSpec(t, testCycle.String(), "", ""))
+}
+
+func newScheduler(t *testing.T, sink *core.IngestSink, cfg config.ConnectorsConfig, opts ...serve.ConnectorSchedulerOption) *serve.ConnectorScheduler {
+	t.Helper()
+	s, err := serve.NewConnectorScheduler(sink, cfg, opts...)
+	if err != nil {
+		t.Fatalf("NewConnectorScheduler: %v", err)
+	}
+	return s
+}
+
+// stopScheduler stops s and requires every loop to have returned.
+func stopScheduler(t *testing.T, s *serve.ConnectorScheduler) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), waitBudget)
+	defer cancel()
+	if err := s.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func recvInterval(t *testing.T, ch <-chan time.Duration, what string) time.Duration {
+	t.Helper()
+	select {
+	case d := <-ch:
+		return d
+	case <-time.After(waitBudget):
+		t.Fatalf("%s: loop never ran", what)
+		return 0
+	}
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(waitBudget):
+		t.Fatalf("%s: not done within %s", what, waitBudget)
+	}
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitFor polls cond until it holds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(waitBudget)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not within %s", what, waitBudget)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// openRuntime is a Runtime over a fresh store in a temp directory with
+// dep as its resolved deployment, and a 5s per-worker stop budget.
+// Cleanup closes it.
+func openRuntime(t *testing.T, dep core.Deployment) *serve.Runtime {
+	t.Helper()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rt := &serve.Runtime{Store: s, Deployment: dep}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	return rt
+}
+
+func connectorDeployment(cfg config.ConnectorsConfig) core.Deployment {
+	return core.Deployment{Kind: core.DeploymentConnector, Config: core.DeploymentConfig{Connectors: cfg}}
+}
+
+func startedLine(name string) string {
+	return fmt.Sprintf("recall serve: connector instance %q (%s) started: cycle interval %s\n", name, config.ConnectorKindJSONL, testCycle)
+}
+
+// ---------------------------------------------------------------------
+// Settings pass-through
+// ---------------------------------------------------------------------
+
+func TestConnectorScheduler_SettingsReachEveryEnabledInstance(t *testing.T) {
+	cases := []struct {
+		name                         string
+		cycle, budget, refresh       string
+		wantCycle, wantBudget, wantP time.Duration
+	}{
+		{
+			name:  "configured values",
+			cycle: "3s", budget: "1s", refresh: "7m",
+			wantCycle: 3 * time.Second, wantBudget: time.Second, wantP: 7 * time.Minute,
+		},
+		{
+			name:       "unset values take the defaults",
+			wantCycle:  config.DefaultConnectorCycleInterval,
+			wantBudget: config.DefaultBackfillBudget(config.DefaultConnectorCycleInterval),
+			wantP:      config.DefaultPosterRefreshPeriod,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := parseConnectors(t, connectorsSpec(t, tc.cycle, tc.budget, tc.refresh))
+			h := testkit.OpenEmptyStore(t)
+			clk := testkit.NewTestClock(time.Time{})
+			log := &lockedBuffer{}
+			loops := map[string]*parkedLoop{
+				testkit.ConnectorsInstanceWork: newParkedLoop(),
+				testkit.ConnectorsInstanceHome: newParkedLoop(),
+			}
+			f := parkedFactory(t, loops)
+			sched := newScheduler(t, h.Sink, cfg,
+				serve.WithConnectorRunnerFactory(f.factory),
+				serve.WithConnectorSchedulerClock(clk),
+				serve.WithConnectorSchedulerLog(log))
+
+			// The enabled instances, in configuration order, each with
+			// the deployment-wide settings.
+			enabled := cfg.Enabled()
+			want := make([]serve.ConnectorInstanceSettings, 0, len(enabled))
+			for _, in := range enabled {
+				want = append(want, serve.ConnectorInstanceSettings{
+					Instance:      in,
+					CycleInterval: tc.wantCycle,
+					Settings:      connector.Settings{BackfillBudget: tc.wantBudget, PosterRefreshPeriod: tc.wantP},
+				})
+			}
+			got := sched.Instances()
+			if len(got) != 2 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Instances() = %+v\nwant %+v", got, want)
+			}
+
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			for name, l := range loops {
+				if d := recvInterval(t, l.running, name); d != tc.wantCycle {
+					t.Errorf("instance %q loop run with interval %s, want %s", name, d, tc.wantCycle)
+				}
+			}
+			stopScheduler(t, sched)
+			for name, l := range loops {
+				if !isClosed(l.returned) {
+					t.Errorf("instance %q loop still running after Stop", name)
+				}
+			}
+
+			builds := f.Builds()
+			if len(builds) != len(want) {
+				t.Fatalf("factory built %d loops, want %d (one per enabled instance)", len(builds), len(want))
+			}
+			byName := map[string]serve.ConnectorInstanceSettings{}
+			for _, w := range want {
+				byName[w.Instance.Name] = w
+			}
+			for _, b := range builds {
+				w, ok := byName[b.settings.Instance.Name]
+				if !ok {
+					t.Errorf("factory built instance %q, which is not enabled", b.settings.Instance.Name)
+					continue
+				}
+				if b.settings != w {
+					t.Errorf("instance %q settings = %+v, want %+v", w.Instance.Name, b.settings, w)
+				}
+				if b.sink != h.Sink {
+					t.Errorf("instance %q: factory got another sink, want the scheduler's", w.Instance.Name)
+				}
+				if b.clock != core.Clock(clk) {
+					t.Errorf("instance %q: factory got clock %T, want the scheduler clock", w.Instance.Name, b.clock)
+				}
+				if b.log != io.Writer(log) {
+					t.Errorf("instance %q: factory got log %T, want the scheduler log", w.Instance.Name, b.log)
+				}
+			}
+			if n := f.Count(testkit.ConnectorsInstanceDisabled); n != 0 {
+				t.Errorf("disabled instance built %d times, want 0", n)
+			}
+		})
+	}
+}
+
+// TestNewConnectorRunner_HandsSettingsAndClockToTheCycleRunner pins the
+// production factory's half of the pass-through: the runner it builds
+// cycles on the scheduler clock, with the instance's backfill_budget
+// and poster_refresh_period. Each is observed through one rule of the
+// runner (Epic 9): a zero budget starts no backfill page, and a full
+// poster refresh recurs once the period has passed on the clock.
+func TestNewConnectorRunner_HandsSettingsAndClockToTheCycleRunner(t *testing.T) {
+	const refresh = 7 * time.Minute
+	newRunner := func(t *testing.T, budget time.Duration) (*connector.Runner, *testkit.TestClock) {
+		t.Helper()
+		h := testkit.OpenEmptyStore(t)
+		path := testkit.WriteJSONLSource(t, testkit.JSONLFixtureBytes(t, testkit.JSONLFixtureMain))
+		clk := testkit.NewTestClock(time.Time{})
+		loop, err := serve.NewConnectorRunner(h.Sink, serve.ConnectorInstanceSettings{
+			Instance: config.ConnectorInstanceConfig{
+				Name: testkit.ConnectorsInstanceWork, Kind: config.ConnectorKindJSONL, Enabled: true, Path: path,
+			},
+			CycleInterval: testCycle,
+			Settings:      connector.Settings{BackfillBudget: budget, PosterRefreshPeriod: refresh},
+		}, clk, io.Discard)
+		if err != nil {
+			t.Fatalf("NewConnectorRunner: %v", err)
+		}
+		r, ok := loop.(*connector.Runner)
+		if !ok {
+			t.Fatalf("NewConnectorRunner returned %T, want *connector.Runner", loop)
+		}
+		if got := r.Instance().Name(); got != testkit.ConnectorsInstanceWork {
+			t.Fatalf("runner instance = %q, want %q", got, testkit.ConnectorsInstanceWork)
+		}
+		return r, clk
+	}
+	ctx := context.Background()
+
+	t.Run("backfill_budget and the clock", func(t *testing.T) {
+		r, clk := newRunner(t, 0)
+		rep := r.Cycle(ctx)
+		if !rep.Started.Equal(clk.Now()) {
+			t.Errorf("cycle started at %s, want the scheduler clock's %s", rep.Started, clk.Now())
+		}
+		if rep.BackfillPages != 0 || len(rep.Messages) != 0 {
+			t.Errorf("zero budget: %d backfill pages, messages %v; want none", rep.BackfillPages, rep.Messages)
+		}
+
+		r, _ = newRunner(t, time.Second)
+		if rep := r.Cycle(ctx); rep.BackfillPages == 0 || rep.Messages[core.MessageCreated] == 0 {
+			t.Errorf("1s budget: %d backfill pages, messages %v; want the source backfilled", rep.BackfillPages, rep.Messages)
+		}
+	})
+
+	t.Run("poster_refresh_period", func(t *testing.T) {
+		r, clk := newRunner(t, time.Second)
+		if got := r.Cycle(ctx).PosterRefresh; got != connector.PosterRefreshFull {
+			t.Fatalf("first cycle poster refresh = %q, want %q", got, connector.PosterRefreshFull)
+		}
+		clk.Advance(refresh - time.Second)
+		if got := r.Cycle(ctx).PosterRefresh; got != connector.PosterRefreshObserved {
+			t.Errorf("cycle within the period: poster refresh = %q, want %q", got, connector.PosterRefreshObserved)
+		}
+		clk.Advance(time.Second)
+		if got := r.Cycle(ctx).PosterRefresh; got != connector.PosterRefreshFull {
+			t.Errorf("cycle once the period passed: poster refresh = %q, want %q", got, connector.PosterRefreshFull)
+		}
+	})
+}
+
+func TestNewConnectorRunner_RefusesUnknownKind(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	_, err := serve.NewConnectorRunner(h.Sink, serve.ConnectorInstanceSettings{
+		Instance:      config.ConnectorInstanceConfig{Name: testkit.ConnectorsInstanceWork, Kind: "imap", Enabled: true, Path: "/dev/null"},
+		CycleInterval: testCycle,
+	}, testkit.NewTestClock(time.Time{}), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), `unsupported connector kind "imap"`) {
+		t.Fatalf("NewConnectorRunner(kind imap) error = %v, want unsupported connector kind", err)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Isolation and restart
+// ---------------------------------------------------------------------
+
+const injectedLoopPanic = "injected connector loop panic"
+
+// raiseLoopPanic is the named frame the injected panic comes from, so
+// the logged stack can be checked for the panic site.
+func raiseLoopPanic() { panic(injectedLoopPanic) }
+
+func TestConnectorScheduler_FailedInstanceRestartsAndOthersKeepCycling(t *testing.T) {
+	work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+	prefix := fmt.Sprintf("recall serve: connector instance %q: ", work)
+	cases := []struct {
+		name string
+		// fail is work's first build: it returns the failing loop, or
+		// fails (or panics) itself.
+		fail    func() (serve.ConnectorLoop, error)
+		wantLog string
+		stack   bool
+	}{
+		{
+			name: "loop panics",
+			fail: func() (serve.ConnectorLoop, error) {
+				return loopFunc(func(context.Context, time.Duration) error { raiseLoopPanic(); return nil }), nil
+			},
+			wantLog: prefix + "recovered panic: " + injectedLoopPanic + "\n",
+			stack:   true,
+		},
+		{
+			name:    "factory panics",
+			fail:    func() (serve.ConnectorLoop, error) { raiseLoopPanic(); return nil, nil },
+			wantLog: prefix + "recovered panic: " + injectedLoopPanic + "\n",
+			stack:   true,
+		},
+		{
+			name: "loop returns an error",
+			fail: func() (serve.ConnectorLoop, error) {
+				return loopFunc(func(context.Context, time.Duration) error { return errors.New("planted loop failure") }), nil
+			},
+			wantLog: prefix + "planted loop failure\n",
+		},
+		{
+			name:    "factory fails",
+			fail:    func() (serve.ConnectorLoop, error) { return nil, errors.New("planted build failure") },
+			wantLog: prefix + "start: planted build failure\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			clk := testkit.NewTestClock(time.Time{})
+			log := &lockedBuffer{}
+
+			// home runs one cycle per step the test sends, until
+			// stopped; work fails only once home has cycled, so the
+			// failure lands mid-run.
+			homeStep := make(chan struct{})
+			homeCycled := make(chan struct{})
+			homeReturned := make(chan struct{})
+			homeLoop := loopFunc(func(ctx context.Context, _ time.Duration) error {
+				defer close(homeReturned)
+				for cycles := 0; ; cycles++ {
+					if cycles == 1 {
+						close(homeCycled)
+					}
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-homeStep:
+					}
+				}
+			})
+			stepHome := func(what string) {
+				t.Helper()
+				select {
+				case homeStep <- struct{}{}:
+				case <-time.After(waitBudget):
+					t.Fatalf("home loop not cycling %s", what)
+				}
+			}
+			restarted := newParkedLoop()
+
+			f := &recordingFactory{behave: func(name string, n int) (serve.ConnectorLoop, error) {
+				switch {
+				case name == home && n == 1:
+					return homeLoop, nil
+				case name == work && n == 1:
+					select {
+					case <-homeCycled:
+					case <-time.After(waitBudget):
+						t.Errorf("home instance never cycled")
+					}
+					return tc.fail()
+				case name == work && n == 2:
+					return restarted, nil
+				}
+				t.Errorf("unexpected build %d of instance %q", n, name)
+				return nil, errors.New("unexpected build")
+			}}
+			sched := newScheduler(t, h.Sink, threeInstances(t),
+				serve.WithConnectorRunnerFactory(f.factory),
+				serve.WithConnectorSchedulerClock(clk),
+				serve.WithConnectorSchedulerLog(log))
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			stepHome("before work's failure")
+
+			// work is rebuilt and run again with its interval.
+			if d := recvInterval(t, restarted.running, "restarted work"); d != testCycle {
+				t.Errorf("restarted loop interval = %s, want %s", d, testCycle)
+			}
+			// home keeps cycling after work's failure.
+			for i := 0; i < 3; i++ {
+				stepHome("after work's restart")
+			}
+			if isClosed(homeReturned) {
+				t.Errorf("home loop returned after work's failure")
+			}
+
+			stopScheduler(t, sched)
+			if !isClosed(homeReturned) || !isClosed(restarted.returned) {
+				t.Errorf("a loop is still running after Stop")
+			}
+
+			// The restart waited exactly one cycle_interval on the
+			// scheduler clock (fake loops never sleep on it).
+			if got := clk.Sleeps(); len(got) != 1 || got[0] != testCycle {
+				t.Errorf("restart waits on the scheduler clock = %v, want [%s]", got, testCycle)
+			}
+			if n := f.Count(work); n != 2 {
+				t.Errorf("work built %d times, want 2 (start, restart)", n)
+			}
+			if n := f.Count(home); n != 1 {
+				t.Errorf("home built %d times, want 1: another instance's failure must not restart it", n)
+			}
+
+			out := log.String()
+			if !strings.Contains(out, tc.wantLog) {
+				t.Errorf("log lacks %q:\n%s", tc.wantLog, out)
+			}
+			restartLine := prefix + "loop stopped; restarting in " + testCycle.String() + "\n"
+			if c := strings.Count(out, restartLine); c != 1 {
+				t.Errorf("log has %d restart lines %q, want 1:\n%s", c, restartLine, out)
+			}
+			if tc.stack && !strings.Contains(out, "serve_test.raiseLoopPanic(") {
+				t.Errorf("panic entry has no stack reaching the panic site:\n%s", out)
+			}
+			if strings.Contains(out, fmt.Sprintf("%q", home)) {
+				t.Errorf("log mentions the healthy instance %q:\n%s", home, out)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Stop
+// ---------------------------------------------------------------------
+
+func TestConnectorScheduler_LoopsEndWithTheStartContext(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	loops := map[string]*parkedLoop{
+		testkit.ConnectorsInstanceWork: newParkedLoop(),
+		testkit.ConnectorsInstanceHome: newParkedLoop(),
+	}
+	f := parkedFactory(t, loops)
+	sched := newScheduler(t, h.Sink, threeInstances(t),
+		serve.WithConnectorRunnerFactory(f.factory),
+		serve.WithConnectorSchedulerClock(testkit.NewTestClock(time.Time{})))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for name, l := range loops {
+		recvInterval(t, l.running, name)
+	}
+	cancel()
+	for name, l := range loops {
+		waitClosed(t, l.returned, name+" loop after the start context ended")
+	}
+	stopScheduler(t, sched)
+}
+
+// TestConnectorScheduler_StopEndsARestartWait: an instance waiting a
+// (long) cycle_interval on the wall clock to restart stops at once.
+func TestConnectorScheduler_StopEndsARestartWait(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	cfg := threeInstances(t)
+	cfg.CycleInterval = time.Hour
+	cfg.Instances = cfg.Instances[:1]
+	log := &lockedBuffer{}
+	f := &recordingFactory{behave: func(string, int) (serve.ConnectorLoop, error) {
+		return nil, errors.New("planted build failure")
+	}}
+	// No clock option: the restart waits on the wall clock.
+	sched := newScheduler(t, h.Sink, cfg,
+		serve.WithConnectorRunnerFactory(f.factory),
+		serve.WithConnectorSchedulerLog(log))
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitFor(t, "restart wait", func() bool { return strings.Contains(log.String(), "restarting in 1h0m0s") })
+
+	began := time.Now()
+	stopScheduler(t, sched)
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("Stop took %s during a 1h restart wait, want it to end the wait", took)
+	}
+	if n := f.Count(testkit.ConnectorsInstanceWork); n != 1 {
+		t.Errorf("instance built %d times, want 1 (no restart after Stop)", n)
+	}
+}
+
+// TestConnectorScheduler_StopIsBoundedByItsContext: a loop that ignores
+// cancellation cannot hold Stop past its context.
+func TestConnectorScheduler_StopIsBoundedByItsContext(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	cfg := threeInstances(t)
+	release := make(chan struct{})
+	running := make(chan struct{})
+	f := &recordingFactory{behave: func(name string, _ int) (serve.ConnectorLoop, error) {
+		return loopFunc(func(ctx context.Context, _ time.Duration) error {
+			if name == testkit.ConnectorsInstanceWork {
+				close(running)
+				<-release // wedged: ignores its context
+				return nil
+			}
+			<-ctx.Done()
+			return nil
+		}), nil
+	}}
+	sched := newScheduler(t, h.Sink, cfg,
+		serve.WithConnectorRunnerFactory(f.factory),
+		serve.WithConnectorSchedulerClock(testkit.NewTestClock(time.Time{})))
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Unwedge and drain the loops before the store closes.
+	t.Cleanup(func() {
+		close(release)
+		stopScheduler(t, sched)
+	})
+	waitClosed(t, running, "wedged loop start")
+
+	const bound = 50 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	began := time.Now()
+	err := sched.Stop(ctx)
+	took := time.Since(began)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Stop with a wedged loop = %v, want the deadline error", err)
+	}
+	if took < bound || took > bound+time.Second {
+		t.Errorf("Stop returned after %s, want about its %s deadline", took, bound)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------
+
+func TestConnectorScheduler_NoEnabledInstanceStartsNothing(t *testing.T) {
+	disabledOnly := func(t *testing.T) config.ConnectorsConfig {
+		spec := connectorsSpec(t, "", "", "")
+		spec.Instances = spec.Instances[2:]
+		return parseConnectors(t, spec)
+	}
+	cases := []struct {
+		name string
+		cfg  func(t *testing.T) config.ConnectorsConfig
+	}{
+		{"every instance disabled", disabledOnly},
+		{"no instance", func(t *testing.T) config.ConnectorsConfig { return parseConnectors(t, testkit.ConnectorsSpec{}) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			f := parkedFactory(t, nil)
+			sched := newScheduler(t, h.Sink, tc.cfg(t), serve.WithConnectorRunnerFactory(f.factory))
+			if got := sched.Instances(); len(got) != 0 {
+				t.Errorf("Instances() = %+v, want none", got)
+			}
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			stopScheduler(t, sched)
+			if b := f.Builds(); len(b) != 0 {
+				t.Errorf("factory built %d loops, want none", len(b))
+			}
+		})
+	}
+}
+
+func TestNewConnectorScheduler_RefusesInvalidArguments(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	cfg := threeInstances(t)
+	if _, err := serve.NewConnectorScheduler(nil, cfg); err == nil {
+		t.Errorf("nil sink: got no error")
+	}
+	zero := cfg
+	zero.CycleInterval = 0
+	if _, err := serve.NewConnectorScheduler(h.Sink, zero); err == nil {
+		t.Errorf("zero cycle interval: got no error")
+	}
+}
+
+func TestConnectorScheduler_StartTwiceAndStopUnstarted(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	loops := map[string]*parkedLoop{
+		testkit.ConnectorsInstanceWork: newParkedLoop(),
+		testkit.ConnectorsInstanceHome: newParkedLoop(),
+	}
+	f := parkedFactory(t, loops)
+	sched := newScheduler(t, h.Sink, threeInstances(t), serve.WithConnectorRunnerFactory(f.factory))
+	stopScheduler(t, sched) // never started: a no-op
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := sched.Start(context.Background()); err == nil {
+		t.Errorf("second Start: got no error")
+	}
+	for name, l := range loops {
+		recvInterval(t, l.running, name)
+	}
+	stopScheduler(t, sched)
+	if n := len(f.Builds()); n != 2 {
+		t.Errorf("factory built %d loops, want 2 (the second Start runs nothing)", n)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Runtime.StartConnectors
+// ---------------------------------------------------------------------
+
+func TestRuntimeStartConnectors_StartsNothingWithoutAnEnabledInstance(t *testing.T) {
+	cases := []struct {
+		name string
+		dep  func(t *testing.T) core.Deployment
+	}{
+		{"open mode", func(t *testing.T) core.Deployment {
+			// Kind decides: instances in the config are not run.
+			return core.Deployment{Kind: core.DeploymentOpen, Config: core.DeploymentConfig{Connectors: threeInstances(t)}}
+		}},
+		{"config error", func(*testing.T) core.Deployment {
+			return core.Deployment{Kind: core.DeploymentConfigError}
+		}},
+		{"connector deployment, every instance disabled", func(t *testing.T) core.Deployment {
+			spec := connectorsSpec(t, "", "", "")
+			spec.Instances = spec.Instances[2:]
+			return connectorDeployment(parseConnectors(t, spec))
+		}},
+		{"connector deployment, no instance (latch only)", func(t *testing.T) core.Deployment {
+			return connectorDeployment(parseConnectors(t, testkit.ConnectorsSpec{}))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := openRuntime(t, tc.dep(t))
+			rt.SetSinkAvailability(&testkit.FakeIngestGate{})
+			log := &lockedBuffer{}
+			f := parkedFactory(t, nil)
+			if err := rt.StartConnectors(context.Background(), log, serve.WithConnectorRunnerFactory(f.factory)); err != nil {
+				t.Fatalf("StartConnectors: %v", err)
+			}
+			if b := f.Builds(); len(b) != 0 {
+				t.Errorf("factory built %d loops, want none", len(b))
+			}
+			if out := log.String(); out != "" {
+				t.Errorf("log = %q, want nothing", out)
+			}
+		})
+	}
+}
+
+func TestRuntimeStartConnectors_RefusesUntilTheIngestGateIsBound(t *testing.T) {
+	cases := []struct {
+		name string
+		bind func(rt *serve.Runtime)
+	}{
+		{"never bound", func(*serve.Runtime) {}},
+		{"bound to nil", func(rt *serve.Runtime) { rt.SetSinkAvailability(nil) }},
+		{"bound then unbound", func(rt *serve.Runtime) {
+			rt.SetSinkAvailability(&testkit.FakeIngestGate{})
+			rt.SetSinkAvailability(nil)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := openRuntime(t, connectorDeployment(threeInstances(t)))
+			tc.bind(rt)
+			f := parkedFactory(t, nil)
+			err := rt.StartConnectors(context.Background(), io.Discard, serve.WithConnectorRunnerFactory(f.factory))
+			if err == nil || !strings.Contains(err.Error(), "ingest gate not bound") {
+				t.Fatalf("StartConnectors = %v, want the gate-not-bound refusal", err)
+			}
+			if b := f.Builds(); len(b) != 0 {
+				t.Errorf("factory built %d loops, want none", len(b))
+			}
+		})
+	}
+
+	t.Run("no store", func(t *testing.T) {
+		rt := &serve.Runtime{Deployment: connectorDeployment(threeInstances(t))}
+		if err := rt.StartConnectors(context.Background(), io.Discard); err == nil {
+			t.Fatalf("StartConnectors without a store: got no error")
+		}
+	})
+}
+
+func TestRuntimeStartConnectors_RunsEnabledInstancesBehindTheGateUntilClose(t *testing.T) {
+	ctx := context.Background()
+	rt := openRuntime(t, connectorDeployment(threeInstances(t)))
+	gate := &testkit.FakeIngestGate{}
+	rt.SetSinkAvailability(gate)
+	log := &lockedBuffer{}
+	loops := map[string]*parkedLoop{
+		testkit.ConnectorsInstanceWork: newParkedLoop(),
+		testkit.ConnectorsInstanceHome: newParkedLoop(),
+	}
+	f := parkedFactory(t, loops)
+	if err := rt.StartConnectors(ctx, log,
+		serve.WithConnectorRunnerFactory(f.factory),
+		serve.WithConnectorSchedulerClock(testkit.NewTestClock(time.Time{}))); err != nil {
+		t.Fatalf("StartConnectors: %v", err)
+	}
+	for name, l := range loops {
+		recvInterval(t, l.running, name)
+	}
+
+	// One startup line per enabled instance, none for the disabled one.
+	out := log.String()
+	for _, name := range []string{testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome} {
+		if !strings.Contains(out, startedLine(name)) {
+			t.Errorf("log lacks %q:\n%s", startedLine(name), out)
+		}
+	}
+	if strings.Contains(out, fmt.Sprintf("%q", testkit.ConnectorsInstanceDisabled)) {
+		t.Errorf("log mentions the disabled instance:\n%s", out)
+	}
+
+	// Every loop emits through the runtime's sink, behind its gate.
+	gate.Close()
+	for _, b := range f.Builds() {
+		if err := b.sink.Emit(ctx, ingest.Event{}); !errors.Is(err, core.ErrIngestRefused) {
+			t.Errorf("instance %q sink with the gate closed: Emit = %v, want the ingest refusal", b.settings.Instance.Name, err)
+		}
+	}
+
+	// Close stops the scheduler: every loop has returned when it does.
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Runtime.Close: %v", err)
+	}
+	for name, l := range loops {
+		if !isClosed(l.returned) {
+			t.Errorf("instance %q loop still running after Close", name)
+		}
+	}
+}

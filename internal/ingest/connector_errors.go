@@ -3,6 +3,7 @@ package ingest
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -98,7 +99,7 @@ func (e *Error) Unwrap() error { return e.Err }
 func (e *Error) HealthDetail() string {
 	var parts []string
 	if e.Line > 0 {
-		parts = append(parts, fmt.Sprintf("line %d", e.Line))
+		parts = append(parts, healthDetailLinePrefix+strconv.Itoa(e.Line))
 	}
 	if e.RetryAfter > 0 {
 		parts = append(parts, "retry after "+e.RetryAfter.String())
@@ -106,7 +107,34 @@ func (e *Error) HealthDetail() string {
 	if e.Detail != "" {
 		parts = append(parts, e.Detail)
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, healthDetailSeparator)
+}
+
+// healthDetailLinePrefix starts a health detail that carries a line
+// (HealthDetail writes it, HealthDetailLine reads it).
+const healthDetailLinePrefix = "line "
+
+// healthDetailSeparator joins the parts of a health detail.
+const healthDetailSeparator = "; "
+
+// HealthDetailLine returns the 1-based source line a health detail
+// written by HealthDetail carries ("line 12" or "line 12; <reason>"),
+// or 0 when it carries none. It is HealthDetail's reader: status shows
+// the line of a malformed_source instance from the stored detail
+// without showing the detail's free text.
+func HealthDetailLine(detail string) int {
+	rest, ok := strings.CutPrefix(detail, healthDetailLinePrefix)
+	if !ok {
+		return 0
+	}
+	if i := strings.Index(rest, healthDetailSeparator); i >= 0 {
+		rest = rest[:i]
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 || strconv.Itoa(n) != rest {
+		return 0
+	}
+	return n
 }
 
 func (e *Error) class() ErrorClass {

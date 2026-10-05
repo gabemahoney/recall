@@ -235,6 +235,108 @@ const (
 	StatusTableConfigProblemPrefix = "config problem: "
 )
 
+// Connector health block (SR-14.3). The `connectors` top-level field is
+// present only in a connector deployment with at least one enabled
+// instance: one entry per enabled instance, sorted by name. It is absent
+// in open mode and under a config problem (the enabled set is unknown).
+// The spellings match the json tags on
+// internal/availability.ConnectorStatus.
+const (
+	StatusFieldConnectors = "connectors"
+
+	ConnectorFieldName                  = "name"
+	ConnectorFieldState                 = "state"
+	ConnectorFieldLine                  = "line"
+	ConnectorFieldLastSuccessfulCycleAt = "last_successful_cycle_at"
+)
+
+// Connector health state wire values besides the error classes (which
+// are the ingest.ErrorClass strings, for example "malformed_source").
+const (
+	ConnectorStateOK          = "ok"
+	ConnectorStateBackfilling = "backfilling"
+)
+
+// StatusTopLevelKeysConnectorHealth is the expected top-level key set in
+// a connector deployment with an enabled instance, no upgrade and no
+// supervisor state: the paths, the mode and the connector block.
+var StatusTopLevelKeysConnectorHealth = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldConnectors,
+}
+
+// ConnectorKeysSucceeded is the entry key set of an instance whose last
+// cycle succeeded (ok or backfilling), or that failed after an earlier
+// success with no line to show.
+var ConnectorKeysSucceeded = []string{
+	ConnectorFieldName,
+	ConnectorFieldState,
+	ConnectorFieldLastSuccessfulCycleAt,
+}
+
+// ConnectorKeysMalformedLine is the entry key set of a malformed_source
+// instance with a line and an earlier successful cycle.
+var ConnectorKeysMalformedLine = []string{
+	ConnectorFieldName,
+	ConnectorFieldState,
+	ConnectorFieldLine,
+	ConnectorFieldLastSuccessfulCycleAt,
+}
+
+// ConnectorKeysNeverSucceeded is the entry key set of an instance whose
+// cycles have all failed: no last successful cycle (a malformed_source
+// state with a line adds ConnectorFieldLine).
+var ConnectorKeysNeverSucceeded = []string{
+	ConnectorFieldName,
+	ConnectorFieldState,
+}
+
+// ConnectorKeysUnrecorded is the entry key set of an enabled instance
+// with no recorded health (no cycle has finished yet): the name alone.
+var ConnectorKeysUnrecorded = []string{
+	ConnectorFieldName,
+}
+
+// Connector ingest-path reasons (SR-14.3), matching
+// internal/availability's FormatConnectorAuthReason and
+// FormatConnectorStaleReason. Use the functions below to build one.
+const (
+	ConnectorReasonAuthFormat       = "connector instance %q: auth error"
+	ConnectorReasonStaleFormat      = "connector instance %q: no successful cycle within 5 minutes"
+	ConnectorReasonStaleStateFormat = "connector instance %q: no successful cycle within 5 minutes (state %s)"
+
+	// ConnectorReasonHealthUnavailable: the connector health could not
+	// be read.
+	ConnectorReasonHealthUnavailable = "connector health unavailable"
+)
+
+// ConnectorReasonAuth returns the ingest reason for an enabled instance
+// in auth error.
+func ConnectorReasonAuth(instance string) string {
+	return fmt.Sprintf(ConnectorReasonAuthFormat, instance)
+}
+
+// ConnectorReasonStale returns the ingest reason for an enabled
+// instance with no successful cycle within 5 minutes; state is its
+// recorded state, or "" when none is recorded.
+func ConnectorReasonStale(instance, state string) string {
+	if state == "" {
+		return fmt.Sprintf(ConnectorReasonStaleFormat, instance)
+	}
+	return fmt.Sprintf(ConnectorReasonStaleStateFormat, instance, state)
+}
+
+// Connector table rendering (`recall status` without --json). After the
+// deployment lines and before the supervisor block: a header row with
+// ConnectorTableColumns, then one row per entry. Absent values render as
+// ConnectorTableEmptyCell; the last successful cycle is RFC 3339.
+const ConnectorTableEmptyCell = "-"
+
+// ConnectorTableColumns is the connector table header, in column order.
+var ConnectorTableColumns = []string{"CONNECTOR", "STATE", "LINE", "LAST_SUCCESSFUL_CYCLE"}
+
 // Supervisor heartbeat verdict wire values.
 const (
 	SupervisorHeartbeatRunning    = "running"

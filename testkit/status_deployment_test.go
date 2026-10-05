@@ -1,16 +1,19 @@
 package testkit
 
 // Self-test for CheckStatusEquivalence's deployment fields (SR-14.2,
-// SR-3.4): the diff walker names `mode` and each `config_problem` field
-// by its JSON path, and reports a config problem present on one surface
-// only as a presence divergence. The walker's path and supervisor
-// fields are covered in status_supervisor_test.go.
+// SR-3.4) and connector health block (SR-14.3): the diff walker names
+// `mode`, each `config_problem` field and each connector entry's field
+// by its JSON path, and reports a config problem or a connector block
+// present on one surface only as a presence divergence. The walker's
+// path and supervisor fields are covered in status_supervisor_test.go.
 
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/ingest"
 )
 
 // deploymentStatusFixture returns a config-problem status with every
@@ -120,5 +123,121 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 	s := deploymentStatusFixture()
 	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
 		t.Fatalf("identical deployment fields reported divergent: %v", err)
+	}
+}
+
+// connectorStatusFixture returns a connector-deployment status whose
+// block has an ok entry and a malformed_source entry with a line, both
+// with a last successful cycle, so each entry field the walker names is
+// populated.
+func connectorStatusFixture() availability.Status {
+	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
+	later := at.Add(time.Minute)
+	return availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+		Mode:   availability.ModeEnforced,
+		Connectors: []availability.ConnectorStatus{
+			{Name: ConnectorsInstanceHome, State: ConnectorStateOK, LastSuccessfulCycleAt: &at},
+			{Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later},
+		},
+	}
+}
+
+// TestCheckStatusEquivalence_NamesConnectorFieldPath: the walker names
+// the connector block's presence, its length, and each entry's field by
+// JSON path (for example "connectors[1].line").
+func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
+	c0 := StatusFieldConnectors + "[0]."
+	c1 := StatusFieldConnectors + "[1]."
+	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
+	other := at.Add(2 * time.Second)
+	cases := []struct {
+		name     string
+		mutate   func(*availability.Status)
+		wantPath string
+		wantVals []string
+	}{
+		{
+			name:     "block absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors = nil },
+			wantPath: StatusFieldConnectors,
+			wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "length",
+			mutate:   func(s *availability.Status) { s.Connectors = s.Connectors[:1] },
+			wantPath: StatusFieldConnectors + ".length",
+			wantVals: []string{"2", "1"},
+		},
+		{
+			name:     "name",
+			mutate:   func(s *availability.Status) { s.Connectors[0].Name = ConnectorsInstanceRenamed },
+			wantPath: c0 + ConnectorFieldName,
+			wantVals: []string{`"` + ConnectorsInstanceHome + `"`, `"` + ConnectorsInstanceRenamed + `"`},
+		},
+		{
+			name:     "state",
+			mutate:   func(s *availability.Status) { s.Connectors[1].State = ConnectorStateBackfilling },
+			wantPath: c1 + ConnectorFieldState,
+			wantVals: []string{`"` + string(ingest.ClassMalformedSource) + `"`, `"` + ConnectorStateBackfilling + `"`},
+		},
+		{
+			name:     "state absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[0].State = "" },
+			wantPath: c0 + ConnectorFieldState,
+			wantVals: []string{`"` + ConnectorStateOK + `"`, `""`},
+		},
+		{
+			name:     "line",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Line = 5 },
+			wantPath: c1 + ConnectorFieldLine,
+			wantVals: []string{"4", "5"},
+		},
+		{
+			name:     "line absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Line = 0 },
+			wantPath: c1 + ConnectorFieldLine,
+			wantVals: []string{"4", "0"},
+		},
+		{
+			name:     "last successful cycle",
+			mutate:   func(s *availability.Status) { s.Connectors[0].LastSuccessfulCycleAt = &other },
+			wantPath: c0 + ConnectorFieldLastSuccessfulCycleAt,
+			wantVals: []string{at.Format(time.RFC3339Nano), other.Format(time.RFC3339Nano)},
+		},
+		{
+			name:     "last successful cycle absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].LastSuccessfulCycleAt = nil },
+			wantPath: c1 + ConnectorFieldLastSuccessfulCycleAt,
+			wantVals: []string{"present", "nil"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := connectorStatusFixture()
+			other := cloneStatus(t, base)
+			tc.mutate(&other)
+			err := CheckStatusEquivalence(map[string]availability.Status{
+				StatusSurfaceCLI: base,
+				StatusSurfaceMCP: other,
+			})
+			if err == nil {
+				t.Fatalf("divergence not reported")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, `at field "`+tc.wantPath+`"`) {
+				t.Fatalf("diagnostic does not name field %q:\n%s", tc.wantPath, msg)
+			}
+			if !strings.Contains(msg, StatusSurfaceCLI+"="+tc.wantVals[0]) || !strings.Contains(msg, StatusSurfaceMCP+"="+tc.wantVals[1]) {
+				t.Fatalf("diagnostic does not show %s=%s vs %s=%s:\n%s",
+					StatusSurfaceCLI, tc.wantVals[0], StatusSurfaceMCP, tc.wantVals[1], msg)
+			}
+		})
+	}
+	// An identical block is not a divergence.
+	s := connectorStatusFixture()
+	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
+		t.Fatalf("identical connector blocks reported divergent: %v", err)
 	}
 }

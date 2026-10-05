@@ -467,7 +467,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// surfaces. Built AFTER the tail so its live composite is
 			// available; a nil tailHealth (no Slack credentials
 			// configured) probes down with ReasonTailDown, which is
-			// the correct "ingest not running" answer.
+			// the correct "ingest not running" answer — except in a
+			// connector deployment, where the tail signal does not
+			// apply without a configured tail (SR-14.3) and the
+			// enabled instances' durable health drives the ingest
+			// path instead.
 			availProbes := rt.BuildAvailabilityProbes(tailHealth, stderr)
 
 			// Query gate wiring (SR-4.2): the serve path's query
@@ -486,6 +490,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// D5 ordering below; this gate is the belt-and-braces
 			// backstop for any Emit that races the durable state.
 			rt.SetSinkAvailability(availProbes)
+
+			// SR-4.2 connector scheduler: one cycle loop per enabled
+			// instance of the config loaded at start, emitting through
+			// the sink whose gate was just bound (on the upgrade paths
+			// too: the gate holds messages back during the window while
+			// membership and poster refresh continue, SR-4.4). Open
+			// mode starts nothing. The scheduler is a runtime worker,
+			// so rt.Close stops it first, within the shutdown grace.
+			if err := rt.StartConnectors(runCtx, stderr); err != nil {
+				return err
+			}
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,

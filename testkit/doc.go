@@ -77,7 +77,10 @@
 // the first seed-corpus file, for the refusal tests.
 // JSONLFixtureBytes returns a fixture's bytes and WriteJSONLSource
 // writes bytes to a test-owned source file, for a test that builds its
-// own connector.
+// own connector or names the file in connectors.yaml for a real serve.
+// jsonl_source.go changes such a file in place: AppendJSONLSource, and
+// the malformed-line round trip (JSONLMalformedLinePrefix,
+// AppendJSONLMalformedLine, RepairJSONLMalformedLine).
 //
 // # The JSONL harness
 //
@@ -121,7 +124,9 @@
 // hold no inline YAML. The valid variants are ConnectorsAbsent,
 // ConnectorsEmpty, ConnectorsSingle, ConnectorsSingleDisabled,
 // ConnectorsMulti (two enabled instances and one disabled),
-// ConnectorsWithSettings, ConnectorsWithCycleOnly and ConnectorsRenamed.
+// ConnectorsWithSettings, ConnectorsWithCycleOnly, ConnectorsSingleCycle
+// and ConnectorsMultiCycle (a chosen cycle_interval, such as
+// ConnectorsServeCycleInterval) and ConnectorsRenamed.
 // Every invalid variant is available by name as a ConnectorsInvalid*
 // builder, one per file-level config.ConnectorsConfigProblem kind plus
 // an unknown key inside an entry and a slack-kind entry, and all of

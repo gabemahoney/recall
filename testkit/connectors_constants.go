@@ -44,6 +44,12 @@ const (
 	// that sets no budget, so the default budget follows it (half of
 	// it, config.DefaultBackfillBudget).
 	ConnectorsCycleOnlyInterval = 40 * time.Second
+	// ConnectorsServeCycleInterval is the minimum cycle_interval, for
+	// the fast-cycle variants (ConnectorsSingleCycle,
+	// ConnectorsMultiCycle) an acceptance test of a real serve polls:
+	// cycles about a second apart, so a change to a source shows within
+	// seconds.
+	ConnectorsServeCycleInterval = time.Second
 )
 
 // connectorsPlantStem starts every planted string value. It is

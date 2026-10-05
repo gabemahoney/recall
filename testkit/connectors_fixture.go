@@ -9,7 +9,9 @@ package testkit
 // Valid variants: absent, empty, a single jsonl instance `work`, the
 // same instance disabled, a multi-instance file (two enabled, one
 // disabled), explicit settings, a cycle interval alone (the default
-// budget follows it), and the renamed variant (the same source under
+// budget follows it), the single and multi-instance files with a
+// chosen cycle interval (for a real serve that must cycle quickly),
+// and the renamed variant (the same source under
 // another name) for the name-permanence case.
 //
 // Invalid variants: one builder per file-level problem kind of
@@ -29,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ident"
@@ -299,6 +302,30 @@ func ConnectorsWithCycleOnly(jsonlPath string) ConnectorsFixture {
 	return connectorsValid("cycle-only", ConnectorsSpec{
 		Instances:     []ConnectorsInstanceSpec{jsonlInstance(ConnectorsInstanceWork, jsonlPath, false)},
 		CycleInterval: ConnectorsCycleOnlyInterval.String(),
+	})
+}
+
+// ConnectorsSingleCycle is ConnectorsSingle with only cycle_interval
+// set, to cycle (the default backfill budget follows it). With
+// ConnectorsServeCycleInterval it is the fast-cycling instance an
+// acceptance test of a real serve polls.
+func ConnectorsSingleCycle(jsonlPath string, cycle time.Duration) ConnectorsFixture {
+	return connectorsValid("single-cycle", ConnectorsSpec{
+		Instances:     []ConnectorsInstanceSpec{jsonlInstance(ConnectorsInstanceWork, jsonlPath, false)},
+		CycleInterval: cycle.String(),
+	})
+}
+
+// ConnectorsMultiCycle is ConnectorsMulti with only cycle_interval set,
+// to cycle (the default backfill budget follows it).
+func ConnectorsMultiCycle(workPath, homePath, disabledPath string, cycle time.Duration) ConnectorsFixture {
+	return connectorsValid("multi-cycle", ConnectorsSpec{
+		Instances: []ConnectorsInstanceSpec{
+			jsonlInstance(ConnectorsInstanceWork, workPath, false),
+			jsonlInstance(ConnectorsInstanceHome, homePath, false),
+			jsonlInstance(ConnectorsInstanceDisabled, disabledPath, true),
+		},
+		CycleInterval: cycle.String(),
 	})
 }
 

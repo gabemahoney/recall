@@ -137,6 +137,12 @@ type Runtime struct {
 	// including ones constructed before Availability is assembled).
 	ingestSink *core.IngestSink
 
+	// sinkGateBound reports that SetSinkAvailability bound a non-nil
+	// ingest gate on ingestSink. The connector scheduler starts only
+	// once it is set (StartConnectors), so no connector emission can
+	// bypass the gate.
+	sinkGateBound bool
+
 	// workers holds the started background workers in construction
 	// order. Close stops them in REVERSE order (summary before
 	// chunk before embed) so upstream drainers finish before their
@@ -439,6 +445,13 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //     which matches the SR-8 contract for an absent ingest tail.
 //   - Upgrade: the canonical upgrade-state reader over the store DB.
 //
+// In a connector deployment (rt.Deployment, resolved at start, so call
+// this after ResolveDeployment) it also wires the connector health of
+// the enabled instances (SR-14.3), read from the store's durable rows,
+// and marks the tail signal not applicable when the legacy tail is not
+// configured and at least one instance is. Open mode wires neither, so
+// its status is unchanged.
+//
 // It also wires the supervisor block reader (SR-16.4) over the runtime's
 // state directory, the same directory the one-shot CLI path reads, so
 // both status surfaces produce the same block. A Runtime built without
@@ -475,20 +488,28 @@ func (rt *Runtime) BuildAvailabilityProbes(tail availability.TailSignals, logSin
 	}
 	var db *sql.DB
 	var supervisor *availability.SupervisorStateReader
+	var connectors availability.ConnectorHealthSource
+	var noTail bool
 	if rt != nil && rt.Store != nil {
 		db = rt.Store.DB()
+		connectors = newConnectorHealthSource(rt.Store, rt.Deployment)
+	}
+	if rt != nil {
+		noTail = tailNotApplicable(rt.Deployment)
 	}
 	if rt != nil && rt.stateDir != "" {
 		supervisor = availability.NewSupervisorStateReader(rt.stateDir, nil)
 	}
 	return &availability.Probes{
-		DB:         db,
-		Embedder:   embHealth,
-		Chunker:    chunkHealth,
-		Tail:       tail,
-		Upgrade:    availability.NewUpgradeStateReader(db),
-		Supervisor: supervisor,
-		Log:        logSink,
+		DB:                db,
+		Embedder:          embHealth,
+		Chunker:           chunkHealth,
+		Tail:              tail,
+		TailNotApplicable: noTail,
+		Upgrade:           availability.NewUpgradeStateReader(db),
+		Supervisor:        supervisor,
+		Connectors:        connectors,
+		Log:               logSink,
 	}
 }
 

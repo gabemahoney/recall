@@ -26,6 +26,17 @@ package availability_test
 //     value from the file; such statuses round-trip through JSON. The
 //     open-mode tests above stay as they were and keep pinning the
 //     open-mode key sets.
+//   - Connector health block (SR-14.3, SR-17): a connector deployment's
+//     status, built from health records through AggregateConnectors,
+//     emits the `connectors` block with the testkit key set for each
+//     entry shape (the `line` key only for a malformed_source entry with
+//     a line, the last successful cycle in UTC); the block is absent,
+//     and the JSON byte-identical to the status without it, when there
+//     is no enabled instance, in open mode, under a config problem and
+//     when the health read fails; such statuses round-trip through JSON;
+//     the json tags and wire values match the testkit constants. Which
+//     records make the ingest path not operational is the aggregator
+//     tests' concern.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -34,6 +45,7 @@ package availability_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -42,6 +54,8 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -990,6 +1004,299 @@ func TestStatusJSON_DeploymentModeWireValuesMatchTestkit(t *testing.T) {
 	} {
 		if mode.String() != want {
 			t.Fatalf("mode %q has testkit spelling %q", mode, want)
+		}
+	}
+}
+
+// Connector health block (SR-14.3). The block is the omitempty
+// `connectors` list, built by AggregateConnectors from the enabled
+// instances' health records; it appears only in a connector deployment
+// with an enabled instance.
+
+// serConnectorCycleAt is the fixed last-successful-cycle instant the
+// block tests record.
+var serConnectorCycleAt = time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
+
+// serConnectorStatus applies AggregateConnectors to a connector
+// deployment's status with both paths up, judging records at a time just
+// after serConnectorCycleAt.
+func serConnectorStatus(records ...availability.ConnectorHealthRecord) availability.Status {
+	up := availability.PathStatus{State: availability.StateOperational}
+	base := availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced}
+	return availability.AggregateConnectors(base, availability.ConnectorProbeResult{
+		Records: records,
+		Now:     serConnectorCycleAt.Add(time.Minute),
+	})
+}
+
+// TestStatusJSON_ConnectorHealthBlockShape pins each entry shape of the
+// block: its key set (testkit), name, state, the line only for a
+// malformed_source state that carries one, and the last successful
+// cycle as UTC. The status carries the testkit top-level key set and
+// round-trips through JSON; all entries together keep their name order.
+func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
+	malformed := string(ingest.ClassMalformedSource)
+	elsewhere := time.FixedZone("UTC+2", 2*60*60)
+	withLine := func(keys []string) []string {
+		return append(append([]string(nil), keys...), testkit.ConnectorFieldLine)
+	}
+	cases := []struct {
+		name     string
+		rec      availability.ConnectorHealthRecord
+		wantKeys []string
+		// wantLine is the line the entry must carry, 0 for no line key.
+		wantLine int
+	}{
+		{
+			name:     "ok",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt},
+			wantKeys: testkit.ConnectorKeysSucceeded,
+		},
+		{
+			name:     "backfilling",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateBackfilling, LastSuccessfulCycleAt: serConnectorCycleAt},
+			wantKeys: testkit.ConnectorKeysSucceeded,
+		},
+		{
+			name:     "malformed_source_with_line_after_success",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: malformed, Line: 7, LastSuccessfulCycleAt: serConnectorCycleAt},
+			wantKeys: testkit.ConnectorKeysMalformedLine,
+			wantLine: 7,
+		},
+		{
+			name:     "malformed_source_with_line_never_succeeded",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: malformed, Line: 1},
+			wantKeys: withLine(testkit.ConnectorKeysNeverSucceeded),
+			wantLine: 1,
+		},
+		{
+			// The recorded detail carried no line.
+			name:     "malformed_source_without_line",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: malformed, LastSuccessfulCycleAt: serConnectorCycleAt},
+			wantKeys: testkit.ConnectorKeysSucceeded,
+		},
+		{
+			// A line on any other state is never shown.
+			name:     "other_error_class_line_dropped",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: string(ingest.ClassSourceUnavailable), Line: 9, LastSuccessfulCycleAt: serConnectorCycleAt},
+			wantKeys: testkit.ConnectorKeysSucceeded,
+		},
+		{
+			name:     "auth_never_succeeded",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: string(ingest.ClassAuth)},
+			wantKeys: testkit.ConnectorKeysNeverSucceeded,
+		},
+		{
+			name:     "no_recorded_health",
+			rec:      availability.ConnectorHealthRecord{},
+			wantKeys: testkit.ConnectorKeysUnrecorded,
+		},
+		{
+			// A success recorded in another zone is reported in UTC.
+			name:     "last_success_recorded_in_another_zone",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt.In(elsewhere)},
+			wantKeys: testkit.ConnectorKeysSucceeded,
+		},
+	}
+	var all []availability.ConnectorHealthRecord
+	for i, tc := range cases {
+		rec := tc.rec
+		rec.Name = fmt.Sprintf("%s-%02d", testkit.ConnectorsInstanceWork, i)
+		all = append(all, rec)
+		t.Run(tc.name, func(t *testing.T) {
+			s := serConnectorStatus(rec)
+			raw, m := decode(t, s)
+			assertKeySet(t, "Status", m, testkit.StatusTopLevelKeysConnectorHealth)
+			block := mustList(t, "Status", m, testkit.StatusFieldConnectors)
+			if len(block) != 1 {
+				t.Fatalf("Status.%s has %d entries, want 1: raw=%s", testkit.StatusFieldConnectors, len(block), raw)
+			}
+			label := "Status." + testkit.StatusFieldConnectors + "[0]"
+			e, ok := block[0].(map[string]any)
+			if !ok {
+				t.Fatalf("%s: want JSON object, got %T", label, block[0])
+			}
+			assertKeySet(t, label, e, tc.wantKeys)
+			if got := mustString(t, label, e, testkit.ConnectorFieldName); got != rec.Name {
+				t.Fatalf("%s.%s = %q, want %q", label, testkit.ConnectorFieldName, got, rec.Name)
+			}
+			if rec.Recorded {
+				if got := mustString(t, label, e, testkit.ConnectorFieldState); got != rec.State {
+					t.Fatalf("%s.%s = %q, want %q", label, testkit.ConnectorFieldState, got, rec.State)
+				}
+			}
+			if tc.wantLine > 0 {
+				if got, ok := e[testkit.ConnectorFieldLine].(float64); !ok || int(got) != tc.wantLine {
+					t.Fatalf("%s.%s = %v, want the number %d", label, testkit.ConnectorFieldLine, e[testkit.ConnectorFieldLine], tc.wantLine)
+				}
+			}
+			if !rec.LastSuccessfulCycleAt.IsZero() {
+				want := serConnectorCycleAt.Format(time.RFC3339Nano)
+				if got := mustString(t, label, e, testkit.ConnectorFieldLastSuccessfulCycleAt); got != want {
+					t.Fatalf("%s.%s = %q, want %q (UTC)", label, testkit.ConnectorFieldLastSuccessfulCycleAt, got, want)
+				}
+			}
+			assertStatusRoundTrips(t, s, raw)
+		})
+	}
+
+	s := serConnectorStatus(all...)
+	raw, m := decode(t, s)
+	block := mustList(t, "Status", m, testkit.StatusFieldConnectors)
+	if len(block) != len(all) {
+		t.Fatalf("Status.%s has %d entries, want %d: raw=%s", testkit.StatusFieldConnectors, len(block), len(all), raw)
+	}
+	for i, rec := range all {
+		e, _ := block[i].(map[string]any)
+		if got, _ := e[testkit.ConnectorFieldName].(string); got != rec.Name {
+			t.Fatalf("Status.%s[%d].%s = %q, want %q (record order)", testkit.StatusFieldConnectors, i, testkit.ConnectorFieldName, got, rec.Name)
+		}
+	}
+	assertStatusRoundTrips(t, s, raw)
+}
+
+// assertStatusRoundTrips decodes raw back into a Status and requires it
+// to equal s.
+func assertStatusRoundTrips(t *testing.T, s availability.Status, raw string) {
+	t.Helper()
+	var back availability.Status
+	if err := json.Unmarshal([]byte(raw), &back); err != nil {
+		t.Fatalf("json.Unmarshal back into Status: %v", err)
+	}
+	if !reflect.DeepEqual(back, s) {
+		t.Fatalf("Status did not round-trip\nwant: %+v\n got: %+v\nraw: %s", s, back, raw)
+	}
+}
+
+// TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance pins SR-17
+// and the block's presence rule: with no health records (open mode, a
+// connector deployment with no enabled instance, a config problem) or a
+// failed health read, AggregateConnectors adds no `connectors` key, and
+// with no records the JSON is byte-identical to the status it was given.
+// An empty, non-nil block emits no key either.
+func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
+	up := availability.PathStatus{State: availability.StateOperational}
+	tailDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonTailDown}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4}
+	progDown := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	beat := supervisorBlockTime
+	problem := configProblemOf(&config.ConnectorsConfigError{
+		Path: config.ConnectorsConfigPath(t.TempDir()), Problem: config.ConnectorsConfigUnparsable, Line: 2,
+	})
+	cases := []struct {
+		name     string
+		in       availability.Status
+		probeErr bool
+		wantKeys []string
+	}{
+		{name: "open", in: availability.Status{Query: up, Ingest: tailDown}, wantKeys: testkit.StatusTopLevelKeysNoUpgrade},
+		{
+			name:     "open_upgrade",
+			in:       availability.Status{Query: progDown, Ingest: progDown, Upgrade: &prog},
+			wantKeys: testkit.StatusTopLevelKeysWithUpgrade,
+		},
+		{
+			name:     "open_supervisor",
+			in:       availability.Status{Query: up, Ingest: tailDown, Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat}},
+			wantKeys: testkit.StatusTopLevelKeysWithSupervisor,
+		},
+		{
+			name:     "connector_deployment_no_enabled_instance",
+			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced},
+			wantKeys: testkit.StatusTopLevelKeysConnectorDeployment,
+		},
+		{
+			name:     "config_problem",
+			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: problem},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem,
+		},
+		{
+			name:     "health_read_failed",
+			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced},
+			probeErr: true,
+			wantKeys: testkit.StatusTopLevelKeysConnectorDeployment,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := availability.ConnectorProbeResult{Now: serConnectorCycleAt}
+			if tc.probeErr {
+				r.Err = errSentinel("health read failed")
+			}
+			s := availability.AggregateConnectors(tc.in, r)
+			raw, m := decode(t, s)
+			assertKeySet(t, "Status", m, tc.wantKeys)
+			if strings.Contains(raw, `"`+testkit.StatusFieldConnectors+`"`) {
+				t.Fatalf("Status without an enabled instance's health emits %q: raw=%s", testkit.StatusFieldConnectors, raw)
+			}
+			if !tc.probeErr {
+				before, _ := decode(t, tc.in)
+				if raw != before {
+					t.Fatalf("AggregateConnectors with no records changed the JSON\nbefore: %s\n after: %s", before, raw)
+				}
+			}
+			assertStatusRoundTrips(t, s, raw)
+		})
+	}
+
+	empty := availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, Connectors: []availability.ConnectorStatus{}}
+	raw, m := decode(t, empty)
+	assertKeySet(t, "Status(empty block)", m, testkit.StatusTopLevelKeysConnectorDeployment)
+	if strings.Contains(raw, `"`+testkit.StatusFieldConnectors+`"`) {
+		t.Fatalf("an empty block must elide the %q key: raw=%s", testkit.StatusFieldConnectors, raw)
+	}
+}
+
+// TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit guards the
+// testkit spellings against the production ones: Status's block tag and
+// ConnectorStatus's json tags are exactly the testkit field constants
+// (so an entry has no field that could carry a conversation or the free
+// detail), the ok / backfilling / auth states are the values the cycle
+// runner records, and the connector reasons are the testkit texts.
+func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
+	field, ok := reflect.TypeOf(availability.Status{}).FieldByName("Connectors")
+	if !ok {
+		t.Fatalf("availability.Status has no Connectors field")
+	}
+	if got := strings.Split(field.Tag.Get("json"), ",")[0]; got != testkit.StatusFieldConnectors {
+		t.Fatalf("Status.Connectors json key = %q, want %q", got, testkit.StatusFieldConnectors)
+	}
+	var got []string
+	typ := reflect.TypeOf(availability.ConnectorStatus{})
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+	}
+	want := []string{
+		testkit.ConnectorFieldName,
+		testkit.ConnectorFieldState,
+		testkit.ConnectorFieldLine,
+		testkit.ConnectorFieldLastSuccessfulCycleAt,
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ConnectorStatus json keys = %v, want %v", got, want)
+	}
+
+	for _, c := range []struct{ name, availability, recorded, testkit string }{
+		{"ok", availability.ConnectorStateOK, core.ConnectorStateOK, testkit.ConnectorStateOK},
+		{"backfilling", availability.ConnectorStateBackfilling, core.ConnectorStateBackfilling, testkit.ConnectorStateBackfilling},
+		{"auth", availability.ConnectorStateAuth, string(ingest.ClassAuth), string(ingest.ClassAuth)},
+	} {
+		if c.availability != c.recorded || c.availability != c.testkit {
+			t.Fatalf("state %s: availability %q, recorded %q, testkit %q", c.name, c.availability, c.recorded, c.testkit)
+		}
+	}
+
+	name := testkit.ConnectorsInstanceWork
+	for _, c := range []struct{ name, got, want string }{
+		{"auth", availability.FormatConnectorAuthReason(name), testkit.ConnectorReasonAuth(name)},
+		{"stale_unrecorded", availability.FormatConnectorStaleReason(name, ""), testkit.ConnectorReasonStale(name, "")},
+		{"stale_with_state", availability.FormatConnectorStaleReason(name, string(ingest.ClassMalformedSource)), testkit.ConnectorReasonStale(name, string(ingest.ClassMalformedSource))},
+		{"health_unavailable", availability.ReasonConnectorHealthUnavailable, testkit.ConnectorReasonHealthUnavailable},
+	} {
+		if c.got != c.want {
+			t.Fatalf("reason %s = %q, testkit %q", c.name, c.got, c.want)
 		}
 	}
 }

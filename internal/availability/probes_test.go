@@ -11,10 +11,20 @@ package availability_test
 //   - ProbeChunker     — healthy, nil seam, error, hanging seam →
 //                        timeout.
 //   - ProbeTail        — healthy, nil signals, TailConnected=false,
-//                        GapRepairComplete=false, hanging signals.
+//                        GapRepairComplete=false, hanging signals; with
+//                        TailNotApplicable (SR-14.3), up without reading
+//                        the signals.
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
+//   - ProbeConnectors  — (SR-14.3) nil seam, records judged on the
+//                        injected clock (and the wall clock when none is
+//                        injected), read error, hanging source → timeout
+//                        Err, panicking source → Err and a log entry.
+//   - Connector fan-out — Status applies the connector rules (and the
+//                        tail rule with no tail wired); the query and
+//                        ingest refusal gates never read connector
+//                        health.
 //   - Panic recovery   — (b.f74) a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
@@ -22,8 +32,9 @@ package availability_test
 //                        entry, with a stack, to Probes.Log, and a nil Log
 //                        is safe. With every dependency panicking at once,
 //                        Status still returns: the upgrade signal is not
-//                        read as in progress, and the five concurrent
-//                        entries arrive as five whole Writes.
+//                        read as in progress, and the six concurrent
+//                        entries (connector health included) arrive as
+//                        six whole Writes.
 //
 // Deadline-based hang verification: every timeout case configures a
 // small per-probe deadline and runs the probe under a bounded
@@ -43,10 +54,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/testkit"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 	_ "github.com/ncruces/go-sqlite3/embed"
@@ -101,6 +114,28 @@ func (f *fakeTail) TailConnected() bool {
 }
 
 func (f *fakeTail) GapRepairComplete() bool { return f.gapRepairComplete }
+
+// fakeConnectorHealth implements availability.ConnectorHealthSource. It
+// counts its reads and returns records and err; when block is set it
+// blocks until its context ends, to prove the probe's own deadline.
+type fakeConnectorHealth struct {
+	records []availability.ConnectorHealthRecord
+	err     error
+	block   bool
+	reads   atomic.Int32
+}
+
+func (f *fakeConnectorHealth) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
+	f.reads.Add(1)
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.records, f.err
+}
+
+// fixedClock returns a Probes.Now that always reads now.
+func fixedClock(now time.Time) func() time.Time { return func() time.Time { return now } }
 
 // -----------------------------------------------------------------------
 // SQLite helpers
@@ -457,6 +492,38 @@ func TestProbeTail_HangingTimeout(t *testing.T) {
 	}
 }
 
+// TestProbeTail_NotApplicableReportsUpWithoutReadingTail pins SR-14.3's
+// tail rule at the probe: with TailNotApplicable set (no legacy tail
+// configured, a connector instance configured) the probe reports up
+// whatever Tail holds, and never reads it, so even a panicking source
+// logs nothing.
+func TestProbeTail_NotApplicableReportsUpWithoutReadingTail(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		tail availability.TailSignals
+	}{
+		{"nil_signals", nil},
+		{"disconnected_signals", &fakeTail{}},
+		{"panicking_signals", panicTail{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			log := &probeLog{}
+			p := availability.Probes{Tail: tc.tail, TailNotApplicable: true, Log: log}
+			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			defer cancel()
+			if got := p.ProbeTail(ctx); got != (availability.ProbeResult{Up: true}) {
+				t.Fatalf("ProbeTail = %+v, want up with no reason", got)
+			}
+			if entries := log.entries(); len(entries) != 0 {
+				t.Fatalf("the tail signals were read: Log got %q", entries)
+			}
+		})
+	}
+}
+
 // -----------------------------------------------------------------------
 // ProbeUpgrade
 // -----------------------------------------------------------------------
@@ -579,6 +646,183 @@ func TestProbeUpgrade_TimeoutBounded(t *testing.T) {
 		}
 	case <-outer.Done():
 		t.Fatal("upgrade probe exceeded outer test deadline")
+	}
+}
+
+// -----------------------------------------------------------------------
+// ProbeConnectors (SR-14.3)
+// -----------------------------------------------------------------------
+
+// probeNow is the injected connector-health clock's time.
+var probeNow = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
+
+// TestProbeConnectors_ReadOutcome pins what the probe hands the
+// aggregator: nothing at all without a seam (no block, no rule), and
+// otherwise the source's records or its error, stamped with the
+// injected clock's time.
+func TestProbeConnectors_ReadOutcome(t *testing.T) {
+	t.Parallel()
+	records := []availability.ConnectorHealthRecord{
+		{Name: testkit.ConnectorsInstanceHome, Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: probeNow.Add(-time.Minute)},
+		{Name: testkit.ConnectorsInstanceWork},
+	}
+	readErr := errors.New("connector health read failed")
+	cases := []struct {
+		name   string
+		source availability.ConnectorHealthSource
+		want   availability.ConnectorProbeResult
+	}{
+		{"nil_seam_zero_result", nil, availability.ConnectorProbeResult{}},
+		{"records_on_injected_clock", &fakeConnectorHealth{records: records}, availability.ConnectorProbeResult{Records: records, Now: probeNow}},
+		{"no_enabled_instance", &fakeConnectorHealth{}, availability.ConnectorProbeResult{Now: probeNow}},
+		{"read_error_surfaced", &fakeConnectorHealth{err: readErr}, availability.ConnectorProbeResult{Now: probeNow, Err: readErr}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := availability.Probes{Connectors: tc.source, Now: fixedClock(probeNow)}
+			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			defer cancel()
+			got := p.ProbeConnectors(ctx)
+			if !slices.Equal(got.Records, tc.want.Records) || !got.Now.Equal(tc.want.Now) || !errors.Is(got.Err, tc.want.Err) {
+				t.Fatalf("ProbeConnectors = %+v, want %+v", got, tc.want)
+			}
+			if tc.want.Err == nil && got.Err != nil {
+				t.Fatalf("ProbeConnectors Err = %v, want nil", got.Err)
+			}
+		})
+	}
+}
+
+// TestProbeConnectors_NilClockUsesWallClock pins the default clock: with
+// no Now injected, the records are judged on the wall clock.
+func TestProbeConnectors_NilClockUsesWallClock(t *testing.T) {
+	t.Parallel()
+	p := availability.Probes{Connectors: &fakeConnectorHealth{}}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+	before := time.Now()
+	got := p.ProbeConnectors(ctx)
+	after := time.Now()
+	if got.Now.Before(before) || got.Now.After(after) {
+		t.Fatalf("ProbeConnectors Now = %v, want the wall clock (between %v and %v)", got.Now, before, after)
+	}
+}
+
+func TestProbeConnectors_HangingTimeout(t *testing.T) {
+	t.Parallel()
+	p := availability.Probes{
+		Connectors: &fakeConnectorHealth{block: true},
+		Timeout:    shortProbeTimeout,
+		Now:        fixedClock(probeNow),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+
+	start := time.Now()
+	got := p.ProbeConnectors(ctx)
+	elapsed := time.Since(start)
+
+	if got.Err == nil {
+		t.Fatal("hanging connector health: Err is nil, want a probe error")
+	}
+	if got.Records != nil {
+		t.Fatalf("hanging connector health: Records = %+v, want none", got.Records)
+	}
+	if elapsed >= probeDeadline {
+		t.Fatalf("hanging connector health: probe did not honor its own deadline (elapsed=%v)", elapsed)
+	}
+	// The aggregator turns the failed read into its reason, whatever the
+	// error text.
+	status := availability.AggregateConnectors(availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateOperational},
+	}, got)
+	if status.Ingest.Reason != availability.ReasonConnectorHealthUnavailable {
+		t.Fatalf("hanging connector health: ingest reason = %q, want %q", status.Ingest.Reason, availability.ReasonConnectorHealthUnavailable)
+	}
+}
+
+// TestStatus_AppliesConnectorRules runs the full fan-out with the
+// connector seam wired and the tail rule set (no tail wired, as in a
+// connector deployment without the legacy tail): the health block is
+// attached and the connector records alone decide the ingest path.
+func TestStatus_AppliesConnectorRules(t *testing.T) {
+	t.Parallel()
+	recent := probeNow.Add(-time.Minute)
+	cases := []struct {
+		name       string
+		records    []availability.ConnectorHealthRecord
+		wantIngest availability.PathStatus
+	}{
+		{"healthy_instance_operational_without_a_tail",
+			[]availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: recent}},
+			availability.PathStatus{State: availability.StateOperational}},
+		{"auth_instance_not_operational",
+			[]availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: recent}},
+			availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatConnectorAuthReason(testkit.ConnectorsInstanceWork)}},
+	}
+	ok := hcFunc(func(context.Context) error { return nil })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := availability.Probes{
+				DB:                openMemDB(t),
+				Embedder:          ok,
+				Chunker:           ok,
+				TailNotApplicable: true,
+				Connectors:        &fakeConnectorHealth{records: tc.records},
+				Now:               fixedClock(probeNow),
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			defer cancel()
+			got := p.Status(ctx)
+			if got.Ingest != tc.wantIngest {
+				t.Fatalf("Ingest = %+v, want %+v", got.Ingest, tc.wantIngest)
+			}
+			if got.Query.State != availability.StateOperational {
+				t.Fatalf("Query = %+v, want operational", got.Query)
+			}
+			if len(got.Connectors) != 1 || got.Connectors[0].Name != testkit.ConnectorsInstanceWork {
+				t.Fatalf("Connectors = %+v, want the one work entry", got.Connectors)
+			}
+		})
+	}
+}
+
+// TestRefusalGates_SkipConnectorHealthRead pins that the query and
+// ingest refusal gates, which run on every query and every ingest Emit,
+// never read connector health, and that an instance in auth error
+// refuses neither. Status reads it once.
+func TestRefusalGates_SkipConnectorHealthRead(t *testing.T) {
+	t.Parallel()
+	ok := hcFunc(func(context.Context) error { return nil })
+	src := &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{
+		{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: probeNow},
+	}}
+	p := availability.Probes{
+		DB:                openMemDB(t),
+		Embedder:          ok,
+		Chunker:           ok,
+		TailNotApplicable: true,
+		Connectors:        src,
+		Now:               fixedClock(probeNow),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+
+	if reason, refuse := p.QueryRefusalReason(ctx); refuse {
+		t.Errorf("QueryRefusalReason refused (%q), want no refusal", reason)
+	}
+	if reason, refuse := p.IngestRefusalReason(ctx); refuse {
+		t.Errorf("IngestRefusalReason refused (%q), want no refusal", reason)
+	}
+	if n := src.reads.Load(); n != 0 {
+		t.Fatalf("refusal gates read connector health %d times, want 0", n)
+	}
+	_ = p.Status(ctx)
+	if n := src.reads.Load(); n != 1 {
+		t.Fatalf("Status read connector health %d times, want 1", n)
 	}
 }
 
@@ -777,23 +1021,57 @@ func TestProbeUpgrade_PanicReportsErr(t *testing.T) {
 	assertProbePanicEntry(t, entries[0], "upgrade")
 }
 
+// panicConnectorHealth is a connector health source whose read panics.
+type panicConnectorHealth struct{}
+
+func (panicConnectorHealth) ConnectorHealth(context.Context) ([]availability.ConnectorHealthRecord, error) {
+	raiseProbePanic()
+	return nil, nil
+}
+
+// TestProbeConnectors_PanicReportsErr pins recovery in the connector
+// health probe: a panicking source yields a probe error and no records,
+// and one entry with a stack.
+func TestProbeConnectors_PanicReportsErr(t *testing.T) {
+	t.Parallel()
+	log := &probeLog{}
+	p := availability.Probes{Connectors: panicConnectorHealth{}, Log: log}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+
+	got := p.ProbeConnectors(ctx)
+	if got.Err == nil || !strings.Contains(got.Err.Error(), "panic") {
+		t.Fatalf("panicking connector health: Err = %v, want the recovered-panic error, not a timeout or read error", got.Err)
+	}
+	if got.Records != nil {
+		t.Errorf("panicking connector health: Records = %+v, want none", got.Records)
+	}
+	entries := log.entries()
+	if len(entries) != 1 {
+		t.Fatalf("panicking connector health: Log got %d writes, want exactly 1 entry: %q", len(entries), entries)
+	}
+	assertProbePanicEntry(t, entries[0], "connector health")
+}
+
 // TestStatus_EveryProbePanickingIsContained runs the full Status fan-out
 // with every dependency panicking at once. Status must still return, with
 // the query and ingest paths down for the database. That reason also shows
 // the upgrade probe's panic was not read as an upgrade in progress, which
-// would outrank it. The five concurrent entries must arrive as five whole
-// Writes, one per probe.
+// would outrank it, and that the connector health probe's panic did not
+// replace it. The six concurrent entries must arrive as six whole Writes,
+// one per probe.
 func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
 	t.Parallel()
 	log := &probeLog{}
 	db := openPanicDB(t)
 	p := availability.Probes{
-		DB:       db,
-		Embedder: panicHC,
-		Chunker:  panicHC,
-		Tail:     panicTail{},
-		Upgrade:  availability.NewUpgradeStateReader(db),
-		Log:      log,
+		DB:         db,
+		Embedder:   panicHC,
+		Chunker:    panicHC,
+		Tail:       panicTail{},
+		Upgrade:    availability.NewUpgradeStateReader(db),
+		Connectors: panicConnectorHealth{},
+		Log:        log,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
 	defer cancel()
@@ -806,9 +1084,12 @@ func TestStatus_EveryProbePanickingIsContained(t *testing.T) {
 	if got.Upgrade != nil {
 		t.Errorf("Status.Upgrade = %+v, want nil: a panicking upgrade reader is not an upgrade in progress", got.Upgrade)
 	}
+	if got.Connectors != nil {
+		t.Errorf("Status.Connectors = %+v, want nil: a panicking health read leaves the block out", got.Connectors)
+	}
 
 	entries := log.entries()
-	probes := []string{"chunker", "database", "embedder", "tail", "upgrade"} // sorted
+	probes := []string{"chunker", "connector health", "database", "embedder", "tail", "upgrade"} // sorted
 	if len(entries) != len(probes) {
 		t.Fatalf("Log got %d writes, want %d whole entries (one per probe): %q", len(entries), len(probes), entries)
 	}

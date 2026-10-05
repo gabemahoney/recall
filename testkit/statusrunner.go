@@ -28,8 +28,10 @@ package testkit
 // by path (query.state, query.reason, ingest.state, ingest.reason,
 // upgrade presence and fields, supervisor presence, and inside the
 // supervisor block down to one child's field, such as
-// supervisor.children[0].backoff.delay; then mode, and config_problem
-// presence and fields, such as config_problem.line) — the SR-10.2
+// supervisor.children[0].backoff.delay; then mode, config_problem
+// presence and fields, such as config_problem.line, and the connector
+// health block down to one entry's field, such as connectors[0].state)
+// — the SR-10.2
 // acceptance rule "reports which surface diverged" answered concretely.
 //
 // # Raw output
@@ -210,7 +212,7 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem). The diff
+// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, Connectors). The diff
 // walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code" or
@@ -261,7 +263,7 @@ type statusDiff struct {
 
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, upgrade, supervisor, mode,
-// config_problem) and returns
+// config_problem, connectors) and returns
 // the first diverging field. Optional sub-objects are checked for
 // presence before their fields; a presence difference reports
 // "nil" / "present".
@@ -283,6 +285,9 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	w.quoted(StatusFieldMode, a.Mode.String(), b.Mode.String())
 	if w.presence(StatusFieldConfigProblem, a.ConfigProblem != nil, b.ConfigProblem != nil) {
 		w.configProblem(StatusFieldConfigProblem, a.ConfigProblem, b.ConfigProblem)
+	}
+	if w.presence(StatusFieldConnectors, a.Connectors != nil, b.Connectors != nil) {
+		w.connectors(StatusFieldConnectors, a.Connectors, b.Connectors)
 	}
 	if w.found != nil {
 		return *w.found
@@ -389,6 +394,23 @@ func (w *statusDiffWalker) configProblem(path string, a, b *availability.ConfigP
 	w.str(p+ConfigProblemFieldLine, fmt.Sprint(a.Line), fmt.Sprint(b.Line))
 	w.quoted(p+ConfigProblemFieldInstance, a.Instance, b.Instance)
 	w.quoted(p+ConfigProblemFieldMessage, a.Message, b.Message)
+}
+
+// connectors walks the connector health block: its length, then each
+// entry's fields, so a divergence names the entry and field (for
+// example "connectors[0].line").
+func (w *statusDiffWalker) connectors(path string, a, b []availability.ConnectorStatus) {
+	w.str(path+".length", fmt.Sprint(len(a)), fmt.Sprint(len(b)))
+	if w.found != nil {
+		return
+	}
+	for i := range a {
+		p := fmt.Sprintf("%s[%d].", path, i)
+		w.quoted(p+ConnectorFieldName, a[i].Name, b[i].Name)
+		w.quoted(p+ConnectorFieldState, a[i].State, b[i].State)
+		w.str(p+ConnectorFieldLine, fmt.Sprint(a[i].Line), fmt.Sprint(b[i].Line))
+		w.timePtr(p+ConnectorFieldLastSuccessfulCycleAt, a[i].LastSuccessfulCycleAt, b[i].LastSuccessfulCycleAt)
+	}
 }
 
 // quotedList compares two string lists, rendering each as a quoted

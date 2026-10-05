@@ -9,14 +9,28 @@ package availability_test
 // precedence rules for multi-fault combinations, plus the
 // QueryRefusalReason helper's projection.
 //
+// It also pins AggregateConnectors, SR-14.3's connector rules applied
+// on top of Aggregate's result, on a fixed clock: the 5-minute rule on
+// both sides of its boundary, the never-succeeded case (no startup
+// grace), auth, the error classes and backfilling that leave the ingest
+// path operational, two instances, precedence against the existing
+// conditions, the legacy tail reason, the health block's content, and
+// the reason text. Which instances reach the aggregator (enabled only)
+// and when the tail signal does not apply are decided in internal/serve
+// (connector_health_test.go); the block's wire shape is pinned in
+// status_serialization_test.go.
+//
 // SR-10: reasons compare to the exported availability.* constants.
 
 import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // upResult / downResult are readability sugar so a matrix row reads as
@@ -345,3 +359,316 @@ func TestQueryRefusalReason_ProjectsQueryPath(t *testing.T) {
 type errSentinel string
 
 func (e errSentinel) Error() string { return string(e) }
+
+// -----------------------------------------------------------------------
+// AggregateConnectors (SR-14.3)
+// -----------------------------------------------------------------------
+
+// connNow is the fixed probe-clock time every connector row is judged
+// against.
+var connNow = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
+
+// Instance names, in name order.
+const (
+	instHome    = testkit.ConnectorsInstanceHome
+	instWork    = testkit.ConnectorsInstanceWork
+	instRenamed = testkit.ConnectorsInstanceRenamed
+)
+
+// Error-class states, as the cycle runner records them.
+var (
+	stateAuth                    = string(ingest.ClassAuth)
+	stateMalformedSource         = string(ingest.ClassMalformedSource)
+	stateRateLimited             = string(ingest.ClassRateLimited)
+	stateConversationUnavailable = string(ingest.ClassConversationUnavailable)
+)
+
+// healthyStatus is Aggregate's verdict with every existing condition
+// clear.
+func healthyStatus() availability.Status {
+	return availability.Aggregate(upResult(), upResult(), upResult(), upResult(), noUpgrade())
+}
+
+// connRec is a recorded instance whose last successful cycle ended ago
+// before connNow; a negative ago means no cycle ever succeeded.
+func connRec(name, state string, ago time.Duration) availability.ConnectorHealthRecord {
+	rec := availability.ConnectorHealthRecord{Name: name, Recorded: true, State: state}
+	if ago >= 0 {
+		rec.LastSuccessfulCycleAt = connNow.Add(-ago)
+	}
+	return rec
+}
+
+// neverSucceeded marks connRec's ago as "no successful cycle recorded".
+const neverSucceeded = -1
+
+// unrecordedRec is an enabled instance with no recorded health.
+func unrecordedRec(name string) availability.ConnectorHealthRecord {
+	return availability.ConnectorHealthRecord{Name: name}
+}
+
+// connResult is a successful probe outcome over records at connNow.
+func connResult(records ...availability.ConnectorHealthRecord) availability.ConnectorProbeResult {
+	return availability.ConnectorProbeResult{Records: records, Now: connNow}
+}
+
+// operational / notOperational are the expected ingest verdicts.
+var operational = availability.PathStatus{State: availability.StateOperational}
+
+func notOperational(reason string) availability.PathStatus {
+	return availability.PathStatus{State: availability.StateNotOperational, Reason: reason}
+}
+
+// TestAggregateConnectors_SR14_3Matrix walks the connector rules with
+// every existing condition clear: only the connector records decide
+// the ingest path, and the query path stays operational throughout.
+func TestAggregateConnectors_SR14_3Matrix(t *testing.T) {
+	t.Parallel()
+	stale := availability.ConnectorStaleAfter
+	cases := []struct {
+		name       string
+		records    []availability.ConnectorHealthRecord
+		wantIngest availability.PathStatus
+	}{
+		{"healthy_instance", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, time.Minute)}, operational},
+		{"last_success_exactly_5m_ago_is_within", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, stale)}, operational},
+		{"last_success_just_inside_5m", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, stale-time.Second)}, operational},
+		{"last_success_just_outside_5m",
+			[]availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, stale+time.Second)},
+			notOperational(availability.FormatConnectorStaleReason(instWork, availability.ConnectorStateOK))},
+		{"last_success_after_now_clock_skew_is_within",
+			[]availability.ConnectorHealthRecord{{Name: instWork, Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: connNow.Add(time.Second)}},
+			operational},
+		{"enabled_with_no_recorded_health_no_grace",
+			[]availability.ConnectorHealthRecord{unrecordedRec(instWork)},
+			notOperational(availability.FormatConnectorStaleReason(instWork, ""))},
+		{"recorded_but_never_succeeded",
+			[]availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, neverSucceeded)},
+			notOperational(availability.FormatConnectorStaleReason(instWork, stateMalformedSource))},
+		{"auth_error_despite_recent_success",
+			[]availability.ConnectorHealthRecord{connRec(instWork, stateAuth, time.Minute)},
+			notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"auth_error_and_stale_names_auth",
+			[]availability.ConnectorHealthRecord{connRec(instWork, stateAuth, stale+time.Hour)},
+			notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"malformed_source_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute)}, operational},
+		{"rate_limited_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, stateRateLimited, time.Minute)}, operational},
+		{"backfilling_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateBackfilling, stale)}, operational},
+		{"backfilling_outside_window_is_stale",
+			[]availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateBackfilling, stale+time.Second)},
+			notOperational(availability.FormatConnectorStaleReason(instWork, availability.ConnectorStateBackfilling))},
+		{"two_instances_only_the_second_fails",
+			[]availability.ConnectorHealthRecord{
+				connRec(instHome, availability.ConnectorStateOK, time.Minute),
+				connRec(instWork, stateAuth, time.Minute),
+			},
+			notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"two_instances_only_the_first_fails",
+			[]availability.ConnectorHealthRecord{
+				connRec(instHome, availability.ConnectorStateOK, stale+time.Second),
+				connRec(instWork, availability.ConnectorStateOK, time.Minute),
+			},
+			notOperational(availability.FormatConnectorStaleReason(instHome, availability.ConnectorStateOK))},
+		{"two_failing_instances_first_by_name_wins_over_a_later_auth",
+			[]availability.ConnectorHealthRecord{
+				unrecordedRec(instHome),
+				connRec(instWork, stateAuth, time.Minute),
+			},
+			notOperational(availability.FormatConnectorStaleReason(instHome, ""))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := availability.AggregateConnectors(healthyStatus(), connResult(tc.records...))
+			if got.Ingest != tc.wantIngest {
+				t.Fatalf("Ingest = %+v, want %+v", got.Ingest, tc.wantIngest)
+			}
+			if got.Query != operational {
+				t.Fatalf("Query = %+v, want operational: the connector rules never touch the query path", got.Query)
+			}
+			if len(got.Connectors) != len(tc.records) {
+				t.Fatalf("Connectors has %d entries, want one per record (%d)", len(got.Connectors), len(tc.records))
+			}
+		})
+	}
+}
+
+// TestAggregateConnectors_ExistingConditionsKeepTheirReasons pins the
+// precedence: with a connector fault on top, each existing condition
+// (the database, the embedder, the chunker, an upgrade, a configured
+// legacy tail that is down) keeps its own reason on both paths, and the
+// health block is still attached. A healthy connector set leaves a
+// down legacy tail's reason in place too.
+func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
+	t.Parallel()
+	upgrade := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4})
+	authFault := connRec(instWork, stateAuth, time.Minute)
+	staleFault := unrecordedRec(instWork)
+	healthy := connRec(instWork, availability.ConnectorStateOK, time.Minute)
+	cases := []struct {
+		name                  string
+		base                  availability.Status
+		record                availability.ConnectorHealthRecord
+		wantQuery, wantIngest availability.PathStatus
+	}{
+		{"database_down_with_auth",
+			availability.Aggregate(downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), noUpgrade()),
+			authFault, notOperational(availability.ReasonDatabaseUnavailable), notOperational(availability.ReasonDatabaseUnavailable)},
+		{"embedder_down_with_stale",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade()),
+			staleFault, notOperational(availability.ReasonEmbedderDown), notOperational(availability.ReasonEmbedderDown)},
+		{"chunker_down_with_auth",
+			availability.Aggregate(upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade()),
+			authFault, operational, notOperational(availability.ReasonChunkerDown)},
+		{"upgrade_with_stale",
+			availability.Aggregate(upResult(), upResult(), upResult(), upResult(), upgradeInProgress(1, 4)),
+			staleFault, notOperational(upgrade), notOperational(upgrade)},
+		{"legacy_tail_down_with_auth",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
+			authFault, operational, notOperational(availability.ReasonTailDown)},
+		{"legacy_tail_down_with_healthy_instances",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
+			healthy, operational, notOperational(availability.ReasonTailDown)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := availability.AggregateConnectors(tc.base, connResult(tc.record))
+			if got.Query != tc.wantQuery {
+				t.Errorf("Query = %+v, want %+v", got.Query, tc.wantQuery)
+			}
+			if got.Ingest != tc.wantIngest {
+				t.Errorf("Ingest = %+v, want %+v", got.Ingest, tc.wantIngest)
+			}
+			if !reflect.DeepEqual(got.Upgrade, tc.base.Upgrade) {
+				t.Errorf("Upgrade = %+v, want it unchanged (%+v)", got.Upgrade, tc.base.Upgrade)
+			}
+			if len(got.Connectors) != 1 || got.Connectors[0].Name != instWork {
+				t.Errorf("Connectors = %+v, want the one %q entry alongside the existing condition", got.Connectors, instWork)
+			}
+		})
+	}
+}
+
+// TestAggregateConnectors_NoRecordsLeavesStatusUnchanged pins today's
+// behaviour when there is no connector health to apply (open mode, a
+// config problem, or no enabled instance): the Status Aggregate made,
+// legacy tail reason included, comes back unchanged, with no block.
+func TestAggregateConnectors_NoRecordsLeavesStatusUnchanged(t *testing.T) {
+	t.Parallel()
+	bases := map[string]availability.Status{
+		"healthy":   healthyStatus(),
+		"tail_down": availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade()),
+		"upgrade":   availability.Aggregate(upResult(), upResult(), upResult(), upResult(), upgradeInProgress(2, 3)),
+	}
+	results := map[string]availability.ConnectorProbeResult{
+		"zero_result":   {},
+		"empty_records": {Records: []availability.ConnectorHealthRecord{}, Now: connNow},
+	}
+	for bname, base := range bases {
+		for rname, res := range results {
+			t.Run(bname+"/"+rname, func(t *testing.T) {
+				t.Parallel()
+				got := availability.AggregateConnectors(base, res)
+				if !reflect.DeepEqual(got, base) {
+					t.Fatalf("AggregateConnectors changed the status:\n got %+v\nwant %+v", got, base)
+				}
+				if got.Connectors != nil {
+					t.Fatalf("Connectors = %+v, want nil (block omitted)", got.Connectors)
+				}
+			})
+		}
+	}
+}
+
+// TestAggregateConnectors_HealthUnavailable pins a failed health read:
+// the block is left out and the ingest path reads not operational with
+// ReasonConnectorHealthUnavailable, unless an existing condition
+// already holds, whose reason then stays. The query path is untouched.
+func TestAggregateConnectors_HealthUnavailable(t *testing.T) {
+	t.Parallel()
+	failed := availability.ConnectorProbeResult{Now: connNow, Err: errSentinel("connector health probe: timeout")}
+
+	got := availability.AggregateConnectors(healthyStatus(), failed)
+	if want := notOperational(availability.ReasonConnectorHealthUnavailable); got.Ingest != want {
+		t.Errorf("healthy base: Ingest = %+v, want %+v", got.Ingest, want)
+	}
+	if got.Query != operational {
+		t.Errorf("healthy base: Query = %+v, want operational", got.Query)
+	}
+	if got.Connectors != nil {
+		t.Errorf("healthy base: Connectors = %+v, want nil (block omitted)", got.Connectors)
+	}
+
+	chunkerDown := availability.Aggregate(upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade())
+	got = availability.AggregateConnectors(chunkerDown, failed)
+	if want := notOperational(availability.ReasonChunkerDown); got.Ingest != want {
+		t.Errorf("chunker down: Ingest = %+v, want %+v (existing reason kept)", got.Ingest, want)
+	}
+}
+
+// TestAggregateConnectors_BlockEntries pins the health block's content:
+// one entry per record in record order; an unrecorded instance is its
+// name alone; the line shows only for malformed_source; the last
+// successful cycle is converted to UTC and absent when none succeeded.
+func TestAggregateConnectors_BlockEntries(t *testing.T) {
+	t.Parallel()
+	east := time.FixedZone("east", 5*60*60)
+	lastOK := connNow.Add(-time.Minute)
+
+	malformed := connRec(instHome, stateMalformedSource, neverSucceeded)
+	malformed.Line = 12
+	limited := connRec(instWork, stateRateLimited, 0)
+	limited.LastSuccessfulCycleAt = lastOK.In(east)
+	limited.Line = 3 // not a malformed_source state: never shown
+	records := []availability.ConnectorHealthRecord{malformed, limited, unrecordedRec(instRenamed)}
+
+	got := availability.AggregateConnectors(healthyStatus(), connResult(records...))
+	want := []availability.ConnectorStatus{
+		{Name: instHome, State: stateMalformedSource, Line: 12},
+		{Name: instWork, State: stateRateLimited, LastSuccessfulCycleAt: &lastOK},
+		{Name: instRenamed},
+	}
+	if !reflect.DeepEqual(got.Connectors, want) {
+		t.Fatalf("Connectors =\n %+v\nwant\n %+v", got.Connectors, want)
+	}
+	if loc := got.Connectors[1].LastSuccessfulCycleAt.Location(); loc != time.UTC {
+		t.Errorf("LastSuccessfulCycleAt location = %v, want UTC", loc)
+	}
+}
+
+// TestAggregateConnectors_ReasonNamesInstanceAndClass pins SR-14.3's
+// reason text: fixed text naming the instance and, when one is
+// recorded, its state, and never a conversation, even when the
+// instance's recorded class is conversation_unavailable.
+func TestAggregateConnectors_ReasonNamesInstanceAndClass(t *testing.T) {
+	t.Parallel()
+	stale := availability.ConnectorStaleAfter + time.Second
+	cases := []struct {
+		name      string
+		record    availability.ConnectorHealthRecord
+		wantClass string
+	}{
+		{"auth", connRec(instWork, stateAuth, time.Minute), stateAuth},
+		{"stale_conversation_unavailable", connRec(instWork, stateConversationUnavailable, stale), stateConversationUnavailable},
+		{"stale_malformed_source", connRec(instWork, stateMalformedSource, stale), stateMalformedSource},
+		{"never_recorded", unrecordedRec(instWork), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reason := availability.AggregateConnectors(healthyStatus(), connResult(tc.record)).Ingest.Reason
+			if !strings.Contains(reason, `"`+instWork+`"`) {
+				t.Errorf("reason %q does not name instance %q", reason, instWork)
+			}
+			if tc.wantClass != "" && !strings.Contains(reason, tc.wantClass) {
+				t.Errorf("reason %q does not name class %q", reason, tc.wantClass)
+			}
+			for _, id := range testkit.AllJSONLIDLiterals {
+				if strings.Contains(reason, id) {
+					t.Errorf("reason %q carries conversation or poster ID %q", reason, id)
+				}
+			}
+		})
+	}
+}

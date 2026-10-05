@@ -28,8 +28,9 @@ package acceptance
 // refusals (later work).
 //
 // Every surface call goes through the testkit refusal runner
-// (testkit/refusalrunner.go). Serve runs no connector cycles here, so
-// the configured source path need not exist.
+// (testkit/refusalrunner.go), with connectorServeEnv's fake chunker and
+// unconfigured legacy tail. The configured source path need not exist:
+// serve's cycles over it fail, which no assertion here reads.
 
 import (
 	"context"
@@ -68,10 +69,11 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 		t.Fatalf("testkit.Handle.Close: %v", err)
 	}
 	stateDir := h.StateDir
+	env := connectorServeEnv(t)
 
 	// Open (legacy-only) phase: a browse query succeeds, issues the
 	// cursor continued below, and leaves the latch unset.
-	open, err := testkit.NewCLIOnlyHarness(stateDir, nil)
+	open, err := testkit.NewCLIOnlyHarness(stateDir, env)
 	if err != nil {
 		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
 	}
@@ -94,6 +96,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 	// The directory becomes a connector deployment; serve sets the latch.
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:   stateDir,
+		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
 	})
 	if err != nil {
@@ -165,13 +168,14 @@ func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
 		{"enabled instance", testkit.ConnectorsSingle},
 		{"disabled-only instance", testkit.ConnectorsSingleDisabled},
 	}
+	env := connectorServeEnv(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
 			tc.fixture(filepath.Join(t.TempDir(), "source.jsonl")).Write(t, stateDir)
 			assertLatch(t, ctx, stateDir, false, "fresh directory")
 
-			cli, err := testkit.NewCLIOnlyHarness(stateDir, nil)
+			cli, err := testkit.NewCLIOnlyHarness(stateDir, env)
 			if err != nil {
 				t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
 			}

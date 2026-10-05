@@ -3,6 +3,7 @@ package availability
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // Aggregate turns the five probe outcomes into a Status per the SR-8
@@ -78,6 +79,89 @@ func Aggregate(db, embedder, chunker, tail ProbeResult, upgrade UpgradeProbeResu
 		status.Ingest = PathStatus{State: StateNotOperational, Reason: tail.Reason}
 	}
 	return status
+}
+
+// AggregateConnectors applies SR-14.3's connector rules to a Status
+// that Aggregate produced, and attaches the connector health block. It
+// is pure, like Aggregate.
+//
+//   - The block holds one ConnectorStatus per record, in the records'
+//     (name) order. No records (open mode, a config problem, or a
+//     connector deployment with no enabled instance) leaves s unchanged.
+//   - The existing conditions keep their reasons and precedence: when
+//     the ingest path is already not operational, its reason stays.
+//   - Otherwise the first enabled instance, by name, that is in auth
+//     error (FormatConnectorAuthReason) or has had no successful cycle
+//     within ConnectorStaleAfter of r.Now, none recorded included
+//     (FormatConnectorStaleReason), makes the ingest path not
+//     operational. Within one instance auth is named first. Backfilling
+//     alone never does.
+//   - A probe error leaves the block out and, unless an existing
+//     condition already holds, reports the ingest path not operational
+//     with ReasonConnectorHealthUnavailable.
+//
+// The query path is never touched.
+func AggregateConnectors(s Status, r ConnectorProbeResult) Status {
+	if r.Err != nil {
+		if s.Ingest.State != StateNotOperational {
+			s.Ingest = PathStatus{State: StateNotOperational, Reason: ReasonConnectorHealthUnavailable}
+		}
+		return s
+	}
+	if len(r.Records) == 0 {
+		return s
+	}
+	block := make([]ConnectorStatus, 0, len(r.Records))
+	reason := ""
+	for _, rec := range r.Records {
+		block = append(block, connectorStatusOf(rec))
+		if reason == "" {
+			reason = connectorIngestReason(rec, r.Now)
+		}
+	}
+	s.Connectors = block
+	if reason != "" && s.Ingest.State != StateNotOperational {
+		s.Ingest = PathStatus{State: StateNotOperational, Reason: reason}
+	}
+	return s
+}
+
+// connectorStatusOf maps one record to its status entry. The line is
+// shown only for a malformed_source state.
+func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
+	cs := ConnectorStatus{Name: rec.Name}
+	if !rec.Recorded {
+		return cs
+	}
+	cs.State = rec.State
+	if rec.State == connectorStateMalformedSource && rec.Line > 0 {
+		cs.Line = rec.Line
+	}
+	if !rec.LastSuccessfulCycleAt.IsZero() {
+		t := rec.LastSuccessfulCycleAt.UTC()
+		cs.LastSuccessfulCycleAt = &t
+	}
+	return cs
+}
+
+// connectorStateMalformedSource is the malformed_source error class
+// (ingest.ClassMalformedSource), the one state that shows a line.
+const connectorStateMalformedSource = "malformed_source"
+
+// connectorIngestReason returns the ingest reason one enabled instance
+// forces, or "" when it forces none.
+func connectorIngestReason(rec ConnectorHealthRecord, now time.Time) string {
+	if rec.Recorded && rec.State == ConnectorStateAuth {
+		return FormatConnectorAuthReason(rec.Name)
+	}
+	if !rec.Recorded || rec.LastSuccessfulCycleAt.IsZero() || now.Sub(rec.LastSuccessfulCycleAt) > ConnectorStaleAfter {
+		state := ""
+		if rec.Recorded {
+			state = rec.State
+		}
+		return FormatConnectorStaleReason(rec.Name, state)
+	}
+	return ""
 }
 
 // QueryRefusalReason inspects a Status and reports whether the caller
@@ -159,7 +243,9 @@ type IngestGate interface {
 // Status fans the five probes out concurrently under a shared context,
 // waits for all five, and applies Aggregate. When the Supervisor seam is
 // wired, the supervisor block is read alongside them and attached to the
-// result; it plays no part in aggregation.
+// result; it plays no part in aggregation. When the Connectors seam is
+// wired (a connector deployment), the connector health is read alongside
+// them too and AggregateConnectors applies SR-14.3's connector rules.
 //
 // # Concurrency
 //
@@ -176,16 +262,22 @@ func (p Probes) Status(ctx context.Context) Status {
 }
 
 // status is the fan-out behind Status and the refusal gates. The gates
-// pass withSupervisor=false: they project only the query and ingest
-// paths, so they skip the supervisor state read that every query and
-// every ingest Emit would otherwise pay for.
-func (p Probes) status(ctx context.Context, withSupervisor bool) Status {
+// pass full=false: their decisions read only the query path and the
+// upgrade record, so they skip the supervisor state read and the
+// connector health read that every query and every ingest Emit would
+// otherwise pay for. Neither can change a gate's decision: the
+// supervisor block plays no part in aggregation, and the connector
+// rules only ever mark the ingest path not operational, which the
+// ingest refusal gate does not act on (IngestRefusalReason refuses only
+// during an upgrade).
+func (p Probes) status(ctx context.Context, full bool) Status {
 	var (
 		wg                sync.WaitGroup
 		dbRes, embRes     ProbeResult
 		chunkRes, tailRes ProbeResult
 		upRes             UpgradeProbeResult
 		supRes            *SupervisorStatus
+		connRes           ConnectorProbeResult
 	)
 
 	wg.Add(5)
@@ -194,15 +286,19 @@ func (p Probes) status(ctx context.Context, withSupervisor bool) Status {
 	go func() { defer wg.Done(); chunkRes = p.ProbeChunker(ctx) }()
 	go func() { defer wg.Done(); tailRes = p.ProbeTail(ctx) }()
 	go func() { defer wg.Done(); upRes = p.ProbeUpgrade(ctx) }()
-	if withSupervisor && p.Supervisor != nil {
+	if full && p.Supervisor != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); supRes = p.ProbeSupervisor(ctx) }()
+	}
+	if full && p.Connectors != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); connRes = p.ProbeConnectors(ctx) }()
 	}
 	wg.Wait()
 
 	status := Aggregate(dbRes, embRes, chunkRes, tailRes, upRes)
 	status.Supervisor = supRes
-	return status
+	return AggregateConnectors(status, connRes)
 }
 
 // QueryRefusalReason is Probes' QueryGate implementation. It runs the

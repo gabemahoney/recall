@@ -75,7 +75,8 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 		{"missing file over instance data", testkit.ConnectorsAbsent(),
 			config.ConnectorsConfigMissingWithInstanceData, nil},
 	}
-	cli, err := testkit.NewCLIOnlyHarness(st.StateDir, nil)
+	env := connectorServeEnv(t)
+	cli, err := testkit.NewCLIOnlyHarness(st.StateDir, env)
 	if err != nil {
 		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
 	}
@@ -83,7 +84,7 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.fixture.Write(t, st.StateDir)
 
-			code, out := runServeExpectingExit(t, st.StateDir, nil)
+			code, out := runServeExpectingExit(t, st.StateDir, env)
 			if code == 0 {
 				t.Fatalf("serve exit code = 0; want non-zero\n--- output ---\n%s", out)
 			}
@@ -125,8 +126,10 @@ func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatalf("testkit.Handle.Close: %v", err)
 	}
+	env := connectorServeEnv(t)
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:   h.StateDir,
+		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
 	})
 	if err != nil {
@@ -158,7 +161,7 @@ func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
 	if err := srv.Close(); err != nil {
 		t.Fatalf("stop serve: %v", err)
 	}
-	code, out := runServeExpectingExit(t, h.StateDir, nil)
+	code, out := runServeExpectingExit(t, h.StateDir, env)
 	if code == 0 {
 		t.Fatalf("restarted serve exit code = 0; want non-zero\n--- output ---\n%s", out)
 	}
