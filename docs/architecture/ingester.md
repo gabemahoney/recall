@@ -930,7 +930,9 @@ and like every connector it imports nothing from the store (§1.6).
 most records one `Fetch` page holds (500 by default). This section is
 the canonical statement of how the format maps onto the contract and
 of the connector's reading and error semantics. Configuring an
-instance is operator documentation and is not repeated here.
+instance is operator documentation
+([`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format))
+and is not repeated here.
 
 Format v1 is not the testingester and seed-corpus format
 ([`testingester/format.go`](../../internal/ingest/testingester/format.go)).
@@ -1239,7 +1241,8 @@ size.
 ## 1h. Connector configuration
 
 Connector instances and the settings of their cycle are configured in
-`connectors.yaml`. Its field-by-field schema is written for operators
+`connectors.yaml`. Its field-by-field schema is written for operators,
+in [`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format),
 and is not repeated here. This section covers the invariants the
 loader in [`internal/config`](../../internal/config/connectors.go)
 enforces, and why.

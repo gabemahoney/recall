@@ -203,14 +203,14 @@ reported down with that dependency's usual reason string (a panicking upgrade
 probe reads as no upgrade in progress), and the panic is written with a stack
 to stderr — `recall serve`'s, or the one-shot command's — as
 `recall availability: recovered panic in <probe> probe: <value>`, where
-`<probe>` is `database`, `embedder`, `chunker`, `tail`, `upgrade`, or
-`supervisor`. The `supervisor` probe reads the
+`<probe>` is `database`, `embedder`, `chunker`, `tail`, `upgrade`,
+`connector health`, or `supervisor`. The `supervisor` probe reads the
 [supervisor block](../reference/surfaces.md#supervisor-block); when it panics
 or does not finish within the probe timeout, the block reads
 `"heartbeat": "unreadable"` and the paths are unaffected. A down
 reason whose dependency is actually healthy is worth checking stderr for. The
-ingest availability gate runs the same probes, except `supervisor`, before
-every ingest write, so a
+ingest availability gate runs the same probes, except `supervisor` and
+`connector health`, before every ingest write, so a
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
@@ -226,7 +226,7 @@ while semantic is broken.
 |-------------------|-----------|-------------|-------|
 | Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
-| Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. |
+| Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. Does not apply when at least one connector instance is configured (enabled or not) and the legacy Slack tail is [not configured](#when-the-legacy-slack-tail-is-configured). |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`. The `upgrade` field in the status JSON carries `{in_progress, done, total}`. |
 | SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
 
@@ -250,6 +250,39 @@ The exact reason strings emitted are:
 | Database unavailable | `database unavailable` |
 | Upgrade in progress (no count yet) | `upgrade in progress` |
 | Upgrade in progress (with count) | `upgrade in progress: re-embedded X of Y` |
+| Connector instance in auth error | `connector instance "<name>": auth error` |
+| Connector instance with no successful cycle within 5 minutes, no health recorded | `connector instance "<name>": no successful cycle within 5 minutes` |
+| Connector instance with no successful cycle within 5 minutes, health recorded | `connector instance "<name>": no successful cycle within 5 minutes (state <state>)` |
+| Connector health could not be read | `connector health unavailable` |
+
+The `ingest tail unavailable` reason does not apply when at least one connector
+instance is configured (enabled or not) and the legacy Slack tail is
+[not configured](#when-the-legacy-slack-tail-is-configured).
+
+The four connector reasons apply to the ingest path only, in a connector
+deployment. The three per-instance reasons name enabled instances only;
+`<state>` is the instance's recorded state (see
+[Connector deployment status](../reference/surfaces.md#connector-deployment-status)).
+`connector health unavailable` names no instance: the read of every enabled
+instance's health failed, timed out or panicked. The ingest path carries one
+reason, chosen in this order:
+
+1. The reasons above the connector rows (database, embedder, chunker,
+   upgrade, tail) win over every connector reason.
+2. Otherwise `connector health unavailable`, when the read failed.
+3. Otherwise the first enabled instance, by name, that forces a reason. For
+   one instance, `auth error` wins over `no successful cycle within 5 minutes`.
+
+#### When the legacy Slack tail is configured
+
+The legacy Slack tail is configured when `RECALL_SLACK_APP_TOKEN` or
+`RECALL_SLACK_BOT_TOKEN` is set to a non-blank value in the environment of the
+process reporting status: `recall serve` for `recall_status`, the `recall
+status` process itself for the CLI. It is the same check `recall serve` uses to
+decide whether to start the tail. A one-shot `recall status` run from a shell
+that exports either token therefore applies the tail signal, and, having no
+live tail, reports `ingest tail unavailable`, even when supervised serve runs
+without the tokens.
 
 These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so
@@ -279,6 +312,9 @@ query-refusal gate uses the same constants as the status surface, so
 `omitempty`). `upgrade` is omitted when no upgrade is in progress.
 `supervisor` is present only when a supervisor has written its state to the
 queried state directory; its fields are in the
-[surface reference](../reference/surfaces.md#supervisor-block).
+[surface reference](../reference/surfaces.md#supervisor-block). `mode`,
+`config_problem` and `connectors` are present only in a connector deployment
+or under a connector config problem; see
+[Connector deployment status](../reference/surfaces.md#connector-deployment-status).
 
 `state` serializes as exactly `"operational"` or `"not_operational"`.

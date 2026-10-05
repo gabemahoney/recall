@@ -2,7 +2,9 @@
 
 This guide walks a net-new operator through provisioning `recall` from scratch.
 After completing every step you will have a running `recall serve` that ingests
-Slack, serves the CLI and MCP surfaces, and passes release validation.
+Slack and any connector instances configured in
+[`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format), serves the CLI
+and MCP surfaces, and passes release validation.
 
 All concrete values — ports, env vars, file names, error strings — are taken
 directly from the shipped implementation.
@@ -822,7 +824,10 @@ Resolution order (first non-empty wins):
    `$HOME/.local/share/recall`
 
 The directory is created automatically if it does not exist. All subsequent
-paths in this guide are written relative to the chosen state directory.
+paths in this guide are written relative to the chosen state directory. Its
+root holds the database (`recall.db`), [`model_config.yaml`](#2-model_configyaml)
+and, when connector instances are configured,
+[`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format).
 
 ### Backup rule (SR-1.1)
 
@@ -874,23 +879,285 @@ when the embedder responds definitively.
 
 ## 3. Supported ingest surfaces
 
-**Slack is the only supported ingest surface in v1.**
+`recall serve` ingests content through two supported surfaces, which can run
+side by side:
 
-`recall serve` ingests content from Slack via two complementary paths:
+- **The legacy Slack tail and backfill:**
+  - **Socket Mode tail** — real-time message stream, active while `recall serve` runs.
+  - **slackdump cold-start backfill** — one-shot export of channel history run on first
+    startup when the store contains no Slack items (see §7).
 
-- **Socket Mode tail** — real-time message stream, active while `recall serve` runs.
-- **slackdump cold-start backfill** — one-shot export of channel history run on first
-  startup when the store contains no Slack items (see §7).
+  If neither Slack token is set, `recall serve` starts without the tail.
+- **Connector instances** declared in `connectors.yaml`. The `jsonl` kind
+  reads a file in recall's JSONL format. `recall serve` runs every enabled
+  instance on the configured cycle. See
+  [`connectors.yaml` and the JSONL format](#3a-connectorsyaml-and-the-jsonl-format).
 
-There is no CLI command, MCP tool, or configuration file to load
-arbitrary text into recall. Loading a non-Slack corpus is only possible through
-internal Go packages (`internal/ingest/testingester`, `core.NewIngestSink`, and a
-worker drain), the same path used by the eval suite under `test/eval/harness/state.go`.
-That path is internal and unsupported for production operators — it requires writing
-Go code against unexported package APIs that may change without notice.
+With neither configured, `recall serve` starts and ingests nothing.
 
-If neither Slack token is set, `recall serve` starts without an ingest tail (valid,
-but no data will be ingested until credentials are provided).
+The internal Go packages the eval suite uses to load a test corpus
+(`internal/ingest/testingester`, `core.NewIngestSink` and a worker drain, as in
+`test/eval/harness/state.go`) are not an operator surface: they require Go code
+against unexported package APIs that may change without notice.
+
+---
+
+## 3a. `connectors.yaml` and the JSONL format
+
+A connector instance is a named source that `recall serve` reads on a fixed
+cycle. The only kind is `jsonl`: one file in recall's JSONL format v1, which
+any program can write. The engineer-facing rules (how the file is read, what
+each error stops) are in the
+[ingester architecture](../architecture/ingester.md#1f-the-jsonl-connector);
+this section is the operator how-to.
+
+Configuring any instance makes the state directory a
+[connector deployment](#a-connector-deployment-is-permanent) for good: from
+then on every query and annotate is refused.
+
+### Location
+
+`connectors.yaml` sits at the root of the state directory, beside
+`model_config.yaml`. With no file, no instance is configured. Under the
+supervisor, the state directory is `serve.state_dir` in `supervisor.yaml`
+(see [Supervised state directory](#supervised-state-directory)).
+
+### Minimal example
+
+Write a JSONL file (format below), then declare instance `work` over it. The
+`path` must be absolute:
+
+```yaml
+instances:
+  - name: work
+    kind: jsonl
+    path: /srv/recall-sources/work.jsonl
+```
+
+Restart serve so it reads the file (see [The restart rule](#the-restart-rule)),
+for example under the supervisor:
+
+```
+recall supervise restart serve
+```
+
+Serve logs one line per started instance:
+
+```
+recall serve: connector instance "work" (jsonl) started: cycle interval 2m0s
+```
+
+`recall status --state-dir <serve.state_dir>` then shows the instance. The
+ingest path reads
+`not_operational` until the instance's first successful cycle, which runs as
+serve starts. With no Slack tail [configured](upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured):
+
+```
+PATH    STATE        REASON
+query   operational  -
+ingest  operational  -
+mode: enforced
+CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE
+work       ok     -     2026-10-05T20:25:00Z
+```
+
+`mode: enforced` means the state directory is a
+[connector deployment](#a-connector-deployment-is-permanent). Every status
+field is described under
+[`recall status`](../reference/surfaces.md#connector-deployment-status) in the
+surface reference.
+
+### Cycle settings
+
+Three optional top-level keys set every instance's cycle. Each is a Go
+duration string, such as `90s`, `2m` or `1h30m`:
+
+| Key | Default | Constraint |
+|-----|---------|------------|
+| `cycle_interval` | `2m` | At least `1s`, and less than the 15-minute membership max age (`15m`). Measured from the start of one cycle to the start of the next; a cycle that runs longer than the interval is followed at once by the next. |
+| `backfill_budget` | Half the effective `cycle_interval` | Positive, and less than `cycle_interval`. |
+| `poster_refresh_period` | `30m` | Positive. |
+
+```yaml
+cycle_interval: 1m
+backfill_budget: 20s
+poster_refresh_period: 30m
+instances:
+  - name: work
+    kind: jsonl
+    path: /srv/recall-sources/work.jsonl
+```
+
+Status reports the ingest path not operational when an enabled instance has
+had no successful cycle within 5 minutes, so with a `cycle_interval` of 5
+minutes or more, a healthy instance reads not operational between cycles.
+
+### Instances
+
+Each entry under `instances` takes:
+
+| Key | Required | Notes |
+|-----|----------|-------|
+| `name` | Yes | 1 to 32 characters from lowercase `a`–`z`, `0`–`9`, `-` and `_`. Unique in the file. `slack` is reserved and refused. |
+| `kind` | Yes | `jsonl`. Any other kind, `slack` included, is refused. |
+| `enabled` | No | `true` or `false`. Default `true`. A disabled instance is not run and not shown in status, but it is still configured. |
+| `path` | Yes, for `jsonl` | Absolute path of the JSONL file. A path that does not exist is accepted: the instance reports `source_unavailable` until the file appears. |
+
+Any other key, at the top level or in an entry, is refused.
+
+### Instance names are permanent
+
+Once an instance has ingested anything, its name is permanent: the stored
+items, posters and memberships carry it. To retire an instance, set
+`enabled: false` and keep the entry:
+
+```yaml
+instances:
+  - name: work
+    kind: jsonl
+    enabled: false
+    path: /srv/recall-sources/work.jsonl
+```
+
+Removing or renaming the entry of an instance that holds data, or deleting
+`connectors.yaml` while any instance holds data, makes the configuration
+invalid.
+
+### Invalid or missing file
+
+An invalid `connectors.yaml`, or a missing one while the database holds
+instance data, is a config problem:
+
+- `recall serve` refuses to start. It prints one line on stderr and exits 1,
+  before it writes anything:
+
+  ```
+  recall: connectors config "<state-dir>/connectors.yaml" invalid: reserved instance name (key instances[0].name, line 2)
+  ```
+
+  The line names the file, the kind of problem and, where they apply, the key
+  and the line. Under the supervisor, serve is relaunched under the restart
+  backoff until the file is fixed.
+- `recall query` and `recall annotate` fail with the same text after
+  `recall: `, for every caller.
+- `recall status` keeps working, exits 0 and reports the problem with
+  `mode: undetermined`.
+
+No value from the file is ever echoed. A name-permanence problem names the
+instance that holds data and says what to do instead:
+
+```
+recall: connectors config "<state-dir>/connectors.yaml" invalid: no entry for an instance that holds instance data (instance "work"); set enabled: false on the instance instead of removing or renaming it
+recall: connectors config "<state-dir>/connectors.yaml" invalid: file missing while the database holds instance data (instance "work"); restore the file, and set enabled: false on an instance instead of removing it
+```
+
+The surface reference lists the
+[problem codes and status fields](../reference/surfaces.md#connector-deployment-status).
+
+### A connector deployment is permanent
+
+The first time `recall serve`, `recall query`, `recall annotate` or
+`recall status` reads a valid `connectors.yaml` that declares an instance,
+enabled or not, it durably marks the state directory as
+a connector deployment. The mark is never cleared (the
+[ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+covers the mark and the refusal order). In a connector deployment:
+
+- every message read (`recall query` in every mode, `recall_query`) and every
+  annotate (`recall annotate`, `recall_annotate`) is refused with
+  `caller identity missing`, because no caller can identify itself;
+- `recall status` and `recall_status` keep working.
+
+Removing `connectors.yaml` never returns the directory to open mode. With
+instance data in the database, a missing file is the config problem above;
+without it, reads are still refused with `caller identity missing`. The exact
+refusal texts are in
+[Connector deployments](../reference/surfaces.md#connector-deployments).
+
+### The restart rule
+
+An edit to `connectors.yaml` reaches `recall serve` only after serve is
+restarted; one-shot CLI commands apply it on their next invocation. Serve
+reads the file once, at start, and nothing watches it. Under the supervisor,
+restart serve with `recall supervise restart serve`.
+
+### JSONL format v1
+
+The file is UTF-8 JSON Lines: one JSON object per line, LF or CRLF line
+endings. Blank lines are skipped but counted, so a line number is always the
+physical line. There are no comments.
+
+**Header.** The first non-blank line is the header, with exactly these three
+fields:
+
+```json
+{"kind":"header","format":"recall-jsonl","version":1}
+```
+
+**Records.** Every later line is one record. Its `kind` is one of:
+
+| `kind` | Required fields | Optional fields |
+|--------|-----------------|-----------------|
+| `poster` | `id` | `name`, `is_bot`, `gone` |
+| `conversation` | `id`, `members` | `name`; `conversation_kind`, required on the conversation's first record |
+| `message` | `conversation`, `id`, `author`, `ts`, `text` | `thread_root`, `mentions`, `author_name` |
+| `edit` | `conversation`, `id`, `text` | — |
+| `delete` | `conversation`, `id` | — |
+
+- `conversation_kind` is `public_channel`, `private_channel`, `dm` or
+  `group_dm`.
+- `ts` is an RFC 3339 timestamp.
+- A `poster` `id`, `author`, and the entries of `members` and `mentions` are
+  native poster IDs, without the instance prefix: write `U0EXAMPLE01`, and
+  recall adds `work:` to make the poster ID `work:U0EXAMPLE01`. A value
+  already written as `work:U0EXAMPLE01` is stored as `work:work:U0EXAMPLE01`.
+- `thread_root` is the `id` of the message a reply belongs to.
+- A `message`, `edit` or `delete` names a conversation an earlier
+  `conversation` record declared.
+- IDs are non-empty, with no whitespace, control or invisible format
+  characters. A field a kind does not list is refused.
+
+```json
+{"kind":"header","format":"recall-jsonl","version":1}
+{"kind":"poster","id":"U0EXAMPLE01","name":"Example Poster"}
+{"kind":"conversation","id":"C0EXAMPLE01","name":"example-channel","conversation_kind":"public_channel","members":["U0EXAMPLE01"]}
+{"kind":"message","conversation":"C0EXAMPLE01","id":"M0EXAMPLE01","author":"U0EXAMPLE01","ts":"2026-10-05T12:00:00Z","text":"hello from the example channel"}
+```
+
+**Restated state.** `poster` and `conversation` records restate the present.
+A later `poster` record changes only the fields it carries. A later
+`conversation` record's `members` is the full current member set, replacing
+the previous one: list everyone, every time.
+
+**Append to update.** Add new records to the end of the file: new messages,
+`edit` records carrying a message's new text, `delete` records, and restated
+posters and conversations. Write each record as a complete line ending in a
+newline; a final line without its newline is read once it holds a complete
+JSON object. Each cycle reads what was appended since the last one.
+
+**The `:` rule.** Conversation IDs and message IDs never contain `:` (the
+`id` of a `conversation`, `message`, `edit` or `delete`, the `conversation`
+field, and `thread_root`). A stored item's external ID is
+`<conversation-id>:<message-id>`, so a `:` in either part could make two
+different messages share one external ID. (This is not the numeric item ID
+`recall annotate` takes.) Poster native IDs (a `poster` `id`, `author`,
+`members`, `mentions`) may contain `:`.
+
+**When status shows `malformed_source`.** Status shows the instance's state
+as `malformed_source` and the 1-based line of the bad record in the `LINE`
+column (`line` in JSON):
+
+```
+CONNECTOR  STATE             LINE  LAST_SUCCESSFUL_CYCLE
+work       malformed_source  8     2026-10-05T20:25:01Z
+```
+
+Everything before that line was ingested; nothing at or after it is, and every
+cycle stops there until it is fixed. Open the file at that line, check the
+record against the rules above, and correct it in place. The next cycle
+resumes from that line, and the state returns to `ok` once it succeeds.
+Nothing is ingested twice. After 5 minutes without a successful cycle the
+ingest path also reads not operational.
 
 ---
 
@@ -2040,14 +2307,26 @@ recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 The MCP surface binds `127.0.0.1:<--mcp-port>`. No flag, config file, or
 environment variable can move it off the loopback interface.
 
-On first startup with a fresh state directory:
+On startup:
 
-1. `model_config.yaml` is read and the embedder is probed.
-2. The database is opened and the active model ID is initialized.
-3. A cold-start Slack backfill runs (if `slackdump` is configured and no
+1. `connectors.yaml` is validated, before anything is written. An invalid
+   file, or a missing one while the database holds instance data, stops serve
+   here (see [Invalid or missing file](#invalid-or-missing-file)).
+2. `model_config.yaml` is read and the embedder is probed (see
+   [Four startup-refusal cases](#four-startup-refusal-cases)).
+3. The database is opened. When `connectors.yaml` declares an instance, the
+   state directory is marked a
+   [connector deployment](#a-connector-deployment-is-permanent).
+4. The active model ID is initialized on a fresh state directory.
+5. A cold-start Slack backfill runs (if `slackdump` is configured and no
    Slack items exist).
-4. The Socket Mode tail starts (if credentials are configured).
-5. The MCP surface (`127.0.0.1:7318`) becomes ready.
+6. The Socket Mode tail starts (if credentials are configured).
+7. One cycle loop starts for each enabled connector instance, and logs
+   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
+8. The MCP surface (`127.0.0.1:7318`) becomes ready.
+
+Serve reads `connectors.yaml` only here; see
+[The restart rule](#the-restart-rule).
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
@@ -2075,10 +2354,13 @@ recall mcp: recovered panic in rejection recorder (class <class>, tool "<tool>")
 
 A panicking availability probe is contained the same way (see
 [Status is always responsive](upgrade-and-availability.md#status-is-always-responsive)).
-A panic anywhere else — startup and `model_config.yaml` checks, the ingest and
-background workers, the cold-start backfill, the Slack tail and gap repair, the
-upgrade engine — deliberately crashes the process with Go's panic trace on
-stderr and a non-zero exit.
+A panic in one connector instance's cycle loop is contained to that instance:
+it is logged with its stack (the entry contains `recovered panic`), and the
+instance starts again after one `cycle_interval` while every other instance
+keeps running. A panic anywhere else — startup and `model_config.yaml` checks,
+the ingest and background workers, the cold-start backfill, the Slack tail and
+gap repair, the upgrade engine — deliberately crashes the process with Go's
+panic trace on stderr and a non-zero exit.
 
 ---
 
@@ -2121,7 +2403,9 @@ release-tagged test passed and the deployment is valid to ship.
 ## 11. Query log (`RECALL_QUERY_LOG`)
 
 `recall` records every executed query — and every fresh-query refusal — to the
-state-directory database (`recall.db`, §1). The log lets feedback and eval
+state-directory database (`recall.db`, §1). The one exception is the refusal
+of every query in a [connector deployment](#a-connector-deployment-is-permanent),
+which is not recorded. The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
 

@@ -76,10 +76,21 @@ recall supervise stop
 ~/.local/bin/recall-supervise-start
 ```
 
-Slack is the ingest surface: a Socket Mode tail streams messages in real time
-while `recall serve` runs, with a one-shot backfill on first start. Both
-require Slack credentials to be provisioned before there is anything to
-search.
+The legacy Slack tail streams messages in real time while `recall serve`
+runs, with a one-shot backfill on first start; both require Slack
+credentials. Connector instances declared in `connectors.yaml` at the root of
+the state directory (the `jsonl` kind reads a file in recall's JSONL format)
+run inside `recall serve` on a fixed cycle; once any instance has been
+configured, every query and annotate is refused while `recall status` keeps
+working.
+
+An edit to `connectors.yaml` reaches `recall serve` only after serve is
+restarted; one-shot CLI commands apply it on their next invocation. Under the
+supervisor:
+
+```
+recall supervise restart serve
+```
 
 ## Release validation
 

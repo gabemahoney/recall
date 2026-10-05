@@ -40,7 +40,8 @@ Two environment variables affect query behavior across every surface:
 | `RECALL_QUERY_LOG` | `on`, `off` (trimmed, case-insensitive) | `on` (unset or empty = enabled) | `RECALL_QUERY_LOG="<raw>": unknown value (want "on" or "off")` — `recall serve` fails at startup; a one-shot `recall query` fails at invocation. |
 
 `RECALL_QUERY_LOG` gates the query log: every executed query (and every
-fresh-query refusal) is recorded to the state-dir database, including the query
+fresh-query refusal, apart from the [connector deployment](#connector-deployments)
+refusal) is recorded to the state-dir database, including the query
 text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
@@ -72,8 +73,10 @@ per-surface column semantics are the
 recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 ```
 
-Starts the resident process: MCP surface, Slack ingest tail, and background
-chunk/embed workers.
+Starts the resident process: MCP surface, Slack ingest tail, one cycle loop
+per enabled connector instance in `connectors.yaml` (see the
+[operator setup guide](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)),
+and background chunk/embed workers.
 
 | Flag | Default | Notes |
 |------|---------|-------|
@@ -88,6 +91,23 @@ its own), and `recall supervise run`, which runs no service itself but
 launches `recall serve` and its two sidecars (the embedder and the chunker)
 as children and keeps them running (see
 [`recall supervise`](#recall-supervise-cli-only)).
+
+**Startup refusal on connector config.** When `connectors.yaml` is invalid, or
+missing while the database holds connector instance data, `recall serve`
+refuses to start before it writes anything: it prints one line on stderr and
+exits 1. The line names the file and the problem, never a value from the file:
+
+```
+recall: connectors config "<state-dir>/connectors.yaml" invalid: unknown key (key instances[0], line 4)
+```
+
+The text after `recall: ` is the config-problem text of
+[Connector deployments](#connector-deployments).
+
+**Restart rule.** An edit to `connectors.yaml` reaches `recall serve` only
+after serve is restarted; one-shot CLI commands apply it on their next
+invocation. Serve reads the file once, at start, and keeps the deployment it
+resolved then until it stops.
 
 ---
 
@@ -156,7 +176,8 @@ recall query [text] [--mode <mode>] [filter flags] [--half-life-days <n>]
 ```
 
 Browse or search items. With no text (and no `--mode`), returns items newest-
-first (browse). With text, defaults to semantic mode.
+first (browse). With text, defaults to semantic mode. In a
+[connector deployment](#connector-deployments), every query is refused.
 
 **No text = browse = newest-first truncation at `k`.** Browse returns only the
 newest `--k` matches and does not rank, so on-topic evidence older than the
@@ -504,7 +525,8 @@ recall annotate [item-id | --source <s> --external-id <e>]
 ```
 
 Attach tags and key/value entries to an existing item. At least one `--tag`
-or `--set` is required.
+or `--set` is required. In a [connector deployment](#connector-deployments),
+every annotate is refused.
 
 #### Item reference (mutually exclusive forms)
 
@@ -547,8 +569,11 @@ predicate). No GPU work is involved; the index update is synchronous.
 recall status [--json] [--state-dir <path>]
 ```
 
-Report SR-8 availability of the query and ingest paths. Always exits 0; a
-down path is data, not an error.
+Report SR-8 availability of the query and ingest paths. Exits 0 whatever
+the paths' states; a down path is data, not an error. Status never refuses: it
+keeps working in a [connector deployment](#connector-deployments) and under a
+connector config problem, and reports both
+([Connector deployment status](#connector-deployment-status)).
 
 Output (table mode):
 
@@ -569,7 +594,7 @@ JSON shape:
 
 ```json
 {
-  "query":  {"state": "operational", "reason": ""},
+  "query":  {"state": "operational"},
   "ingest": {"state": "not_operational", "reason": "ingest tail unavailable"},
   "upgrade": {"in_progress": true, "done": 42, "total": 1000}
 }
@@ -577,9 +602,134 @@ JSON shape:
 
 The `upgrade` field is omitted when no upgrade is in progress.
 
-A one-shot `recall status` invocation has no live Slack tail, so the ingest
-path always reports `not_operational` / `ingest tail unavailable` when run
-standalone. `recall serve`'s own status surface reflects live tail signals.
+A one-shot `recall status` invocation has no live Slack tail, so where the
+tail signal applies the ingest path reports `not_operational` /
+`ingest tail unavailable` when run standalone. `recall serve`'s own status
+surface reflects live tail signals. The tail signal does not apply when at
+least one connector instance is configured (enabled or not) and the legacy
+Slack tail is [not configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured).
+
+#### Connector deployment status
+
+In a [connector deployment](#connector-deployments), or when `connectors.yaml`
+has a config problem, status adds up to three elements. In open mode none of
+them appears and the output is exactly as described above. They carry no
+conversation, poster or member identity, so every caller sees the same.
+
+- **Mode.** `enforced` in a connector deployment; `undetermined` under a
+  config problem. Table: a `mode: <mode>` line after the path rows and any
+  upgrade line.
+- **Config problem.** Only under a config problem: the file, the kind of
+  problem and where it is, never a value from the file. Table: a
+  `config problem: <message>` line after the mode line.
+- **Connector health.** One entry per enabled instance, sorted by name: its
+  state, the line of a `malformed_source` state and its last successful
+  cycle. Present only in a connector deployment with at least one enabled
+  instance; omitted under a config problem and when the health cannot be
+  read. Table: a `CONNECTOR` table after the mode line and before the
+  supervisor block, with `-` for an absent value.
+
+In a connector deployment the ingest path is also `not_operational` when an
+enabled instance is in `auth` error, when it has had no successful cycle
+within 5 minutes, or when the health cannot be read; a backfilling instance
+with a recent successful cycle is healthy. The exact texts are in
+[Reason strings](../operator/upgrade-and-availability.md#reason-strings).
+
+Table mode, for instance `work` stopped at a malformed line 8 for more than 5
+minutes, with no Slack tail [configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured):
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  connector instance "work": no successful cycle within 5 minutes (state malformed_source)
+mode: enforced
+CONNECTOR  STATE             LINE  LAST_SUCCESSFUL_CYCLE
+work       malformed_source  8     2026-10-05T20:25:01Z
+```
+
+The same status in JSON:
+
+```json
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "connector instance \"work\": no successful cycle within 5 minutes (state malformed_source)"
+  },
+  "mode": "enforced",
+  "connectors": [
+    {
+      "name": "work",
+      "state": "malformed_source",
+      "line": 8,
+      "last_successful_cycle_at": "2026-10-05T20:25:01Z"
+    }
+  ]
+}
+```
+
+Under a config problem (here an instance named `slack`, which is reserved),
+the table adds:
+
+```
+mode: undetermined
+config problem: connectors config "<state-dir>/connectors.yaml" invalid: reserved instance name (key instances[0].name, line 2)
+```
+
+and the JSON excerpt:
+
+```json
+"mode": "undetermined",
+"config_problem": {
+  "file": "<state-dir>/connectors.yaml",
+  "problem": "reserved_name",
+  "key": "instances[0].name",
+  "line": 2,
+  "message": "connectors config \"<state-dir>/connectors.yaml\" invalid: reserved instance name (key instances[0].name, line 2)"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `mode` | `enforced` or `undetermined`. Absent in open mode. `recall_status` reports the deployment `recall serve` resolved at start, so only the CLI reports `undetermined`. |
+| `config_problem` | Present only under a config problem. |
+| `config_problem.file` | Path of `connectors.yaml`. |
+| `config_problem.problem` | The problem's stable code (table below). |
+| `config_problem.key` | The schema key the problem is at, such as `cycle_interval` or `instances[0].name` (0-based entry index), or `instances[0]` for an unknown key inside an entry. Absent when no key applies. |
+| `config_problem.line` | 1-based line in the file. Absent when none applies or is known. |
+| `config_problem.instance` | Name-permanence problems only: the instance that holds data but has no entry. The name comes from the database, not the file. |
+| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and annotate refusals show. |
+| `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. The last key. |
+| `connectors[].name` | The instance name. |
+| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes. |
+| `connectors[].line` | For `malformed_source` only: the 1-based line of the bad record. |
+| `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when no cycle has succeeded. |
+
+| `problem` code | Problem text in `message` |
+|----------------|---------------------------|
+| `file_unreadable` | `file unreadable` |
+| `unparsable` | `not parsable as YAML` |
+| `unknown_key` | `unknown key` |
+| `wrong_type` | `value of the wrong type` |
+| `empty_value` | `empty value` |
+| `required_key_missing` | `required key missing or empty` |
+| `unknown_kind` | `unknown instance kind` |
+| `path_not_absolute` | `path not absolute` |
+| `malformed_name` | `malformed instance name` |
+| `reserved_name` | `reserved instance name` |
+| `duplicate_name` | `duplicate instance name` |
+| `malformed_duration` | `malformed duration` |
+| `non_positive_duration` | `duration not positive` |
+| `cycle_below_minimum` | `cycle_interval below 1s` |
+| `budget_not_below_cycle` | `backfill_budget not less than cycle_interval` |
+| `cycle_not_below_membership_max_age` | `cycle_interval not less than the 15m membership_max_age` |
+| `missing_with_instance_data` | `file missing while the database holds instance data` |
+| `instance_omitted` | `no entry for an instance that holds instance data` |
+
+A file with several problems reports one. The schema is in the
+[operator setup guide](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format).
 
 #### Supervisor block
 
@@ -880,6 +1030,9 @@ chunk vs. singleton discrimination (`timestamp_range`) and
 `author`, `after`, `before`, `filters`) apply to chunk envelopes per message,
 as described in [Filters on chunk envelopes](#filters-on-chunk-envelopes).
 
+In a [connector deployment](#connector-deployments), every `recall_query` call
+is refused.
+
 The tool description states the same browse-truncation guidance the CLI `--help`
 carries: no text = browse = newest-first truncation at `k`; add query text to
 rank over the filtered population's full history (ranked modes filter-first, no
@@ -898,13 +1051,19 @@ Attach tags and key/value entries to an item.
 | `tags` | array of string | Bare tags to attach. |
 | `entries` | array of `{key, value}` | Key/value entries. `value` is required (empty string is valid). |
 
+In a [connector deployment](#connector-deployments), every `recall_annotate`
+call is refused.
+
 ### `recall_status`
 
 Takes no arguments. Returns the `availability.Status` JSON struct — the same
 struct `recall status --json` emits, including the
-[supervisor block](#supervisor-block) under the same presence rule. `recall
-serve` reads the block from its own state directory, so for the same state
-directory both surfaces return the same block.
+[supervisor block](#supervisor-block) under the same presence rule, and the
+mode and connector health of
+[Connector deployment status](#connector-deployment-status). `recall
+serve` reads the block and the connector health from its own state directory,
+so for the same state directory both surfaces return the same block and the
+same health.
 
 Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
 a separate tool.
@@ -966,6 +1125,52 @@ one-shot `recall query`, `recall annotate` and `recall status` run: a probe
 panic is recovered, not a crash — the dependency is reported down and a
 `recall availability: recovered panic …` entry goes to stderr (see
 [Status is always responsive](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+
+---
+
+## Connector deployments
+
+A state directory is a connector deployment once a connector instance has
+been configured in `connectors.yaml`, enabled or not. It stays one: removing
+the file or its instances never returns it to open mode (see the
+[operator setup guide](../operator/setup.md#a-connector-deployment-is-permanent);
+the [ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+covers the mark and the refusal order). Without connectors (open mode) nothing
+in this section applies.
+
+In a connector deployment, every message read — `recall query` and
+`recall_query`, in every mode, fresh or continued with a cursor — and every
+annotate — `recall annotate` and `recall_annotate` — is refused, with one of
+two fixed texts:
+
+| Condition | Refusal text |
+|-----------|--------------|
+| `connectors.yaml` is invalid, or missing while the database holds instance data | The config-problem text: `connectors config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`. The problems are listed under [Connector deployment status](#connector-deployment-status). |
+| Otherwise | `caller identity missing` |
+
+- **Every caller** gets the same refusal: no caller can identify itself.
+  Under a config problem the mode is undetermined and the config-problem text
+  is returned, even in a directory that was never a connector deployment.
+- **One text, two renderings.** MCP returns the text as a tool error (an
+  `isError` result), bare, with no tool-name prefix. The CLI prints
+  `recall: <text>` on stderr and exits 1. The two are byte-identical apart
+  from the `recall: ` prefix:
+
+  ```
+  recall: caller identity missing
+  ```
+
+- **Fixed text only.** A refusal carries no results and no counts, and the
+  config-problem text never carries a value from the file. A refused query
+  writes no query-log row, and a refusal is not an invocation-log rejection.
+- **First.** The refusal comes before cursor decode and before the
+  availability check, so it is returned even when the query path is down.
+- **Status keeps working**: `recall status` and `recall_status` answer as
+  usual and add the mode, any config problem and the connector health
+  ([Connector deployment status](#connector-deployment-status)).
+- **`recall serve` does not start** under a config problem (see
+  [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
+  only ever return `caller identity missing`.
 
 ---
 
