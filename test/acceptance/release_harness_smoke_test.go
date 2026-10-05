@@ -48,8 +48,13 @@ func TestReleaseHarness_Smoke_TwoSurfaceStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
-	if len(statuses) != 3 {
-		t.Fatalf("expected 3 surfaces, got %d", len(statuses))
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		if _, ok := statuses[surface]; !ok {
+			t.Fatalf("surface %q missing from cross-surface Status (got %d surfaces)", surface, len(statuses))
+		}
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("expected 2 surfaces (cli, mcp), got %d", len(statuses))
 	}
 
 	// The query path SHOULD be operational — TEI and llama-server are
