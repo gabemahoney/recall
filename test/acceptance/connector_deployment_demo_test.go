@@ -41,10 +41,10 @@ const demoQueryText = "hello"
 
 // TestConnectorDeploymentDemo runs the sprint-demo flow, steps 1 to 5.
 func TestConnectorDeploymentDemo(t *testing.T) {
+	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
 	defer cancel()
 
-	env := connectorServeEnv(t)
 	stateDir := t.TempDir()
 	source := testkit.WriteJSONLSource(t, testkit.JSONLMalformedLinePrefix())
 	cli, err := testkit.NewCLIOnlyHarness(stateDir, env)

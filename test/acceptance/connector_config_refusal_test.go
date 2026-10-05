@@ -49,6 +49,7 @@ import (
 // must leave the directory exactly as prepared, which the next row
 // relies on.
 func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
+	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()
 
@@ -75,7 +76,6 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 		{"missing file over instance data", testkit.ConnectorsAbsent(),
 			config.ConnectorsConfigMissingWithInstanceData, nil},
 	}
-	env := connectorServeEnv(t)
 	cli, err := testkit.NewCLIOnlyHarness(st.StateDir, env)
 	if err != nil {
 		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
@@ -119,6 +119,7 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 // with "caller identity missing"), the CLI sees the config error at
 // once, and the next serve start refuses.
 func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
+	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()
 
@@ -126,7 +127,6 @@ func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatalf("testkit.Handle.Close: %v", err)
 	}
-	env := connectorServeEnv(t)
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:   h.StateDir,
 		Env:        env,

@@ -73,8 +73,14 @@ const (
 // the chunker probe and chunk worker point at a fake llama-server, and
 // the legacy Slack tail is unconfigured whatever the parent env holds.
 // The embedder is the harness's fake tier.
+//
+// It also resolves the harness's shared serve env, whose first call in
+// a process waits on a cross-process build lock (see
+// runServeExpectingExit), so a caller that takes the env before
+// starting its deadline keeps that wait out of the deadline.
 func connectorServeEnv(t *testing.T) []string {
 	t.Helper()
+	_ = serveEnv()
 	llama := testkit.StartFakeLlamaServer(t)
 	return []string{
 		config.LLMEndpointEnvVar + "=" + llama.URL,
@@ -88,10 +94,10 @@ func connectorServeEnv(t *testing.T) []string {
 // file first at the default cycle interval (health, items, ingest path,
 // parity), then at 1s (an append, a missing source).
 func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
+	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
 	defer cancel()
 
-	env := connectorServeEnv(t)
 	mainBytes := testkit.JSONLFixtureBytes(t, testkit.JSONLFixtureMain)
 	workPath := testkit.WriteJSONLSource(t, mainBytes)
 	homePath := testkit.WriteJSONLSource(t, mainBytes)

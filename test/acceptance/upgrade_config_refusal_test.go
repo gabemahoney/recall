@@ -179,6 +179,11 @@ func prepareUpgradeStateDir(t *testing.T) string {
 // Env is appended to sanitised parent env (matching testkit.StartServe's
 // discipline) with a canned fake-tier prime, so the subprocess picks
 // up the caller's overrides on top of a clean baseline.
+//
+// The env is resolved before the wait deadline starts: the first
+// serveEnv call in a process takes the fake concept table's
+// cross-process build lock, which waits out every other test process
+// holding it shared. That wait is setup, not serve's exit time.
 func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (int, []byte) {
 	t.Helper()
 	bin, err := testkit.EnsureRecallBinary()
@@ -189,6 +194,7 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 	if err != nil {
 		t.Fatalf("PickFreePort: %v", err)
 	}
+	env := append(serveEnv(), extraEnv...)
 	ctx, cancel := context.WithTimeout(context.Background(), upgradeRefusalWaitTimeout)
 	defer cancel()
 
@@ -197,7 +203,7 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 		"serve",
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
-	cmd.Env = append(serveEnv(), extraEnv...)
+	cmd.Env = env
 	var buf safeBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
