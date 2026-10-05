@@ -3,8 +3,9 @@ package connector_test
 // Scope: the generic cycle runner (SR-4.2-SR-4.4, Epic 9 AC 7), driven
 // with the testkit scripted fake connector, test clock and ingest gate
 // over a real store: the cycle order (asserted from the fake's call
-// log), the poster refresh choice and request, the backfill budget,
-// shared cursors and catch-up across a restart, a page that leaves the
+// log), the poster refresh choice and request (with the optional
+// changed-poster report merged in), the backfill budget, shared
+// cursors and catch-up across a restart, a page that leaves the
 // cursor unchanged, per-conversation and per-instance error isolation
 // over every error class, failed and partial membership reads, a read
 // that fails part-way, the ingest gate, ingest with no sidecar, and the
@@ -315,6 +316,73 @@ func TestCycle_PosterRefreshObservedThenFullWhenPeriodElapses(t *testing.T) {
 	}
 	if got := health(t, r.Instance()).LastFullPosterRefreshAt; !got.Equal(start.Add(period)) {
 		t.Fatalf("last full poster refresh at %v, want %v", got, start.Add(period))
+	}
+}
+
+// changeReportingFake is the scripted fake with the optional
+// ingest.PosterChangeReporter: it reports the scripted changed posters
+// and counts the calls.
+type changeReportingFake struct {
+	*testkit.FakeConnector
+	changed []string
+	calls   int
+}
+
+func (f *changeReportingFake) ChangedPosters(context.Context) []string {
+	f.calls++
+	return f.changed
+}
+
+// TestCycle_PosterChangeReporterJoinsTheObservedRefresh: for a
+// connector that reports changed posters, a non-full poster refresh
+// asks for the observed posters together with the changed ones,
+// ascending and without duplicates, so a changed poster recall has not
+// otherwise observed is refreshed before the next full refresh. A full
+// refresh does not ask for changes, and a cycle with no change and
+// nothing observed makes no poster call.
+func TestCycle_PosterChangeReporterJoinsTheObservedRefresh(t *testing.T) {
+	ctx := context.Background()
+	userC := testkit.ContractPosterNativeThird
+	rig := testkit.NewConnectorRig(t)
+	fake := &changeReportingFake{FakeConnector: testkit.NewFakeConnector()}
+	fake.SetConversations(testkit.FakeConversation(convA))
+	fake.SetMembership(convA, ingest.MembershipReport{Members: []string{userA}, Complete: true})
+	fake.SetPosterReports(ingest.PosterReport{ID: userB, Name: testkit.ContractNameA})
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour, PosterRefreshPeriod: time.Hour})
+
+	steps := []struct {
+		name      string
+		before    func()
+		want      []testkit.FakeCall
+		wantCalls int
+	}{
+		{"full refresh: changes not asked", func() { fake.changed = []string{userB} }, []testkit.FakeCall{callAll(userA)}, 0},
+		{"a changed poster recall never observed", nil, []testkit.FakeCall{callPosters(userB)}, 1},
+		{"changed and observed, deduplicated and ascending", func() {
+			fake.changed = []string{userC, userB}
+			fake.SetMembership(convA, ingest.MembershipReport{Members: []string{userA, userC}, Complete: true})
+		}, []testkit.FakeCall{callPosters(userB, userC)}, 1},
+		{"no change, nothing observed: no poster call", func() { fake.changed = nil }, nil, 1},
+	}
+	for _, s := range steps {
+		if s.before != nil {
+			s.before()
+		}
+		fake.calls = 0
+		fake.TakeCalls()
+		r.Cycle(ctx)
+		var got []testkit.FakeCall
+		for _, c := range fake.TakeCalls() {
+			if c.Op == testkit.FakeOpPosters {
+				got = append(got, c)
+			}
+		}
+		if !reflect.DeepEqual(got, s.want) || fake.calls != s.wantCalls {
+			t.Fatalf("%s: poster calls %+v with %d ChangedPosters calls, want %+v with %d", s.name, got, fake.calls, s.want, s.wantCalls)
+		}
+	}
+	if p, ok, err := r.Instance().Poster(ctx, userB); err != nil || !ok || p.CurrentName != testkit.ContractNameA {
+		t.Fatalf("changed poster = %+v (ok %v, err %v), want it stored with its reported name", p, ok, err)
 	}
 }
 

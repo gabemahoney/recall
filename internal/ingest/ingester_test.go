@@ -451,12 +451,12 @@ var noStoreRootsY9 = []string{
 }
 
 // minNoStorePackagesY9 is the number of packages the walk found when
-// this test was written (ingest, ingest/slack, ingest/slack/backfill,
-// ingest/testingester, connector). Fewer means the walk silently lost
-// coverage — a moved root or a broken skip rule — and must fail rather
-// than pass vacuously. Packages may be added freely; raise this when
+// this test was last raised (ingest, ingest/jsonl, ingest/slack,
+// ingest/slack/backfill, ingest/testingester, connector). Fewer means
+// the walk silently lost coverage — a moved root or a broken skip rule
+// — and must fail rather than pass vacuously. Packages may be added freely; raise this when
 // one is removed on purpose.
-const minNoStorePackagesY9 = 5
+const minNoStorePackagesY9 = 6
 
 // TestIngester_StructuralNoStoreImport is the grep-auditable SR-4.1
 // rule: internal/ingest, every package beneath it, and the connector

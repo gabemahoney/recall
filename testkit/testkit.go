@@ -188,6 +188,17 @@ type Options struct {
 	// extends AllChannels/AllItemExternalIDs with the opt-in set so a
 	// missing constant OR a missing corpus row still Fatalf's.
 	IncludeOptionalChannels []string
+
+	// JSONL, when non-nil, loads a JSONL connector fixture instead of
+	// the corpus: Load copies the fixture into a test-owned temp
+	// directory and runs connector cycles in-process through the cycle
+	// runner and the real core sink (jsonl_harness.go). Handle.JSONL
+	// then drives further cycles, appends, restarts and queue draining.
+	// Channels and IncludeOptionalChannels must be unset. Embedder,
+	// Drain and Chunker apply as for the corpus; with Embedder unset
+	// the deterministic fake embedder is used. nil (the default) leaves
+	// the corpus path unchanged.
+	JSONL *JSONLOptions
 }
 
 // LLMKind selects which llm.Client implementation the harness wires
@@ -292,6 +303,10 @@ type Handle struct {
 	// argument.
 	Resolver worker.Resolver
 
+	// JSONL is the JSONL connector harness when Load was given
+	// Options.JSONL; nil otherwise.
+	JSONL *JSONLHarness
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -354,6 +369,9 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	var opt Options
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if opt.JSONL != nil {
+		return loadJSONL(tb, opt)
 	}
 
 	// Validate the opt-in list up front so a misspelled channel name
@@ -432,6 +450,38 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		items[id] = it
 	}
 
+	b := buildLoadBackends(tb, ctx, s, opt)
+
+	return &Handle{
+		Store:      s,
+		Sink:       sink,
+		StateDir:   stateDir,
+		Items:      items,
+		Embedder:   b.embedder,
+		Worker:     b.worker,
+		DrainStats: b.stats,
+		LLMClient:  b.llmClient,
+		Resolver:   b.resolver,
+	}
+}
+
+// loadBackends are the embedder, embed worker and chunker seam Load
+// builds from Options.
+type loadBackends struct {
+	embedder  core.Embedder
+	worker    *worker.Worker
+	stats     worker.Stats
+	llmClient *llmfake.Client
+	resolver  worker.Resolver
+}
+
+// buildLoadBackends builds Load's backends over the ingested store s:
+// the embedder (bootstrapping the active model ID), the embed worker
+// and its drain, and the chunker seam. Shared by the corpus and JSONL
+// paths.
+func buildLoadBackends(tb testing.TB, ctx context.Context, s *store.Store, opt Options) loadBackends {
+	tb.Helper()
+	var err error
 	var emb core.Embedder
 	if opt.Embedder != nil {
 		emb, err = buildEmbedder(opt.Embedder)
@@ -505,18 +555,7 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 			tb.Fatalf("testkit.Load: build chunker seam: %v", err)
 		}
 	}
-
-	return &Handle{
-		Store:      s,
-		Sink:       sink,
-		StateDir:   stateDir,
-		Items:      items,
-		Embedder:   emb,
-		Worker:     wrk,
-		DrainStats: stats,
-		LLMClient:  llmClient,
-		Resolver:   resolver,
-	}
+	return loadBackends{embedder: emb, worker: wrk, stats: stats, llmClient: llmClient, resolver: resolver}
 }
 
 // buildChunkerSeam maps ChunkerOptions to a concrete llm.Client + the

@@ -13,8 +13,10 @@
 //     refresh: a full refresh (ingest.PosterRequest with All set and
 //     every poster recall knows for the instance) when the poster
 //     refresh period has elapsed (and always on the first cycle after
-//     a start), otherwise the posters observed since the last refresh.
-//     Neither is gated, so both run during an upgrade window (SR-4.4).
+//     a start), otherwise the posters observed since the last refresh
+//     together with the posters the connector reports changed, when it
+//     implements ingest.PosterChangeReporter. Neither is gated, so both
+//     run during an upgrade window (SR-4.4).
 //  2. Polling: every included conversation whose backfill is complete
 //     is fetched from its stored cursor until the connector reports
 //     it has caught up or a page leaves the cursor unchanged.
@@ -410,10 +412,11 @@ func (r *Runner) refreshPosters(ctx context.Context, rep *CycleReport) {
 		}
 		req = ingest.PosterRequest{All: true, IDs: known}
 	} else {
-		if len(observed) == 0 {
+		ids := r.withChangedPosters(ctx, observed)
+		if len(ids) == 0 {
 			return
 		}
-		req = ingest.PosterRequest{IDs: observed}
+		req = ingest.PosterRequest{IDs: ids}
 	}
 	at := clk.Now()
 	reports, err := r.conn.Posters(ctx, req)
@@ -434,6 +437,33 @@ func (r *Runner) refreshPosters(ctx context.Context, rep *CycleReport) {
 	} else {
 		rep.PosterRefresh = PosterRefreshObserved
 	}
+}
+
+// withChangedPosters returns observed together with the posters the
+// connector reports changed (ingest.PosterChangeReporter), ascending
+// and without duplicates. observed is returned as is when the
+// connector does not implement the interface.
+func (r *Runner) withChangedPosters(ctx context.Context, observed []string) []string {
+	pcr, ok := r.conn.(ingest.PosterChangeReporter)
+	if !ok {
+		return observed
+	}
+	changed := pcr.ChangedPosters(ctx)
+	if len(changed) == 0 {
+		return observed
+	}
+	seen := make(map[string]struct{}, len(observed)+len(changed))
+	out := make([]string, 0, len(observed)+len(changed))
+	for _, ids := range [][]string{observed, changed} {
+		for _, id := range ids {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // poll fetches every caught-up conversation until it is caught up

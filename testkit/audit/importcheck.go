@@ -52,7 +52,8 @@ import (
 //
 // The list is exhaustive with respect to the CURRENT below-core tree:
 // internal/store (persistence), internal/worker (async drain),
-// internal/ingest (write-path), internal/embed and its backends
+// internal/ingest (write-path) and the JSONL connector
+// internal/ingest/jsonl, internal/embed and its backends
 // (vector generation), internal/llm (LLM sidecar) and
 // internal/connector (the connector cycle runner). A future new
 // below-core package must be added here explicitly — an omission is
@@ -73,6 +74,10 @@ var DefaultBindingForbidden = []Rule{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/testingester",
 		Reason: "SR-7.1: testingester is a test-only ingester and must not appear in production sources.",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/ingest/jsonl",
+		Reason: "SR-7.1 / SR-6: the JSONL connector is a write-path source driven by the connector cycle runner at the composition root, not by a binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/embed",

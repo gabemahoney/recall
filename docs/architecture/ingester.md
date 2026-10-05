@@ -8,8 +8,9 @@ exist:
   connector contract (§1.1 to §1.4), the identifiers and persisted
   state instances use (§1b, §1c), the generic core cycle that drives
   every connector the same way (§1d), how posters, names and
-  memberships are recorded (§1e), and connector ingest during an
-  upgrade window (§7.1).
+  memberships are recorded (§1e), the JSONL connector's format mapping
+  and its reading and error semantics (§1f), and connector ingest
+  during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
   store in sync with a Slack workspace across process restarts,
@@ -25,8 +26,10 @@ loud:
   reports only the present; the cycle order and why it is that order;
   what the backfill budget bounds; why re-delivering a message is
   harmless; how a connector edit is detected; what each error class
-  means and how far a failure reaches; and what connector ingest does
-  during an upgrade window;
+  means and how far a failure reaches; what connector ingest does
+  during an upgrade window; and, for the JSONL connector, where a
+  cycle resumes reading, why a restart or a rewritten file never
+  duplicates an item, and what a malformed line stops;
 - for the legacy tail: (a) when gap repair fires, (b) how a downtime
   edit is detected, and (c) how a downtime delete is detected.
 
@@ -63,8 +66,8 @@ and keeps no history. Its methods, in the order a cycle calls them:
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
 | `StartCycle`    | Nothing. It prepares the cycle, for example by re-reading the source.                                                                                                           | the instance             |
 | `Conversations` | A conversation descriptor for every conversation the connector currently includes.                                                                                              | the instance             |
-| `Membership`    | The membership report of one included conversation. A read that fails part-way returns the partial report together with its error: the rows are applied and the snapshot attempt is recorded as failed with the error's class, leaving the last successful snapshot time and its completeness unchanged. The zero report with an error means nothing was read, and nothing is applied ([Membership](#membership)). | that conversation        |
-| `Posters`       | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` already knows for the instance, so a connector that cannot or should not list its whole source can still refresh the known posters; one that can list everything may ignore `IDs`. Otherwise `IDs` lists exactly the posters wanted. Posters it cannot report are omitted. Reports come in the order the connector observed them. | the instance             |
+| `Membership`    | The membership report of one included conversation. A read that fails part-way returns the partial report together with its error: the rows are applied and the snapshot attempt is recorded as failed with the error's class, leaving the last successful snapshot time and its completeness unchanged. The zero report with an error means nothing was read, and nothing is applied ([Membership](#membership)); a conversation kept listed though a part-way read did not reach it gets this. | that conversation        |
+| `Posters`       | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` already knows for the instance, so a connector that cannot or should not list its whole source can still refresh the known posters; one that can list everything may ignore `IDs`. Otherwise `IDs` lists exactly the posters wanted. Posters it cannot report are omitted. Reports come in the order the connector observed them. A connector whose source recorded several successive states of one poster since it last reported it (a rename and a rename back, say) may report that poster once per state, in the recorded order; the last report is the current state. | the instance             |
 | `Fetch`         | One page of messages for one conversation, read from an opaque cursor (an empty cursor means the start of its history). A `FetchResult` holds the messages in source order, the cursor after them, and `CaughtUp`, which says there is nothing more to fetch right now. | that conversation        |
 | `EndCycle`      | Nothing. A failure here reports an instance-wide problem found during the cycle that did not stop it, for example a malformed record after which nothing more was served. This is the error recorded as the instance's health, for example `malformed_source` with the detail `line 12`. | the instance             |
 | `ExternalID`    | The item external ID composed from a conversation ID and a message ID ([Connector external IDs](#connector-external-ids)).                                                      | that conversation        |
@@ -75,9 +78,27 @@ Its connector does not fail `StartCycle`, which would apply nothing
 that cycle. It serves what it read before the failure from each
 method, returns the failure with each partial membership report, and
 returns it again from `EndCycle`, which makes it the instance's
-health. The rules are in the "A read that fails part-way" section of
+health. A connector that re-read its source from the start and failed
+before a conversation it listed in the previous cycle keeps listing
+that conversation, so the failure alone never stops it being
+included; that conversation's `Membership` returns the zero report
+with the failure and its `Fetch` returns the failure. The rules are in
+the "A read that fails part-way" section of
 the `ingest.Connector` comment in
 [`connector.go`](../../internal/ingest/connector.go).
+
+**Changed posters (optional).** A connector whose source says which
+posters changed, such as a file that restates poster records or a
+source that sends profile-change events, may also implement
+`ingest.PosterChangeReporter`. Its one method, `ChangedPosters`,
+returns the native IDs of the posters whose state changed since the
+connector last reported them through `Posters`. The runner calls it
+once per cycle, after `Membership` and only when the cycle's poster
+refresh is not a full one, and adds the IDs to that refresh's
+request ([The cycle](#the-cycle)). It cannot fail, and a connector
+forgets a change once `Posters` has reported it. Without it, a changed
+poster that `recall` has not otherwise observed is refreshed only at
+the next full refresh.
 
 ### 1.2 The four outputs
 
@@ -552,9 +573,12 @@ Each cycle of one instance does the following, in this order:
      knows for the instance, so a stateless connector can refresh the
      known posters without listing everyone;
    - otherwise, reports for only the **posters observed** since their
-     last refresh: authors and mentions of messages stored or edited,
-     and members that became current. When none were observed, no
-     request is made.
+     last refresh (authors and mentions of messages stored or edited,
+     and members that became current), together with the posters the
+     connector reports changed, when it implements
+     `ingest.PosterChangeReporter` (§1.1). The request lists them once
+     each, in ascending order. When there are none, no request is
+     made.
 
    The observed set lives in memory, which is why the first cycle
    after a start refreshes every poster. A failed refresh keeps the
@@ -760,7 +784,9 @@ in §1c.
 - A batch of poster reports is applied in one transaction, in the
   connector's report order, each report taking the next sequence
   number. So within one cycle, observations follow the connector's
-  report order.
+  report order. A batch that reports one poster several times is
+  applied report by report, so every name it carries accrues and the
+  last report sets the current name.
 
 ### The current name
 
@@ -859,6 +885,220 @@ changes must keep them true rather than paper over them:
   when it emitted the message.** For a backfilled message that is the
   name at backfill time, not the name in use when the message was
   posted.
+
+---
+
+## 1f. The JSONL connector
+
+The JSONL connector, package
+[`internal/ingest/jsonl`](../../internal/ingest/jsonl/connector.go),
+is a real connector over one file in JSONL connector format v1. It
+implements the full contract (§1.1) and `ingest.PosterChangeReporter`,
+and like every connector it imports nothing from the store (§1.6).
+`jsonl.New` builds one over a file path; `jsonl.WithPageSize` sets the
+most records one `Fetch` page holds (500 by default). This section is
+the canonical statement of how the format maps onto the contract and
+of the connector's reading and error semantics. Configuring an
+instance is operator documentation and is not repeated here.
+
+Format v1 is not the testingester and seed-corpus format
+([`testingester/format.go`](../../internal/ingest/testingester/format.go)).
+The two share only JSON Lines framing, and the connector refuses a
+testingester corpus ([Errors](#jsonl-errors)).
+
+### The format
+
+- **Lines.** UTF-8 text, one JSON object per line, with LF or CRLF
+  line endings. Blank lines are skipped but still counted, so every
+  line number is the 1-based physical line. There are no comment
+  lines.
+- **Header.** The first non-blank line is
+  `{"kind":"header","format":"recall-jsonl","version":1}`, with exactly
+  those three fields. Every later line is one record whose `kind` is
+  one of the five below.
+- **Strict parsing.** A field the record's kind does not define, an
+  unknown kind, a second header, a missing required field, a value of
+  the wrong JSON type, a `ts` that is not RFC 3339, an unknown
+  `conversation_kind` and an invalid ID are all malformed. A JSON
+  `null` counts as absent. Every ID follows the native-ID rule of §1b
+  (non-empty, no whitespace, control or invisible format characters),
+  and conversation and message IDs also follow the `:` rule below.
+- **Declared conversations.** A `message`, `edit` or `delete` naming a
+  conversation that no earlier `conversation` record declared is
+  malformed. An author, mention or member with no `poster` record is
+  not: core creates the poster from the message or the membership
+  report (§1e).
+
+| Kind           | Fields                                                                                                                              | Feeds in the contract                                                                                                                                        |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `poster`       | `id`; optional `name`, `is_bot`, `gone`                                                                                             | A poster report.                                                                                                                                             |
+| `conversation` | `id`, `members` (the full current set); optional `name`; `conversation_kind`, required on the conversation's first record           | The conversation descriptor, and that conversation's membership report.                                                                                      |
+| `message`      | `conversation`, `id`, `author`, `ts`, `text`; optional `thread_root`, `mentions`, `author_name`                                     | A new message: `ts` is its posted time, `text` its raw text, `thread_root` the `id` of the root it replies to, `mentions` the mentioned posters' native IDs. |
+| `edit`         | `conversation`, `id`, `text`                                                                                                        | An edit carrying the new raw text. Core decides whether it changes anything ([Connector edit detection](#connector-edit-detection)).                         |
+| `delete`       | `conversation`, `id`                                                                                                                | A delete.                                                                                                                                                    |
+
+`conversation_kind` is one of the four `ingest.ConversationKind`
+values (§1.2). Repeated IDs in `members` or `mentions` count once.
+
+### The `:` rule
+
+Conversation IDs and message IDs never contain `:`: the `id` of a
+`conversation`, `message`, `edit` or `delete` record, the
+`conversation` field of a `message`, `edit` or `delete`, and
+`thread_root`. A record in which one does is
+malformed.
+
+Why: a JSONL item's external ID is `<conversation-id>:<message-id>`,
+composed by `ident.ExternalID`
+([Connector external IDs](#connector-external-ids)). With `:` absent
+from both parts, the composition splits only one way, so two different
+(conversation, message) pairs can never produce the same external ID
+and be merged into one item. Poster IDs need no such rule: a poster ID
+is `<instance>:<native-id>` and splits at its first `:` (§1b), so a
+poster's native ID may contain `:`.
+
+### Restated state
+
+The file reports the present by restating it (§1.3):
+
+- **Posters.** A later `poster` record for the same `id` changes only
+  the fields it carries; every field it omits keeps its last value. An
+  empty or whitespace-only `name` counts as omitted. A flag that no
+  record has stated is unknown.
+- **Conversations.** A later `conversation` record's `members` replaces
+  the whole set, so JSONL membership is always complete: every
+  membership report is complete, and anyone not listed is not a member
+  ([Membership](#membership)). `name` (when omitted or empty) and
+  `conversation_kind` (when omitted) keep their values.
+- **No timestamps.** `poster` and `conversation` records carry none;
+  the times recorded are `recall`'s observation times (§1e).
+- **Included set.** Every declared conversation is included, listed in
+  declaration order.
+- **Poster reports.** Each `poster` record read while the connector
+  runs queues one poster report of the poster's state after that
+  record. `ChangedPosters` names the queued posters and `Posters`
+  reports them in file order, so a rename and a rename back read in
+  one cycle accrue both names in order and leave the first name current
+  (§1e). A rebuild (below) queues one report
+  per poster, of its current state, instead. A poster with no `poster`
+  record is never in a poster report, so it has no current name.
+
+### Author name at ingest
+
+A message's author name at ingest is its `author_name` when that is
+non-empty. Otherwise it is the author's current name from the `poster`
+records before the message in the file, or no name when there is none.
+The name depends only on the message's place in the file, never on
+when it is read, so a rebuild or a re-read resolves the same name. Like
+every author name, it accrues but never sets the current name (§1e).
+
+### Reading
+
+- **Resumes from a position.** The connector keeps, in memory, a view
+  of the file read so far: the posters, the declared conversations with
+  their members, and an index of every `message`, `edit` and `delete`
+  record. A position is a byte offset at a line boundary together with
+  a fingerprint of the content before it: a hash of the file's first
+  4 KiB and of the 256 bytes just before the offset. Each cycle's
+  `StartCycle` reads from the in-memory position to the end of the
+  file, so it parses only the records appended since the last cycle.
+- **A line still being written waits.** A final line without its
+  newline is read only when it already holds a complete JSON value;
+  otherwise it is left for the next cycle.
+- **Every successful read is a fresh snapshot.** A cycle that reads the
+  file without failure reports every declared conversation's complete
+  current membership, whether or not records were appended, so each
+  such cycle is a fresh, successful membership snapshot for every
+  conversation.
+- **Cursors.** Each conversation's durable cursor (§1d) is a position:
+  the end of the last record of that conversation delivered, or the end
+  of the cycle's read. `Fetch` serves the conversation's records at or
+  after its cursor, up to the end of the cycle's read, re-reading each
+  from the file. A cursor whose fingerprint does not match the current
+  file is served from the start of the file.
+- **Restart.** The view lives in memory, so the first cycle after a
+  start rebuilds the poster and membership view from the whole file.
+  It re-emits no message: the stored cursors still match the file, and
+  `Fetch` serves only records after them. That cycle is also a full
+  poster refresh (§1d).
+- **Shrink and replacement.** The file is re-read from the start, and
+  the view rebuilt, when it is no longer the same file (another file
+  renamed over the path), when it is shorter than the position, or when
+  the fingerprint at the position no longer matches; the last check
+  catches a rewrite in place that is not shorter. The conversations'
+  cursors no longer match either, so their records are delivered again
+  from the start. Idempotent re-delivery
+  ([The message path](#the-message-path)) creates nothing for messages
+  already held and detects changed text as an edit, so nothing is
+  duplicated. A message the new file no longer holds stays stored, since
+  only a `delete` record removes an item, and a conversation it no longer
+  declares stops being included (§1.2).
+- **Limit: a re-read replays history in file order.** Re-delivery from
+  the start serves each message record, then its edits and deletes, in
+  the order the file holds them. A message edited later is briefly
+  re-delivered with its original text, then edited again; a message
+  whose delete already took effect is briefly re-created, then deleted
+  again. The end state is correct and nothing is duplicated, at the
+  cost of extra chunk and embed work for those messages.
+- **Limit.** A rewrite in place that keeps the file at least as long as
+  the position and leaves both hashed regions unchanged is
+  indistinguishable from an append: the connector reads on from its
+  position.
+- **A file that changes during a cycle.** A record that no longer reads
+  as it was indexed fails that conversation's `Fetch` with
+  `source_unavailable`; the next cycle detects the change and re-reads.
+
+### JSONL errors
+
+The classes are those of §1.4. Health details hold a line number and a
+fixed reason text (the `Reason*` constants in
+[`format.go`](../../internal/ingest/jsonl/format.go)), never a value
+read from the file.
+
+| Condition | Class and health detail | What is applied |
+| --------- | ----------------------- | --------------- |
+| The file is missing, unreadable or not a regular file. | `source_unavailable`, from `StartCycle`. | Nothing. Membership rows are unchanged and every included conversation's snapshot records a failed attempt, so membership goes stale exactly as during any source outage. The view is kept for the next readable cycle. |
+| The file is empty or has no non-blank line. | `malformed_source`, detail `missing header`, from `StartCycle`. | Nothing from the file; the view is discarded. The cycle stops as for any `StartCycle` failure ([Errors and isolation](#errors-and-isolation)). |
+| The first non-blank line is not a format v1 header: another format, a testingester corpus included. | `malformed_source`, detail `line N; unknown format`, from `StartCycle`. | As above. |
+| The header names another version. | `malformed_source`, detail `line N; unsupported version`, from `StartCycle`. | As above. |
+| A record after the header is malformed. | `malformed_source`, detail `line N; <reason>`, from `EndCycle`. | Every record before line N, nothing at or after it (below). |
+
+**A malformed record stops ingest at its line.** It is a read that
+fails part-way (§1.1):
+
+- The records before the line are applied: their posters,
+  conversations and membership changes, and, through `Fetch`, their
+  messages, edits and deletes.
+- Nothing at or after the line is applied. A conversation declared only
+  after it is not newly included.
+- Every `Membership` call returns its report together with the error,
+  so the rows are applied but each conversation's snapshot attempt is
+  recorded as an error and its last successful snapshot time does not
+  advance ([Membership](#membership)).
+- **Carried conversations.** When a re-read from the start (the file
+  was replaced or rewritten) stops at a bad line, every conversation
+  listed by the last cycle that read the file and not reached by the
+  failed read stays listed, with its previous name and kind. It is
+  carried: it stays included, its `Membership` returns no report with
+  `malformed_source` (member rows unchanged, the snapshot attempt
+  recorded as failed, the last successful snapshot time kept), and its
+  `Fetch` returns the error (cursor and backfill unchanged). A carried
+  conversation stays listed, so further failed reads keep carrying it,
+  and a header failure in between, which lists nothing, does not lose
+  it. Once the file is fixed, the next successful read lists only what
+  the file declares.
+- `EndCycle` returns the error, so the instance's health is
+  `malformed_source` with the 1-based line and its reason.
+- The position stays at the bad line, and every cycle reads it again.
+  Once the file is fixed in place, the next cycle resumes from that
+  line; once it is replaced, the next cycle re-reads it from the start.
+  Either way nothing is duplicated.
+- **Limit: a restart against a broken file.** The previous list lives
+  in memory, so the first cycle after a start has none to carry. A
+  previously included conversation declared after the bad line stops
+  being included until the file is fixed. Its stored rows, items and
+  membership are kept, but its membership snapshot goes stale, so
+  access to it fails closed until a successful read lists it again.
 
 ---
 
@@ -1380,3 +1620,6 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D16  | One normalization package, `internal/namenorm`, provides both the compare form and the lookup form (§1e). | Stored names and queries cannot drift apart. |
 | D17  | Posters are never merged by name; each has exactly one linked identity, its own ID (§1e). | Names are not identities; any number of posters may share one. |
 | D18  | After any applied membership report, complete or not, only the listed members are current; rows are never deleted. A failed read with no report changes no row; a read that fails part-way applies the rows it read and still records the attempt as failed, without advancing the last successful snapshot time (§1e). | A current row always means "listed by the most recent report applied"; leavers stay on record; a failure with no report never clears membership, and rows read before a failure are not lost. |
+| D19  | A connector may report which posters changed (`ingest.PosterChangeReporter`); the runner adds them to every non-full poster refresh, and `Posters` may report one poster once per recorded state, in order (§1.1, §1d). | A source that restates posters gets renames and flag changes recorded every cycle, intermediate names included, without waiting for a full refresh. |
+| D20  | The JSONL connector keeps its view in memory and its position as a byte offset with a fingerprint of the content before it; it rebuilds the view from the whole file on start and on a shrink or replacement, and relies on stored cursors and idempotent re-delivery to emit nothing twice (§1f). | Restarts and rewrites never lose posters or membership and never duplicate items, with no connector state outside the core's cursors. |
+| D21  | A malformed JSONL record is a part-way failure: records before it are applied, nothing at or after it is, snapshots are recorded as errors and health carries the 1-based line; a conversation listed before a re-read from the start that the failed read did not reach is carried (still included, no membership report, `Fetch` fails) until a successful read; header problems fail `StartCycle` and apply nothing (§1f). | Valid history is not held hostage to one bad line, a bad line never by itself drops a conversation the connector already includes, the failure stays visible until the file is fixed, and an unknown format is never half-read. |

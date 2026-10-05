@@ -1,0 +1,12 @@
+{"kind":"header","format":"recall-jsonl","version":1}
+{"kind":"poster","id":"U0EXAMPLE11","name":"Corvantine Relay","is_bot":true}
+{"kind":"poster","id":"U0EXAMPLE13","name":"Corvantine Hale","is_bot":false}
+{"kind":"conversation","id":"C0EXAMPLE11","name":"corvantine-lounge","conversation_kind":"public_channel","members":["U0EXAMPLE11","U0EXAMPLE13"]}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL31","author":"U0EXAMPLE11","ts":"2026-01-02T03:35:05Z","text":"failure fixture note on pellucidfjord"}
+
+{"kind":"conversation","id":"C0EXAMPLE11","members":["U0EXAMPLE11"]}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL32","author":"U0EXAMPLE11","ts":"2026-01-02T03:36:05Z","text":"failure fixture note on pellucidfjord","colour":"teal"}
+{"kind":"message","conversation":"C0EXAMPLE11","id":"M0JSONL33","author":"U0EXAMPLE13","ts":"2026-01-02T03:37:05Z","text":"failure fixture note on pellucidfjord"}
+{"kind":"conversation","id":"C0EXAMPLE12","name":"corvantine-vault","conversation_kind":"private_channel","members":["U0EXAMPLE12","U0EXAMPLE13"]}
+{"kind":"conversation","id":"C0EXAMPLE11","members":["U0EXAMPLE11","U0EXAMPLE13","U0EXAMPLE12"]}
+{"kind":"poster","id":"U0EXAMPLE12","name":"Corvantine Beacon","is_bot":true}

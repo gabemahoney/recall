@@ -5,11 +5,19 @@
 //
 // # Corpus file format (also the testingester input format)
 //
-// Architectural decision from Task 3 t3.o7w.ad.oi.4o: the format is
-// ONE JSON Lines file — one JSON-encoded event per line — and it is
-// simultaneously the input to this ingester AND the on-disk shape of
-// the seed corpus Task 4 will ship. Task 4 builds on this format
-// without changes; do not invent a second format.
+// This file defines the testingester and seed-corpus format: ONE JSON
+// Lines file, one JSON-encoded event per line, which is both the input
+// to this ingester and the on-disk shape of the testkit seed corpus
+// (testkit/testdata/corpus). It is unchanged, and there are no further
+// variants of this format.
+//
+// It is NOT the JSONL connector format v1. That format belongs to the
+// JSONL connector (package internal/ingest/jsonl): a file that opens
+// with a "recall-jsonl" header line, followed by poster, conversation,
+// message, edit and delete records. The two formats share only the
+// JSON Lines framing. The JSONL connector refuses a testingester
+// corpus as an unknown format (malformed_source at line 1), and this
+// ingester does not read connector files.
 //
 // Each line is a JSON object matching the wire shape defined in this
 // file (Line). Exactly one of new_item / edit / delete is populated
