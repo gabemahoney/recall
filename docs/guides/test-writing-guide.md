@@ -216,15 +216,22 @@ sidecar ports, where a developer's real sidecars may be listening (see the
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes
   it (`t.Cleanup`, a package `TestMain` after `m.Run()`, or `defer`); for
   `sync.Once`-style build artifacts, use the testkit stable-build-dir helpers
-  (`testkit.StableBuildDir` / `testkit.EnsureStableArtifact`, or the lock-free
-  content-addressed variant for artifacts built purely from constant in-repo
-  source) instead of a fresh random dir per run. Note the stable dir's cache
-  base is fixed at `testkit` package init, so a test that swaps
-  `$HOME`/`$XDG_CACHE_HOME` does not redirect it. The environment fact behind this (no `$TMPDIR` reaper),
-  the mechanism details, and the rest of the rules (eval-output retention,
-  `/tmp` scratch hygiene, and the pre-flight disk check before long suites)
-  live in
+  (`testkit.StableBuildDir` / `testkit.EnsureProcessArtifact`, which gives
+  each process its own instance and never waits on another process, or the
+  lock-free content-addressed variant for artifacts built purely from
+  constant in-repo source) instead of a fresh random dir per run. Never share
+  one artifact copy across processes behind a lock held for the process's
+  lifetime. Note the stable dir's cache base is fixed at `testkit` package
+  init, so a test that swaps `$HOME`/`$XDG_CACHE_HOME` does not redirect it.
+  The environment fact behind this (no `$TMPDIR` reaper), the mechanism
+  details, and the rest of the rules (eval-output retention, `/tmp` scratch
+  hygiene, and the pre-flight disk check before long suites) live in
   [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
+- **A spawned long-lived process dies with the test process.** A helper
+  that starts a `recall serve` or another process meant to outlive one call
+  sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
+  A `go test` timeout exits without running `t.Cleanup`, so without it the
+  child keeps running after the test binary is gone.
 
 ## Running
 
