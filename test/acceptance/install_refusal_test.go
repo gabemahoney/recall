@@ -8,7 +8,9 @@ package acceptance
 // tracked files have staged or unstaged changes, when the install
 // directory is relative or inside the checkout, when the autostart
 // directory or supervisor config location is relative or inside the
-// checkout, when the install directory cannot be quoted in the autostart
+// checkout, when the state directory is relative or an overridden helper
+// binary for the visibility.yaml step is relative or not an executable
+// file, when the install directory cannot be quoted in the autostart
 // entry's Exec line, and when a deploy asset is missing from the
 // checkout, and it changes nothing on disk. Each checkout-state case runs
 // against a throwaway checkout from testkit.NewInstallFixture three
@@ -20,7 +22,10 @@ package acceptance
 // TMPDIR, HOME, the state directory and the autostart directory and
 // config home in full snapshot-equal to before
 // (testkit.SnapshotRefusalUntouched). An empty TMPDIR and no "building"
-// line on stdout show the refusal happened before any compile.
+// line on stdout show the refusal happened before any compile. A refusal
+// runs no part of the visibility.yaml step: with the step's helper
+// pointed at the real recall, a fresh state directory is still absent
+// afterwards.
 //
 // Success paths, atomic replacement, build-failure cleanup and the
 // supervisor assets a successful install writes are covered in
@@ -102,6 +107,26 @@ func TestInstallRefusals(t *testing.T) {
 	}
 }
 
+// TestInstallRefusalRunsNoVisibilityStep: a refused install (HEAD off
+// main) with the visibility step's helper pointed at the testkit-built
+// recall leaves the fresh state directory absent and every fixture
+// directory untouched: no part of the step ran.
+func TestInstallRefusalRunsNoVisibilityStep(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t, testkit.InstallOtherBranchDifferentCommit)
+	fx.UseRecallHelper(t)
+	before := fx.SnapshotRefusalUntouched(t)
+
+	res := fx.RunInstall(t)
+	assertInstallRefused(t, res, "is not main")
+	if diffs := before.Diff(fx.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
+		t.Errorf("refusal changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+	}
+	if snap := testkit.SnapshotDir(t, fx.StateDir); snap.Exists {
+		t.Errorf("refusal created the state directory %s", fx.StateDir)
+	}
+}
+
 // TestInstallRefusesBadInstallDir: on an otherwise clean checkout at main,
 // an install directory that is relative or resolves inside the checkout
 // refuses before anything is created. Without the inside-the-checkout guard
@@ -163,7 +188,9 @@ func TestInstallRefusesBadInstallDir(t *testing.T) {
 
 // TestInstallRefusesBadSupervisorAssetLocations: on an otherwise clean
 // checkout at main, an autostart directory or supervisor config location
-// (XDG_CONFIG_HOME) that is relative or resolves inside the checkout, an
+// (XDG_CONFIG_HOME) that is relative or resolves inside the checkout, a
+// relative state directory, a visibility-step helper binary that is
+// relative or not an executable file (a plain file, a directory), an
 // install directory holding a character the autostart entry's quoted
 // Exec line cannot carry (a newline, ", `, $, \ or %), and a checkout
 // missing a deploy asset each refuse before anything is created.
@@ -207,6 +234,21 @@ func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
 		{name: "XDG_CONFIG_HOME below the checkout root", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
 			fx.ConfigHome = filepath.Join(fx.Root, "config-home")
 		}, wantReason: "supervisor config is inside the checkout"},
+		{name: "relative state dir", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.StateDir = "state"
+		}, wantReason: "state directory is not an absolute path"},
+		{name: "relative helper binary", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.HelperBin = testkit.InstallBinaryName
+		}, wantReason: "helper binary is not an absolute path"},
+		{name: "helper binary that is not executable", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.HelperBin = filepath.Join(t.TempDir(), testkit.InstallBinaryName)
+			if err := os.WriteFile(fx.HelperBin, []byte("not a program\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, wantReason: "helper binary is not an executable file"},
+		{name: "helper binary that is a directory", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			fx.HelperBin = t.TempDir()
+		}, wantReason: "helper binary is not an executable file"},
 		{name: "install dir holding a percent sign", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
 			fx.BinDir = badBinDir(fx, "bin%dir")
 		}, wantReason: unquotable, wantBinDirEcho: true},

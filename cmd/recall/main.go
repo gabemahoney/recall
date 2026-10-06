@@ -109,10 +109,36 @@ type invocationMarker struct {
 // package-internal seam has run and printed, and INDEPENDENTLY of that print,
 // it records a classified rejection through the core state-dir seam. The write
 // never changes the exit code, stdout, or stderr on any path.
+//
+// Exception: a rejection of a command carrying invocationLogExemptAnnotation
+// (the hidden install group and its helper, installvisibility.go) is never
+// recorded, so no path of that command opens, creates or migrates the state
+// database. Its classification is unchanged; only the write is skipped.
 func Execute(args []string, stdout, stderr io.Writer) int {
-	code, cls, errText, stateDirFlag := executeWithDetails(args, stdout, stderr)
-	recordCLIRejection(args, cls, errText, stateDirFlag)
+	code, cls, errText, stateDirFlag, exempt := executeWithDetails(args, stdout, stderr)
+	if !exempt {
+		recordCLIRejection(args, cls, errText, stateDirFlag)
+	}
 	return code
+}
+
+// invocationLogExemptAnnotation marks a command (and its subtree) whose
+// rejections the funnel never records (Execute): the record write opens
+// the state database, creating and migrating it when absent, and the
+// marked command must never do that. Set only by the hidden `recall install`
+// group and its helper `recall install visibility-config`, which `make
+// install` runs before any database may exist (SR-16.1).
+const invocationLogExemptAnnotation = "recall/invocation-log-exempt"
+
+// invocationLogExempt reports whether cmd or an ancestor carries
+// invocationLogExemptAnnotation. A nil cmd is not exempt.
+func invocationLogExempt(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if _, ok := c.Annotations[invocationLogExemptAnnotation]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // execute is the package-internal classification seam: it returns the exit
@@ -121,7 +147,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 // need no store. It is a thin wrapper over executeWithDetails; Execute uses the
 // extended seam directly for the funnel write.
 func execute(args []string, stdout, stderr io.Writer) (int, classification) {
-	code, cls, _, _ := executeWithDetails(args, stdout, stderr)
+	code, cls, _, _, _ := executeWithDetails(args, stdout, stderr)
 	return code, cls
 }
 
@@ -131,24 +157,27 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 // printed error text (the message after the "recall: " prefix — the typed
 // stamp's Error() is byte-identical to the wrapped text), and the raw parsed
 // --state-dir flag value (threaded out of buildRootCmd's per-invocation
-// rootFlags, never process-global). It stays write-free; the funnel write
-// lives in the PUBLIC Execute wrapper. On the no-error path errText is "" and
-// the state-dir value is still returned (unused when there is no class).
-func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, string) {
+// rootFlags, never process-global), and whether the command cobra resolved
+// is exempt from the funnel write (invocationLogExempt). It stays write-free;
+// the funnel write lives in the PUBLIC Execute wrapper. On the no-error path
+// errText is "" and the state-dir value is still returned (unused when there
+// is no class).
+func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classification, string, string, bool) {
 	root, marker, flags := buildRootCmd(stdout, stderr)
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	cmd, err := root.ExecuteC()
+	exempt := invocationLogExempt(cmd)
 	if err == nil {
-		return 0, classification{}, "", flags.stateDir
+		return 0, classification{}, "", flags.stateDir, exempt
 	}
 	// A command that already wrote its own operator-facing line (the
 	// supervisor config refusal) exits 1 with nothing added: no
 	// "recall:" line, no usage block.
 	var reported *reportedError
 	if errors.As(err, &reported) {
-		return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir
+		return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir, exempt
 	}
 	fmt.Fprintln(stderr, "recall:", err)
 	// Cobra only prints usage automatically for RunE errors (and to stdout).
@@ -167,7 +196,7 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	// err.Error() is exactly the text printed after the "recall: " prefix
 	// above (fmt.Fprintln adds only the prefix and trailing newline); the typed
 	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1).
-	return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir
+	return 1, classifyOutcome(marker, err), err.Error(), flags.stateDir, exempt
 }
 
 // recordCLIRejection is the funnel write: the SOLE CLI invocation-log write
@@ -187,7 +216,9 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 // config.ResolveStateDir creates the directory if missing, so a rejection under
 // the default env may create a state dir/DB where none existed. Byte-identity
 // still holds (the write touches no stream), and this is the same posture as
-// the query path, which also creates the state dir on a one-shot run.
+// the query path, which also creates the state dir on a one-shot run. The one
+// command for which that is not acceptable, the install helper, never reaches
+// this function (Execute, invocationLogExemptAnnotation).
 func recordCLIRejection(args []string, cls classification, errText, stateDirFlag string) {
 	if !cls.present {
 		return // SR-2.2 default-deny: no class, no row.
@@ -386,6 +417,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
 	root.AddCommand(newSuperviseCmd(stdout, stderr))
 	root.AddCommand(newSecretsCmd(flags, stdout))
+	root.AddCommand(newInstallCmd(flags, stdout, stderr))
 	installCallerFlagValidation(root, flags)
 	return root, marker, flags
 }

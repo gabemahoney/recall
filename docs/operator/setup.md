@@ -80,6 +80,8 @@ Install takes the value literally: make syntax such as
 `RECALL_INSTALL_BIN_DIR='$(HOME)/bin'` is not expanded, and is refused
 because of the `$`.
 
+Install also creates an empty `visibility.yaml` in recall's state directory
+when it is safe to (see [Empty `visibility.yaml`](#empty-visibilityyaml)).
 The command ends by printing the read-back command for the installed binary
 and the restart step (see [Reinstall](#reinstall)).
 
@@ -109,6 +111,80 @@ Alongside the binary, install puts in place everything the
   `$XDG_CONFIG_HOME/recall/supervisor.yaml`. To put the autostart entry
   elsewhere, set `RECALL_INSTALL_AUTOSTART_DIR` to an absolute path outside
   the checkout.
+
+### Empty `visibility.yaml`
+
+Install also writes one file into recall's
+[state directory](#1-state-directory): an empty `visibility.yaml`, which
+means every visibility default. The state directory install acts on is
+`RECALL_INSTALL_STATE_DIR`. By default it resolves like recall's own state
+directory, without the flag: `RECALL_STATE_DIR` when set and non-empty,
+else `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, else
+`$HOME/.local/share/recall`. To point install at another state directory,
+pass an absolute path:
+
+```
+make install RECALL_INSTALL_STATE_DIR="$HOME/recall-state"
+```
+
+Install's state directory must be the one the supervised serve uses. If
+`supervisor.yaml` sets `serve.state_dir`
+([supervised state directory](#supervised-state-directory)), pass that path
+as `RECALL_INSTALL_STATE_DIR`; otherwise install reports the file created in
+a directory serve never reads.
+
+A relative path is refused before anything is written:
+`install: refused: state directory is not an absolute path: <dir>`.
+
+Install writes the file only when it is absent and no connector has ever
+been configured in that state directory. It never overwrites an existing
+`visibility.yaml`, whatever its content:
+
+| State directory | Install prints | `visibility.yaml` |
+|---|---|---|
+| `visibility.yaml` already present | `install: kept the existing <state>/visibility.yaml (never overwritten)` | Untouched |
+| No `visibility.yaml`, and not a connector deployment | `install: created <state>/visibility.yaml (empty: visibility defaults)` | Created empty (the state directory too, when missing) |
+| No `visibility.yaml`, in a connector deployment | The warning below, on stderr | Not created |
+
+A connector deployment is a state directory with an instance in
+[`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format), enabled or
+not, or with the enforcement latch set
+([a connector deployment is permanent](#a-connector-deployment-is-permanent)).
+There, a missing `visibility.yaml` is never recreated, so deleting it never
+silently turns into an empty file. Install warns instead and goes on:
+
+```
+install: warning: <state>/visibility.yaml not created: the state directory is a connector deployment, or install cannot establish that it is not one; non-admin reads stay refused (visibility config missing) until the operator writes the file
+```
+
+Until the file exists, every non-admin read and annotate is refused with
+`visibility config missing`. The one action is to write
+`<state>/visibility.yaml` yourself, at the path the warning names, with
+the content your deployment needs. A one-shot CLI command reads it at once.
+A running `recall serve` reads it at its next start, so restart serve
+(`recall supervise restart serve` under the [supervisor](#supervisor)).
+
+When install cannot establish that the state directory is not a connector
+deployment, it treats it as one: same warning, no file. This happens, for
+example, with an invalid `connectors.yaml`, with a missing `connectors.yaml`
+while the database holds instance data, or with a database that cannot be
+read.
+
+Install never creates or migrates recall's database. It reads the latch
+read-only: a missing database, or one whose schema predates the latch,
+counts as latch unset. With a `visibility.yaml` present, install does not
+open the database at all. Opening an existing database read-only may
+leave empty `recall.db-wal` and `recall.db-shm` files beside it; the
+database itself is unchanged.
+
+The keys, the defaults an empty file means, and the missing-file rule are
+in the
+[read-path visibility architecture](../architecture/read-path-visibility.md#visibilityyaml).
+
+If the step fails on an I/O error (for example, the state directory cannot
+be created), it writes nothing, and install stops after the files it has
+already replaced and names them:
+`install: aborted: visibility.yaml step failed; already replaced: <targets>`.
 
 ### Read back the installed commit
 
@@ -2920,6 +2996,13 @@ refusals of a connector deployment are not rejections: they write no
 flag on `recall serve`, `recall supervise` or `recall secrets`) are
 `cli_validation` rows.
 
+**The install step writes no row.** Rejections of the hidden
+[`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
+(and of its `recall install` group) are classified `cli_parse` or
+`cli_validation` like any other, but are never recorded: writing a row
+opens the state directory's database, creating and migrating it when
+absent, and `make install` runs this step before any database may exist.
+
 **Three pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
 call to an unknown JSON-RPC method (a method name the server does not implement,
 e.g. `no/such/method` — the well-known methods `initialize`, `tools/list`, and
@@ -2928,11 +3011,12 @@ unmarshal (the SDK screens the request shape before the receiving middleware, an
 the stdio bridge rejects it locally without forwarding) are turned away before the
 dispatch hook observes them, so none writes an `invocation_log` row.
 
-**Absence is ambiguous.** A rejection that produced no row can mean any of three
+**Absence is ambiguous.** A rejection that produced no row can mean any of four
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
 = `off`), the write was attempted and failed (a non-fatal write failure is
-swallowed — see the query-log non-fatality note above), or the rejection was one
-of the pre-dispatch MCP cases that never reaches the hook. Do not read a missing
+swallowed — see the query-log non-fatality note above), the rejection was one
+of the pre-dispatch MCP cases that never reaches the hook, or it was a rejection
+of the install step above. Do not read a missing
 row as proof an invocation was accepted.
 
 **JSON-RPC code and data are not stored.** For an MCP dispatch rejection only the

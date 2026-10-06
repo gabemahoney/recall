@@ -36,13 +36,26 @@ package acceptance
 //     stopped or restarted by the install.
 //   - Install paths taken literally: an autostart directory named with
 //     make and shell syntax is installed into as-is, and `make help`
-//     prints the install directory overrides as given; neither runs a
-//     payload in a name (a sentinel file never appears).
+//     prints the install directory overrides and the helper binary as
+//     given; neither runs a payload in a name (a sentinel file never
+//     appears).
+//   - The visibility.yaml step (SR-16.1), with the step's helper binary
+//     pointed at the testkit-built recall (InstallFixture.UseRecallHelper):
+//     a fresh state directory gets exactly an empty visibility.yaml, kept
+//     (content and inode) by a reinstall; a connector deployment with the
+//     file missing still has no file, nor anything else new, after an
+//     install that prints the warning and finishes; a failing step aborts
+//     the install naming what was already replaced. Only the Makefile's
+//     wiring is proven here: every state's verdict and the helper's
+//     actions are unit-tested (internal/core and cmd/recall
+//     installvisibility_test.go). The other cases here run the step with
+//     the installed stand-in, which does nothing.
 //
 // Refusals (off-main HEAD, tracked changes, a relative or in-checkout
-// install, autostart or config location, an unquotable install directory,
-// a missing deploy asset), including that a refusal leaves previously
-// installed supervisor assets untouched, are covered in
+// install, autostart or config location, a relative state directory, a
+// bad helper binary, an unquotable install directory, a missing deploy
+// asset), including that a refusal leaves previously installed supervisor
+// assets untouched and runs no visibility step, are covered in
 // install_refusal_test.go, not here. The loop's own behaviour is covered
 // in internal/supervise/respawnloop_test.go.
 
@@ -775,8 +788,8 @@ func TestInstallTakesAutostartDirLiterally(t *testing.T) {
 }
 
 // TestMakeHelpPrintsInstallDirsLiterally: `make help` shows the install,
-// autostart and state directory overrides exactly as given, payloads
-// included, and runs none of them.
+// autostart and state directory overrides and the helper binary exactly
+// as given, payloads included, and runs none of them.
 func TestMakeHelpPrintsInstallDirsLiterally(t *testing.T) {
 	t.Parallel()
 	fx := testkit.NewInstallFixture(t)
@@ -786,6 +799,7 @@ func TestMakeHelpPrintsInstallDirsLiterally(t *testing.T) {
 		"RECALL_INSTALL_BIN_DIR":       filepath.Dir(fx.BinDir) + "/bin" + payload,
 		"RECALL_INSTALL_AUTOSTART_DIR": filepath.Dir(fx.AutostartDir) + "/autostart" + payload,
 		"RECALL_INSTALL_STATE_DIR":     filepath.Dir(fx.StateDir) + "/state" + payload,
+		"RECALL_INSTALL_HELPER_BIN":    filepath.Dir(fx.BinDir) + "/helper" + payload,
 	}
 	args := []string{"--no-print-directory", "-C", fx.Root, "help"}
 	for name, dir := range dirs {
@@ -804,4 +818,126 @@ func TestMakeHelpPrintsInstallDirsLiterally(t *testing.T) {
 	if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("sentinel %s exists (err %v): make help ran an install dir's payload", sentinel, err)
 	}
+}
+
+// Stable parts of the visibility step's lines (the helper's own lines and
+// the Makefile's abort line).
+const (
+	installVisibilityCreated = "install: created "
+	installVisibilityKept    = "install: kept the existing "
+	installVisibilityWarning = "install: warning: "
+	installVisibilityNotMade = " not created: "
+	installVisibilityRefused = "non-admin reads stay refused"
+	installVisibilityAborted = "install: aborted: visibility.yaml step failed; already replaced: "
+	// installVisibilityHelperError starts the helper's own I/O error line.
+	installVisibilityHelperError = "recall: install visibility-config: "
+	installRestartedNothing      = "install: restarted nothing"
+	installVisibilityFileName    = "visibility.yaml"
+)
+
+// TestInstallVisibilityConfig: `make install` runs the visibility step
+// with the helper binary against its state directory. A fresh state
+// directory gets exactly an empty visibility.yaml, which a reinstall keeps
+// (content and inode); in a connector deployment the missing file stays
+// missing, nothing else in the state directory changes, and the install
+// prints the warning and still finishes; a step that fails aborts the
+// install, naming what was already replaced.
+func TestInstallVisibilityConfig(t *testing.T) {
+	t.Run("fresh state directory, then a reinstall", func(t *testing.T) {
+		t.Parallel()
+		fx := testkit.NewInstallFixture(t)
+		fx.UseRecallHelper(t)
+		path := filepath.Join(fx.StateDir, installVisibilityFileName)
+
+		before := fx.SnapshotUntouched(t)
+		res := fx.RunInstall(t)
+		if res.ExitCode != 0 {
+			t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+		}
+		want := []string{
+			"state dir: " + fx.StateDir + ": exists false -> true",
+			"state dir: added: " + installVisibilityFileName,
+		}
+		if got := before.Diff(fx.SnapshotUntouched(t)); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("changes = %q, want only the empty visibility.yaml in a new state dir %q", got, want)
+		}
+		if !strings.Contains(res.Stdout, installVisibilityCreated+path) {
+			t.Errorf("stdout lacks %q:\n%s", installVisibilityCreated+path, res.Stdout)
+		}
+		if content := installMustRead(t, path); len(content) != 0 {
+			t.Errorf("%s holds %d bytes, want an empty file", path, len(content))
+		}
+
+		before = fx.SnapshotUntouched(t)
+		res = fx.RunInstall(t)
+		if res.ExitCode != 0 {
+			t.Fatalf("reinstall exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+		}
+		if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+			t.Errorf("reinstall changed the state dir or files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+		}
+		if !strings.Contains(res.Stdout, installVisibilityKept+path) {
+			t.Errorf("reinstall stdout lacks %q:\n%s", installVisibilityKept+path, res.Stdout)
+		}
+	})
+
+	t.Run("connector deployment with the file missing", func(t *testing.T) {
+		t.Parallel()
+		fx := testkit.NewInstallFixture(t)
+		fx.UseRecallHelper(t)
+		fx.SeedStateDir(t, testkit.InstallSeedConnectorsInstance)
+		path := filepath.Join(fx.StateDir, installVisibilityFileName)
+
+		before := fx.SnapshotUntouched(t)
+		res := fx.RunInstall(t)
+		if res.ExitCode != 0 {
+			t.Fatalf("make install exit %d, want 0\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+		}
+		if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+			t.Errorf("install changed the state dir or files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+		}
+		for _, want := range []string{installVisibilityWarning + path + installVisibilityNotMade, installVisibilityRefused} {
+			if !strings.Contains(res.Stderr, want) {
+				t.Errorf("stderr lacks %q:\n%s", want, res.Stderr)
+			}
+		}
+		if !strings.Contains(res.Stdout, installRestartedNothing) {
+			t.Errorf("install did not finish after the warning:\n%s", res.Stdout)
+		}
+	})
+
+	t.Run("a failing step aborts the install", func(t *testing.T) {
+		t.Parallel()
+		fx := testkit.NewInstallFixture(t)
+		fx.UseRecallHelper(t)
+		// A regular file where the state directory belongs: the helper
+		// cannot look for visibility.yaml in it, an I/O failure.
+		if err := os.MkdirAll(filepath.Dir(fx.StateDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		notADir := []byte("not a directory\n")
+		if err := os.WriteFile(fx.StateDir, notADir, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		before := fx.SnapshotUntouched(t)
+		res := fx.RunInstall(t)
+		if res.ExitCode == 0 {
+			t.Fatalf("make install exit 0 after a failing visibility step\nstdout:\n%s\nstderr:\n%s", res.Stdout, res.Stderr)
+		}
+		for _, want := range []string{installVisibilityHelperError, installVisibilityAborted + fx.InstallPath()} {
+			if !strings.Contains(res.Stderr, want) {
+				t.Errorf("stderr lacks the helper's error and the abort naming the replaced binary, %q:\n%s", want, res.Stderr)
+			}
+		}
+		if strings.Contains(res.Stdout, installRestartedNothing) {
+			t.Errorf("install went on after the failing step:\n%s", res.Stdout)
+		}
+		if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+			t.Errorf("install changed the state dir or files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+		}
+		if got := installMustRead(t, fx.StateDir); !bytes.Equal(got, notADir) {
+			t.Errorf("the file at the state dir path changed")
+		}
+	})
 }

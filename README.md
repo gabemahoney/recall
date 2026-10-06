@@ -23,6 +23,11 @@ go version -m ~/.local/bin/recall
 A clean install shows `vcs.revision` equal to `git rev-parse main` and
 `vcs.modified=false`.
 
+Install also creates an empty `visibility.yaml` in recall's state directory
+when none exists and no connector has ever been configured there. It never
+overwrites an existing one. In a connector deployment it never recreates a
+missing one; it warns instead.
+
 recall's supervisor runs `recall serve` and its two model sidecars: the
 embedding sidecar on the GPU (default port 8080) and the chunking sidecar on
 the CPU (default port 8081). `make install` also installs the supervisor's
