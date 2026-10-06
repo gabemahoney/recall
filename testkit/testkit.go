@@ -209,6 +209,13 @@ type Options struct {
 	// visibility.yaml untouched. Load itself resolves no deployment, so
 	// the file changes nothing in-process.
 	Visibility *VisibilityFixture
+
+	// AdminOnly lists the admin-only populations (jsonl_admin_only.go)
+	// Load adds beside the loaded data, before it drains any queue:
+	// each one through AddAdminOnlyPopulation, so a prepared state
+	// directory can then be served. AdminOnlyNeverSnapshotted needs
+	// Options.JSONL. nil (the default) adds none.
+	AdminOnly []AdminOnlyPopulation
 }
 
 // LLMKind selects which llm.Client implementation the harness wires
@@ -316,6 +323,11 @@ type Handle struct {
 	// JSONL is the JSONL connector harness when Load was given
 	// Options.JSONL; nil otherwise.
 	JSONL *JSONLHarness
+
+	// AdminOnly holds the stored items of each admin-only population
+	// added (Options.AdminOnly, AddAdminOnlyPopulation); nil when none
+	// was.
+	AdminOnly map[AdminOnlyPopulation][]coretype.Item
 
 	closeOnce sync.Once
 	closeErr  error
@@ -461,19 +473,18 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		items[id] = it
 	}
 
-	b := buildLoadBackends(tb, ctx, s, opt)
-
-	return &Handle{
-		Store:      s,
-		Sink:       sink,
-		StateDir:   stateDir,
-		Items:      items,
-		Embedder:   b.embedder,
-		Worker:     b.worker,
-		DrainStats: b.stats,
-		LLMClient:  b.llmClient,
-		Resolver:   b.resolver,
+	h := &Handle{
+		Store:    s,
+		Sink:     sink,
+		StateDir: stateDir,
+		Items:    items,
 	}
+	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
+
+	b := buildLoadBackends(tb, ctx, s, opt)
+	h.Embedder, h.Worker, h.DrainStats = b.embedder, b.worker, b.stats
+	h.LLMClient, h.Resolver = b.llmClient, b.resolver
+	return h
 }
 
 // writeLoadVisibility writes Options.Visibility into stateDir, when one

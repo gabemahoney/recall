@@ -190,6 +190,49 @@
 // Options.Visibility. A pair is written with its own Write or WriteTo,
 // or passed to StartServe as its Connectors and Visibility.
 //
+// # The caller roster and the admin-only populations
+//
+// caller_roster.go is the caller roster: the caller states of the
+// visibility tests over the JSONL main fixture, each a CallerRosterEntry
+// with the visibility.yaml it runs under (VisibilitySpec, Visibility)
+// and what it must get in an enforced connector deployment with
+// visibility.yaml present. CallerRoster lists the read-path states, by
+// name RosterAdmin, RosterNothingDeclared, RosterUnknownPoster,
+// RosterBotFresh, RosterBotStale, RosterHumanAllowlisted,
+// RosterGrantStale, RosterDenyMember, RosterGrantAndDeny,
+// RosterMemberOfNothing, RosterMemberOfNothingGrant and
+// RosterGrantCorpusSource (a grant on CallerCorpusSourceChannelOneRef,
+// an unconfigured instance's reference, which adds nothing);
+// CallerRosterNotRecognized lists every other way a declaration is not
+// an accepted caller, each refused with core.RefusalCallerNotRecognized.
+// An entry declares its Poster, nothing, the admin secret or a wrong
+// secret (RosterDeclares); its Refusal is the fixed text it gets, ""
+// when it proceeds (Admin, Accepted). VisibleConversations,
+// VisibleTokens, AllRosterTokens, AdminOnlyTokens and
+// RosterConversationToken compute the expectations from fixture
+// constants alone, never from recall: visible = (fresh ? member
+// conversations : none) ∪ grants − denies. A Stale entry reads
+// RosterStaleAfter after the last successful snapshot, on the injected
+// test clock (core.Deployment.Clock in process). The declarations no
+// fixture poster answers to are CallerUnknownPosterID (from
+// CallerUnknownPosterNative), CallerUnconfiguredInstancePosterID and
+// CallerMalformedPosterID; the roster's distinctive literal is
+// registered in the SR-10.1 deny-set as AllCallerRosterLiterals.
+//
+// jsonl_admin_only.go builds the admin-only populations (SR-12.3), each
+// an AdminOnlyPopulation with its own token (Token):
+// AdminOnlyNeverSnapshotted (a JSONL connector conversation,
+// JSONLNeverSnapshottedConversation, with stored messages and current
+// members whose membership snapshot never succeeded, built through the
+// core connector calls; JSONL path only), AdminOnlyUnscoped (a legacy
+// item with no scope), AdminOnlyLegacyTail (a legacy item in channel
+// one's scope) and AdminOnlyCorpusSource (a corpus-style item in the
+// same scope), all listed by AllAdminOnlyPopulations. Load adds them
+// through Options.AdminOnly; AddAdminOnlyPopulation adds one to a
+// loaded Handle; Handle.AdminOnly holds each population's stored items.
+// Their literals are registered in the SR-10.1 deny-set as
+// AllAdminOnlyLiterals.
+//
 // # The poster performance dataset
 //
 // poster_perf_dataset.go is the shared poster performance dataset of
@@ -215,7 +258,8 @@
 // Options selects the fixture family (JSONL), overrides the state
 // directory (StateDir), filters or extends the corpus channels
 // (Channels, IncludeOptionalChannels; corpus path only), writes a
-// visibility.yaml fixture (Visibility) and builds the fake embedder,
+// visibility.yaml fixture (Visibility), adds admin-only populations
+// (AdminOnly) and builds the fake embedder,
 // drain and chunker seams (Embedder, Drain, Chunker) on either path. The JSONL path always has an embedder: the deterministic
 // fake unless Embedder is set.
 package testkit

@@ -302,9 +302,11 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 		o(&cfg)
 	}
 	// SR-11.3 caller gate (access.go): before the availability gate,
-	// any embedder access, mode resolution and any store read. No-op in
-	// open mode.
-	if err := checkAccessGate(cfg.deployment, req.Caller); err != nil {
+	// any embedder access, mode resolution and any other store read. A
+	// gated decision becomes the gate's outcome; a deployment option
+	// narrows the decision. No-op in open mode.
+	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
+	if err != nil {
 		return nil, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before

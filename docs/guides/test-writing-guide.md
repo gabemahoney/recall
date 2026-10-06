@@ -178,6 +178,28 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   restriction itself use `store.Unrestricted` and
   `store.RestrictToConversations`. The rules are in
   [read-path-visibility.md](../architecture/read-path-visibility.md).
+- **Caller-derived decisions come from the gate and the caller
+  roster.** A test of what a declared caller sees passes
+  `core.GatedVisibility` on a resolved deployment, never a
+  `core.RestrictedVisibility` it built for the caller, and injects
+  freshness time through `core.Deployment.Clock`, never wall time.
+  Caller states come from the testkit caller roster
+  (`testkit/caller_roster.go`): `testkit.CallerRoster` and
+  `testkit.CallerRosterNotRecognized`, or a named entry such as
+  `testkit.RosterBotFresh`, each a `testkit.CallerRosterEntry` whose
+  `VisibilitySpec` or `Visibility` is the `visibility.yaml` it runs
+  under and whose `Refusal`, `Admin`, `Accepted`,
+  `VisibleConversations` and `VisibleTokens` are the expectation,
+  computed from fixture constants. Declarations no fixture poster
+  answers to are `testkit.CallerUnknownPosterID`,
+  `testkit.CallerUnconfiguredInstancePosterID` and
+  `testkit.CallerMalformedPosterID`; stale reads use
+  `testkit.RosterStaleAfter`. Data only admin may see comes from the
+  admin-only populations (`testkit/jsonl_admin_only.go`):
+  `Options.AdminOnly` or `testkit.AddAdminOnlyPopulation` with the
+  `testkit.AdminOnly*` populations (`testkit.AllAdminOnlyPopulations`),
+  whose stored items are in `Handle.AdminOnly` and whose tokens are
+  `testkit.AdminOnlyTokens`.
 - **Secrets are generated at run time and never shown (SR-15.1,
   SR-15.2).** Every admin secret a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong

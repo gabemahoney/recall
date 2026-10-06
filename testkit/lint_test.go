@@ -193,6 +193,15 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllVisibilityFixtureLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-12.3: the admin-only populations (jsonl_admin_only.go): the
+	// never-snapshotted conversation's ID and each population's token.
+	for _, s := range AllAdminOnlyLiterals {
+		set[s] = struct{}{}
+	}
+	// SR-11.2: the caller roster's unknown poster (caller_roster.go).
+	for _, s := range AllCallerRosterLiterals {
+		set[s] = struct{}{}
+	}
 	// SR-18.2: poster-paging fixture IDs, names and conversation tokens
 	// (poster_paging_fixture.go). The distinctive native IDs, the
 	// message-ID and bulk-ID prefixes, the shared name stem and the

@@ -171,6 +171,7 @@ func loadJSONL(tb testing.TB, opt Options) *Handle {
 	}
 	j.build(tb)
 	j.Cycles(tb, cycles)
+	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
 
 	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
 	defer cancel()

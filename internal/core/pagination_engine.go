@@ -82,7 +82,15 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// refused query_log row while logging is on (logAccessRefusal); a
 	// continuation or a config-error refusal writes nothing. No-op in
 	// open and disabled mode.
-	if err := queryAccessGate(req.Caller, opts); err != nil {
+	// A gated decision becomes the gate's outcome (open, or an accepted
+	// caller's visible set), evaluated for this request: a cursor carries
+	// no decision, so a continuation is evaluated under its presenter's.
+	var gateCfg queryConfig
+	for _, o := range opts {
+		o(&gateCfg)
+	}
+	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, gateCfg.deployment)
+	if err != nil {
 		var refusal *AccessRefusalError
 		if errors.As(err, &refusal) && accessRefusalLogged(req, refusal, opts) {
 			logAccessRefusal(ctx, s, newRequestID(), req, refusal, opts, entry)
@@ -344,7 +352,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// MaxInt items is physically impossible, so the budget can never be the
 	// binding stop and moreBeyondBudget can never be owed.
 	widened := append([]QueryOption(nil), opts...)
-	widened = append(widened, withRetrievalLimit(retrievalLimit))
+	// The gate ran above: Query runs under its outcome (vis) and does
+	// not run it again.
+	widened = append(widened, withRetrievalLimit(retrievalLimit), withoutAccessGate())
 	// Arm the SR-5.3 decay stage from the normalized-query blob so
 	// resumed pages decay against the same half-life the fresh query
 	// captured. refTime is the frozen page-1 instant round-tripped via
@@ -514,14 +524,16 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 // Options forward verbatim to QueryPage so the CLI can inject the TEI
 // embedder without this function knowing anything about backends.
 //
-// vis is the required visibility decision, forwarded to QueryPage. The
-// access gate (CheckQueryAccessStateDir) and then the missing-decision
-// check both refuse before the store is opened for the query, so a
-// refused call creates no database; the gate opens an existing one only
-// to log a refused fresh query.
+// vis is the required visibility decision. The access gate
+// (CheckQueryAccessStateDir, reading the database read-only) and then the
+// missing-decision check both refuse before the store is opened for the
+// query, so a refused call creates no database; the gate opens an
+// existing one only to log a refused fresh query. QueryPage then runs
+// under the gate's outcome, without running the gate again.
 func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// The access gate refuses before the store is opened.
-	if err := CheckQueryAccessStateDir(ctx, stateDir, req, opts...); err != nil {
+	vis, err := checkQueryAccessStateDir(ctx, stateDir, req, vis, opts)
+	if err != nil {
 		return nil, err
 	}
 	// So does a missing decision.
@@ -533,7 +545,8 @@ func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vi
 		return nil, err
 	}
 	defer func() { _ = s.Close() }()
-	return QueryPage(ctx, s, req, vis, opts...)
+	gated := append(append([]QueryOption(nil), opts...), withoutAccessGate())
+	return QueryPage(ctx, s, req, vis, gated...)
 }
 
 // validatePageRequest applies the SR-5.4 surface contract to a

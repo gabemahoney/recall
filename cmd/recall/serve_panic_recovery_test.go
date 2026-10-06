@@ -235,6 +235,11 @@ func runToolPanicScenario(t *testing.T, tc toolPanicCase) {
 		t.Fatalf("OpenRuntime: %v", err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
+	// Resolve the deployment as RunE does. No instance is configured, so
+	// it resolves open; a zero Deployment would refuse query and annotate.
+	if _, err := rt.ResolveDeployment(context.Background(), core.DeploymentConfig{}); err != nil {
+		t.Fatalf("ResolveDeployment: %v", err)
+	}
 
 	// Bind the provider at the same two sites RunE binds availProbes.
 	prov := &panicSwitchProvider{}

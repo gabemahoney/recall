@@ -15,8 +15,10 @@ package store
 // leaves the file's bytes and user_version as it found them and
 // creates no database where none existed.
 //
-// withReadOnlyDB is the shared open: the instance-data probe below and
-// the read-only enforcement-latch read (latch.go) use it.
+// withReadOnlyDB is the shared open: the instance-data probe below, the
+// read-only enforcement-latch read (latch.go), the caller gate's records
+// (WithReadOnlyRecords, below) and the exposure check (exposure.go) use
+// it.
 //
 // The database is in WAL mode, and SQLite reads a WAL database through
 // its -wal and -shm companion files. When they are absent (no process
@@ -33,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ident"
@@ -208,4 +211,74 @@ func queryStrings(ctx context.Context, db *sql.DB, query string, args ...any) ([
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// ReadOnlyRecords reads, from an existing database opened read-only, the
+// records core's caller gate resolves a declaration against (SR-11.2,
+// SR-12.2): poster records (GetPoster) and a poster's fresh current
+// memberships (FreshCurrentMemberships), with the same results as the
+// *Store methods of those names. WithReadOnlyRecords hands one out.
+//
+// The zero value is an empty database: every poster is unknown
+// (ErrNotFound) and no poster is a member of anything. A missing
+// database, or one whose schema predates the connector tables, reads as
+// that empty database.
+type ReadOnlyRecords struct {
+	db *sql.DB
+}
+
+// GetPoster is Store.GetPoster over the read-only handle.
+func (r ReadOnlyRecords) GetPoster(ctx context.Context, posterID string) (Poster, error) {
+	if r.db == nil {
+		return Poster{}, ErrNotFound
+	}
+	p, err := getPoster(ctx, r.db, posterID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Poster{}, fmt.Errorf("store.ReadOnlyRecords.GetPoster: %w", err)
+	}
+	return p, err
+}
+
+// FreshCurrentMemberships is Store.FreshCurrentMemberships over the
+// read-only handle: one bounded query, so one read snapshot.
+func (r ReadOnlyRecords) FreshCurrentMemberships(ctx context.Context, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
+	if r.db == nil {
+		if maxAge <= 0 {
+			return nil, errors.New("store.ReadOnlyRecords.FreshCurrentMemberships: maximum age must be positive")
+		}
+		return make([]MemberConversation, 0), nil
+	}
+	out, err := freshCurrentMemberships(ctx, r.db, posterID, now, maxAge)
+	if err != nil {
+		return nil, fmt.Errorf("store.ReadOnlyRecords.FreshCurrentMemberships: %w", err)
+	}
+	return out, nil
+}
+
+// WithReadOnlyRecords calls fn with the ReadOnlyRecords of the database
+// of stateDir, opened read-only (withReadOnlyDB): no migration runs and
+// nothing is created, so a caller can be resolved before anything may be
+// written. A missing database file, or one whose schema predates the
+// connector tables (user_version below 8), passes the zero value (an
+// empty database). The records are valid only during the call. A failure
+// to open the database is an error, and fn's error is returned as is.
+func WithReadOnlyRecords(ctx context.Context, stateDir string, fn func(ctx context.Context, r ReadOnlyRecords) error) error {
+	var fnErr error
+	called := false
+	found, err := withReadOnlyDB(ctx, stateDir, func(ctx context.Context, db *sql.DB, version int) error {
+		called = true
+		if version < connectorSchemaVersion {
+			fnErr = fn(ctx, ReadOnlyRecords{})
+			return nil
+		}
+		fnErr = fn(ctx, ReadOnlyRecords{db: db})
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("store.WithReadOnlyRecords: %w", err)
+	}
+	if !found && !called {
+		return fn(ctx, ReadOnlyRecords{})
+	}
+	return fnErr
 }

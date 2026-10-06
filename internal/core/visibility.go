@@ -4,20 +4,29 @@ package core
 //
 // Every core read entry point (Query, QueryPage, QueryPageStateDir), the
 // caller write (Annotate, AnnotateStateDir) and Status take a Visibility
-// as a required parameter. A decision is one of two things:
+// as a required parameter. A decision is one of three things:
 //
 //   - open (OpenVisibility): an explicit choice meaning every row is
 //     visible, today's behaviour;
 //   - restricted (RestrictedVisibility): only the rows of a set of
 //     (source, scope) conversations are visible. An empty set is valid and
-//     sees nothing.
+//     sees nothing;
+//   - gated (GatedVisibility): the caller gate's outcome, still to be
+//     taken. It carries the resolved deployment, and the entry point runs
+//     the SR-11.3 gate (access.go) on it against the request's own
+//     declaration and the database as it is now. The gate either refuses
+//     or yields an explicit decision: open for every call in open and
+//     disabled mode and for admin, restricted for an accepted caller (its
+//     visible set, caller_resolution.go). Every surface's message read and
+//     annotate passes this one.
 //
 // The zero Visibility is "no decision". It is never read as open: an
 // entry point that receives it returns *MissingVisibilityError before any
 // data read. Open mode is itself an explicit decision; there is no
 // implicit see-everything default. Status is the one exception to the
-// error: it always answers (SR-14.1), so it treats a missing decision like
-// a restricted one and withholds its message-derived numbers instead.
+// error: it always answers (SR-14.1), so it treats a missing (or gated)
+// decision like a restricted one and withholds its message-derived
+// numbers instead.
 //
 // # Where it is enforced
 //
@@ -30,12 +39,14 @@ package core
 //
 // # Relation to the access gate
 //
-// The decision is separate from the Deployment and its SR-11.3 access gate
-// (access.go): the decision carries no deployment state and the deployment
-// carries no decision. On every gated entry point the access gate runs
-// first, then the missing-decision check, and both run before validation,
-// cursor decode, the availability gate, opening the store and any data
-// read. An open decision never bypasses the access gate.
+// An explicit decision (open or restricted) carries no deployment state,
+// and the deployment carries no decision. On every gated entry point the
+// access gate runs first, then the missing-decision check, and both run
+// before validation, cursor decode, the availability gate, opening the
+// store and any data read. The gate never widens a decision: an entry
+// point given both a decision and a deployment (WithDeployment,
+// WithWriteDeployment) uses the narrower of the two (narrow). An open
+// decision never bypasses the access gate.
 //
 // # Cursors
 //
@@ -69,6 +80,7 @@ const (
 	visibilityNone visibilityKind = iota
 	visibilityOpen
 	visibilityRestricted
+	visibilityGated
 )
 
 // Visibility is the explicit visibility decision every core read entry
@@ -78,11 +90,15 @@ const (
 type Visibility struct {
 	kind  visibilityKind
 	convs []ConversationKey
+	// gate is the deployment of a gated decision; nil otherwise.
+	gate *Deployment
 }
 
 // OpenVisibility returns the explicit open decision: every row is
-// visible. Every surface, the eval tools and testkit pass it until callers
-// are resolved.
+// visible. The paths that are open by design pass it (status until it is
+// caller-scoped, legacy forget, the eval tools), as do testkit and
+// in-process suites. No message read or annotate seam builds it: they pass
+// GatedVisibility, whose gate yields it where it applies.
 func OpenVisibility() Visibility {
 	return Visibility{kind: visibilityOpen}
 }
@@ -94,12 +110,53 @@ func RestrictedVisibility(convs []ConversationKey) Visibility {
 	return Visibility{kind: visibilityRestricted, convs: slices.Clone(convs)}
 }
 
+// GatedVisibility returns the caller gate's outcome for deployment d,
+// still to be taken: the decision every surface passes to a message read
+// or an annotate. The entry point runs the gate (accessDecision) on d
+// against the request's declaration (PageRequest.Caller,
+// AnnotateRequest.Caller) and its own database, per request, and either
+// refuses or proceeds under the explicit decision the gate yields. Open
+// mode is reached only through that gate (or an explicit OpenVisibility),
+// never by default: a zero or unresolved d refuses every call.
+func GatedVisibility(d Deployment) Visibility {
+	return Visibility{kind: visibilityGated, gate: &d}
+}
+
 // IsOpen reports whether v is the explicit open decision.
 func (v Visibility) IsOpen() bool { return v.kind == visibilityOpen }
 
 // IsRestricted reports whether v is a restricted decision (possibly with
-// an empty set). The zero value is neither open nor restricted.
+// an empty set). The zero value and a gated decision are neither open nor
+// restricted.
 func (v Visibility) IsRestricted() bool { return v.kind == visibilityRestricted }
+
+// narrow returns the narrower of two decisions, so a gate's outcome never
+// widens a decision it is combined with: no decision in either gives no
+// decision; open gives the other; two restricted sets give their
+// intersection, in v's order. Neither may be gated.
+func (v Visibility) narrow(w Visibility) Visibility {
+	switch {
+	case v.kind == visibilityNone || w.kind == visibilityNone:
+		return Visibility{}
+	case v.kind == visibilityGated || w.kind == visibilityGated:
+		return Visibility{}
+	case v.kind == visibilityOpen:
+		return w
+	case w.kind == visibilityOpen:
+		return v
+	}
+	in := make(map[ConversationKey]bool, len(w.convs))
+	for _, c := range w.convs {
+		in[c] = true
+	}
+	keep := make([]ConversationKey, 0, len(v.convs))
+	for _, c := range v.convs {
+		if in[c] {
+			keep = append(keep, c)
+		}
+	}
+	return Visibility{kind: visibilityRestricted, convs: keep}
+}
 
 // MarshalJSON refuses: a decision is never serialised (SR-12.5).
 func (v Visibility) MarshalJSON() ([]byte, error) {
@@ -126,7 +183,10 @@ func (*MissingVisibilityError) Unwrap() error { return ErrVisibilityMissing }
 // StoreRestriction is the ONE conversion from a decision to the store's
 // restriction value. Open converts to store.Unrestricted(), restricted to
 // store.RestrictToConversations over its set, and the zero value (no
-// decision) to *MissingVisibilityError, never to a store value.
+// decision) to *MissingVisibilityError, never to a store value. A gated
+// decision converts only after its gate has run (the entry points replace
+// it with the gate's outcome first); unresolved it fails closed the same
+// way.
 func (v Visibility) StoreRestriction() (store.ConversationRestriction, error) {
 	switch v.kind {
 	case visibilityOpen:

@@ -750,21 +750,18 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
-		// SR-11.3 caller gate on the deployment serve resolved at
-		// start, with the admin secret serve read once at start (a
-		// changed secrets file reaches MCP only after a restart). The
-		// caller is the request's own declaration (req.Caller, from
-		// this request's X-Recall-Principal header). Core runs the gate
-		// before everything else, the availability gate and any
-		// embedder call included; open mode is a no-op.
-		opts = append(opts, core.WithDeployment(rt.Deployment))
-		// SR-12.1 visibility decision: this is the MCP surface's one seam
-		// for it. Only open mode and admin pass the caller gate, and
-		// both see everything, so every query passes the explicit open
-		// decision (later work substitutes accepted callers' decisions
-		// here). The binding only chooses the decision; core enforces
-		// it, and the caller gate above still runs first.
-		vis := core.OpenVisibility()
+		// SR-11.3 caller gate and SR-12.1 visibility decision: this is the
+		// MCP query's one seam for them. The decision is the gate's outcome
+		// on the deployment serve resolved at start, with the admin secret
+		// and the visibility.yaml serve read once at start (a changed file
+		// reaches MCP only after a restart). Core takes it per request,
+		// against the request's own declaration (req.Caller, from this
+		// request's X-Recall-Principal header) and the database as it is
+		// now: open for every call in open and disabled mode and for admin,
+		// an accepted caller's visible set, or a refusal. Core runs it
+		// before everything else, the availability gate and any embedder
+		// call included. The binding computes no visibility.
+		vis := core.GatedVisibility(rt.Deployment)
 		return core.QueryPage(ctx, rt.Store, req, vis, opts...)
 	}
 }
@@ -782,19 +779,17 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 // provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-		// SR-11.3 caller gate on the deployment (and admin secret)
-		// serve resolved at start, ahead of the ingest gate; open mode
-		// is a no-op.
-		opts := []core.AnnotateOption{core.WithWriteDeployment(rt.Deployment)}
+		var opts []core.AnnotateOption
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
-		// SR-12.1 visibility decision: the MCP annotate's one seam for
-		// it. Only open mode and admin pass the caller gate, so it is
-		// the explicit open decision (later work substitutes accepted
-		// callers' decisions here). Core enforces it, after the caller
-		// gate above.
-		vis := core.OpenVisibility()
+		// SR-11.3 caller gate and SR-12.1 visibility decision: the MCP
+		// annotate's one seam for them. The decision is the gate's outcome
+		// on the deployment (with the admin secret and visibility.yaml)
+		// serve resolved at start, taken by core per request ahead of the
+		// ingest gate. An item outside an accepted caller's visible set is
+		// the same not-found as a nonexistent one, and nothing is written.
+		vis := core.GatedVisibility(rt.Deployment)
 		return core.Annotate(ctx, rt.Store, req, vis, opts...)
 	}
 }
@@ -863,9 +858,10 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 func buildStatusClosure(prov core.StatusProvider, dep core.Deployment) func(ctx context.Context) availability.Status {
 	return func(ctx context.Context) availability.Status {
 		// SR-12.1 visibility decision: the MCP status's one seam for it.
-		// Until callers are resolved (Epics 12-13 substitute the caller's
-		// decision here) it is the explicit open decision, under which
-		// status is unchanged.
+		// It stays the explicit open decision, under which status is
+		// unchanged: status takes no caller declaration, and caller-scoped
+		// status is later work (Epic 14). Message reads and annotate pass
+		// the gate's outcome instead (GatedVisibility).
 		vis := core.OpenVisibility()
 		return core.Status(ctx, prov, vis, core.WithStatusDeployment(dep))
 	}

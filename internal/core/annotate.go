@@ -247,9 +247,12 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 		o(&cfg)
 	}
 	// SR-11.3 caller gate (access.go): before the ingest gate,
-	// validation, item-reference resolution and any store access. No-op
-	// in open mode. A refused annotate writes nothing.
-	if err := checkAccessGate(cfg.deployment, req.Caller); err != nil {
+	// validation, item-reference resolution and any other store access.
+	// A gated decision becomes the gate's outcome (open, or an accepted
+	// caller's visible set); a deployment option narrows the decision.
+	// No-op in open mode. A refused annotate writes nothing.
+	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
+	if err != nil {
 		return AnnotateResult{}, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before
@@ -350,12 +353,19 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 // verbatim — the CLI passes WithIngestAvailability to inherit the
 // SR-8 gate in a standalone `recall annotate` process.
 //
-// vis is the required visibility decision, passed through to Annotate.
-// The access gate and then the missing-decision check both refuse before
-// the store is opened, so a refused call creates no database.
+// vis is the required visibility decision. The access gate runs first,
+// reading the database read-only (accessDecisionStateDir), and then the
+// missing-decision check; both refuse before the store is opened, so a
+// refused call creates no database. Annotate then runs under the gate's
+// outcome, without running the gate again.
 func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, vis Visibility, opts ...AnnotateOption) (AnnotateResult, error) {
+	var cfg annotateConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	// The access gate refuses before the store is opened.
-	if err := annotateAccessGate(req.Caller, opts); err != nil {
+	vis, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
+	if err != nil {
 		return AnnotateResult{}, err
 	}
 	// So does a missing decision.
@@ -367,7 +377,8 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest,
 		return AnnotateResult{}, err
 	}
 	defer func() { _ = s.Close() }()
-	return Annotate(ctx, s, req, vis, opts...)
+	gated := append(append([]AnnotateOption(nil), opts...), withoutWriteGate())
+	return Annotate(ctx, s, req, vis, gated...)
 }
 
 // notFoundForRef maps a store-level ErrNotFound (raised from inside

@@ -1,35 +1,42 @@
 package core_test
 
-// Scope: the caller gate's precedence (access.go; SR-11.3 steps 1 to 5,
+// Scope: the caller gate's precedence (access.go; SR-11.3 steps 1 to 6,
 // SR-11.2, SR-13.1) at the unit level, on deployments resolved from
 // real state directories with their admin secret loaded from a
-// test-owned secrets file (Deployment.LoadAdminSecret).
+// test-owned secrets file (Deployment.LoadAdminSecret), run through
+// Deployment.CallerVisibilityStateDir against the directory's database.
 //
 //   - TestCallerGate_PrecedenceTable: deployment (open; enforced with
-//     visibility.yaml present; enforced with it missing; disabled; a
-//     config error from connectors.yaml, with visibility.yaml missing
-//     too over the latch, from visibility.yaml saying enforce: false,
-//     and from an invalid pair) x admin-secret state (present; absent,
-//     rejected and insecure, each declaring the value the file holds or
-//     would hold) x declaration (the admin secret, near misses of it,
-//     another strong secret, nothing, the empty string, a placeholder
-//     poster ID, the literal word `admin`, malformed IDs). Each row pins
-//     the outcome: proceed (open or disabled mode, or admin), the
-//     config error (kind core.AccessRefusalConfig), "visibility config
-//     missing" (kind core.AccessRefusalVisibilityConfigMissing), "caller
-//     identity missing" or "caller not recognized" (kind
+//     visibility.yaml present, over the JSONL main fixture's posters;
+//     enforced with it missing; disabled; a config error from
+//     connectors.yaml, with visibility.yaml missing too over the latch,
+//     from visibility.yaml saying enforce: false, and from an invalid
+//     pair) x admin-secret state (present; absent, rejected and
+//     insecure, each declaring the value the file holds or would hold)
+//     x declaration (the admin secret, near misses of it, another strong
+//     secret, nothing, the empty string, an unknown poster ID, the
+//     literal word `admin`, malformed IDs). Each row pins the outcome:
+//     proceed under the open decision (open or disabled mode, or admin),
+//     the config error (kind core.AccessRefusalConfig), "visibility
+//     config missing" (kind core.AccessRefusalVisibilityConfigMissing),
+//     "caller identity missing" or "caller not recognized" (kind
 //     core.AccessRefusalCaller). A refusal is exactly its text and kind,
 //     so a wrong secret and an unknown ID give the same value. Step 3
 //     comes after admin and before steps 4 and 5; in disabled mode only
-//     step 1 applies.
+//     step 1 applies. Then every SR-11.2 resolution sub-cause, one named
+//     row each, over the JSONL fixture's posters: accepted (proceeds
+//     under a restricted decision) or the one "caller not recognized"
+//     value.
 //   - TestCallerGate_EveryEntryPointPassesTheDeclaration: Query,
 //     QueryPage, QueryPageStateDir, Annotate and AnnotateStateDir hand
 //     the request's declaration and deployment to the gate: admin
 //     proceeds, a wrong secret is not recognized, and without
 //     visibility.yaml a wrong secret is refused at step 3.
-//
-// Epic 13's later work extends the precedence table with accepted
-// callers.
+//   - TestCallerGate_NotRecognizedBeforeAvailability: with the embedder
+//     down and the ingest gate closed, a declaration resolution does not
+//     accept still gets "caller not recognized" from every entry point
+//     under the gated decision, before the availability gate is
+//     consulted; an accepted bot gets the availability refusal.
 //
 // Every secret is generated at run time by the testkit generators and
 // handed to the gate only through core.DeclareCaller; subtest names and
@@ -37,21 +44,26 @@ package core_test
 // unequal, different lengths, unset values) is access_compare_test.go's.
 //
 // Not here: the no-declaration refusal table over every read kind and
-// the refused query_log row (access_test.go), the admin secret's
+// the refused query_log row (access_test.go), what an accepted caller
+// sees on each read path (caller_visibility_test.go), the admin secret's
 // classification and load checks (internal/config), and the surfaces'
 // rendering (test/acceptance).
 
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -60,6 +72,7 @@ type gateOutcomeP int
 
 const (
 	proceedsP gateOutcomeP = iota
+	acceptedP
 	configErrorP
 	identityMissingP
 	notRecognizedP
@@ -148,6 +161,11 @@ const (
 	stMissingConfigErrP  = "config error over the latch, visibility.yaml missing"
 	stVisibilityInvalidP = "config error, enforce: false in an invalid visibility.yaml"
 	stPairInvalidP       = "config error, invalid pair"
+	// The resolution states share stConnectorP's state directory and its
+	// JSONL posters.
+	stHumanGrantsP      = "connector, the human listed and grants to the unknown poster and the gone bot"
+	stInstanceDisabledP = "connector, the instance disabled"
+	stUnconfiguredP     = "connector, the posters' instance unconfigured (hand-built)"
 )
 
 // precedenceStatesP resolves one state directory per deployment state
@@ -161,6 +179,13 @@ func precedenceStatesP(t *testing.T) map[string]precedenceStateP {
 		return dir
 	}
 	instance := testkit.ConnectorsSingle(jsonlSourcePathD(t))
+
+	// The enforced state's directory holds the JSONL main fixture, so
+	// declarations resolve against real poster records.
+	jsonl := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+	posters := jsonl.StateDir
+	testkit.ConnectorsSingle(jsonl.JSONL.Path).Write(t, posters)
+	testkit.VisibilityEmpty().Write(t, posters)
 
 	// A latched state directory whose connectors.yaml is then invalid,
 	// with no visibility.yaml: were connectors.yaml valid, step 3 would
@@ -181,7 +206,7 @@ func precedenceStatesP(t *testing.T) map[string]precedenceStateP {
 	states := map[string]precedenceStateP{}
 	for name, want := range map[string]premise{
 		stOpenP:              {dir: write(testkit.ConnectorsEmpty(), testkit.VisibilityEmpty()), kind: core.DeploymentOpen},
-		stConnectorP:         {dir: write(instance, testkit.VisibilityEmpty()), kind: core.DeploymentConnector},
+		stConnectorP:         {dir: posters, kind: core.DeploymentConnector},
 		stMissingP:           {dir: write(instance, testkit.VisibilityAbsent()), kind: core.DeploymentConnector, missing: true},
 		stDisabledP:          {dir: write(instance, testkit.VisibilityDisabled()), kind: core.DeploymentConnector, disabled: true},
 		stConfigErrorP:       {dir: write(testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityAbsent()), kind: core.DeploymentConfigError},
@@ -196,13 +221,51 @@ func precedenceStatesP(t *testing.T) map[string]precedenceStateP {
 		}
 		states[name] = precedenceStateP{dir: want.dir, d: d}
 	}
+
+	// The resolution states, one after another in the shared directory.
+	for _, r := range []struct {
+		name string
+		conn testkit.ConnectorsFixture
+		vis  testkit.VisibilityFixture
+	}{
+		{stHumanGrantsP, testkit.ConnectorsSingle(jsonl.JSONL.Path), testkit.VisibilityPresent("human-and-grants", testkit.VisibilitySpec{
+			HumanCallers: []string{testkit.JSONLPosterID(testkit.JSONLHuman)},
+			Grants: []testkit.VisibilityEntry{
+				{Poster: testkit.CallerUnknownPosterID, Refs: []string{testkit.JSONLConversationRef(testkit.JSONLChannelOne)}},
+				testkit.VisibilityGrant(testkit.JSONLGoneBot, testkit.JSONLChannelOne),
+			},
+		})},
+		{stInstanceDisabledP, testkit.ConnectorsSingleDisabled(jsonl.JSONL.Path), testkit.VisibilityEmpty()},
+	} {
+		r.conn.Write(t, posters)
+		r.vis.Write(t, posters)
+		d := resolveCLID(t, posters)
+		if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing || d.EnforcementDisabled() {
+			t.Fatalf("premise: state %q resolved to %q (missing %v, disabled %v), want an enforced connector deployment",
+				r.name, d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled())
+		}
+		states[r.name] = precedenceStateP{dir: posters, d: d}
+	}
+	testkit.ConnectorsSingle(jsonl.JSONL.Path).Write(t, posters)
+	testkit.VisibilityEmpty().Write(t, posters)
+
+	// No valid configuration leaves an instance with poster records
+	// unconfigured (that is a name-permanence config error), so this one
+	// is the enforced deployment with its instance renamed by hand.
+	unconfigured := states[stConnectorP].d
+	unconfigured.Config.Connectors.Instances = slices.Clone(unconfigured.Config.Connectors.Instances)
+	for i := range unconfigured.Config.Connectors.Instances {
+		unconfigured.Config.Connectors.Instances[i].Name = testkit.ContractInstanceOther
+	}
+	states[stUnconfiguredP] = precedenceStateP{dir: posters, d: unconfigured}
 	return states
 }
 
-// TestCallerGate_PrecedenceTable: SR-11.3 steps 1 to 5 and open and
-// disabled modes, row by row. Rows run in sequence: each points the
-// process at its own secrets file.
+// TestCallerGate_PrecedenceTable: SR-11.3 steps 1 to 6 and open and
+// disabled modes, then SR-11.2's resolution, row by row. Rows run in
+// sequence: each points the process at its own secrets file.
 func TestCallerGate_PrecedenceTable(t *testing.T) {
+	ctx := context.Background()
 	states := precedenceStatesP(t)
 
 	malformedIDs := []string{testkit.ContractInstance + ":", testkit.ContractPosterNative}
@@ -238,7 +301,7 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		}{
 			{"admin declared", declareSecretP},
 			{"nothing declared", declareNothingP},
-			{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID)},
+			{"unknown poster ID", declareLiteralP(testkit.CallerUnknownPosterID)},
 			{"another strong secret", wrongSecret},
 		} {
 			rows = append(rows, rowP{st + "/" + decl.name, st, present, config.AdminSecretPresent, decl.declare, configErrorP})
@@ -261,7 +324,7 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		{"another strong secret", wrongSecret, notRecognizedP},
 		{"nothing declared", declareNothingP, identityMissingP},
 		{"empty string declared", declareLiteralP(""), identityMissingP},
-		{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID), notRecognizedP},
+		{"unknown poster ID", declareLiteralP(testkit.CallerUnknownPosterID), notRecognizedP},
 		{"literal admin", declareLiteralP("admin"), notRecognizedP},
 		{"malformed ID, empty native part", declareLiteralP(malformedIDs[0]), notRecognizedP},
 		{"malformed ID, no instance", declareLiteralP(malformedIDs[1]), notRecognizedP},
@@ -326,11 +389,60 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		{"another strong secret", func(t *testing.T, s testkit.TestSecret) core.CallerDeclaration {
 			return core.DeclareCaller(testkit.NewWrongSecret(t, s).Reveal())
 		}},
-		{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID)},
+		{"unknown poster ID", declareLiteralP(testkit.CallerUnknownPosterID)},
 		{"literal admin", declareLiteralP("admin")},
 		{"malformed ID", declareLiteralP(malformedIDs[0])},
 	} {
 		rows = append(rows, rowP{"open/" + decl.name, stOpenP, present, config.AdminSecretAbsent, decl.declare, proceedsP})
+	}
+
+	// SR-11.2: every resolution sub-cause, over the JSONL fixture's
+	// posters (whose flags the premise below pins from the fixture's
+	// constants), with admin enabled. Grants never accept; disabled
+	// instances still count as configured.
+	flags := map[string]testkit.JSONLPosterExpectation{}
+	for _, p := range testkit.JSONLExpectedPosters {
+		flags[p.ID] = p
+	}
+	for _, c := range []struct {
+		native      string
+		isBot, gone *bool
+	}{
+		{testkit.JSONLBotOne, testkit.JSONLBool(true), nil},
+		{testkit.JSONLBotTwo, testkit.JSONLBool(true), nil},
+		{testkit.JSONLGoneBot, testkit.JSONLBool(true), testkit.JSONLBool(true)},
+		{testkit.JSONLUnknownFlagPoster, nil, nil},
+		{testkit.JSONLHuman, testkit.JSONLBool(false), nil},
+	} {
+		p, ok := flags[c.native]
+		if !ok || !reflect.DeepEqual(p.IsBot, c.isBot) || !reflect.DeepEqual(p.Gone, c.gone) {
+			t.Fatalf("premise: fixture poster %s has flags {bot %v, gone %v}, want {%v, %v}", c.native, p.IsBot, p.Gone, c.isBot, c.gone)
+		}
+	}
+	if _, ok := flags[testkit.CallerUnknownPosterNative]; ok {
+		t.Fatal("premise: the unknown poster is a fixture poster")
+	}
+	poster := func(native string) declareP { return declareLiteralP(testkit.JSONLPosterID(native)) }
+	for _, r := range []struct {
+		name    string
+		state   string
+		declare declareP
+		want    gateOutcomeP
+	}{
+		{"well-formed ID of an unconfigured instance, poster known", stUnconfiguredP, poster(testkit.JSONLBotOne), notRecognizedP},
+		{"well-formed ID of an unconfigured instance, poster unknown", stConnectorP, declareLiteralP(testkit.CallerUnconfiguredInstancePosterID), notRecognizedP},
+		{"poster of a configured but disabled instance", stInstanceDisabledP, poster(testkit.JSONLBotOne), acceptedP},
+		{"unknown poster", stConnectorP, declareLiteralP(testkit.CallerUnknownPosterID), notRecognizedP},
+		{"gone true", stConnectorP, poster(testkit.JSONLGoneBot), notRecognizedP},
+		{"gone unknown", stConnectorP, poster(testkit.JSONLBotOne), acceptedP},
+		{"bot true", stConnectorP, poster(testkit.JSONLBotTwo), acceptedP},
+		{"bot unknown", stConnectorP, poster(testkit.JSONLUnknownFlagPoster), notRecognizedP},
+		{"bot false, in human_callers", stHumanGrantsP, poster(testkit.JSONLHuman), acceptedP},
+		{"bot false, not in human_callers", stConnectorP, poster(testkit.JSONLHuman), notRecognizedP},
+		{"granted but unknown", stHumanGrantsP, declareLiteralP(testkit.CallerUnknownPosterID), notRecognizedP},
+		{"granted but gone", stHumanGrantsP, poster(testkit.JSONLGoneBot), notRecognizedP},
+	} {
+		rows = append(rows, rowP{"resolution/" + r.name, r.state, present, config.AdminSecretPresent, r.declare, r.want})
 	}
 
 	for _, row := range rows {
@@ -346,13 +458,18 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 				t.Fatalf("premise: admin secret state %q, want %q", got, row.admin)
 			}
 
-			err := d.CheckMessageAccess(row.declare(t, w.AdminSecret))
+			vis, err := d.CallerVisibilityStateDir(ctx, st.dir, row.declare(t, w.AdminSecret))
 
 			var want *core.AccessRefusalError
 			switch row.want {
 			case proceedsP:
-				if err != nil {
-					t.Fatalf("CheckMessageAccess = %v, want the call to proceed", err)
+				if err != nil || !vis.IsOpen() {
+					t.Fatalf("CallerVisibilityStateDir = (open %v, %v), want the call to proceed under the open decision", vis.IsOpen(), err)
+				}
+				return
+			case acceptedP:
+				if err != nil || !vis.IsRestricted() {
+					t.Fatalf("CallerVisibilityStateDir = (restricted %v, %v), want an accepted caller's restricted decision", vis.IsRestricted(), err)
 				}
 				return
 			case configErrorP:
@@ -454,5 +571,144 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 				assertAccessRefusalA(t, err, dep.wrongText, dep.wrongKind, nil)
 			})
 		}
+	}
+}
+
+// TestCallerGate_NotRecognizedBeforeAvailability: the caller gate,
+// resolution included, decides before the availability gates (SR-11.3).
+// With the embedder down (the query availability gate refusing) and the
+// ingest gate closed, a declaration resolution does not accept still gets
+// exactly "caller not recognized" from every entry point, through the
+// gated decision every surface passes, and the availability gate is
+// never consulted; nothing is delivered or written. An accepted bot,
+// the control, passes the gate and gets the availability refusal, so the
+// gates are really down.
+func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
+	ctx := context.Background()
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+	testkit.ConnectorsSingle(h.JSONL.Path).Write(t, h.StateDir)
+	testkit.VisibilityEmpty().Write(t, h.StateDir)
+	d := resolveCLID(t, h.StateDir)
+	if d.Kind != core.DeploymentConnector || d.VisibilityConfigMissing || d.EnforcementDisabled() {
+		t.Fatalf("premise: resolved to %q (missing %v, disabled %v), want an enforced connector deployment",
+			d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled())
+	}
+	d.Clock = h.JSONL.Clock
+	vis := core.GatedVisibility(d)
+
+	items, err := h.Store.ListItems(ctx, store.ListFilter{})
+	if err != nil || len(items) == 0 {
+		t.Fatalf("premise: ListItems = %d item(s), %v; want the fixture's items", len(items), err)
+	}
+	target := items[0]
+
+	// run calls one entry point with both gates down and reports whether
+	// anything was delivered and how often the query availability gate
+	// was consulted.
+	type entryNA struct {
+		name     string
+		annotate bool
+		run      func(caller core.CallerDeclaration, tag string) (delivered bool, availCalls int, err error)
+	}
+	down := func() *stubAvailability {
+		return &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
+	}
+	closed := func() core.AnnotateOption {
+		g := &testkit.FakeIngestGate{}
+		g.Close()
+		return core.WithIngestAvailability(g)
+	}
+	page := func(caller core.CallerDeclaration) core.PageRequest {
+		req := browseCaptureRequest(t, accessRefusalKA, 100)
+		req.Text, req.Mode, req.Caller = testkit.JSONLTokenChannelOne, coretype.RetrievalModeSemantic, caller
+		return req
+	}
+	annotate := func(caller core.CallerDeclaration, tag string) core.AnnotateRequest {
+		return core.AnnotateRequest{Ref: core.ItemRefByID(target.ID), Tags: []string{tag}, Caller: caller}
+	}
+	entries := []entryNA{
+		{name: "Query", run: func(caller core.CallerDeclaration, _ string) (bool, int, error) {
+			a := down()
+			envs, err := core.Query(ctx, h.Store, core.QueryRequest{K: accessRefusalKA, Text: testkit.JSONLTokenChannelOne, Mode: coretype.RetrievalModeSemantic, Caller: caller},
+				vis, core.WithEmbedder(h.Embedder), core.WithAvailability(a))
+			return envs != nil, a.calls, err
+		}},
+		{name: "QueryPage", run: func(caller core.CallerDeclaration, _ string) (bool, int, error) {
+			a := down()
+			p, err := core.QueryPage(ctx, h.Store, page(caller), vis, core.WithEmbedder(h.Embedder), core.WithAvailability(a))
+			return p != nil, a.calls, err
+		}},
+		{name: "QueryPageStateDir", run: func(caller core.CallerDeclaration, _ string) (bool, int, error) {
+			a := down()
+			p, err := core.QueryPageStateDir(ctx, h.StateDir, page(caller), vis, core.WithEmbedder(h.Embedder), core.WithAvailability(a))
+			return p != nil, a.calls, err
+		}},
+		{name: "Annotate", annotate: true, run: func(caller core.CallerDeclaration, tag string) (bool, int, error) {
+			res, err := core.Annotate(ctx, h.Store, annotate(caller, tag), vis, closed())
+			return !reflect.DeepEqual(res, core.AnnotateResult{}), 0, err
+		}},
+		{name: "AnnotateStateDir", annotate: true, run: func(caller core.CallerDeclaration, tag string) (bool, int, error) {
+			res, err := core.AnnotateStateDir(ctx, h.StateDir, annotate(caller, tag), vis, closed())
+			return !reflect.DeepEqual(res, core.AnnotateResult{}), 0, err
+		}},
+	}
+
+	poster := testkit.JSONLPosterID
+	notRecognized := []struct{ name, declared string }{
+		{"unknown poster", testkit.CallerUnknownPosterID},
+		{"gone bot", poster(testkit.JSONLGoneBot)},
+		{"bot flag unknown", poster(testkit.JSONLUnknownFlagPoster)},
+		{"human not in human_callers", poster(testkit.JSONLHuman)},
+		{"malformed poster ID", testkit.CallerMalformedPosterID},
+	}
+	for _, e := range entries {
+		for _, c := range notRecognized {
+			t.Run(e.name+"/"+c.name, func(t *testing.T) {
+				logsBefore, annBefore := len(readQueryLog(t, h.Store)), countAnnotations2b(t, h.Store.DB())
+				delivered, availCalls, err := e.run(core.DeclareCaller(c.declared), "caller-gate-down-"+strings.ToLower(e.name)+"-"+strings.ReplaceAll(c.name, " ", "-"))
+				assertAccessRefusalA(t, err, core.RefusalCallerNotRecognized, core.AccessRefusalCaller, []string{c.declared})
+				if delivered {
+					t.Error("a refused call delivered a page or an annotate result")
+				}
+				if availCalls != 0 {
+					t.Errorf("the query availability gate was consulted %d time(s) before the caller refusal", availCalls)
+				}
+				if n := countAnnotations2b(t, h.Store.DB()); n != annBefore {
+					t.Errorf("a refused call wrote annotations: %d -> %d", annBefore, n)
+				}
+				// A refused fresh page query logs its one refused row
+				// (logging is on); Query and annotate log nothing.
+				wantLogs := logsBefore
+				if strings.HasPrefix(e.name, "QueryPage") {
+					wantLogs++
+				}
+				if n := len(readQueryLog(t, h.Store)); n != wantLogs {
+					t.Errorf("query_log went from %d to %d row(s), want %d", logsBefore, n, wantLogs)
+				}
+			})
+		}
+		t.Run(e.name+"/control: accepted bot gets the availability refusal", func(t *testing.T) {
+			annBefore := countAnnotations2b(t, h.Store.DB())
+			delivered, availCalls, err := e.run(core.DeclareCaller(poster(testkit.JSONLBotOne)), "caller-gate-down-"+strings.ToLower(e.name)+"-control")
+			if delivered {
+				t.Error("a refused call delivered a page or an annotate result")
+			}
+			if e.annotate {
+				var refusal *core.IngestRefusalError
+				if !errors.As(err, &refusal) || refusal.Reason != testkit.FakeIngestGateReason {
+					t.Fatalf("err = %v, want the ingest refusal %q", err, testkit.FakeIngestGateReason)
+				}
+			} else {
+				if refusal := asRefusal(t, err); refusal.Reason != availability.ReasonEmbedderDown {
+					t.Fatalf("refusal reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
+				}
+				if availCalls == 0 {
+					t.Error("the query availability gate was never consulted")
+				}
+			}
+			if n := countAnnotations2b(t, h.Store.DB()); n != annBefore {
+				t.Errorf("a refused call wrote annotations: %d -> %d", annBefore, n)
+			}
+		})
 	}
 }

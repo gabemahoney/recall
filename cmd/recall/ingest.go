@@ -103,7 +103,11 @@ func newIngestSlackForgetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.
 				return err
 			}
 			// SR-12.4 item 12: the forget enumeration takes an explicit
-			// visibility decision; the operator command passes open.
+			// visibility decision; the operator command passes open. It
+			// stays open on purpose: forget is an operator command over
+			// legacy Slack items only, which no connector caller owns, and
+			// it takes no caller declaration (making it admin-only is
+			// later work, Epic 14).
 			count, err := serve.ForgetSlackChannel(cmd.Context(), stateDir, channelID, core.OpenVisibility(), stderr)
 			if err != nil {
 				if errors.Is(err, serve.ErrForgetNoItems) {

@@ -149,12 +149,29 @@ func (s *Store) ApplyPosterObservations(ctx context.Context, obs []PosterObserva
 // GetPoster reads one poster with its names ordered by first-seen
 // sequence. ErrNotFound when no such poster exists.
 func (s *Store) GetPoster(ctx context.Context, posterID string) (Poster, error) {
+	p, err := getPoster(ctx, s.db, posterID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Poster{}, fmt.Errorf("store.GetPoster: %w", err)
+	}
+	return p, err
+}
+
+// rowQueryer is the read surface *sql.DB and *sql.Tx share that
+// getPoster needs.
+type rowQueryer interface {
+	queryer
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// getPoster is GetPoster over q. It returns ErrNotFound itself, unwrapped,
+// and any other failure unprefixed for the caller to wrap.
+func getPoster(ctx context.Context, q rowQueryer, posterID string) (Poster, error) {
 	var (
 		p           Poster
 		isBot, gone sql.NullInt64
 		current     sql.NullString
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT id, instance, native_id, is_bot, gone, current_name
 		FROM posters WHERE id = ?`, posterID,
 	).Scan(&p.ID, &p.Instance, &p.NativeID, &isBot, &gone, &current)
@@ -162,18 +179,18 @@ func (s *Store) GetPoster(ctx context.Context, posterID string) (Poster, error) 
 		return Poster{}, ErrNotFound
 	}
 	if err != nil {
-		return Poster{}, fmt.Errorf("store.GetPoster: %w", err)
+		return Poster{}, err
 	}
 	p.IsBot = nullBool(isBot)
 	p.Gone = nullBool(gone)
 	p.CurrentName = current.String
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT name, lookup_form, first_seen, last_seen, first_seen_seq, last_seen_seq
 		FROM poster_names WHERE poster_id = ?
 		ORDER BY first_seen_seq ASC`, posterID)
 	if err != nil {
-		return Poster{}, fmt.Errorf("store.GetPoster: names: %w", err)
+		return Poster{}, fmt.Errorf("names: %w", err)
 	}
 	defer rows.Close()
 	p.Names = make([]PosterName, 0)
@@ -183,14 +200,14 @@ func (s *Store) GetPoster(ctx context.Context, posterID string) (Poster, error) 
 			firstSeen, lastSeen int64
 		)
 		if err := rows.Scan(&n.Name, &n.LookupForm, &firstSeen, &lastSeen, &n.FirstSeenSeq, &n.LastSeenSeq); err != nil {
-			return Poster{}, fmt.Errorf("store.GetPoster: scan name: %w", err)
+			return Poster{}, fmt.Errorf("scan name: %w", err)
 		}
 		n.FirstSeen = time.Unix(firstSeen, 0).UTC()
 		n.LastSeen = time.Unix(lastSeen, 0).UTC()
 		p.Names = append(p.Names, n)
 	}
 	if err := rows.Err(); err != nil {
-		return Poster{}, fmt.Errorf("store.GetPoster: names rows: %w", err)
+		return Poster{}, fmt.Errorf("names rows: %w", err)
 	}
 	return p, nil
 }

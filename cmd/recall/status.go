@@ -120,10 +120,11 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, stderr io.
 	}
 	defer func() { _ = av.Close() }()
 
-	// SR-12.1 visibility decision: the CLI status's one seam for it.
-	// Until callers are resolved (Epics 12-13 substitute the caller's
-	// decision here) it is the explicit open decision, under which
-	// status is unchanged.
+	// SR-12.1 visibility decision: the CLI status's one seam for it. It
+	// stays the explicit open decision, under which status is unchanged:
+	// status takes no caller declaration, and caller-scoped status is
+	// later work (Epic 14). Message reads and annotate pass the gate's
+	// outcome instead (GatedVisibility).
 	vis := core.OpenVisibility()
 	return core.Status(ctx, av.Provider, vis, core.WithStatusDeployment(deployment)), nil
 }

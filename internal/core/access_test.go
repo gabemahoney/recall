@@ -33,10 +33,10 @@ package core_test
 //     existing database.
 //   - The gate runs before request validation, cursor decode,
 //     item-reference resolution and opening the store.
-//   - Hand-built deployment values fail closed, and an unknown kind
-//     never grants admin; the missing condition refuses all but admin,
-//     and only a connector deployment with a present enforce: false
-//     file is disabled.
+//   - Hand-built deployment values fail closed, and the zero and an
+//     unknown kind never grant admin; the missing condition refuses all
+//     but admin, and only a connector deployment with a present
+//     enforce: false file is disabled.
 //   - Every invalid connectors.yaml, visibility.yaml and pair refuses
 //     with its own config-error text.
 //
@@ -609,17 +609,19 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 	}
 }
 
-// TestCheckMessageAccess_HandBuiltDeployments: the gate is a pure
-// function of the deployment value and the declaration. A value that is
-// not open fails closed even when built by hand, and every kind carries
-// an enabled admin secret here: only a connector deployment lets the
-// matching declaration through, so a config error without its problem
-// and an unknown kind never grant admin. The missing condition refuses
-// everyone but admin at step 3, and a present enforce: false file
+// TestCallerGate_HandBuiltDeployments: the gate is a pure
+// function of the deployment value and the declaration (no row reaches
+// step 5, so the empty state dir is never opened). A value that is
+// not open fails closed even when built by hand, the zero (unresolved)
+// kind included, and every kind carries an enabled admin secret here:
+// only a connector deployment lets the matching declaration through, so
+// the zero kind, a config error without its problem and an unknown kind
+// never grant admin. The missing condition refuses everyone but admin at
+// step 3, and a present enforce: false file
 // disables only a connector deployment: on a config error or an
 // unknown kind it changes nothing, and an absent file saying the same
 // is never disabled.
-func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
+func TestCallerGate_HandBuiltDeployments(t *testing.T) {
 	t.Parallel()
 	admin := testkit.NewAdminSecret(t)
 	enabled := config.ClassifyAdminSecret(admin.Reveal())
@@ -644,7 +646,9 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 		undeclared outcome
 		asAdmin    outcome
 	}{
-		{"zero value is open", "", config.VisibilityConfig{}, false, proceed, proceed},
+		{"zero value fails closed", "", config.VisibilityConfig{}, false,
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller},
+			outcome{core.RefusalCallerNotRecognized, core.AccessRefusalCaller}},
 		{"open", core.DeploymentOpen, config.VisibilityConfig{}, false, proceed, proceed},
 		{"open with enforce: false", core.DeploymentOpen, disabledVis, false, proceed, proceed},
 		{"connector", core.DeploymentConnector, config.VisibilityConfig{}, false,
@@ -680,10 +684,10 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 			{"admin declared", core.DeclareCaller(admin.Reveal()), tc.asAdmin},
 		} {
 			t.Run(tc.name+"/"+decl.name, func(t *testing.T) {
-				err := d.CheckMessageAccess(decl.caller)
+				_, err := d.CallerVisibilityStateDir(context.Background(), t.TempDir(), decl.caller)
 				if decl.want.text == "" {
 					if err != nil {
-						t.Fatalf("CheckMessageAccess = %v, want nil", err)
+						t.Fatalf("CallerVisibilityStateDir = %v, want nil", err)
 					}
 					return
 				}
@@ -693,12 +697,12 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 	}
 }
 
-// TestCheckMessageAccess_EveryConfigProblem: each invalid
+// TestCallerGate_EveryConfigProblem: each invalid
 // connectors.yaml variant, each invalid visibility.yaml variant (beside
 // a connectors.yaml declaring an instance, and in open mode) and each
 // invalid pair refuses with its own config-error text, naming the file
 // or files and echoing no value from them.
-func TestCheckMessageAccess_EveryConfigProblem(t *testing.T) {
+func TestCallerGate_EveryConfigProblem(t *testing.T) {
 	t.Parallel()
 	type stateE struct {
 		name    string
@@ -728,6 +732,7 @@ func TestCheckMessageAccess_EveryConfigProblem(t *testing.T) {
 		if d.Kind != core.DeploymentConfigError {
 			t.Fatalf("%s: resolved to %q, want %q", st.name, d.Kind, core.DeploymentConfigError)
 		}
-		assertAccessRefusalA(t, d.CheckMessageAccess(core.CallerDeclaration{}), configErrorTextA(t, dir), core.AccessRefusalConfig, st.planted)
+		_, err := d.CallerVisibilityStateDir(context.Background(), dir, core.CallerDeclaration{})
+		assertAccessRefusalA(t, err, configErrorTextA(t, dir), core.AccessRefusalConfig, st.planted)
 	}
 }

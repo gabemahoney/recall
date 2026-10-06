@@ -619,6 +619,105 @@ func (s *Store) ListConversationMemberships(ctx context.Context, ref string) ([]
 		FROM memberships WHERE conversation_ref = ? ORDER BY poster_id ASC`, ref)
 }
 
+// MemberConversation names one conversation by its instance and native
+// conversation ID: the (source, scope) pair the conversation's connector
+// items carry.
+type MemberConversation struct {
+	Instance string
+	NativeID string
+}
+
+// FreshCurrentMemberships returns the conversations posterID is a fresh
+// current member of (SR-12.2, SR-12.3), ordered by conversation
+// reference ascending (bytewise). A conversation counts when both hold:
+//
+//   - the poster's membership row is current (is_current = 1). Every
+//     applied report, complete or incomplete, clears is_current on the
+//     rows it does not list (applyMembership, the 008 header), so a
+//     current row means "listed by the last applied report". A complete
+//     snapshot listing the poster and an incomplete one listing it both
+//     qualify; an incomplete one that does not list it, and a former
+//     member (a leaver), never do;
+//   - the conversation's last successful snapshot exists and is no older
+//     than maxAge at now: now - last_successful_at <= maxAge. An age
+//     exactly equal to maxAge is fresh. Snapshot times are stored to the
+//     second, so the cutoff is now - maxAge rounded up to the second.
+//
+// A failed attempt (RecordMembershipFailure) never refreshes freshness:
+// it keeps last_successful_at. A conversation with no successful
+// snapshot (never attempted, or only failed attempts) is never returned,
+// whatever its rows say.
+//
+// One nuance follows from Epic 9's partial reports
+// (ApplyPartialMembershipReport): the rows reflect the partial report
+// while freshness follows the older last success. A poster the partial
+// report lists is therefore current, and counts while that older success
+// is still fresh; a poster it omits is no longer current.
+//
+// The read is one bounded query (the poster's membership rows, through
+// the memberships_by_poster index, each joined to its snapshot and its
+// conversation by primary key) in a read-only transaction. Nothing is
+// cached: every call reads the database as it is, so an applied join or
+// leave shows in the next call. maxAge must be positive.
+func (s *Store) FreshCurrentMemberships(ctx context.Context, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("store.FreshCurrentMemberships: begin read tx: %w", err)
+	}
+	// Read-only: rollback is the terminator whatever the outcome.
+	defer func() { _ = tx.Rollback() }()
+	out, err := freshCurrentMemberships(ctx, tx, posterID, now, maxAge)
+	if err != nil {
+		return nil, fmt.Errorf("store.FreshCurrentMemberships: %w", err)
+	}
+	return out, nil
+}
+
+// freshCurrentMemberships is FreshCurrentMemberships over q.
+func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
+	if maxAge <= 0 {
+		return nil, errors.New("maximum age must be positive")
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.instance, c.native_id
+		FROM memberships m
+		JOIN membership_snapshots ms ON ms.conversation_ref = m.conversation_ref
+		JOIN conversations c ON c.ref = m.conversation_ref
+		WHERE m.poster_id = ?
+		  AND m.is_current = 1
+		  AND ms.last_successful_at IS NOT NULL
+		  AND ms.last_successful_at >= ?
+		ORDER BY m.conversation_ref ASC`, posterID, freshnessCutoff(now, maxAge))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MemberConversation, 0)
+	for rows.Next() {
+		var c MemberConversation
+		if err := rows.Scan(&c.Instance, &c.NativeID); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows: %w", err)
+	}
+	return out, nil
+}
+
+// freshnessCutoff is the earliest stored snapshot time (unix seconds)
+// that is fresh at now under maxAge: the smallest whole second t with
+// now - t <= maxAge, which is now - maxAge rounded up to the second.
+func freshnessCutoff(now time.Time, maxAge time.Duration) int64 {
+	cutoff := now.Add(-maxAge)
+	sec := cutoff.Unix()
+	if cutoff.Nanosecond() != 0 {
+		sec++
+	}
+	return sec
+}
+
 func (s *Store) listMemberships(ctx context.Context, op, q string, arg string) ([]Membership, error) {
 	rows, err := s.db.QueryContext(ctx, q, arg)
 	if err != nil {

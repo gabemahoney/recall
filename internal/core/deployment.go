@@ -154,6 +154,20 @@ type Deployment struct {
 	// (config.Secret), and core's caller gate is the one reader of the
 	// value.
 	AdminSecret config.AdminSecret
+
+	// Clock is the clock the caller gate measures membership freshness
+	// on (membership_max_age, SR-12.3) when it builds an accepted
+	// caller's visible set. Nil is WallClock; the resolvers never set
+	// it, and tests inject one.
+	Clock Clock
+}
+
+// now is the gate's current time on d's clock.
+func (d Deployment) now() time.Time {
+	if d.Clock != nil {
+		return d.Clock.Now()
+	}
+	return WallClock{}.Now()
 }
 
 // IsConnectorDeployment reports whether d is a connector deployment,
