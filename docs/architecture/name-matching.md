@@ -31,6 +31,11 @@ doc gives the rules those values sit in, not the values themselves.
   call it; none of them copies it. It is in
   `audit.DefaultBindingForbidden`, so the CLI and MCP bindings reach it
   only through core.
+- The store reads that feed lookup run detached from the request's
+  cancellation, because the SQLite driver's per-row interrupt handling
+  under a cancellable context would dominate the read. Instead they
+  check the caller's context before the read and periodically during
+  the scan, and return the context's error when it is cancelled.
 
 ## 2. Normalization
 
@@ -106,9 +111,22 @@ kinds, best first:
 ### Per-call computation
 
 Phonetic codes and trigrams are computed per call: once for the query,
-and for each name only when its score reaches that kind. Nothing is
+and once for each distinct lookup form only when its score reaches that
+kind. Nothing is
 stored, so no migration carries them, and a table or algorithm change
 takes effect on the next call.
+
+- A name's score depends only on its stored lookup form and the query,
+  so each call scores every **distinct lookup form once** and applies
+  that score to every name holding it. Accrued names share forms
+  heavily (shared and repeated names, renames back).
+- The distinct forms may be scored on several goroutines. Each score
+  lands in its form's own slot, and the posters are merged in input
+  order on the calling goroutine, so the result never depends on
+  scheduling. A panic while scoring is handed back to the calling
+  goroutine, so it fails only that call, not the process.
+- **Nothing is kept between calls.** Every result reflects the names
+  as they are read for that call, and there is no cache to invalidate.
 
 ## 4. Multi-token queries
 

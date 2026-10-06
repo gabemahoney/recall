@@ -14,6 +14,17 @@ package store_test
 // and neither commits anything. Row order is unspecified, so every
 // comparison sorts first.
 //
+// Cancellation: a read under an already-cancelled or expired context
+// returns that context's error and no rows; a read whose context is
+// cancelled while it scans stops at the next point it consults the
+// context and returns the context's error and no rows; and the next
+// read after a cancelled one succeeds with every row (a cancelled read
+// leaves no transaction or lock behind). Mid-scan cancellation is made
+// deterministic by a context that cancels itself the n-th time the read
+// consults it, swept over every point a full read consults it, on a
+// seeded store (testkit.GeneratePosterPerfDataset) many times larger
+// than the name-lookup sets.
+//
 // Seeded through the store's own poster API (ApplyPosterObservations)
 // on testkit.OpenEmptyStore, replaying the testkit name-lookup sets
 // one observation per transaction, so each observation takes the next
@@ -29,11 +40,13 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -406,5 +419,157 @@ func TestLookupNames_CommitNothing(t *testing.T) {
 	must(t, h.Store.ApplyPosterReport(ctx, testkit.NameLookupDemoID, "", nil, nil, testkit.ContractEpoch), "ApplyPosterReport")
 	if after := dataVersion(); after == before {
 		t.Fatalf("data_version did not move after a write; the no-commit check is blind")
+	}
+}
+
+// lnCancelAt is a context the read under test cancels by consulting it:
+// the at-th call of Err cancels it (at 0 never does), so a cancellation
+// lands at a chosen point of the read. The cancellation is real: Done
+// closes and Err reports context.Canceled from then on. checks counts
+// every Err call.
+type lnCancelAt struct {
+	context.Context
+	cancel context.CancelFunc
+	at     int64
+	checks atomic.Int64
+}
+
+func newLnCancelAt(t *testing.T, at int64) *lnCancelAt {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &lnCancelAt{Context: ctx, cancel: cancel, at: at}
+}
+
+func (c *lnCancelAt) Err() error {
+	if c.checks.Add(1) == c.at {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestLookupNames_AlreadyCancelledContextGivesItsError(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), testkit.ContractEpoch)
+	defer cancelExpired()
+	ctxs := []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"cancelled", cancelled, context.Canceled},
+		{"deadline exceeded", expired, context.DeadlineExceeded},
+	}
+	form := lnForm(testkit.NameLookupRenamedPastName)
+
+	// An empty store too: a read with no row to scan still reports the
+	// context's error rather than an empty result.
+	for _, seeded := range []bool{false, true} {
+		h := testkit.OpenEmptyStore(t)
+		want := []store.LookupName{}
+		if seeded {
+			lnSeed(t, h.Store, testkit.NameLookupMainSet)
+			want = lnWant(testkit.NameLookupMainSet)
+		}
+		reads := []struct {
+			name string
+			read func(context.Context) ([]store.LookupName, error)
+		}{
+			{"LookupNames", h.Store.LookupNames},
+			{"LookupNamesExact", func(ctx context.Context) ([]store.LookupName, error) { return h.Store.LookupNamesExact(ctx, form) }},
+		}
+		for _, r := range reads {
+			for _, c := range ctxs {
+				t.Run(fmt.Sprintf("seeded=%v/%s/%s", seeded, r.name, c.name), func(t *testing.T) {
+					got, err := r.read(c.ctx)
+					if !errors.Is(err, c.want) {
+						t.Fatalf("err = %v, want %v", err, c.want)
+					}
+					if got != nil {
+						t.Fatalf("rows %+v alongside the error, want none", got)
+					}
+					after, err := h.Store.LookupNames(context.Background())
+					must(t, err, "LookupNames after the cancelled read")
+					if got := lnSorted(after); !reflect.DeepEqual(got, want) {
+						t.Fatalf("LookupNames after the cancelled read (sorted) =\n%+v\nwant\n%+v", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestLookupNames_CancelledMidScanStopsWithTheContextError(t *testing.T) {
+	d := testkit.GeneratePosterPerfDataset(t, testkit.PosterPerfSeed, testkit.PosterPerfSizes{Posters: 5_000, Names: 15_000})
+	s := d.OpenStore(t)
+	full, err := s.LookupNames(context.Background())
+	must(t, err, "LookupNames")
+	if len(full) != d.NameCount() {
+		t.Fatalf("fixture: LookupNames gave %d rows, want the dataset's %d names", len(full), d.NameCount())
+	}
+	want := lnSorted(full)
+
+	// The exact read of the form held by the posters with the most rows,
+	// so it too scans many rows.
+	forms := map[string]bool{}
+	for _, r := range full {
+		forms[r.LookupForm] = true
+	}
+	form, most := "", 0
+	for _, f := range slices.Sorted(maps.Keys(forms)) {
+		if n := len(lnFilterByForm(full, f)); n > most {
+			form, most = f, n
+		}
+	}
+
+	reads := []struct {
+		name string
+		read func(context.Context) ([]store.LookupName, error)
+		rows int
+	}{
+		{"LookupNames", s.LookupNames, len(full)},
+		{"LookupNamesExact", func(ctx context.Context) ([]store.LookupName, error) { return s.LookupNamesExact(ctx, form) }, most},
+	}
+	for _, r := range reads {
+		t.Run(r.name, func(t *testing.T) {
+			// A full read under a context that is never cancelled
+			// gives every row and counts the points it consults the
+			// context: one before the read, more while it scans.
+			never := newLnCancelAt(t, 0)
+			got, err := r.read(never)
+			must(t, err, "uncancelled read")
+			if len(got) != r.rows {
+				t.Fatalf("uncancelled read gave %d rows, want %d", len(got), r.rows)
+			}
+			points := never.checks.Load()
+			t.Logf("a full read of %d rows consults its context %d times", r.rows, points)
+			if points < 3 {
+				t.Fatalf("the read consulted its context %d times over %d rows; want once before the read and at least twice while it scans", points, r.rows)
+			}
+
+			// Cancelled at each point after the read began: the read
+			// stops right there, with the context's error and no rows,
+			// and the next read is complete.
+			for at := int64(2); at <= points; at++ {
+				ctx := newLnCancelAt(t, at)
+				got, err := r.read(ctx)
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled at point %d of %d: err = %v (%d rows), want context.Canceled", at, points, err, len(got))
+				}
+				if got != nil {
+					t.Fatalf("cancelled at point %d of %d: %d rows alongside the error, want none", at, points, len(got))
+				}
+				if n := ctx.checks.Load(); n != at {
+					t.Fatalf("cancelled at point %d of %d: the read consulted the context %d times; it kept scanning after the cancellation", at, points, n)
+				}
+				after, err := s.LookupNames(context.Background())
+				if err != nil {
+					t.Fatalf("LookupNames right after a read cancelled at point %d: %v", at, err)
+				}
+				if !reflect.DeepEqual(lnSorted(after), want) {
+					t.Fatalf("LookupNames right after a read cancelled at point %d gave %d rows, want the full %d", at, len(after), len(want))
+				}
+			}
+		})
 	}
 }

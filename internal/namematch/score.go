@@ -279,54 +279,79 @@ func newPrepared(form string) *prepared {
 // followed by its tokens when it has more than one ("t or a token of
 // t"). Code-point runes, phonetic codes and trigrams are computed only
 // when a score first needs them, and then shared by every query token.
+// A target is reset for each form a scoring goroutine scores (see
+// scoreForms), so its buffers (and the typo-distance work buffers) are
+// allocated once per goroutine rather than once per name.
 type target struct {
 	form  string
 	n     int
 	parts []string
 	partN []int
 
-	runes [][]rune    // per part; nil until needed
-	codes [][2]string // per part: primary, alternate; nil until needed
-	tri   []trigram   // of form; nil until needed
-	triOK bool
+	runes   [][]rune // per part; valid where runesOK
+	runesOK []bool
+	codes   [][2]string // per part: primary, alternate; valid when codesOK
+	codesOK bool
+	tri     []trigram // of form; valid when triOK
+	triOK   bool
+
+	dl dlScratch
 }
 
 func newTarget(form string) *target {
-	t := &target{form: form, n: codePointLen(form), parts: []string{form}}
-	if toks := tokens(form); len(toks) > 1 {
-		t.parts = append(t.parts, toks...)
-	}
-	t.partN = make([]int, len(t.parts))
-	t.partN[0] = t.n
-	for i := 1; i < len(t.parts); i++ {
-		t.partN[i] = codePointLen(t.parts[i])
-	}
+	t := &target{}
+	t.reset(form)
 	return t
 }
 
-func (t *target) partRunes(i int) []rune {
-	if t.runes == nil {
-		t.runes = make([][]rune, len(t.parts))
+// reset makes t the target for form, keeping its buffers.
+func (t *target) reset(form string) {
+	t.form, t.n = form, codePointLen(form)
+	t.parts = append(t.parts[:0], form)
+	if strings.IndexByte(form, ' ') >= 0 {
+		if t.parts = appendTokens(t.parts, form); len(t.parts) == 2 {
+			t.parts = t.parts[:1] // one token: the form itself
+		}
 	}
-	if t.runes[i] == nil {
-		t.runes[i] = []rune(t.parts[i])
+	t.partN = append(t.partN[:0], t.n)
+	for _, p := range t.parts[1:] {
+		t.partN = append(t.partN, codePointLen(p))
+	}
+	for len(t.runes) < len(t.parts) {
+		t.runes = append(t.runes, nil)
+		t.runesOK = append(t.runesOK, false)
+	}
+	clear(t.runesOK)
+	t.codesOK, t.triOK = false, false
+}
+
+func (t *target) partRunes(i int) []rune {
+	if !t.runesOK[i] {
+		r := t.runes[i][:0]
+		for _, c := range t.parts[i] {
+			r = append(r, c)
+		}
+		t.runes[i], t.runesOK[i] = r, true
 	}
 	return t.runes[i]
 }
 
 func (t *target) partCodes() [][2]string {
-	if t.codes == nil {
-		t.codes = make([][2]string, len(t.parts))
-		for i, p := range t.parts {
-			t.codes[i][0], t.codes[i][1] = DoubleMetaphone(p)
+	if !t.codesOK {
+		t.codes = t.codes[:0]
+		for _, p := range t.parts {
+			var c [2]string
+			c[0], c[1] = DoubleMetaphone(p)
+			t.codes = append(t.codes, c)
 		}
+		t.codesOK = true
 	}
 	return t.codes
 }
 
 func (t *target) trigrams() []trigram {
 	if !t.triOK {
-		t.tri = trigrams(t.form)
+		t.tri = appendTrigrams(t.tri, t.form)
 		t.triOK = true
 	}
 	return t.tri
@@ -368,7 +393,7 @@ func scoreOne(p *probe, t *target) (score, Kind) {
 		if a == 0 || abs(p.n-t.partN[i]) > a {
 			continue
 		}
-		d := damerauLevenshtein(p.runes, t.partRunes(i))
+		d := t.dl.damerauLevenshtein(p.runes, t.partRunes(i))
 		if d >= 1 && d <= a && (bestD == 0 || d < bestD) {
 			bestD = d
 		}

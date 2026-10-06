@@ -30,6 +30,18 @@ package store
 // SQLite driver dominates, which is why the read avoids a join and an
 // ORDER BY: each roughly doubles it.
 //
+// # Cancellation
+//
+// The driver re-arms SQLite's interrupt for a cancellable context on
+// every row it steps, a per-row cost that dominates a read of every
+// name. So the reads run entirely under context.WithoutCancel(ctx) (the
+// transaction too, so database/sql never tears it down from another
+// goroutine), and the caller's context is checked before the read and
+// every lookupCancelCheckRows rows instead: a cancelled read stops at
+// the next check, returns the context's error, and ends its transaction
+// normally. The pool has no
+// connection limit, so no step waits for a connection.
+//
 // # Consistency
 //
 // Both queries run in one read-only transaction, so the read is one
@@ -43,6 +55,10 @@ import (
 	"database/sql"
 	"fmt"
 )
+
+// lookupCancelCheckRows is how many rows a lookup read steps between
+// checks of the caller's context.
+const lookupCancelCheckRows = 1024
 
 // LookupName is one accrued name of a poster, as name lookup reads it.
 type LookupName struct {
@@ -72,19 +88,24 @@ type lookupPoster struct {
 // in unspecified order. It is read-only and issues two queries in one
 // read-only transaction. An empty store gives an empty, non-nil slice.
 func (s *Store) LookupNames(ctx context.Context) ([]LookupName, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	// See Cancellation in the file comment.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("store.LookupNames: begin read tx: %w", err)
+	}
+	qctx := context.WithoutCancel(ctx)
+	tx, err := s.db.BeginTx(qctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("store.LookupNames: begin read tx: %w", err)
 	}
 	// Read-only: rollback is the terminator whatever the outcome.
 	defer func() { _ = tx.Rollback() }()
 
-	posters, err := readLookupPosters(ctx, tx)
+	posters, err := readLookupPosters(ctx, qctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("store.LookupNames: %w", err)
 	}
 
-	rows, err := tx.QueryContext(ctx,
+	rows, err := tx.QueryContext(qctx,
 		`SELECT poster_id, name, lookup_form, last_seen_seq FROM poster_names`)
 	if err != nil {
 		return nil, fmt.Errorf("store.LookupNames: names: %w", err)
@@ -93,6 +114,11 @@ func (s *Store) LookupNames(ctx context.Context) ([]LookupName, error) {
 	out := make([]LookupName, 0, len(posters)*5)
 	var rawID sql.RawBytes
 	for rows.Next() {
+		if len(out)%lookupCancelCheckRows == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("store.LookupNames: names: %w", err)
+			}
+		}
 		var n LookupName
 		if err := rows.Scan(&rawID, &n.Name, &n.LookupForm, &n.LastSeenSeq); err != nil {
 			return nil, fmt.Errorf("store.LookupNames: scan name: %w", err)
@@ -116,19 +142,25 @@ func (s *Store) LookupNames(ctx context.Context) ([]LookupName, error) {
 }
 
 // readLookupPosters reads every poster's ID and current name, keyed by
-// ID.
-func readLookupPosters(ctx context.Context, tx *sql.Tx) (map[string]lookupPoster, error) {
+// ID. The statements run under qctx, the caller's ctx is checked
+// between rows (see Cancellation in the file comment).
+func readLookupPosters(ctx, qctx context.Context, tx *sql.Tx) (map[string]lookupPoster, error) {
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM posters`).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(qctx, `SELECT count(*) FROM posters`).Scan(&n); err != nil {
 		return nil, fmt.Errorf("count posters: %w", err)
 	}
 	out := make(map[string]lookupPoster, n)
-	rows, err := tx.QueryContext(ctx, `SELECT id, current_name FROM posters`)
+	rows, err := tx.QueryContext(qctx, `SELECT id, current_name FROM posters`)
 	if err != nil {
 		return nil, fmt.Errorf("posters: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if len(out)%lookupCancelCheckRows == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("posters: %w", err)
+			}
+		}
 		var (
 			p       lookupPoster
 			current sql.NullString
@@ -153,7 +185,11 @@ func readLookupPosters(ctx context.Context, tx *sql.Tx) (map[string]lookupPoster
 // poster_names_by_lookup_form index. It is read-only and issues one
 // query; an empty lookupForm matches nothing (no stored form is empty).
 func (s *Store) LookupNamesExact(ctx context.Context, lookupForm string) ([]LookupName, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	// See Cancellation in the file comment.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("store.LookupNamesExact: %w", err)
+	}
+	rows, err := s.db.QueryContext(context.WithoutCancel(ctx), `
 		SELECT pn.poster_id, pn.name, pn.lookup_form, pn.last_seen_seq,
 		       p.current_name IS pn.name
 		FROM poster_names pn
@@ -168,6 +204,11 @@ func (s *Store) LookupNamesExact(ctx context.Context, lookupForm string) ([]Look
 	out := make([]LookupName, 0)
 	var current int64
 	for rows.Next() {
+		if len(out)%lookupCancelCheckRows == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("store.LookupNamesExact: %w", err)
+			}
+		}
 		var n LookupName
 		if err := rows.Scan(&n.PosterID, &n.Name, &n.LookupForm, &n.LastSeenSeq, &current); err != nil {
 			return nil, fmt.Errorf("store.LookupNamesExact: scan: %w", err)

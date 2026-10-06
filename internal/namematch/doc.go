@@ -18,10 +18,24 @@
 // # Per-call codes and trigrams
 //
 // Double Metaphone codes and padded character trigrams are computed per
-// call, for the query once and for each name only when its score needs
-// them (a name that matches a higher kind never computes a lower one,
-// which cannot change a result because the bands do not overlap). Nothing
-// is stored; there are no name embeddings and no nickname table.
+// call, for the query once and for each distinct lookup form only when
+// its score needs them (a form that matches a higher kind never computes
+// a lower one, which cannot change a result because the bands do not
+// overlap). Nothing is stored and nothing is kept between calls; there
+// are no name embeddings and no nickname table.
+//
+// A name's score depends only on its stored lookup form and the query,
+// so Rank scores each distinct lookup form once per call and gives that
+// score to every name holding the form (accrued names share forms
+// heavily: shared and repeated names, renames back). The distinct forms
+// are scored on up to GOMAXPROCS goroutines, each reusing one set of
+// work buffers (token, code-point, trigram and distance buffers) across
+// the forms it scores; each score is written to its form's own slot and
+// the posters are then merged in input order on the calling goroutine,
+// so the result never depends on scheduling. A panic on a scoring
+// goroutine is recovered there and raised again on the calling goroutine
+// once every scoring goroutine has finished, so it reaches the caller's
+// recover like any panic in Rank.
 //
 // # Algorithms and dependencies
 //

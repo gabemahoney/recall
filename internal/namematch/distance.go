@@ -5,7 +5,6 @@ package namematch
 // works over code points.
 
 import (
-	"cmp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -29,6 +28,22 @@ func tokens(form string) []string {
 	return out
 }
 
+// appendTokens appends the tokens of form, as tokens returns them, to
+// dst without allocating beyond dst's growth.
+func appendTokens(dst []string, form string) []string {
+	for form != "" {
+		i := strings.IndexByte(form, ' ')
+		if i < 0 {
+			return append(dst, form)
+		}
+		if i > 0 {
+			dst = append(dst, form[:i])
+		}
+		form = form[i+1:]
+	}
+	return dst
+}
+
 // allowance is the largest typo distance allowed when the shorter of the
 // two strings has n code points: 0 below TypoShortLen, 1 up to
 // TypoLongLen-1, 2 from TypoLongLen.
@@ -43,12 +58,20 @@ func allowance(n int) int {
 	}
 }
 
+// dlScratch holds the work buffers of damerauLevenshtein, so a scorer
+// that computes many distances allocates them once.
+type dlScratch struct {
+	d       []int
+	lastRow []runeRow
+}
+
 // damerauLevenshtein is the true (unrestricted) Damerau–Levenshtein
 // distance between a and b over code points: insertions, deletions,
 // substitutions and transpositions of two adjacent characters each cost
 // one, and a transposed pair may be edited further (unlike optimal string
-// alignment). This is the Lowrance–Wagner dynamic program.
-func damerauLevenshtein(a, b []rune) int {
+// alignment). This is the Lowrance–Wagner dynamic program. The buffers
+// come from sc and are overwritten.
+func (sc *dlScratch) damerauLevenshtein(a, b []rune) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
 		return lb
@@ -59,47 +82,56 @@ func damerauLevenshtein(a, b []rune) int {
 	inf := la + lb
 	cols := lb + 2
 	// d is (la+2) x (lb+2), row-major; row/column 0 hold the sentinel and
-	// row/column 1 the empty-prefix distances.
-	d := make([]int, (la+2)*cols)
-	at := func(i, j int) *int { return &d[i*cols+j] }
-	*at(0, 0) = inf
+	// row/column 1 the empty-prefix distances. Every cell read below is
+	// written first (the border here, the interior row by row), so the
+	// reused buffer needs no clearing.
+	size := (la + 2) * cols
+	if cap(sc.d) < size {
+		sc.d = make([]int, size)
+	}
+	d := sc.d[:size]
+	d[0] = inf
 	for i := 0; i <= la; i++ {
-		*at(i+1, 0) = inf
-		*at(i+1, 1) = i
+		d[(i+1)*cols] = inf
+		d[(i+1)*cols+1] = i
 	}
 	for j := 0; j <= lb; j++ {
-		*at(0, j+1) = inf
-		*at(1, j+1) = j
+		d[j+1] = inf
+		d[cols+j+1] = j
 	}
 	// lastRow holds, for each character of a seen so far, the last row
 	// (1-based) of a in which it occurred; an unseen character means 0.
 	// Names are short, so a linear scan beats a map.
-	lastRow := make([]runeRow, 0, la)
+	lastRow := sc.lastRow[:0]
 	for i := 1; i <= la; i++ {
 		lastCol := 0
+		ai := a[i-1]
+		row, next := d[i*cols:], d[(i+1)*cols:]
 		for j := 1; j <= lb; j++ {
-			k := rowOf(lastRow, b[j-1])
+			bj := b[j-1]
+			k := rowOf(lastRow, bj)
 			l := lastCol
 			cost := 1
-			if a[i-1] == b[j-1] {
+			if ai == bj {
 				cost = 0
 				lastCol = j
 			}
-			best := *at(i, j) + cost // substitution or match
-			if v := *at(i+1, j) + 1; v < best {
+			best := row[j] + cost // substitution or match
+			if v := next[j] + 1; v < best {
 				best = v // insertion
 			}
-			if v := *at(i, j+1) + 1; v < best {
+			if v := row[j+1] + 1; v < best {
 				best = v // deletion
 			}
-			if v := *at(k, l) + (i - k - 1) + 1 + (j - l - 1); v < best {
+			if v := d[k*cols+l] + (i - k - 1) + 1 + (j - l - 1); v < best {
 				best = v // transposition
 			}
-			*at(i+1, j+1) = best
+			next[j+1] = best
 		}
-		lastRow = setRow(lastRow, a[i-1], i)
+		lastRow = setRow(lastRow, ai, i)
 	}
-	return *at(la+1, lb+1)
+	sc.lastRow = lastRow
+	return d[(la+1)*cols+lb+1]
 }
 
 // runeRow records the last row in which a character occurred.
@@ -127,39 +159,34 @@ func setRow(rows []runeRow, r rune, row int) []runeRow {
 	return append(rows, runeRow{r, row})
 }
 
-// trigram is one character trigram, by code point.
-type trigram [3]rune
+// trigram is one character trigram, its three code points packed
+// first to last into 21 bits each (every code point, U+FFFD for an
+// invalid byte included, is below 2^21), so trigrams compare as
+// integers in code-point order, first to last.
+type trigram uint64
+
+func packTrigram(a, b, c rune) trigram {
+	return trigram(uint64(a)<<42 | uint64(b)<<21 | uint64(c))
+}
 
 // trigrams returns the sorted, de-duplicated set of character trigrams of
 // s padded with two leading spaces and one trailing space.
 func trigrams(s string) []trigram {
-	out := make([]trigram, 0, len(s)+1)
-	t := trigram{' ', ' ', 0}
-	for _, r := range s {
-		t[2] = r
-		out = append(out, t)
-		t = trigram{t[1], t[2], 0}
-	}
-	t[2] = ' '
-	out = append(out, t)
-	slices.SortFunc(out, compareTrigram)
-	uniq := out[:0]
-	for i, t := range out {
-		if i == 0 || t != out[i-1] {
-			uniq = append(uniq, t)
-		}
-	}
-	return uniq
+	return appendTrigrams(nil, s)
 }
 
-// compareTrigram orders trigrams by code point, first to last.
-func compareTrigram(a, b trigram) int {
-	for i := range a {
-		if a[i] != b[i] {
-			return cmp.Compare(a[i], b[i])
-		}
+// appendTrigrams appends the trigram set of s (as trigrams returns it)
+// to dst[:0]'s backing array and returns it.
+func appendTrigrams(dst []trigram, s string) []trigram {
+	out := dst[:0]
+	a, b := rune(' '), rune(' ')
+	for _, r := range s {
+		out = append(out, packTrigram(a, b, r))
+		a, b = b, r
 	}
-	return 0
+	out = append(out, packTrigram(a, b, ' '))
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // sharedTrigrams counts the trigrams common to two sorted, de-duplicated
@@ -172,7 +199,7 @@ func sharedTrigrams(a, b []trigram) int {
 			n++
 			i++
 			j++
-		case compareTrigram(a[i], b[j]) < 0:
+		case a[i] < b[j]:
 			i++
 		default:
 			j++

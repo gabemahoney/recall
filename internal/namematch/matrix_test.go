@@ -15,14 +15,22 @@ package namematch_test
 // reported score also compares exactly, since its premise is that two
 // different exact scores report one float64.
 //
+// One row leaves the fixture: the determinism check across goroutines
+// needs an input large enough for Rank to score on several, so it ranks
+// the SR-20 query mix (testkit.PosterPerfLookupQueries) over a seeded
+// poster plan (testkit.PlanPosterPerfDataset) and compares the result at
+// GOMAXPROCS 1 with the result on many goroutines, not with literals.
+//
 // Not here: exact mode and the empty-query validation error (the core
 // lookup operation's tests), normalization itself (namenorm's own
-// table), and the Double Metaphone codes (metaphone_test.go).
+// table), the Double Metaphone codes (metaphone_test.go), and a panic
+// on a scoring goroutine (rank_panic_test.go).
 
 import (
 	"math"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -360,6 +368,65 @@ func TestMatrixDeterministic(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestMatrixDeterministicAcrossGoroutines ranks the SR-20 query mix over
+// an input large enough to be scored on several goroutines (the fixture
+// sets are far too small for that) and checks the result is identical
+// whether Rank may use one goroutine or many.
+func TestMatrixDeterministicAcrossGoroutines(t *testing.T) {
+	posters, _ := multiWorkerPosters(t, 4)
+
+	rank := func(procs int, q string) []namematch.Candidate {
+		t.Helper()
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+		got, err := namematch.Rank(q, false, posters)
+		if err != nil {
+			t.Fatalf("Rank(%q) at GOMAXPROCS %d: %v", q, procs, err)
+		}
+		return got
+	}
+	many := max(runtime.GOMAXPROCS(0), 4)
+	for _, q := range testkit.PosterPerfLookupQueries {
+		if q.Exact {
+			continue
+		}
+		want := rank(1, q.Name)
+		if len(want) == 0 {
+			t.Fatalf("Rank(%q): no candidates; the comparison would be empty", q.Name)
+		}
+		if got := rank(many, q.Name); !reflect.DeepEqual(got, want) {
+			t.Errorf("Rank(%q): %d candidates at GOMAXPROCS %d differ from the %d at GOMAXPROCS 1", q.Name, len(got), many, len(want))
+		}
+	}
+}
+
+// multiWorkerPosters returns the posters of a seeded SR-20 poster plan
+// (testkit.PlanPosterPerfDataset), an input large enough for Rank to
+// score on at least workers goroutines, and its distinct non-empty
+// lookup forms in input order. It fails the test if the plan has too
+// few distinct forms for that many goroutines.
+func multiWorkerPosters(t *testing.T, workers int) ([]namematch.Poster, []string) {
+	t.Helper()
+	plan, err := testkit.PlanPosterPerfDataset(testkit.PosterPerfSeed, testkit.PosterPerfSizes{Posters: 2_000, Names: 10_000})
+	if err != nil {
+		t.Fatalf("PlanPosterPerfDataset: %v", err)
+	}
+	posters := plan.MatcherPosters()
+	seen := map[string]bool{}
+	var forms []string
+	for _, p := range posters {
+		for _, n := range p.Names {
+			if n.LookupForm != "" && !seen[n.LookupForm] {
+				seen[n.LookupForm] = true
+				forms = append(forms, n.LookupForm)
+			}
+		}
+	}
+	if len(forms) < workers*namematch.MinFormsPerWorker {
+		t.Fatalf("fixture: %d distinct lookup forms, want at least %d so scoring spreads over %d goroutines", len(forms), workers*namematch.MinFormsPerWorker, workers)
+	}
+	return posters, forms
 }
 
 func checkCandidates(t *testing.T, got, want []namematch.Candidate) {

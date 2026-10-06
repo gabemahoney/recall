@@ -6,7 +6,12 @@ package namematch
 
 import (
 	"errors"
+	"fmt"
+	"runtime"
+	"runtime/debug"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gabemahoney/recall/internal/namenorm"
 )
@@ -83,9 +88,15 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 	if form == "" {
 		return nil, ErrEmptyQuery
 	}
-	var q *prepared
+	// In fuzzy mode every distinct stored lookup form is scored once up
+	// front (scoreForms); formOf maps each name, in input order, to its
+	// form's score, or -1 for an empty form.
+	var (
+		formOf []int32
+		scored []formScore
+	)
 	if !exact {
-		q = newPrepared(form)
+		formOf, scored = scoreForms(newPrepared(form), posters)
 	}
 
 	type best struct {
@@ -95,16 +106,27 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 		current    *Name
 		hasMatched bool
 	}
-	byID := make(map[string]*best, len(posters))
+	slotOf := make(map[string]int32, len(posters))
+	ids := make([]string, 0, len(posters))
+	bests := make([]best, 0, len(posters))
+	k := 0 // index of the next name in input order
 	for pi := range posters {
 		p := &posters[pi]
-		b := byID[p.ID]
-		if b == nil {
-			b = &best{}
-			byID[p.ID] = b
+		slot, ok := slotOf[p.ID]
+		if !ok {
+			slot = int32(len(bests))
+			slotOf[p.ID] = slot
+			ids = append(ids, p.ID)
+			bests = append(bests, best{})
 		}
+		b := &bests[slot]
 		for ni := range p.Names {
 			n := &p.Names[ni]
+			fi := int32(-1)
+			if !exact {
+				fi = formOf[k]
+			}
+			k++
 			if n.IsCurrent && (b.current == nil || moreRecent(n, b.current)) {
 				b.current = n
 			}
@@ -112,25 +134,25 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 				continue
 			}
 			var s score
-			var k Kind
+			var kd Kind
 			switch {
 			case exact:
 				if n.LookupForm != form {
 					continue
 				}
-				s, k = scoreExact, KindExact
+				s, kd = scoreExact, KindExact
 			default:
-				s, k = scoreName(q, newTarget(n.LookupForm))
-				if k == KindNone {
+				s, kd = scored[fi].s, scored[fi].k
+				if kd == KindNone {
 					continue
 				}
 			}
 			if !b.hasMatched {
-				b.matched, b.score, b.kind, b.hasMatched = n, s, k, true
+				b.matched, b.score, b.kind, b.hasMatched = n, s, kd, true
 				continue
 			}
 			if c := s.cmp(b.score); c > 0 || (c == 0 && preferName(n, b.matched)) {
-				b.matched, b.score, b.kind, b.hasMatched = n, s, k, true
+				b.matched, b.score, b.kind, b.hasMatched = n, s, kd, true
 			}
 		}
 	}
@@ -144,10 +166,10 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 		b     *best
 		score float64
 	}
-	kept := make([]ranked, 0, len(byID))
-	for id, b := range byID {
-		if b.hasMatched && b.score.cmp(scoreThreshold) >= 0 {
-			kept = append(kept, ranked{id, b, b.score.float()})
+	var kept []ranked
+	for i := range bests {
+		if b := &bests[i]; b.hasMatched && b.score.cmp(scoreThreshold) >= 0 {
+			kept = append(kept, ranked{ids[i], b, b.score.float()})
 		}
 	}
 	sort.Slice(kept, func(i, j int) bool {
@@ -171,6 +193,130 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 		}
 	}
 	return out, nil
+}
+
+// formScore is one distinct lookup form's score for the call's query.
+type formScore struct {
+	s score
+	k Kind
+}
+
+// formChunk is how many distinct forms a scoring worker claims at a
+// time; minFormsPerWorker is the fewest forms worth a worker of their
+// own.
+const (
+	formChunk         = 256
+	minFormsPerWorker = 1024
+)
+
+// testHookScoreForm, when non-nil, is called with each distinct form
+// just before it is scored, on the goroutine scoring it. It exists only
+// so tests can force a panic inside a scoring goroutine; export_test.go
+// sets it and production code never does.
+var testHookScoreForm func(form string)
+
+// workerPanic carries a panic recovered on a scoring goroutine back to
+// the calling goroutine, which panics again with it. It keeps the
+// original value and the stack of the goroutine that panicked, which the
+// re-panic would otherwise lose; printed (%v), it shows both. When the
+// original value is an error, Unwrap returns it.
+type workerPanic struct {
+	value any
+	stack []byte
+}
+
+func (p *workerPanic) Error() string {
+	return fmt.Sprintf("namematch: panic in scoring goroutine: %v\n%s", p.value, p.stack)
+}
+
+func (p *workerPanic) Unwrap() error {
+	err, _ := p.value.(error)
+	return err
+}
+
+// scoreForms scores each distinct non-empty lookup form among the
+// posters' names once (a form's score depends only on the form and the
+// query) and returns, per name in input order (posters in order, then
+// each poster's names in order), the index of its form's score, or -1
+// for an empty form. Forms are scored on up to GOMAXPROCS goroutines,
+// each with its own target; every score lands in its form's slot, so
+// the result does not depend on scheduling.
+//
+// A panic on a scoring goroutine does not escape it: the goroutine
+// recovers it, the first one recovered is kept, the other goroutines stop
+// at their next chunk, and once all have finished scoreForms panics on
+// the calling goroutine with a *workerPanic holding the value. A caller's
+// recover (the MCP tool handlers') therefore contains it exactly as it
+// would a panic on the calling goroutine itself.
+func scoreForms(q *prepared, posters []Poster) ([]int32, []formScore) {
+	total := 0
+	for i := range posters {
+		total += len(posters[i].Names)
+	}
+	formOf := make([]int32, total)
+	index := make(map[string]int32)
+	var forms []string
+	k := 0
+	for pi := range posters {
+		for ni := range posters[pi].Names {
+			f := posters[pi].Names[ni].LookupForm
+			fi := int32(-1)
+			if f != "" {
+				var ok bool
+				if fi, ok = index[f]; !ok {
+					fi = int32(len(forms))
+					index[f] = fi
+					forms = append(forms, f)
+				}
+			}
+			formOf[k] = fi
+			k++
+		}
+	}
+
+	scored := make([]formScore, len(forms))
+	scoreRange := func(t *target, lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if testHookScoreForm != nil {
+				testHookScoreForm(forms[i])
+			}
+			t.reset(forms[i])
+			s, kd := scoreName(q, t)
+			scored[i] = formScore{s, kd}
+		}
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(forms)/minFormsPerWorker)
+	if workers <= 1 {
+		scoreRange(&target{}, 0, len(forms))
+		return formOf, scored
+	}
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		panicked atomic.Pointer[workerPanic]
+	)
+	for range workers {
+		wg.Go(func() {
+			defer func() {
+				if v := recover(); v != nil {
+					panicked.CompareAndSwap(nil, &workerPanic{value: v, stack: debug.Stack()})
+				}
+			}()
+			var t target
+			for panicked.Load() == nil {
+				lo := int(next.Add(formChunk)) - formChunk
+				if lo >= len(forms) {
+					return
+				}
+				scoreRange(&t, lo, min(lo+formChunk, len(forms)))
+			}
+		})
+	}
+	wg.Wait()
+	if p := panicked.Load(); p != nil {
+		panic(p)
+	}
+	return formOf, scored
 }
 
 // preferName reports whether a wins a score tie against b: the current
