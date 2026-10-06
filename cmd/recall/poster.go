@@ -1,11 +1,13 @@
 package main
 
-// `recall poster list|get` bindings (SR-8.1, SR-8.4, SR-8.5). This file
-// wires the flag surface only: parse, validate through the core's
-// exposed poster validation, hand off to core.PosterListStateDir /
-// core.PosterGetStateDir, delegate to the renderer. No filter logic, no
-// pagination arithmetic and no internal/store import (SR-17: `cmd/`
-// never imports internal/store).
+// `recall poster list|get|lookup` bindings (SR-8.1, SR-8.4, SR-8.5,
+// SR-8.6). This file wires the flag surface only: parse, validate
+// through the core's exposed poster validation, hand off to
+// core.PosterListStateDir / core.PosterGetStateDir /
+// core.PosterLookupStateDir, delegate to the renderer. No filter logic,
+// no name normalization or matching, no pagination arithmetic and no
+// internal/store or internal/namematch import (SR-17: `cmd/` never
+// imports internal/store).
 //
 // # Open records (SR-8.3)
 //
@@ -24,15 +26,16 @@ package main
 // ("--k: must be >= 1 (got 0)"), the query's cursor-exclusivity wording
 // naming each offending flag, and "--cursor: <codec text>" for a cursor
 // the core cannot decode. Pre-core rejections are stamped cli_validation
-// at their raise site; core results (cursor decode, not found) stay
-// unstamped, as the matching query and annotate cases are.
+// at their raise site; core results (cursor decode, not found, lookup's
+// empty-after-normalization name) stay unstamped, as the matching query
+// and annotate cases are.
 //
 // # Future siblings
 //
-// Epics 14 and 16 add `conversations` and `lookup` under the same
-// `poster` parent. Epic 12's global caller-declaration flags are never
-// cursor offenders: the offenders are exactly this command's fresh
-// flags, derived from core.PosterListFreshParams.
+// Epic 14 adds `conversations` under the same `poster` parent. Epic 12's
+// global caller-declaration flags are never cursor offenders: the
+// offenders are exactly each command's fresh flags, derived from
+// core.PosterListFreshParams / core.PosterLookupFreshParams.
 
 import (
 	"context"
@@ -51,6 +54,8 @@ import (
 // poster_id (SR-8.1 naming conventions).
 var posterCLINames = map[core.PosterParam]string{
 	core.PosterParamPosterID:    "<poster-id>",
+	core.PosterParamName:        "<name>",
+	core.PosterParamExact:       "--exact",
 	core.PosterParamBot:         "--bot",
 	core.PosterParamSource:      "--source",
 	core.PosterParamIncludeGone: "--include-gone",
@@ -90,6 +95,24 @@ func posterCLIValidationError(err error) error {
 	return err
 }
 
+// posterCLICoreError restates an error returned FROM a core poster call
+// in CLI spelling, unstamped (SR-2.2 default-deny, as annotate's
+// reshapeAnnotateError): a cursor the core cannot decode becomes
+// "--cursor: <codec text>", and a core validation failure — lookup's
+// empty-after-normalization name — "<param>: <reason>" in CLI spelling.
+// Any other error is returned unchanged.
+func posterCLICoreError(err error) error {
+	var cerr *core.CursorError
+	if errors.As(err, &cerr) {
+		return fmt.Errorf("--cursor: %s", cerr.Error())
+	}
+	var verr *core.PosterValidationError
+	if errors.As(err, &verr) {
+		return fmt.Errorf("%s: %s", posterCLIName(verr.Param), verr.Reason)
+	}
+	return err
+}
+
 // newPosterCmd registers the non-runnable `poster` parent. It defines
 // no hook of its own: only the root has a persistent pre-run hook
 // (SR-17, persistentprerun_guard_test.go).
@@ -106,6 +129,7 @@ func newPosterCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 	}
 	cmd.AddCommand(newPosterListCmd(flags, stdout))
 	cmd.AddCommand(newPosterGetCmd(flags, stdout))
+	cmd.AddCommand(newPosterLookupCmd(flags, stdout))
 	return cmd
 }
 
@@ -200,11 +224,7 @@ func newPosterListCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 				// `recall query`. A cursor the core cannot decode —
 				// another operation's included (SR-8.8) — surfaces the
 				// codec's re-issue guidance under the flag name.
-				var cerr *core.CursorError
-				if errors.As(err, &cerr) {
-					return fmt.Errorf("--cursor: %s", cerr.Error())
-				}
-				return err
+				return posterCLICoreError(err)
 			}
 
 			if asJSON {
@@ -281,5 +301,120 @@ func newPosterGetCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 	cmd.SetContext(context.Background())
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the record as JSON instead of text")
+	return cmd
+}
+
+// newPosterLookupCmd registers `recall poster lookup <name>` (SR-8.6).
+// The positional argument is the CLI form of recall_poster_lookup's
+// name.
+//
+// Flag surface (CLI → MCP recall_poster_lookup):
+//
+//	<name>          name (required without --cursor; passed raw, the
+//	                core normalizes it)
+//	--exact         exact (default false)
+//	--k             k (default core.DefaultK, 1..core.MaxK)
+//	--max-total     max_total (default core.DefaultMaxTotal, >= 1)
+//	--cursor        cursor (exclusive with <name> and every flag above)
+//	--json          CLI rendering only
+//
+// The global --state-dir flag is inherited from the root command.
+func newPosterLookupCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
+	var (
+		exact    bool
+		k        int
+		maxTotal int
+		cursor   string
+		asJSON   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "lookup <name>",
+		Short: "Look up posters by name, ranked by match score",
+		Long: "Look up posters by name. <name> is matched against every name each poster has ever been observed " +
+			"using, after normalization: case, accents, extra whitespace and one leading @ are ignored.\n" +
+			"\n" +
+			"Match kinds, best first: exact (the whole name equals <name>; the only kind that scores 1), prefix, " +
+			"substring, typo (1 or 2 edits, by length), phonetic (sounds alike, by Double Metaphone) and ngram " +
+			"(shared character trigrams). Each poster appears once, under its best-matching name, and every poster " +
+			"scoring at least 0.30 is listed, ranked by score descending, then poster ID ascending. Nothing is " +
+			"picked for you: when several posters match, all of them are listed.\n" +
+			"\n" +
+			"--exact lists only posters with a name equal to <name> after normalization (score 1, kind exact).\n" +
+			"\n" +
+			fmt.Sprintf("Pages follow the shared pagination contract: --k is the page size (default %d, max %d) and ", core.DefaultK, core.MaxK) +
+			fmt.Sprintf("--max-total the delivery budget across the cursor chain (default %d). ", core.DefaultMaxTotal) +
+			"A page with more results prints a resume --cursor. A continuation carries only --cursor: " +
+			"<name>, --exact, --k and --max-total are rejected alongside it, naming the offenders, because the " +
+			"cursor carries the name, the mode, --k and --max-total of the chain (--json and --state-dir stay " +
+			"allowed). A cursor resumes only a poster lookup. Each page re-ranks the current data, so a lookup " +
+			"chain may skip or repeat a poster whose names change while the chain is being paged.\n" +
+			"\n" +
+			"Poster records are not private: visibility protects only message content and conversation membership.",
+		Args:          cobra.MaximumNArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stateDir, err := resolveStateDir(flags)
+			if err != nil {
+				return err
+			}
+
+			// Presence-tracked fresh parameters: a pointer only for an
+			// input the operator gave, so an explicit value (--exact=false,
+			// --k 0, an empty <name>) is distinct from absence. The name
+			// is passed raw: the core normalizes it. Global flags never
+			// enter the request, so they can never be cursor offenders.
+			f := cmd.Flags()
+			req := core.PosterLookupRequest{Cursor: cursor}
+			if len(args) == 1 {
+				name := args[0]
+				req.Name = &name
+			}
+			if f.Changed("exact") {
+				req.Exact = &exact
+			}
+			if f.Changed("k") {
+				req.K = &k
+			}
+			if f.Changed("max-total") {
+				req.MaxTotal = &maxTotal
+			}
+
+			// Pre-core validation through the core's exposed rules
+			// (cursor exclusivity first, then <name> presence, k,
+			// max-total), restated in CLI spelling and stamped
+			// cli_validation.
+			if err := core.ValidatePosterLookupRequest(req); err != nil {
+				return posterCLIValidationError(err)
+			}
+
+			page, err := core.PosterLookupStateDir(cmd.Context(), stateDir, req)
+			if err != nil {
+				// BOUNDARY: everything below arrives FROM the core call
+				// and stays unstamped (SR-2.2 default-deny): the
+				// empty-after-normalization name, and a cursor the core
+				// cannot decode — another operation's included (SR-8.8).
+				return posterCLICoreError(err)
+			}
+
+			if asJSON {
+				return renderPosterJSON(stdout, page)
+			}
+			return renderPosterLookupTable(stdout, page)
+		},
+	}
+
+	cmd.SetContext(context.Background())
+
+	f := cmd.Flags()
+	f.BoolVar(&exact, "exact", false,
+		"list only posters with a name equal to <name> after normalization")
+	f.IntVar(&k, "k", core.DefaultK, fmt.Sprintf("page size (max %d)", core.MaxK))
+	f.IntVar(&maxTotal, "max-total", core.DefaultMaxTotal,
+		"delivery budget across the cursor chain")
+	f.StringVar(&cursor, "cursor", "",
+		"resume token from a prior poster-lookup page (exclusive with <name> and every other flag of this command)")
+	f.BoolVar(&asJSON, "json", false, "emit the page as JSON instead of a table")
 	return cmd
 }

@@ -13,8 +13,8 @@ package main
 //   - NO classification (present==false) for an unstamped run-phase error
 //     (environment resolution failing on a state-dir that is a regular file,
 //     unwrapped per SR-3.3), for the poster core results (an unknown
-//     poster ID, a cursor another operation issued), and for every exit-0
-//     path.
+//     poster ID, a cursor another operation issued, a lookup name empty
+//     after normalization), and for every exit-0 path.
 //
 // Every class assertion compares against internal/core typed constants
 // (core.RejectionCLIParse / core.RejectionCLIValidation), NEVER a string
@@ -192,6 +192,80 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		// --- poster lookup: parse rejections ---
+		{
+			name:        "cli_parse/poster_lookup_two_positionals_maximumnargs",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, testkit.NameLookupQueryDemo},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_lookup_unknown_flag",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--no-such-flag"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_lookup_invalid_bool_value",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--exact=maybe"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_lookup_invalid_k_value",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--k", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_lookup_invalid_max_total_value",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--max-total", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		// --- poster lookup: pre-core validation (posterCLIValidationError) ---
+		{
+			name:        "cli_validation/poster_lookup_missing_name",
+			args:        []string{"poster", "lookup"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_missing_name_with_fresh_flag",
+			args:        []string{"poster", "lookup", "--exact"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_k_zero",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--k", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_k_over_max",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--k", strconv.Itoa(core.MaxK + 1)},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_max_total_zero",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--max-total", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_cursor_with_name",
+			args:        []string{"poster", "lookup", testkit.NameLookupQueryLadder, "--cursor", "any-token"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_lookup_cursor_with_fresh_flag",
+			args:        []string{"poster", "lookup", "--cursor", "any-token", "--exact=false"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- no classification: exit-0 path never classifies ---
 		{
 			name:        "no_class/help_flag_exit_zero",
@@ -266,10 +340,12 @@ func TestExecute_UnstampedRunPhaseErrorNoClass(t *testing.T) {
 
 // TestExecute_PosterCoreResultsNoClass pins that the poster rejections
 // the core returns stay unstamped, as annotate's unknown item and
-// query's undecodable cursor do: an unknown well-formed poster ID and a
-// cursor issued by `recall query` exit 1 with no class, so no rejection
-// row is written. Both reach the core, so each runs against a fresh
-// state directory.
+// query's undecodable cursor do: an unknown well-formed poster ID, a
+// cursor issued by `recall query` (to list and to lookup) and a lookup
+// name that is empty after normalization (an empty argument included:
+// present, so it passes the binding's presence check) exit 1 with no
+// class, so no rejection row is written. All reach the core, so each
+// runs against a fresh state directory.
 func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 	queryCursor, err := core.EncodeCursor(&core.CursorPayload{Query: core.NormalizedQuery{K: 1, MaxTotal: 2}, Delivered: 1})
 	if err != nil {
@@ -281,6 +357,9 @@ func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 	}{
 		{name: "poster_get_not_found", args: []string{"poster", "get", testkit.PosterPagingAbsentID}},
 		{name: "poster_list_query_cursor", args: []string{"poster", "list", "--cursor", queryCursor}},
+		{name: "poster_lookup_empty_name", args: []string{"poster", "lookup", testkit.NameLookupEmptyQueryBlank}},
+		{name: "poster_lookup_name_empty_after_normalization", args: []string{"poster", "lookup", testkit.NameLookupEmptyQueryAtSpaced}},
+		{name: "poster_lookup_query_cursor", args: []string{"poster", "lookup", "--cursor", queryCursor}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

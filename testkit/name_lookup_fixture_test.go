@@ -6,7 +6,9 @@ package testkit
 // the same poster IDs, current names, names in first-seen order with
 // their lookup forms, and the same recency order of names within each
 // poster. The matcher's results over these posters are the matrix's
-// concern (internal/namematch), not this file's.
+// concern (internal/namematch), not this file's. Also: the fixture's
+// empty-after-normalization queries normalize to nothing, and its
+// ranked queries do not.
 
 import (
 	"context"
@@ -14,8 +16,25 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/namematch"
+	"github.com/gabemahoney/recall/internal/namenorm"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// TestNameLookupEmptyQueriesNormalizeToNothing: every
+// NameLookupEmptyQueries entry has the empty lookup form, and no
+// NameLookupQueries entry does, so the two lists never cross.
+func TestNameLookupEmptyQueriesNormalizeToNothing(t *testing.T) {
+	for _, q := range NameLookupEmptyQueries {
+		if got := namenorm.Lookup(q); got != "" {
+			t.Errorf("namenorm.Lookup(%q) = %q; want empty", q, got)
+		}
+	}
+	for _, q := range NameLookupQueries {
+		if namenorm.Lookup(q) == "" {
+			t.Errorf("ranked query %q normalizes to nothing", q)
+		}
+	}
+}
 
 func TestNameLookupStateMatchesMatcherForm(t *testing.T) {
 	for _, set := range NameLookupSets {

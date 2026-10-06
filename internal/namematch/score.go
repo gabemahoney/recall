@@ -116,13 +116,15 @@ const (
 )
 
 // score is an exact non-negative score num/den in lowest terms, den > 0.
-// Scores stay exact through every comparison (between kinds, against the
-// multi-token cap and the whole-query score, between names, against the
-// threshold and in the ordering) and become a float64 only when reported,
-// by one correctly rounded division. A multi-token mean whose numerator
-// or denominator does not fit int64 is held in r instead, and num and den
-// are then unused; that takes many tokens of distinct lengths and does
-// not happen for ordinary queries, but it is never allowed to overflow.
+// Scores stay exact through every comparison that decides a match
+// (between kinds, against the multi-token cap and the whole-query score,
+// between names, against the threshold) and become a float64 only when
+// reported, by one correctly rounded division; Rank's output order then
+// compares those reported float64s (see Rank). A multi-token mean whose
+// numerator or denominator does not fit int64 is held in r instead, and
+// num and den are then unused; that takes many tokens of distinct lengths
+// and does not happen for ordinary queries, but it is never allowed to
+// overflow.
 type score struct {
 	num, den int64
 	r        *big.Rat

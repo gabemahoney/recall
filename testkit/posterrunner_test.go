@@ -21,8 +21,8 @@ import (
 // PosterRequest field alone and checks it reaches each surface as
 // exactly one parameter, under a name that follows SR-8.1's conventions
 // (kebab-case flag, snake_case parameter, positional as the parameter's
-// usage form), and that the operations' parameter lists and the table
-// agree.
+// usage form), and that the operations' parameter lists, taken
+// together, name exactly the table's parameters.
 func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 	const stateDir = "/state"
 	base, err := posterCLIArgs(stateDir, PosterRequest{Op: PosterOpList})
@@ -82,8 +82,14 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 		})
 	}
 
+	// Operations share parameters (k, max_total and cursor are list's
+	// and lookup's), so the union of their lists is compared; each list
+	// names a parameter once.
 	var opParams []string
 	for _, op := range PosterOperations {
+		if dup := len(op.Params) - len(slices.Compact(slices.Sorted(slices.Values(op.Params)))); dup != 0 {
+			t.Errorf("operation %q names a parameter twice: %v", op.Op, op.Params)
+		}
 		for _, p := range op.Params {
 			opParams = append(opParams, string(p))
 		}
@@ -93,6 +99,7 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 		tableParams = append(tableParams, string(p.MCP))
 	}
 	slices.Sort(opParams)
+	opParams = slices.Compact(opParams)
 	slices.Sort(tableParams)
 	if !slices.Equal(opParams, tableParams) {
 		t.Errorf("operation parameters %v differ from the spelling table %v", opParams, tableParams)
@@ -109,25 +116,40 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 
 // TestPosterCLIArgs_FullRequest pins the argv and arguments of a
 // request that sets everything: booleans in --flag=value form (the only
-// form that can say false), the positional last.
+// form that can say false), the positionals last in table order; and of
+// a lookup whose name is empty, which is sent, not dropped.
 func TestPosterCLIArgs_FullRequest(t *testing.T) {
-	f, src, tr, k, mt := false, "home", true, 3, 7
-	req := PosterRequest{Op: PosterOpGet, PosterID: "work:U0EXAMPLE01", Bot: &f, Source: &src, IncludeGone: &tr, K: &k, MaxTotal: &mt, Cursor: "tok"}
+	f, src, tr, k, mt, name := false, "home", true, 3, 7, NameLookupQueryMycc
+	req := PosterRequest{Op: PosterOpGet, PosterID: "work:U0EXAMPLE01", Name: &name, Exact: &f, Bot: &f, Source: &src, IncludeGone: &tr, K: &k, MaxTotal: &mt, Cursor: "tok"}
 	argv, err := posterCLIArgs("/state", req)
 	if err != nil {
 		t.Fatalf("posterCLIArgs: %v", err)
 	}
 	want := []string{"--state-dir", "/state", "poster", "get", "--json",
-		"--bot=false", "--source", "home", "--include-gone=true", "--k", "3", "--max-total", "7", "--cursor", "tok",
-		"work:U0EXAMPLE01"}
+		"--exact=false", "--bot=false", "--source", "home", "--include-gone=true", "--k", "3", "--max-total", "7", "--cursor", "tok",
+		"work:U0EXAMPLE01", NameLookupQueryMycc}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv = %q\nwant   %q", argv, want)
 	}
-	wantMCP := map[string]any{"poster_id": "work:U0EXAMPLE01", "bot": false, "source": "home", "include_gone": true, "k": 3, "max_total": 7, "cursor": "tok"}
+	wantMCP := map[string]any{"poster_id": "work:U0EXAMPLE01", "name": NameLookupQueryMycc, "exact": false, "bot": false, "source": "home", "include_gone": true, "k": 3, "max_total": 7, "cursor": "tok"}
 	if got := posterMCPArgs(req); !reflect.DeepEqual(got, wantMCP) {
 		t.Errorf("MCP arguments = %v; want %v", got, wantMCP)
 	}
-	if _, err := posterCLIArgs("/state", PosterRequest{Op: "lookup"}); err == nil {
+
+	empty := NameLookupEmptyQueryBlank
+	lookup := PosterRequest{Op: PosterOpLookup, Name: &empty, Exact: &tr}
+	argv, err = posterCLIArgs("/state", lookup)
+	if err != nil {
+		t.Fatalf("posterCLIArgs(lookup): %v", err)
+	}
+	if want := []string{"--state-dir", "/state", "poster", "lookup", "--json", "--exact=true", empty}; !slices.Equal(argv, want) {
+		t.Errorf("empty-name lookup argv = %q\nwant   %q", argv, want)
+	}
+	if got, want := posterMCPArgs(lookup), map[string]any{"name": "", "exact": true}; !reflect.DeepEqual(got, want) {
+		t.Errorf("empty-name lookup MCP arguments = %v; want %v", got, want)
+	}
+
+	if _, err := posterCLIArgs("/state", PosterRequest{Op: "unknown"}); err == nil {
 		t.Error("posterCLIArgs accepted an unknown operation")
 	}
 }

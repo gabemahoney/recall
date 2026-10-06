@@ -31,8 +31,9 @@ package mcp
 //     SR-2.2: rows are only ever written for unregistered names).
 //
 //   - Execution failure (a failing Query / Annotate closure, a poster-list
-//     closure returning a cursor error, a poster-get closure returning
-//     not-found): nil Go error, IsError=true, no InputRequests, zero rows of
+//     or poster-lookup closure returning a cursor error, a poster-get
+//     closure returning not-found, a poster-lookup closure returning its
+//     empty-after-normalization error): nil Go error, IsError=true, no InputRequests, zero rows of
 //     any class. recall_status
 //     has no execution-failure case by design — StatusFunc returns
 //     availability.Status with no error in its signature, so the status
@@ -73,18 +74,24 @@ import (
 
 // invariantDeps builds a capturing Deps whose handler closures are supplied
 // per-case, so an execution-failure case can inject a Query / Annotate /
-// PosterList / PosterGet that returns an error while the success case
-// injects one that returns a valid value. The rejection recorder is always wired (non-nil), arming the
+// PosterList / PosterGet / PosterLookup that returns an error while the
+// success case injects one that returns a valid value. The PosterLookup
+// closure also counts its invocations (posterLookupCalls), so each lookup
+// case proves whether its failure or success came from the closure or
+// from the handler before it. The rejection recorder is always wired (non-nil), arming the
 // dispatch middleware and hook sites so "no row" is a positive assertion on
 // captured state. Any closure left nil falls back to a benign success stub
 // (a well-formed empty page / result / operational status / poster record)
 // so a case only has to override the seam it exercises.
 type invariantDeps struct {
-	query      QueryFunc
-	annotate   AnnotateFunc
-	status     StatusFunc
-	posterList PosterListFunc
-	posterGet  PosterGetFunc
+	query        QueryFunc
+	annotate     AnnotateFunc
+	status       StatusFunc
+	posterList   PosterListFunc
+	posterGet    PosterGetFunc
+	posterLookup PosterLookupFunc
+
+	posterLookupCalls int
 
 	rejections []rejectionRecord
 }
@@ -129,6 +136,13 @@ func (d *invariantDeps) deps() Deps {
 		Status:     s,
 		PosterList: pl,
 		PosterGet:  pg,
+		PosterLookup: func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+			d.posterLookupCalls++
+			if d.posterLookup != nil {
+				return d.posterLookup(ctx, req)
+			}
+			return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -213,6 +227,18 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 		args map[string]any
 	}{
 		{
+			// Fresh lookup with no name: the flat schema cannot require
+			// name only when cursor is absent, so the handler rejects it.
+			name: "recall_poster_lookup/missing-name",
+			tool: posterLookupToolName,
+			args: map[string]any{"exact": true},
+		},
+		{
+			name: "recall_poster_lookup/cursor-with-fresh-parameter",
+			tool: posterLookupToolName,
+			args: map[string]any{"cursor": "opaque", "name": mcpTestLookupName},
+		},
+		{
 			// Fresh query with no intent: SR-5.2 handler-level reject
 			// (the schema cannot express conditional requiredness).
 			name: "recall_query/missing-intent",
@@ -259,6 +285,10 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 				t.Fatalf("%s validation rejection recorded %d mcp_dispatch row(s), want 0 (class-scoped): %+v",
 					tc.tool, got, rec.rejections)
 			}
+			// The rejection is the handler's: the lookup closure never ran.
+			if rec.posterLookupCalls != 0 {
+				t.Fatalf("%s validation rejection invoked PosterLookupFunc %d time(s); want 0", tc.tool, rec.posterLookupCalls)
+			}
 		})
 	}
 }
@@ -273,6 +303,7 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 // core error, true forever per SR-2.2).
 func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 	execErr := errors.New("core exploded")
+	nameEmptyErr := lookupNameEmptyErr(t)
 	cases := []struct {
 		name string
 		tool string
@@ -330,6 +361,44 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 			},
 		},
 		{
+			name: "recall_poster_lookup/lookup-fails",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupName},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+						return nil, execErr
+					},
+				}
+			},
+		},
+		{
+			// The core's own rejection of a name empty after
+			// normalization: raised inside the closure, so a closure failure.
+			name: "recall_poster_lookup/name-empty-after-normalization",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupBlankName},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+						return nil, nameEmptyErr
+					},
+				}
+			},
+		},
+		{
+			name: "recall_poster_lookup/cursor-error",
+			tool: posterLookupToolName,
+			args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+						return nil, &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor: issued by a different operation", Err: core.ErrCursorOperation}
+					},
+				}
+			},
+		},
+		{
 			// A well-formed ID that names no poster: the read's own result.
 			name: "recall_poster_get/not-found",
 			tool: posterGetToolName,
@@ -355,6 +424,10 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 			if len(rec.rejections) != 0 {
 				t.Fatalf("%s execution failure recorded %d rejection row(s), want 0 of any class: %+v",
 					tc.tool, len(rec.rejections), rec.rejections)
+			}
+			// A lookup failure must come from the closure, not the handler.
+			if tc.tool == posterLookupToolName && rec.posterLookupCalls != 1 {
+				t.Fatalf("%s execution failure invoked PosterLookupFunc %d time(s); want 1", tc.tool, rec.posterLookupCalls)
 			}
 		})
 	}
@@ -397,6 +470,11 @@ func TestSR43Invariants_Success(t *testing.T) {
 			tool: posterGetToolName,
 			args: map[string]any{"poster_id": mcpTestPosterID},
 		},
+		{
+			name: "recall_poster_lookup/name",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupName},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -408,6 +486,9 @@ func TestSR43Invariants_Success(t *testing.T) {
 			if len(rec.rejections) != 0 {
 				t.Fatalf("%s success recorded %d rejection row(s), want 0 of any class: %+v",
 					tc.tool, len(rec.rejections), rec.rejections)
+			}
+			if tc.tool == posterLookupToolName && rec.posterLookupCalls != 1 {
+				t.Fatalf("%s success invoked PosterLookupFunc %d time(s); want 1", tc.tool, rec.posterLookupCalls)
 			}
 		})
 	}

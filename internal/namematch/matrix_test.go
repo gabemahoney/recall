@@ -11,7 +11,9 @@ package namematch_test
 // except the table's decimals that the matcher reports exactly (1.00,
 // the prefix and cap 0.95, the typo 0.70 and 0.65, the phonetic 0.60
 // and 0.55, and the threshold 0.30), which compare exactly: a score
-// one float64 step off one of them is a failure.
+// one float64 step off one of them is a failure. The float-tie row's
+// reported score also compares exactly, since its premise is that two
+// different exact scores report one float64.
 //
 // Not here: exact mode and the empty-query validation error (the core
 // lookup operation's tests), normalization itself (namenorm's own
@@ -180,7 +182,11 @@ func TestMatrixBandsDisjoint(t *testing.T) {
 }
 
 // TestMatrixRanking ranks posters: one candidate per poster at its best
-// name, the threshold, the order and the name tie-breaks.
+// name, the threshold, the order and the name tie-breaks. The order is
+// by the reported float64 score, then poster ID: the float-tie row's
+// two posters differ in exact score but report the same float64, so
+// they are ordered by ID, not by the exact score (the order keyset
+// paging on (score, poster ID) resumes by).
 func TestMatrixRanking(t *testing.T) {
 	main := testkit.NameLookupMainSet
 	pick := func(ids ...string) []namematch.Poster {
@@ -198,6 +204,8 @@ func TestMatrixRanking(t *testing.T) {
 		query   string
 		posters []namematch.Poster
 		want    []namematch.Candidate
+		// bitExact compares every score with ==, not within 1e-9.
+		bitExact bool
 	}{
 		{
 			// Ladder IDs ascend from the lowest kind, so only the score
@@ -290,6 +298,20 @@ func TestMatrixRanking(t *testing.T) {
 				current(testkit.NameLookupMyccTwinID, testkit.NameLookupMyccTwinName, 0.60, namematch.KindPhonetic),
 			},
 		},
+		{
+			// Exact scores (fixture): lower 2137824869/2374967100,
+			// higher 2125666589/2361460140, 1/23368292251922475 apart;
+			// both are nearest the float64 0.9001492563833832. Ordered by
+			// the exact score the higher-ID poster would come first.
+			name:    "float tie: exact scores differ but report one float64, so ordered by ID, not by exact score",
+			query:   testkit.NameLookupQueryFloatTie,
+			posters: testkit.NameLookupFloatTieSet.MatcherPosters(),
+			want: []namematch.Candidate{
+				current(testkit.NameLookupFloatTieLowerID, testkit.NameLookupFloatTieLowerName, 0.9001492563833832, namematch.KindPrefix),
+				current(testkit.NameLookupFloatTieHigherID, testkit.NameLookupFloatTieHigherName, 0.9001492563833832, namematch.KindPrefix),
+			},
+			bitExact: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,6 +320,13 @@ func TestMatrixRanking(t *testing.T) {
 				t.Fatalf("Rank: %v", err)
 			}
 			checkCandidates(t, got, tc.want)
+			if tc.bitExact {
+				for i := range tc.want {
+					if got[i].Score != tc.want[i].Score {
+						t.Errorf("candidate %d score %v, want exactly %v", i, got[i].Score, tc.want[i].Score)
+					}
+				}
+			}
 		})
 	}
 }
@@ -337,6 +366,15 @@ func checkCandidates(t *testing.T, got, want []namematch.Candidate) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("%d candidates %+v, want %d %+v", len(got), got, len(want), want)
+	}
+	// The order first, by ID alone: a wrong order is reported without
+	// the candidates' (possibly very long) names.
+	gotIDs, wantIDs := make([]string, len(got)), make([]string, len(want))
+	for i := range want {
+		gotIDs[i], wantIDs[i] = got[i].PosterID, want[i].PosterID
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("candidate IDs in order %q, want %q", gotIDs, wantIDs)
 	}
 	for i := range want {
 		g, w := got[i], want[i]

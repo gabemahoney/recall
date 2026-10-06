@@ -54,9 +54,13 @@ type Candidate struct {
 }
 
 // Rank returns every poster whose best-matching name scores at least
-// Threshold for query, one candidate per poster, ordered by score
-// descending and then poster ID ascending (bytewise). The list is
-// complete and unpaged; nothing is picked from it.
+// Threshold for query, one candidate per poster, ordered by the reported
+// score (Candidate.Score, the float64) descending and then poster ID
+// ascending (bytewise). Ordering on the reported value keeps the order
+// consistent with what callers see and with keyset paging on (score,
+// poster ID): two posters whose exact scores differ but round to the same
+// float64 are tied and ordered by ID. The list is complete and unpaged;
+// nothing is picked from it.
 //
 // query is raw text: it is normalized here with namenorm.Lookup, and
 // ErrEmptyQuery is returned when nothing is left. Names are matched by
@@ -131,21 +135,24 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 		}
 	}
 
-	// The threshold and the ordering compare exact scores; each score
-	// becomes a float64 only in the returned candidate.
+	// The threshold compares exact scores. The output order compares the
+	// reported float64 scores, so it is the order callers see and the one
+	// keyset paging resumes by: two exact scores that round to the same
+	// float64 are tied and ordered by poster ID.
 	type ranked struct {
-		id string
-		b  *best
+		id    string
+		b     *best
+		score float64
 	}
 	kept := make([]ranked, 0, len(byID))
 	for id, b := range byID {
 		if b.hasMatched && b.score.cmp(scoreThreshold) >= 0 {
-			kept = append(kept, ranked{id, b})
+			kept = append(kept, ranked{id, b, b.score.float()})
 		}
 	}
 	sort.Slice(kept, func(i, j int) bool {
-		if c := kept[i].b.score.cmp(kept[j].b.score); c != 0 {
-			return c > 0
+		if kept[i].score != kept[j].score {
+			return kept[i].score > kept[j].score
 		}
 		return kept[i].id < kept[j].id
 	})
@@ -156,7 +163,7 @@ func Rank(query string, exact bool, posters []Poster) ([]Candidate, error) {
 			PosterID:             r.id,
 			MatchedName:          b.matched.Display,
 			MatchedNameIsCurrent: b.matched.IsCurrent,
-			Score:                b.score.float(),
+			Score:                r.score,
 			Kind:                 b.kind,
 		}
 		if b.current != nil {

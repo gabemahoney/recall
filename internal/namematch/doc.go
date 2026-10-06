@@ -47,17 +47,26 @@
 // fraction (a prefix is (90·L + 5·n) / (100·L), a typo (75 − 5·d) / 100,
 // an n-gram 50·|shared| / (100·(|A| + |B|)), and so on); a multi-token
 // combined score is the exact mean of its token fractions. Every
-// comparison — between kinds, against the multi-token cap and the
-// whole-query score, between a poster's names, against the threshold, and
-// in the ordering — is made on these exact fractions, so a score that
-// equals a band edge, the cap or the threshold is treated as equal to it
-// and no comparison can flip with floating-point rounding. (For example a
-// four-token query whose token scores are 0.10, 0.25, 0.70 and 0.15 has a
-// combined score of exactly 0.30 and is returned.) A score becomes a
-// float64 only when reported, by one correctly rounded conversion, so it
-// is the float64 nearest its exact value and a band edge reports as the
-// table's decimal (a prefix of ratio 1 is 0.95, a typo at distance 1 is
-// 0.70). Ranking is independent of the input order.
+// comparison that decides a match — between kinds, against the
+// multi-token cap and the whole-query score, between a poster's names,
+// and against the threshold — is made on these exact fractions, so a
+// score that equals a band edge, the cap or the threshold is treated as
+// equal to it and none of these comparisons can flip with floating-point
+// rounding. (For example a four-token query whose token scores are 0.10,
+// 0.25, 0.70 and 0.15 has a combined score of exactly 0.30 and is
+// returned.) A score becomes a float64 when reported, by one correctly
+// rounded conversion, so it is the float64 nearest its exact value and a
+// band edge reports as the table's decimal (a prefix of ratio 1 is 0.95,
+// a typo at distance 1 is 0.70).
+//
+// The one place a float64 is compared is the final output order: posters
+// are ordered by the reported float64 score descending, then poster ID
+// ascending (bytewise). That is the order callers see and the order keyset
+// paging on (score, poster ID) resumes by, so a page boundary never skips
+// or repeats a poster on unchanged data. Correctly rounded conversion is
+// monotone, so this order agrees with the exact order except that two
+// different exact scores rounding to the same float64 are tied and
+// ordered by poster ID. Ranking is independent of the input order.
 //
 // # Multi-token match kind
 //

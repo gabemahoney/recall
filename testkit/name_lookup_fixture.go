@@ -7,7 +7,8 @@ package testkit
 // consumer: a test needing another case adds it here, with its
 // hand-derived outcome.
 //
-// Scope: constants, three sub-fixtures, their in-memory form for the
+// Scope: constants, four sub-fixtures, the crowd
+// (NameLookupCrowdRecords), the sub-fixtures' in-memory form for the
 // pure matcher (NameLookupSet.MatcherPosters), and a state-directory
 // loader that writes the same posters through the JSONL connector
 // (LoadNameLookupSet, PrepareNameLookupState). Exact mode, empty
@@ -51,6 +52,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -471,6 +473,40 @@ const (
 	NameLookupQueryNickname = "peggy"
 )
 
+// Queries empty after normalization (SR-8.6): each normalizes to the
+// empty lookup form, so a fresh lookup with any of them is the one
+// fixed empty-name error, raised before any read. They are not names:
+// outside the SR-10.1 deny-set and outside NameLookupQueries (which
+// holds only queries the matcher can rank).
+const (
+	// NameLookupEmptyQueryBlank is the empty string: present, so it
+	// passes every binding's presence check and reaches the core.
+	NameLookupEmptyQueryBlank = ""
+	// NameLookupEmptyQueryWhitespace is whitespace only.
+	NameLookupEmptyQueryWhitespace = " \t\n "
+	// NameLookupEmptyQueryAt is a lone '@' (the stripped leading sigil).
+	NameLookupEmptyQueryAt = "@"
+	// NameLookupEmptyQueryAtSpaced is a lone '@' amid spaces.
+	NameLookupEmptyQueryAtSpaced = "  @  "
+	// NameLookupEmptyQueryWhitespaceAt is a lone '@' amid mixed
+	// whitespace.
+	NameLookupEmptyQueryWhitespaceAt = " \t@  "
+	// NameLookupEmptyQueryMark is a lone combining acute accent, which
+	// accent folding removes.
+	NameLookupEmptyQueryMark = "́"
+)
+
+// NameLookupEmptyQueries are every query of the fixture that is empty
+// after normalization.
+var NameLookupEmptyQueries = []string{
+	NameLookupEmptyQueryBlank,
+	NameLookupEmptyQueryWhitespace,
+	NameLookupEmptyQueryAt,
+	NameLookupEmptyQueryAtSpaced,
+	NameLookupEmptyQueryWhitespaceAt,
+	NameLookupEmptyQueryMark,
+}
+
 // ---------------------------------------------------------------------
 // The bytewise-tie poster (in memory only)
 // ---------------------------------------------------------------------
@@ -642,8 +678,95 @@ var NameLookupTwinSet = NameLookupSet{Name: "twin", Observations: []NameLookupOb
 	nameLookupReport(NameLookupDemoNative, NameLookupDemoName),
 }}
 
-// NameLookupSets are the three sub-fixtures.
-var NameLookupSets = []NameLookupSet{NameLookupMainSet, NameLookupMyccSet, NameLookupTwinSet}
+// ---------------------------------------------------------------------
+// The float-tie set (two exact scores, one reported float64)
+// ---------------------------------------------------------------------
+
+// NameLookupQueryFloatTie: q = "a b c", three tokens of one code point.
+const NameLookupQueryFloatTie = "a b c"
+
+// The float-tie set's posters. The lower-scoring poster's ID sorts
+// first, so ordering by the exact score and ordering by the reported
+// float64 then the ID disagree.
+const (
+	NameLookupFloatTieLowerNative  = nameLookupNativePrefix + "29"
+	NameLookupFloatTieHigherNative = nameLookupNativePrefix + "30"
+
+	NameLookupFloatTieLowerID  = NameLookupInstance + ":" + NameLookupFloatTieLowerNative
+	NameLookupFloatTieHigherID = NameLookupInstance + ":" + NameLookupFloatTieHigherNative
+)
+
+// nameLookupFloatTieName returns the float-tie name with token lengths
+// l1, l2 and l3 (code points): "a", "b" and "c", each followed by
+// length − 1 "z"s, joined by single spaces. It is lowercase ASCII, so it
+// is its own compare and lookup form.
+func nameLookupFloatTieName(l1, l2, l3 int) string {
+	return "a" + strings.Repeat("z", l1-1) + " b" + strings.Repeat("z", l2-1) + " c" + strings.Repeat("z", l3-1)
+}
+
+// The float-tie names and their outcomes for NameLookupQueryFloatTie.
+// Each query token is a prefix of its own name token only (every other
+// name token starts with another letter and holds no query letter), so
+// token i scores prefix 0.90 + 0.05 × 1/Li, and the combined score is
+// the exact mean 0.90 + (1/60) × (1/L1 + 1/L2 + 1/L3): kind prefix,
+// below the 0.95 cap. The whole query scores less (it is neither a
+// prefix nor a substring of the name, no other kind reaches 0.90), so
+// the mean is the score.
+//
+// Lower, lengths (265, 367, 407): exactly 2137824869/2374967100.
+// Higher, lengths (267, 377, 391): exactly 2125666589/2361460140.
+// Higher − Lower = 1/23368292251922475 ≈ 4.28e-17, under half the
+// float64 spacing there (≈ 1.11e-16): both report the same float64,
+// 0.9001492563833832. So the exact order puts the higher-ID poster
+// first, while the reported order (score, then poster ID) puts the
+// lower-ID poster first.
+var (
+	NameLookupFloatTieLowerName  = nameLookupFloatTieName(265, 367, 407)
+	NameLookupFloatTieHigherName = nameLookupFloatTieName(267, 377, 391)
+)
+
+// NameLookupFloatTieSet holds the two float-tie posters, the
+// higher-ID poster observed first. NameLookupQueryFloatTie returns
+// both at the one reported score, kind prefix, lower ID first.
+var NameLookupFloatTieSet = NameLookupSet{Name: "float-tie", Observations: []NameLookupObservation{
+	nameLookupReport(NameLookupFloatTieHigherNative, NameLookupFloatTieHigherName),
+	nameLookupReport(NameLookupFloatTieLowerNative, NameLookupFloatTieLowerName),
+}}
+
+// ---------------------------------------------------------------------
+// The crowd (the k and max_total defaults)
+// ---------------------------------------------------------------------
+
+// The crowd is NameLookupCrowdCount posters on NameLookupInstance, all
+// named NameLookupSharedName: more candidates than the default
+// max_total, for the lookup's k and max_total defaults.
+// NameLookupQueryShared matches every one exact 1.00, so the ranked
+// list is NameLookupCrowdIDs, ascending bytewise. It is not a
+// NameLookupSet (one poster record each, loaded in one cycle, for
+// example by LoadPosterPagingSources) and not in NameLookupSets.
+const (
+	// nameLookupCrowdNativePrefix starts every crowd native ID; the
+	// deny-set holds its prefix nameLookupNativePrefix.
+	nameLookupCrowdNativePrefix = nameLookupNativePrefix + "C"
+	// NameLookupCrowdCount is the number of crowd posters.
+	NameLookupCrowdCount = 130
+)
+
+// NameLookupCrowdRecords are the crowd's source records after the
+// header; NameLookupCrowdIDs are their poster IDs, ascending bytewise.
+var NameLookupCrowdRecords, NameLookupCrowdIDs = func() ([]JSONLRecord, []string) {
+	recs := make([]JSONLRecord, 0, NameLookupCrowdCount)
+	ids := make([]string, 0, NameLookupCrowdCount)
+	for i := 0; i < NameLookupCrowdCount; i++ {
+		native := fmt.Sprintf("%s%03d", nameLookupCrowdNativePrefix, i)
+		recs = append(recs, JSONLRecord{Kind: jsonl.KindPoster, ID: native, Name: NameLookupSharedName})
+		ids = append(ids, NameLookupInstance+":"+native)
+	}
+	return recs, ids
+}()
+
+// NameLookupSets are the four sub-fixtures.
+var NameLookupSets = []NameLookupSet{NameLookupMainSet, NameLookupMyccSet, NameLookupTwinSet, NameLookupFloatTieSet}
 
 // NameLookupQueries are every lookup query of the fixture, for checks
 // that run each one (for example in-memory against stored results).
@@ -688,6 +811,7 @@ var NameLookupQueries = []string{
 	NameLookupQueryNickname,
 	NameLookupQueryMycc,
 	NameLookupQueryDemo,
+	NameLookupQueryFloatTie,
 }
 
 // ---------------------------------------------------------------------
@@ -894,6 +1018,8 @@ var AllNameLookupNameLiterals = []string{
 	NameLookupMyccNearAName,
 	NameLookupMyccNearBName,
 	NameLookupDemoName,
+	NameLookupFloatTieLowerName,
+	NameLookupFloatTieHigherName,
 }
 
 // AllNameLookupIDLiterals enumerates the fixture's distinctive IDs for

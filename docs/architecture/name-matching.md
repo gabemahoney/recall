@@ -6,11 +6,12 @@ how the matching posters are ranked. The matcher is
 accrued and stored, and the lookup form on each stored name, are in
 [ingester.md §1c](ingester.md#posters-names-and-the-observation-sequence-007)
 and [§1e](ingester.md#name-accrual) and are not repeated here. The
-lookup operation and its surfaces are not covered here.
+lookup operation and its surfaces are in the
+[surface reference](../reference/surfaces.md#recall-poster-lookup).
 
-The current table values and threshold are the exported constants of
-[`internal/namematch`](../../internal/namematch/score.go). This doc
-gives the rules those values sit in, not the values themselves.
+The current table values and threshold are in the surface reference's
+[Name matching](../reference/surfaces.md#name-matching) section. This
+doc gives the rules those values sit in, not the values themselves.
 
 ---
 
@@ -172,18 +173,26 @@ several posters sharing a name come back as a ranked list here too.
 - **Scores are exact fractions while they are computed and
   compared.** The table is held in whole hundredths, so every band
   score is an exact fraction of integers, and a multi-token combined
-  score is the exact mean of its token fractions. Every comparison is
-  made on these fractions: between kinds, against the multi-token cap
-  and the whole-query score, between a poster's names, against the
-  threshold, and in the result order. A score that equals a band edge,
-  the cap or the threshold is therefore equal to it, and no comparison
-  can flip with floating-point rounding, however many terms a mean
-  sums.
-- **A score becomes floating point only when reported**, by one
-  correctly rounded conversion. The reported value is the
-  floating-point number nearest the exact score, so a band edge
-  reports as the table's decimal. Floating point is never fed back
-  into a comparison.
+  score is the exact mean of its token fractions. Every comparison
+  that decides a match is made on these fractions: between kinds,
+  against the multi-token cap and the whole-query score, between a
+  poster's names, and against the threshold. A score that equals a
+  band edge, the cap or the threshold is therefore equal to it, and
+  none of these comparisons can flip with floating-point rounding,
+  however many terms a mean sums.
+- **A score becomes floating point when reported**, by one correctly
+  rounded conversion. The reported value is the floating-point number
+  nearest the exact score, so a band edge reports as the table's
+  decimal.
+- **The result order compares the reported score.** Posters are
+  ordered by the reported floating-point score descending, then poster
+  ID ascending, bytewise. This is the one floating-point comparison.
+  The order must be the one callers see and the one keyset paging
+  resumes by (score, poster ID), so a page boundary never skips or
+  repeats a poster on unchanged data. A correctly rounded conversion is
+  monotone, so this order equals the exact order except that two
+  different exact scores that report as the same number are tied and
+  ordered by poster ID.
 
 ## 8. Tuning rule
 

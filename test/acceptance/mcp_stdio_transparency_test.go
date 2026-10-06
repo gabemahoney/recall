@@ -25,11 +25,16 @@ package acceptance
 //   - Poster tools mirrored unchanged (SR-8.1): over a serve holding the
 //     testkit poster-paging fixture (two connector instances, fake
 //     sidecars), tools/list through the bridge is byte-identical to the
-//     resident's (names, descriptions, schemas) and holds both poster
-//     tools; one recall_poster_list call (a partial page carrying a
-//     cursor) and one recall_poster_get not-found call return results
+//     resident's (names, descriptions, schemas) and holds the three
+//     poster tools; one recall_poster_list call (a partial page carrying
+//     a cursor) and one recall_poster_get not-found call return results
 //     byte-identical to the resident's. The bridge carries no per-tool
 //     code, so this pins that new tools need no bridge change.
+//   - recall_poster_lookup mirrored unchanged (SR-8.1, Epic t1.4oh.fh):
+//     over a serve holding the testkit name-lookup main set, one
+//     successful lookup (a partial page carrying a cursor) and one
+//     rejected lookup (name missing on a fresh lookup) return results
+//     byte-identical to the resident's.
 //
 // HONEST DETECTOR SCOPE (pinned by the task; do not overclaim):
 // pre-change, the bridge's local unknown-tool rejection and the
@@ -50,9 +55,10 @@ package acceptance
 //     recall_annotate, healthy and backend-down — mcp_stdio_test.go
 //     (this file's recall_status case is a single sanity round-trip, not
 //     that suite).
-//   - poster list and get semantics (ordering, filters, cursor chains,
-//     validation, CLI/MCP parity, open records) — the poster acceptance
-//     files; here the poster calls only prove verbatim forwarding.
+//   - poster list, get and lookup semantics (ordering, filters, scoring,
+//     cursor chains, validation, CLI/MCP parity, open records) — the
+//     poster acceptance files and the core, store and MCP unit tests;
+//     here the poster calls only prove verbatim forwarding.
 //   - the bridge's failure/exit posture (unreachable target, upstream
 //     loss, exit-status attribution) — mcp_stdio_failure_test.go.
 //   - transport frames, _meta propagation, retry counts, or JSON-RPC
@@ -75,7 +81,7 @@ import (
 
 // unknownToolName is a tool name that is deliberately NOT a registered
 // recall tool (the mirrored set is whatever the resident lists:
-// toolQuery/toolStatus/toolAnnotate and the two poster tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
+// toolQuery/toolStatus/toolAnnotate and the poster tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
 // a tools/call with it exercises the resident's authoritative
 // unknown-tool rejection (SR-4.4), whose wire error the bridge must
 // forward byte-identically. Named (not a bare string) per the
@@ -185,7 +191,7 @@ func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
 		for i, tool := range bridgeTools {
 			names[i] = tool.Name
 		}
-		for _, want := range []string{toolPosterList, toolPosterGet} {
+		for _, want := range []string{toolPosterList, toolPosterGet, toolPosterLookup} {
 			if !slices.Contains(names, want) {
 				t.Errorf("stdio bridge tools/list = %v; missing %q", names, want)
 			}
@@ -231,6 +237,83 @@ func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
 		}
 		assertResultIdentity(t, toolPosterGet, httpRes, bridgeRes)
 	})
+}
+
+// bridgePosterLookupK is the page size of the mirrored
+// recall_poster_lookup call: one candidate, fewer than the ladder query
+// matches, so the page carries a cursor and has_more, and the forwarded
+// result holds every page and candidate field.
+const bridgePosterLookupK = 1
+
+// TestMCPStdioTransparency_PosterLookupMirrored proves the bridge
+// mirrors recall_poster_lookup with no change to its mirroring logic
+// (SR-8.1): a successful and a rejected lookup are byte-identical across
+// the resident's Streamable HTTP transport and the stdio bridge. That the
+// bridge's tools/list holds the tool is asserted by
+// TestMCPStdioTransparency_PosterToolsMirrored.
+func TestMCPStdioTransparency_PosterLookupMirrored(t *testing.T) {
+	http, bridge := startNameLookupBridgeHarness(t)
+
+	t.Run("successful lookup is forwarded byte-identically", func(t *testing.T) {
+		args := map[string]any{
+			string(core.PosterParamName): testkit.NameLookupQueryLadder,
+			string(core.PosterParamK):    bridgePosterLookupK,
+		}
+		httpRes := callPosterTool(t, "HTTP", http, toolPosterLookup, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge, toolPosterLookup, args)
+		if httpRes.IsError {
+			t.Fatalf("HTTP %s returned IsError=true: %s", toolPosterLookup, textOf(httpRes))
+		}
+		assertResultIdentity(t, toolPosterLookup, httpRes, bridgeRes)
+
+		// Non-vacuity: the compared page is the ladder query's first
+		// page (its exact match), with a cursor, not an empty one.
+		var page core.PosterLookupPage
+		if err := json.Unmarshal([]byte(textOf(httpRes)), &page); err != nil {
+			t.Fatalf("decode %s page: %v\n--- payload ---\n%s", toolPosterLookup, err, textOf(httpRes))
+		}
+		got := make([]string, len(page.Results))
+		for i, r := range page.Results {
+			got[i] = r.PosterID
+		}
+		if want := []string{testkit.NameLookupLadderExactID}; !slices.Equal(got, want) {
+			t.Errorf("%s page IDs = %v; want %v", toolPosterLookup, got, want)
+		}
+		if !page.HasMore || page.NextCursor == nil {
+			t.Errorf("%s page has_more=%v cursor=%v; want a partial page with a cursor", toolPosterLookup, page.HasMore, page.NextCursor)
+		}
+	})
+
+	t.Run("rejected lookup is forwarded byte-identically", func(t *testing.T) {
+		// A fresh lookup without a name: the resident's handler rejects
+		// it before the core runs.
+		args := map[string]any{}
+		httpRes := callPosterTool(t, "HTTP", http, toolPosterLookup, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge, toolPosterLookup, args)
+		if !httpRes.IsError {
+			t.Fatalf("HTTP %s without a name returned success; want a tool error. text=%q", toolPosterLookup, textOf(httpRes))
+		}
+		if prefix := toolPosterLookup + ": " + string(core.PosterParamName) + ": "; !strings.HasPrefix(textOf(httpRes), prefix) {
+			t.Errorf("HTTP %s rejection text %q does not start with %q", toolPosterLookup, textOf(httpRes), prefix)
+		}
+		assertResultIdentity(t, toolPosterLookup, httpRes, bridgeRes)
+	})
+}
+
+// startNameLookupBridgeHarness serves the testkit name-lookup main set —
+// a connector deployment of its instance whose source is absent, so no
+// cycle changes a poster — with fake sidecars (connectorServeEnv), and
+// opens the HTTP and stdio-bridge sessions through the shared
+// dialBothTransports / spawnBridge seams. Both transports therefore read
+// the same, unchanging state.
+func startNameLookupBridgeHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
+	t.Helper()
+	st := testkit.PrepareNameLookupState(t, testkit.NameLookupMainSet)
+	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: connectorServeEnv(t), Connectors: &st.Connectors})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+	return dialBothTransports(t, harness)
 }
 
 // startPosterBridgeHarness serves the poster-paging state through
