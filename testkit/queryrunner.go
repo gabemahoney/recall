@@ -1065,7 +1065,7 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 //   - filter fields from entry.FilterSpec.
 //
 // Stub ownership: the MCP seam takes a full mcp.Deps; the runner
-// supplies the non-nil Annotate/Status/PosterList/PosterGet stubs here
+// supplies the non-nil Annotate/Status/PosterList/PosterGet/PosterLookup stubs here
 // (mcp never defaults them), and the Query closure re-dispatches to core.QueryPage so a
 // hypothetical FUTURE core-tier runtime rejection also fires from this
 // call site (belt-and-braces).
@@ -1116,7 +1116,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	}
 
 	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
-	// the Annotate/Status/PosterList/PosterGet stubs are non-nil (the seam
+	// the Annotate/Status/PosterList/PosterGet/PosterLookup stubs are non-nil (the seam
 	// never defaults them) but are never invoked by the recall_query path
 	// exercised here.
 	// Diagnostics goes to stderr so a core panic recovered by the MCP layer
@@ -1138,6 +1138,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		},
 		PosterGet: func(context.Context, string) (core.PosterRecord, error) {
 			return core.PosterRecord{}, nil
+		},
+		PosterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+			return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
 		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)

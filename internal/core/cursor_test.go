@@ -1,34 +1,44 @@
 package core_test
 
-// Cursor codec unit tests (t3.o7w.4z.ez.ae, t3.4oh.6b.yp.eo). The codec
-// boundary of every cursor-bearing operation — query (EncodeCursor /
-// DecodeCursor) and poster list (EncodePosterListCursor /
-// DecodePosterListCursor). Cover:
-//   - decode(encode(payload)) is field-identical for both operations,
-//     including nanosecond ReferenceTime and Delivered (query) and every
+// Cursor codec unit tests (t3.o7w.4z.ez.ae, t3.4oh.6b.yp.eo,
+// t3.4oh.fh.5p.p5). The codec boundary of every cursor-bearing
+// operation — query (EncodeCursor / DecodeCursor), poster list
+// (EncodePosterListCursor / DecodePosterListCursor) and poster name
+// lookup (EncodePosterLookupCursor / DecodePosterLookupCursor). Cover:
+//   - decode(encode(payload)) is field-identical for every operation,
+//     including nanosecond ReferenceTime and Delivered (query), every
 //     frozen filter, k, max_total, delivered count and last poster ID
-//     (poster list);
+//     (poster list), and the raw query (non-ASCII, unnormalized and
+//     decomposed text kept verbatim), exact flag, k, max_total,
+//     delivered count and last (score, poster ID) position (poster
+//     lookup);
+//   - the lookup position score survives the codec bit-exactly
+//     (math.Float64bits), on the wire and after decode, for scores a
+//     15-digit or otherwise rounded rendering would change (SR-8.6);
 //   - a token minted in this process decodes, and re-encodes
 //     byte-identically, in a fresh process of the test binary (restart
-//     survival, no hidden in-process state);
+//     survival, no hidden in-process state), the lookup score bit-exact
+//     there too;
 //   - output uses only the URL-safe base64 alphabet, no `=` padding;
 //   - every failure mode returns a *CursorError (errors.As-detectable)
 //     whose message carries the re-issue guidance, none panic, and
-//     errors.Is(err, ErrCursor) holds — at both decode entry points;
+//     errors.Is(err, ErrCursor) holds — at every decode entry point;
 //   - operation binding (SR-8.8): each decode entry point rejects
 //     another operation's token (and an untagged token, for the poster
-//     list) as CursorErrMalformed wrapping ErrCursorOperation, and the
-//     poster-list entry point rejects payloads no page could have issued;
+//     operations) as CursorErrMalformed wrapping ErrCursorOperation,
+//     and the poster-list and poster-lookup entry points reject
+//     payloads no page could have issued;
 //   - pre-feature query cursors (SR-8.8, SR-17): a pre-request-id body
 //     and tokens minted by the 237ea59 encoder (no operation marker)
 //     decode as query cursors, and today's encoder reproduces the
 //     237ea59 bytes exactly;
 //   - no payload carries visibility or caller data (SR-12.5): the wire
-//     keys of both payloads are a closed set.
+//     keys of every payload are a closed set.
 //
 // Not here: cross-operation rejection through the CLI and MCP surfaces
-// (a later Task), and poster-list chains through core.PosterList (the
-// poster read tests).
+// (the surface binding and acceptance tests), and poster-list and
+// poster-lookup chains through core.PosterList / core.PosterLookup (the
+// poster read and poster lookup tests).
 
 import (
 	"bytes"
@@ -37,13 +47,18 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -145,6 +160,75 @@ func posterListCursorCases() []struct {
 			Bot: cursorBoolPtr(false), K: 1, MaxTotal: 1, Delivered: 0, After: testkit.ContractInstanceOther + ":" + testkit.ContractPosterNativeFourth,
 		}},
 	}
+}
+
+// samplePosterLookupCursor returns a poster-lookup payload with every
+// field set to a non-zero value, the exact flag on, a non-ASCII query
+// and a score a 15-significant-digit rendering would change. The query and
+// poster ID are name-lookup fixture constants (SR-18.4).
+func samplePosterLookupCursor() *core.PosterLookupCursor {
+	return &core.PosterLookupCursor{
+		Query:      testkit.NameLookupQueryMultiWholeWins,
+		Exact:      true,
+		K:          7,
+		MaxTotal:   40,
+		Delivered:  14,
+		AfterScore: 1.0 / 3,
+		AfterID:    testkit.NameLookupNonASCIIID,
+	}
+}
+
+// posterLookupCursorCases are the poster-lookup payloads the round-trip
+// and fresh-process tests carry through the codec: non-ASCII, raw
+// (unnormalized) and decomposed queries, both exact-flag values, the
+// k / budget / delivered boundaries the decoder must still accept, and
+// position scores whose shortest decimal form needs 16-17 significant
+// digits or sits at the edges of (0, 1].
+func posterLookupCursorCases() []struct {
+	name string
+	in   *core.PosterLookupCursor
+} {
+	// Summed at run time: the constant expression 0.1 + 0.2 is folded
+	// exactly to 0.3. The run-time sum is 0x3FD3333333333334, one ulp
+	// above 0.3 (= math.Nextafter(0.3, 1)).
+	tenth, fifth := 0.1, 0.2
+	return []struct {
+		name string
+		in   *core.PosterLookupCursor
+	}{
+		{"exact on, non-ASCII query, score 1/3", samplePosterLookupCursor()},
+		{"non-Latin query, score 0.1+0.2 (one ulp above 0.3)", &core.PosterLookupCursor{
+			Query: testkit.NameLookupQueryEmptyCodes, K: 25, MaxTotal: 100, Delivered: 25,
+			AfterScore: tenth + fifth, AfterID: testkit.NameLookupNonLatinID,
+		}},
+		{"raw unnormalized query kept verbatim, score one ulp below 0.3", &core.PosterLookupCursor{
+			Query: testkit.NameLookupQueryAt, K: 3, MaxTotal: 10, Delivered: 3,
+			AfterScore: math.Nextafter(0.3, 0), AfterID: testkit.NameLookupLadderNgramID,
+		}},
+		{"decomposed query kept decomposed, ladder substring score 151/180", &core.PosterLookupCursor{
+			Query: norm.NFD.String(testkit.NameLookupQueryAccent), K: 2, MaxTotal: 9, Delivered: 4,
+			AfterScore: 151.0 / 180, AfterID: testkit.NameLookupLadderSubstringID,
+		}},
+		{"exact on, score 1", &core.PosterLookupCursor{
+			Query: testkit.NameLookupQueryTypoCodePoints, Exact: true, K: 5, MaxTotal: 6, Delivered: 5,
+			AfterScore: 1, AfterID: testkit.NameLookupShortTokenID,
+		}},
+		{"boundaries: k at MaxK, delivered at budget-1, score one ulp below 1", &core.PosterLookupCursor{
+			Query: testkit.NameLookupQueryLadder, K: core.MaxK, MaxTotal: core.MaxK + 1, Delivered: core.MaxK,
+			AfterScore: math.Nextafter(1, 0), AfterID: testkit.NameLookupSharedLowerID,
+		}},
+		{"boundaries: k 1, budget 1, delivered 0, smallest positive score", &core.PosterLookupCursor{
+			Query: testkit.NameLookupQueryMycc, K: 1, MaxTotal: 1, Delivered: 0,
+			AfterScore: math.SmallestNonzeroFloat64, AfterID: testkit.NameLookupSharedUpperID,
+		}},
+	}
+}
+
+// fmtPosterLookupCursor renders p with the score's exact bits so a
+// one-ulp drift is visible in a diff.
+func fmtPosterLookupCursor(p *core.PosterLookupCursor) string {
+	b, _ := json.Marshal(p)
+	return fmt.Sprintf("%s (AfterScore bits %#016x)", b, math.Float64bits(p.AfterScore))
 }
 
 // cursorWireBody returns the JSON payload of tok (the bytes after the version
@@ -282,6 +366,62 @@ func fmtPosterListCursor(p *core.PosterListCursor) string {
 	return string(b)
 }
 
+// TestCursorCodec_PosterLookupRoundTripBitExact pins that a poster-lookup
+// cursor carries its whole chain state through the codec — the raw query
+// byte for byte (non-ASCII, unnormalized, decomposed), the exact flag, k,
+// max_total, the delivered count and the (score, poster ID) position —
+// and that the score survives bit-exactly: the number on the wire parses
+// to the same float64 bits, and so does the decoded payload. A codec
+// that rounds the score (fixed decimals, 15 significant digits, a
+// float32 detour) moves at least one of these scores by an ulp, which
+// would let a continuation repeat or skip a candidate at the boundary.
+func TestCursorCodec_PosterLookupRoundTripBitExact(t *testing.T) {
+	lossyAt15 := 0
+	for _, tc := range posterLookupCursorCases() {
+		if r, _ := strconv.ParseFloat(strconv.FormatFloat(tc.in.AfterScore, 'g', 15, 64), 64); r != tc.in.AfterScore {
+			lossyAt15++
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			want := math.Float64bits(tc.in.AfterScore)
+			tok, err := core.EncodePosterLookupCursor(tc.in)
+			if err != nil {
+				t.Fatalf("EncodePosterLookupCursor: %v", err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(cursorWireBody(t, tok), &wire); err != nil {
+				t.Fatalf("unmarshal wire body: %v", err)
+			}
+			onWire, err := strconv.ParseFloat(string(wire["AfterScore"]), 64)
+			if err != nil {
+				t.Fatalf("wire AfterScore %s is not a number: %v", wire["AfterScore"], err)
+			}
+			if got := math.Float64bits(onWire); got != want {
+				t.Errorf("wire AfterScore %s has bits %#016x, want %#016x", wire["AfterScore"], got, want)
+			}
+			out, err := core.DecodePosterLookupCursor(tok)
+			if err != nil {
+				t.Fatalf("DecodePosterLookupCursor: %v", err)
+			}
+			if got := math.Float64bits(out.AfterScore); got != want {
+				t.Errorf("decoded AfterScore bits %#016x, want %#016x", got, want)
+			}
+			if !reflect.DeepEqual(out, tc.in) {
+				t.Errorf("round trip drift:\ngot  %s\nwant %s", fmtPosterLookupCursor(out), fmtPosterLookupCursor(tc.in))
+			}
+		})
+	}
+	// Guard against a vacuous table: most scores must be ones a rounded
+	// rendering would change.
+	if lossyAt15 < 5 {
+		t.Fatalf("only %d case scores change under 15-significant-digit rounding; the bit-exact check would be weak", lossyAt15)
+	}
+	// Guard the decomposed-query case: NFD must actually change the
+	// fixture query, or the case could not catch an NFC-normalizing codec.
+	if norm.NFD.String(testkit.NameLookupQueryAccent) == testkit.NameLookupQueryAccent {
+		t.Fatalf("NFD form of the accent query equals the query; the decomposed case is vacuous")
+	}
+}
+
 // TestCursorCodec_URLSafeBase64Alphabet_NoPadding pins the wire-alphabet
 // AC: the token uses ONLY the URL-safe base64 alphabet and NEVER carries
 // `=` padding. A token that includes `+` / `/` (standard alphabet) or
@@ -296,7 +436,11 @@ func TestCursorCodec_URLSafeBase64Alphabet_NoPadding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodePosterListCursor: %v", err)
 	}
-	for name, tok := range map[string]string{"query": queryTok, "poster list": posterTok} {
+	lookupTok, err := core.EncodePosterLookupCursor(samplePosterLookupCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterLookupCursor: %v", err)
+	}
+	for name, tok := range map[string]string{"query": queryTok, "poster list": posterTok, "poster lookup": lookupTok} {
 		if strings.ContainsAny(tok, "=+/") {
 			t.Errorf("%s token uses non-URL-safe / padded characters: %q", name, tok)
 		}
@@ -317,12 +461,15 @@ const (
 	cursorChildMarker   = "CURSOR-CODEC-CHILD:"
 )
 
-// cursorChildResult is the child's report: the decoded payload as JSON
-// and the token re-encoded from it.
+// cursorChildResult is the child's report: the decoded payload as JSON,
+// the token re-encoded from it and, for a poster-lookup token, the
+// decoded score's float64 bits (an integer, so the report itself cannot
+// round it).
 type cursorChildResult struct {
-	Decoded   json.RawMessage
-	Reencoded string
-	Err       string
+	Decoded        json.RawMessage
+	Reencoded      string
+	AfterScoreBits uint64
+	Err            string
 }
 
 // runCursorChild is the child body: decode with the named operation's
@@ -344,6 +491,13 @@ func runCursorChild(token, op string) {
 			decoded = p
 			res.Reencoded, err = core.EncodePosterListCursor(p)
 		}
+	case "poster_lookup":
+		var p *core.PosterLookupCursor
+		if p, err = core.DecodePosterLookupCursor(token); err == nil {
+			decoded = p
+			res.AfterScoreBits = math.Float64bits(p.AfterScore)
+			res.Reencoded, err = core.EncodePosterLookupCursor(p)
+		}
 	default:
 		err = errors.New("unknown child op " + op)
 	}
@@ -360,8 +514,9 @@ func runCursorChild(token, op string) {
 // minted here decodes in a FRESH process of the test binary (no shared
 // state, no init-time hooks, nothing cached in this process) to the
 // same fields, and the child's re-encoding is byte-identical to the
-// parent's token. Covered for both operations; the poster-list cases
-// span every filter shape.
+// parent's token. Covered for every operation; the poster-list cases
+// span every filter shape, and the poster-lookup cases every score the
+// round-trip table carries, compared bit-exactly.
 func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 	if tok := os.Getenv(cursorChildTokenEnv); tok != "" {
 		runCursorChild(tok, os.Getenv(cursorChildOpEnv))
@@ -370,8 +525,8 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 
 	type freshCase struct {
 		name, op, token string
-		// check compares the child's decoded JSON with the input.
-		check func(t *testing.T, decoded []byte)
+		// check compares the child's report with the input.
+		check func(t *testing.T, res cursorChildResult)
 	}
 	queryIn := samplePayload()
 	queryTok, err := core.EncodeCursor(queryIn)
@@ -380,9 +535,9 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 	}
 	cases := []freshCase{{
 		name: "query", op: "query", token: queryTok,
-		check: func(t *testing.T, decoded []byte) {
+		check: func(t *testing.T, res cursorChildResult) {
 			var got core.CursorPayload
-			if err := json.Unmarshal(decoded, &got); err != nil {
+			if err := json.Unmarshal(res.Decoded, &got); err != nil {
 				t.Fatalf("unmarshal child payload: %v", err)
 			}
 			if got.Delivered != queryIn.Delivered || got.RequestID != queryIn.RequestID ||
@@ -402,14 +557,37 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 		}
 		cases = append(cases, freshCase{
 			name: "poster list/" + pc.name, op: "poster_list", token: tok,
-			check: func(t *testing.T, decoded []byte) {
+			check: func(t *testing.T, res cursorChildResult) {
 				var got core.PosterListCursor
-				if err := json.Unmarshal(decoded, &got); err != nil {
+				if err := json.Unmarshal(res.Decoded, &got); err != nil {
 					t.Fatalf("unmarshal child payload: %v", err)
 				}
 				if !reflect.DeepEqual(&got, in) {
 					t.Errorf("fresh-process decode drift:\ngot  %s\nwant %s",
 						fmtPosterListCursor(&got), fmtPosterListCursor(in))
+				}
+			},
+		})
+	}
+	for _, lc := range posterLookupCursorCases() {
+		in := lc.in
+		tok, err := core.EncodePosterLookupCursor(in)
+		if err != nil {
+			t.Fatalf("EncodePosterLookupCursor(%s): %v", lc.name, err)
+		}
+		cases = append(cases, freshCase{
+			name: "poster lookup/" + lc.name, op: "poster_lookup", token: tok,
+			check: func(t *testing.T, res cursorChildResult) {
+				if want := math.Float64bits(in.AfterScore); res.AfterScoreBits != want {
+					t.Errorf("fresh-process AfterScore bits %#016x, want %#016x", res.AfterScoreBits, want)
+				}
+				var got core.PosterLookupCursor
+				if err := json.Unmarshal(res.Decoded, &got); err != nil {
+					t.Fatalf("unmarshal child payload: %v", err)
+				}
+				if !reflect.DeepEqual(&got, in) {
+					t.Errorf("fresh-process decode drift:\ngot  %s\nwant %s",
+						fmtPosterLookupCursor(&got), fmtPosterLookupCursor(in))
 				}
 			},
 		})
@@ -449,7 +627,7 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 			if res.Reencoded != tc.token {
 				t.Errorf("child re-encoding not byte-identical:\ngot  %s\nwant %s", res.Reencoded, tc.token)
 			}
-			tc.check(t, res.Decoded)
+			tc.check(t, res)
 		})
 	}
 }
@@ -459,8 +637,9 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 // class is decode-side) and do not panic.
 func TestCursorCodec_NilPayloadEncodeErrs(t *testing.T) {
 	encoders := map[string]func() (string, error){
-		"query":       func() (string, error) { return core.EncodeCursor(nil) },
-		"poster list": func() (string, error) { return core.EncodePosterListCursor(nil) },
+		"query":         func() (string, error) { return core.EncodeCursor(nil) },
+		"poster list":   func() (string, error) { return core.EncodePosterListCursor(nil) },
+		"poster lookup": func() (string, error) { return core.EncodePosterLookupCursor(nil) },
 	}
 	for name, enc := range encoders {
 		t.Run(name, func(t *testing.T) {
@@ -509,6 +688,13 @@ func cursorDecoders() []cursorDecoder {
 			}
 			return p, err
 		}},
+		{"poster_lookup", func(tok string) (any, error) {
+			p, err := core.DecodePosterLookupCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
 	}
 }
 
@@ -549,7 +735,8 @@ type decodeErrCase struct {
 }
 
 // TestCursorCodec_DecodeFailureModes pins every documented decode
-// failure mode, at BOTH decode entry points (query and poster list):
+// failure mode, at EVERY decode entry point (query, poster list, poster
+// lookup):
 // empty, malformed base64, 0-length payload after the version byte
 // (empty input decoded successfully — impossible under rawURL because
 // that would need at least 1 byte for the version itself), missing-
@@ -651,23 +838,32 @@ func TestCursorCodec_DecodeFailureModes(t *testing.T) {
 
 // TestCursorCodec_CrossOperationRejected pins operation binding at the
 // codec (SR-8.8): a decode entry point accepts only its own operation's
-// tokens. A poster-list token at the query entry point, a query token
-// (today's or a 237ea59 one) at the poster-list entry point, a tag no
-// operation owns at either, and an untagged poster-list-shaped payload
-// at the poster-list entry point all fail as a CursorErrMalformed
-// *CursorError wrapping ErrCursorOperation, with the same re-issue
-// message whichever operation decoded it.
+// tokens. A poster-list or poster-lookup token at the query entry point,
+// a query token (today's or a 237ea59 one) at either poster entry point,
+// a poster-list token at the poster-lookup entry point and the reverse,
+// a tag no operation owns at any of them, another poster operation's tag
+// on a payload shaped like the decoder's own, and an untagged payload of
+// either poster shape at its own entry point all fail as a
+// CursorErrMalformed *CursorError wrapping ErrCursorOperation, with the
+// same re-issue message whichever operation decoded it. (No membership
+// cursor exists in this tree, so none is crossed here.)
 func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 	posterTok, err := core.EncodePosterListCursor(samplePosterListCursor())
 	if err != nil {
 		t.Fatalf("EncodePosterListCursor: %v", err)
+	}
+	lookupTok, err := core.EncodePosterLookupCursor(samplePosterLookupCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterLookupCursor: %v", err)
 	}
 	queryTok, err := core.EncodeCursor(samplePayload())
 	if err != nil {
 		t.Fatalf("EncodeCursor: %v", err)
 	}
 	// A tag no operation owns, on an otherwise valid payload of each
-	// shape: a future operation's cursor.
+	// shape: a future operation's cursor. The poster shapes also carry
+	// each other's tag, so only the tag — not the payload's shape —
+	// decides.
 	type taggedQuery struct {
 		Op string
 		core.CursorPayload
@@ -676,16 +872,24 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		Op string
 		core.PosterListCursor
 	}
+	type taggedPosterLookup struct {
+		Op string
+		core.PosterLookupCursor
+	}
 	const unownedOp = "conversation_members"
 	futureOnQuery := cursorV1Token(t, taggedQuery{Op: unownedOp, CursorPayload: *samplePayload()})
 	futureOnPoster := cursorV1Token(t, taggedPosterList{Op: unownedOp, PosterListCursor: *samplePosterListCursor()})
-	// A poster-list payload with no tag: valid in every field, so only
-	// the missing tag can reject it.
+	futureOnLookup := cursorV1Token(t, taggedPosterLookup{Op: unownedOp, PosterLookupCursor: *samplePosterLookupCursor()})
+	listTagOnLookup := cursorV1Token(t, taggedPosterLookup{Op: string(core.CursorOpPosterList), PosterLookupCursor: *samplePosterLookupCursor()})
+	lookupTagOnList := cursorV1Token(t, taggedPosterList{Op: string(core.CursorOpPosterLookup), PosterListCursor: *samplePosterListCursor()})
+	// Poster payloads with no tag: valid in every field, so only the
+	// missing tag can reject them.
 	untaggedPoster := cursorV1Token(t, samplePosterListCursor())
+	untaggedLookup := cursorV1Token(t, samplePosterLookupCursor())
 
 	cases := []struct {
 		name   string
-		decode string // "query" or "poster_list"
+		decode string // "query", "poster_list" or "poster_lookup"
 		token  string
 	}{
 		{"poster-list token at query decode", "query", posterTok},
@@ -694,6 +898,15 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		{"unowned tag on a query payload at query decode", "query", futureOnQuery},
 		{"unowned tag on a poster-list payload at poster-list decode", "poster_list", futureOnPoster},
 		{"untagged poster-list payload at poster-list decode", "poster_list", untaggedPoster},
+		{"poster-lookup token at query decode", "query", lookupTok},
+		{"poster-lookup token at poster-list decode", "poster_list", lookupTok},
+		{"query token at poster-lookup decode", "poster_lookup", queryTok},
+		{"237ea59 query token at poster-lookup decode", "poster_lookup", golden237ea59Cursors()[0].token},
+		{"poster-list token at poster-lookup decode", "poster_lookup", posterTok},
+		{"unowned tag on a poster-lookup payload at poster-lookup decode", "poster_lookup", futureOnLookup},
+		{"poster-list tag on a poster-lookup payload at poster-lookup decode", "poster_lookup", listTagOnLookup},
+		{"poster-lookup tag on a poster-list payload at poster-list decode", "poster_list", lookupTagOnList},
+		{"untagged poster-lookup payload at poster-lookup decode", "poster_lookup", untaggedLookup},
 	}
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
@@ -725,41 +938,71 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 	}
 }
 
-// TestCursorCodec_PosterListInvalidPayloadRejected pins that the
-// poster-list entry point rejects a correctly tagged payload that no
-// poster-list page could have issued — k outside 1..MaxK, a budget
-// below 1, a delivered count outside 0..budget-1, an empty position —
-// as a malformed cursor with the re-issue guidance (not as an
-// operation mismatch). The accepted boundaries are in the round-trip
-// table.
-func TestCursorCodec_PosterListInvalidPayloadRejected(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(p *core.PosterListCursor)
-	}{
-		{"k 0", func(p *core.PosterListCursor) { p.K = 0 }},
-		{"k above MaxK", func(p *core.PosterListCursor) { p.K = core.MaxK + 1 }},
-		{"budget 0", func(p *core.PosterListCursor) { p.MaxTotal = 0; p.Delivered = 0 }},
-		{"delivered negative", func(p *core.PosterListCursor) { p.Delivered = -1 }},
-		{"delivered equals budget", func(p *core.PosterListCursor) { p.Delivered = p.MaxTotal }},
-		{"empty position", func(p *core.PosterListCursor) { p.After = "" }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			in := samplePosterListCursor()
-			tc.mutate(in)
-			tok, err := core.EncodePosterListCursor(in)
+// TestCursorCodec_InvalidPayloadRejected pins that the poster-list and
+// poster-lookup entry points reject a correctly tagged payload that no
+// page of their operation could have issued — k outside 1..MaxK, a
+// budget below 1, a delivered count outside 0..budget-1, an empty
+// position, and for the lookup an empty query or a position score
+// outside (0, 1] — as a malformed cursor with the re-issue guidance
+// (not as an operation mismatch). The accepted boundaries are in the
+// round-trip tables.
+func TestCursorCodec_InvalidPayloadRejected(t *testing.T) {
+	list := func(mutate func(p *core.PosterListCursor)) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := samplePosterListCursor()
+			mutate(p)
+			tok, err := core.EncodePosterListCursor(p)
 			if err != nil {
 				t.Fatalf("EncodePosterListCursor: %v", err)
 			}
-			p, err := core.DecodePosterListCursor(tok)
-			var got any
-			if p != nil {
-				got = p
+			return tok
+		}
+	}
+	lookup := func(mutate func(p *core.PosterLookupCursor)) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := samplePosterLookupCursor()
+			mutate(p)
+			tok, err := core.EncodePosterLookupCursor(p)
+			if err != nil {
+				t.Fatalf("EncodePosterLookupCursor: %v", err)
 			}
+			return tok
+		}
+	}
+	cases := []struct {
+		name   string
+		decode string // "poster_list" or "poster_lookup"
+		token  func(t *testing.T) string
+	}{
+		{"k 0", "poster_list", list(func(p *core.PosterListCursor) { p.K = 0 })},
+		{"k above MaxK", "poster_list", list(func(p *core.PosterListCursor) { p.K = core.MaxK + 1 })},
+		{"budget 0", "poster_list", list(func(p *core.PosterListCursor) { p.MaxTotal = 0; p.Delivered = 0 })},
+		{"delivered negative", "poster_list", list(func(p *core.PosterListCursor) { p.Delivered = -1 })},
+		{"delivered equals budget", "poster_list", list(func(p *core.PosterListCursor) { p.Delivered = p.MaxTotal })},
+		{"empty position", "poster_list", list(func(p *core.PosterListCursor) { p.After = "" })},
+
+		{"k 0", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.K = 0 })},
+		{"k above MaxK", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.K = core.MaxK + 1 })},
+		{"budget 0", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.MaxTotal = 0; p.Delivered = 0 })},
+		{"delivered negative", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.Delivered = -1 })},
+		{"delivered equals budget", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.Delivered = p.MaxTotal })},
+		{"empty query", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.Query = "" })},
+		{"empty position ID", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterID = "" })},
+		{"score 0", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = 0 })},
+		{"score negative zero", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = math.Copysign(0, -1) })},
+		{"score negative", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = -p.AfterScore })},
+		{"score one ulp above 1", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = math.Nextafter(1, 2) })},
+	}
+	decoders := map[string]func(string) (any, error){}
+	for _, d := range cursorDecoders() {
+		decoders[d.op] = d.decode
+	}
+	for _, tc := range cases {
+		t.Run(tc.decode+"/"+tc.name, func(t *testing.T) {
+			got, err := decoders[tc.decode](tc.token(t))
 			cerr := assertCursorDecodeError(t, got, err, core.CursorErrMalformed)
 			if errors.Is(err, core.ErrCursorOperation) {
-				t.Errorf("an invalid poster-list payload must not read as an operation mismatch: %v", err)
+				t.Errorf("an invalid payload must not read as an operation mismatch: %v", err)
 			}
 			if !strings.Contains(cerr.Error(), "invalid payload") {
 				t.Errorf("error message does not name the invalid payload: %q", cerr.Error())
@@ -979,9 +1222,9 @@ func cursorSortedKeys(t *testing.T, raw []byte) []string {
 // payload shapes at the wire: with every field populated, each payload
 // object has exactly the listed keys — chain parameters and position,
 // never visibility, caller identity or any other per-caller data — so a
-// field added to either payload has to be added here deliberately. The
-// query payload carries no "Op" key; the poster-list payload leads with
-// its "poster_list" tag.
+// field added to any payload has to be added here deliberately. The
+// query payload carries no "Op" key; the poster-list and poster-lookup
+// payloads lead with their own operation tags.
 func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 	queryTok, err := core.EncodeCursor(golden237ea59Cursors()[0].in)
 	if err != nil {
@@ -1007,6 +1250,11 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		t.Fatalf("EncodePosterListCursor: %v", err)
 	}
 	posterBody := cursorWireBody(t, posterTok)
+	lookupTok, err := core.EncodePosterLookupCursor(samplePosterLookupCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterLookupCursor: %v", err)
+	}
+	lookupBody := cursorWireBody(t, lookupTok)
 
 	cases := []struct {
 		name string
@@ -1018,6 +1266,7 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"query.Query.Filter", query.Query.Filter, []string{"After", "Author", "Before", "Pairs", "Scope", "Source"}},
 		{"query.Position", query.Position, []string{"ItemID", "SortKey", "Timestamp"}},
 		{"poster-list payload", posterBody, []string{"After", "Bot", "Delivered", "IncludeGone", "K", "MaxTotal", "Op", "Source"}},
+		{"poster-lookup payload", lookupBody, []string{"AfterID", "AfterScore", "Delivered", "Exact", "K", "MaxTotal", "Op", "Query"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1027,15 +1276,25 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		})
 	}
 
-	keys := cursorObjectKeys(t, posterBody)
-	if keys[0] != "Op" {
-		t.Errorf("poster-list payload does not lead with its operation tag: keys %v", keys)
+	tagged := []struct {
+		name string
+		body []byte
+		want core.CursorOp
+	}{
+		{"poster-list", posterBody, core.CursorOpPosterList},
+		{"poster-lookup", lookupBody, core.CursorOpPosterLookup},
 	}
-	var tag struct{ Op string }
-	if err := json.Unmarshal(posterBody, &tag); err != nil {
-		t.Fatalf("unmarshal poster-list tag: %v", err)
-	}
-	if tag.Op != string(core.CursorOpPosterList) || tag.Op == "" {
-		t.Errorf("poster-list tag: got %q want %q", tag.Op, core.CursorOpPosterList)
+	for _, tc := range tagged {
+		keys := cursorObjectKeys(t, tc.body)
+		if keys[0] != "Op" {
+			t.Errorf("%s payload does not lead with its operation tag: keys %v", tc.name, keys)
+		}
+		var tag struct{ Op string }
+		if err := json.Unmarshal(tc.body, &tag); err != nil {
+			t.Fatalf("unmarshal %s tag: %v", tc.name, err)
+		}
+		if tag.Op != string(tc.want) || tag.Op == "" {
+			t.Errorf("%s tag: got %q want %q", tc.name, tag.Op, tc.want)
+		}
 	}
 }

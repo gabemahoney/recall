@@ -341,7 +341,7 @@ func TestRecorderPanicLeavesRejectionResponseUnchanged(t *testing.T) {
 }
 
 // TestPosterClosurePanicAnsweredAndSessionKeepsServing pins the tool guard
-// on both poster tools through the real server. The first call's closure
+// on every poster tool through the real server. The first call's closure
 // panics: the caller gets the internal-error tool result under that tool's
 // name (nil Go error, IsError), diagnostics get one entry naming the tool,
 // and a second call on the same session, whose closure returns normally,
@@ -376,6 +376,19 @@ func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
 						raisePanic(explode)
 					}
 					return core.PosterRecord{ID: posterID}, nil
+				}
+			},
+		},
+		{
+			name: "poster lookup",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupName},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.posterLookup = func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+					if rec.posterLookupCalls == 1 {
+						raisePanic(explode)
+					}
+					return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
 				}
 			},
 		},

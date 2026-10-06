@@ -105,6 +105,10 @@ func TestFakeTEIServer_SetHang_ExceedsProbeTimeout_ButEmbedStillWorks(t *testing
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /embed while /info hung: status = %d; want 200", resp.StatusCode)
 	}
+	// The probe above is not an embed request; the POST is.
+	if got := f.EmbedRequests(); got != 1 {
+		t.Errorf("EmbedRequests = %d after one POST /embed and one /info probe; want 1", got)
+	}
 }
 
 func TestFakeLlamaServer_SetHealthy_FlipsProbeChunker(t *testing.T) {

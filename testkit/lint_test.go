@@ -202,6 +202,16 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllPosterPerfIDLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.4: the name-lookup fixture (name_lookup_fixture.go). Every
+	// poster name, variants included, and the distinctive IDs: the
+	// native-ID prefix in both cases, the conversation and the
+	// message-ID prefix. Query fragments are constants but not listed.
+	for _, s := range AllNameLookupNameLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range AllNameLookupIDLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

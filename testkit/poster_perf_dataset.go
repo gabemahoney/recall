@@ -53,7 +53,8 @@ package testkit
 //
 // The native-ID prefix is registered in the SR-10.1 deny-set
 // (AllPosterPerfIDLiterals): a test outside testkit reads IDs and
-// names from the plan, never types them.
+// names from the plan, never types them. The name-lookup timing's
+// query mix (PosterPerfLookupQueries) lives here for the same reason.
 
 import (
 	"context"
@@ -67,6 +68,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/namematch"
 	"github.com/gabemahoney/recall/internal/namenorm"
 	"github.com/gabemahoney/recall/internal/store"
 )
@@ -112,6 +114,100 @@ type PosterPerfSizes struct {
 // accrued names.
 var PosterPerfFullSizes = PosterPerfSizes{Posters: 10_000, Names: 50_000}
 
+// PosterPerfLookupClass is a class of the SR-20 name-lookup query mix.
+type PosterPerfLookupClass string
+
+// The lookup query classes. PosterPerfLookupContinuation has no query
+// of its own: it is the continuation pages of the Paged queries.
+const (
+	// PosterPerfLookupFragment: a short single-token fragment of one to
+	// three letters, matching thousands of names by prefix or substring.
+	PosterPerfLookupFragment PosterPerfLookupClass = "fragment"
+	// PosterPerfLookupFull: a whole single-token name.
+	PosterPerfLookupFull PosterPerfLookupClass = "full"
+	// PosterPerfLookupTypo: a misspelt token whose best match is a typo.
+	PosterPerfLookupTypo PosterPerfLookupClass = "typo"
+	// PosterPerfLookupPhonetic: a spelling that matches only by sound
+	// (every candidate is phonetic).
+	PosterPerfLookupPhonetic PosterPerfLookupClass = "phonetic"
+	// PosterPerfLookupMulti: a multi-token query: whole names in other
+	// case or without accents, reordered tokens, a misspelt or
+	// unfinished last token.
+	PosterPerfLookupMulti PosterPerfLookupClass = "multi"
+	// PosterPerfLookupExact: exact mode.
+	PosterPerfLookupExact PosterPerfLookupClass = "exact"
+	// PosterPerfLookupContinuation: a continuation page of a chain.
+	PosterPerfLookupContinuation PosterPerfLookupClass = "continuation"
+)
+
+// PosterPerfLookupClasses lists the classes in report order.
+var PosterPerfLookupClasses = []PosterPerfLookupClass{
+	PosterPerfLookupFragment, PosterPerfLookupFull, PosterPerfLookupTypo,
+	PosterPerfLookupPhonetic, PosterPerfLookupMulti, PosterPerfLookupExact,
+	PosterPerfLookupContinuation,
+}
+
+// PosterPerfLookupQuery is one query of the SR-20 name-lookup mix.
+type PosterPerfLookupQuery struct {
+	Class PosterPerfLookupClass
+	// Name is the raw lookup name.
+	Name string
+	// Exact selects exact mode.
+	Exact bool
+	// Paged: the timing follows the query's cursor chain to the default
+	// delivery budget; every query marked Paged has more candidates
+	// than that budget.
+	Paged bool
+	// TopKind is the match kind of the best candidate over the plan of
+	// PosterPerfSeed and PosterPerfFullSizes, checked by the timing so
+	// each query exercises its class.
+	TopKind string
+}
+
+// PosterPerfLookupQueries is the fixed SR-20 name-lookup query mix over
+// the plan of PosterPerfSeed and PosterPerfFullSizes. Each query is
+// built from the name pools below, so every class has hundreds of
+// candidates or more. It is data for the lookup timing only; nothing
+// in the plan depends on it.
+var PosterPerfLookupQueries = []PosterPerfLookupQuery{
+	{Class: PosterPerfLookupFragment, Name: "a", Paged: true, TopKind: "prefix"},
+	{Class: PosterPerfLookupFragment, Name: "el", TopKind: "prefix"},
+	{Class: PosterPerfLookupFragment, Name: "jo", TopKind: "exact"},
+	{Class: PosterPerfLookupFragment, Name: "ng", TopKind: "prefix"},
+	{Class: PosterPerfLookupFragment, Name: "kim", TopKind: "prefix"},
+	{Class: PosterPerfLookupFragment, Name: "mar", TopKind: "prefix"},
+	{Class: PosterPerfLookupFragment, Name: "bot", TopKind: "prefix"},
+
+	{Class: PosterPerfLookupFull, Name: "Chiara", TopKind: "exact"},
+	{Class: PosterPerfLookupFull, Name: "Valentina", TopKind: "exact"},
+	{Class: PosterPerfLookupFull, Name: "Oluwaseun", TopKind: "exact"},
+	{Class: PosterPerfLookupFull, Name: "Max", TopKind: "exact"},
+
+	{Class: PosterPerfLookupTypo, Name: "Valentnia", TopKind: "typo"},
+	{Class: PosterPerfLookupTypo, Name: "Kowalsky", TopKind: "typo"},
+	{Class: PosterPerfLookupTypo, Name: "Kenjy", TopKind: "typo"},
+	{Class: PosterPerfLookupTypo, Name: "Gudrun", TopKind: "typo"},
+	{Class: PosterPerfLookupTypo, Name: "Bartholomeu", TopKind: "typo"},
+
+	{Class: PosterPerfLookupPhonetic, Name: "Krystabell", Paged: true, TopKind: "phonetic"},
+	{Class: PosterPerfLookupPhonetic, Name: "Fethirstone", TopKind: "phonetic"},
+	{Class: PosterPerfLookupPhonetic, Name: "Yoosef", TopKind: "phonetic"},
+	{Class: PosterPerfLookupPhonetic, Name: "Thandeewey", TopKind: "phonetic"},
+
+	{Class: PosterPerfLookupMulti, Name: "Deploy Bot", Paged: true, TopKind: "exact"},
+	{Class: PosterPerfLookupMulti, Name: "maria garcia", TopKind: "exact"},
+	{Class: PosterPerfLookupMulti, Name: "alex kim", TopKind: "exact"},
+	{Class: PosterPerfLookupMulti, Name: "Release Helper", TopKind: "exact"},
+	{Class: PosterPerfLookupMulti, Name: "kim alex", TopKind: "prefix"},
+	{Class: PosterPerfLookupMulti, Name: "valentina kowalsky", TopKind: "typo"},
+	{Class: PosterPerfLookupMulti, Name: "deploy bo", TopKind: "prefix"},
+
+	{Class: PosterPerfLookupExact, Name: "Deploy Bot", Exact: true, Paged: true, TopKind: "exact"},
+	{Class: PosterPerfLookupExact, Name: "alex kim", Exact: true, TopKind: "exact"},
+	{Class: PosterPerfLookupExact, Name: "Jo", Exact: true, TopKind: "exact"},
+	{Class: PosterPerfLookupExact, Name: "Chiara", Exact: true, TopKind: "exact"},
+}
+
 // PosterPerfPoster is one planned poster in its final state.
 type PosterPerfPoster struct {
 	// ID is the poster ID `<instance>:<native>`.
@@ -149,6 +245,30 @@ func (p *PosterPerfPlan) NameCount() int {
 		n += len(p.Posters[i].Names)
 	}
 	return n
+}
+
+// MatcherPosters returns the plan in the matcher's input form, for a
+// pure matcher test that needs a large input without a store: posters
+// in plan order, each name with its lookup form computed by the shared
+// normalization (namenorm), names in first-seen order, and the current
+// name flagged. LastSeenSeq is the round the name was last reported in
+// (from 1; a renamed-back current name is reported again in a final
+// round after every other), so only its order within a poster matches
+// what the store keeps. Every call returns fresh slices.
+func (p *PosterPerfPlan) MatcherPosters() []namematch.Poster {
+	out := make([]namematch.Poster, len(p.Posters))
+	for i := range p.Posters {
+		pp := &p.Posters[i]
+		names := make([]namematch.Name, len(pp.Names))
+		for k, n := range pp.Names {
+			names[k] = namematch.Name{Display: n, LookupForm: namenorm.Lookup(n), LastSeenSeq: int64(k + 1), IsCurrent: n == pp.CurrentName}
+			if pp.renameBack && n == pp.CurrentName {
+				names[k].LastSeenSeq = PosterPerfMaxNamesPerPoster + 1
+			}
+		}
+		out[i] = namematch.Poster{ID: pp.ID, Names: names}
+	}
+	return out
 }
 
 // PosterPerfDataset is a plan written into a test-owned state

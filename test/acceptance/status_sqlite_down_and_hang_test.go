@@ -223,6 +223,10 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.PosterGet invoked from a status-only test")
 			return core.PosterRecord{}, errStatusOnlyStubInvoked
 		},
+		PosterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+			t.Errorf("Deps.PosterLookup invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

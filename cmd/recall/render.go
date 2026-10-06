@@ -1,7 +1,7 @@
 package main
 
 // Renderers for the `query` binding (and, below, `annotate` and
-// `poster list|get`, which share the JSON encoder settings and the
+// `poster list|get|lookup`, which share the JSON encoder settings and the
 // pagination trailer). Two paths:
 //
 //   - renderJSON serializes the shared coretype.Envelope slice DIRECTLY
@@ -125,8 +125,9 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 }
 
 // renderPaginationTrailer writes the shared pagination trailer line of
-// every paged table (SR-5.4): `recall query` and `recall poster list`
-// (SR-8.4) print exactly these strings. A non-final page shows the
+// every paged table (SR-5.4): `recall query`, `recall poster list`
+// (SR-8.4) and `recall poster lookup` (SR-8.6) print exactly these
+// strings. A non-final page shows the
 // resume cursor; the final page shows a terminal marker so an operator
 // can distinguish "done" from "output was truncated by their pager".
 // The cursor is entirely absent from the JSON path on a final page;
@@ -236,11 +237,12 @@ func renderAnnotateText(w io.Writer, res core.AnnotateResult) error {
 }
 
 // renderPosterJSON writes a poster result — the shared *core.PosterPage
-// of `recall poster list` or the core.PosterRecord of `recall poster
-// get` — verbatim, with the encoder settings of `recall query --json`
-// (renderJSON). The JSON tags on the core types are the contract
-// (SR-8.1, SR-8.2); recall_poster_list / recall_poster_get carry the
-// same bytes.
+// of `recall poster list`, the core.PosterRecord of `recall poster get`
+// or the *core.PosterLookupPage of `recall poster lookup` — verbatim,
+// with the encoder settings of `recall query --json` (renderJSON). The
+// JSON tags on the core types are the contract (SR-8.1, SR-8.2, SR-8.6);
+// recall_poster_list / recall_poster_get / recall_poster_lookup carry
+// the same bytes.
 func renderPosterJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -265,6 +267,39 @@ func renderPosterListTable(w io.Writer, page *core.PosterPage) error {
 			posterNameCell(p.CurrentName),
 			triState(p.IsBot),
 			triState(p.Gone),
+		); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget)
+}
+
+// renderPosterLookupTable writes one row per candidate (poster ID,
+// matched name, whether the matched name is current, current name, score
+// to two decimals, match kind) followed by the pagination trailer
+// `recall query` prints (renderPaginationTrailer). The page carries no
+// request_id, so there is no request-id footer. The JSON path carries
+// the exact score.
+func renderPosterLookupTable(w io.Writer, page *core.PosterLookupPage) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "ID\tMATCHED NAME\tCURRENT\tCURRENT NAME\tSCORE\tKIND"); err != nil {
+		return err
+	}
+	for _, c := range page.Results {
+		current := "no"
+		if c.MatchedNameIsCurrent {
+			current = "yes"
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%.2f\t%s\n",
+			c.PosterID,
+			nonEmpty(oneLine(c.MatchedName)),
+			current,
+			posterNameCell(c.CurrentName),
+			c.Score,
+			c.MatchKind,
 		); err != nil {
 			return err
 		}

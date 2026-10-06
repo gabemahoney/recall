@@ -24,6 +24,8 @@ llama-server sidecars carry the `release` build tag and run only through
   state, and returned errors — not on which internal functions were called.
 - **Real dependencies over mocks.** Use `testkit` harnesses, the fake
   embedder (`testkit.EmbedderFake`), and real filesystem state directories.
+  To prove an operation sends the embedder nothing (as name lookup must),
+  read `FakeTEIServer.EmbedRequests()` before and after it.
   If a test needs heavy mocking, it is probably written at the wrong level —
   move it up to an acceptance test.
 - **Table-driven tests.** 3+ cases differing only in inputs become one
@@ -37,7 +39,11 @@ llama-server sidecars carry the `release` build tag and run only through
   (`testkit`'s `RunCLI`/`RunMCP` query runners with `CheckEquivalence`,
   the `RunCLIStatus`/`RunMCPStatus` status runners with
   `CheckStatusEquivalence`, and the `RunCLIPoster`/`RunMCPPoster` poster
-  runners, or `RunPoster` for both, with `CheckPosterEquivalence`; the
+  runners, or `RunPoster` for both, with `CheckPosterEquivalence`, for
+  every poster operation: `PosterOpList`, `PosterOpGet` and
+  `PosterOpLookup`, whose request carries `Name` and `Exact` and whose
+  decoded page is `PosterResult.LookupPage`; `PosterResult.NextCursor()`
+  returns the resume cursor of a list or lookup page; the
   poster name tables `PosterParamSpellings` and `PosterOperations` map each
   CLI flag, positional and command to its MCP parameter and tool) so
   both surfaces are asserted equivalent, not through one surface only
@@ -57,6 +63,24 @@ llama-server sidecars carry the `release` build tag and run only through
   fixture family registers its distinctive literals in the meta-test's
   deny-set (`buildDenySet`), as the JSONL family does with
   `AllJSONLIDLiterals` and `AllJSONLTextLiterals`.
+- **Name lookup uses the name-lookup fixture (SR-18.4).** Every test of
+  name matching or name lookup takes its posters, names, IDs and
+  queries from `testkit/name_lookup_fixture.go`: the sets
+  `NameLookupMainSet`, `NameLookupMyccSet`, `NameLookupTwinSet` and
+  `NameLookupFloatTieSet` (all in `NameLookupSets`), the queries `NameLookupQuery*` (all in
+  `NameLookupQueries`), and the poster, name and ID constants. Pure
+  matcher tests use a set's `MatcherPosters` or `MatcherPoster`;
+  store-backed tests load a set with `LoadNameLookupSet`, and serve or
+  surface tests get a state directory from `PrepareNameLookupState`.
+  The fixture is read-only for consumers: a new case is added there,
+  with its hand-derived outcome. Its poster names and ID literals are
+  in the deny-set through `AllNameLookupNameLiterals` and
+  `AllNameLookupIDLiterals` in `buildDenySet`. Short query fragments
+  are not in the deny-set, but tests still use them only through the
+  constants. Fixture constant
+  identifiers name a role, never a person's name, because the lint
+  matches identifiers too. The matcher's rules are in
+  [name-matching.md](../architecture/name-matching.md).
 - **No inline YAML, JSON or JSONL in test files.** Scope: config files
   and JSONL connector sources. Build JSONL records as
   `testkit.JSONLRecord` values from constants and render them with
