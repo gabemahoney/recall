@@ -28,6 +28,14 @@ Concretely:
   for destructive-operation safety) must be documented with rationale in
   [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
 
+This generalizes the SR-7.1 principle documented in
+[docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
+core implementation — every operation executes through one core package, and
+the bindings only parse args and render results. The MCP surface's stdio and
+HTTP transports are not secondary access paths; both expose every registered
+tool (the canonical `toolNames` collection in `internal/mcp`) through that
+same core package.
+
 ### Recorded deviation: query `intent` requiredness
 
 The `intent` query parameter is present on both surfaces with identical
@@ -47,13 +55,55 @@ per-surface requiredness, the cursor-exclusivity behavior, and the MCP
 breaking-change callout are documented in
 [docs/reference/surfaces.md](../reference/surfaces.md#recall_query).
 
-This generalizes the SR-7.1 principle documented in
-[docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
-core implementation — every operation executes through one core package, and
-the bindings only parse args and render results. The MCP surface's stdio and
-HTTP transports are not secondary access paths; both expose every registered
-tool (the canonical `toolNames` collection in `internal/mcp`) through that
-same core package.
+### Recorded deviation: caller declaration
+
+A caller declares its poster ID (a placeholder such as `work:U0EXAMPLE01`)
+with the same meaning on both surfaces — a claim read only by core's access
+gate — but the **carrier deliberately differs**. On the CLI it is a pair of
+mutually exclusive global flags, `--principal <id>` and `--principal-env
+<VAR>`. On MCP it is a transport-level request header
+(`mcp.PrincipalHeader`), set by the `recall mcp-stdio` bridge from those same
+flags or by a direct Streamable HTTP client. It is **never a tool argument or
+a tool-schema property**.
+
+Rationale: the model driving an MCP session must never see or set its own
+identity. Whoever launches the bridge or owns the HTTP client declares the
+caller; the tool calls the model composes cannot carry, change or read it.
+
+Invariants an engineer must preserve:
+
+- Identity is read **per request**, only from the header carried by that
+  request, and is never cached on the session or the server.
+- An absent or empty header, or an unset or empty named variable (or an
+  empty `--principal` value), means **no declaration**.
+- There is **no built-in variable name** and no implicit caller from the
+  environment: `--principal-env` reads only the variable the caller names.
+- The flags are environment, not query parameters: they never join a
+  cursor-exclusivity offender list.
+- `recall serve`, `recall supervise` and `recall secrets` (each group and
+  every subcommand) reject both flags (`rejectsCallerFlagsAnnotation`).
+- `invocation_log` redacts every `--principal` value, in both the
+  `--principal=<v>` and `--principal <v>` forms, and keeps `--principal-env`
+  variable names as given.
+- Serve never logs or records a request header.
+- Every client that sends the header (the bridge, and check-exposure's
+  admin `recall_status` call) is built by `newPrincipalClient`
+  (`cmd/recall/mcpstdio.go`): it follows no redirect (`refuseRedirect`), and
+  it adds the header only to requests whose host equals the configured
+  endpoint's host:port. The declaration may be the admin secret, so it never
+  leaves that endpoint.
+- The declaration travels only as `core.CallerDeclaration`, which never
+  renders its value. Wherever `fmt` can call its methods (`%v`, `%+v`,
+  `%#v`, `%s`, `%q` and the rest) it prints the placeholder
+  `core.CallerPlaceholder` (`[redacted]`); JSON and text marshalling always give the
+  placeholder; a reflective print of an unexported field holding one
+  shows only an address, because the claim sits behind a pointer. Keep
+  the claim behind that pointer. It is never part of a cursor or a
+  `query_log` input. A secret declaration is supplied only through the
+  named-variable form, never on argv.
+
+The caller-facing statement of the flags, the header and their semantics is
+in [docs/reference/surfaces.md](../reference/surfaces.md).
 
 ### Guidance parity: query-shape advice lives in FOUR places
 
@@ -114,6 +164,20 @@ actionable.
 - Error messages tell the operator what went wrong and what to do about it
   (the Makefile's "fail fast naming the missing backend" is the house style —
   keep it).
+- Identity and secret errors are the exception to echoing what went wrong.
+  The caller refusals (`caller identity missing`, `caller not recognized`)
+  are fixed texts, and the secrets-file errors name only the path, the
+  problem and a line number. None echoes a declared value, a secret, its
+  length or file content, and none says whether a
+  declaration resembled the admin secret. They stay actionable through
+  `status` (`admin_secret.state`) and the operator docs. The never-exposed
+  test (`test/acceptance/secrets_never_exposed_test.go`) enforces this: it
+  sweeps every CLI stdout and stderr, MCP tool result, runner error, serve
+  output, serve's argv and environment, the stdio bridge's argv and stderr
+  (including a bridge whose upstream is unreachable), every file under the state
+  directory, every `query_log`, `query_results` and `invocation_log` column,
+  and the supervisor's and its children's output, logs, argv and
+  environment. Add any new place a value could surface to that sweep.
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
   availability probe goroutines (`internal/availability/probes.go`, plus
@@ -226,6 +290,8 @@ recall reads only these inputs:
   channel disallow list and the fake-tier concept table);
 - the supervisor's config file, `supervisor.yaml`, in
   `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
+- its secrets file, `secrets.env`, in the same directory or at the path
+  named by `RECALL_SECRETS_FILE` (see [Secrets](#secrets));
 - paths an operator names in `supervisor.yaml` (the sidecar binaries, the
   model directories and the directory named by `embedder.runtime_lib_dir`,
   whose entries the config loader lists);
@@ -262,6 +328,72 @@ host-specific behaviour that dodges the pattern list, for example:
 
 Tracked files use placeholder IDs only, for example the instance `work`, the
 poster ID `work:U0EXAMPLE01` and the conversation ID `C0EXAMPLE01`.
+
+---
+
+## Secrets
+
+**Rule:** every secret value lives in one recall-only file and never
+leaves it: not on argv, not in a log, a row, status, an error, an MCP
+config, a doc, a ticket or the repo. Code: `internal/config/secrets.go`.
+Operator steps: [setup.md](../operator/setup.md).
+
+**Location.** `$XDG_CONFIG_HOME/recall/secrets.env` (default
+`~/.config/recall/secrets.env`), or the path in `RECALL_SECRETS_FILE`
+when set and non-empty. Both variables name a path, never a secret;
+the supervisor passes both to serve and never opens the file
+([supervisor.md §10](supervisor.md#10-least-privilege)).
+
+**Readers.** In a connector deployment: `recall serve` once at start
+(a change takes effect at the next start), and `recall query`,
+`recall annotate` and `recall status` on every invocation. Under a
+deployment config error the same three CLI commands still read it
+(serve refuses to start then). In open mode, and before the deployment
+resolves, nothing reads it, so open-mode output is unchanged. No other
+command reads it, with one documented exception: the operator's
+`recall secrets check-exposure` (CLI-only, never an MCP tool) reads the
+whole file in any deployment, with the same load checks, to count where its
+values appear. It only counts (`config.SecretMatcher`) and never renders a
+value; its one use of a value outside the matcher is the admin secret as the
+`X-Recall-Principal` header of its own loopback `recall_status` call. Code:
+`cmd/recall/secrets.go`, `internal/exposure`; operator steps:
+[setup.md — Secrets-exposure check](../operator/setup.md#secrets-exposure-check).
+
+**Acceptance.** A missing file is not an error. Otherwise the checks
+run in this order and the first failure rejects the whole file:
+regular file (not followed through a link); owned by the running user;
+no group or other permission bit; outside the state directory and every
+git work tree; readable; every line blank, a `#` comment or `KEY=value`
+with a valid key, no control characters, no repeated key. The error
+names the path, the problem and, for a parse failure, the line number,
+never file content. Unknown well-formed keys are ignored (connector
+token keys are named in `connectors.yaml`).
+
+**Admin secret** (key `admin_secret`). Status reports its state as
+`admin_secret.state` (table line `admin secret: <state>`), never the
+value:
+
+| State | When |
+|---|---|
+| `absent` | no file, no key, or an empty value |
+| `rejected` | the file failed acceptance |
+| `insecure` | the value fails the strength rule |
+| `present` | otherwise; the only state that enables admin |
+
+`rejected` and `insecure` are not errors: the reader writes one line to
+stderr naming the path and problem (never the value or its length) and
+runs with admin disabled. Strength rule: at least 43 characters (32
+random bytes, unpadded URL-safe base64), only URL-safe base64
+characters, and not parseable as a poster ID, so it can never equal a
+declared poster ID.
+
+**Never exposed.** A loaded value renders as `[redacted]` in every
+format; only the caller comparison and the exposure check's status call
+read it (`config.Secret.Reveal`). A caller supplies it only
+through a named environment variable (`--principal-env`), never argv.
+
+**Tests** generate every secret at run time and never print one; see
+[test-writing-guide.md — Repo-specific contracts](../guides/test-writing-guide.md#repo-specific-contracts).
 
 ---
 

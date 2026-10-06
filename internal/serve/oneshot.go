@@ -99,7 +99,11 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	if logSink == nil {
 		logSink = io.Discard
 	}
-	s, err := store.Open(stateDir)
+	open := store.Open
+	if oc.readOnly {
+		open = store.OpenReadOnly
+	}
+	s, err := open(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("serve.OpenOneshotAvailability: %w", err)
 	}
@@ -151,6 +155,17 @@ type OneshotOption func(*oneshotConfig)
 
 type oneshotConfig struct {
 	deployment *core.Deployment
+	readOnly   bool
+}
+
+// WithOneshotReadOnly opens the existing database read-only
+// (store.OpenReadOnly) instead of creating and migrating it: no
+// statement can write, and a state directory with no database is an
+// error wrapping core.ErrNoDatabase. For the secrets-exposure check,
+// which must write nothing; the status it produces is otherwise the
+// same.
+func WithOneshotReadOnly() OneshotOption {
+	return func(c *oneshotConfig) { c.readOnly = true }
 }
 
 // WithOneshotDeployment passes the deployment the one-shot command

@@ -16,6 +16,19 @@ package testkit
 // caller can diff structurally rather than by wire form. CheckEquivalence
 // consumes the map of surface-name → *core.Page and reports divergence.
 //
+// # Caller declaration
+//
+// SurfaceRequest.Caller (a SurfaceCaller, see surfacecaller.go) is the
+// request's caller declaration; the zero value declares nothing and
+// leaves argv, the child env and the MCP session exactly as before.
+// buildCLIArgs maps it onto `--principal` / `--principal-env`, RunCLI
+// sets a named variable in the CLI child's environment only, and RunMCP
+// sends it as the mcp.PrincipalHeader through DialMCPHTTPCaller; mcpArgs
+// never carries it. Every error text RunCLI and RunMCP return has the
+// declared value replaced by CallerRedactionMarker. The raw-outcome
+// runners and the session whose header changes between calls live in
+// surfacecaller.go.
+//
 // # Assertions and control flow
 //
 // Nothing in this file asserts via testing.TB.Fatalf on wire behaviour:
@@ -143,6 +156,12 @@ type SurfaceRequest struct {
 	// every fresh-query field above — surface validation on both
 	// bindings enforces the exclusion.
 	Cursor string
+
+	// Caller is the caller declaration (see SurfaceCaller): a global
+	// flag on the CLI, the mcp.PrincipalHeader on MCP, never a tool
+	// argument. It is environment rather than a query field, so it is
+	// sent with a Cursor as well. The zero value declares nothing.
+	Caller SurfaceCaller
 }
 
 // SurfaceFilter is one filters[] entry. Value is a *string so absent
@@ -185,6 +204,16 @@ type ServeOptions struct {
 	// removes it). Nil leaves the state directory's connectors.yaml
 	// untouched.
 	Connectors *ConnectorsFixture
+
+	// Secrets, when non-nil, is the secrets file (secrets.go): its
+	// location (default under a test-owned config home, or an override
+	// path) and its run-time admin secret. StartServe writes it before
+	// launching serve, outside StateDir, and appends its pins
+	// (XDG_CONFIG_HOME, RECALL_SECRETS_FILE) after Env in serve's
+	// environment and in ServeHarness.Env, so every runner's child reads
+	// the same file. Env may then set neither variable. Nil leaves
+	// sanitisedServeEnv's pins: no secrets file.
+	Secrets *SecretsFixture
 }
 
 // ServeHarness owns one live `recall serve` subprocess plus the
@@ -207,8 +236,13 @@ type ServeHarness struct {
 	// where the embedder tier is picked from RECALL_EMBEDDER +
 	// tier-specific knobs (RECALL_TEI_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE).
 	// One source of truth: whatever a test passed to ServeOptions.Env
-	// flows into every executor.
+	// flows into every executor. With ServeOptions.Secrets set it also
+	// ends with the secrets file's pins (Secrets.Env).
 	Env []string
+
+	// Secrets is the secrets file StartServe wrote for
+	// ServeOptions.Secrets, or nil.
+	Secrets *WrittenSecrets
 
 	// Cmd is the running subprocess. ProcessState is nil until Close
 	// (or an out-of-band exit) is observed.
@@ -346,12 +380,15 @@ func PickFreePort() (int, error) {
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
 // RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
 // (config.QueryLogEnvVar) are stripped from the parent env before
-// opts.Env is appended, and XDG_CONFIG_HOME is pinned to
-// HarnessConfigHome(). This prevents a stray value on the developer's
+// opts.Env is appended, XDG_CONFIG_HOME is pinned to
+// HarnessConfigHome() and RECALL_SECRETS_FILE (config.SecretsFileEnvVar)
+// to empty. This prevents a stray value on the developer's
 // shell from steering the subprocess into an unreachable backend or the
 // wrong query-log posture, or into reading the developer's real
-// supervisor config; a suite that WANTS a specific embedder tier,
-// query-log posture or config home passes the env vars via opts.Env.
+// supervisor config or secrets file; a suite that WANTS a specific
+// embedder tier, query-log posture or config home passes the env vars
+// via opts.Env, and a secrets file via opts.Secrets (written before
+// launch; its pins are appended after opts.Env).
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	if opts.StateDir == "" {
@@ -391,6 +428,14 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 			return nil, err
 		}
 	}
+	secrets, err := startServeSecrets(tb, opts)
+	if err != nil {
+		return nil, err
+	}
+	env := append([]string(nil), opts.Env...)
+	if secrets != nil {
+		env = append(env, secrets.Env...)
+	}
 
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,
@@ -398,7 +443,7 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		"serve",
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
-	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
+	cmd.Env = append(sanitisedServeEnv(), env...)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	if err := cmd.Start(); err != nil {
@@ -409,7 +454,8 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		MCPPort:         mcpPort,
 		MCPURL:          fmt.Sprintf("http://127.0.0.1:%d", mcpPort),
 		BinPath:         bin,
-		Env:             append([]string(nil), opts.Env...),
+		Env:             env,
+		Secrets:         secrets,
 		Cmd:             cmd,
 		Output:          buf,
 		shutdownTimeout: shutdown,
@@ -469,22 +515,26 @@ func (h *ServeHarness) Close() error {
 // RunCLI automatically, so semantic and hybrid queries route through
 // the same fake/real backend both surfaces do. One source of truth for
 // the wire env: whatever the caller handed StartServe.
+//
+// req.Caller adds its flag (buildCLIArgs) and, for a named variable,
+// sets that variable in this child's environment only. A refusal is an
+// error whose text quotes stderr with the declared value redacted; use
+// RunCLIQueryOutcome for the raw exit code and output.
 func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunCLI: nil harness")
 	}
 	args := buildCLIArgs(h.StateDir, req)
-	cmd := exec.CommandContext(ctx, h.BinPath, args...)
-	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	cmd := cliCommand(ctx, h, args, req.Caller)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String())
+		return nil, req.Caller.redactErr(fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String()))
 	}
 	var page core.Page
 	if err := json.Unmarshal(stdout.Bytes(), &page); err != nil {
-		return nil, fmt.Errorf("decode CLI JSON: %w\n--- stdout ---\n%s", err, stdout.String())
+		return nil, req.Caller.redactErr(fmt.Errorf("decode CLI JSON: %w\n--- stdout ---\n%s", err, stdout.String()))
 	}
 	return &page, nil
 }
@@ -493,8 +543,10 @@ func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 // surface. Order matches cmd/recall/query.go so a reader can cross-
 // check the two. Only cursor-set requests skip the fresh-query flags
 // (surface validation on the CLI would reject them alongside --cursor).
+// The caller declaration's global flag (if any) follows --state-dir,
+// with or without a cursor.
 func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
-	args := []string{"--state-dir", stateDir, "query", "--json"}
+	args := withCallerArgs([]string{"--state-dir", stateDir, "query", "--json"}, req.Caller)
 	if req.Cursor != "" {
 		args = append(args, "--cursor", req.Cursor)
 		// Text and other fresh-query fields are forbidden with cursor;
@@ -576,34 +628,24 @@ func strconvFloat(f float64) string {
 // never receives the default — mcpArgs already drops every fresh-query
 // field, including intent, when Cursor is present. RunCLI does NOT
 // default, mirroring the CLI surface where intent stays optional.
+//
+// req.Caller is sent as the mcp.PrincipalHeader on every request of the
+// session (DialMCPHTTPCaller); with no declaration the session is
+// DialMCPHTTP's. A tool error is an error whose text has the declared
+// value redacted; use RunMCPQueryResult for the raw tool result.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
 	}
-	session, err := DialMCPHTTP(ctx, h.MCPURL)
+	// mcpQueryArgs applies the fresh-query default intent: a cursorless
+	// request lacking an explicit Intent gets DefaultMCPIntent so the
+	// handler's required-on-fresh gate passes.
+	res, err := runMCPToolResult(ctx, h, MCPQueryToolName, mcpQueryArgs(req), req.Caller)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = session.Close() }()
-
-	// Apply the fresh-query default intent before building mcpArgs. Fresh
-	// = empty Cursor; a cursorless request lacking an explicit Intent gets
-	// DefaultMCPIntent so the handler's required-on-fresh gate passes.
-	if req.Cursor == "" && req.Intent == "" {
-		req.Intent = DefaultMCPIntent
-	}
-	args := mcpArgs(req)
-	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
-	defer cancel()
-	res, err := session.CallTool(callCtx, &sdk.CallToolParams{
-		Name:      MCPQueryToolName,
-		Arguments: args,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("recall_query CallTool: %w", err)
-	}
 	if res.IsError {
-		return nil, fmt.Errorf("recall_query tool error: %s", mcpTextOf(res))
+		return nil, req.Caller.redactErr(fmt.Errorf("recall_query tool error: %s", mcpTextOf(res)))
 	}
 	body := mcpTextOf(res)
 	if body == "" {
@@ -611,13 +653,14 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	}
 	var page core.Page
 	if err := json.Unmarshal([]byte(body), &page); err != nil {
-		return nil, fmt.Errorf("decode MCP TextContent: %w\n--- body ---\n%s", err, body)
+		return nil, req.Caller.redactErr(fmt.Errorf("decode MCP TextContent: %w\n--- body ---\n%s", err, body))
 	}
 	return &page, nil
 }
 
 // mcpArgs mirrors internal/mcp.queryArgs field-by-field. Same absent-
-// vs-explicit discipline as buildCLIArgs.
+// vs-explicit discipline as buildCLIArgs. req.Caller is never an
+// argument: it travels only as the header.
 func mcpArgs(req SurfaceRequest) map[string]any {
 	out := map[string]any{}
 	if req.Cursor != "" {
@@ -678,10 +721,19 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 // default. Returns the live *sdk.ClientSession; the caller closes it
 // (session.Close tears the HTTP session down — there is no raw
 // net.Conn to manage over HTTP). This is the single canonical
-// MCP-dial helper.
+// MCP-dial helper; it sends no caller declaration. DialMCPHTTPCaller
+// (surfacecaller.go) is the same dial with the mcp.PrincipalHeader on
+// every request.
 func DialMCPHTTP(ctx context.Context, baseURL string) (*sdk.ClientSession, error) {
+	return dialMCP(ctx, baseURL, nil)
+}
+
+// dialMCP is DialMCPHTTP with the transport's HTTP client; nil keeps the
+// SDK default client.
+func dialMCP(ctx context.Context, baseURL string, httpClient *http.Client) (*sdk.ClientSession, error) {
 	transport := &sdk.StreamableClientTransport{
-		Endpoint: baseURL,
+		Endpoint:   baseURL,
+		HTTPClient: httpClient,
 	}
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    "recall-testkit-surface",
@@ -894,7 +946,9 @@ func sortStrings(s []string) {
 
 // sanitisedServeEnv returns the parent process env with the recall
 // backend selectors stripped, XDG_CONFIG_HOME pinned to
-// HarnessConfigHome(), and a fake-tier default APPENDED:
+// HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
+// RECALL_STATE_DIR stripped, XDG_DATA_HOME pinned to HarnessDataHome(),
+// and a fake-tier default APPENDED:
 // RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
 // process-wide testkit concept table file (EnsureFakeConceptTablePath).
 //
@@ -920,6 +974,21 @@ func sortStrings(s []string) {
 //     pin applies even when the developer's shell leaves the variable unset:
 //     the unset branch would fall back to $HOME/.config. A test that wants a
 //     supervisor config appends SupervisorConfigFixture.Env() via
+//     ServeOptions.Env. RECALL_SECRETS_FILE (config.SecretsFileEnvVar)
+//     is pinned with it, to empty, so the secrets file resolves to
+//     HarnessConfigHome()/recall/secrets.env, which never exists: no
+//     harness child reads a developer's secrets file through either
+//     variable. A test that wants one passes ServeOptions.Secrets or
+//     WrittenSecrets.Env (secrets.go).
+//   - Pin: RECALL_STATE_DIR (config.StateDirEnvVar) is stripped and
+//     XDG_DATA_HOME re-set to HarnessDataHome(), a read-only directory,
+//     so a child that resolves the default state directory (an unknown
+//     command is rejected before cobra parses --state-dir, and its
+//     invocation-log write falls back to the environment) can never land
+//     on the developer's real ~/.local/share/recall: the default resolves
+//     inside HarnessDataHome(), where the resolver cannot create it. An
+//     explicit --state-dir is unaffected (the flag wins); a test that
+//     wants an env-resolved state dir appends RECALL_STATE_DIR via
 //     ServeOptions.Env.
 //
 // Callers that WANT a different tier append their own env vars via
@@ -958,6 +1027,14 @@ func sanitisedServeEnv() []string {
 		config.InvocationLogCapEnvVar: {},
 		// Re-set below to the harness-owned config home.
 		config.ConfigHomeEnvVar: {},
+		// Re-set below to empty, so the secrets path resolves inside the
+		// harness config home, where no secrets file exists.
+		config.SecretsFileEnvVar: {},
+		// Stripped, and XDG_DATA_HOME re-set below to the read-only
+		// harness data home, so no child resolves the real default state
+		// directory.
+		config.StateDirEnvVar: {},
+		xdgDataHomeEnvVar:     {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+3)
@@ -972,7 +1049,8 @@ func sanitisedServeEnv() []string {
 		}
 		out = append(out, kv)
 	}
-	out = append(out, config.ConfigHomeEnvVar+"="+HarnessConfigHome())
+	out = append(out, secretsEnv(HarnessConfigHome(), "")...)
+	out = append(out, xdgDataHomeEnvVar+"="+HarnessDataHome())
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out,
 			"RECALL_EMBEDDER=fake",

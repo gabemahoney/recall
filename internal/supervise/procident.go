@@ -35,6 +35,7 @@ const bootIDPath = procRoot + "/sys/kernel/random/boot_id"
 // procStat is the part of /proc/<pid>/stat the supervisor reads.
 type procStat struct {
 	state     byte   // process state letter; Z and X are dead
+	ppid      int    // parent process ID
 	pgid      int    // process group ID
 	startTime string // start time in clock ticks since boot
 }
@@ -95,15 +96,19 @@ func readProcStat(pid int) (procStat, error) {
 	}
 	// Fields after the command: 3=state 4=ppid 5=pgrp ... 22=starttime.
 	fields := strings.Fields(s[end+1:])
-	const stateIdx, pgrpIdx, startIdx = 0, 2, 19
+	const stateIdx, ppidIdx, pgrpIdx, startIdx = 0, 1, 2, 19
 	if len(fields) <= startIdx || len(fields[stateIdx]) != 1 {
+		return procStat{}, fmt.Errorf("process %d: malformed stat", pid)
+	}
+	ppid, err := strconv.Atoi(fields[ppidIdx])
+	if err != nil {
 		return procStat{}, fmt.Errorf("process %d: malformed stat", pid)
 	}
 	pgid, err := strconv.Atoi(fields[pgrpIdx])
 	if err != nil {
 		return procStat{}, fmt.Errorf("process %d: malformed stat", pid)
 	}
-	return procStat{state: fields[stateIdx][0], pgid: pgid, startTime: fields[startIdx]}, nil
+	return procStat{state: fields[stateIdx][0], ppid: ppid, pgid: pgid, startTime: fields[startIdx]}, nil
 }
 
 // signalVerified sends sig to the recorded process pid only if pid is

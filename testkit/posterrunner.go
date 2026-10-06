@@ -65,9 +65,16 @@ package testkit
 // value with a row in PosterOperations and, for new parameters, fields
 // on PosterRequest with rows in PosterParamSpellings, a decode case in
 // decodePosterOutput and, for a paged result, a case in
-// PosterResult.NextCursor; Epic 16 added lookup that way. Epic 12 adds
-// the caller declaration as a request field the runners pass alongside.
-// The runners and the checker need no other change.
+// PosterResult.NextCursor; Epic 16 added lookup that way. The runners
+// and the checker need no other change.
+//
+// A caller declaration is not a request field: the sibling runners
+// RunCLIPosterCaller and RunMCPPosterCaller (postercaller.go) take it
+// as a SurfaceCaller alongside the same PosterRequest, and build the
+// argv, argument map and decoded result through the same
+// posterCLIArgs, posterMCPArgs and decodePosterOutput, so every
+// operation in PosterOperations, lookup and its continuation cursors
+// included, runs with a declaration without further change.
 //
 // Nothing here fails a testing.TB except the two loaders:
 // runners return transport and decode failures as errors and a

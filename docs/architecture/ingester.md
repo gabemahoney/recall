@@ -1408,41 +1408,102 @@ latch set by another process, does not change a running serve; it
 takes effect at the next start. Serve's `recall_status` reports the
 state resolved at start, so only the CLI ever reports `undetermined`.
 
-Status shows `mode` (`enforced` or `undetermined`) and
-`config_problem` only in a connector deployment or under a config
-error, and the connector health block (§1j) only in a connector
+Status shows `mode` (`enforced` or `undetermined`), `config_problem`
+and `admin_secret` (the admin secret's state,
+[Secrets](engineering-best-practices.md#secrets)) only in a connector
+deployment or under a config error, and the connector health block (§1j) only in a connector
 deployment with an enabled instance. Open-mode status output is
 unchanged.
 
 ### The refusal order
 
 Every message read (`query` in every mode, fresh and continued) and
-every `annotate` passes one gate first. In order:
+every `annotate` passes one gate first. The gate is
+`Deployment.CheckMessageAccess` in
+[`internal/core`](../../internal/core/access.go); it takes the caller's
+declaration (`core.CallerDeclaration`, see
+[Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration)).
+The first step that applies decides:
 
-1. Under a config error, the refusal text is the config error's §1h
-   formatter text, for every caller.
-2. In a connector deployment, the refusal text is
-   `caller identity missing`. No caller can identify itself, so every
-   message read and annotate in a connector deployment stops here.
+- **Step 1, config error.** The refusal text is the config error's
+  §1h formatter text, for every caller, admin included.
+- **Step 2, admin.** In a connector deployment where the admin
+  secret's state is `present`
+  ([Secrets](engineering-best-practices.md#secrets)), a declaration
+  equal to the admin secret proceeds as admin. This compare runs
+  before any other caller check.
+- **Step 4, nothing declared.** The refusal text is
+  `caller identity missing`.
+- **Step 5, anything else declared.** The refusal text is
+  `caller not recognized`. No declared caller is accepted, so a wrong
+  admin secret, a poster ID and any other value all stop here.
 
-In open mode the gate does nothing.
+Step numbers 3 and 6 are reserved: later steps slot into this same
+order without renumbering it. Step 5 is `resolveDeclaredCaller`, the
+one place a non-admin declaration is judged, and the seam where an
+authentication check of the claim goes.
+
+In open mode the gate does nothing: the declaration is ignored and the
+secrets file is not read.
+
+Admin invariants:
+
+- **Constant-time compare.** `adminSecretMatches` hashes the secret and
+  the declaration to SHA-256 digests and compares the digests with
+  `subtle.ConstantTimeCompare`, so the compare time depends on neither
+  value's content nor their common prefix, and there is no early length
+  check: the two fixed-size digests are compared in constant time.
+  (Hashing time grows with the length of the caller's own declaration
+  only.) Neither value nor digest
+  leaves the function.
+- **A wrong secret is an unknown ID.** A declaration that does not
+  match goes on to step 4 or 5 exactly as it would with admin
+  disabled. The refusal value, and so every surface's bytes and exit
+  code, is the same for a wrong secret and an unknown ID. No refusal
+  text mentions admin.
+- **No well-known admin name.** Admin is recognised only by the secret
+  value; there is no reserved ID that means admin, and admin is
+  disabled unless the state is `present`.
+- **Admin sees everything explicitly.** Admin reads through the
+  explicit open visibility decision (`core.OpenVisibility`,
+  [read-path-visibility.md §1](read-path-visibility.md#1-the-decision)).
+  The gate never widens a decision.
+- **Where the secret is read.** CLI `query` and `annotate` use the
+  secrets file read of that invocation; MCP uses serve's start-time
+  read (a change takes effect at the next serve start).
 
 What a refusal carries:
 
 - **Fixed text only.** The texts echo no value: the config error text
-  carries none (§1h), and `caller identity missing` is constant.
-- **Nothing else.** No items, no counts, no `request_id` line. A
-  refused query writes no `query_log` row, and a refusal is not an
-  invocation-log rejection.
+  carries none (§1h), and the two caller texts are constant. No
+  declared value is ever rendered, logged or stored.
+- **Nothing else.** No items, no counts, no `request_id` line. Caller
+  refusals omit the `request_id` line on both surfaces; availability
+  refusals, which come after the gate, keep theirs.
+- **The query log.** While the query log is on, a fresh query refused
+  by a caller refusal (steps 4 and 5) writes one refused `query_log`
+  row: a new request id that is never rendered, the refusal text as
+  the reason, no `query_results` rows, `k` as requested (the default
+  when none is given) and the effective mode (the requested one when
+  it is invalid). The declaration is not
+  part of the row. A refused continuation, a refused `annotate`, and
+  any refused query with logging off write no row. A config-error
+  refusal writes no row and never opens the database. A caller
+  refusal opens an existing database to write its row and never
+  creates one (`core.CheckQueryAccessStateDir`).
+- **Not an invocation-log rejection.** A refusal writes no
+  `invocation_log` row; the five rejection classes are unchanged.
 - **One text, two renderings.** MCP returns the text as a tool error;
   the CLI prints `recall: <text>` on stderr and exits 1. The two are
   byte-identical apart from the `recall: ` prefix, as
   [Surface parity](engineering-best-practices.md#surface-parity)
   requires.
-- **First.** The gate runs before the availability gate, before the
-  ingest gate on annotate, before cursor decode and before any message
-  is read. A continued query with a cursor issued in open mode is
-  refused once the directory becomes a connector deployment.
+- **First.** The gate runs before the availability gate, before any
+  embedder call, before the ingest gate on annotate, before cursor
+  decode and before any message is read. The CLI `query` runs it
+  before it builds its availability provider. A continued query with a
+  cursor issued in open mode is refused once the directory becomes a
+  connector deployment.
 
 ---
 
@@ -2107,7 +2168,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D31  | The latch is set by any recall process that resolves a valid `connectors.yaml` declaring an instance (serve at start; one-shot `query`, `annotate`, `status` on every invocation) and is never cleared (§1i). | Removing or emptying the file can never reopen a directory that has been a connector deployment. |
 | D32  | A config error never widens access: serve refuses to start, CLI `query` and `annotate` refuse for every caller, and `status` exits 0 reporting mode `undetermined` and the problem (§1i). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
 | D33  | Serve resolves its deployment once, at start; edits and latches set by other processes take effect at the next start (§1i). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself. |
-| D34  | Message reads and annotate pass one gate first: the config error, then `caller identity missing`. Refusals are fixed text with no items, counts or `request_id`, write no `query_log` row, are not invocation-log rejections, and run before the availability gate and cursor decode (§1i). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability or a cursor. |
+| D34  | Message reads and annotate pass one gate first: the config error, then the admin secret (constant-time compare), then `caller identity missing`, then `caller not recognized`. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a caller refusal of a fresh query writes a `query_log` row, and only while the query log is on (§1i). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
 | D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only (§1j). | CLI and MCP status agree for the same state with no new persisted field, and every caller may see the block. |

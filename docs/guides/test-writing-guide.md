@@ -16,7 +16,11 @@ alike; the companion self-review checklist is
 Untagged `go test ./...` must NEVER dial real backends, require a GPU, or
 touch release state directories. Tests that need the real TEI or
 llama-server sidecars carry the `release` build tag and run only through
-`make release-validate`.
+`make release-validate`. A test that runs `recall status`, or anything that
+builds it, in process sets `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` to
+closed loopback ports: the availability probes otherwise dial the default
+sidecar ports, where a developer's real sidecars may be listening (see the
+`closedEndpointEnv` helper in `cmd/recall/secrets_test.go`).
 
 ## Core principles
 
@@ -49,6 +53,34 @@ llama-server sidecars carry the `release` build tag and run only through
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **Caller declarations go through the runners.** In capability, parity
+  and refusal tests, never hand-build a `--principal` flag, a child
+  environment or the MCP principal header. The exception is a test whose
+  subject is the declaration mechanism itself: the flag surface
+  (`cmd/recall/principal_flags_test.go`), argv redaction
+  (`TestInvocationLogCLI_PrincipalValuesRedacted`), or the bridge's own
+  forwarding (the `bridgeDeclaration` seam in
+  `test/acceptance/mcp_stdio_test.go`); those build the carrier by hand
+  because the carrier is what they assert. Declare the caller as a `testkit.SurfaceCaller` (`CallerLiteral`,
+  `CallerEnv`, `CallerEnvUnset`, `CallerEnvWithoutFlag`; the zero value
+  declares nothing) on `SurfaceRequest.Caller` or `RefusalOp.Caller`,
+  or pass it to the status siblings (`RunCLIStatusCaller`,
+  `RunCLIStatusOutputCaller`, `RunMCPStatusCaller`,
+  `RunMCPStatusTextCaller`, `StatusCaller`) or the poster siblings
+  (`RunCLIPosterCaller`, `RunMCPPosterCaller`). Tests that inspect a full
+  outcome, accepted or refused, use the raw-outcome runners
+  (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
+  `RunMCPAnnotateResult`); a session whose header changes between
+  calls uses `DialMCPHTTPCaller` and `MCPCallerSession.SetCaller`. The
+  mapping per surface and the redaction contract (runner errors show
+  `CallerRedactionMarker`; raw outcomes are unredacted) are in the
+  `testkit/surfacecaller.go` file comment.
+- **Secrets only through the named variable.** An admin secret is
+  generated at run time (`crypto/rand`), never a constant, never
+  printed, and declared only with `CallerEnv` (the `--principal-env`
+  form), never `CallerLiteral`, so it never reaches argv.
+  `CallerLiteral` is for non-secret values such as placeholder poster
+  IDs and run-time wrong secrets.
 
 ## Repo-specific contracts
 
@@ -136,6 +168,49 @@ llama-server sidecars carry the `release` build tag and run only through
   restriction itself use `store.Unrestricted` and
   `store.RestrictToConversations`. The rules are in
   [read-path-visibility.md](../architecture/read-path-visibility.md).
+- **Secrets are generated at run time and never shown (SR-15.1,
+  SR-15.2).** Every admin secret a test uses comes from the testkit
+  generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong
+  value), `testkit.NewWrongSecret`, `testkit.NewWeakSecret` with a
+  `WeakSecretKind` (table tests range over `testkit.WeakSecretKinds`),
+  `testkit.NewAdminSecretOfLength` and `testkit.SecretWithAt` (a value
+  with a chosen character at a chosen position). Never write a secret as
+  a constant or literal, and never print one: not in `t.Log`, not in a
+  failure message, not in a subtest name. A `testkit.TestSecret` renders
+  as a fixed marker; call `Reveal` only to hand the value to the code
+  under test or to compare bytes. To check that output carries no
+  secret, use `testkit.AssertNoSecrets` (it reports the location and a
+  count, never the value).
+  - A test that needs a secrets file gets it from the testkit, never by
+    building one by hand: `ServeOptions.Secrets` for a serve harness,
+    or `testkit.WriteSecretsFile` with a `testkit.SecretsFixture`
+    (its `Variant` covers the absent, rejected and parse-failure
+    cases). Both write the file with mode 0600 in a test-owned
+    directory outside the state directory, and never touch the
+    developer's real config home.
+  - The admin secret reaches the CLI only through `--principal-env`
+    (`testkit.CallerEnv`), never `--principal` or any other argv slot.
+    `testkit.CallerLiteral` is for non-secret values only (placeholder
+    poster IDs, a `NewWrongSecret` value).
+  - Every helper that launches a recall process keeps the config
+    isolation pins: `XDG_CONFIG_HOME` set to a test-owned directory and
+    `RECALL_SECRETS_FILE` set (empty, or to the test's own file), so no
+    child can read the developer's real secrets file; and
+    `XDG_DATA_HOME` set to a test-owned directory with
+    `RECALL_STATE_DIR` stripped, so a child that resolves the default
+    state directory (an unknown command is rejected before `--state-dir`
+    is parsed, and its invocation-log row goes to the default) can never
+    reach the developer's real state directory. The harness pins
+    `XDG_DATA_HOME` to `testkit.HarnessDataHome()`, a read-only
+    directory where no state directory can be created; `cmd/recall`'s
+    `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`
+    and points `XDG_DATA_HOME` at a package-owned temp dir for every
+    in-process test and re-exec'd child. Pass the harness's environment
+    on (`ServeHarness.Env`, `WrittenSecrets.Env`) rather than building a
+    new one, and in an in-process test call `WrittenSecrets.Setenv`. A
+    new process-launching helper adds all four pins; a test that wants
+    an environment-resolved state directory sets `RECALL_STATE_DIR` to
+    its own temp dir explicitly.
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes

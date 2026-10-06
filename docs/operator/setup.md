@@ -37,6 +37,24 @@ binary to the host, point `embedder.binary` at it, restart the supervisor
 (`recall supervise stop`, then the start command) and repeat the
 [GPU proof](#gpu-proof).
 
+### Writing the secrets file
+
+**Operator-only.** Write recall's secrets file and every secret in it: the
+admin secret, generated and written as in
+[Writing the file](#writing-the-file), with mode 0600 and outside every
+repository. This includes replacing or removing a secret
+([Rotating or removing the admin secret](#rotating-or-removing-the-admin-secret)).
+Agents never create, read, copy or edit the file. An agent checks only the
+file's mode and owner (`ls -l` on its path) and that `recall status` reports
+`admin secret: present`, never the content.
+
+### Running the secrets-exposure check
+
+**Operator-only.** Run the [secrets-exposure check](#secrets-exposure-check)
+against the live secrets file and record its per-location counts in the
+ticket or the rollout notes, never in the repo. Agents never run it against
+the live file.
+
 ---
 
 ## Install
@@ -513,15 +531,19 @@ the shell or session that ran the start command. Its environment holds only:
 | `HOME` | From the caller; required, and must be an absolute path |
 | `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | From the caller, when set and non-empty |
 | `RECALL_STATE_DIR` | From the caller, when set and non-empty |
-| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP` | From the caller, when set and non-empty |
+| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP`, `RECALL_SECRETS_FILE` | From the caller, when set and non-empty |
 
 - The XDG variables locate the control directory, `supervisor.yaml` and the
   default state directory. Run `recall supervise stop` and `recall status`
   with the same values as the start, or they look at different files.
 - `RECALL_STATE_DIR` gives the default state directory when
   `supervisor.yaml` has no `serve.state_dir`.
-- The last row is what the supervisor passes on to serve (see
-  [Child environments](#child-environments)). serve's TEI and LLM endpoints
+- The last row, with `HOME` and `XDG_CONFIG_HOME`, is what the supervisor
+  passes on to serve (see [Child environments](#child-environments)).
+  `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE` locate serve's secrets file;
+  they name a path, never a secret (see
+  [Secrets file location](#secrets-file-location) for why the default location is preferred). serve's
+  TEI and LLM endpoints
   are not among them: the supervisor sets them from `embedder.port` and
   `chunker.port`.
 
@@ -761,6 +783,8 @@ serve:
 | `RECALL_LLM_ENDPOINT` | Derived: `http://127.0.0.1:<chunker.port>` |
 | `RECALL_QUERY_LOG` | Passed through |
 | `RECALL_INVOCATION_LOG_CAP` | Passed through |
+| `XDG_CONFIG_HOME` | Passed through (locates the secrets file; a path, never a secret) |
+| `RECALL_SECRETS_FILE` | Passed through (the secrets-file path override; never a secret) |
 
 The embedder:
 
@@ -913,7 +937,8 @@ this section is the operator how-to.
 
 Configuring any instance makes the state directory a
 [connector deployment](#a-connector-deployment-is-permanent) for good: from
-then on every query and annotate is refused.
+then on every query and annotate is refused unless the caller declares the
+admin secret (see [Secrets file and admin](#3c-secrets-file-and-admin)).
 
 ### Location
 
@@ -957,12 +982,15 @@ PATH    STATE        REASON
 query   operational  -
 ingest  operational  -
 mode: enforced
+admin secret: absent
 CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE
 work       ok     -     2026-10-05T20:25:00Z
 ```
 
 `mode: enforced` means the state directory is a
-[connector deployment](#a-connector-deployment-is-permanent). Every status
+[connector deployment](#a-connector-deployment-is-permanent).
+`admin secret: absent` means no admin secret is written yet (see
+[Secrets file states](#secrets-file-states)). Every status
 field is described under
 [`recall status`](../reference/surfaces.md#connector-deployment-status) in the
 surface reference.
@@ -1039,7 +1067,7 @@ instance data, is a config problem:
   and the line. Under the supervisor, serve is relaunched under the restart
   backoff until the file is fixed.
 - `recall query` and `recall annotate` fail with the same text after
-  `recall: `, for every caller.
+  `recall: `, for every caller, admin included.
 - `recall status` keeps working, exits 0 and reports the problem with
   `mode: undetermined`.
 - `recall poster list`, `recall poster get` and `recall poster lookup` keep
@@ -1066,17 +1094,21 @@ a connector deployment. The mark is never cleared (the
 covers the mark and the refusal order). In a connector deployment:
 
 - every message read (`recall query` in every mode, `recall_query`) and every
-  annotate (`recall annotate`, `recall_annotate`) is refused with
-  `caller identity missing`, because no caller can identify itself;
-- `recall status` and `recall_status` keep working;
+  annotate (`recall annotate`, `recall_annotate`) is refused unless the caller
+  declares the admin secret: with `caller identity missing` when the caller
+  declares nothing, and with `caller not recognized` for any other
+  declaration (see [Admin through the CLI](#admin-through-the-cli));
+- `recall status` and `recall_status` keep working and report the admin
+  secret's state;
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
-  to every caller (see [Privacy and limits](#3b-privacy-and-limits)).
+  to every caller, whatever it declares (see
+  [Privacy and limits](#3b-privacy-and-limits)).
 
 Removing `connectors.yaml` never returns the directory to open mode. With
 instance data in the database, a missing file is the config problem above;
-without it, reads are still refused with `caller identity missing`. The exact
-refusal texts are in
+without it, reads stay gated exactly as above. The refusal order and texts
+are in
 [Connector deployments](../reference/surfaces.md#connector-deployments).
 
 ### The restart rule
@@ -1180,7 +1212,12 @@ through the MCP surface, can enumerate every poster of every connector
 instance, read each poster's name history and find posters by any name they
 have been seen under, with `recall poster list`, `recall poster get` and
 `recall poster lookup` (or `recall_poster_list`, `recall_poster_get` and
-`recall_poster_lookup`). Every caller gets the same poster records. Before ingesting a source, decide whether
+`recall_poster_lookup`). Every caller gets the same poster records, whatever
+it declares: a caller with no declaration, one refused for message reads, and
+admin alike. A declaration (`--principal`, `--principal-env` or the
+`X-Recall-Principal` header) given to a poster read is accepted and ignored,
+never refused; only message reads and annotates check it. Before ingesting a
+source, decide whether
 its posters' names and name changes may be visible to every caller. The
 operations are described in the
 [surface reference](../reference/surfaces.md#poster-records).
@@ -1209,6 +1246,296 @@ complete, with no poster listed twice. Callers that need a consistent answer
 after names may have changed start the lookup again without the cursor. The
 [surface reference](../reference/surfaces.md#poster-lookup-results) describes
 the lookup results.
+
+---
+
+## 3c. Secrets file and admin
+
+recall keeps every secret value in one file of its own, the secrets file.
+It holds one secret, the admin secret: the value that lets the operator
+read every message and annotate in a
+[connector deployment](#a-connector-deployment-is-permanent), where every other
+caller is refused. Writing the file is an
+[operator-only step](#writing-the-secrets-file). The engineering rules behind
+it are in
+[engineering best practices — Secrets](../architecture/engineering-best-practices.md#secrets).
+
+Never provision a recall secret through a platform or pod-wide secrets store
+that injects values into process environments: that puts the value in the
+environment of every program, shell and agent on the host. The secrets file
+is the only place a recall secret lives.
+
+### Secrets file location
+
+- `$XDG_CONFIG_HOME/recall/secrets.env`
+- `~/.config/recall/secrets.env` when `XDG_CONFIG_HOME` is unset or empty
+
+`RECALL_SECRETS_FILE`, when set and non-empty, names another path instead. It
+names a path, never a secret. Prefer the default location: supervised serve
+sees `RECALL_SECRETS_FILE` only when it is set in the environment the
+[start command](#start-command-environment) runs in, and the autostart entry
+runs the start command with the desktop session's environment, not your
+shell's. With the variable set in your shell only, the CLI reads one file and
+supervised serve another, and `recall status` reports a different admin
+secret state from `recall_status`. If you do use it, set it identically
+wherever the start command, the autostart entry and your CLI commands run.
+
+The file must be:
+
+- outside every repository and git work tree (if your config directory is
+  itself in a git work tree, use `RECALL_SECRETS_FILE` for a path outside it),
+  and outside the state directory;
+- a regular file, not a symlink;
+- owned by the user that runs recall;
+- mode 0600 (no group or other permission bit).
+
+A file that breaks any of these is not loaded at all
+([`rejected`](#secrets-file-states)).
+
+### Secrets file format
+
+One entry per line, `KEY=value`. Blank lines and lines starting with `#` are
+ignored. Spaces and tabs around the key and the value are trimmed; the value
+is otherwise taken verbatim (quotes are part of it, and a `#` after the `=` is
+not a comment). A key is an ASCII letter or `_` followed by letters, digits
+and `_`, and may appear only once. The admin secret's key is `admin_secret`.
+Well-formed keys recall does not use are ignored, so a mistyped key reads as
+no admin secret.
+
+### Writing the file
+
+**Operator-only.** Create the file empty with mode 0600, then append the
+admin secret, generated as 32 random bytes in URL-safe base64 without
+padding. Run these in bash, as the user that runs recall:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+mkdir -p "$(dirname "$f")"
+( umask 077 && : >> "$f" )
+chmod 600 "$f"
+printf 'admin_secret=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$f"
+```
+
+The value goes from `openssl` straight into the file. It is never displayed,
+and it never appears on a command line (`printf` is a bash builtin) or in
+your shell history, which records only the command text. Run the last line
+once: a second `admin_secret` line makes the file `rejected`. To replace the
+secret, see
+[Rotating or removing the admin secret](#rotating-or-removing-the-admin-secret).
+
+Do not use plain `openssl rand -base64 32` output: its `+`, `/` and `=`
+characters make the secret `insecure`, and admin stays disabled. The strength
+rule: at least 43 characters, every one from the URL-safe base64 alphabet
+(`A`-`Z`, `a`-`z`, `0`-`9`, `-`, `_`), and not shaped like a poster ID (no
+`<instance>:<native-id>` form), so it can never equal a caller's poster ID.
+The command above always meets it.
+
+Check the file without reading it, and confirm the state. The state line
+appears only in a connector deployment:
+
+```
+ls -l "$f"
+recall status --state-dir <serve.state_dir>
+```
+
+`ls -l` shows `-rw-------` and your user; status shows
+`admin secret: present`. Then restart serve so it reads the file (see
+[When a change takes effect](#when-a-change-takes-effect)):
+
+```
+recall supervise restart serve
+```
+
+### Who reads it
+
+- `recall serve`, once at start, in a connector deployment.
+- `recall query`, `recall annotate` and `recall status`, on every invocation,
+  in a connector deployment or under a
+  [config problem](#invalid-or-missing-file).
+- `recall secrets check-exposure`, the one documented exception, in any
+  deployment (see [Secrets-exposure check](#secrets-exposure-check)).
+
+Nothing reads it in open mode. The poster, ingest, `mcp-stdio` and
+`supervise` commands never read it, and the supervisor never opens it: it
+passes only `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE` to serve, so serve
+finds the same file (see [Child environments](#child-environments)).
+
+### Secrets file states
+
+`recall status` reports the admin secret's state as `admin secret: <state>`
+(`admin_secret.state` in JSON), never the value. `recall status` shows the
+file as the CLI reads it now; `recall_status` shows what serve read at its
+start.
+
+| State | Meaning | Fix |
+|-------|---------|-----|
+| `absent` | No file, no `admin_secret` key, or an empty value. Admin is disabled. | [Write the file](#writing-the-file). If you expected `present`, check the path (`RECALL_SECRETS_FILE`) and the key's spelling. |
+| `rejected` | The file failed a check below and none of it is used. Admin is disabled. | Fix the named problem. |
+| `insecure` | The admin secret fails the strength rule. Admin is disabled. | Replace it with a generated one ([Rotating](#rotating-or-removing-the-admin-secret)). |
+| `present` | The admin secret passes. Admin is enabled. | — |
+
+`rejected` and `insecure` are not errors: the command keeps running with
+admin disabled and writes one line to stderr, which names the file and the
+problem and never a value or its length. serve writes the same line, with the
+prefix `recall serve:`, to its log (`serve.log` under the supervisor). A
+rejected file:
+
+```
+recall: secrets file "<path>" not loaded: <problem>
+recall: secrets file "<path>" not loaded: line <n>: <problem>
+```
+
+| `<problem>` | Fix |
+|-------------|-----|
+| `not a regular file (a symlink, directory or other special file is never loaded)` | Replace it with a regular file at that path. |
+| `not owned by the user running recall` | Recreate it as the user that runs recall. |
+| `group or other permission bits are set (run chmod 600 on it)` | `chmod 600` on it. |
+| `it lies inside the state directory (move it outside)` | Move it; use the default location. |
+| `it lies inside a git work tree (move it outside every repository)` | Move it outside every repository. |
+| `it cannot be read` | Make it readable by its owner. |
+| `the line is not blank, a comment or KEY=value with a valid key` (with `line <n>`) | Fix that line without printing the file; it is usually a stray or wrapped line. Rewriting the file as in [Writing the file](#writing-the-file) also fixes it. |
+| `the line repeats a key of an earlier line` (with `line <n>`) | Keep one line per key. |
+
+An insecure secret:
+
+```
+recall: admin is disabled: the admin secret in the secrets file is insecure; it must be at least 43 characters, all from the URL-safe base64 alphabet (A-Z, a-z, 0-9, '-', '_')
+```
+
+### When a change takes effect
+
+serve reads the file once, at start. A new, rotated or removed secret, and a
+fixed mode or owner, reach MCP (`recall_query`, `recall_annotate`,
+`recall_status`) only after serve restarts:
+
+```
+recall supervise restart serve
+```
+
+The one-shot CLI commands read the file on their next invocation. This is the
+same rule as for [`connectors.yaml`](#the-restart-rule). Revoking a leaked
+admin secret therefore takes both steps: rotate it, then restart serve; until
+the restart, MCP still accepts the old value.
+
+### Rotating or removing the admin secret
+
+**Operator-only.** Write a new file beside the old one with every other line
+kept and a fresh admin secret, then move it into place:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+rm -f "$f.new"
+( umask 077
+  { grep -v -E '^[[:space:]]*admin_secret[[:space:]]*=' "$f" || true
+    printf 'admin_secret=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+  } > "$f.new" ) && mv "$f.new" "$f"
+recall supervise restart serve
+```
+
+To remove the admin secret, run the same commands without the `printf` line.
+Nothing is printed: `grep`'s output goes only to the new file. The first line
+removes any leftover `secrets.env.new`, because `umask` applies only when a
+file is created and a leftover keeps its old mode. Then confirm
+the state with `recall status` as above.
+
+### Admin through the CLI
+
+The operator acts as admin from the CLI by default. Load the secret into a
+variable that exists only for one command, then name that variable with
+`--principal-env`:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall query "release status" --principal-env ADMIN_CALLER --state-dir <serve.state_dir>
+```
+
+`ADMIN_CALLER` is any name you choose; recall has no built-in variable name.
+The value never appears on a command line, on screen or in your shell
+history, and the variable is set only in that one `recall` process. The same
+form works for `recall annotate`.
+
+Never give the admin secret with `--principal`: a command line is visible to
+every process on the host (`ps`), and the secret would sit in that process's
+arguments. Do not mistype the flag either: an unknown flag such as a
+single-dash `-principal=<value>` is echoed in the error message and recorded
+unredacted in [`invocation_log`](#the-invocation-log--evidence-contract). Do
+not `export` the secret in a shell startup file, and never print it.
+
+A wrong value is refused with `caller not recognized`, exactly like any
+unknown caller; nothing says whether a value resembled the admin secret. If a
+correct value is refused, check that status shows `admin secret: present`.
+
+### Optional admin MCP entry
+
+An MCP client can attach as admin through the stdio bridge, with the
+variable's name, never its value, in the entry:
+
+```json
+{
+  "mcpServers": {
+    "recall-admin": {
+      "command": "recall",
+      "args": ["mcp-stdio", "--mcp-port", "7318", "--principal-env", "ADMIN_CALLER"]
+    }
+  }
+}
+```
+
+The client must launch the bridge with `ADMIN_CALLER` set, so the secret is
+in that agent's environment, readable by every tool and shell the agent runs,
+and every call it makes sees everything. Set one up only by hand, as the
+operator, for a session you would trust with your own access, and rotate the
+secret if that environment may have leaked. Agents never set up an admin
+entry, and no MCP config ever contains the secret.
+
+### Secrets-exposure check
+
+**Operator-only.** `recall secrets check-exposure` searches recall's own logs,
+its `query_log`, `query_results` and `invocation_log` tables, status output on
+both surfaces (undeclared and as admin), and the command line and environment
+of the respawn loop, the supervisor and each child for every non-empty value
+in the secrets file, and prints only a count per location. It reads the
+secrets file itself, which makes it the one documented exception to the
+[reader list](#who-reads-it). The locations and output are in the
+[surface reference](../reference/surfaces.md#recall-secrets-check-exposure-cli-only-operator-only).
+
+Run it with recall running under the supervisor, so every location can be
+searched, with the same environment as your other recall commands:
+
+```
+recall secrets check-exposure
+```
+
+It prints one line per location, `<location>: <count>` or
+`<location>: not searched (<reason>)`, and nothing else; it never prints a
+value. It writes nothing (SQLite may create the database's empty `-wal` and
+`-shm` files when serve is not running). Pass `--state-dir` only when the
+state directory is not `serve.state_dir`.
+
+- **Pass:** every location searched and every count `0`; exit 0.
+- **A location `not searched`:** exit 1. The reason says what was missing,
+  such as `admin is not enabled: the admin secret is absent or insecure` or
+  `the recorded process is not running`. Fix it (start the supervisor, make
+  the admin secret `present`) and run the check again.
+- **A count above `0`:** exit 1. A secret is exposed in that location.
+  Rotate it at once
+  ([Rotating or removing the admin secret](#rotating-or-removing-the-admin-secret),
+  including the serve restart), then find how it got there without printing
+  the matching line: the location names where to look. Never read a log file
+  to find it. Delete only rotated `<name>.log.<n>` files; empty the active
+  `<name>.log` in place with `: > <file>` (the same copy-truncate the
+  supervisor uses), never delete it: a running process keeps writing to a
+  deleted log through its open file, so the file stays hidden and keeps
+  growing. Run the check again after the rotation: it
+  searches only the file's current values, so it confirms the new secret is
+  not exposed.
+- **The secrets file cannot be used:** one line on stderr ending
+  `; nothing searched`, exit 1, nothing searched. Fix the file
+  ([Secrets file states](#secrets-file-states)).
+
+Record the counts in the ticket or the rollout notes, never in the repo.
+Agents never run the check against the live secrets file.
 
 ---
 
@@ -2367,7 +2694,10 @@ On startup:
    [Four startup-refusal cases](#four-startup-refusal-cases)).
 3. The database is opened. When `connectors.yaml` declares an instance, the
    state directory is marked a
-   [connector deployment](#a-connector-deployment-is-permanent).
+   [connector deployment](#a-connector-deployment-is-permanent), and the
+   [secrets file](#3c-secrets-file-and-admin) is read. A `rejected` or
+   `insecure` admin secret writes one `recall serve:` line to stderr and
+   serve runs on with admin disabled.
 4. The active model ID is initialized on a fresh state directory.
 5. A cold-start Slack backfill runs (if `slackdump` is configured and no
    Slack items exist).
@@ -2376,8 +2706,9 @@ On startup:
    `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
 8. The MCP surface (`127.0.0.1:7318`) becomes ready.
 
-Serve reads `connectors.yaml` only here; see
-[The restart rule](#the-restart-rule).
+Serve reads `connectors.yaml` and the secrets file only here; see
+[The restart rule](#the-restart-rule) and
+[When a change takes effect](#when-a-change-takes-effect).
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
@@ -2454,9 +2785,13 @@ release-tagged test passed and the deployment is valid to ship.
 ## 11. Query log (`RECALL_QUERY_LOG`)
 
 `recall` records every executed query — and every fresh-query refusal — to the
-state-directory database (`recall.db`, §1). The one exception is the refusal
-of every query in a [connector deployment](#a-connector-deployment-is-permanent),
-which is not recorded. Poster reads (`recall poster list|get|lookup`,
+state-directory database (`recall.db`, §1). The one exception is a refusal for
+a [config problem](#invalid-or-missing-file), which is not recorded. A fresh
+query refused in a [connector deployment](#a-connector-deployment-is-permanent)
+with `caller identity missing` or `caller not recognized` is recorded as one
+refused row with that text as its `refusal_reason` and no `query_results`
+rows; the caller's declaration is never stored. Refused continuations and
+refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
 `recall_poster_list|get|lookup`) are not queries and write no `query_log`
 rows; their
 rejections are still recorded in `invocation_log` (see
@@ -2561,7 +2896,7 @@ per-surface semantics:
 | `surface` | text | Exactly `cli` or `mcp` — never `rest` or `direct`. |
 | `rejection_class` | text | One of the closed five-value set below. |
 | `tool_name` | text, nullable | SQL NULL on CLI rows. On MCP rows, the verbatim attempted tool name — including a hallucinated name the caller invented for an unregistered tool. |
-| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings. MCP: the verbatim raw tool-call arguments JSON. An MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). |
+| `raw_input` | text | CLI: the post-binary argv as a JSON array of strings, with every `--principal` value replaced by `[redacted]` (`--principal`, `[redacted]` and `--principal=[redacted]`); `--principal-env` and the variable name it was given are kept as typed. MCP: the verbatim raw tool-call arguments JSON. An MCP call with no arguments is stored as the literal `{}` (two bytes, no coercion to `""` or `null`). No declared caller value is stored on either surface: the MCP header is never recorded. |
 | `error_text` | text | The exact caller-facing rejection text. CLI: the message after the `recall: ` prefix. MCP: the tool-error `TextContent`, or — for a dispatch rejection — the JSON-RPC error message. |
 
 **The closed five-class set.** `rejection_class` is one of exactly these five,
@@ -2577,6 +2912,13 @@ value exists and no class is ever derived from error prose:
 - `mcp_schema` — a known tool whose arguments failed schema validation.
 - `mcp_handler` — a handler-level validation rejection, after schema validation
   but before the core call.
+
+The [caller refusals](../reference/surfaces.md#caller-refusals)
+(`caller identity missing`, `caller not recognized`) and config-problem
+refusals of a connector deployment are not rejections: they write no
+`invocation_log` row. Both caller-flag rejections (both flags given, or a
+flag on `recall serve`, `recall supervise` or `recall secrets`) are
+`cli_validation` rows.
 
 **Three pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
 call to an unknown JSON-RPC method (a method name the server does not implement,

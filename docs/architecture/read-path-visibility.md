@@ -63,7 +63,11 @@ On every query and annotate entry point:
    resolution and the write.
 
 `QueryPageStateDir` and `AnnotateStateDir` run both checks before they
-open the store, so a refused call creates no database. A refusing
+open the store, so a refused call creates no database.
+`QueryPageStateDir` and `CheckQueryAccessStateDir` may open an existing
+database after a caller refusal, only to write the refused fresh
+query's `query_log` row while the query log is on; they never create
+one, and read no message data. A refusing
 deployment returns its access refusal whatever decision is passed. An
 open decision never bypasses the access gate; it only decides which
 rows a read that passed the gate may see.

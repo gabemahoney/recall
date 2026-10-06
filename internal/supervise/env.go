@@ -24,6 +24,12 @@ package supervise
 // without the legacy Slack tail (it takes serve's no-credentials path);
 // foreground `recall serve` remains the way to run the tail.
 //
+// Serve reads the secrets file itself (config.SecretsFilePath). Its
+// allowlist passes the two variables that locate the file,
+// XDG_CONFIG_HOME and config.SecretsFileEnvVar, so supervised serve and
+// the CLI resolve the same file. Both name a path, never a secret, and
+// the supervisor never opens the file.
+//
 // Library search path: only the embedder's allowlist has one
 // (EmbedderLibraryPathEnvVar), set only when embedder.runtime_lib_dir is
 // configured and then to that directory alone. No other entry can carry a
@@ -108,7 +114,8 @@ type EnvEntry struct {
 // under supervision. Each pass-through name is non-secret. The TEI and
 // LLM endpoints are derived from embedder.port and chunker.port, so serve
 // talks to the sidecars the supervisor runs, on whatever ports they are
-// configured on.
+// configured on. XDG_CONFIG_HOME and the secrets-file override locate
+// the secrets file serve reads (paths only).
 var ServeEnvAllowlist = []EnvEntry{
 	{Name: "HOME", PassThrough: true},
 	{Name: "PATH", Value: ServeEnvPath},
@@ -118,6 +125,8 @@ var ServeEnvAllowlist = []EnvEntry{
 	{Name: config.LLMEndpointEnvVar, From: EnvFromChunkerPort},
 	{Name: config.QueryLogEnvVar, PassThrough: true},
 	{Name: config.InvocationLogCapEnvVar, PassThrough: true},
+	{Name: config.ConfigHomeEnvVar, PassThrough: true},
+	{Name: config.SecretsFileEnvVar, PassThrough: true},
 }
 
 // EmbedderEnvAllowlist is the complete definition of the embedder's

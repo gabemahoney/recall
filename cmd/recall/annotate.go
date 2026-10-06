@@ -41,7 +41,8 @@ import (
 
 // newAnnotateCmd registers the `annotate` subcommand.
 //
-// The global --state-dir flag is inherited from the root command.
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
 func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		source     string
@@ -89,19 +90,31 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Ref:     ref,
 				Tags:    append([]string(nil), rawTags...),
 				Entries: entries,
+				// The caller's declaration (--principal / --principal-env),
+				// resolved once before RunE; core's access gate is its only
+				// reader.
+				Caller: flags.callerDeclaration(),
 			}
 
 			// SR-13 deployment, resolved on EVERY invocation (SR-3.2),
-			// then the SR-11.3 access gate before the availability
+			// then the SR-11.3 caller gate before the availability
 			// provider is opened or consulted. A refusal prints exactly
-			// "recall: <text>" and exits 1, unstamped (no
-			// invocation-log row); no annotation is written. The deployment
-			// also rides into core, whose gate makes the same decision.
+			// "recall: <text>" (no request_id line) and exits 1,
+			// unstamped (no invocation-log row); no annotation is
+			// written. The deployment also rides into core, whose gate
+			// makes the same decision.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
 			}
-			if err := deployment.CheckMessageAccess(); err != nil {
+			// SR-15.1: in a connector deployment or under a config
+			// error the admin secret is read on every invocation (this
+			// command's own read, never serve's), before the caller
+			// gate that compares it (or, under a config error, refuses);
+			// a rejected or insecure secret writes its fixed message to
+			// stderr ahead of any refusal. Open mode reads nothing.
+			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
+			if err := deployment.CheckMessageAccess(req.Caller); err != nil {
 				return err
 			}
 
@@ -123,9 +136,10 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			// SR-12.1 visibility decision: the CLI annotate's one seam
-			// for it. Until callers are resolved (Epics 12-13 substitute
-			// the caller's decision here) it is the explicit open
-			// decision. Core enforces it, after the access gate.
+			// for it. Only open mode and admin pass the caller gate, and
+			// both see everything, so it is the explicit open decision
+			// (later work substitutes accepted callers' decisions here).
+			// Core enforces it, after the caller gate.
 			vis := core.OpenVisibility()
 			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req, vis,
 				core.WithWriteDeployment(deployment),

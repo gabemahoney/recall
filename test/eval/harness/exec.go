@@ -5,7 +5,9 @@ package harness
 // the same core query engine + SR-8 availability gate as serve).
 // The subprocess env pins the fake embedder tier so semantic/hybrid
 // queries embed with the SAME concept table the corpus was drained
-// with.
+// with, and pins the config isolation (XDG_CONFIG_HOME to a fresh
+// per-run directory, RECALL_SECRETS_FILE empty) so the child can never
+// read the developer's real secrets file.
 
 import (
 	"bytes"
@@ -17,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/config"
 )
 
 // Envelope is the subset of the CLI's --json result shape the grader
@@ -139,8 +143,14 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
+	configHome, err := os.MkdirTemp("", "eval-confighome-")
+	if err != nil {
+		return nil, args, fmt.Errorf("harness: config home: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(configHome) }()
+
 	cmd := exec.CommandContext(ctx, e.BinPath, args...)
-	cmd.Env = append(sanitizedEnv(),
+	cmd.Env = append(sanitizedEnv(configHome),
 		"RECALL_EMBEDDER=fake",
 		"RECALL_FAKE_CONCEPT_TABLE="+e.ConceptsPath,
 	)
@@ -159,12 +169,24 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 }
 
 // sanitizedEnv strips recall tier knobs from the inherited env so the
-// executor's explicit fake-tier pins are authoritative.
-func sanitizedEnv() []string {
+// executor's explicit fake-tier pins are authoritative, and replaces the
+// secrets-file locators with the config isolation pins: XDG_CONFIG_HOME
+// set to configHome (a test-owned directory) and RECALL_SECRETS_FILE
+// set empty, so the secrets path resolves inside configHome, where no
+// file exists. The default state directory is pinned the same way:
+// RECALL_STATE_DIR is dropped and XDG_DATA_HOME set to configHome/data,
+// so a child that ever resolved the state directory without the
+// --state-dir flag Args always passes would land inside configHome,
+// never the developer's real ~/.local/share/recall.
+func sanitizedEnv(configHome string) []string {
 	drop := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
 		"RECALL_TEI_ENDPOINT":       {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
+		config.ConfigHomeEnvVar:     {},
+		config.SecretsFileEnvVar:    {},
+		config.StateDirEnvVar:       {},
+		"XDG_DATA_HOME":             {},
 	}
 	var out []string
 	for _, kv := range os.Environ() {
@@ -173,7 +195,11 @@ func sanitizedEnv() []string {
 			out = append(out, kv)
 		}
 	}
-	return out
+	return append(out,
+		config.ConfigHomeEnvVar+"="+configHome,
+		config.SecretsFileEnvVar+"=",
+		"XDG_DATA_HOME="+filepath.Join(configHome, "data"),
+	)
 }
 
 // BuildRecallBinary compiles cmd/recall once into dir and returns the

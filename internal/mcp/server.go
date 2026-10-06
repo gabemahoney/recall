@@ -50,6 +50,16 @@ package mcp
 // at the boundary means an agent sees "cursor is exclusive with
 // mode, k" rather than a generic decode complaint from the codec.
 //
+// # Caller declaration
+//
+// recall_query and recall_annotate read the caller's declaration from the
+// PrincipalHeader of the HTTP request carrying each call (callerFrom) and
+// pass it to core on the request; core's access gate is its only reader.
+// No tool schema has an identity argument, the status and poster tools
+// read no declaration, and no path in this package (handlers, the
+// rejection recorder, the dispatch middleware, panic recovery) logs or
+// records a request header.
+//
 // # No panic path
 //
 // Validation errors return a CallToolResult with IsError=true and a
@@ -193,6 +203,11 @@ const (
 	posterGetToolName    = "recall_poster_get"
 	posterLookupToolName = "recall_poster_lookup"
 )
+
+// StatusToolName is statusToolName for callers outside this package: the
+// operator's secrets-exposure check (cmd/recall) calls the status tool
+// over the local MCP port.
+const StatusToolName = statusToolName
 
 // toolNames is the SINGLE canonical collection of registered MCP tool
 // names for this package (SR-4.1) — the SOLE source for BOTH the
@@ -801,6 +816,21 @@ func recorderFrom(rec []RejectionRecorderFunc) RejectionRecorderFunc {
 	return rec[0]
 }
 
+// callerFrom reads the caller's declaration from the PrincipalHeader of
+// the HTTP request that carried this one tools/call (SR-11.1). It is read
+// on every call and never cached: the SDK attaches each POST's own
+// headers to the requests that POST carries, so two sessions, or two
+// calls on one session, each get their own declaration. A request with no
+// HTTP context (the in-process session) carries none, and an absent or
+// empty header is no declaration. The value goes straight into the core
+// declaration type, which never renders it, and nothing here logs it.
+func callerFrom(req *sdk.CallToolRequest) core.CallerDeclaration {
+	if req == nil || req.Extra == nil || req.Extra.Header == nil {
+		return core.CallerDeclaration{}
+	}
+	return core.DeclareCaller(req.Extra.Header.Get(PrincipalHeader))
+}
+
 // handleQuery decodes recall_query arguments, mirrors the CLI's
 // surface validation, and calls the injected QueryFunc. Errors from
 // argument parsing or validation surface as tool errors (IsError=
@@ -958,6 +988,7 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		MaxTotal:     maxTotal,
 		Cursor:       args.Cursor,
 		HalfLifeDays: halfLifeDays,
+		Caller:       callerFrom(req),
 	})
 	if qerr != nil {
 		// SR-2.3 query-refusal: the reason text stays byte-identical and
@@ -968,10 +999,13 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		// Non-refusal errors keep flowing through reshapeQueryError.
 		//
 		// SR-11.3 access refusal (config error, caller identity
-		// missing): the bare fixed text — no tool-name prefix, no
-		// request_id line — byte-identical to the CLI's text after its
-		// "recall: " prefix. A closure return, so never recorded as an
-		// mcp_handler rejection.
+		// missing, caller not recognized): the bare fixed text — no
+		// tool-name prefix, no request_id line (core logs a refused
+		// fresh query's request id but never returns it), never the
+		// declared value — byte-identical to the CLI's text after its
+		// "recall: " prefix, so a wrong admin secret and an unknown ID
+		// give the same tool result. A closure return, so never
+		// recorded as an mcp_handler rejection.
 		var access *core.AccessRefusalError
 		if errors.As(qerr, &access) {
 			return toolError(access.Text), nil
@@ -1023,6 +1057,7 @@ func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFu
 		Ref:     ref,
 		Tags:    append([]string(nil), args.Tags...),
 		Entries: entries,
+		Caller:  callerFrom(req),
 	})
 	if aerr != nil {
 		// SR-11.3 access refusal: the bare fixed text, as in

@@ -733,7 +733,7 @@ func TestRespawnLoopRestartStepAsOneCommand(t *testing.T) {
 
 func TestRespawnLoopStartCommandCarriesServeSettings(t *testing.T) {
 	t.Parallel()
-	serveVars := []string{config.QueryLogEnvVar, config.InvocationLogCapEnvVar}
+	serveVars := []string{config.QueryLogEnvVar, config.InvocationLogCapEnvVar, config.SecretsFileEnvVar}
 	endpointVars := []string{config.TEIEndpointEnvVar, config.LLMEndpointEnvVar}
 
 	t.Run("set", func(t *testing.T) {
@@ -744,6 +744,7 @@ func TestRespawnLoopStartCommandCarriesServeSettings(t *testing.T) {
 		carried := []string{
 			config.QueryLogEnvVar + "=" + h.Root + "/query-log-" + suffix,
 			config.InvocationLogCapEnvVar + "=4096",
+			config.SecretsFileEnvVar + "=" + h.Root + "/secrets-" + suffix + ".env",
 		}
 		endpoints := []string{
 			config.TEIEndpointEnvVar + "=http://127.0.0.1:1/tei-" + suffix,

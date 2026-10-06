@@ -14,6 +14,12 @@ package core_test
 // on another connection's write lock, and a database the resolver
 // cannot probe fails closed.
 //
+// One table pins which deployments read the secrets file
+// (LoadAdminSecret) and report its state (StatusAdminSecret): a
+// connector deployment and a config error do; open mode and an
+// unresolved (zero) Kind read nothing and report nothing, even with a
+// valid file in place.
+//
 // Not here: the access gate a resolved deployment drives (access_test.go),
 // the latch's store accessors and migration (internal/store), the
 // config problems themselves (internal/config), and the surfaces
@@ -455,5 +461,65 @@ func TestResolveDeploymentStateDir_ProbeFailureFailsClosed(t *testing.T) {
 	var cerr *config.ConnectorsConfigError
 	if errors.As(err, &cerr) {
 		t.Fatalf("probe failure reported as a config problem: %v", err)
+	}
+}
+
+// TestDeployment_LoadAdminSecretReadsOnlyConnectorAndConfigError: with a
+// secrets file in place, LoadAdminSecret loads it, and StatusAdminSecret
+// reports its state, in a connector deployment and under a config error
+// only. In open mode and with a zero Kind the deployment comes back with
+// the zero (absent) admin secret, no message and no status block.
+func TestDeployment_LoadAdminSecretReadsOnlyConnectorAndConfigError(t *testing.T) {
+	files := []struct {
+		name    string
+		fixture testkit.SecretsFixture
+		// state and status are what a reading deployment loads and reports.
+		state       config.AdminSecretState
+		status      availability.AdminSecretState
+		wantMessage bool
+	}{
+		{"valid", testkit.SecretsFixture{}, config.AdminSecretPresent, availability.AdminSecretPresent, false},
+		{"group bits", testkit.SecretsFixture{Variant: testkit.SecretsGroupBits}, config.AdminSecretRejected, availability.AdminSecretRejected, true},
+	}
+	deployments := []struct {
+		kind  core.DeploymentKind
+		reads bool
+	}{
+		{core.DeploymentConnector, true},
+		{core.DeploymentConfigError, true},
+		{core.DeploymentOpen, false},
+		{"", false},
+	}
+	for _, f := range files {
+		t.Run(f.name, func(t *testing.T) {
+			w := testkit.WriteSecretsFile(t, f.fixture)
+			w.Setenv(t)
+			stateDir := t.TempDir()
+			for _, dep := range deployments {
+				got := core.Deployment{Kind: dep.kind}.LoadAdminSecret(stateDir)
+				if got.Kind != dep.kind {
+					t.Errorf("kind %q: LoadAdminSecret changed the kind to %q", dep.kind, got.Kind)
+				}
+				status := got.StatusAdminSecret()
+				if !dep.reads {
+					if s := got.AdminSecret.State(); s != config.AdminSecretAbsent || got.AdminSecret.Message() != "" || got.AdminSecret.Enabled() {
+						t.Errorf("kind %q: read the secrets file: state %v, message %q, enabled %v; want the zero admin secret", dep.kind, s, got.AdminSecret.Message(), got.AdminSecret.Enabled())
+					}
+					if status != nil {
+						t.Errorf("kind %q: StatusAdminSecret = %+v, want nil", dep.kind, *status)
+					}
+					continue
+				}
+				if s := got.AdminSecret.State(); s != f.state {
+					t.Errorf("kind %q: admin secret state %v, want %v", dep.kind, s, f.state)
+				}
+				if hasMsg := got.AdminSecret.Message() != ""; hasMsg != f.wantMessage {
+					t.Errorf("kind %q: message present = %v, want %v", dep.kind, hasMsg, f.wantMessage)
+				}
+				if status == nil || status.State != f.status {
+					t.Errorf("kind %q: StatusAdminSecret = %+v, want state %q", dep.kind, status, f.status)
+				}
+			}
+		})
 	}
 }

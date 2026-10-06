@@ -20,9 +20,10 @@ package main
 //     non-zero, stderr is exactly the one line `recall: <config message>`,
 //     stdout is empty, and no planted value appears anywhere;
 //   - `recall status`, table and --json, exits 0 and reports the mode
-//     `undetermined` and the config problem (file, problem code, key or
-//     line or instance, and the same message the refusals show), with no
-//     planted value.
+//     `undetermined`, the config problem (file, problem code, key or
+//     line or instance, and the same message the refusals show) and the
+//     admin secret `absent` (isolate() pins a config home with no
+//     secrets file), with no planted value.
 //
 // The re-read test proves the per-invocation re-read (SR-3.2) in both
 // directions: fixing the file turns the next query's refusal into
@@ -35,8 +36,9 @@ package main
 //
 // Out of scope here: the core gate's ordering against the availability
 // gate (internal/core), serve's start refusal and the MCP tools
-// (test/acceptance), and the status render of hand-built statuses
-// (status_test.go).
+// (test/acceptance), the status render of hand-built statuses
+// (status_test.go), and the other admin-secret states and their stderr
+// lines under a config error (secrets_readers_test.go).
 
 import (
 	"context"
@@ -212,8 +214,12 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			// Status first: it reports the problem whose message every
 			// refusal must show.
 			st, m := statusJSON(t, stateDir, planted)
-			if got, want := sortedKeys(m), sortedCopy(testkit.StatusTopLevelKeysConfigProblem); !reflect.DeepEqual(got, want) {
+			if got, want := sortedKeys(m), sortedCopy(testkit.StatusTopLevelKeysConfigProblemAdminSecret); !reflect.DeepEqual(got, want) {
 				t.Fatalf("status --json top-level keys = %v, want %v", got, want)
+			}
+			// isolate() pins a config home with no secrets file.
+			if st.AdminSecret == nil || st.AdminSecret.State.String() != testkit.StatusAdminSecretAbsent {
+				t.Fatalf("status --json %s = %+v, want state %q", testkit.StatusFieldAdminSecret, st.AdminSecret, testkit.StatusAdminSecretAbsent)
 			}
 			if got := st.Mode.String(); got != testkit.StatusModeUndetermined {
 				t.Fatalf("status --json %s = %q, want %q", testkit.StatusFieldMode, got, testkit.StatusModeUndetermined)
@@ -253,6 +259,7 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			for _, want := range []string{
 				testkit.StatusTableModePrefix + testkit.StatusModeUndetermined,
 				testkit.StatusTableConfigProblemPrefix + msg,
+				testkit.StatusTableAdminSecretPrefix + testkit.StatusAdminSecretAbsent,
 			} {
 				found := false
 				for _, l := range lines {

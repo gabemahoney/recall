@@ -17,7 +17,10 @@ package supervise_test
 // literal set the case pins; each allowlist's entries are themselves
 // pinned literally (name and kind); only the embedder has a library path;
 // no value holds a compat path segment; and no sentinel name or generated
-// value reaches a child, the state or the logs.
+// value reaches a child, the state or the logs. The two secrets-file
+// locators (XDG_CONFIG_HOME and config.SecretsFileEnvVar) reach serve
+// verbatim when set and are absent when unset or empty, both through the
+// harness and through ServeEnvironment with a stub lookup.
 //
 // Every secret-shaped value is generated at run time, and no failure
 // message in this file prints a value: mismatches are reported by variable
@@ -126,7 +129,8 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 	t.Parallel()
 	// received pins, literally, the variable names each child gets in the
 	// case's polluted environment (RECALL_QUERY_LOG is set empty there,
-	// so serve does not get it).
+	// so serve does not get it; XDG_CONFIG_HOME is the harness's fixture,
+	// always set; RECALL_SECRETS_FILE is set only where secretsFile is).
 	cases := []struct {
 		name    string
 		variant testkit.SupervisorConfigVariant
@@ -135,13 +139,17 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 		// device: the embedder's device under the nvidia-smi stand-in's
 		// default listing (the override when the variant sets one, else
 		// the listing's first MIG device).
-		device   string
-		received map[string][]string
+		device string
+		// secretsFile: the supervisor's environment sets the secrets-file
+		// override (config.SecretsFileEnvVar); otherwise it is unset.
+		secretsFile bool
+		received    map[string][]string
 	}{
 		{
 			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true, device: testkit.SupervisorFixtureGPUDevice,
+			secretsFile: true,
 			received: map[string][]string{
-				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SECRETS_FILE"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"PATH", "LANG"},
 			},
@@ -149,7 +157,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 		{
 			name: "runtime_lib_dir unset", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
 			received: map[string][]string{
-				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP"},
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"PATH", "LANG"},
 			},
@@ -158,7 +166,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.device, tc.received)
+			envRequireExactAllowlists(t, tc.variant, tc.libDir, tc.device, tc.secretsFile, tc.received)
 		})
 	}
 }
@@ -186,6 +194,8 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 				"RECALL_LLM_ENDPOINT from chunker.port",
 				"RECALL_QUERY_LOG pass-through",
 				"RECALL_INVOCATION_LOG_CAP pass-through",
+				"XDG_CONFIG_HOME pass-through",
+				"RECALL_SECRETS_FILE pass-through",
 			},
 		},
 		{
@@ -230,7 +240,93 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 	}
 }
 
-func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, device string, pinnedNames map[string][]string) {
+// TestServeEnvironmentPassesSecretsLocatorsOnlyWhenSet: the two variables
+// that locate the secrets file (XDG_CONFIG_HOME and the override,
+// config.SecretsFileEnvVar) reach serve verbatim when set in the
+// supervisor's environment and are absent when unset or empty, while the
+// rest of serve's environment is the same exact list either way. Built
+// from supervise.ServeEnvironment with a stub lookup, since the harness
+// must always set XDG_CONFIG_HOME to find its config.
+func TestServeEnvironmentPassesSecretsLocatorsOnlyWhenSet(t *testing.T) {
+	t.Parallel()
+	var cfg config.SupervisorConfig
+	cfg.Embedder.Port = 18080
+	cfg.Chunker.Port = 18081
+	base := map[string]string{
+		"HOME":                        "/home/example",
+		"TMPDIR":                      "/tmp/example",
+		config.QueryLogEnvVar:         "/var/example/query.log",
+		config.InvocationLogCapEnvVar: "4096",
+		// Not allowlisted: never passed.
+		envArbitraryVarName: "arbitrary",
+	}
+	baseWant := []string{
+		"HOME=/home/example",
+		"PATH=" + supervise.ServeEnvPath,
+		"LANG=" + supervise.ServeEnvLang,
+		"TMPDIR=/tmp/example",
+		config.TEIEndpointEnvVar + "=http://127.0.0.1:18080",
+		config.LLMEndpointEnvVar + "=http://127.0.0.1:18081",
+		config.QueryLogEnvVar + "=/var/example/query.log",
+		config.InvocationLogCapEnvVar + "=4096",
+	}
+	cases := []struct {
+		name  string
+		extra map[string]string
+		want  []string
+	}{
+		{
+			name: "both set",
+			extra: map[string]string{
+				config.ConfigHomeEnvVar:  "/home/example/.config-alt",
+				config.SecretsFileEnvVar: "/home/example/other/secrets.env",
+			},
+			want: []string{
+				config.ConfigHomeEnvVar + "=/home/example/.config-alt",
+				config.SecretsFileEnvVar + "=/home/example/other/secrets.env",
+			},
+		},
+		{
+			// Verbatim: the supervisor does not resolve a relative override.
+			name:  "override only, relative",
+			extra: map[string]string{config.SecretsFileEnvVar: "rel/secrets.env"},
+			want:  []string{config.SecretsFileEnvVar + "=rel/secrets.env"},
+		},
+		{
+			name:  "config home only",
+			extra: map[string]string{config.ConfigHomeEnvVar: "/home/example/.config-alt"},
+			want:  []string{config.ConfigHomeEnvVar + "=/home/example/.config-alt"},
+		},
+		{name: "both unset"},
+		{
+			name:  "both set empty",
+			extra: map[string]string{config.ConfigHomeEnvVar: "", config.SecretsFileEnvVar: ""},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := map[string]string{}
+			for k, v := range base {
+				env[k] = v
+			}
+			for k, v := range tc.extra {
+				env[k] = v
+			}
+			lookup := func(name string) (string, bool) {
+				v, ok := env[name]
+				return v, ok
+			}
+			got := supervise.ServeEnvironment(cfg, lookup)
+			want := append(append([]string(nil), baseWant...), tc.want...)
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("serve environment:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
+func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVariant, libDir bool, device string, secretsFile bool, pinnedNames map[string][]string) {
 	t.Helper()
 	// Sentinels in the supervisor's environment that no child may get: an
 	// arbitrary variable, each Slack token variable (the Socket Mode app
@@ -264,6 +360,14 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 	}
 	for _, s := range sentinels {
 		supervisorEnv = append(supervisorEnv, s.name+"="+s.value)
+	}
+	// The secrets-file override names a path (never a secret), which serve
+	// must receive verbatim; the supervisor never opens it, so it need not
+	// exist.
+	secretsPath := ""
+	if secretsFile {
+		secretsPath = filepath.Join(t.TempDir(), envGenerated(t, "secrets-")+".env")
+		supervisorEnv = append(supervisorEnv, config.SecretsFileEnvVar+"="+secretsPath)
 	}
 	generated := append([]sentinel(nil), sentinels...)
 	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessVariant(variant), testkit.WithSupervisorHarnessEnv(supervisorEnv...))
@@ -353,6 +457,21 @@ func envRequireExactAllowlists(t *testing.T, variant testkit.SupervisorConfigVar
 	serveEnv := envSplit(t, h.FakeRecordOf(supervise.ChildServe, st.Children[supervise.ChildServe].PID).Env)
 	if serveEnv[config.TEIEndpointEnvVar] == "" || serveEnv[config.LLMEndpointEnvVar] == "" {
 		t.Errorf("serve lacks its sidecar endpoints")
+	}
+	// The two secrets-file locators reach serve verbatim when set (the
+	// harness always sets XDG_CONFIG_HOME, to the config fixture), and the
+	// override is absent when unset.
+	if configHome, ok := h.LookupEnv(config.ConfigHomeEnvVar); !ok || configHome == "" {
+		t.Errorf("harness does not set %s", config.ConfigHomeEnvVar)
+	} else if got, ok := serveEnv[config.ConfigHomeEnvVar]; !ok || got != configHome {
+		t.Errorf("serve's %s (present %v) is not the supervisor's value", config.ConfigHomeEnvVar, ok)
+	}
+	got, has := serveEnv[config.SecretsFileEnvVar]
+	switch {
+	case secretsFile && (!has || got != secretsPath):
+		t.Errorf("serve's %s (present %v) is not the supervisor's value", config.SecretsFileEnvVar, has)
+	case !secretsFile && has:
+		t.Errorf("serve has %s although the supervisor's environment does not set it", config.SecretsFileEnvVar)
 	}
 
 	// No sentinel name or value reaches any child's environment or argv.

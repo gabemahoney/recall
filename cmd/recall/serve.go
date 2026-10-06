@@ -135,7 +135,8 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 //	              for interface stability; wired into a structured
 //	              logger in a later task.
 //
-// The global --state-dir flag is inherited from the root command.
+// The global --state-dir flag is inherited from the root command. The
+// global --principal and --principal-env flags are refused.
 func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		mcpPort  int
@@ -152,6 +153,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// Serve acts for no caller: it reads each caller's declaration
+		// per request from the MCP header, so --principal and
+		// --principal-env are refused before anything starts
+		// (principal.go).
+		Annotations: map[string]string{rejectsCallerFlagsAnnotation: ""},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_ = logLevel // accepted for interface stability; wired in a later task.
 
@@ -262,10 +268,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// instance sets the enforcement latch durably. The result
 			// stays on rt.Deployment, fixed until the next start: the
 			// MCP query and annotate closures gate on it and
-			// recall_status reports its mode.
+			// recall_status reports its mode and admin-secret state.
 			if _, err := rt.ResolveDeployment(runCtx, deploymentConfig); err != nil {
 				return err
 			}
+			// SR-15.1 admin secret, loaded ONCE at start and only in a
+			// connector deployment (open mode never touches the
+			// secrets file). A rejected or insecure secret writes its
+			// fixed message here and serve keeps running with admin
+			// disabled. The secret rides on rt.Deployment into the MCP
+			// query and annotate closures (buildMCPDeps), whose access
+			// gate is its one reader, and recall_status reports its
+			// state; its value never renders (config.Secret).
+			rt.Deployment = loadAdminSecret(rt.Deployment, stateDir, stderr, "recall serve:")
 
 			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
 			// switch as the query log: the recorder is built ONLY when
@@ -722,15 +737,20 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
-		// SR-11.3 access gate on the deployment serve resolved at
-		// start. Core runs it before everything else, the availability
-		// gate included; open mode is a no-op.
+		// SR-11.3 caller gate on the deployment serve resolved at
+		// start, with the admin secret serve read once at start (a
+		// changed secrets file reaches MCP only after a restart). The
+		// caller is the request's own declaration (req.Caller, from
+		// this request's X-Recall-Principal header). Core runs the gate
+		// before everything else, the availability gate and any
+		// embedder call included; open mode is a no-op.
 		opts = append(opts, core.WithDeployment(rt.Deployment))
 		// SR-12.1 visibility decision: this is the MCP surface's one seam
-		// for it. Until callers are resolved (Epics 12-13 substitute the
-		// caller's decision here) every query passes the explicit open
-		// decision. The binding only chooses the decision; core enforces
-		// it, and the access gate above still runs first.
+		// for it. Only open mode and admin pass the caller gate, and
+		// both see everything, so every query passes the explicit open
+		// decision (later work substitutes accepted callers' decisions
+		// here). The binding only chooses the decision; core enforces
+		// it, and the caller gate above still runs first.
 		vis := core.OpenVisibility()
 		return core.QueryPage(ctx, rt.Store, req, vis, opts...)
 	}
@@ -749,16 +769,18 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 // provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-		// SR-11.3 access gate on the deployment serve resolved at
-		// start, ahead of the ingest gate; open mode is a no-op.
+		// SR-11.3 caller gate on the deployment (and admin secret)
+		// serve resolved at start, ahead of the ingest gate; open mode
+		// is a no-op.
 		opts := []core.AnnotateOption{core.WithWriteDeployment(rt.Deployment)}
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
 		// SR-12.1 visibility decision: the MCP annotate's one seam for
-		// it. Until callers are resolved (Epics 12-13 substitute the
-		// caller's decision here) it is the explicit open decision. Core
-		// enforces it, after the access gate above.
+		// it. Only open mode and admin pass the caller gate, so it is
+		// the explicit open decision (later work substitutes accepted
+		// callers' decisions here). Core enforces it, after the caller
+		// gate above.
 		vis := core.OpenVisibility()
 		return core.Annotate(ctx, rt.Store, req, vis, opts...)
 	}

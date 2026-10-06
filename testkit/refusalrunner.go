@@ -31,20 +31,35 @@ package testkit
 // file hand-builds them (SR-18.2). The binary comes from
 // EnsureRecallBinary, and the child env is sanitisedServeEnv plus the
 // harness's recorded env, exactly as RunCLI's: no real backend is
-// dialled. Later work (caller declarations) extends RefusalOp rather
-// than adding parallel executors.
+// dialled.
+//
+// # Caller declarations
+//
+// An op's declaration (RefusalOp.Caller, or Query.Caller on a query op)
+// is mapped exactly as the surface runners map it (surfacecaller.go):
+// the CLI gets its global flag after --state-dir and, for a named
+// variable, that variable in the one child's environment only; MCP sends
+// the mcp.PrincipalHeader on every request of a fresh session. The zero
+// declaration leaves argv, env and session exactly as before. A
+// RefusalResult is a raw outcome like CLIOutcome: its texts are not
+// redacted; the executors' errors are.
+//
+// These executors are for checking the refusal contract (CheckRefusal).
+// The raw-outcome runners in surfacecaller.go (RunCLIQueryOutcome,
+// RunMCPQueryResult, and their annotate siblings) return the full
+// output of an operation that may be accepted or refused, for tests that
+// inspect more than a refusal; both share the argv, env and dial helpers
+// so a declaration reaches each surface identically.
 //
 // Nothing here fails a testing.TB: executors return transport and
 // setup failures as errors, and a refusal (or an unexpected success) as
 // a RefusalResult, so a test pins its own diagnostic.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,6 +88,19 @@ type RefusalOp struct {
 
 	// Annotate is an annotate of one item.
 	Annotate *RefusalAnnotate
+
+	// Caller is the op's caller declaration (see SurfaceCaller), for
+	// either kind of op. A query op may declare through Query.Caller
+	// instead, but not through both. The zero value declares nothing.
+	Caller SurfaceCaller
+}
+
+// caller returns the op's declaration: Caller, or Query.Caller.
+func (op RefusalOp) caller() SurfaceCaller {
+	if op.Caller.IsZero() && op.Query != nil {
+		return op.Query.Caller
+	}
+	return op.Caller
 }
 
 // RefusalAnnotate names the item an annotate targets: ItemID, or
@@ -106,6 +134,9 @@ func (op RefusalOp) String() string {
 func (op RefusalOp) validate() error {
 	if (op.Query == nil) == (op.Annotate == nil) {
 		return errors.New("testkit: RefusalOp needs exactly one of Query and Annotate")
+	}
+	if op.Query != nil && !op.Caller.IsZero() && !op.Query.Caller.IsZero() {
+		return errors.New("testkit: RefusalOp declares a caller in both Caller and Query.Caller")
 	}
 	if a := op.Annotate; a != nil {
 		byID := a.ItemID != 0
@@ -173,8 +204,9 @@ func NewCLIOnlyHarness(stateDir string, env []string) (*ServeHarness, error) {
 
 // RunCLIRefusal runs op as a one-shot CLI subprocess (`recall query
 // --json` or `recall annotate --json`) against h's state directory,
-// with RunCLI's env discipline, and returns what came back. A non-zero
-// exit is a result, not an error; the error is for a failure to run.
+// with RunCLI's env discipline and op's declaration (see the file
+// comment), and returns what came back. A non-zero exit is a result,
+// not an error; the error (redacted) is for a failure to run.
 func RunCLIRefusal(ctx context.Context, h *ServeHarness, op RefusalOp) (RefusalResult, error) {
 	if h == nil {
 		return RefusalResult{}, errors.New("testkit.RunCLIRefusal: nil harness")
@@ -182,37 +214,33 @@ func RunCLIRefusal(ctx context.Context, h *ServeHarness, op RefusalOp) (RefusalR
 	if err := op.validate(); err != nil {
 		return RefusalResult{}, err
 	}
+	c := op.caller()
 	var args []string
 	if op.Query != nil {
-		args = buildCLIArgs(h.StateDir, *op.Query)
+		req := *op.Query
+		req.Caller = c
+		args = buildCLIArgs(h.StateDir, req)
 	} else {
-		args = buildCLIAnnotateArgs(h.StateDir, *op.Annotate)
+		args = buildCLIAnnotateArgs(h.StateDir, *op.Annotate, c)
 	}
-	cmd := exec.CommandContext(ctx, h.BinPath, args...)
-	cmd.Env = append(sanitisedServeEnv(), h.Env...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	code := 0
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
-			return RefusalResult{}, fmt.Errorf("run recall %s: %w", op, err)
-		}
-		code = ee.ExitCode()
+	out, err := runCLIOutcome(ctx, h, op.String(), args, c)
+	if err != nil {
+		return RefusalResult{}, err
 	}
 	return RefusalResult{
 		Surface:  StatusSurfaceCLI,
-		Text:     strings.TrimSuffix(stderr.String(), "\n"),
-		ExitCode: code,
-		Payload:  stdout.Len() > 0,
-		Stdout:   stdout.String(),
+		Text:     strings.TrimSuffix(out.Stderr, "\n"),
+		ExitCode: out.ExitCode,
+		Payload:  out.Stdout != "",
+		Stdout:   out.Stdout,
 	}, nil
 }
 
-// buildCLIAnnotateArgs maps a RefusalAnnotate onto `recall annotate`.
-func buildCLIAnnotateArgs(stateDir string, a RefusalAnnotate) []string {
-	args := []string{"--state-dir", stateDir, "annotate", "--json", "--tag", RefusalAnnotateTag}
+// buildCLIAnnotateArgs maps a RefusalAnnotate and a caller declaration
+// onto `recall annotate`; the declaration's global flag (if any) follows
+// --state-dir, as in buildCLIArgs.
+func buildCLIAnnotateArgs(stateDir string, a RefusalAnnotate, caller SurfaceCaller) []string {
+	args := withCallerArgs([]string{"--state-dir", stateDir, "annotate", "--json", "--tag", RefusalAnnotateTag}, caller)
 	if a.ItemID != 0 {
 		return append(args, strconv.FormatInt(a.ItemID, 10))
 	}
@@ -233,10 +261,12 @@ func mcpAnnotateArgs(a RefusalAnnotate) map[string]any {
 }
 
 // RunMCPRefusal calls op's tool (recall_query or recall_annotate) over
-// h's loopback Streamable HTTP transport and returns what came back. A
-// fresh query without an Intent gets DefaultMCPIntent, as RunMCP does,
-// so the handler's own argument checks pass and the call reaches the
-// gate. A tool error is a result, not an error; the error is for a
+// h's loopback Streamable HTTP transport, on a fresh session sending
+// op's declaration as the mcp.PrincipalHeader (DialMCPHTTP's session
+// when nothing is declared), and returns what came back. A fresh query
+// without an Intent gets DefaultMCPIntent, as RunMCP does, so the
+// handler's own argument checks pass and the call reaches the gate. A
+// tool error is a result, not an error; the error (redacted) is for a
 // failure to call.
 func RunMCPRefusal(ctx context.Context, h *ServeHarness, op RefusalOp) (RefusalResult, error) {
 	if h == nil {
@@ -251,25 +281,14 @@ func RunMCPRefusal(ctx context.Context, h *ServeHarness, op RefusalOp) (RefusalR
 	name := MCPQueryToolName
 	var args map[string]any
 	if op.Query != nil {
-		req := *op.Query
-		if req.Cursor == "" && req.Intent == "" {
-			req.Intent = DefaultMCPIntent
-		}
-		args = mcpArgs(req)
+		args = mcpQueryArgs(*op.Query)
 	} else {
 		name = mcpAnnotateToolName
 		args = mcpAnnotateArgs(*op.Annotate)
 	}
-	session, err := DialMCPHTTP(ctx, h.MCPURL)
+	res, err := runMCPToolResult(ctx, h, name, args, op.caller())
 	if err != nil {
 		return RefusalResult{}, err
-	}
-	defer func() { _ = session.Close() }()
-	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
-	defer cancel()
-	res, err := session.CallTool(callCtx, &sdk.CallToolParams{Name: name, Arguments: args})
-	if err != nil {
-		return RefusalResult{}, fmt.Errorf("%s CallTool: %w", name, err)
 	}
 	text := mcpTextOf(res)
 	return RefusalResult{

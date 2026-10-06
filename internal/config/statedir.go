@@ -61,6 +61,23 @@ func ResolveStateDir(flagVal string) (string, error) {
 	return abs, nil
 }
 
+// StateDirPath applies the same precedence as ResolveStateDir (flag >
+// RECALL_STATE_DIR > documented default) and returns the absolute path,
+// but never touches the filesystem: nothing is created or probed. It is
+// for callers that must write nothing, such as the secrets-exposure
+// check.
+func StateDirPath(flagVal string) (string, error) {
+	raw, source := pickStateDir(flagVal)
+	if raw == "" {
+		return "", fmt.Errorf("state directory: no value from %s and no default resolvable", source)
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("state directory %q (from %s): %w", raw, source, err)
+	}
+	return abs, nil
+}
+
 // pickStateDir implements the precedence rule and returns the chosen raw
 // value along with a human-readable source label used in error messages.
 func pickStateDir(flagVal string) (raw, source string) {

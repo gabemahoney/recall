@@ -29,8 +29,9 @@ package testkit
 // upgrade presence and fields, supervisor presence, and inside the
 // supervisor block down to one child's field, such as
 // supervisor.children[0].backoff.delay; then mode, config_problem
-// presence and fields, such as config_problem.line, and the connector
-// health block down to one entry's field, such as connectors[0].state)
+// presence and fields, such as config_problem.line, admin_secret
+// presence and admin_secret.state, and the connector health block down
+// to one entry's field, such as connectors[0].state)
 // — the SR-10.2
 // acceptance rule "reports which surface diverged" answered concretely.
 //
@@ -39,6 +40,18 @@ package testkit
 // RunCLIStatusOutput and RunMCPStatusText return the surfaces' bytes
 // unmodified for byte-identity checks (status_goldens.go); RunCLIStatus
 // and RunMCPStatus decode those same bytes.
+//
+// # Caller declaration
+//
+// Every runner here has a Caller variant (RunCLIStatusCaller,
+// RunCLIStatusOutputCaller, RunMCPStatusCaller, RunMCPStatusTextCaller,
+// StatusCaller) taking a SurfaceCaller (see surfacecaller.go), mapped
+// exactly as the query runners map SurfaceRequest.Caller: the CLI flag
+// after --state-dir with a named variable in the child's environment
+// only, and the mcp.PrincipalHeader on the MCP session. The plain runners
+// are the Caller variants with the zero declaration, so their argv, env
+// and session are unchanged. Error texts have the declared value
+// replaced by CallerRedactionMarker; the returned output is unredacted.
 
 import (
 	"bytes"
@@ -46,12 +59,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"reflect"
 	"strings"
 	"time"
-
-	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
 )
@@ -79,14 +89,19 @@ const mcpStatusToolName = "recall_status"
 // environment to the resident serve process. A non-zero exit is an
 // error, so a nil error also proves the command exited 0.
 func RunCLIStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
+	return RunCLIStatusCaller(ctx, h, SurfaceCaller{})
+}
+
+// RunCLIStatusCaller is RunCLIStatus with the caller declaration c.
+func RunCLIStatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (availability.Status, error) {
 	var zero availability.Status
-	out, err := RunCLIStatusOutput(ctx, h, true)
+	out, err := RunCLIStatusOutputCaller(ctx, h, true, c)
 	if err != nil {
 		return zero, err
 	}
 	var s availability.Status
 	if err := json.Unmarshal(out, &s); err != nil {
-		return zero, fmt.Errorf("decode CLI status JSON: %w\n--- stdout ---\n%s", err, out)
+		return zero, c.redactErr(fmt.Errorf("decode CLI status JSON: %w\n--- stdout ---\n%s", err, out))
 	}
 	return s, nil
 }
@@ -100,20 +115,25 @@ func RunCLIStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 // it needs no resident serve, so this works on a harness whose serve has
 // been closed.
 func RunCLIStatusOutput(ctx context.Context, h *ServeHarness, asJSON bool) ([]byte, error) {
+	return RunCLIStatusOutputCaller(ctx, h, asJSON, SurfaceCaller{})
+}
+
+// RunCLIStatusOutputCaller is RunCLIStatusOutput with the caller
+// declaration c.
+func RunCLIStatusOutputCaller(ctx context.Context, h *ServeHarness, asJSON bool, c SurfaceCaller) ([]byte, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunCLIStatusOutput: nil harness")
 	}
-	args := []string{"--state-dir", h.StateDir, "status"}
+	args := withCallerArgs([]string{"--state-dir", h.StateDir, "status"}, c)
 	if asJSON {
 		args = append(args, "--json")
 	}
-	cmd := exec.CommandContext(ctx, h.BinPath, args...)
-	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	cmd := cliCommand(ctx, h, args, c)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("recall status: %w\n--- stderr ---\n%s", err, stderr.String())
+		return nil, c.redactErr(fmt.Errorf("recall status: %w\n--- stderr ---\n%s", err, stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -125,14 +145,20 @@ func RunCLIStatusOutput(ctx context.Context, h *ServeHarness, asJSON bool) ([]by
 // CallTool is only session-stateful and the runner has no reason to
 // share a session across surfaces.
 func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, error) {
+	return RunMCPStatusCaller(ctx, h, SurfaceCaller{})
+}
+
+// RunMCPStatusCaller is RunMCPStatus with the caller declaration c, sent
+// as the header on the call's session.
+func RunMCPStatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (availability.Status, error) {
 	var zero availability.Status
-	body, err := RunMCPStatusText(ctx, h)
+	body, err := RunMCPStatusTextCaller(ctx, h, c)
 	if err != nil {
 		return zero, err
 	}
 	var s availability.Status
 	if err := json.Unmarshal([]byte(body), &s); err != nil {
-		return zero, fmt.Errorf("decode MCP status: %w\n--- body ---\n%s", err, body)
+		return zero, c.redactErr(fmt.Errorf("decode MCP status: %w\n--- body ---\n%s", err, body))
 	}
 	return s, nil
 }
@@ -142,26 +168,21 @@ func RunMCPStatus(ctx context.Context, h *ServeHarness) (availability.Status, er
 // byte-identity checks against goldens. A tool error or an empty
 // TextContent is an error.
 func RunMCPStatusText(ctx context.Context, h *ServeHarness) (string, error) {
+	return RunMCPStatusTextCaller(ctx, h, SurfaceCaller{})
+}
+
+// RunMCPStatusTextCaller is RunMCPStatusText with the caller declaration
+// c, sent as the header on the call's session.
+func RunMCPStatusTextCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (string, error) {
 	if h == nil {
 		return "", errors.New("testkit.RunMCPStatusText: nil harness")
 	}
-	session, err := DialMCPHTTP(ctx, h.MCPURL)
+	res, err := runMCPToolResult(ctx, h, mcpStatusToolName, map[string]any{}, c)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = session.Close() }()
-
-	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
-	defer cancel()
-	res, err := session.CallTool(callCtx, &sdk.CallToolParams{
-		Name:      mcpStatusToolName,
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		return "", fmt.Errorf("%s CallTool: %w", mcpStatusToolName, err)
-	}
 	if res.IsError {
-		return "", fmt.Errorf("%s tool error: %s", mcpStatusToolName, mcpTextOf(res))
+		return "", c.redactErr(fmt.Errorf("%s tool error: %s", mcpStatusToolName, mcpTextOf(res)))
 	}
 	body := mcpTextOf(res)
 	if body == "" {
@@ -181,17 +202,23 @@ func RunMCPStatusText(ctx context.Context, h *ServeHarness) (string, error) {
 // callers may inspect either surface's decoded result for a targeted
 // assertion without re-running.
 func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Status, error) {
+	return StatusCaller(ctx, h, SurfaceCaller{})
+}
+
+// StatusCaller is Status with the caller declaration c sent on both
+// surfaces.
+func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[string]availability.Status, error) {
 	if h == nil {
 		return nil, errors.New("testkit.Status: nil harness")
 	}
 	// Sequential fan-out. Concurrency would race the same resident
 	// process — SR-10.2 does not require it and a serial pass keeps
 	// the failure output easy to read.
-	cliStatus, err := RunCLIStatus(ctx, h)
+	cliStatus, err := RunCLIStatusCaller(ctx, h, c)
 	if err != nil {
 		return nil, fmt.Errorf("cli: %w", err)
 	}
-	mcpStatus, err := RunMCPStatus(ctx, h)
+	mcpStatus, err := RunMCPStatusCaller(ctx, h, c)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: %w", err)
 	}
@@ -212,7 +239,8 @@ func Status(ctx context.Context, h *ServeHarness) (map[string]availability.Statu
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, Connectors). The diff
+// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, AdminSecret,
+// Connectors). The diff
 // walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code" or
@@ -263,7 +291,7 @@ type statusDiff struct {
 
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, upgrade, supervisor, mode,
-// config_problem, connectors) and returns
+// config_problem, admin_secret, connectors) and returns
 // the first diverging field. Optional sub-objects are checked for
 // presence before their fields; a presence difference reports
 // "nil" / "present".
@@ -285,6 +313,9 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	w.quoted(StatusFieldMode, a.Mode.String(), b.Mode.String())
 	if w.presence(StatusFieldConfigProblem, a.ConfigProblem != nil, b.ConfigProblem != nil) {
 		w.configProblem(StatusFieldConfigProblem, a.ConfigProblem, b.ConfigProblem)
+	}
+	if w.presence(StatusFieldAdminSecret, a.AdminSecret != nil, b.AdminSecret != nil) {
+		w.quoted(StatusFieldAdminSecret+"."+AdminSecretFieldState, a.AdminSecret.State.String(), b.AdminSecret.State.String())
 	}
 	if w.presence(StatusFieldConnectors, a.Connectors != nil, b.Connectors != nil) {
 		w.connectors(StatusFieldConnectors, a.Connectors, b.Connectors)

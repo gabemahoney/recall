@@ -55,11 +55,16 @@ const (
 // mode strings are a validation error. E4 lands hybrid: text + hybrid
 // runs both retrieval legs against the shared filtered population and
 // fuses via reciprocal-rank fusion in the core (fuseRRF).
+//
+// Caller is the caller's declaration (caller.go). QueryPage copies its
+// PageRequest.Caller here so the access gate inside Query sees the same
+// declaration; the zero value is no declaration.
 type QueryRequest struct {
 	Filter Filter
 	K      int
 	Text   string
 	Mode   coretype.RetrievalMode
+	Caller CallerDeclaration
 }
 
 // ErrUnknownMode is the sentinel returned when Mode is a value not in
@@ -296,9 +301,10 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// SR-11.3 access gate (steps 1 and 4): before the availability gate,
-	// mode resolution and any store read. No-op in open mode.
-	if err := checkAccessGate(cfg.deployment); err != nil {
+	// SR-11.3 caller gate (access.go): before the availability gate,
+	// any embedder access, mode resolution and any store read. No-op in
+	// open mode.
+	if err := checkAccessGate(cfg.deployment, req.Caller); err != nil {
 		return nil, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before

@@ -42,10 +42,40 @@ package acceptance
 // empty — so every surface must OMIT the id: CLI emits no request_id
 // stderr line, MCP's payload is byte-identical to the bare reason.
 // Absence is asserted explicitly.
+//
+// # Caller refusals in a connector deployment (SR-11.3, SR-18.5)
+//
+// The second half of this file runs `recall serve` on a connector
+// deployment (Epic 10's connector fixture, fake sidecars only) with a
+// secrets file holding a run-time admin secret (ServeOptions.Secrets).
+// The admin secret, and the wrong secret, are declared only through the
+// named-variable form (testkit.CallerEnv), never on argv. Pinned:
+//
+//   - "caller identity missing", "caller not recognized" (a poster ID)
+//     and a wrong secret on both surfaces: no CLI request_id line, and
+//     the MCP text is the bare reason;
+//   - logging on: each refused fresh query writes exactly one refused
+//     query_log row per surface, with a well-formed request_id (never
+//     shown on the surface) and the refusal text as reason, and no
+//     query_results rows; a refused continuation writes none;
+//   - logging off on serve: an MCP caller refusal writes no row;
+//   - embedder down: undeclared is refused "caller identity missing"
+//     (the caller check runs before the availability gate), while admin
+//     gets the availability refusal with the placement pinned above;
+//   - a config-error refusal (CLI only: serve refuses to start) writes
+//     no row while logging is on, for undeclared, unknown and admin
+//     callers alike: nothing is written under an invalid config.
+//
+// Refusal bytes, modes, sessions and the invocation log are the
+// caller-refusal acceptance test's; this file pins placement and rows.
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -170,6 +200,14 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 // continuation before any retrieval touches the (empty) keyset position.
 func mintPreFeatureCursor(t *testing.T) string {
 	t.Helper()
+	return mintBrowseCursor(t, "")
+}
+
+// mintBrowseCursor builds the browse-mode continuation cursor described
+// on mintPreFeatureCursor, carrying requestID ("" for the pre-feature
+// shape), and checks that it decodes back to that id.
+func mintBrowseCursor(t *testing.T, requestID string) string {
+	t.Helper()
 	payload := &core.CursorPayload{
 		Query: core.NormalizedQuery{
 			Mode:     coretype.RetrievalModeBrowse,
@@ -180,20 +218,22 @@ func mintPreFeatureCursor(t *testing.T) string {
 		Delivered:     0, // quota = MaxTotal - 0 > 0 → reaches the gate
 		// Position zero value: the keyset anchor is never consulted
 		// because the SR-8 gate refuses before retrieval runs.
-		// RequestID intentionally empty → pre-feature shape.
+		// An empty RequestID is the pre-feature shape.
+		RequestID: requestID,
 	}
 	token, err := core.EncodeCursor(payload)
 	if err != nil {
-		t.Fatalf("encode pre-feature cursor: %v", err)
+		t.Fatalf("encode browse cursor: %v", err)
 	}
-	// Guard the seam: the token MUST decode back to an empty id, else the
-	// omission assertions would be vacuous.
+	// Guard the seam: the token MUST decode back to the given id (empty
+	// for the pre-feature cursor), else the omission assertions would be
+	// vacuous.
 	rt, err := core.DecodeCursor(token)
 	if err != nil {
-		t.Fatalf("decode pre-feature cursor: %v", err)
+		t.Fatalf("decode browse cursor: %v", err)
 	}
-	if rt.RequestID != "" {
-		t.Fatalf("pre-feature cursor carries a request-id %q; omission case would be vacuous", rt.RequestID)
+	if rt.RequestID != requestID {
+		t.Fatalf("browse cursor decodes to request-id %q, want %q; the omission cases would be vacuous", rt.RequestID, requestID)
 	}
 	return token
 }
@@ -368,5 +408,407 @@ func assertMCPRefusalBareReasonNoID(t *testing.T, res *sdk.CallToolResult, wantR
 	}
 	if got := mcpText(res); got != wantReason {
 		t.Errorf("MCP empty-id refusal text = %q; want bare reason %q byte-identical (no id line)", got, wantReason)
+	}
+}
+
+// -----------------------------------------------------------------------
+// Caller refusals in a connector deployment
+// -----------------------------------------------------------------------
+
+const (
+	// placementCallerVar is the variable a named-variable declaration
+	// (testkit.CallerEnv) sets in the one CLI child; over MCP its value
+	// is sent as the caller header. The admin secret and the wrong
+	// secret travel only this way, never on argv.
+	placementCallerVar = "RECALL_PLACEMENT_TEST_CALLER"
+
+	// connectorPlacementTimeout bounds one connector-deployment test.
+	connectorPlacementTimeout = 2 * time.Minute
+)
+
+// callerRefusalCase is one refused declaration and its fixed refusal
+// text.
+type callerRefusalCase struct {
+	name   string
+	caller testkit.SurfaceCaller
+	want   string
+}
+
+// connectorCallerRefusalCases are the three refused declarations in a
+// connector deployment with admin enabled: nothing declared, a poster ID
+// and a run-time wrong secret (refused like the poster ID).
+func connectorCallerRefusalCases(t *testing.T, h *testkit.ServeHarness) []callerRefusalCase {
+	t.Helper()
+	wrong := testkit.NewWrongSecret(t, h.Secrets.AdminSecret)
+	return []callerRefusalCase{
+		{"caller identity missing", testkit.SurfaceCaller{}, core.RefusalCallerIdentityMissing},
+		{"poster id not recognized", testkit.CallerLiteral(testkit.ContractPosterID), core.RefusalCallerNotRecognized},
+		{"wrong secret not recognized", testkit.CallerEnv(placementCallerVar, wrong.Reveal()), core.RefusalCallerNotRecognized},
+	}
+}
+
+// placementAdmin declares secrets' admin secret through the named
+// variable.
+func placementAdmin(secrets *testkit.WrittenSecrets) testkit.SurfaceCaller {
+	return testkit.CallerEnv(placementCallerVar, secrets.AdminSecret.Reveal())
+}
+
+// startConnectorPlacementServe starts serve on a fresh connector
+// deployment (one JSONL instance whose source need not exist: no
+// assertion reads its cycles) with a valid secrets file holding a fresh
+// strong admin secret, and requires the database serve created.
+func startConnectorPlacementServe(t *testing.T, env []string) *testkit.ServeHarness {
+	t.Helper()
+	h, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:   t.TempDir(),
+		Env:        env,
+		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Secrets:    &testkit.SecretsFixture{},
+	})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+	requirePlacementDatabase(t, h.StateDir)
+	return h
+}
+
+// requirePlacementDatabase fails unless stateDir already holds a
+// database file. A refusal logs only into an existing database, and the
+// row readers would otherwise create one, so a "no row" assertion over
+// a missing database would be vacuous.
+func requirePlacementDatabase(t *testing.T, stateDir string) {
+	t.Helper()
+	info, err := os.Stat(config.DBPath(stateDir))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("test invariant: %s holds no database file (err %v)", stateDir, err)
+	}
+}
+
+// newPlacementRequestID returns a fresh well-formed v4 request id.
+func newPlacementRequestID(t *testing.T) string {
+	t.Helper()
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("crypto/rand: %v", err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	if !testkit.WellFormedRequestID(id) {
+		t.Fatalf("generated request id %q is not well-formed", id)
+	}
+	return id
+}
+
+// addedQueryLogRows runs op and returns the query_log rows of stateDir
+// it added (ids above the largest one before).
+func addedQueryLogRows(t *testing.T, ctx context.Context, stateDir string, op func()) []testkit.QueryLogEntry {
+	t.Helper()
+	before, err := testkit.ReadQueryLogStateDir(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("read query_log before: %v", err)
+	}
+	var last int64
+	for _, r := range before {
+		last = max(last, r.ID)
+	}
+	op()
+	after, err := testkit.ReadQueryLogStateDir(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("read query_log after: %v", err)
+	}
+	var added []testkit.QueryLogEntry
+	for _, r := range after {
+		if r.ID > last {
+			added = append(added, r)
+		}
+	}
+	return added
+}
+
+// assertOneRefusedRow pins the one refused query_log row a refused
+// fresh query writes while logging is on: surface, refused, the refusal
+// text as reason, the query text, a well-formed request_id that the
+// surface's output (shown) never carries, and no query_results rows.
+func assertOneRefusedRow(t *testing.T, ctx context.Context, stateDir string, added []testkit.QueryLogEntry, surface core.Surface, wantReason, shown string) {
+	t.Helper()
+	if len(added) != 1 {
+		t.Fatalf("refused fresh %s query added %d query_log rows; want exactly 1", surface, len(added))
+	}
+	r := added[0]
+	if r.Surface != surface {
+		t.Errorf("row surface = %q; want %q", r.Surface, surface)
+	}
+	if !r.Refused {
+		t.Errorf("row refused = false; want true")
+	}
+	if !r.RefusalReason.Valid || r.RefusalReason.String != wantReason {
+		t.Errorf("row refusal_reason = %+v; want %q", r.RefusalReason, wantReason)
+	}
+	if !r.Text.Valid || r.Text.String != refusalIDPlacementQueryText {
+		t.Errorf("row text = %+v; want %q", r.Text, refusalIDPlacementQueryText)
+	}
+	if !testkit.WellFormedRequestID(r.RequestID) {
+		t.Errorf("row request_id %q is not a well-formed v4 UUID", r.RequestID)
+	} else if strings.Contains(shown, r.RequestID) {
+		t.Errorf("the %s refusal shows the logged request_id; a caller refusal shows none", surface)
+	}
+	results, err := testkit.ReadQueryResultsStateDir(ctx, stateDir, r.ID)
+	if err != nil {
+		t.Fatalf("read query_results: %v", err)
+	}
+	if len(results) != 0 {
+		t.Errorf("refused row has %d query_results rows; want 0", len(results))
+	}
+}
+
+// runRefusedCLIOutcome runs `recall query` for req through the raw
+// outcome runner and requires a non-zero exit. Generated secrets are
+// replaced by testkit.TestSecretMarker in the returned outcome, so no
+// failure message can print one (the never-exposed test owns proving
+// they are absent).
+func runRefusedCLIOutcome(t *testing.T, ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest, secrets ...testkit.TestSecret) testkit.CLIOutcome {
+	t.Helper()
+	runCtx, cancel := context.WithTimeout(ctx, refusalIDPlacementCLITimeout)
+	defer cancel()
+	out, err := testkit.RunCLIQueryOutcome(runCtx, h, req)
+	if err != nil {
+		t.Fatalf("CLI query (%v): %v", req.Caller, err)
+	}
+	out.Stdout = scrubPlacementSecrets(out.Stdout, secrets)
+	out.Stderr = scrubPlacementSecrets(out.Stderr, secrets)
+	if out.ExitCode == 0 {
+		t.Fatalf("CLI query (%v): exit 0; want a refusal\n--- stderr ---\n%s", req.Caller, out.Stderr)
+	}
+	return out
+}
+
+// runRefusedMCPResult calls recall_query for req through the raw result
+// runner, with generated secrets scrubbed from its text as above.
+func runRefusedMCPResult(t *testing.T, ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest, secrets ...testkit.TestSecret) *sdk.CallToolResult {
+	t.Helper()
+	runCtx, cancel := context.WithTimeout(ctx, refusalIDPlacementMCPTimeout)
+	defer cancel()
+	res, err := testkit.RunMCPQueryResult(runCtx, h, req)
+	if err != nil {
+		t.Fatalf("MCP recall_query (%v): %v", req.Caller, err)
+	}
+	for _, c := range res.Content {
+		if tc, ok := c.(*sdk.TextContent); ok {
+			tc.Text = scrubPlacementSecrets(tc.Text, secrets)
+		}
+	}
+	return res
+}
+
+// scrubPlacementSecrets replaces every generated secret value in s by
+// testkit.TestSecretMarker.
+func scrubPlacementSecrets(s string, secrets []testkit.TestSecret) string {
+	for _, sec := range secrets {
+		if !sec.IsZero() {
+			s = strings.ReplaceAll(s, sec.Reveal(), testkit.TestSecretMarker)
+		}
+	}
+	return s
+}
+
+// assertCLICallerRefusal pins a caller refusal's CLI placement: the
+// reason on stderr and no request_id line.
+func assertCLICallerRefusal(t *testing.T, out testkit.CLIOutcome, wantReason string) {
+	t.Helper()
+	assertCLIRefusalReasonBytes(t, []byte(out.Stderr), wantReason)
+	assertCLINoRequestIDLine(t, []byte(out.Stderr))
+}
+
+// TestRefusalRequestID_CallerRefusals_ConnectorDeployment: with the
+// query log on, each caller refusal shows no request_id on either
+// surface, a refused fresh query writes exactly one refused row per
+// surface, and a refused continuation (of a cursor that carries an id)
+// writes none and shows no id.
+func TestRefusalRequestID_CallerRefusals_ConnectorDeployment(t *testing.T) {
+	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
+	h := startConnectorPlacementServe(t, env)
+	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
+	defer cancel()
+
+	cursorID := newPlacementRequestID(t)
+	cursor := mintBrowseCursor(t, cursorID)
+	secrets := []testkit.TestSecret{h.Secrets.AdminSecret}
+
+	for _, tc := range connectorCallerRefusalCases(t, h) {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := testkit.SurfaceRequest{Text: refusalIDPlacementQueryText, Caller: tc.caller}
+			cont := testkit.SurfaceRequest{Cursor: cursor, Caller: tc.caller}
+
+			t.Run("cli fresh", func(t *testing.T) {
+				var out testkit.CLIOutcome
+				added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+					out = runRefusedCLIOutcome(t, ctx, h, fresh, secrets...)
+				})
+				assertCLICallerRefusal(t, out, tc.want)
+				assertOneRefusedRow(t, ctx, h.StateDir, added, core.SurfaceCLI, tc.want, out.Stdout+out.Stderr)
+			})
+
+			t.Run("mcp fresh", func(t *testing.T) {
+				var res *sdk.CallToolResult
+				added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+					res = runRefusedMCPResult(t, ctx, h, fresh, secrets...)
+				})
+				assertMCPRefusalBareReasonNoID(t, res, tc.want)
+				assertOneRefusedRow(t, ctx, h.StateDir, added, core.SurfaceMCP, tc.want, mcpText(res))
+			})
+
+			t.Run("cli continuation", func(t *testing.T) {
+				var out testkit.CLIOutcome
+				added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+					out = runRefusedCLIOutcome(t, ctx, h, cont, secrets...)
+				})
+				assertCLICallerRefusal(t, out, tc.want)
+				if strings.Contains(out.Stderr, cursorID) {
+					t.Errorf("CLI continuation refusal shows the cursor's request_id\n--- stderr ---\n%s", out.Stderr)
+				}
+				if len(added) != 0 {
+					t.Errorf("refused CLI continuation added %d query_log rows; want 0", len(added))
+				}
+			})
+
+			t.Run("mcp continuation", func(t *testing.T) {
+				var res *sdk.CallToolResult
+				added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+					res = runRefusedMCPResult(t, ctx, h, cont, secrets...)
+				})
+				assertMCPRefusalBareReasonNoID(t, res, tc.want)
+				if len(added) != 0 {
+					t.Errorf("refused MCP continuation added %d query_log rows; want 0", len(added))
+				}
+			})
+		})
+	}
+}
+
+// TestRefusalRequestID_CallerRefusals_LoggingOffServe: with the query
+// log off on serve, an MCP caller refusal of a fresh query writes no
+// row. (The CLI's off case is cmd/recall's query-log switch test.)
+func TestRefusalRequestID_CallerRefusals_LoggingOffServe(t *testing.T) {
+	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOff)
+	h := startConnectorPlacementServe(t, env)
+	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
+	defer cancel()
+	secrets := []testkit.TestSecret{h.Secrets.AdminSecret}
+
+	for _, tc := range connectorCallerRefusalCases(t, h) {
+		t.Run(tc.name, func(t *testing.T) {
+			var res *sdk.CallToolResult
+			added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+				res = runRefusedMCPResult(t, ctx, h,
+					testkit.SurfaceRequest{Text: refusalIDPlacementQueryText, Caller: tc.caller}, secrets...)
+			})
+			assertMCPRefusalBareReasonNoID(t, res, tc.want)
+			if len(added) != 0 {
+				t.Errorf("MCP refusal with the query log off added %d query_log rows; want 0", len(added))
+			}
+		})
+	}
+}
+
+// TestRefusalRequestID_CallerCheckBeforeAvailability: with the embedder
+// down in a connector deployment, an undeclared query is refused
+// "caller identity missing" (and logged with that reason), not with the
+// availability refusal, because the caller check runs first; an admin
+// query passes the caller check and gets the availability refusal with
+// the placement TestRefusalRequestID_Placement_AllSurfaces pins.
+func TestRefusalRequestID_CallerCheckBeforeAvailability(t *testing.T) {
+	tei := testkit.StartFakeTEIServer(t)
+	tei.SetHealthy(false)
+	env := append(connectorServeEnv(t),
+		config.EmbedderEnvVar+"=", // clear the fake-tier default
+		config.TEIEndpointEnvVar+"="+tei.URL,
+		config.QueryLogEnvVar+"="+config.QueryLogOn,
+	)
+	h := startConnectorPlacementServe(t, env)
+	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
+	defer cancel()
+	secrets := []testkit.TestSecret{h.Secrets.AdminSecret}
+
+	undeclared := testkit.SurfaceRequest{Text: refusalIDPlacementQueryText}
+	admin := testkit.SurfaceRequest{Text: refusalIDPlacementQueryText, Caller: placementAdmin(h.Secrets)}
+
+	t.Run("undeclared", func(t *testing.T) {
+		t.Run("cli", func(t *testing.T) {
+			var out testkit.CLIOutcome
+			added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+				out = runRefusedCLIOutcome(t, ctx, h, undeclared)
+			})
+			assertCLICallerRefusal(t, out, core.RefusalCallerIdentityMissing)
+			if strings.Contains(out.Stderr, availability.ReasonEmbedderDown) {
+				t.Errorf("CLI stderr carries the availability refusal; the caller check must run first\n--- stderr ---\n%s", out.Stderr)
+			}
+			assertOneRefusedRow(t, ctx, h.StateDir, added, core.SurfaceCLI, core.RefusalCallerIdentityMissing, out.Stdout+out.Stderr)
+		})
+		t.Run("mcp", func(t *testing.T) {
+			var res *sdk.CallToolResult
+			added := addedQueryLogRows(t, ctx, h.StateDir, func() {
+				res = runRefusedMCPResult(t, ctx, h, undeclared)
+			})
+			assertMCPRefusalBareReasonNoID(t, res, core.RefusalCallerIdentityMissing)
+			assertOneRefusedRow(t, ctx, h.StateDir, added, core.SurfaceMCP, core.RefusalCallerIdentityMissing, mcpText(res))
+		})
+	})
+
+	t.Run("admin", func(t *testing.T) {
+		t.Run("cli", func(t *testing.T) {
+			out := runRefusedCLIOutcome(t, ctx, h, admin, secrets...)
+			stderr := []byte(out.Stderr)
+			assertCLIRefusalReasonBytes(t, stderr, availability.ReasonEmbedderDown)
+			assertCLIRequestIDLinePresent(t, stderr, availability.ReasonEmbedderDown)
+		})
+		t.Run("mcp", func(t *testing.T) {
+			res := runRefusedMCPResult(t, ctx, h, admin, secrets...)
+			assertMCPRefusalReasonAndAdjacentID(t, res, availability.ReasonEmbedderDown)
+		})
+	})
+}
+
+// TestRefusalRequestID_ConfigErrorRefusalWritesNoRow pins the scope of
+// refused-query logging: a config-error refusal (gate step 1, for every
+// caller, admin included) writes no query_log row even with the query
+// log on, over a database that exists, and shows no request_id line.
+// CLI only: serve refuses to start under a config error.
+func TestRefusalRequestID_ConfigErrorRefusalWritesNoRow(t *testing.T) {
+	st := testkit.PrepareConnectorInstanceData(t)
+	invalid := testkit.ConnectorsInvalidUnknownKey()
+	invalid.Write(t, st.StateDir)
+	requirePlacementDatabase(t, st.StateDir)
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
+	cli, err := testkit.NewCLIOnlyHarness(st.StateDir, append(env, w.Env...))
+	if err != nil {
+		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
+	defer cancel()
+	secrets := []testkit.TestSecret{w.AdminSecret}
+
+	callers := []struct {
+		name   string
+		caller testkit.SurfaceCaller
+	}{
+		{"undeclared", testkit.SurfaceCaller{}},
+		{"poster id", testkit.CallerLiteral(testkit.ContractPosterID)},
+		{"admin", placementAdmin(w)},
+	}
+	for _, tc := range callers {
+		t.Run(tc.name, func(t *testing.T) {
+			var out testkit.CLIOutcome
+			added := addedQueryLogRows(t, ctx, st.StateDir, func() {
+				out = runRefusedCLIOutcome(t, ctx, cli,
+					testkit.SurfaceRequest{Text: refusalIDPlacementQueryText, Caller: tc.caller}, secrets...)
+			})
+			assertConfigRefusalLine(t, "CLI query", out.Stderr, st.StateDir, invalid.Problem, invalid.Planted)
+			assertCLINoRequestIDLine(t, []byte(out.Stderr))
+			if len(added) != 0 {
+				t.Errorf("config-error refusal added %d query_log rows with the query log on; want 0", len(added))
+			}
+		})
 	}
 }

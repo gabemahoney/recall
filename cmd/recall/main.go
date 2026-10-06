@@ -36,9 +36,11 @@ import (
 // RunE raise site for inline checks with no helper (query.go --cursor
 // exclusivity, --k, --max-total, --half-life-days; ingest.go empty channel
 // ID; poster.go posterCLIValidationError, which restates the core's exposed
-// poster validation). Environment resolution, core-call errors, and post-core reshapes stay
-// UNWRAPPED (SR-2.2 default-deny: no stamp => no row). Audit result: status.go,
-// serve.go, and mcpstdio.go contain NO pre-core input validation — nothing to
+// poster validation; principal.go's caller-flag checks, which run before every
+// command's RunE; mcpstdio.go's refusal of an unsendable declaration, via
+// principal.go's errPrincipalNotSendable). Environment resolution, core-call errors, and post-core reshapes stay
+// UNWRAPPED (SR-2.2 default-deny: no stamp => no row). Audit result: status.go
+// and serve.go contain NO pre-core input validation of their own — nothing to
 // stamp there, so a future subcommand author touching them adds none.
 type rejectionError struct {
 	class core.RejectionClass
@@ -64,8 +66,9 @@ func classOf(err error) (class core.RejectionClass, ok bool) {
 }
 
 // reportedError marks an error whose operator-facing text the command
-// already wrote to stderr itself (supervise.go's reportLine); the execute
-// seam prints nothing more for it and exits 1. It carries no rejection
+// already wrote itself (supervise.go's reportLine on stderr, or the
+// secrets exposure report on stdout, secrets.go); the execute seam
+// prints nothing more for it and exits 1. It carries no rejection
 // class: like any unstamped error after the run phase is reached, it
 // records nothing (SR-2.2 default-deny).
 type reportedError struct {
@@ -175,6 +178,11 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 // output, no exit-code change. Only a present class is a candidate; SR-2.2
 // default-deny (no class) never records.
 //
+// argv is recorded with every --principal value replaced by
+// core.CallerPlaceholder (redactPrincipalArgs, SR-11.4); --principal-env
+// variable names are kept, and argv without --principal is recorded
+// verbatim.
+//
 // Implementer note: RECALL_QUERY_LOG defaults to enabled and
 // config.ResolveStateDir creates the directory if missing, so a rejection under
 // the default env may create a state dir/DB where none existed. Byte-identity
@@ -209,7 +217,9 @@ func recordCLIRejection(args []string, cls classification, errText, stateDirFlag
 	// input as a string and its {} normalization is the MCP empty-arguments
 	// rule. Empty argv marshals to "[]" (non-empty), so the {} normalization
 	// can never fire on a CLI row. Marshaling a []string cannot error.
-	rawInput, _ := json.Marshal(args)
+	// SR-11.4: every --principal value is replaced with the placeholder
+	// before serialization; --principal-env names are kept.
+	rawInput, _ := json.Marshal(redactPrincipalArgs(args))
 	core.RecordRejectionStateDir(context.Background(), stateDir, nil, core.InvocationLogInputs{
 		Surface:        core.SurfaceCLI,
 		RejectionClass: cls.class,
@@ -296,6 +306,23 @@ func main() {
 // rootFlags holds parsed global flags available to every subcommand.
 type rootFlags struct {
 	stateDir string
+	// principal and principalEnv are the raw --principal value and the
+	// --principal-env variable name (SR-11.1). Neither is ever printed.
+	principal    string
+	principalEnv string
+	// declared is the caller's declaration, resolved once per invocation
+	// by validateCallerFlags before the command runs: the --principal
+	// value, or the value of the variable --principal-env names, and ""
+	// when nothing is declared. Its only readers are callerDeclaration
+	// (query, annotate) and the stdio bridge's header; it is never
+	// printed.
+	declared string
+}
+
+// callerDeclaration returns the invocation's declaration as the core
+// type, whose renderings never show the value.
+func (f *rootFlags) callerDeclaration() core.CallerDeclaration {
+	return core.DeclareCaller(f.declared)
 }
 
 // newRootCmd wires the root command, its global flags, and the subcommand
@@ -345,6 +372,10 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 
 	root.PersistentFlags().StringVar(&flags.stateDir, "state-dir", "",
 		"path to the recall state directory (overrides "+config.StateDirEnvVar+")")
+	root.PersistentFlags().StringVar(&flags.principal, principalFlagName, "",
+		"declare the caller's poster ID (<instance>:<native-id>); exclusive with --"+principalEnvFlagName)
+	root.PersistentFlags().StringVar(&flags.principalEnv, principalEnvFlagName, "",
+		"declare the caller by naming an environment variable that holds its poster ID or the admin secret; exclusive with --"+principalFlagName)
 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
@@ -354,6 +385,8 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
 	root.AddCommand(newSuperviseCmd(stdout, stderr))
+	root.AddCommand(newSecretsCmd(flags, stdout))
+	installCallerFlagValidation(root, flags)
 	return root, marker, flags
 }
 

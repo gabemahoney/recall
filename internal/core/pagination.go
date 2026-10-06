@@ -102,6 +102,15 @@ type PageRequest struct {
 	// Only the two FRESH-row writes (the executed-query row and the
 	// SR-3.2 refused fresh-query row) consume it.
 	Intent string
+
+	// Caller is the caller's declaration (SR-11.1; see caller.go): the
+	// CLI's --principal / --principal-env, or MCP's X-Recall-Principal
+	// header read on this request. It is an input to the access gate
+	// only: it is never part of the normalized query, the cursor or any
+	// query-log row, so a fresh query and its continuations carry it on
+	// every call and cursors are identical with and without it. The zero
+	// value is no declaration.
+	Caller CallerDeclaration
 }
 
 // KeysetPosition is the deterministic resume anchor. SortKey is the

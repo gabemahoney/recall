@@ -23,6 +23,13 @@ package acceptance
 //     TEI's health switch); over the twin set, which holds no message
 //     and so gives serve nothing to embed, the fake TEI receives no
 //     request during the lookup reads (its request accounting);
+//   - declared callers (Epic 12), each with a valid secrets file and the
+//     declaration on every poster read, every continuation of a list or
+//     lookup chain included: an unknown poster ID and a poster the
+//     fixture holds (for the twin set, the poster its lookups return),
+//     where a message query is refused with "caller not recognized",
+//     and admin through a run-time-named variable holding the run-time
+//     admin secret, where a message query returns a page;
 //   - an invalid connectors.yaml, and a missing one over the instance
 //     data: serve refuses to start, a CLI message read fails with the
 //     config error, and the CLI poster reads are unchanged.
@@ -39,9 +46,9 @@ package acceptance
 // the same directory a connector deployment and requires byte-identical
 // poster reads.
 //
-// Extension points: Epic 12 adds the declared-caller rows (unknown,
-// refused, admin) to posterOpenRecordsRows; Epic 14 adds its reads to a
-// fixture's read set, or a fixture to posterOpenRecordsFixtures.
+// Extension point: Epic 14 adds its reads to a fixture's read set, or a
+// fixture to posterOpenRecordsFixtures; every row, the declared callers
+// included, then runs over them.
 //
 // Not covered here: the parity of each read (poster_surface_parity_test.go),
 // availability and gating of message reads (the status and refusal
@@ -97,9 +104,10 @@ func lookupOpenRecordsReads() []posterOpenRead {
 	}
 }
 
-// readPosterSet runs reads on one surface of h and returns each result
-// keyed "<read> page <n>".
-func readPosterSet(t *testing.T, ctx context.Context, h *testkit.ServeHarness, surface string, reads []posterOpenRead) map[string]testkit.PosterResult {
+// readPosterSet runs reads on one surface of h, declaring caller on
+// every read and every continuation of its chain, and returns each
+// result keyed "<read> page <n>".
+func readPosterSet(t *testing.T, ctx context.Context, h *testkit.ServeHarness, surface string, reads []posterOpenRead, caller testkit.SurfaceCaller) map[string]testkit.PosterResult {
 	t.Helper()
 	out := map[string]testkit.PosterResult{}
 	for _, rd := range reads {
@@ -108,7 +116,7 @@ func readPosterSet(t *testing.T, ctx context.Context, h *testkit.ServeHarness, s
 			if page > posterMaxChainPages {
 				t.Fatalf("%s %s: chain did not end within %d pages", surface, rd.name, posterMaxChainPages)
 			}
-			r := runPosterOn(t, ctx, h, surface, req)
+			r := runPosterAs(t, ctx, h, surface, req, caller)
 			out[fmt.Sprintf("%s page %d", rd.name, page)] = r
 			if r.NextCursor() == "" {
 				break
@@ -117,6 +125,24 @@ func readPosterSet(t *testing.T, ctx context.Context, h *testkit.ServeHarness, s
 		}
 	}
 	return out
+}
+
+// runPosterAs runs req on surface of h declaring caller: runPosterOn's
+// runners when nothing is declared, their declaring siblings otherwise.
+func runPosterAs(t *testing.T, ctx context.Context, h *testkit.ServeHarness, surface string, req testkit.PosterRequest, caller testkit.SurfaceCaller) testkit.PosterResult {
+	t.Helper()
+	if caller.IsZero() {
+		return runPosterOn(t, ctx, h, surface, req)
+	}
+	run := testkit.RunCLIPosterCaller
+	if surface == testkit.StatusSurfaceMCP {
+		run = testkit.RunMCPPosterCaller
+	}
+	r, err := run(ctx, h, req, caller)
+	if err != nil {
+		t.Fatalf("%s poster %s (%s): %v", surface, req.Op, caller, err)
+	}
+	return r
 }
 
 // assertSameReads fails t unless got (a row's reads on one surface)
@@ -172,21 +198,28 @@ type posterOpenRecordsRow struct {
 	// serves is false when serve must refuse to start: the row reads
 	// through the CLI only.
 	serves bool
-	// check proves the row's state holds, on h.
-	check func(t *testing.T, ctx context.Context, h *testkit.ServeHarness)
+	// secrets, when true, starts serve with a valid secrets file
+	// holding a run-time admin secret (ServeOptions.Secrets).
+	secrets bool
+	// caller, when non-nil, is the declaration of the row's message
+	// query and of every poster read, built from the started h.
+	caller func(t *testing.T, h *testkit.ServeHarness) testkit.SurfaceCaller
+	// check proves the row's state holds, on h, for the row's
+	// declaration c.
+	check func(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller)
 	// embedder, when non-nil, returns the fake TEI the row's env wired
 	// as serve's embedder (after env has run).
 	embedder func() *testkit.FakeTEIServer
 }
 
-// posterOpenRecordsRows is the caller/config-state table; the first row
-// is the baseline.
-func posterOpenRecordsRows() []posterOpenRecordsRow {
+// posterOpenRecordsRows is the caller/config-state table of fx's
+// directory; the first row is the baseline.
+func posterOpenRecordsRows(fx posterOpenRecordsFixture) []posterOpenRecordsRow {
 	browse := queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)})
 	invalid, absent := testkit.ConnectorsInvalidUnknownKey(), testkit.ConnectorsAbsent()
 	var tei *testkit.FakeTEIServer
-	configError := func(f testkit.ConnectorsFixture, problem config.ConnectorsConfigProblem) func(*testing.T, context.Context, *testkit.ServeHarness) {
-		return func(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
+	configError := func(f testkit.ConnectorsFixture, problem config.ConnectorsConfigProblem) func(*testing.T, context.Context, *testkit.ServeHarness, testkit.SurfaceCaller) {
+		return func(t *testing.T, ctx context.Context, h *testkit.ServeHarness, _ testkit.SurfaceCaller) {
 			res, err := testkit.RunCLIRefusal(ctx, h, browse)
 			if err != nil {
 				t.Fatalf("CLI message query: %v", err)
@@ -197,19 +230,27 @@ func posterOpenRecordsRows() []posterOpenRecordsRow {
 			assertConfigRefusalLine(t, "CLI message query", res.Text+"\n", h.StateDir, problem, f.Planted)
 		}
 	}
+	refused := func(want string) func(*testing.T, context.Context, *testkit.ServeHarness, testkit.SurfaceCaller) {
+		return func(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller) {
+			op := browse
+			op.Caller = c
+			results, err := testkit.RunRefusal(ctx, h, op)
+			if err != nil {
+				t.Fatalf("message query: %v", err)
+			}
+			if err := testkit.CheckRefusal(results, want); err != nil {
+				t.Errorf("message query: %v", err)
+			}
+		}
+	}
+	literal := func(id string) func(*testing.T, *testkit.ServeHarness) testkit.SurfaceCaller {
+		return func(*testing.T, *testkit.ServeHarness) testkit.SurfaceCaller { return testkit.CallerLiteral(id) }
+	}
 	return []posterOpenRecordsRow{
 		{
 			name:   "connector deployment, no caller declaration",
 			serves: true,
-			check: func(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
-				results, err := testkit.RunRefusal(ctx, h, browse)
-				if err != nil {
-					t.Fatalf("message query: %v", err)
-				}
-				if err := testkit.CheckRefusal(results, core.RefusalCallerIdentityMissing); err != nil {
-					t.Errorf("message query: %v", err)
-				}
-			},
+			check:  refused(core.RefusalCallerIdentityMissing),
 		},
 		{
 			name:   "embedder down",
@@ -220,7 +261,7 @@ func posterOpenRecordsRows() []posterOpenRecordsRow {
 				return []string{config.EmbedderEnvVar + "=", config.TEIEndpointEnvVar + "=" + tei.URL}
 			},
 			embedder: func() *testkit.FakeTEIServer { return tei },
-			check: func(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
+			check: func(t *testing.T, ctx context.Context, h *testkit.ServeHarness, _ testkit.SurfaceCaller) {
 				for _, run := range []func(context.Context, *testkit.ServeHarness) (availability.Status, error){testkit.RunCLIStatus, testkit.RunMCPStatus} {
 					st, err := run(ctx, h)
 					if err != nil {
@@ -230,6 +271,31 @@ func posterOpenRecordsRows() []posterOpenRecordsRow {
 						t.Errorf("status query = %+v; want the embedder reported down", st.Query)
 					}
 				}
+			},
+		},
+		{
+			name:    "declared unknown poster ID",
+			serves:  true,
+			secrets: true,
+			caller:  literal(fx.absentID),
+			check:   refused(core.RefusalCallerNotRecognized),
+		},
+		{
+			name:    "declared poster the database holds, refused",
+			serves:  true,
+			secrets: true,
+			caller:  literal(fx.heldID),
+			check:   refused(core.RefusalCallerNotRecognized),
+		},
+		{
+			name:    "admin via a run-time-named variable",
+			serves:  true,
+			secrets: true,
+			caller: func(t *testing.T, h *testkit.ServeHarness) testkit.SurfaceCaller {
+				return testkit.CallerEnv(callerVarName(t), h.Secrets.AdminSecret.Reveal())
+			},
+			check: func(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller) {
+				assertAdminQuery(t, ctx, h, "admin message query", browseReq(c))
 			},
 		},
 		{
@@ -260,6 +326,10 @@ type posterOpenRecordsFixture struct {
 	// nothing to embed and an embedder request during the reads can
 	// only come from them.
 	noMessages bool
+	// absentID is a well-formed poster ID the fixture does not hold and
+	// heldID one it holds: the declared-caller rows' non-admin
+	// declarations.
+	absentID, heldID string
 	// baseline checks the baseline row's reads hold real content.
 	baseline func(t *testing.T, got map[string]map[string]testkit.PosterResult)
 }
@@ -274,8 +344,10 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 				st := testkit.PreparePosterPagingState(t)
 				return st.StateDir, st.Connectors
 			},
-			reads:   posterOpenRecordsReads(),
-			results: len(posterOpenRecordsReads()) + 2, // the chain's three pages
+			reads:    posterOpenRecordsReads(),
+			results:  len(posterOpenRecordsReads()) + 2, // the chain's three pages
+			absentID: testkit.PosterPagingAbsentID,
+			heldID:   testkit.PosterPagingWorkMultiID,
 			baseline: func(t *testing.T, got map[string]map[string]testkit.PosterResult) {
 				if err := testkit.CheckPosterEquivalence(map[string]testkit.PosterResult{
 					"cli": got[testkit.StatusSurfaceCLI]["get page 1"], "mcp": got[testkit.StatusSurfaceMCP]["get page 1"],
@@ -293,6 +365,11 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 			reads:      lookupOpenRecordsReads(),
 			results:    len(lookupOpenRecordsReads()) + 1, // the chain's two pages
 			noMessages: true,
+			// The paging fixture's absent ID is on the twin set's instance
+			// and outside its native-ID range; the held ID is the poster
+			// every lookup read returns.
+			absentID: testkit.PosterPagingAbsentID,
+			heldID:   testkit.NameLookupMyccTargetID,
 			baseline: func(t *testing.T, got map[string]map[string]testkit.PosterResult) {
 				want := map[string][]string{
 					"lookup page 1":       {testkit.NameLookupMyccTargetID, testkit.NameLookupMyccTwinID},
@@ -314,19 +391,24 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 
 // TestPosterOpenRecords runs each fixture's read set in every
 // caller/config state of its directory, in table order, against that
-// fixture's baseline row.
+// fixture's baseline row. The fixtures run in parallel, each in its own
+// state directory; a fixture's rows share its directory, so they run in
+// order.
 func TestPosterOpenRecords(t *testing.T) {
 	logOn := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
-	defer cancel()
+	// Cleanups run after the parallel subtests; a deferred cancel would
+	// run before them.
+	t.Cleanup(cancel)
 
 	for _, fx := range posterOpenRecordsFixtures() {
 		t.Run(fx.name, func(t *testing.T) {
+			t.Parallel()
 			stateDir, connectors := fx.prepare(t)
 			connectors.Write(t, stateDir)
 			var baseline map[string]map[string]testkit.PosterResult
 
-			for i, row := range posterOpenRecordsRows() {
+			for i, row := range posterOpenRecordsRows(fx) {
 				ok := t.Run(row.name, func(t *testing.T) {
 					if row.connectors != nil {
 						row.connectors.Write(t, stateDir)
@@ -338,7 +420,11 @@ func TestPosterOpenRecords(t *testing.T) {
 					var h *testkit.ServeHarness
 					surfaces := []string{testkit.StatusSurfaceCLI}
 					if row.serves {
-						srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, Env: env})
+						opts := testkit.ServeOptions{StateDir: stateDir, Env: env}
+						if row.secrets {
+							opts.Secrets = &testkit.SecretsFixture{}
+						}
+						srv, err := testkit.StartServe(t, opts)
 						if err != nil {
 							t.Fatalf("testkit.StartServe: %v", err)
 						}
@@ -359,7 +445,11 @@ func TestPosterOpenRecords(t *testing.T) {
 						}
 						h = cli
 					}
-					row.check(t, ctx, h)
+					var caller testkit.SurfaceCaller
+					if row.caller != nil {
+						caller = row.caller(t, h)
+					}
+					row.check(t, ctx, h, caller)
 
 					var tei *testkit.FakeTEIServer
 					var embedsBefore int64
@@ -370,7 +460,7 @@ func TestPosterOpenRecords(t *testing.T) {
 					before := queryLogCount(t, ctx, stateDir)
 					got := map[string]map[string]testkit.PosterResult{}
 					for _, surface := range surfaces {
-						got[surface] = readPosterSet(t, ctx, h, surface, fx.reads)
+						got[surface] = readPosterSet(t, ctx, h, surface, fx.reads, caller)
 						assertNoRequestID(t, surface, got[surface])
 					}
 					if after := queryLogCount(t, ctx, stateDir); after != before {
@@ -429,7 +519,7 @@ func TestPosterOpenRecords_OpenMode(t *testing.T) {
 		before := queryLogCount(t, ctx, stateDir)
 		out := map[string]map[string]testkit.PosterResult{}
 		for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
-			out[surface] = readPosterSet(t, ctx, srv, surface, reads)
+			out[surface] = readPosterSet(t, ctx, srv, surface, reads, testkit.SurfaceCaller{})
 			assertNoRequestID(t, surface, out[surface])
 		}
 		if after := queryLogCount(t, ctx, stateDir); after != before {

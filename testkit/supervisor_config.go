@@ -1419,3 +1419,37 @@ func HarnessConfigHome() string {
 	})
 	return dir
 }
+
+// harnessDataHomeName is HarnessDataHome's directory under the testkit
+// stable root.
+const harnessDataHomeName = "harness-data-home"
+
+// harnessDataHomePerm makes the harness data home read-only, so a
+// harness subprocess that falls back to the default state directory
+// cannot create one there: the state-directory resolver fails instead of
+// writing a database.
+const harnessDataHomePerm os.FileMode = 0o555
+
+var harnessDataHomeOnce sync.Once
+
+// HarnessDataHome returns the data home every harness subprocess sees as
+// XDG_DATA_HOME (sanitisedServeEnv), with RECALL_STATE_DIR stripped. A
+// child that resolves the state directory without --state-dir (an
+// unknown command is rejected before cobra parses the flag, and its
+// invocation-log write then resolves the default) lands on
+// HarnessDataHome()/recall, which cannot be created, so no child ever
+// resolves or writes the developer's real ~/.local/share/recall. It is
+// one stable, empty, read-only directory under the testkit stable root,
+// like HarnessConfigHome. The path is returned even if creating the
+// directory failed; the pin must hold regardless. A test that wants a
+// default-resolved state directory passes RECALL_STATE_DIR or
+// XDG_DATA_HOME through ServeOptions.Env (last-wins).
+func HarnessDataHome() string {
+	dir := filepath.Join(stableCacheBase, stableRootName, harnessDataHomeName)
+	harnessDataHomeOnce.Do(func() {
+		if _, err := StableBuildDir(harnessDataHomeName); err == nil {
+			_ = os.Chmod(dir, harnessDataHomePerm)
+		}
+	})
+	return dir
+}

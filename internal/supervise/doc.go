@@ -22,6 +22,9 @@
 //   - env.go: the children's environment allowlists.
 //   - logs.go: rotated, size-capped logs and the 100 MB budget.
 //   - procident.go: the start identity guarding against PID reuse.
+//   - procread.go: identity-checked reads of recall's own processes'
+//     arguments and environment, and finding the respawn loop through
+//     its lock, for the secrets-exposure check.
 //   - portowner.go: which process holds a port's listening socket.
 //   - hook.go: the link-time test-build hook.
 //   - clock.go, fakeclock.go: the injectable clock and its fake.

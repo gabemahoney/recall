@@ -80,10 +80,15 @@ type AnnotateEntry struct {
 // AND zero entries together is a validation error — a no-op annotate
 // is almost certainly a caller mistake and the error names the
 // requirement explicitly.
+//
+// Caller is the caller's declaration (SR-11.1; see caller.go), an input
+// to the access gate only; it is never written anywhere. The zero value
+// is no declaration.
 type AnnotateRequest struct {
 	Ref     ItemRef
 	Tags    []string
 	Entries []AnnotateEntry
+	Caller  CallerDeclaration
 }
 
 // AnnotateResult summarises what landed. NewTags/NewEntries carry the
@@ -241,10 +246,10 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// SR-11.3 access gate (steps 1 and 4): before the ingest gate,
+	// SR-11.3 caller gate (access.go): before the ingest gate,
 	// validation, item-reference resolution and any store access. No-op
-	// in open mode.
-	if err := checkAccessGate(cfg.deployment); err != nil {
+	// in open mode. A refused annotate writes nothing.
+	if err := checkAccessGate(cfg.deployment, req.Caller); err != nil {
 		return AnnotateResult{}, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before
@@ -350,7 +355,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 // the store is opened, so a refused call creates no database.
 func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, vis Visibility, opts ...AnnotateOption) (AnnotateResult, error) {
 	// The access gate refuses before the store is opened.
-	if err := annotateAccessGate(opts); err != nil {
+	if err := annotateAccessGate(req.Caller, opts); err != nil {
 		return AnnotateResult{}, err
 	}
 	// So does a missing decision.

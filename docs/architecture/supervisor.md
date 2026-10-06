@@ -243,6 +243,20 @@ fields and rendering are in the
 - No secret-bearing variable is on the allowlist, so the supervisor reads and
   passes no secret. The consequence is deliberate: supervised serve runs
   without the Slack tail.
+- serve reads the secrets file itself (see
+  [engineering-best-practices.md — Secrets](engineering-best-practices.md#secrets)).
+  Its allowlist passes the two variables that locate the file,
+  `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE`, each by exact name and only
+  when set and non-empty, so supervised serve and the operator's CLI
+  resolve the same file. Both name a path, never a secret, and the
+  supervisor never opens the file.
+- The operator's `recall secrets check-exposure` searches the respawn
+  loop's, the supervisor's and each child's argv and environment for the
+  secrets file's values. It finds them only through recall-owned state
+  (the control record, `state.json`, and the supervisor's parent holding
+  `loop.lock`), never by process name or a `/proc` scan, and checks each
+  process's identity before and after the read (`internal/supervise`
+  `procread.go`). It only reads; it never signals a process.
 - The state-directory variable is not on the allowlist; serve receives its
   directory only as an argument.
 - The readiness probe ignores proxy variables and dials loopback only.
@@ -359,7 +373,8 @@ other program's scripts or files.
   marker and relaunch), then starts the loop in a new session (`setsid`) with
   stdio on `/dev/null` and an environment built from empty: a fixed `PATH`
   and `LANG`, `HOME`, the XDG base-directory variables, `RECALL_STATE_DIR`,
-  and exactly the variables the supervisor passes on to serve (§10). The
+  and exactly the variables the supervisor passes on to serve (§10),
+  including `RECALL_SECRETS_FILE`. The
   supervisor receives the loop's environment unchanged. Rationale: the loop
   must not die with the terminal or session that started it, must not carry
   a session's secrets or unrelated variables into recall's processes, and

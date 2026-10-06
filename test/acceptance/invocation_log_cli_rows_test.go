@@ -42,9 +42,28 @@ package acceptance
 // config.QueryLogEnvVar=config.QueryLogOn LAST so the os/exec KEY=VALUE
 // last-wins rule forces the invocation log ON regardless of the developer
 // shell's posture (mirrors query_log_off_switch_test.go's last-wins env note).
+//
+// # Caller declaration redaction (SR-11.4)
+//
+// TestInvocationLogCLI_PrincipalValuesRedacted covers the one exception to
+// the verbatim raw_input: every --principal value, in both the bare
+// (`--principal V`) and `--principal=V` forms, is recorded as
+// core.CallerPlaceholder, while --principal-env variable names are kept.
+// Rows exist only for rejections, so each case is a rejected invocation
+// that also declares a caller: parse and validation rejections, the flag
+// before and after the subcommand, alone and repeated, after `--`, a
+// trailing bare --principal, the both-flags rejection (exactly one
+// cli_validation row), the serve and supervise refusals, and the
+// mcp-stdio bridge's refusal of an unsendable declaration (its row only;
+// its streams belong to mcp_stdio_test.go). Every declared value, and the
+// value of every variable --principal-env names, is generated at run time
+// and asserted absent from raw_input and error_text. The flags' own
+// acceptance and rejection texts are pinned in cmd/recall, not here.
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"os/exec"
 	"strings"
@@ -151,6 +170,30 @@ func expectedRawInputCLI(t *testing.T, stateDir string, argv []string) string {
 	return string(b)
 }
 
+// expectedRawInputCLIRedacted is expectedRawInputCLI with every declared
+// --principal value replaced by core.CallerPlaceholder: a token equal to a
+// declared value (the bare form's value) becomes the placeholder, and
+// `--principal=<declared>` becomes `--principal=<placeholder>`. Every other
+// token, --principal-env names included, stays verbatim. The expectation is
+// built from the values the case declared, not by re-running the redaction
+// rule, so a case whose value is missed or over-redacted fails.
+func expectedRawInputCLIRedacted(t *testing.T, stateDir string, argv []string, declared ...string) string {
+	t.Helper()
+	redacted := make([]string, len(argv))
+	for i, tok := range argv {
+		redacted[i] = tok
+		for _, v := range declared {
+			switch tok {
+			case v:
+				redacted[i] = core.CallerPlaceholder
+			case "--principal=" + v:
+				redacted[i] = "--principal=" + core.CallerPlaceholder
+			}
+		}
+	}
+	return expectedRawInputCLI(t, stateDir, redacted)
+}
+
 // assertOneCLIRow reads the invocation_log for a single-row expectation and
 // asserts the full CLI row shape: surface cli, the given class, tool_name SQL
 // NULL, raw_input == the verbatim argv JSON array, and error_text == the
@@ -158,6 +201,14 @@ func expectedRawInputCLI(t *testing.T, stateDir string, argv []string) string {
 // conflict cases (the user AC rides the parse table as the
 // invalid_int_flag_value_user_ac row).
 func assertOneCLIRow(t *testing.T, stateDir string, argv []string, res recallCLIResult, wantClass core.RejectionClass) {
+	t.Helper()
+	assertOneCLIRowRaw(t, stateDir, expectedRawInputCLI(t, stateDir, argv), res, wantClass)
+}
+
+// assertOneCLIRowRaw is assertOneCLIRow against an explicit expected
+// raw_input (the redaction cases pass expectedRawInputCLIRedacted). It
+// returns the row so a caller can make further assertions on it.
+func assertOneCLIRowRaw(t *testing.T, stateDir, wantRaw string, res recallCLIResult, wantClass core.RejectionClass) testkit.InvocationLogEntry {
 	t.Helper()
 	ctx := context.Background()
 
@@ -181,14 +232,15 @@ func assertOneCLIRow(t *testing.T, stateDir string, argv []string, res recallCLI
 	if row.ToolName.Valid {
 		t.Errorf("row tool_name = %#v, want SQL NULL (CLI rows carry no tool)", row.ToolName)
 	}
-	if want := expectedRawInputCLI(t, stateDir, argv); row.RawInput != want {
-		t.Errorf("row raw_input not verbatim-equal to the post-binary argv\n--- got  ---\n%s\n--- want ---\n%s",
-			row.RawInput, want)
+	if row.RawInput != wantRaw {
+		t.Errorf("row raw_input not equal to the expected post-binary argv\n--- got  ---\n%s\n--- want ---\n%s",
+			row.RawInput, wantRaw)
 	}
 	if want := errorTextFromStderr(t, res.stderr); row.ErrorText != want {
 		t.Errorf("row error_text does not equal the message printed after the %q prefix\n--- error_text ---\n%q\n--- stderr-derived ---\n%q",
 			recallErrPrefix, row.ErrorText, want)
 	}
+	return row
 }
 
 // TestInvocationLogCLI_ParseShapesEachWriteOneRow is the SR-8.1 cli_parse
@@ -296,5 +348,210 @@ func TestInvocationLogCLI_SuccessWritesZeroRows(t *testing.T) {
 	}
 	if len(rows) != 0 {
 		t.Errorf("invocation_log has %d row(s), want 0; a successful command records nothing", len(rows))
+	}
+}
+
+// callerDecl is one case's run-time generated caller declarations: two
+// --principal values, a --principal-env variable name, and the value that
+// variable holds in the child env. secrets are the random parts of all
+// three values; none may appear in the row.
+type callerDecl struct {
+	p1, p2   string
+	envName  string
+	envValue string
+	secrets  []string
+}
+
+// redactionTestToken returns a run-time generated lowercase hex token. Declared
+// values are never constants (they stand in for poster IDs and the admin
+// secret).
+func redactionTestToken(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("crypto/rand: %v", err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// newCallerDecl generates a case's declarations. unsendable makes p1 and
+// envValue values the mcp-stdio bridge refuses to send as a header
+// (leading whitespace, a control byte), so the bridge rejects at start and
+// never dials.
+func newCallerDecl(t *testing.T, unsendable bool) callerDecl {
+	t.Helper()
+	r1, r2, r3 := redactionTestToken(t), redactionTestToken(t), redactionTestToken(t)
+	d := callerDecl{
+		p1:       "caller-" + r1,
+		p2:       "caller-" + r2,
+		envName:  "RECALL_TEST_CALLER_" + strings.ToUpper(redactionTestToken(t)),
+		envValue: "caller-" + r3,
+		secrets:  []string{r1, r2, r3},
+	}
+	if unsendable {
+		d.p1 = " " + d.p1
+		d.envValue += "\n"
+	}
+	return d
+}
+
+// TestInvocationLogCLI_PrincipalValuesRedacted is the SR-11.4 witness:
+// each rejected invocation that declares a caller writes exactly one row
+// of the expected class whose raw_input is the argv with every --principal
+// value (both forms, every position) replaced by core.CallerPlaceholder and
+// every --principal-env name kept, and no declared value (nor the value of
+// the named variable) appears in raw_input or error_text. Each case runs
+// against its own fresh state dir, with the named variable set in the
+// child env.
+func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
+	const cursorToken = "not-a-real-cursor"
+	cases := []struct {
+		name       string
+		argv       func(d callerDecl) []string
+		class      core.RejectionClass
+		unsendable bool
+	}{
+		// Parse rejections.
+		{
+			name:  "bare_before_subcommand_unknown_command",
+			argv:  func(d callerDecl) []string { return []string{"--principal", d.p1, "this-command-does-not-exist"} },
+			class: core.RejectionCLIParse,
+		},
+		{
+			name:  "equals_after_unknown_command",
+			argv:  func(d callerDecl) []string { return []string{"this-command-does-not-exist", "--principal=" + d.p1} },
+			class: core.RejectionCLIParse,
+		},
+		{
+			name:  "bare_after_subcommand_unknown_flag",
+			argv:  func(d callerDecl) []string { return []string{"query", "--principal", d.p1, "--nope"} },
+			class: core.RejectionCLIParse,
+		},
+		{
+			name:  "equals_after_subcommand_invalid_int_flag_value",
+			argv:  func(d callerDecl) []string { return []string{"query", "--principal=" + d.p1, "--k", "banana"} },
+			class: core.RejectionCLIParse,
+		},
+		{
+			name: "repeated_both_forms_before_and_after_subcommand",
+			argv: func(d callerDecl) []string {
+				return []string{"--principal", d.p1, "query", "--principal=" + d.p2, "--principal", d.p2, "--nope"}
+			},
+			class: core.RejectionCLIParse,
+		},
+		{
+			// Tokens after `--` are positionals to the parser, yet a
+			// --principal value there is still redacted.
+			name: "bare_after_double_dash_positional_rejection",
+			argv: func(d callerDecl) []string {
+				return []string{"query", "--principal", d.p1, "--", "--principal", d.p2, "extra"}
+			},
+			class: core.RejectionCLIParse,
+		},
+		{
+			// A trailing bare --principal has no value: it is kept, and the
+			// earlier equals-form value is still redacted.
+			name:  "trailing_bare_principal_kept",
+			argv:  func(d callerDecl) []string { return []string{"query", "--principal=" + d.p1, "--principal"} },
+			class: core.RejectionCLIParse,
+		},
+		{
+			name:  "env_name_kept_parse",
+			argv:  func(d callerDecl) []string { return []string{"--principal-env", d.envName, "query", "--nope"} },
+			class: core.RejectionCLIParse,
+		},
+		// Validation rejections.
+		{
+			name: "bare_after_subcommand_cursor_conflict",
+			argv: func(d callerDecl) []string {
+				return []string{"query", "--principal", d.p1, "--cursor", cursorToken, "--source", "somewhere"}
+			},
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name: "repeated_equals_before_and_after_subcommand_cursor_conflict",
+			argv: func(d callerDecl) []string {
+				return []string{"--principal=" + d.p1, "query", "--cursor", cursorToken, "--source", "somewhere", "--principal=" + d.p2}
+			},
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name: "env_name_kept_validation",
+			argv: func(d callerDecl) []string {
+				return []string{"query", "--principal-env", d.envName, "--cursor", cursorToken, "--source", "somewhere"}
+			},
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name: "both_flags_bare",
+			argv: func(d callerDecl) []string {
+				return []string{"query", "--principal", d.p1, "--principal-env", d.envName}
+			},
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name: "both_flags_equals_before_subcommand",
+			argv: func(d callerDecl) []string {
+				return []string{"--principal-env", d.envName, "--principal=" + d.p1, "annotate"}
+			},
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name:  "serve_refuses_bare",
+			argv:  func(d callerDecl) []string { return []string{"serve", "--principal", d.p1} },
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name:  "supervise_group_refuses_equals",
+			argv:  func(d callerDecl) []string { return []string{"supervise", "--principal=" + d.p1} },
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name:  "supervise_subcommand_refuses_bare_before",
+			argv:  func(d callerDecl) []string { return []string{"--principal", d.p1, "supervise", "stop"} },
+			class: core.RejectionCLIValidation,
+		},
+		{
+			name:  "supervise_subcommand_refuses_env_name_kept",
+			argv:  func(d callerDecl) []string { return []string{"supervise", "stop", "--principal-env", d.envName} },
+			class: core.RejectionCLIValidation,
+		},
+		{
+			// The bridge refuses a value it cannot send as a header before
+			// dialling; only its row is asserted here.
+			name:       "mcp_stdio_refuses_unsendable_bare",
+			argv:       func(d callerDecl) []string { return []string{"mcp-stdio", "--principal", d.p1} },
+			class:      core.RejectionCLIValidation,
+			unsendable: true,
+		},
+		{
+			name:       "mcp_stdio_refuses_unsendable_env_name_kept",
+			argv:       func(d callerDecl) []string { return []string{"mcp-stdio", "--principal-env", d.envName} },
+			class:      core.RejectionCLIValidation,
+			unsendable: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			d := newCallerDecl(t, tc.unsendable)
+			argv := tc.argv(d)
+			stateDir := prepareStateDir(t)
+			res := runRecallCLI(t, stateDir, argv, d.envName+"="+d.envValue)
+			if res.exitCode == 0 {
+				t.Fatalf("exit code = 0; want non-zero for a rejection\n--- stderr ---\n%s", res.stderr)
+			}
+			wantRaw := expectedRawInputCLIRedacted(t, stateDir, argv, d.p1, d.p2)
+			row := assertOneCLIRowRaw(t, stateDir, wantRaw, res, tc.class)
+			for _, s := range d.secrets {
+				if strings.Contains(row.RawInput, s) {
+					t.Errorf("raw_input contains a declared value:\n%s", row.RawInput)
+				}
+				if strings.Contains(row.ErrorText, s) {
+					t.Errorf("error_text contains a declared value:\n%s", row.ErrorText)
+				}
+			}
+		})
 	}
 }

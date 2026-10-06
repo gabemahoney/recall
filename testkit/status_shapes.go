@@ -177,7 +177,9 @@ var StatusTopLevelKeysConnectorDeployment = []string{
 
 // StatusTopLevelKeysConfigProblem is the expected top-level key set
 // under a config problem with no upgrade and no supervisor state: the
-// paths, the (undetermined) mode and the config problem.
+// paths, the (undetermined) mode and the config problem. A real
+// `recall status` also carries the admin-secret block
+// (StatusTopLevelKeysConfigProblemAdminSecret).
 var StatusTopLevelKeysConfigProblem = []string{
 	StatusFieldQuery,
 	StatusFieldIngest,
@@ -234,6 +236,103 @@ const (
 	StatusTableModePrefix          = "mode: "
 	StatusTableConfigProblemPrefix = "config problem: "
 )
+
+// Admin-secret block (SR-15.1, SR-14.2). The `admin_secret` top-level
+// field is present in every connector deployment and under every config
+// problem (right after config_problem), and never in open mode. It is
+// an object holding the admin secret's state alone (never the value,
+// its length or a message), so later work can extend its key set. Its
+// spellings match the json tags on internal/availability.Status and
+// AdminSecretStatus. Tests outside testkit name its keys and states only
+// through these constants.
+const (
+	StatusFieldAdminSecret = "admin_secret"
+
+	AdminSecretFieldState = "state"
+)
+
+// Admin-secret state wire values: exactly one per connector deployment
+// or config problem. Admin is enabled only in StatusAdminSecretPresent.
+const (
+	// StatusAdminSecretAbsent: no secrets file, no admin secret in it,
+	// or an empty one.
+	StatusAdminSecretAbsent = "absent"
+
+	// StatusAdminSecretRejected: the secrets file failed its load checks
+	// (not a regular file, not owned, group or other bits, inside the
+	// state directory or a git work tree, unreadable) or its parse.
+	StatusAdminSecretRejected = "rejected"
+
+	// StatusAdminSecretInsecure: the admin secret fails the strength
+	// rule (SR-11.2).
+	StatusAdminSecretInsecure = "insecure"
+
+	// StatusAdminSecretPresent: the admin secret passes the strength
+	// rule.
+	StatusAdminSecretPresent = "present"
+)
+
+// StatusAdminSecretStates lists the four admin-secret states, for tests
+// that show each one.
+var StatusAdminSecretStates = []string{
+	StatusAdminSecretAbsent,
+	StatusAdminSecretRejected,
+	StatusAdminSecretInsecure,
+	StatusAdminSecretPresent,
+}
+
+// AdminSecretKeys is the admin_secret block's key set: the state alone.
+var AdminSecretKeys = []string{
+	AdminSecretFieldState,
+}
+
+// StatusTopLevelKeysConnectorDeploymentAdminSecret is the top-level key
+// set a connector deployment with no enabled instance, no upgrade and no
+// supervisor state emits once its admin secret is loaded (every real
+// `recall status` and recall_status in a connector deployment): the
+// paths, the mode and the admin-secret block.
+// StatusTopLevelKeysConnectorDeployment is the same set without the
+// block, for a status built from a deployment whose secret was not
+// loaded.
+var StatusTopLevelKeysConnectorDeploymentAdminSecret = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldAdminSecret,
+}
+
+// StatusTopLevelKeysConnectorHealthAdminSecret is
+// StatusTopLevelKeysConnectorHealth plus the admin-secret block: a
+// connector deployment with an enabled instance, no upgrade and no
+// supervisor state, as real serve and the CLI report it.
+var StatusTopLevelKeysConnectorHealthAdminSecret = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldAdminSecret,
+	StatusFieldConnectors,
+}
+
+// StatusTopLevelKeysConfigProblemAdminSecret is the top-level key set
+// `recall status` emits under a config problem with no upgrade and no
+// supervisor state once its admin secret is loaded: the paths, the
+// (undetermined) mode, the config problem and the admin-secret block.
+// StatusTopLevelKeysConfigProblem is the same set without the block, for
+// a status built from a deployment whose secret was not loaded. (Serve
+// never starts under a config problem, so only the CLI reports this.)
+var StatusTopLevelKeysConfigProblemAdminSecret = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldConfigProblem,
+	StatusFieldAdminSecret,
+}
+
+// Admin-secret table rendering (`recall status` without --json): one
+// line StatusTableAdminSecretPrefix + state, after the mode line and
+// any config-problem line and before the connector table. Open mode
+// prints none.
+const StatusTableAdminSecretPrefix = "admin secret: "
 
 // Connector health block (SR-14.3). The `connectors` top-level field is
 // present only in a connector deployment with at least one enabled
