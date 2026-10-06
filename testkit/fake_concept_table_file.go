@@ -63,20 +63,18 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 
 // Process-wide fake concept table cache. Written once per `go test`
 // invocation into a STABLE, reused directory (StableBuildDir) rather than
-// a fresh os.MkdirTemp tree per test process. The old code minted a random
-// dir per invocation and never removed it, assuming "$TMPDIR is reaped by
-// the OS" — false on the shared VM this repo is developed on (b.r1z; 560
-// leaked dirs — tiny at 8 KB each, but the clearest proof the leak pattern
-// propagates by copy-paste). A single reused location is self-limiting at
-// one directory. Same discipline as EnsureRecallBinary.
+// a fresh os.MkdirTemp tree per test process: a random dir per invocation
+// is never removed, and $TMPDIR is not reaped by the OS on the shared VM
+// this repo is developed on (b.r1z). A single reused location is
+// self-limiting at one directory. Same discipline as EnsureRecallBinary.
 //
 // The stable dir is shared across every worktree and parallel `go test`
 // process, so each process writes its own copy into its own instance there
 // (EnsureProcessArtifact): no other process ever rewrites the file this
 // process's serve children load, and writing it never waits on another
 // process. Every spawned recall reaches this through sanitisedServeEnv, so a
-// shared copy guarded by a process-lifetime lock made each test package wait
-// out every other package that had spawned one (b.514).
+// shared copy guarded by a process-lifetime lock would make each test
+// package wait out every other package that has spawned one (b.514).
 var (
 	sharedFakeConceptTableOnce sync.Once
 	sharedFakeConceptTablePath string

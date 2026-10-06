@@ -199,6 +199,23 @@ type Options struct {
 	// the deterministic fake embedder is used. nil (the default) leaves
 	// the corpus path unchanged.
 	JSONL *JSONLOptions
+
+	// Visibility, when non-nil, is the visibility.yaml fixture (see
+	// visibility_config_fixture.go) Load writes into the state
+	// directory, on the corpus and the JSONL path alike, before it opens
+	// the store, so a prepared state directory can then be served with
+	// StartServe or read by the CLI. An Absent fixture removes any file
+	// there. nil (the default) leaves the state directory's
+	// visibility.yaml untouched. Load itself resolves no deployment, so
+	// the file changes nothing in-process.
+	Visibility *VisibilityFixture
+
+	// AdminOnly lists the admin-only populations (jsonl_admin_only.go)
+	// Load adds beside the loaded data, before it drains any queue:
+	// each one through AddAdminOnlyPopulation, so a prepared state
+	// directory can then be served. AdminOnlyNeverSnapshotted needs
+	// Options.JSONL. nil (the default) adds none.
+	AdminOnly []AdminOnlyPopulation
 }
 
 // LLMKind selects which llm.Client implementation the harness wires
@@ -306,6 +323,11 @@ type Handle struct {
 	// JSONL is the JSONL connector harness when Load was given
 	// Options.JSONL; nil otherwise.
 	JSONL *JSONLHarness
+
+	// AdminOnly holds the stored items of each admin-only population
+	// added (Options.AdminOnly, AddAdminOnlyPopulation); nil when none
+	// was.
+	AdminOnly map[AdminOnlyPopulation][]coretype.Item
 
 	closeOnce sync.Once
 	closeErr  error
@@ -418,6 +440,7 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
+	writeLoadVisibility(tb, stateDir, opt.Visibility)
 	// E15 t3.o7w.zn.3b.fy: `recall serve` refuses on a missing
 	// model_config.yaml. Every test that later runs the resident
 	// process against Load's state dir would need to spell the file
@@ -450,18 +473,29 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		items[id] = it
 	}
 
-	b := buildLoadBackends(tb, ctx, s, opt)
+	h := &Handle{
+		Store:    s,
+		Sink:     sink,
+		StateDir: stateDir,
+		Items:    items,
+	}
+	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
 
-	return &Handle{
-		Store:      s,
-		Sink:       sink,
-		StateDir:   stateDir,
-		Items:      items,
-		Embedder:   b.embedder,
-		Worker:     b.worker,
-		DrainStats: b.stats,
-		LLMClient:  b.llmClient,
-		Resolver:   b.resolver,
+	b := buildLoadBackends(tb, ctx, s, opt)
+	h.Embedder, h.Worker, h.DrainStats = b.embedder, b.worker, b.stats
+	h.LLMClient, h.Resolver = b.llmClient, b.resolver
+	return h
+}
+
+// writeLoadVisibility writes Options.Visibility into stateDir, when one
+// is given, failing tb on an error.
+func writeLoadVisibility(tb testing.TB, stateDir string, f *VisibilityFixture) {
+	tb.Helper()
+	if f == nil {
+		return
+	}
+	if err := f.WriteTo(stateDir); err != nil {
+		tb.Fatalf("testkit.Load: visibility fixture %q: %v", f.Name, err)
 	}
 }
 

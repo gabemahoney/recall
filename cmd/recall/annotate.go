@@ -96,13 +96,15 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment, resolved on EVERY invocation (SR-3.2),
+			// SR-13 deployment (connectors.yaml, visibility.yaml and the
+			// latch), resolved on EVERY invocation (SR-3.2, SR-3.3),
 			// then the SR-11.3 caller gate before the availability
 			// provider is opened or consulted. A refusal prints exactly
 			// "recall: <text>" (no request_id line) and exits 1,
 			// unstamped (no invocation-log row); no annotation is
-			// written. The deployment also rides into core, whose gate
-			// makes the same decision.
+			// written. The gate's outcome is the decision that rides
+			// into core (GatedVisibility), whose gate takes it again for
+			// the write itself.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
@@ -114,7 +116,16 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// a rejected or insecure secret writes its fixed message to
 			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
-			if err := deployment.CheckMessageAccess(req.Caller); err != nil {
+			// SR-11.3 caller gate and SR-12.1 visibility decision: the CLI
+			// annotate's one seam for them. The decision is the gate's
+			// outcome on this invocation's deployment: open in open and
+			// disabled mode and for admin, an accepted caller's visible
+			// set (an item outside it is the same not-found as a
+			// nonexistent one, and nothing is written), or a refusal.
+			// The early check reads the database read-only and creates
+			// nothing. The binding computes no visibility.
+			vis := core.GatedVisibility(deployment)
+			if _, err := deployment.CallerVisibilityStateDir(cmd.Context(), stateDir, req.Caller); err != nil {
 				return err
 			}
 
@@ -135,14 +146,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
-			// SR-12.1 visibility decision: the CLI annotate's one seam
-			// for it. Only open mode and admin pass the caller gate, and
-			// both see everything, so it is the explicit open decision
-			// (later work substitutes accepted callers' decisions here).
-			// Core enforces it, after the caller gate.
-			vis := core.OpenVisibility()
 			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req, vis,
-				core.WithWriteDeployment(deployment),
 				core.WithIngestAvailability(av.Provider),
 			)
 			if err != nil {

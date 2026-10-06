@@ -407,6 +407,7 @@ func TestPosterOpenRecords(t *testing.T) {
 			t.Parallel()
 			stateDir, connectors := fx.prepare(t)
 			connectors.Write(t, stateDir)
+			testkit.VisibilityEmpty().Write(t, stateDir)
 			var baseline map[string]map[string]testkit.PosterResult
 
 			for i, row := range posterOpenRecordsRows(fx) {
@@ -567,7 +568,7 @@ func TestPosterOpenRecords_OpenMode(t *testing.T) {
 		filepath.Join(absent, testkit.ConnectorsInstanceWork+".jsonl"),
 		filepath.Join(absent, testkit.ConnectorsInstanceHome+".jsonl"),
 		filepath.Join(absent, testkit.ConnectorsInstanceDisabled+".jsonl"),
-	))})
+	)), Visibility: ptr(testkit.VisibilityEmpty())})
 	if err != nil {
 		t.Fatalf("testkit.StartServe (connector deployment): %v", err)
 	}

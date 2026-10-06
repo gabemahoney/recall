@@ -196,6 +196,7 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
 	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+	testkit.VisibilityEmpty().Write(t, st.StateDir)
 	port := pickClosedLoopbackPort(t)
 
 	readers := []invocationSR{

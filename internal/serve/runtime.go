@@ -124,8 +124,10 @@ type Runtime struct {
 	// scheduler) and the latch. It is fixed for the process lifetime:
 	// neither a later file edit nor a latch set by another process
 	// changes it (SR-3.2, SR-13). The query and annotate closures pass
-	// it to the core access gate, and recall_status reports its mode.
-	// The zero value (not yet resolved) is open mode.
+	// the core access gate's outcome on it (core.GatedVisibility), and
+	// recall_status reports its mode. The zero value (not yet resolved)
+	// is never open to the gate: it refuses every message read and
+	// annotate.
 	Deployment core.Deployment
 
 	// ingestSink is the canonical core-side ingest sink lazily built

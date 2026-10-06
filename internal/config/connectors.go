@@ -23,9 +23,12 @@ package config
 //	                       source file. A path that does not exist is not a
 //	                       config problem; at run time it is the instance's
 //	                       source_unavailable error (SR-6.3)
-//	cycle_interval         duration, at least MinConnectorCycleInterval and
-//	                       less than DefaultMembershipMaxAge; default
-//	                       DefaultConnectorCycleInterval
+//	cycle_interval         duration, at least MinConnectorCycleInterval;
+//	                       default DefaultConnectorCycleInterval. It must
+//	                       also be less than visibility.yaml's effective
+//	                       membership_max_age: that cross-file rule needs
+//	                       both files, so CheckConfigPair applies it, not
+//	                       this loader
 //	backfill_budget        positive duration less than the effective
 //	                       cycle_interval; default DefaultBackfillBudget of
 //	                       the effective cycle_interval (half of it)
@@ -99,12 +102,6 @@ const (
 
 	// DefaultPosterRefreshPeriod is the default poster_refresh_period.
 	DefaultPosterRefreshPeriod = 30 * time.Minute
-
-	// DefaultMembershipMaxAge is visibility.yaml's default
-	// membership_max_age (SR-3.3). cycle_interval must be less than it
-	// (SR-3.4); until visibility.yaml exists, the bound is this
-	// default.
-	DefaultMembershipMaxAge = 15 * time.Minute
 )
 
 // DefaultBackfillBudget returns the default backfill_budget for an
@@ -135,6 +132,10 @@ type ConnectorsConfig struct {
 
 	// PosterRefreshPeriod is poster_refresh_period.
 	PosterRefreshPeriod time.Duration
+
+	// cycleIntervalLine is the 1-based line of cycle_interval's value,
+	// or 0 when the key is unset; CheckConfigPair reports it.
+	cycleIntervalLine int
 }
 
 // ConnectorInstanceConfig is one instance entry.
@@ -231,7 +232,7 @@ func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
 		return ConnectorsConfig{}, &ConnectorsConfigError{Path: path, Problem: f.problem, Key: f.key, Line: f.line}
 	}
 
-	root, line, ok := decodeConnectorsDocument(data)
+	root, line, ok := decodeConfigDocument(data)
 	if !ok {
 		return refuse(connectorsFinding{problem: ConnectorsConfigUnparsable, line: line})
 	}
@@ -252,6 +253,7 @@ func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
 	cfg.Instances = append(cfg.Instances, p.instances...)
 	if p.cycle.set {
 		cfg.CycleInterval = p.cycle.value
+		cfg.cycleIntervalLine = p.cycle.line
 	}
 	cfg.BackfillBudget = DefaultBackfillBudget(cfg.CycleInterval)
 	if p.budget.set {
@@ -264,13 +266,13 @@ func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
 	// Cross-value rules, checked only on an otherwise valid file, in
 	// rank order. With a valid cycle the default budget (half of it) is
 	// always positive and below it, so only an explicit budget fails.
+	// The bound against membership_max_age is the cross-file rule
+	// (CheckConfigPair), not a rule of this file.
 	switch {
 	case cfg.CycleInterval < MinConnectorCycleInterval:
 		return refuse(connectorsFinding{problem: ConnectorsConfigCycleBelowMinimum, key: connKeyCycleInterval, line: p.cycle.line})
 	case cfg.BackfillBudget >= cfg.CycleInterval:
 		return refuse(connectorsFinding{problem: ConnectorsConfigBudgetNotBelowCycle, key: connKeyBackfillBudget, line: p.budget.line})
-	case cfg.CycleInterval >= DefaultMembershipMaxAge:
-		return refuse(connectorsFinding{problem: ConnectorsConfigCycleNotBelowMembershipMaxAge, key: connKeyCycleInterval, line: p.cycle.line})
 	}
 	return cfg, nil
 }
@@ -565,12 +567,12 @@ func (p *connectorsParse) walkInstance(scope string, node *yaml.Node) (decodedIn
 // of the message may quote the file.
 var yamlErrorLine = regexp.MustCompile(`^yaml: line (\d+):`)
 
-// decodeConnectorsDocument parses data as exactly one YAML document and
+// decodeConfigDocument parses data as exactly one YAML document and
 // returns its root node, or nil for an empty document (no content, only
 // comments, or an explicit null). ok is false when data is not parsable
 // YAML or holds more than one document; line is then the 1-based line
 // of the failure when known, else 0.
-func decodeConnectorsDocument(data []byte) (root *yaml.Node, line int, ok bool) {
+func decodeConfigDocument(data []byte) (root *yaml.Node, line int, ok bool) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {

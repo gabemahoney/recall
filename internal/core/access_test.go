@@ -6,28 +6,39 @@ package core_test
 //
 //   - The refusal table: read kind (browse, lexical, semantic, hybrid,
 //     cursor continuation, annotate by internal ID, annotate by external
-//     ref) x deployment state (open with valid config; invalid config
-//     with no deployment; a valid connector deployment; a connector
-//     deployment with invalid config; a missing file over instance
-//     data), each resolved from a real state directory. Each cell
-//     proceeds, refuses with the config error (kind
-//     core.AccessRefusalConfig), or refuses with
-//     core.RefusalCallerIdentityMissing (kind core.AccessRefusalCaller).
-//     A refusal carries no page, items or counts, and annotate writes
-//     nothing. A fresh query refused by the caller refusal writes
-//     exactly one refused query_log row (the refusal text as its reason,
-//     the requested k and mode, no query_results); a continuation and
-//     every config-error refusal write none. The table runs again with
-//     the availability gates seeded down: the access refusal wins (the
-//     row's reason is the caller refusal, never the availability
-//     reason), and open mode keeps the availability reason unchanged.
-//   - The refused query_log row's contents and when it is written:
-//     logging off, a continuation, k absent, an unknown mode, the
-//     state-directory form over an existing database.
+//     ref) x deployment state (open with valid config; open with
+//     enforce: false; invalid config with no deployment; a valid
+//     connector deployment with visibility.yaml present; one without
+//     it; one in disabled mode; a connector deployment with an invalid
+//     connectors.yaml, an invalid visibility.yaml (saying enforce:
+//     false) or an invalid pair; a missing file over instance data),
+//     each resolved from a real state directory. Each cell proceeds,
+//     refuses with the config error (kind core.AccessRefusalConfig),
+//     refuses with core.RefusalVisibilityConfigMissing (kind
+//     core.AccessRefusalVisibilityConfigMissing, step 3), or refuses
+//     with core.RefusalCallerIdentityMissing (kind
+//     core.AccessRefusalCaller). A refusal carries no page, items or
+//     counts, and annotate writes nothing. A fresh query refused at
+//     step 3 or by the caller refusal writes exactly one refused
+//     query_log row (the refusal text as its reason, the requested k
+//     and mode, no query_results); a continuation and every
+//     config-error refusal write none. The table runs again with the
+//     availability gates seeded down: the access refusal wins (the
+//     row's reason is the access refusal, never the availability
+//     reason), and open and disabled modes keep the availability
+//     reason unchanged.
+//   - The refused query_log row's contents and when it is written, for
+//     the caller refusals and step 3: logging off, a continuation, k
+//     absent, an unknown mode, the state-directory form over an
+//     existing database.
 //   - The gate runs before request validation, cursor decode,
 //     item-reference resolution and opening the store.
-//   - Hand-built deployment values fail closed, and an unknown kind
-//     never grants admin.
+//   - Hand-built deployment values fail closed, and the zero and an
+//     unknown kind never grant admin; the missing condition refuses all
+//     but admin, and only a connector deployment with a present
+//     enforce: false file is disabled.
+//   - Every invalid connectors.yaml, visibility.yaml and pair refuses
+//     with its own config-error text.
 //
 // Not here: the gate's precedence over declarations and admin states
 // (access_precedence_test.go), how a state directory resolves
@@ -38,6 +49,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -64,8 +76,9 @@ type accessStateA struct {
 }
 
 // configErrorTextA is the config-error text the gate must render for
-// dir, derived from the config package alone: the file's own problem,
-// or else its name-permanence problem against the instance data.
+// dir, derived from the config package alone: connectors.yaml's own
+// problem, else its name-permanence problem against the instance data,
+// else visibility.yaml's problem, else the pair's.
 func configErrorTextA(t *testing.T, dir string) string {
 	t.Helper()
 	err := func() error {
@@ -77,22 +90,43 @@ func configErrorTextA(t *testing.T, dir string) string {
 		if err != nil {
 			t.Fatalf("InstanceDataStateDir: %v", err)
 		}
-		return config.CheckConnectorNamePermanence(cfg, names)
+		if err := config.CheckConnectorNamePermanence(cfg, names); err != nil {
+			return err
+		}
+		vis, err := config.ReadVisibilityConfig(dir)
+		if err != nil {
+			return err
+		}
+		return config.CheckConfigPair(cfg, vis)
 	}()
-	var cerr *config.ConnectorsConfigError
-	if !errors.As(err, &cerr) {
+	var (
+		cerr  *config.ConnectorsConfigError
+		verr  *config.VisibilityConfigError
+		perr  *config.ConfigPairError
+		text  string
+		files []string
+	)
+	switch {
+	case errors.As(err, &cerr):
+		text, files = config.FormatConnectorsConfigError(cerr), []string{config.ConnectorsConfigPath(dir)}
+	case errors.As(err, &verr):
+		text, files = config.FormatVisibilityConfigError(verr), []string{config.VisibilityConfigPath(dir)}
+	case errors.As(err, &perr):
+		text, files = config.FormatConfigPairError(perr), []string{config.ConnectorsConfigPath(dir), config.VisibilityConfigPath(dir)}
+	default:
 		t.Fatalf("state %q: config reports %v, want a config problem", dir, err)
 	}
-	text := config.FormatConnectorsConfigError(cerr)
-	if !strings.Contains(text, config.ConnectorsConfigPath(dir)) {
-		t.Fatalf("config error text %q does not name the file", text)
+	for _, f := range files {
+		if !strings.Contains(text, f) {
+			t.Fatalf("config error text %q does not name the file %q", text, f)
+		}
 	}
 	return text
 }
 
-// accessStatesA resolves the five states of the refusal table, each
-// from its own state directory, and checks each resolved to the kind
-// the state names.
+// accessStatesA resolves the states of the refusal table, each from
+// its own state directory, and checks each resolved to the kind (and
+// disabled or missing condition) the state names.
 func accessStatesA(t *testing.T) []accessStateA {
 	t.Helper()
 	resolve := func(dir string, wantKind core.DeploymentKind) core.Deployment {
@@ -102,29 +136,62 @@ func accessStatesA(t *testing.T) []accessStateA {
 		}
 		return d
 	}
+	// deployment is a connector deployment (the latch set by a valid
+	// connectors.yaml declaring an instance) with vis as its
+	// visibility.yaml.
+	deployment := func(vis testkit.VisibilityFixture) string {
+		dir := t.TempDir()
+		testkit.ConnectorsSingle(jsonlSourcePathD(t)).Write(t, dir)
+		vis.Write(t, dir)
+		return dir
+	}
 
 	openDir := t.TempDir()
 	testkit.ConnectorsEmpty().Write(t, openDir)
+
+	openDisabledDir := t.TempDir()
+	testkit.ConnectorsEmpty().Write(t, openDisabledDir)
+	testkit.VisibilityDisabled().Write(t, openDisabledDir)
 
 	invalid := testkit.ConnectorsInvalidUnknownKey()
 	invalidDir := t.TempDir()
 	invalid.Write(t, invalidDir)
 
-	deployDir := t.TempDir()
-	testkit.ConnectorsSingle(jsonlSourcePathD(t)).Write(t, deployDir)
+	deployDir := deployment(testkit.VisibilityEmpty())
+	missingVisDir := deployment(testkit.VisibilityAbsent())
+	disabledDir := deployment(testkit.VisibilityDisabled())
+	missingVis := resolve(missingVisDir, core.DeploymentConnector)
+	if !missingVis.VisibilityConfigMissing {
+		t.Fatal("premise: a connector deployment without visibility.yaml lacks the missing condition")
+	}
+	disabled := resolve(disabledDir, core.DeploymentConnector)
+	if !disabled.EnforcementDisabled() {
+		t.Fatal("premise: a connector deployment with enforce: false is not disabled")
+	}
 
 	// A connector deployment (the latch set by a valid file) whose file
 	// then became invalid.
 	deployInvalid := testkit.ConnectorsInvalidReservedName()
-	deployInvalidDir := t.TempDir()
-	testkit.ConnectorsSingle(jsonlSourcePathD(t)).Write(t, deployInvalidDir)
+	deployInvalidDir := deployment(testkit.VisibilityEmpty())
 	resolve(deployInvalidDir, core.DeploymentConnector)
 	deployInvalid.Write(t, deployInvalidDir)
+
+	// A disabled connector deployment whose visibility.yaml, still
+	// saying enforce: false, then became invalid.
+	visInvalid := testkit.VisibilityInvalidDisabled()
+	visInvalidDir := deployment(testkit.VisibilityDisabled())
+	resolve(visInvalidDir, core.DeploymentConnector)
+	visInvalid.Write(t, visInvalidDir)
+
+	pair := testkit.ConfigPairCycleEqualMaxAge()
+	pairDir := t.TempDir()
+	pair.Write(t, pairDir)
 
 	missingDir := testkit.PrepareConnectorInstanceData(t).StateDir
 
 	return []accessStateA{
 		{name: "open with valid config", d: resolve(openDir, core.DeploymentOpen)},
+		{name: "open with enforce: false", d: resolve(openDisabledDir, core.DeploymentOpen)},
 		{
 			name: "invalid config, no deployment", d: resolve(invalidDir, core.DeploymentConfigError),
 			want: configErrorTextA(t, invalidDir), kind: core.AccessRefusalConfig, planted: invalid.Planted,
@@ -134,14 +201,34 @@ func accessStatesA(t *testing.T) []accessStateA {
 			want: core.RefusalCallerIdentityMissing, kind: core.AccessRefusalCaller,
 		},
 		{
+			name: "connector deployment, visibility.yaml missing", d: missingVis,
+			want: core.RefusalVisibilityConfigMissing, kind: core.AccessRefusalVisibilityConfigMissing,
+		},
+		{name: "connector deployment, disabled", d: disabled},
+		{
 			name: "connector deployment with invalid config", d: resolve(deployInvalidDir, core.DeploymentConfigError),
 			want: configErrorTextA(t, deployInvalidDir), kind: core.AccessRefusalConfig, planted: deployInvalid.Planted,
+		},
+		{
+			name: "connector deployment with enforce: false in an invalid visibility.yaml", d: resolve(visInvalidDir, core.DeploymentConfigError),
+			want: configErrorTextA(t, visInvalidDir), kind: core.AccessRefusalConfig, planted: []string{testkit.VisibilityPlantMalformedDuration},
+		},
+		{
+			name: "invalid pair declaring an instance", d: resolve(pairDir, core.DeploymentConfigError),
+			want: configErrorTextA(t, pairDir), kind: core.AccessRefusalConfig, planted: pair.Planted,
 		},
 		{
 			name: "missing file over instance data", d: resolve(missingDir, core.DeploymentConfigError),
 			want: configErrorTextA(t, missingDir), kind: core.AccessRefusalConfig,
 		},
 	}
+}
+
+// accessRefusalLoggedA reports whether a fresh query refused with kind
+// writes a refused query_log row (logging on): step 3 and the caller
+// refusals do, a config error does not.
+func accessRefusalLoggedA(kind core.AccessRefusalKind) bool {
+	return kind == core.AccessRefusalCaller || kind == core.AccessRefusalVisibilityConfigMissing
 }
 
 // readKindA is one read kind of the refusal table. run performs the
@@ -181,8 +268,13 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 		req.Mode = mode
 		return req
 	}
+	// Each annotate call attaches a fresh tag, so every state that
+	// passes the gate adds an annotation of its own.
 	annotate := func(ref core.ItemRef, tag string) func(context.Context, core.Deployment, bool) (bool, error) {
+		calls := 0
 		return func(ctx context.Context, d core.Deployment, down bool) (bool, error) {
+			calls++
+			tag := tag + "-" + strconv.Itoa(calls)
 			opts := []core.AnnotateOption{core.WithWriteDeployment(d)}
 			if down {
 				gate := &testkit.FakeIngestGate{}
@@ -269,7 +361,7 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 						if delivered {
 							t.Error("refusal delivered a page or an annotate result")
 						}
-						if st.kind == core.AccessRefusalCaller && k.logMode != "" {
+						if accessRefusalLoggedA(st.kind) && k.logMode != "" {
 							row := assertRefusedRowA(t, h.Store, logsBefore, st.want)
 							if !row.K.Valid || row.K.Int64 != accessRefusalKA {
 								t.Errorf("refused row k = %+v, want %d", row.K, accessRefusalKA)
@@ -286,22 +378,22 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 					case down && k.annotate:
 						var refusal *core.IngestRefusalError
 						if !errors.As(err, &refusal) || refusal.Reason != testkit.FakeIngestGateReason {
-							t.Fatalf("open mode, ingest gate closed: err = %v, want the ingest refusal %q", err, testkit.FakeIngestGateReason)
+							t.Fatalf("gate passed, ingest gate closed: err = %v, want the ingest refusal %q", err, testkit.FakeIngestGateReason)
 						}
 					case down:
 						refusal := asRefusal(t, err)
 						if refusal.Reason != availability.ReasonEmbedderDown {
-							t.Fatalf("open mode, embedder down: reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
+							t.Fatalf("gate passed, embedder down: reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
 						}
 					default:
 						if err != nil {
-							t.Fatalf("open mode: err = %v, want the read to proceed", err)
+							t.Fatalf("gate passed: err = %v, want the read to proceed", err)
 						}
 						if !delivered {
-							t.Fatal("open mode: no page or annotate result")
+							t.Fatal("gate passed: no page or annotate result")
 						}
 						if k.annotate && annAfter == annBefore {
-							t.Error("open-mode annotate wrote no annotation")
+							t.Error("annotate past the gate wrote no annotation")
 						}
 					}
 				})
@@ -343,7 +435,8 @@ func assertRefusedRowA(t *testing.T, s *store.Store, before int, reason string) 
 }
 
 // TestAccessGate_RefusedQueryLogRow: a fresh query refused by the caller
-// gate writes one refused query_log row while logging is on, through
+// gate (steps 4 and 5) or at step 3 ("visibility config missing")
+// writes one refused query_log row while logging is on, through
 // QueryPage and through QueryPageStateDir over an existing database. The
 // gate decides before request validation, so the row records the
 // request as given: the default k when none was requested, the effective
@@ -352,7 +445,10 @@ func assertRefusedRowA(t *testing.T, s *store.Store, before int, reason string) 
 func TestAccessGate_RefusedQueryLogRow(t *testing.T) {
 	ctx := context.Background()
 	h := testkit.Load(t)
-	d := core.Deployment{Kind: core.DeploymentConnector}
+	enforced := core.Deployment{Kind: core.DeploymentConnector}
+	// The step-3 deployment: a connector deployment without
+	// visibility.yaml, as the resolver reports it.
+	missing := core.Deployment{Kind: core.DeploymentConnector, VisibilityConfigMissing: true}
 
 	browse := func(caller core.CallerDeclaration) core.PageRequest {
 		req := browseCaptureRequest(t, accessRefusalKA, 100)
@@ -374,6 +470,7 @@ func TestAccessGate_RefusedQueryLogRow(t *testing.T) {
 	cases := []struct {
 		name       string
 		req        core.PageRequest
+		missing    bool // step 3: the deployment lacks visibility.yaml
 		stateDir   bool
 		loggingOff bool
 		wantText   string // refusal text; the row's reason when one is written
@@ -399,9 +496,29 @@ func TestAccessGate_RefusedQueryLogRow(t *testing.T) {
 			wantText: core.RefusalCallerIdentityMissing},
 		{name: "continuation", req: core.PageRequest{Cursor: testkit.InvalidCursorMalformed},
 			wantText: core.RefusalCallerIdentityMissing},
+
+		// Step 3.
+		{name: "visibility config missing, nothing declared", req: browse(core.CallerDeclaration{}), missing: true,
+			wantText: core.RefusalVisibilityConfigMissing, wantRow: true, wantK: accessRefusalKA, wantMode: coretype.RetrievalModeBrowse},
+		{name: "visibility config missing, declared and not recognized", req: browse(core.DeclareCaller(testkit.ContractPosterID)), missing: true,
+			wantText: core.RefusalVisibilityConfigMissing, wantRow: true, wantK: accessRefusalKA, wantMode: coretype.RetrievalModeBrowse},
+		{name: "visibility config missing, text with no mode", req: withText(coretype.RetrievalModeUnspecified), missing: true,
+			wantText: core.RefusalVisibilityConfigMissing, wantRow: true, wantK: accessRefusalKA, wantMode: coretype.RetrievalModeSemantic},
+		{name: "visibility config missing, state-directory form", req: browse(core.CallerDeclaration{}), missing: true, stateDir: true,
+			wantText: core.RefusalVisibilityConfigMissing, wantRow: true, wantK: accessRefusalKA, wantMode: coretype.RetrievalModeBrowse},
+		{name: "visibility config missing, logging off", req: browse(core.CallerDeclaration{}), missing: true, loggingOff: true,
+			wantText: core.RefusalVisibilityConfigMissing},
+		{name: "visibility config missing, state-directory form with logging off", req: browse(core.CallerDeclaration{}), missing: true, stateDir: true, loggingOff: true,
+			wantText: core.RefusalVisibilityConfigMissing},
+		{name: "visibility config missing, continuation", req: core.PageRequest{Cursor: testkit.InvalidCursorMalformed}, missing: true,
+			wantText: core.RefusalVisibilityConfigMissing},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			d, wantKind := enforced, core.AccessRefusalCaller
+			if tc.missing {
+				d, wantKind = missing, core.AccessRefusalVisibilityConfigMissing
+			}
 			opts := []core.QueryOption{core.WithDeployment(d), core.WithSurface(core.SurfaceMCP)}
 			if tc.loggingOff {
 				opts = append(opts, core.WithQueryLogging(false))
@@ -416,7 +533,7 @@ func TestAccessGate_RefusedQueryLogRow(t *testing.T) {
 			} else {
 				p, err = core.QueryPage(ctx, h.Store, tc.req, testkit.OpenVisibility, opts...)
 			}
-			assertAccessRefusalA(t, err, tc.wantText, core.AccessRefusalCaller, nil)
+			assertAccessRefusalA(t, err, tc.wantText, wantKind, nil)
 			if p != nil {
 				t.Error("a refused query delivered a page")
 			}
@@ -492,13 +609,19 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 	}
 }
 
-// TestCheckMessageAccess_HandBuiltDeployments: the gate is a pure
-// function of the deployment value and the declaration. A value that is
-// not open fails closed even when built by hand, and every kind carries
-// an enabled admin secret here: only a connector deployment lets the
-// matching declaration through, so a config error without its problem
-// and an unknown kind never grant admin.
-func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
+// TestCallerGate_HandBuiltDeployments: the gate is a pure
+// function of the deployment value and the declaration (no row reaches
+// step 5, so the empty state dir is never opened). A value that is
+// not open fails closed even when built by hand, the zero (unresolved)
+// kind included, and every kind carries an enabled admin secret here:
+// only a connector deployment lets the matching declaration through, so
+// the zero kind, a config error without its problem and an unknown kind
+// never grant admin. The missing condition refuses everyone but admin at
+// step 3, and a present enforce: false file
+// disables only a connector deployment: on a config error or an
+// unknown kind it changes nothing, and an absent file saying the same
+// is never disabled.
+func TestCallerGate_HandBuiltDeployments(t *testing.T) {
 	t.Parallel()
 	admin := testkit.NewAdminSecret(t)
 	enabled := config.ClassifyAdminSecret(admin.Reveal())
@@ -510,25 +633,48 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 		kind core.AccessRefusalKind
 	}
 	proceed := outcome{}
+	// disabledVis is a loaded, present visibility.yaml saying enforce:
+	// false; absentVis is the same values with the file absent.
+	disabledVis := config.VisibilityConfig{Present: true, Enforce: false}
+	absentVis := config.VisibilityConfig{Present: false, Enforce: false}
+	missing := outcome{core.RefusalVisibilityConfigMissing, core.AccessRefusalVisibilityConfigMissing}
 	cases := []struct {
 		name       string
 		kind       core.DeploymentKind
+		vis        config.VisibilityConfig
+		missing    bool
 		undeclared outcome
 		asAdmin    outcome
 	}{
-		{"zero value is open", "", proceed, proceed},
-		{"open", core.DeploymentOpen, proceed, proceed},
-		{"connector", core.DeploymentConnector,
+		{"zero value fails closed", "", config.VisibilityConfig{}, false,
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller},
+			outcome{core.RefusalCallerNotRecognized, core.AccessRefusalCaller}},
+		{"open", core.DeploymentOpen, config.VisibilityConfig{}, false, proceed, proceed},
+		{"open with enforce: false", core.DeploymentOpen, disabledVis, false, proceed, proceed},
+		{"connector", core.DeploymentConnector, config.VisibilityConfig{}, false,
 			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller}, proceed},
-		{"config error without its problem", core.DeploymentConfigError,
+		{"connector, visibility config missing", core.DeploymentConnector, config.VisibilityConfig{}, true, missing, proceed},
+		{"connector, enforce: false", core.DeploymentConnector, disabledVis, false, proceed, proceed},
+		{"connector, enforce: false with the file absent", core.DeploymentConnector, absentVis, false,
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller}, proceed},
+		{"config error without its problem", core.DeploymentConfigError, config.VisibilityConfig{}, false,
 			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalConfig},
 			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalConfig}},
-		{"unknown kind", core.DeploymentKind("unknown"),
+		{"config error with enforce: false", core.DeploymentConfigError, disabledVis, false,
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalConfig},
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalConfig}},
+		{"unknown kind", core.DeploymentKind("unknown"), config.VisibilityConfig{}, false,
+			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller},
+			outcome{core.RefusalCallerNotRecognized, core.AccessRefusalCaller}},
+		{"unknown kind with enforce: false and the missing condition", core.DeploymentKind("unknown"), disabledVis, true,
 			outcome{core.RefusalCallerIdentityMissing, core.AccessRefusalCaller},
 			outcome{core.RefusalCallerNotRecognized, core.AccessRefusalCaller}},
 	}
 	for _, tc := range cases {
-		d := core.Deployment{Kind: tc.kind, AdminSecret: enabled}
+		d := core.Deployment{
+			Kind: tc.kind, AdminSecret: enabled,
+			Config: core.DeploymentConfig{Visibility: tc.vis}, VisibilityConfigMissing: tc.missing,
+		}
 		for _, decl := range []struct {
 			name   string
 			caller core.CallerDeclaration
@@ -538,10 +684,10 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 			{"admin declared", core.DeclareCaller(admin.Reveal()), tc.asAdmin},
 		} {
 			t.Run(tc.name+"/"+decl.name, func(t *testing.T) {
-				err := d.CheckMessageAccess(decl.caller)
+				_, err := d.CallerVisibilityStateDir(context.Background(), t.TempDir(), decl.caller)
 				if decl.want.text == "" {
 					if err != nil {
-						t.Fatalf("CheckMessageAccess = %v, want nil", err)
+						t.Fatalf("CallerVisibilityStateDir = %v, want nil", err)
 					}
 					return
 				}
@@ -551,18 +697,42 @@ func TestCheckMessageAccess_HandBuiltDeployments(t *testing.T) {
 	}
 }
 
-// TestCheckMessageAccess_EveryConfigProblem: each invalid connectors.yaml
-// variant refuses with its own config-error text, naming the file and
-// echoing no value from it.
-func TestCheckMessageAccess_EveryConfigProblem(t *testing.T) {
+// TestCallerGate_EveryConfigProblem: each invalid
+// connectors.yaml variant, each invalid visibility.yaml variant (beside
+// a connectors.yaml declaring an instance, and in open mode) and each
+// invalid pair refuses with its own config-error text, naming the file
+// or files and echoing no value from them.
+func TestCallerGate_EveryConfigProblem(t *testing.T) {
 	t.Parallel()
+	type stateE struct {
+		name    string
+		write   func(dir string)
+		planted []string
+	}
+	var states []stateE
 	for _, f := range testkit.AllConnectorsInvalidFixtures() {
+		states = append(states, stateE{"connectors.yaml " + f.Name, func(dir string) { f.Write(t, dir) }, f.Planted})
+	}
+	for _, f := range testkit.AllVisibilityInvalidFixtures() {
+		states = append(states,
+			stateE{"visibility.yaml " + f.Name + " beside an instance", func(dir string) {
+				testkit.ConnectorsSingle(jsonlSourcePathD(t)).Write(t, dir)
+				f.Write(t, dir)
+			}, f.Planted},
+			stateE{"visibility.yaml " + f.Name + " in open mode", func(dir string) { f.Write(t, dir) }, f.Planted},
+		)
+	}
+	for _, p := range testkit.AllConfigPairInvalidFixtures() {
+		states = append(states, stateE{"pair " + p.Name, func(dir string) { p.Write(t, dir) }, p.Planted})
+	}
+	for _, st := range states {
 		dir := t.TempDir()
-		f.Write(t, dir)
+		st.write(dir)
 		d := resolveCLID(t, dir)
 		if d.Kind != core.DeploymentConfigError {
-			t.Fatalf("%s: resolved to %q, want %q", f.Name, d.Kind, core.DeploymentConfigError)
+			t.Fatalf("%s: resolved to %q, want %q", st.name, d.Kind, core.DeploymentConfigError)
 		}
-		assertAccessRefusalA(t, d.CheckMessageAccess(core.CallerDeclaration{}), configErrorTextA(t, dir), core.AccessRefusalConfig, f.Planted)
+		_, err := d.CallerVisibilityStateDir(context.Background(), dir, core.CallerDeclaration{})
+		assertAccessRefusalA(t, err, configErrorTextA(t, dir), core.AccessRefusalConfig, st.planted)
 	}
 }

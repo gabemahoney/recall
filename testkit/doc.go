@@ -147,6 +147,136 @@
 // a state directory's write lock, as a running serve's writer can, for
 // tests that pin a path which must not wait on it.
 //
+// # The visibility.yaml fixture family
+//
+// visibility_config_fixture.go builds every visibility.yaml state a
+// test needs as a VisibilityFixture, rendered from constants (or from a
+// VisibilitySpec, whose grants and denies entries are VisibilityEntry
+// values built with VisibilityGrant, JSONLPosterID and
+// JSONLConversationRef from the JSONL fixture's constants). Test files
+// hold no inline visibility.yaml; the rule is in the test-writing guide
+// (docs/guides/test-writing-guide.md, "No inline YAML, JSON or JSONL in
+// test files"). The valid variants are VisibilityAbsent (no file),
+// VisibilityEmpty (every default), VisibilityEnforced (enforce true),
+// VisibilityDisabled (enforce false), VisibilityWithMembershipMaxAge (a
+// chosen membership_max_age) and VisibilityPresent (any spec, named).
+// Every invalid variant is available by name: VisibilityInvalidUnreadable,
+// VisibilityInvalidUnparsable, VisibilityInvalidUnknownKey,
+// VisibilityInvalidWrongType, VisibilityInvalidEmptyValue,
+// VisibilityInvalidMalformedGrantPoster,
+// VisibilityInvalidMalformedDenyPoster,
+// VisibilityInvalidMalformedHumanCaller, VisibilityInvalidMalformedRef,
+// VisibilityInvalidMalformedDuration and
+// VisibilityInvalidNonPositiveDuration, all listed by
+// AllVisibilityInvalidFixtures, plus VisibilityInvalidDisabled (an
+// invalid file that still says enforce false), which is not in that
+// list. Each records the Problem and schema Key config reports for it
+// and the Planted values no error or status text may contain
+// (registered in the SR-10.1 deny-set as AllVisibilityFixtureLiterals).
+//
+// The cross-file-invalid pairs are ConfigPairFixture values, each a
+// connectors.yaml and a visibility.yaml valid alone whose cycle_interval
+// is not less than the effective membership_max_age:
+// ConfigPairCycleEqualDefaultMaxAge, ConfigPairCycleOverDefaultMaxAge,
+// ConfigPairDefaultCycleEqualMaxAge, ConfigPairDefaultCycleOverMaxAge,
+// ConfigPairCycleEqualMaxAge and ConfigPairCycleOverMaxAge, all listed
+// by AllConfigPairInvalidFixtures. Each records the status
+// config_problem key set it yields (ProblemKeys).
+//
+// A fixture is written into a state directory with Write or WriteTo
+// (which also replaces or removes the file between serve starts or while
+// serve runs), handed to StartServe as ServeOptions.Visibility (written
+// after ServeOptions.Connectors), or handed to Load as
+// Options.Visibility. A pair is written with its own Write or WriteTo,
+// or passed to StartServe as its Connectors and Visibility.
+//
+// # The caller roster and the admin-only populations
+//
+// caller_roster.go is the caller roster: the caller states of the
+// visibility tests over the JSONL main fixture, each a CallerRosterEntry
+// with the visibility.yaml it runs under (VisibilitySpec, Visibility)
+// and what it must get in an enforced connector deployment with
+// visibility.yaml present. CallerRoster lists the read-path states, by
+// name RosterAdmin, RosterNothingDeclared, RosterUnknownPoster,
+// RosterBotFresh, RosterBotStale, RosterHumanAllowlisted,
+// RosterGrantStale, RosterDenyMember, RosterGrantAndDeny,
+// RosterMemberOfNothing, RosterMemberOfNothingGrant and
+// RosterGrantCorpusSource (a grant on CallerCorpusSourceChannelOneRef,
+// an unconfigured instance's reference, which adds nothing);
+// CallerRosterNotRecognized lists every other way a declaration is not
+// an accepted caller, each refused with core.RefusalCallerNotRecognized.
+// An entry declares its Poster, nothing, the admin secret or a wrong
+// secret (RosterDeclares); its Refusal is the fixed text it gets, ""
+// when it proceeds (Admin, Accepted). VisibleConversations,
+// VisibleTokens, AllRosterTokens, AdminOnlyTokens and
+// RosterConversationToken compute the expectations from fixture
+// constants alone, never from recall: visible = (fresh ? member
+// conversations : none) ∪ grants − denies. A Stale entry reads
+// RosterStaleAfter after the last successful snapshot, on the injected
+// test clock (core.Deployment.Clock in process). The declarations no
+// fixture poster answers to are CallerUnknownPosterID (from
+// CallerUnknownPosterNative), CallerUnconfiguredInstancePosterID and
+// CallerMalformedPosterID; the roster's distinctive literal is
+// registered in the SR-10.1 deny-set as AllCallerRosterLiterals.
+//
+// jsonl_admin_only.go builds the admin-only populations (SR-12.3), each
+// an AdminOnlyPopulation with its own token (Token):
+// AdminOnlyNeverSnapshotted (a JSONL connector conversation,
+// JSONLNeverSnapshottedConversation, with stored messages and current
+// members whose membership snapshot never succeeded, built through the
+// core connector calls; JSONL path only), AdminOnlyUnscoped (a legacy
+// item with no scope), AdminOnlyLegacyTail (a legacy item in channel
+// one's scope) and AdminOnlyCorpusSource (a corpus-style item in the
+// same scope), all listed by AllAdminOnlyPopulations. Load adds them
+// through Options.AdminOnly; AddAdminOnlyPopulation adds one to a
+// loaded Handle; Handle.AdminOnly holds each population's stored items.
+// Their literals are registered in the SR-10.1 deny-set as
+// AllAdminOnlyLiterals.
+//
+// # The visibility matrix harness
+//
+// visibility_matrix_harness.go is the harness of the hermetic
+// visibility matrix (SR-18.6, test/acceptance/visibility_matrix_test.go):
+// a JSONL-only connector deployment with no network, served by the real
+// `recall serve` and read through the real CLI and MCP; its file comment
+// details setup and waits. StartVisibilityMatrix returns a
+// MatrixDeployment configured by MatrixOptions (Visibility, Membership
+// fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
+// caller roster entries into MatrixRosterGroup values, one deployment
+// each, started from the group's Options. A MatrixDeployment declares callers
+// (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,
+// MCP (Query, QueryCLI, QueryMCP, QueryPages, Annotate with
+// AnnotateByID or AnnotateByExternalID, Posters, Status, each result a
+// MatrixOutcome or the runner's own), maps pages to roster tokens
+// (Tokens), and changes the deployment between reads with bounded
+// status polling: AppendScript, AppendMalformedRecord, RepairSource
+// (which rewrites the source without the malformed records),
+// WaitNextCycle and WaitConnectorState; Stop, Start, StartWithoutWait
+// and StartExpectingRefusal (a MatrixServeRefusal); SetVisibility,
+// SetConnectors and Connectors (the deployment's valid
+// connectors.yaml). The prefix of the admin caller's
+// variable is registered in the SR-10.1 deny-set as
+// AllVisibilityMatrixLiterals. Epic 14 extends the harness with status
+// rows and membership reads; they are not in the matrix yet.
+//
+// # The install fixture
+//
+// install_fixture.go runs the repo's real `make install` hermetically
+// against a throwaway checkout (InstallFixture, NewInstallFixture,
+// RunInstall, RunInstallDefaultDirs); its file comment lists every
+// helper. For install's visibility step (SR-16.1), InstallStateDirSeed
+// values (InstallSeedAbsent, InstallSeedEmpty, the InstallSeedConnectors*,
+// InstallSeedDatabase* and InstallSeedVisibilityEdited states and
+// InstallSeedInstanceDataNoConnectors) put a state directory into one
+// state each through SeedInstallStateDir, or InstallFixture.SeedStateDir
+// for the fixture's StateDir. SnapshotInstallStateDir is the "state
+// directory unchanged" snapshot around a read-only classification (it
+// leaves out the database's -wal and -shm companions while the database
+// exists). InstallFixture.HelperBin is the RECALL_INSTALL_HELPER_BIN the
+// runners pass; UseRecallHelper sets it to the testkit-built recall so
+// the step runs the real `recall install visibility-config`, and without
+// it the step runs the installed stand-in, which does nothing.
+//
 // # The poster performance dataset
 //
 // poster_perf_dataset.go is the shared poster performance dataset of
@@ -171,8 +301,9 @@
 //
 // Options selects the fixture family (JSONL), overrides the state
 // directory (StateDir), filters or extends the corpus channels
-// (Channels, IncludeOptionalChannels; corpus path only), and builds the
-// fake embedder, drain and chunker seams (Embedder, Drain, Chunker) on
-// either path. The JSONL path always has an embedder: the deterministic
+// (Channels, IncludeOptionalChannels; corpus path only), writes a
+// visibility.yaml fixture (Visibility), adds admin-only populations
+// (AdminOnly) and builds the fake embedder,
+// drain and chunker seams (Embedder, Drain, Chunker) on either path. The JSONL path always has an embedder: the deterministic
 // fake unless Embedder is set.
 package testkit

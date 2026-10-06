@@ -147,6 +147,7 @@ func loadJSONL(tb testing.TB, opt Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
+	writeLoadVisibility(tb, stateDir, opt.Visibility)
 	ensureDefaultFakeModelConfig(tb, stateDir)
 	s, err := store.Open(stateDir)
 	if err != nil {
@@ -170,6 +171,7 @@ func loadJSONL(tb testing.TB, opt Options) *Handle {
 	}
 	j.build(tb)
 	j.Cycles(tb, cycles)
+	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
 
 	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
 	defer cancel()

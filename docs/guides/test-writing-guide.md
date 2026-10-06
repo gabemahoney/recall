@@ -124,7 +124,17 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   two-way drift check fails. Build `connectors.yaml` with the
   `testkit.Connectors*` builders and pass it to serve through
   `ServeOptions.Connectors` (the family is described in the `testkit`
-  package comment). Review enforces this rule; no lint does.
+  package comment). Build `visibility.yaml` with the `testkit.Visibility*`
+  builders (`VisibilityAbsent`, `VisibilityEmpty`, `VisibilityEnforced`,
+  `VisibilityDisabled`, `VisibilityWithMembershipMaxAge`,
+  `VisibilityPresent` with a `testkit.VisibilitySpec`, the
+  `VisibilityInvalid*` variants listed by
+  `testkit.AllVisibilityInvalidFixtures`, and
+  `VisibilityInvalidDisabled`) and the cross-file-invalid
+  `testkit.ConfigPair*` pairs listed by
+  `testkit.AllConfigPairInvalidFixtures`, and pass the file to serve
+  through `ServeOptions.Visibility` or to `testkit.Load` through
+  `Options.Visibility`. Review enforces this rule; no lint does.
 - **Connector logic is tested in-process on the test clock.** A test
   of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,
@@ -168,6 +178,40 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   restriction itself use `store.Unrestricted` and
   `store.RestrictToConversations`. The rules are in
   [read-path-visibility.md](../architecture/read-path-visibility.md).
+- **Caller-derived decisions come from the gate and the caller
+  roster.** A test of what a declared caller sees passes
+  `core.GatedVisibility` on a resolved deployment, never a
+  `core.RestrictedVisibility` it built for the caller, and injects
+  freshness time through `core.Deployment.Clock`, never wall time.
+  Caller states come from the testkit caller roster
+  (`testkit/caller_roster.go`): `testkit.CallerRoster` and
+  `testkit.CallerRosterNotRecognized`, or a named entry such as
+  `testkit.RosterBotFresh`, each a `testkit.CallerRosterEntry` whose
+  `VisibilitySpec` or `Visibility` is the `visibility.yaml` it runs
+  under and whose `Refusal`, `Admin`, `Accepted`,
+  `VisibleConversations` and `VisibleTokens` are the expectation,
+  computed from fixture constants. Declarations no fixture poster
+  answers to are `testkit.CallerUnknownPosterID`,
+  `testkit.CallerUnconfiguredInstancePosterID` and
+  `testkit.CallerMalformedPosterID`; stale reads use
+  `testkit.RosterStaleAfter`. Data only admin may see comes from the
+  admin-only populations (`testkit/jsonl_admin_only.go`):
+  `Options.AdminOnly` or `testkit.AddAdminOnlyPopulation` with the
+  `testkit.AdminOnly*` populations (`testkit.AllAdminOnlyPopulations`),
+  whose stored items are in `Handle.AdminOnly` and whose tokens are
+  `testkit.AdminOnlyTokens`.
+- **A new message read path or annotate form joins the visibility
+  matrix (SR-18.6).** The hermetic end-to-end matrix is
+  `test/acceptance/visibility_matrix_test.go`. A change that adds a
+  message read path (a mode, a leg, a count, a cursor form) or an
+  annotate reference form adds its rows there, on both surfaces, for
+  every caller state of the caller roster (`testkit.CallerRoster` and
+  `testkit.CallerRosterNotRecognized`, with expectations from
+  `VisibleTokens` and `Refusal`). Rows run on the testkit matrix
+  harness (`testkit/visibility_matrix_harness.go`):
+  `testkit.StartVisibilityMatrix` with `testkit.MatrixRosterGroups`
+  for one deployment per roster group, and the deployment's `Query`,
+  `QueryPages`, `Annotate`, `Posters` and `Status` runners.
 - **Secrets are generated at run time and never shown (SR-15.1,
   SR-15.2).** Every admin secret a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong

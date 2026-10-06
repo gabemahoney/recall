@@ -69,7 +69,7 @@ const posterMaxChainPages = 50
 func startPosterServe(t *testing.T, env []string) (*testkit.ServeHarness, testkit.PosterPagingState) {
 	t.Helper()
 	st := testkit.PreparePosterPagingState(t)
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors, Visibility: ptr(testkit.VisibilityEmpty())})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
@@ -459,7 +459,7 @@ func posterParityCursor(t *testing.T, ctx context.Context, h *testkit.ServeHarne
 func startNameLookupServe(t *testing.T, env []string, set testkit.NameLookupSet) *testkit.ServeHarness {
 	t.Helper()
 	st := testkit.PrepareNameLookupState(t, set)
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors, Visibility: ptr(testkit.VisibilityEmpty())})
 	if err != nil {
 		t.Fatalf("testkit.StartServe (name-lookup set %q): %v", set.Name, err)
 	}

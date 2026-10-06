@@ -67,11 +67,16 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   `recall secrets` (each group and every subcommand) reject both flags as
   `cli_validation`, before doing anything:
   `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them`.
-  Their `--help` still lists the flags under Global Flags.
-- **Open mode ignores them.** Without connectors the flags are accepted and
-  have no effect. In a [connector deployment](#connector-deployments) the
-  declaration decides whether a message read or an annotate proceeds (see
-  [Caller refusals](#caller-refusals)).
+  Their `--help` still lists the flags under Global Flags. The hidden
+  install step
+  [`recall install visibility-config`](#recall-install-visibility-config-cli-only-install-step)
+  rejects them with the same text.
+- **Open and disabled mode ignore them.** Without connectors, and in a
+  connector deployment whose `visibility.yaml` says `enforce: false`, the
+  flags are accepted and have no effect. In an enforced
+  [connector deployment](#connector-deployments) the declaration decides
+  whether a message read or an annotate proceeds and what it sees (see
+  [The access gate](#the-access-gate) and [Read scoping](#read-scoping)).
 
 On MCP the same declaration travels as a request header, never as a tool
 argument (see [MCP tools](#mcp-tools)). This carrier difference is a recorded
@@ -142,22 +147,36 @@ launches `recall serve` and its two sidecars (the embedder and the chunker)
 as children and keeps them running (see
 [`recall supervise`](#recall-supervise-cli-only)).
 
-**Startup refusal on connector config.** When `connectors.yaml` is invalid, or
-missing while the database holds connector instance data, `recall serve`
+**Startup refusal on config.** When `connectors.yaml` is invalid, or
+missing while the database holds connector instance data, when
+`visibility.yaml` is invalid, or when the two break the cross-file rule
+(`cycle_interval` not less than `membership_max_age`), `recall serve`
 refuses to start before it writes anything: it prints one line on stderr and
 exits 1. The line names the file and the problem, never a value from the file:
 
 ```
 recall: connectors config "<state-dir>/connectors.yaml" invalid: unknown key (key instances[0], line 4)
+recall: visibility config "<state-dir>/visibility.yaml" invalid: malformed poster ID (key grants, line 2)
 ```
 
 The text after `recall: ` is the config-problem text of
-[Connector deployments](#connector-deployments).
+[The access gate](#the-access-gate). A connector deployment without
+`visibility.yaml` is not a config problem: serve starts, and refuses
+non-admin reads with `visibility config missing`.
 
-**Restart rule.** An edit to `connectors.yaml` reaches `recall serve` only
-after serve is restarted; one-shot CLI commands apply it on their next
-invocation. Serve reads the file once, at start, and keeps the deployment it
-resolved then until it stops.
+**Disabled-mode warning.** In disabled mode (`enforce: false` in a valid
+`visibility.yaml` of a connector deployment) every start writes one line on
+stderr:
+
+```
+recall serve: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+```
+
+**Restart rule.** An edit to `connectors.yaml` or `visibility.yaml`, or the
+deletion of either, reaches `recall serve` only after serve is restarted;
+one-shot CLI commands apply it on their next invocation. Serve reads both
+files once, at start, and keeps the deployment it resolved then until it
+stops.
 
 ---
 
@@ -191,8 +210,9 @@ declaration (a poster ID or the admin secret) is never carried to another
 host or port. The model driving the bridge over stdio never sees the header and cannot set or
 change it: no tool takes an identity argument. A bridge with no declaration
 starts normally and sends no header: the poster tools and `recall_status`
-work, and `recall_query` and `recall_annotate` return
-`caller identity missing` in a [connector deployment](#connector-deployments).
+work, and in an enforced [connector deployment](#connector-deployments)
+with valid config and `visibility.yaml` present, `recall_query` and
+`recall_annotate` return `caller identity missing`.
 A declaration that cannot be sent as a header value is refused at start,
 before anything is dialled, with exit 1 and (as `cli_validation`):
 
@@ -266,8 +286,13 @@ recall query [text] [--mode <mode>] [filter flags] [--half-life-days <n>]
 
 Browse or search items. With no text (and no `--mode`), returns items newest-
 first (browse). With text, defaults to semantic mode. In a
-[connector deployment](#connector-deployments), a query is refused unless the
-caller declares the admin secret (see [Caller refusals](#caller-refusals)).
+[connector deployment](#connector-deployments), a query first passes
+[the access gate](#the-access-gate), and an accepted caller's query returns
+only its visible conversations (see [Read scoping](#read-scoping)): a filter
+naming an invisible conversation returns the same empty page as a
+nonexistent one, and `has_more`, `more_beyond_budget` and `total_matching`
+count visible results only. In disabled mode every query writes the
+[disabled-mode warning](#disabled-mode) on stderr.
 
 **No text = browse = newest-first truncation at `k`.** Browse returns only the
 newest `--k` matches and does not rank, so on-topic evidence older than the
@@ -618,8 +643,10 @@ recall annotate [item-id | --source <s> --external-id <e>]
 
 Attach tags and key/value entries to an existing item. At least one `--tag`
 or `--set` is required. In a [connector deployment](#connector-deployments),
-an annotate is refused unless the caller declares the admin secret (see
-[Caller refusals](#caller-refusals)).
+an annotate first passes [the access gate](#the-access-gate), and an
+accepted caller can annotate only items in its visible conversations:
+annotating an invisible item gives the same not-found as a nonexistent item,
+and writes nothing (see [Read scoping](#read-scoping)).
 
 #### Item reference (mutually exclusive forms)
 
@@ -665,7 +692,7 @@ recall status [--json] [--state-dir <path>]
 Report SR-8 availability of the query and ingest paths. Exits 0 whatever
 the paths' states; a down path is data, not an error. Status never refuses: it
 keeps working in a [connector deployment](#connector-deployments) and under a
-connector config problem, and reports both
+config problem, and reports both
 ([Connector deployment status](#connector-deployment-status)).
 
 Output (table mode):
@@ -704,18 +731,26 @@ Slack tail is [not configured](../operator/upgrade-and-availability.md#when-the-
 
 #### Connector deployment status
 
-In a [connector deployment](#connector-deployments), or when `connectors.yaml`
-has a config problem, status adds up to four elements. In open mode none of
-them appears and the output is exactly as described above. They carry no
-conversation, poster or member identity and no secret, so every caller sees
-the same.
+In a [connector deployment](#connector-deployments), or under a config
+problem (an invalid `connectors.yaml` or `visibility.yaml`, a missing
+`connectors.yaml` while the database holds instance data, or a pair that
+breaks the cross-file rule), status adds up to five elements. In open mode
+none of them appears and the output is exactly as described above. They
+carry no conversation, poster or member identity and no secret, so every
+caller sees the same. Status never writes the disabled-mode warning on
+stderr; it carries it in its output.
 
-- **Mode.** `enforced` in a connector deployment; `undetermined` under a
-  config problem. Table: a `mode: <mode>` line after the path rows and any
-  upgrade line.
-- **Config problem.** Only under a config problem: the file, the kind of
-  problem and where it is, never a value from the file. Table: a
-  `config problem: <message>` line after the mode line.
+- **Mode.** `enforced` or `disabled` in a connector deployment;
+  `undetermined` under a config problem. Table: a `mode: <mode>` line after
+  the path rows and any upgrade line.
+- **Mode warnings.** Only in disabled mode: the fixed
+  [disabled-mode warning](#disabled-mode). Table: one
+  `mode warning: <warning>` line per warning after the mode line.
+- **Config problem.** Under a config problem, and in a connector deployment
+  without `visibility.yaml` (code `visibility_config_missing`; the mode
+  stays `enforced`): the file, the kind of problem and where it is, never a
+  value from the file. Table: a `config problem: <message>` line after the
+  mode and any mode warning lines.
 - **Admin secret.** The state of the admin secret in recall's secrets file:
   `absent`, `rejected`, `insecure` or `present`. Admin is enabled only in
   `present` (see [Caller refusals](#caller-refusals)). Never the secret, its
@@ -776,6 +811,25 @@ The same status in JSON:
 }
 ```
 
+In disabled mode the table adds:
+
+```
+mode: disabled
+mode warning: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+admin secret: present
+```
+
+and the JSON carries `"mode": "disabled"` and
+`"mode_warnings": ["visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything"]`.
+
+In a connector deployment without `visibility.yaml` the table adds:
+
+```
+mode: enforced
+config problem: visibility config missing
+admin secret: present
+```
+
 Under a config problem (here an instance named `slack`, which is reserved),
 the table adds:
 
@@ -803,14 +857,18 @@ and the JSON excerpt:
 
 | Field | Meaning |
 |-------|---------|
-| `mode` | `enforced` or `undetermined`. Absent in open mode. `recall_status` reports the deployment `recall serve` resolved at start, so only the CLI reports `undetermined`. |
-| `config_problem` | Present only under a config problem. |
-| `config_problem.file` | Path of `connectors.yaml`. |
+| `mode` | `enforced`, `disabled` or `undetermined`. Absent in open mode. `recall_status` reports the deployment `recall serve` resolved at start, so only the CLI reports `undetermined`, and only the CLI reports a `visibility.yaml` deleted while serve runs. |
+| `mode_warnings` | Disabled mode only: a list holding the fixed disabled-mode warning. Absent otherwise. |
+| `config_problem` | Present under a config problem, and in a connector deployment without `visibility.yaml`. |
+| `config_problem.file` | Path of the file with the problem: `connectors.yaml` or `visibility.yaml`. For the cross-file rule, `connectors.yaml`. |
 | `config_problem.problem` | The problem's stable code (table below). |
-| `config_problem.key` | The schema key the problem is at, such as `cycle_interval` or `instances[0].name` (0-based entry index), or `instances[0]` for an unknown key inside an entry. Absent when no key applies. |
-| `config_problem.line` | 1-based line in the file. Absent when none applies or is known. |
+| `config_problem.key` | The schema key the problem is at, such as `cycle_interval`, `instances[0].name` (0-based entry index), `instances[0]` for an unknown key inside an entry, or a root key of `visibility.yaml` such as `grants`. Absent when no key applies. |
+| `config_problem.line` | 1-based line in the file. Absent when none applies or is known (for the cross-file rule, when `cycle_interval` is unset). |
 | `config_problem.instance` | Name-permanence problems only: the instance that holds data but has no entry. The name comes from the database, not the file. |
-| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and annotate refusals show. |
+| `config_problem.pair_file` | Cross-file rule only: the path of `visibility.yaml`. |
+| `config_problem.pair_key` | Cross-file rule only: `membership_max_age`. |
+| `config_problem.pair_line` | Cross-file rule only: the 1-based line of `membership_max_age`. Absent when the key is unset. |
+| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and annotate refusals show (`visibility config missing` for that condition). |
 | `admin_secret` | Present in a connector deployment and under a config problem; absent in open mode. |
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
 | `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. The last key. |
@@ -836,12 +894,29 @@ and the JSON excerpt:
 | `non_positive_duration` | `duration not positive` |
 | `cycle_below_minimum` | `cycle_interval below 1s` |
 | `budget_not_below_cycle` | `backfill_budget not less than cycle_interval` |
-| `cycle_not_below_membership_max_age` | `cycle_interval not less than the 15m membership_max_age` |
+| `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
+| `malformed_poster_id` | `malformed poster ID` (`visibility.yaml`) |
+| `malformed_conversation_ref` | `malformed conversation reference` (`visibility.yaml`) |
+| `visibility_config_missing` | `visibility config missing` (the whole message; not an invalid config, the mode stays `enforced`) |
 
-A file with several problems reports one. The schema is in the
-[operator setup guide](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format).
+The codes `visibility.yaml` shares with `connectors.yaml` (`file_unreadable`,
+`unparsable`, `unknown_key`, `wrong_type`, `empty_value`,
+`malformed_duration`, `non_positive_duration`) carry the same texts there,
+in `visibility config "<path>" invalid: <problem>`. The cross-file message
+is:
+
+```
+connectors config "<path>" and visibility config "<path>" invalid together: cycle_interval not less than membership_max_age (connectors.yaml key cycle_interval, line <n>; visibility.yaml key membership_max_age, line <n>)
+```
+
+with each `, line <n>` left out when that key is unset.
+
+A configuration with several problems reports one: `connectors.yaml` first,
+then `visibility.yaml`, then the pair. The schemas are in the operator setup
+guide: [`connectors.yaml`](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)
+and [`visibility.yaml`](../operator/setup.md#3d-visibilityyaml).
 
 #### Supervisor block
 
@@ -1041,6 +1116,7 @@ parameter.
 | `--cursor <token>` | `cursor` | — | Resume token from a prior poster-list page. Exclusive with every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster list (see [Cursor binding](#cursor-binding)). |
 | `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags, accepted and ignored (see [Caller declaration](#caller-declaration)); allowed alongside `--cursor`. |
 
 `--bot` and `--include-gone` are boolean flags: a value is given only in the
 `=` form (`--bot=false`), never as a separate argument. Paging follows the
@@ -1141,6 +1217,7 @@ records are not private, and every caller gets the same candidates (see
 | `--cursor <token>` | `cursor` | — | Resume token from a prior poster-lookup page. Exclusive with `<name>` and every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster lookup (see [Cursor binding](#cursor-binding)). |
 | `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
 | `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags, accepted and ignored (see [Caller declaration](#caller-declaration)); allowed alongside `--cursor`. |
 
 `--exact` is a boolean flag: a value is given only in the `=` form
 (`--exact=false`). Paging follows the
@@ -1311,6 +1388,47 @@ file's reader list
 
 ---
 
+### `recall install visibility-config` (CLI-only, install step)
+
+```
+recall --state-dir <path> install visibility-config
+```
+
+The step `make install` runs, with the binary it has just installed, to
+write the empty `visibility.yaml` before any connector exists. It is not an
+operator command: the `recall install` group and its one subcommand are
+hidden from `--help`. What it decides and prints is in the
+[operator setup guide](../operator/setup.md#empty-visibilityyaml).
+
+**Rationale for CLI-only surface:** it is an install step, not an agent
+capability. Its decision needs recall's config loaders and the latch
+schema, which the Makefile cannot read, so install hands it to recall.
+
+- **State directory taken as given.** `--state-dir` is required.
+  `RECALL_STATE_DIR` and the default state directory never apply.
+- **Never creates the database.** Not on any path, including its own
+  rejections: none of them is recorded in `invocation_log`, because that
+  write would create the database (see the
+  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+
+| Invocation | Outcome | Exit |
+|------------|---------|------|
+| `recall install` | Prints the group's help | 0 |
+| `visibility.yaml` present | stdout: `install: kept the existing <state>/visibility.yaml (never overwritten)`; nothing is touched | 0 |
+| Absent, not a connector deployment | stdout: `install: created <state>/visibility.yaml (empty: visibility defaults)` | 0 |
+| Absent, a connector deployment or cannot be established | stderr: the fixed warning in the [setup guide](../operator/setup.md#empty-visibilityyaml); nothing is written | 0 |
+| An I/O failure (for example, the state directory is a regular file or cannot be created) | `recall: install visibility-config: <error>`; nothing is written | 1 |
+| No or an empty `--state-dir` | `recall: install visibility-config: --state-dir is required` (`cli_validation`) | 1 |
+| An unknown flag | `recall: unknown flag: <flag>` (`cli_parse`) | 1 |
+| An extra argument, or an unknown step under `recall install` | `recall: unknown command "<arg>" for "<command>"` and usage (`cli_parse`) | 1 |
+| `--principal` or `--principal-env` given | `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them` (`cli_validation`; see [Caller declaration](#caller-declaration)) | 1 |
+
+The `cli_validation` and `cli_parse` rejections are classified like every
+other CLI rejection but write no `invocation_log` row, and no rejection
+creates the state directory.
+
+---
+
 ## MCP tools
 
 The MCP surface is served over two transports:
@@ -1390,9 +1508,10 @@ chunk vs. singleton discrimination (`timestamp_range`) and
 `author`, `after`, `before`, `filters`) apply to chunk envelopes per message,
 as described in [Filters on chunk envelopes](#filters-on-chunk-envelopes).
 
-In a [connector deployment](#connector-deployments), a `recall_query` call is
-refused unless the caller declares the admin secret (see
-[Caller refusals](#caller-refusals)).
+In a [connector deployment](#connector-deployments), a `recall_query` call
+first passes [the access gate](#the-access-gate), and an accepted caller
+gets only its visible conversations, exactly as with
+[`recall query`](#recall-query) (see [Read scoping](#read-scoping)).
 
 The tool description states the same browse-truncation guidance the CLI `--help`
 carries: no text = browse = newest-first truncation at `k`; add query text to
@@ -1412,16 +1531,17 @@ Attach tags and key/value entries to an item.
 | `tags` | array of string | Bare tags to attach. |
 | `entries` | array of `{key, value}` | Key/value entries. `value` is required (empty string is valid). |
 
-In a [connector deployment](#connector-deployments), a `recall_annotate` call
-is refused unless the caller declares the admin secret (see
-[Caller refusals](#caller-refusals)).
+In a [connector deployment](#connector-deployments), a `recall_annotate`
+call first passes [the access gate](#the-access-gate), and an invisible item
+gets the same not-found as a nonexistent one, exactly as with
+[`recall annotate`](#recall-annotate) (see [Read scoping](#read-scoping)).
 
 ### `recall_status`
 
 Takes no arguments. Returns the `availability.Status` JSON struct — the same
 struct `recall status --json` emits, including the
 [supervisor block](#supervisor-block) under the same presence rule, and the
-mode and connector health of
+mode, mode warnings, config problem and connector health of
 [Connector deployment status](#connector-deployment-status). `recall
 serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
@@ -1571,29 +1691,100 @@ A state directory is a connector deployment once a connector instance has
 been configured in `connectors.yaml`, enabled or not. It stays one: removing
 the file or its instances never returns it to open mode (see the
 [operator setup guide](../operator/setup.md#a-connector-deployment-is-permanent);
-the [ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
-covers the mark and the refusal order). Without connectors (open mode) nothing
-in this section applies.
+the [read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
+covers the mark, the refusal order and its rationale). Without connectors
+(open mode) nothing in this section applies.
+
+A connector deployment is **enforced** unless a valid `visibility.yaml`
+says `enforce: false`, which makes it **disabled** (see
+[Disabled mode](#disabled-mode)). `visibility.yaml`, its keys and how to
+recover from a missing or invalid one are in the
+[operator setup guide](../operator/setup.md#3d-visibilityyaml).
+
+### The access gate
 
 In a connector deployment, every message read — `recall query` and
 `recall_query`, in every mode, fresh or continued with a cursor — and every
 annotate — `recall annotate` and `recall_annotate` — passes one access gate
 first. The gate takes the caller's [declaration](#caller-declaration) (the
 `--principal` or `--principal-env` flag on the CLI, the `X-Recall-Principal`
-header on MCP). The first step that applies decides (step numbers as in the
-[ingester architecture](../architecture/ingester.md#the-refusal-order)):
+header on MCP). The first step that applies decides:
 
 | Step | Condition | Outcome |
 |------|-----------|---------|
-| 1 | `connectors.yaml` is invalid, or missing while the database holds instance data | Refused with the config-problem text, for every caller, admin included: `connectors config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`. The problems are listed under [Connector deployment status](#connector-deployment-status). |
-| 2 | The admin secret's state is `present` and the declaration equals the admin secret | Proceeds as admin: the read or annotate runs over everything. |
+| 1 | A config problem: `connectors.yaml` is invalid, or missing while the database holds instance data; `visibility.yaml` is invalid; or the pair breaks the cross-file rule | Refused with the config-problem text, for every caller, admin included: `connectors config "<path>" invalid: <problem>` or `visibility config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`; or, for the pair, the cross-file text. The problems are listed under [Connector deployment status](#connector-deployment-status). |
+| 2 | The admin secret's state is `present` and the declaration equals the admin secret | Proceeds as [admin](#admin): the read or annotate runs over everything. |
+| 3 | `visibility.yaml` is missing | Refused: `visibility config missing` |
 | 4 | Nothing is declared | Refused: `caller identity missing` |
-| 5 | Anything else is declared | Refused: `caller not recognized` |
+| 5 | The declaration is not an accepted caller | Refused: `caller not recognized` |
+| 6 | Otherwise | Proceeds for the accepted caller, over its visible conversations only (see [Read scoping](#read-scoping)). |
 
-No declared caller other than admin is accepted, so a poster ID such as
-`work:U0EXAMPLE01` is refused at step 5. Under a config problem the mode is
-undetermined and step 1 applies, even in a directory that was never a
-connector deployment.
+A declaration is an accepted caller (step 6) only when it is a well-formed
+poster ID (`<instance>:<native-id>`, such as `work:U0EXAMPLE01`), its
+instance is configured in `connectors.yaml`, recall has a record of that
+poster, the poster is not known to be gone, and the poster is a bot or is
+listed in `human_callers` in `visibility.yaml`. `caller not recognized`
+(step 5) therefore covers a declaration that is not well formed, one of an
+unconfigured instance, an unknown or gone poster, a poster that is neither
+a bot nor listed in `human_callers` (an unknown bot flag counts as not a
+bot), and a wrong admin secret, with one text for all of them. Grants never
+make a poster accepted.
+
+In disabled mode only step 1 applies, and every other call proceeds over
+everything. Under a config problem the mode is undetermined and step 1
+applies, even in a directory that was never a connector deployment.
+
+### Read scoping
+
+An accepted caller (step 6) reads and annotates only its visible
+conversations: those its poster is currently a member of according to a
+fresh membership report, plus its `grants`, minus its `denies`. Conversations
+with stale or never-reported membership, items with no conversation, and
+items that belong to no connector conversation (such as legacy Slack tail
+items) are visible to admin only. A membership change applies on the next
+call. On both surfaces:
+
+- **Invisible looks nonexistent.** A query whose `--source` and `--scope`
+  (`source` and `scope` on MCP) name an invisible conversation returns the
+  same empty page as one naming a conversation that does not exist.
+  Annotating an invisible item, by internal ID or by source and external ID,
+  returns the same not-found, with the same text, as a nonexistent item, and
+  writes nothing.
+- **Counts are visible counts.** `has_more`, `more_beyond_budget` and
+  [`total_matching`](#browse-total_matching) count visible results only;
+  nothing in a response reveals that invisible results exist.
+- **A member of nothing sees only its grants**, and with no grants gets
+  empty pages.
+- **Cursors carry no visibility.** A continued page is evaluated for
+  whoever presents the cursor, under that caller's visible set at that
+  moment (see [Cursor binding](#cursor-binding) in the
+  [Shared pagination contract](#shared-pagination-contract)).
+
+Admin, and every caller in open and disabled mode, reads everything.
+Read scoping prevents inadvertent cross-bot visibility and is not a defence
+against a hostile bot (see
+[Visibility is not a defence against a hostile bot](#visibility-is-not-a-defence-against-a-hostile-bot)).
+
+### Disabled mode
+
+With `enforce: false` in a valid `visibility.yaml`, a connector deployment
+is in disabled mode: every caller, declared or not, reads and annotates
+everything. The operator is told every time, with one fixed line:
+
+```
+visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+```
+
+- **`recall serve`** writes it on stderr at every start, after
+  `recall serve: `.
+- **CLI reads** — `recall query` (fresh or continued) and
+  `recall poster list|get|lookup` — write it on stderr after `recall: `.
+  stdout and `--json` output are unchanged.
+- **`recall annotate`** and **`recall status`** write no stderr line.
+  `recall status` and `recall_status` carry the warning in their output
+  instead: mode `disabled` and `mode_warnings` (see
+  [Connector deployment status](#connector-deployment-status)).
+- **MCP tool results** carry no warning; `recall_status` shows the mode.
 
 ### Admin
 
@@ -1610,9 +1801,10 @@ secrets file as it reads it at that invocation; MCP compares with what
 
 ### Caller refusals
 
-`caller identity missing` (step 4) and `caller not recognized` (step 5) are
-the caller refusals. These rules hold for them and for the step 1
-config-problem refusal, except where a rule says otherwise:
+`visibility config missing` (step 3), `caller identity missing` (step 4) and
+`caller not recognized` (step 5) are the caller refusals. These rules hold
+for them and for the step 1 config-problem refusal, except where a rule says
+otherwise:
 
 - **One text, two renderings.** MCP returns the text as a tool error (an
   `isError` result), bare, with no tool-name prefix. The CLI prints
@@ -1620,6 +1812,7 @@ config-problem refusal, except where a rule says otherwise:
   from the `recall: ` prefix:
 
   ```
+  recall: visibility config missing
   recall: caller identity missing
   recall: caller not recognized
   ```
@@ -1643,19 +1836,21 @@ config-problem refusal, except where a rule says otherwise:
   refusal, and any refusal with the query log off write no row.
 - **Not an invocation-log rejection.** A refusal writes no `invocation_log`
   row; the five rejection classes are unchanged.
-- **Open mode.** Without connectors there is no gate: the flags and the
+- **Open and disabled mode.** Without connectors there is no gate, and in
+  disabled mode only the config-problem step applies: the flags and the
   header are accepted and ignored.
 
 Elsewhere in a connector deployment:
 
 - **Status keeps working**: `recall status` and `recall_status` answer every
-  caller as usual and add the mode, any config problem, the admin secret's
-  state and the connector health
+  caller as usual and add the mode, any mode warning, any config problem
+  (`visibility config missing` included), the admin secret's state and the
+  connector health
   ([Connector deployment status](#connector-deployment-status)).
 - **`recall serve` does not start** under a config problem (see
   [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
-  never return the config-problem text: they proceed for admin or return a
-  caller refusal.
+  never return the config-problem text: they proceed for admin or an
+  accepted caller, or return a caller refusal.
 - **Poster reads keep working**: `recall poster list|get|lookup` and
   `recall_poster_list|get|lookup` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
@@ -1679,6 +1874,16 @@ identical poster results, in open mode and in a
 nothing, one whose declaration is refused for message reads, and admin all
 read the same records. Anyone who can reach recall can enumerate every poster
 and its name history, and find posters by any name they have been seen under.
+
+### Visibility is not a defence against a hostile bot
+
+[Read scoping](#read-scoping) prevents inadvertent cross-bot visibility: a
+bot that declares its own poster ID gets only the conversations it is a
+member of. It is not a defence against a hostile bot. recall trusts the
+declaration it is given (the flag on the CLI, the `X-Recall-Principal`
+header on MCP) and does not authenticate it, so a process that can choose
+its own declaration, or read the operator's config, can claim another
+poster's identity and read what that poster sees.
 
 ### Name lookup chains can skip or repeat a poster
 
@@ -1939,10 +2144,11 @@ matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
 - **Served whenever the database is readable.** Embedder, chunker, tail,
   connector and upgrade state do not affect the poster operations, and they
   never refuse on caller identity or on configuration state. The CLI commands
-  answer even when `connectors.yaml` is invalid, or missing while the
-  database holds instance data; `recall serve` does not start then (see
+  answer even under a config problem: `connectors.yaml` invalid, or missing
+  while the database holds instance data; `visibility.yaml` invalid; or the
+  pair breaking the cross-file rule. `recall serve` does not start then (see
   [`recall serve`](#recall-serve)), so the MCP tools are unavailable until the
-  file is fixed.
+  problem is fixed.
 - **No query log.** The poster operations write no `query_log` rows, and
   their results carry no `request_id`. Their rejections are recorded in
   `invocation_log` under the existing classes, as the table below shows.
@@ -1976,7 +2182,8 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
 - The continuation rejection names every offender present, in the order
   `bot`, `source`, `include_gone`, `k`, `max_total` for the list and `name`,
   `exact`, `k`, `max_total` for the lookup (CLI spelling on the CLI).
-  `--json` and `--state-dir` are never offenders.
+  `--json`, `--state-dir`, `--principal` and `--principal-env` are never
+  offenders.
 - An empty `name` (`""`) counts as given: it is an offender alongside a cursor,
   and without one it gets the empty-after-normalization error.
 - A lookup has at most one positional; a second is the flag parser's error.
@@ -2081,8 +2288,8 @@ The fresh parameters are the operation's own: for queries, the positional
 text and every query flag or parameter (`intent` included); for the poster
 list, `bot`, `source`, `include_gone`, `k` and `max_total`; for the poster
 lookup, `name` (the CLI positional), `exact`, `k` and `max_total`. The `--json` flag
-and `--state-dir` are presentation and environment — they are allowed
-alongside `--cursor` and are never offenders.
+is presentation, and `--state-dir`, `--principal` and `--principal-env` are
+environment — they are allowed alongside `--cursor` and are never offenders.
 
 ### Malformed or version-mismatched cursor
 

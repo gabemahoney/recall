@@ -97,6 +97,7 @@ func Status(ctx context.Context, prov StatusProvider, vis Visibility, opts ...St
 	}
 	if cfg.deployment != nil {
 		st.Mode = cfg.deployment.Mode()
+		st.ModeWarnings = cfg.deployment.StatusModeWarnings()
 		st.ConfigProblem = cfg.deployment.StatusConfigProblem()
 		st.AdminSecret = cfg.deployment.StatusAdminSecret()
 	}

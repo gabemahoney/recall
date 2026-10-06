@@ -39,12 +39,15 @@ package main
 //     under "Health check" in docs/operator/setup.md (heartbeat time
 //     shown as "<time>").
 //
-// Deployment fields (SR-14.2, SR-3.4): a status carrying the mode and
-// a config problem round-trips through --json with exactly the testkit
-// key sets, and the table adds only the "mode: " line and the
+// Deployment fields (SR-14.2, SR-3.4, SR-13.1): a status carrying the
+// mode, disabled mode's warnings and a config problem (connectors.yaml,
+// visibility.yaml, the "visibility config missing" condition, or the
+// cross-file pair with its pair_file, pair_key and pair_line) round-trips
+// through --json with exactly the testkit key sets, and the table adds
+// only the "mode: " line, one "mode warning: " line per warning and the
 // "config problem: " line, after the path table and any upgrade line
 // and before the supervisor block. Every open-mode status (no mode, no
-// config problem) emits neither key nor line. The real `recall status`
+// warnings, no config problem) emits neither key nor line. The real `recall status`
 // against a config-error state directory is covered in
 // connectors_config_error_test.go.
 //
@@ -72,8 +75,10 @@ package main
 // ConnectorStatus and their constants) that the wire contract requires,
 // and internal/supervise only for the child names and recorded reason
 // texts the supervisor writes, and internal/config only for the
-// connectors config error and its formatter, which the config-problem
-// cases build their status from, and internal/ingest only for the error
+// connectors, visibility and pair config errors and their formatters,
+// which the config-problem cases build their status from, and
+// internal/core only for the fixed disabled-mode warning and "visibility
+// config missing" texts a status carries, and internal/ingest only for the error
 // class names a connector state carries. It imports
 // neither the aggregator entry points nor the probe fan-out (nothing
 // under internal/availability that names Probe*, Aggregate*, or
@@ -94,6 +99,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
@@ -1144,6 +1150,107 @@ func deploymentStatusCases() []deploymentStatusCase {
 		adminState:  testkit.StatusAdminSecretInsecure,
 		wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(keyLine), adminLine(testkit.StatusAdminSecretInsecure)},
 	})
+	// visibility.yaml (SR-3.3, SR-3.4, SR-13.1): disabled mode carries its
+	// warning, the "visibility config missing" condition keeps the mode
+	// enforced, and an invalid file or pair leaves it undetermined.
+	visPath := config.VisibilityConfigPath(os.TempDir())
+	warningLine := func(w string) string { return testkit.StatusTableModeWarningPrefix + w }
+	missingVis := &availability.ConfigProblem{
+		File: visPath, Problem: availability.ConfigProblemVisibilityConfigMissing, Message: core.RefusalVisibilityConfigMissing,
+	}
+	visInvalid := &config.VisibilityConfigError{Path: visPath, Problem: config.VisibilityConfigMalformedDuration, Key: config.ConfigPairVisibilityKey, Line: 3}
+	visKeyLine := &availability.ConfigProblem{
+		File: visPath, Problem: visInvalid.Problem.Code(), Key: visInvalid.Key, Line: visInvalid.Line,
+		Message: config.FormatVisibilityConfigError(visInvalid),
+	}
+	pairProblem := func(connLine, visLine int) *availability.ConfigProblem {
+		e := &config.ConfigPairError{ConnectorsPath: path, ConnectorsLine: connLine, VisibilityPath: visPath, VisibilityLine: visLine}
+		return &availability.ConfigProblem{
+			File: path, Problem: config.ConfigPairProblemCode, Key: config.ConfigPairConnectorsKey, Line: connLine,
+			PairFile: visPath, PairKey: config.ConfigPairVisibilityKey, PairLine: visLine,
+			Message: config.FormatConfigPairError(e),
+		}
+	}
+	pairLines, pairDefaults := pairProblem(4, 2), pairProblem(0, 0)
+	adminCases = append(adminCases,
+		deploymentStatusCase{
+			name: "disabled_mode_admin_secret_present",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeDisabled, ModeWarnings: []string{core.DisabledModeWarning},
+				AdminSecret: admin(availability.AdminSecretPresent),
+			},
+			wantKeys:   testkit.StatusTopLevelKeysDisabledAdminSecret,
+			adminState: testkit.StatusAdminSecretPresent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeDisabled), warningLine(core.DisabledModeWarning), adminLine(testkit.StatusAdminSecretPresent),
+			},
+		},
+		deploymentStatusCase{
+			name: "disabled_mode_upgrade_and_supervisor",
+			in: availability.Status{
+				Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup,
+				Mode: availability.ModeDisabled, ModeWarnings: []string{core.DisabledModeWarning},
+				AdminSecret: admin(availability.AdminSecretAbsent),
+			},
+			wantKeys:   withKeys(testkit.StatusTopLevelKeysDisabledAdminSecret, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+			adminState: testkit.StatusAdminSecretAbsent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeDisabled), warningLine(core.DisabledModeWarning), adminLine(testkit.StatusAdminSecretAbsent),
+			},
+		},
+		deploymentStatusCase{
+			name: "visibility_config_missing_admin_secret_present",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, ConfigProblem: missingVis,
+				AdminSecret: admin(availability.AdminSecretPresent),
+			},
+			wantKeys:    testkit.StatusTopLevelKeysVisibilityConfigMissingAdminSecret,
+			problemKeys: testkit.ConfigProblemKeysVisibilityConfigMissing,
+			adminState:  testkit.StatusAdminSecretPresent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeEnforced), problemLine(missingVis), adminLine(testkit.StatusAdminSecretPresent),
+			},
+		},
+		deploymentStatusCase{
+			name: "visibility_config_problem_admin_secret_absent",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: visKeyLine,
+				AdminSecret: admin(availability.AdminSecretAbsent),
+			},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblemAdminSecret,
+			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+			adminState:  testkit.StatusAdminSecretAbsent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeUndetermined), problemLine(visKeyLine), adminLine(testkit.StatusAdminSecretAbsent),
+			},
+		},
+		deploymentStatusCase{
+			name: "config_pair_both_lines_admin_secret_absent",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: pairLines,
+				AdminSecret: admin(availability.AdminSecretAbsent),
+			},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblemAdminSecret,
+			problemKeys: testkit.ConfigProblemKeysPairLines(true, true),
+			adminState:  testkit.StatusAdminSecretAbsent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeUndetermined), problemLine(pairLines), adminLine(testkit.StatusAdminSecretAbsent),
+			},
+		},
+		deploymentStatusCase{
+			name: "config_pair_both_defaults_admin_secret_absent",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: pairDefaults,
+				AdminSecret: admin(availability.AdminSecretAbsent),
+			},
+			wantKeys:    testkit.StatusTopLevelKeysConfigProblemAdminSecret,
+			problemKeys: testkit.ConfigProblemKeysPairLines(false, false),
+			adminState:  testkit.StatusAdminSecretAbsent,
+			wantLines: []string{
+				modeLine(testkit.StatusModeUndetermined), problemLine(pairDefaults), adminLine(testkit.StatusAdminSecretAbsent),
+			},
+		},
+	)
 	return append([]deploymentStatusCase{
 		{
 			name:      "connector_deployment",
@@ -1193,11 +1300,12 @@ func deploymentStatusCases() []deploymentStatusCase {
 	}, adminCases...)
 }
 
-// withoutDeployment returns s with its mode, config problem and
-// admin-secret block removed: the open-mode status for the same service
-// state.
+// withoutDeployment returns s with its mode, mode warnings, config
+// problem and admin-secret block removed: the open-mode status for the
+// same service state.
 func withoutDeployment(s availability.Status) availability.Status {
 	s.Mode = ""
+	s.ModeWarnings = nil
 	s.ConfigProblem = nil
 	s.AdminSecret = nil
 	return s
@@ -1262,7 +1370,9 @@ func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
 }
 
 // TestStatusCLI_DeploymentTableLines pins the table's deployment lines:
-// "mode: <mode>", then under a config problem "config problem:
+// "mode: <mode>", then one "mode warning: <warning>" per mode warning
+// (disabled mode), then under a config problem (or with visibility.yaml
+// missing) "config problem:
 // <message>", then in a connector deployment or under a config problem
 // "admin secret: <state>", in that order, after the path table and any
 // upgrade line and before the supervisor block. Removing them leaves exactly the open-mode table
@@ -1294,8 +1404,9 @@ func TestStatusCLI_DeploymentTableLines(t *testing.T) {
 }
 
 // TestStatusCLI_OpenModeHasNoDeploymentFields pins that an open-mode
-// status (every case above: no mode, no config problem, no admin-secret
-// block, with or without an upgrade or a supervisor block) emits no
+// status (every case above: no mode, no mode warnings, no config
+// problem, no admin-secret block, with or without an upgrade or a
+// supervisor block) emits no
 // deployment key in --json and no deployment line in the table.
 func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 	var open []availability.Status
@@ -1314,7 +1425,7 @@ func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 		if err := json.Unmarshal(js.Bytes(), &m); err != nil {
 			t.Fatalf("case %d: decode --json: %v", i, err)
 		}
-		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem, testkit.StatusFieldAdminSecret} {
+		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldModeWarnings, testkit.StatusFieldConfigProblem, testkit.StatusFieldAdminSecret} {
 			if _, ok := m[k]; ok {
 				t.Fatalf("case %d: open-mode --json has %q:\n%s", i, k, js.String())
 			}
@@ -1324,8 +1435,8 @@ func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 			t.Fatalf("case %d: renderStatusTable: %v", i, err)
 		}
 		for _, l := range strings.Split(tb.String(), "\n") {
-			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) ||
-				strings.HasPrefix(l, testkit.StatusTableAdminSecretPrefix) {
+			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableModeWarningPrefix) ||
+				strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) || strings.HasPrefix(l, testkit.StatusTableAdminSecretPrefix) {
 				t.Fatalf("case %d: open-mode table has deployment line %q:\n%s", i, l, tb.String())
 			}
 		}

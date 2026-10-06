@@ -289,9 +289,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment, resolved on EVERY invocation (SR-3.2):
-			// connectors.yaml and the latch are read now, and a valid
-			// file declaring an instance sets the latch.
+			// SR-13 deployment, resolved on EVERY invocation (SR-3.2,
+			// SR-3.3): connectors.yaml, visibility.yaml and the latch
+			// are read now, and a valid connectors.yaml declaring an
+			// instance sets the latch. A config error (either file or
+			// the pair) refuses below for every caller, admin included.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
@@ -303,14 +305,25 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// a rejected or insecure secret writes its fixed message to
 			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
+			// SR-13.1: in disabled mode every read writes the fixed
+			// warning line to stderr; stdout is unchanged.
+			warnDisabledMode(deployment, stderr, "recall:")
 
-			// The options every core call below shares: the deployment
-			// (the SR-11.3 caller gate), the SR-3.1 surface label, and
-			// the SR-3 capture settings. SR-3.4 query-log diagnostics go
-			// to stderr, NEVER stdout (stdout carries the result
-			// payload); RECALL_QUERY_LOG=off suppresses every write.
+			// SR-11.3 caller gate and SR-12.1 visibility decision: the CLI
+			// query's one seam for them. The decision is the gate's
+			// outcome on this invocation's deployment, taken by core
+			// against the declaration and the database as it is now: open
+			// in open and disabled mode and for admin, an accepted
+			// caller's visible set, or a refusal. The binding computes no
+			// visibility.
+			vis := core.GatedVisibility(deployment)
+
+			// The options every core call below shares: the SR-3.1
+			// surface label and the SR-3 capture settings. SR-3.4
+			// query-log diagnostics go to stderr, NEVER stdout (stdout
+			// carries the result payload); RECALL_QUERY_LOG=off
+			// suppresses every write.
 			gateOpts := []core.QueryOption{
-				core.WithDeployment(deployment),
 				core.WithSurface(core.SurfaceCLI),
 				core.WithQueryLogDiagnostics(stderr),
 				core.WithQueryLogging(queryLoggingEnabled),
@@ -321,10 +334,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// refusal prints exactly "recall: <text>" (no request_id
 			// line, though a refused fresh query is logged with one
 			// while the query log is on) and exits 1, and is left
-			// unstamped so no invocation-log row is written. The same
-			// deployment rides into core below, whose gate makes the
-			// same decision. Open mode passes straight through.
-			if err := core.CheckQueryAccessStateDir(cmd.Context(), stateDir, pageReq, gateOpts...); err != nil {
+			// unstamped so no invocation-log row is written. The gate
+			// reads the database read-only and creates nothing. The same
+			// decision rides into core below, whose gate takes it again
+			// for the query itself. Open mode passes straight through.
+			if err := core.CheckQueryAccessStateDir(cmd.Context(), stateDir, pageReq, vis, gateOpts...); err != nil {
 				return err
 			}
 
@@ -344,13 +358,6 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
-			// SR-12.1 visibility decision: the CLI query's one seam for
-			// it. Only open mode and admin pass the caller gate, and
-			// both see everything, so it is the explicit open decision
-			// (later work substitutes accepted callers' decisions here).
-			// The binding only chooses the decision; core enforces it,
-			// after the caller gate.
-			vis := core.OpenVisibility()
 			queryOpts := append(append([]core.QueryOption(nil), gateOpts...),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),

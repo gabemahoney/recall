@@ -7,10 +7,8 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
-	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -51,9 +49,8 @@ func ScanLogTableStateDir(ctx context.Context, stateDir, table string, fn func(c
 func ResolveDeploymentStateDirReadOnly(ctx context.Context, stateDir string) (Deployment, error) {
 	cfg, err := LoadDeploymentConfig(ctx, stateDir)
 	if err != nil {
-		var cerr *config.ConnectorsConfigError
-		if errors.As(err, &cerr) {
-			return Deployment{Kind: DeploymentConfigError, ConfigError: cerr}, nil
+		if d, ok := configErrorDeployment(err); ok {
+			return d, nil
 		}
 		return Deployment{}, err
 	}

@@ -13,7 +13,7 @@ exist:
   and thread keys (§1g), how instances and their cycle settings are
   configured (§1h), how configured instances decide a state
   directory's deployment mode and when message reads and annotate are
-  refused (§1i), how serve runs every enabled instance and how their
+  refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
   health decides the ingest path in status (§1j), and connector ingest
   during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
@@ -1282,10 +1282,11 @@ They constrain each other:
   only the interval keeps the budget valid.
 - **The cycle is at least 1s.** The floor keeps a mistyped interval
   from re-reading every source continuously.
-- **The cycle is below the default 15-minute membership max age.**
-  Membership is refreshed once per cycle (§1d). An interval at or
-  above the max age would let a healthy instance's membership go
-  stale between two refreshes.
+- **The cycle is below the effective membership max age.**
+  `cycle_interval` must be less than `membership_max_age` in
+  `visibility.yaml` (15 minutes when it is unset); the rule, why it
+  exists and its error are in
+  [the cross-file rule](read-path-visibility.md#the-cross-file-rule).
 
 The cross-value checks run only when every value is otherwise valid,
 so they never judge a value that was itself rejected.
@@ -1350,160 +1351,10 @@ error, because that name comes from the database, not the file.
 
 ## 1i. Deployment modes, the latch and the refusal order
 
-A state directory is either open or a connector deployment. The mode
-decides what a message read or an annotate does before anything else
-it does. One resolver in
-[`internal/core`](../../internal/core/deployment.go) decides it from
-`connectors.yaml` (through the §1h loader and its instance-data probe)
-and the enforcement latch. `recall serve` resolves once, at start;
-one-shot `query`, `annotate` and `status` resolve on every invocation.
-Nothing else, environment variables and Slack credentials included,
-is an input.
-
-### The two modes
-
-- **Open mode:** no instance is configured and the latch is unset.
-  Every surface behaves exactly as it does without connectors: no
-  refusal, no extra status output, and resolving writes nothing.
-- **Connector deployment:** an instance is configured, enabled or not,
-  or the latch is set.
-
-The legacy Slack tail never counts. Legacy items, a running tail or
-Slack credentials never make a directory a connector deployment.
-
-### The latch
-
-The latch is stored in its own table (migration 009). Any recall
-process that resolves a valid `connectors.yaml` declaring at least one
-instance sets it: serve at start, and one-shot `query`, `annotate` and
-`status` on every invocation. Setting it again changes nothing; its
-time is the first set.
-
-The latch is never cleared. Removing `connectors.yaml`, or every
-instance from it, never returns the directory to open mode. An invalid
-file never sets the latch. A missing database, or one older than
-migration 009, reads as unset, and that read opens the database
-read-only and creates nothing.
-
-### Invalid or missing config never widens access
-
-A config error is an invalid `connectors.yaml`, or a missing one while
-the database holds instance data (§1h). Under a config error the mode
-is undetermined, and no surface treats it as open:
-
-- **Serve** refuses to start. It validates before anything is written,
-  prints one stderr line, `recall: <text>` with the §1h formatter's
-  text, and exits 1. No invocation-log row is written and the database
-  is unchanged (a read-only probe may leave empty `-wal`/`-shm` files,
-  §1h).
-- **CLI `query` and `annotate`** refuse with the config error's text,
-  for every caller (the refusal order below).
-- **`status`** exits 0 and reports mode `undetermined` and the config
-  problem, so an operator can see what to fix. It still fails, like a
-  store that cannot be opened, if the resolver's database probe itself
-  fails.
-
-Serve fixes its mode at start. A later edit to `connectors.yaml`, or a
-latch set by another process, does not change a running serve; it
-takes effect at the next start. Serve's `recall_status` reports the
-state resolved at start, so only the CLI ever reports `undetermined`.
-
-Status shows `mode` (`enforced` or `undetermined`), `config_problem`
-and `admin_secret` (the admin secret's state,
-[Secrets](engineering-best-practices.md#secrets)) only in a connector
-deployment or under a config error, and the connector health block (§1j) only in a connector
-deployment with an enabled instance. Open-mode status output is
-unchanged.
-
-### The refusal order
-
-Every message read (`query` in every mode, fresh and continued) and
-every `annotate` passes one gate first. The gate is
-`Deployment.CheckMessageAccess` in
-[`internal/core`](../../internal/core/access.go); it takes the caller's
-declaration (`core.CallerDeclaration`, see
-[Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration)).
-The first step that applies decides:
-
-- **Step 1, config error.** The refusal text is the config error's
-  §1h formatter text, for every caller, admin included.
-- **Step 2, admin.** In a connector deployment where the admin
-  secret's state is `present`
-  ([Secrets](engineering-best-practices.md#secrets)), a declaration
-  equal to the admin secret proceeds as admin. This compare runs
-  before any other caller check.
-- **Step 4, nothing declared.** The refusal text is
-  `caller identity missing`.
-- **Step 5, anything else declared.** The refusal text is
-  `caller not recognized`. No declared caller is accepted, so a wrong
-  admin secret, a poster ID and any other value all stop here.
-
-Step numbers 3 and 6 are reserved: later steps slot into this same
-order without renumbering it. Step 5 is `resolveDeclaredCaller`, the
-one place a non-admin declaration is judged, and the seam where an
-authentication check of the claim goes.
-
-In open mode the gate does nothing: the declaration is ignored and the
-secrets file is not read.
-
-Admin invariants:
-
-- **Constant-time compare.** `adminSecretMatches` hashes the secret and
-  the declaration to SHA-256 digests and compares the digests with
-  `subtle.ConstantTimeCompare`, so the compare time depends on neither
-  value's content nor their common prefix, and there is no early length
-  check: the two fixed-size digests are compared in constant time.
-  (Hashing time grows with the length of the caller's own declaration
-  only.) Neither value nor digest
-  leaves the function.
-- **A wrong secret is an unknown ID.** A declaration that does not
-  match goes on to step 4 or 5 exactly as it would with admin
-  disabled. The refusal value, and so every surface's bytes and exit
-  code, is the same for a wrong secret and an unknown ID. No refusal
-  text mentions admin.
-- **No well-known admin name.** Admin is recognised only by the secret
-  value; there is no reserved ID that means admin, and admin is
-  disabled unless the state is `present`.
-- **Admin sees everything explicitly.** Admin reads through the
-  explicit open visibility decision (`core.OpenVisibility`,
-  [read-path-visibility.md §1](read-path-visibility.md#1-the-decision)).
-  The gate never widens a decision.
-- **Where the secret is read.** CLI `query` and `annotate` use the
-  secrets file read of that invocation; MCP uses serve's start-time
-  read (a change takes effect at the next serve start).
-
-What a refusal carries:
-
-- **Fixed text only.** The texts echo no value: the config error text
-  carries none (§1h), and the two caller texts are constant. No
-  declared value is ever rendered, logged or stored.
-- **Nothing else.** No items, no counts, no `request_id` line. Caller
-  refusals omit the `request_id` line on both surfaces; availability
-  refusals, which come after the gate, keep theirs.
-- **The query log.** While the query log is on, a fresh query refused
-  by a caller refusal (steps 4 and 5) writes one refused `query_log`
-  row: a new request id that is never rendered, the refusal text as
-  the reason, no `query_results` rows, `k` as requested (the default
-  when none is given) and the effective mode (the requested one when
-  it is invalid). The declaration is not
-  part of the row. A refused continuation, a refused `annotate`, and
-  any refused query with logging off write no row. A config-error
-  refusal writes no row and never opens the database. A caller
-  refusal opens an existing database to write its row and never
-  creates one (`core.CheckQueryAccessStateDir`).
-- **Not an invocation-log rejection.** A refusal writes no
-  `invocation_log` row; the five rejection classes are unchanged.
-- **One text, two renderings.** MCP returns the text as a tool error;
-  the CLI prints `recall: <text>` on stderr and exits 1. The two are
-  byte-identical apart from the `recall: ` prefix, as
-  [Surface parity](engineering-best-practices.md#surface-parity)
-  requires.
-- **First.** The gate runs before the availability gate, before any
-  embedder call, before the ingest gate on annotate, before cursor
-  decode and before any message is read. The CLI `query` runs it
-  before it builds its availability provider. A continued query with a
-  cursor issued in open mode is refused once the directory becomes a
-  connector deployment.
+How configured instances, `visibility.yaml` and the enforcement latch
+decide a state directory's deployment mode, and when message reads and
+annotate are refused, is in
+[read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order).
 
 ---
 
@@ -1518,12 +1369,12 @@ and the ingest-path rules are in
 ### What serve runs
 
 - **One loop per enabled instance**, from the configuration loaded at
-  start (§1h, §1i). Each loop is the runner's own loop, with the
+  start (§1h, [read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). Each loop is the runner's own loop, with the
   configured `cycle_interval`, and with `backfill_budget` and
   `poster_refresh_period` as its settings. An edit to
   `connectors.yaml` reaches serve only after a restart.
 - **Disabled instances** are configured: they count toward the mode
-  (§1i) but are never run and never shown in health.
+  ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)) but are never run and never shown in health.
 - **Connectors coexist with the legacy tail.** A directory may have
   both; the tail starts as before, independently of the instances.
 - **Messages pass the ingest gate.** Every loop emits through serve's
@@ -1629,7 +1480,7 @@ one-shot status apply the same check that decides whether serve starts
 the tail. Two consequences of this literal rule:
 
 - a directory that is a connector deployment only through the latch
-  (§1i), with no instance configured and no legacy tail, still
+  ([read-path-visibility.md §2a](read-path-visibility.md#the-latch)), with no instance configured and no legacy tail, still
   reports `ingest tail unavailable`;
 - under a config error the instances are unknown, so the tail signal
   keeps applying.
@@ -2164,14 +2015,16 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D27  | `connectors.yaml` is read at start by serve and on each invocation by a one-shot CLI command, through one loader and one path helper in `internal/config`; nothing watches it (§1h). | Serve and the CLI apply the same rules; a running serve never changes its instances under itself. |
 | D28  | Once the database holds instance data (connector items, posters or memberships) for a name, the file must keep an entry for it; retiring means `enabled: false`; the probe is read-only, no-migrate, no-create (§1h). | The name is the stored `source` and the prefix of every poster ID and conversation reference; the check runs before anything is written. |
 | D29  | Config errors report one problem by fixed precedence and name the file, problem kind, schema key and line, never a value from the file (§1h). | Errors are safe to show on every surface; the same file always gives the same error. |
-| D30  | A state directory is a connector deployment when an instance is configured, enabled or not, or the latch is set; otherwise it is open. The legacy Slack tail never counts (§1i). | A configured multi-poster source never exposes messages before callers can be identified; legacy-only and open directories behave as before. |
-| D31  | The latch is set by any recall process that resolves a valid `connectors.yaml` declaring an instance (serve at start; one-shot `query`, `annotate`, `status` on every invocation) and is never cleared (§1i). | Removing or emptying the file can never reopen a directory that has been a connector deployment. |
-| D32  | A config error never widens access: serve refuses to start, CLI `query` and `annotate` refuse for every caller, and `status` exits 0 reporting mode `undetermined` and the problem (§1i). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
-| D33  | Serve resolves its deployment once, at start; edits and latches set by other processes take effect at the next start (§1i). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself. |
-| D34  | Message reads and annotate pass one gate first: the config error, then the admin secret (constant-time compare), then `caller identity missing`, then `caller not recognized`. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a caller refusal of a fresh query writes a `query_log` row, and only while the query log is on (§1i). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
+| D30  | A state directory is a connector deployment when an instance is configured, enabled or not, or the latch is set; otherwise it is open. `visibility.yaml` decides only a connector deployment's mode (enforced, or disabled by `enforce: false` in a valid file). The legacy Slack tail never counts ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A configured multi-poster source never exposes messages before callers can be identified; legacy-only and open directories behave as before. |
+| D31  | The latch is set by any recall process that evaluates a valid configuration whose `connectors.yaml` declares an instance (serve at start; one-shot `query`, `annotate`, `status` on every invocation) and is never cleared; `visibility.yaml` never affects it ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Removing or emptying the file can never reopen a directory that has been a connector deployment. |
+| D32  | A config error (invalid `connectors.yaml` or `visibility.yaml`, a pair that breaks the cross-file rule, or a missing `connectors.yaml` over instance data) never widens access, in every mode: serve refuses to start, CLI `query` and `annotate` refuse for every caller, poster reads keep working, and `status` exits 0 reporting mode `undetermined` and the problem. A missing `visibility.yaml` in a connector deployment refuses every non-admin read and annotate with `visibility config missing` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
+| D33  | Serve evaluates its deployment once, at start, loading `connectors.yaml` and `visibility.yaml` then; edits, deletions and latches set by other processes take effect at the next start. One-shot CLI commands evaluate on every invocation ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself, so deleting `visibility.yaml` can never widen access while it runs. |
+| D34  | Message reads and annotate pass one gate first: the config error, then the admin secret (constant-time compare), then `visibility config missing`, then `caller identity missing`, then `caller not recognized`; in disabled mode only the config error applies. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a step 3, 4 or 5 refusal of a fresh query writes a `query_log` row, and only while the query log is on ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
 | D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only (§1j). | CLI and MCP status agree for the same state with no new persisted field, and every caller may see the block. |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
 | D39  | The tail signal is skipped only when at least one instance is configured, enabled or not, and the legacy tail is not configured; a latch-only directory with no tail and a config error keep it (§1j). | A connector-only deployment is not reported broken for a tail it never had; the rule stays literal where the instances are unknown. |
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
+| D41  | `cycle_interval` in `connectors.yaml` must be less than the effective `membership_max_age` in `visibility.yaml` (15m when unset); the rule applies in every mode, with either file absent at its default, and its error names both files and both keys ([read-path-visibility.md, the cross-file rule](read-path-visibility.md#the-cross-file-rule)). | Membership is refreshed once per cycle, so a healthy instance's membership is never stale between two refreshes. |
+| D42  | Disabled mode needs a present, valid `visibility.yaml` saying `enforce: false` in a connector deployment; it writes a fixed warning to stderr at every serve start and every CLI read, and status reports mode `disabled` and `mode_warnings` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Enforcement is turned off only explicitly, never by a missing or invalid file, and the operator is always told it is off. |

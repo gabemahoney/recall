@@ -31,7 +31,8 @@ const (
 
 // Cycle settings of the settings variants. Each differs from its
 // default, and they satisfy every bound (budget below cycle, cycle at
-// least 1s and below the 15m membership bound).
+// least 1s and below the default 15m membership_max_age, as the
+// cross-file rule requires).
 const (
 	// ConnectorsCycleInterval is the explicit cycle_interval.
 	ConnectorsCycleInterval = 30 * time.Second
@@ -109,7 +110,9 @@ const (
 	ConnectorsPlantBudgetCycle     = "617s"
 	ConnectorsPlantBudgetOverCycle = "619s"
 	// ConnectorsPlantCycleOverMembership is a cycle_interval above the
-	// 15m membership bound.
+	// default membership_max_age (15m): with visibility.yaml leaving
+	// that key unset the pair breaks the cross-file rule
+	// (ConfigPairCycleOverDefaultMaxAge).
 	ConnectorsPlantCycleOverMembership = "16m43s"
 )
 

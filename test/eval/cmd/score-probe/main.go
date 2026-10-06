@@ -281,6 +281,10 @@ func run() error {
 		}
 
 		// SR-12.4: eval tools pass the explicit open visibility decision.
+		// It stays open on purpose: score-probe is an operator scoring
+		// tool over a corpus it seeds itself, with no caller and no
+		// connector deployment, so there is no gate to take (surfaces pass
+		// core.GatedVisibility instead).
 		envs, queryErr := core.Query(ctx, s2, req, core.OpenVisibility(), core.WithEmbedder(emb))
 		s2.Close()
 

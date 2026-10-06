@@ -112,9 +112,17 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 # install directories (see the install section below). Override on the make
 # CLI so tests never touch the real ones. install writes the binary and the
 # two supervisor scripts into RECALL_INSTALL_BIN_DIR and recall's autostart
-# entry into RECALL_INSTALL_AUTOSTART_DIR. The state directory is reserved
-# for the extensions that will act on it, and is resolved here so every
-# caller agrees on one location.
+# entry into RECALL_INSTALL_AUTOSTART_DIR. Into RECALL_INSTALL_STATE_DIR it
+# writes only an empty visibility.yaml, and only when that file is absent
+# and the state directory is not a connector deployment (SR-16.1; the
+# visibility step in the install section below).
+#
+# RECALL_INSTALL_HELPER_BIN is the binary that runs the visibility step
+# (`<binary> install visibility-config --state-dir <state dir>`). Empty, the
+# default, means the binary install has just written,
+# RECALL_INSTALL_BIN_DIR/recall. It is the test seam for fixtures whose
+# installed binary is not recall; an override must be an absolute path to an
+# executable file.
 #
 # RECALL_INSTALL_STATE_DIR follows recall's own state-dir resolution order:
 # RECALL_STATE_DIR when set and non-empty, else $XDG_DATA_HOME/recall, else
@@ -131,6 +139,7 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 RECALL_INSTALL_BIN_DIR ?= $(value HOME)/.local/bin
 RECALL_INSTALL_AUTOSTART_DIR ?= $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)/autostart
 RECALL_INSTALL_STATE_DIR ?= $(or $(value RECALL_STATE_DIR),$(if $(value XDG_DATA_HOME),$(value XDG_DATA_HOME)/recall),$(value HOME)/.local/share/recall)
+RECALL_INSTALL_HELPER_BIN ?=
 
 # Supervisor assets install places (SR-16.1). These are not overrides: the
 # names are fixed, and the supervisor config goes where `recall supervise
@@ -158,10 +167,11 @@ install_literal = $(if $(filter file,$(origin $1)),$($1),$(value $1))
 # nor pasted into shell source. The overrides themselves are not exported:
 # make would expand a command-line value to put it in a recipe's
 # environment, running any make function written in it.
-unexport RECALL_INSTALL_BIN_DIR RECALL_INSTALL_AUTOSTART_DIR RECALL_INSTALL_STATE_DIR
+unexport RECALL_INSTALL_BIN_DIR RECALL_INSTALL_AUTOSTART_DIR RECALL_INSTALL_STATE_DIR RECALL_INSTALL_HELPER_BIN
 install help: export recall_install_bin_dir := $(call install_literal,RECALL_INSTALL_BIN_DIR)
 install help: export recall_install_autostart_dir := $(call install_literal,RECALL_INSTALL_AUTOSTART_DIR)
 install help: export recall_install_state_dir := $(call install_literal,RECALL_INSTALL_STATE_DIR)
+install help: export recall_install_helper_bin := $(call install_literal,RECALL_INSTALL_HELPER_BIN)
 install help: export recall_install_config := $(install_supervisor_config)
 
 .PHONY: release-validate release-validate-probe release-validate-build \
@@ -192,7 +202,10 @@ help:
 	@echo "                           recall-supervise-start) beside the binary and"
 	@echo "                           recall-supervise.desktop into RECALL_INSTALL_AUTOSTART_DIR,"
 	@echo "                           and creates supervisor.yaml from the template only"
-	@echo "                           when absent (never overwrites it)."
+	@echo "                           when absent (never overwrites it). Then writes an"
+	@echo "                           empty visibility.yaml into RECALL_INSTALL_STATE_DIR"
+	@echo "                           only when it is absent and the state directory is"
+	@echo "                           not a connector deployment; otherwise warns."
 	@echo "                           Refuses unless HEAD is main's commit and tracked"
 	@echo "                           files are clean. Restarts nothing: to run the new"
 	@echo "                           version, recall supervise stop, then the start command."
@@ -209,6 +222,9 @@ help:
 	@echo "  RECALL_INSTALL_STATE_DIR     default \$$RECALL_STATE_DIR, else \$$XDG_DATA_HOME/recall,"
 	@echo "                               else \$$HOME/.local/share/recall"
 	@printf '%s\n' "                               (now: $$recall_install_state_dir)"
+	@echo "  RECALL_INSTALL_HELPER_BIN    binary that runs the visibility.yaml step;"
+	@echo "                               default (empty) RECALL_INSTALL_BIN_DIR/recall, just installed"
+	@printf '%s\n' "                               (now: $${recall_install_helper_bin:-$$recall_install_bin_dir/recall})"
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
 	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
@@ -374,7 +390,9 @@ fmt-check:
 #
 #   make install
 #   make install RECALL_INSTALL_BIN_DIR=/some/absolute/dir \
-#                RECALL_INSTALL_AUTOSTART_DIR=/other/absolute/dir   # overrides
+#                RECALL_INSTALL_AUTOSTART_DIR=/other/absolute/dir \
+#                RECALL_INSTALL_STATE_DIR=/state/absolute/dir \
+#                RECALL_INSTALL_HELPER_BIN=/absolute/recall   # overrides
 #
 # Read-back (the one documented command; shows vcs.revision and
 # vcs.modified from Go's embedded build info):
@@ -402,8 +420,32 @@ fmt-check:
 # The binary, both scripts and the autostart entry are each written to a
 # temp file beside the destination and renamed over it (a new inode), so a
 # running respawn loop keeps reading the script it started with and a
-# running process keeps the binary it exec'd. RECALL_INSTALL_STATE_DIR is
-# resolved but not written.
+# running process keeps the binary it exec'd.
+#
+# What it writes into the state directory (<state> =
+# RECALL_INSTALL_STATE_DIR), through the visibility step (SR-16.1):
+#   <state>/visibility.yaml            empty (every visibility default), only
+#                                      when absent and <state> is not a
+#                                      connector deployment: no instance in
+#                                      <state>/connectors.yaml and the
+#                                      enforcement latch unset, read without
+#                                      creating or migrating the database (a
+#                                      missing database, or one older than
+#                                      the latch, reads as unset). <state> is
+#                                      created first when missing. An existing
+#                                      file, whatever its content, is never
+#                                      touched. In a connector deployment, or
+#                                      when that cannot be established (an
+#                                      invalid connectors.yaml, an unreadable
+#                                      database), a missing file is never
+#                                      recreated: install warns and non-admin
+#                                      reads stay refused until the operator
+#                                      writes it.
+# The step runs `<helper> install visibility-config --state-dir=<state>`,
+# where <helper> is RECALL_INSTALL_HELPER_BIN, by default the <bin>/recall
+# just installed. That hidden, CLI-only recall command makes the decision
+# (recall's config loaders and latch schema), writes the file with an
+# exclusive create, and prints its own line.
 #
 # Sequence, all in the checkout make runs in (its working directory):
 #   1. Checkout-state gate (read-only queries only: `realpath -m`, git
@@ -411,6 +453,9 @@ fmt-check:
 #      identity needed, no
 #      hooks, works in a primary checkout and in a linked worktree). Nothing
 #      on disk changes before it passes.
+#      - RECALL_INSTALL_STATE_DIR must be an absolute path, and an
+#        overridden RECALL_INSTALL_HELPER_BIN an absolute path to an
+#        executable file.
 #      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR and <config>
 #        must be absolute paths outside the checkout. Each (for <config>,
 #        its directory) and the checkout root (`git rev-parse
@@ -468,6 +513,11 @@ fmt-check:
 #        install: installed <autostart>/recall-supervise.desktop
 #        install: created <config> from deploy/supervisor.yaml
 #          (or: install: kept the existing <config> (never overwritten))
+#   8. Visibility step: run <helper> (see above), which prints one of:
+#        install: created <state>/visibility.yaml (empty: visibility defaults)
+#        install: kept the existing <state>/visibility.yaml (never overwritten)
+#        install: warning: <state>/visibility.yaml not created: ... (stderr)
+#      then:
 #        install: read back with: go version -m <bin>/recall
 #        install: restarted nothing; to run the new version: <bin>/recall supervise stop && <bin>/recall-supervise-start
 #
@@ -475,6 +525,9 @@ fmt-check:
 #   install: refused: install directory is not an absolute path: <dir>
 #   install: refused: autostart directory is not an absolute path: <dir>
 #   install: refused: supervisor config path is not an absolute path: <path> (check XDG_CONFIG_HOME and HOME)
+#   install: refused: state directory is not an absolute path: <dir>
+#   install: refused: helper binary is not an absolute path: <path>
+#   install: refused: helper binary is not an executable file: <path>
 #   install: refused: install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, ", `, $, \ or %): <dir>
 #   install: refused: git not found on PATH
 #   install: refused: go not found on PATH
@@ -517,6 +570,9 @@ fmt-check:
 # A failure after the binary's rename names what was already replaced:
 #   install: aborted: rename onto <target> failed; already replaced: <targets>
 #   install: aborted: cannot create <config>; already replaced: <targets>
+# A failure of the visibility step (the helper exits non-zero only on an I/O
+# failure, after its own error line, with nothing partially written):
+#   install: aborted: visibility.yaml step failed; already replaced: <targets>
 #
 # Guarantees (later extensions of this target must keep them):
 #   - Temp-file cleanup: an EXIT trap removes exactly the temp files on any
@@ -532,15 +588,17 @@ fmt-check:
 #     marker. A running respawn loop keeps running the script it started
 #     with; the documented restart step is `recall supervise stop`, then
 #     the start command.
-#   - Writes only the temp files, the four installed files above and
-#     <config> when it is absent (plus the directories holding them, when
-#     absent), apart from the Go toolchain's own build cache and telemetry
-#     files; edits no other file in those directories and no other
-#     program's files. RECALL_INSTALL_STATE_DIR is resolved but not
-#     written by this target yet.
+#   - Writes only the temp files, the four installed files above,
+#     <config> when it is absent and <state>/visibility.yaml under the
+#     rule above (plus the directories holding them, when absent), apart
+#     from the Go toolchain's own build cache and telemetry files; edits no
+#     other file in those directories and no other program's files. It
+#     never creates or migrates the state directory's database, and a
+#     refused install runs no part of the visibility step.
 #   - Idempotent: running it twice in a row is safe; the second run
 #     replaces the binary with an identically stamped one and the scripts
-#     and autostart entry with identical bytes, and keeps <config>.
+#     and autostart entry with identical bytes, and keeps <config> and
+#     <state>/visibility.yaml.
 #   - Requires GNU mv (-T, -n) so a directory or a symlink-to-directory at
 #     a target is never moved into, and GNU realpath (-m) for the
 #     inside-the-checkout check (without it the gate refuses).
@@ -548,6 +606,8 @@ install:
 	@bindir="$$recall_install_bin_dir"; \
 	autostartdir="$$recall_install_autostart_dir"; \
 	config="$$recall_install_config"; \
+	statedir="$$recall_install_state_dir"; \
+	helper="$$recall_install_helper_bin"; \
 	target="$$bindir/recall"; \
 	loop_target="$$bindir/$(install_loop_script)"; \
 	start_target="$$bindir/$(install_start_script)"; \
@@ -565,6 +625,20 @@ install:
 		/*) ;; \
 		*) echo "install: refused: supervisor config path is not an absolute path: $$config (check XDG_CONFIG_HOME and HOME)" >&2; exit 1 ;; \
 	esac; \
+	case "$$statedir" in \
+		/*) ;; \
+		*) echo "install: refused: state directory is not an absolute path: $$statedir" >&2; exit 1 ;; \
+	esac; \
+	if [ -n "$$helper" ]; then \
+		case "$$helper" in \
+			/*) ;; \
+			*) echo "install: refused: helper binary is not an absolute path: $$helper" >&2; exit 1 ;; \
+		esac; \
+		{ [ -f "$$helper" ] && [ -x "$$helper" ]; } \
+			|| { echo "install: refused: helper binary is not an executable file: $$helper" >&2; exit 1; }; \
+	else \
+		helper="$$target"; \
+	fi; \
 	[ "$$(printf '%s' "$$bindir" | tr -d '\n"`$$\\%' | wc -c)" -eq "$$(printf '%s' "$$bindir" | wc -c)" ] \
 		|| { echo "install: refused: install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, \", \`, \$$, \\ or %): $$bindir" >&2; exit 1; }; \
 	command -v git > /dev/null 2>&1 \
@@ -709,5 +783,7 @@ install:
 	echo "install: installed $$start_target"; \
 	echo "install: installed $$desktop_target"; \
 	echo "$$config_line"; \
+	"$$helper" install visibility-config --state-dir="$$statedir" \
+		|| { echo "install: aborted: visibility.yaml step failed; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
 	echo "install: read back with: go version -m $$target"; \
 	echo "install: restarted nothing; to run the new version: $$target supervise stop && $$start_target"

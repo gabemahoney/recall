@@ -55,6 +55,23 @@ against the live secrets file and record its per-location counts in the
 ticket or the rollout notes, never in the repo. Agents never run it against
 the live file.
 
+### Approving a per-bot MCP entry
+
+**Operator-only.** Approve each pairing of a bot with the poster ID its
+recall MCP entry will declare, and each entry before it is written (see
+[Bot onboarding](#3e-bot-onboarding)). An agent writes an approved entry
+only after backing up the MCP client's config, with config-only commands,
+and afterwards reads back the entry's scope and confirms that no entry with
+a literal `--principal` sits at a shared or user-wide scope
+([step 3](#step-3-write-the-entry-in-a-per-bot-scope)).
+
+### Restarting a bot after its entry is added
+
+**Operator-only.** Restart each bot after its recall MCP entry is added, so
+its sessions load the entry. An agent then runs the neutral-directory
+verification ([step 5](#step-5-verify-from-a-neutral-directory)), never a
+session in the bot's working directory.
+
 ---
 
 ## Install
@@ -80,6 +97,8 @@ Install takes the value literally: make syntax such as
 `RECALL_INSTALL_BIN_DIR='$(HOME)/bin'` is not expanded, and is refused
 because of the `$`.
 
+Install also creates an empty `visibility.yaml` in recall's state directory
+when it is safe to (see [Empty `visibility.yaml`](#empty-visibilityyaml)).
 The command ends by printing the read-back command for the installed binary
 and the restart step (see [Reinstall](#reinstall)).
 
@@ -109,6 +128,79 @@ Alongside the binary, install puts in place everything the
   `$XDG_CONFIG_HOME/recall/supervisor.yaml`. To put the autostart entry
   elsewhere, set `RECALL_INSTALL_AUTOSTART_DIR` to an absolute path outside
   the checkout.
+
+### Empty `visibility.yaml`
+
+Install also writes one file into recall's
+[state directory](#1-state-directory): an empty `visibility.yaml`, which
+means every visibility default. The state directory install acts on is
+`RECALL_INSTALL_STATE_DIR`. By default it resolves like recall's own state
+directory, without the flag: `RECALL_STATE_DIR` when set and non-empty,
+else `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, else
+`$HOME/.local/share/recall`. To point install at another state directory,
+pass an absolute path:
+
+```
+make install RECALL_INSTALL_STATE_DIR="$HOME/recall-state"
+```
+
+Install's state directory must be the one the supervised serve uses. If
+`supervisor.yaml` sets `serve.state_dir`
+([supervised state directory](#supervised-state-directory)), pass that path
+as `RECALL_INSTALL_STATE_DIR`; otherwise install reports the file created in
+a directory serve never reads.
+
+A relative path is refused before anything is written:
+`install: refused: state directory is not an absolute path: <dir>`.
+
+Install writes the file only when it is absent and no connector has ever
+been configured in that state directory. It never overwrites an existing
+`visibility.yaml`, whatever its content:
+
+| State directory | Install prints | `visibility.yaml` |
+|---|---|---|
+| `visibility.yaml` already present | `install: kept the existing <state>/visibility.yaml (never overwritten)` | Untouched |
+| No `visibility.yaml`, and not a connector deployment | `install: created <state>/visibility.yaml (empty: visibility defaults)` | Created empty (the state directory too, when missing) |
+| No `visibility.yaml`, in a connector deployment | The warning below, on stderr | Not created |
+
+A connector deployment is a state directory with an instance in
+[`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format), enabled or
+not, or with the enforcement latch set
+([a connector deployment is permanent](#a-connector-deployment-is-permanent)).
+There, a missing `visibility.yaml` is never recreated, so deleting it never
+silently turns into an empty file. Install warns instead and goes on:
+
+```
+install: warning: <state>/visibility.yaml not created: the state directory is a connector deployment, or install cannot establish that it is not one; non-admin reads stay refused (visibility config missing) until the operator writes the file
+```
+
+Until the file exists, every non-admin read and annotate is refused with
+`visibility config missing`. The one action is to write
+`<state>/visibility.yaml` yourself, at the path the warning names, with
+the content your deployment needs. A one-shot CLI command reads it at once.
+A running `recall serve` reads it at its next start, so restart serve
+(`recall supervise restart serve` under the [supervisor](#supervisor)).
+
+When install cannot establish that the state directory is not a connector
+deployment, it treats it as one: same warning, no file. This happens, for
+example, with an invalid `connectors.yaml`, with a missing `connectors.yaml`
+while the database holds instance data, or with a database that cannot be
+read.
+
+Install never creates or migrates recall's database. It reads the latch
+read-only: a missing database, or one whose schema predates the latch,
+counts as latch unset. With a `visibility.yaml` present, install does not
+open the database at all. Opening an existing database read-only may
+leave empty `recall.db-wal` and `recall.db-shm` files beside it; the
+database itself is unchanged.
+
+The keys, the defaults an empty file means, and the missing-file rule are
+in [`visibility.yaml`](#3d-visibilityyaml).
+
+If the step fails on an I/O error (for example, the state directory cannot
+be created), it writes nothing, and install stops after the files it has
+already replaced and names them:
+`install: aborted: visibility.yaml step failed; already replaced: <targets>`.
 
 ### Read back the installed commit
 
@@ -937,8 +1029,9 @@ this section is the operator how-to.
 
 Configuring any instance makes the state directory a
 [connector deployment](#a-connector-deployment-is-permanent) for good: from
-then on every query and annotate is refused unless the caller declares the
-admin secret (see [Secrets file and admin](#3c-secrets-file-and-admin)).
+then on every query and annotate is scoped to the declared caller by
+[`visibility.yaml`](#3d-visibilityyaml), and only the admin caller (see
+[Secrets file and admin](#3c-secrets-file-and-admin)) reads everything.
 
 ### Location
 
@@ -1002,7 +1095,7 @@ duration string, such as `90s`, `2m` or `1h30m`:
 
 | Key | Default | Constraint |
 |-----|---------|------------|
-| `cycle_interval` | `2m` | At least `1s`, and less than the 15-minute membership max age (`15m`). Measured from the start of one cycle to the start of the next; a cycle that runs longer than the interval is followed at once by the next. |
+| `cycle_interval` | `2m` | At least `1s`, and less than the effective `membership_max_age` in `visibility.yaml` (`15m` when it is unset; see the [cross-file rule](../architecture/read-path-visibility.md#the-cross-file-rule)). Measured from the start of one cycle to the start of the next; a cycle that runs longer than the interval is followed at once by the next. |
 | `backfill_budget` | Half the effective `cycle_interval` | Positive, and less than `cycle_interval`. |
 | `poster_refresh_period` | `30m` | Positive. |
 
@@ -1090,16 +1183,19 @@ The first time `recall serve`, `recall query`, `recall annotate` or
 `recall status` reads a valid `connectors.yaml` that declares an instance,
 enabled or not, it durably marks the state directory as
 a connector deployment. The mark is never cleared (the
-[ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+[read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
 covers the mark and the refusal order). In a connector deployment:
 
 - every message read (`recall query` in every mode, `recall_query`) and every
-  annotate (`recall annotate`, `recall_annotate`) is refused unless the caller
-  declares the admin secret: with `caller identity missing` when the caller
-  declares nothing, and with `caller not recognized` for any other
-  declaration (see [Admin through the CLI](#admin-through-the-cli));
-- `recall status` and `recall_status` keep working and report the admin
-  secret's state;
+  annotate (`recall annotate`, `recall_annotate`) runs for the declared
+  caller under [`visibility.yaml`](#3d-visibilityyaml): admin (see
+  [Admin through the CLI](#admin-through-the-cli)) sees everything, an
+  accepted bot sees only the conversations it is a member of, a caller that
+  declares nothing is refused with `caller identity missing`, and any other
+  declaration with `caller not recognized`. With `enforce: false` (disabled
+  mode) every caller sees everything;
+- `recall status` and `recall_status` keep working and report the mode and
+  the admin secret's state;
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
   to every caller, whatever it declares (see
@@ -1107,16 +1203,19 @@ covers the mark and the refusal order). In a connector deployment:
 
 Removing `connectors.yaml` never returns the directory to open mode. With
 instance data in the database, a missing file is the config problem above;
-without it, reads stay gated exactly as above. The refusal order and texts
-are in
+without it, reads stay gated exactly as above. Removing `visibility.yaml`
+never opens anything either (see
+[Invalid or deleted file](#invalid-or-deleted-file)). The refusal order and
+texts are in
 [Connector deployments](../reference/surfaces.md#connector-deployments).
 
 ### The restart rule
 
-An edit to `connectors.yaml` reaches `recall serve` only after serve is
-restarted; one-shot CLI commands apply it on their next invocation. Serve
-reads the file once, at start, and nothing watches it. Under the supervisor,
-restart serve with `recall supervise restart serve`.
+An edit to `connectors.yaml` or `visibility.yaml`, or the deletion of
+either, reaches `recall serve` only after serve is restarted; one-shot CLI
+commands apply it on their next invocation. Serve reads both files once, at
+start, and nothing watches them. Under the supervisor, restart serve with
+`recall supervise restart serve`.
 
 ### JSONL format v1
 
@@ -1247,15 +1346,28 @@ after names may have changed start the lookup again without the cursor. The
 [surface reference](../reference/surfaces.md#poster-lookup-results) describes
 the lookup results.
 
+### Visibility is not a defence against a hostile bot
+
+[Visibility](#3d-visibilityyaml) prevents inadvertent cross-bot visibility:
+a bot that declares its own poster ID sees only the conversations it is a
+member of, so one bot's sessions do not stumble on another's conversations.
+It is not a defence against a hostile bot. recall trusts the declaration it
+is given, so a process that can choose its own declaration, or read the
+operator's config, can claim another poster's identity and read what that
+poster sees. Keep each bot's entry in a scope only that bot loads (see
+[Bot onboarding](#3e-bot-onboarding)), and give recall's MCP surface only to
+programs you would trust with that access.
+
 ---
 
 ## 3c. Secrets file and admin
 
 recall keeps every secret value in one file of its own, the secrets file.
 It holds one secret, the admin secret: the value that lets the operator
-read every message and annotate in a
+read and annotate every message in a
 [connector deployment](#a-connector-deployment-is-permanent), where every other
-caller is refused. Writing the file is an
+caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it.
+Writing the file is an
 [operator-only step](#writing-the-secrets-file). The engineering rules behind
 it are in
 [engineering best practices — Secrets](../architecture/engineering-best-practices.md#secrets).
@@ -1536,6 +1648,332 @@ state directory is not `serve.state_dir`.
 
 Record the counts in the ticket or the rollout notes, never in the repo.
 Agents never run the check against the live secrets file.
+
+---
+
+## 3d. `visibility.yaml`
+
+In a [connector deployment](#a-connector-deployment-is-permanent),
+`visibility.yaml` decides what each declared caller can read. Visibility
+prevents inadvertent cross-bot visibility; it is not a defence against a
+hostile bot (see
+[Visibility is not a defence against a hostile bot](#visibility-is-not-a-defence-against-a-hostile-bot)).
+The engineering rules behind it are in the
+[read-path visibility architecture](../architecture/read-path-visibility.md#visibilityyaml).
+
+### What a declared bot sees
+
+A declared bot sees only the conversations its poster is currently a member
+of, plus its grants, minus its denies. Membership comes from the source: each
+connector cycle reports who is in each conversation, and a join or a leave
+applies on the next query. A conversation whose membership is stale (not
+refreshed within `membership_max_age`) or was never reported, items with no
+conversation, and items that belong to no connector conversation (legacy
+Slack tail items and other items already in the database) are admin-only.
+Admin sees everything. Renaming a poster or a conversation never changes
+what anyone sees.
+
+### Location
+
+`visibility.yaml` sits at the root of the state directory, beside
+`connectors.yaml`. Under the supervisor, the state directory is
+`serve.state_dir` in `supervisor.yaml`, or recall's default state directory
+when that key is unset. Install writes an empty one before
+any connector exists, and never recreates a missing one afterwards (see
+[Empty `visibility.yaml`](#empty-visibilityyaml)).
+
+### Keys and defaults
+
+Every key is optional. An empty file is valid and means every default:
+enforced, with no grants, denies or human callers, and a `15m`
+`membership_max_age`.
+
+| Key | Value | Default |
+|-----|-------|---------|
+| `enforce` | `true` or `false`. `false` is [disabled mode](#disabled-mode). | `true` |
+| `grants` | Poster ID → list of conversation references the poster may also see. | None |
+| `denies` | Poster ID → list of conversation references the poster never sees. | None |
+| `human_callers` | List of poster IDs of humans accepted as callers. | None |
+| `membership_max_age` | Go duration string, positive. A membership report older than this is stale. | `15m` |
+
+A poster ID is `<instance>:<native-id>`, such as `work:U0EXAMPLE01`; a
+conversation reference is `<instance>:<conversation-id>`, such as
+`work:C0EXAMPLE01`. Any other key is refused.
+
+```yaml
+membership_max_age: 15m
+human_callers:
+  - work:U0EXAMPLE03
+grants:
+  work:U0EXAMPLE01:
+    - work:C0EXAMPLE02
+denies:
+  work:U0EXAMPLE01:
+    - work:C0EXAMPLE03
+```
+
+Here bot `work:U0EXAMPLE01` sees the conversations it is a member of, plus
+`work:C0EXAMPLE02` whether or not it is a member, and never
+`work:C0EXAMPLE03`. The human poster `work:U0EXAMPLE03` may declare itself
+as a caller and sees the conversations it is a member of.
+
+### Human callers, grants and denies
+
+- **`human_callers`.** Only bots are accepted as callers by default. List a
+  human's poster ID here when that person queries recall under their own
+  identity. A caller that is neither a bot nor listed is refused with
+  `caller not recognized`.
+- **`grants`.** Give a bot a conversation it is not a member of, for example
+  a channel whose content it needs but which it should not join. A grant
+  applies however old the conversation's membership report is.
+- **`denies`.** Hide a conversation from a bot that is a member of it. A
+  deny wins over both membership and a grant.
+
+A grant never makes a poster a caller: an unknown, gone or refused poster
+stays refused whatever it is granted, and a grant never reaches items that
+belong to no conversation.
+
+A declared poster is accepted only when its ID is well formed, its instance
+is configured in `connectors.yaml`, recall has a record of it (the connector
+has reported it), it is not gone, and it is a bot or is listed in
+`human_callers`. [Bot onboarding](#3e-bot-onboarding) shows how to find a
+bot's poster ID.
+
+### `membership_max_age` and the cross-file rule
+
+A conversation's membership counts only while its last successful
+membership report is no older than `membership_max_age`. Each connector
+cycle refreshes it, so `cycle_interval` in `connectors.yaml` must be less
+than `membership_max_age` (`2m` and `15m` by default). The rule holds in
+every mode, open mode included. A pair that breaks it is a config problem
+with the effects of an [invalid file](#invalid-or-deleted-file); the line
+names both files and both keys, and never a value:
+
+```
+recall: connectors config "<state-dir>/connectors.yaml" and visibility config "<state-dir>/visibility.yaml" invalid together: cycle_interval not less than membership_max_age (connectors.yaml key cycle_interval; visibility.yaml key membership_max_age, line 1)
+```
+
+When an instance stops reporting (its source is down or its cycles fail),
+its conversations become admin-only once their last report is older than
+`membership_max_age`, and visible again after the next successful cycle.
+
+### Disabled mode
+
+`enforce: false` turns enforcement off in a connector deployment: every
+caller sees everything, declared or not, exactly as admin does. The
+operator is warned every time with one fixed line on stderr:
+
+- at every `recall serve` start (in `serve.log` under the supervisor), with
+  the prefix `recall serve:`;
+- on every `recall query` and `recall poster list|get|lookup`, with the
+  prefix `recall:`.
+
+```
+recall: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+```
+
+`recall annotate` and `recall status` write no warning line; status carries
+the warning in its output instead. Confirm the mode with `recall status`:
+
+```
+recall status --state-dir <serve.state_dir>
+```
+
+```
+mode: disabled
+mode warning: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+admin secret: present
+```
+
+`recall_status` shows the same (`mode` and `mode_warnings` in JSON). To
+turn enforcement back on, remove `enforce: false` (or set it to `true`),
+restart serve, and check that status shows `mode: enforced` with no
+`mode warning:` line. In open mode `enforce: false` changes nothing.
+
+### Invalid or deleted file
+
+An invalid `visibility.yaml` (an unknown key, a malformed poster ID or
+conversation reference, a malformed or non-positive duration, or a value of
+the wrong shape) is a config problem, exactly like an
+[invalid `connectors.yaml`](#invalid-or-missing-file):
+
+- `recall serve` refuses to start, prints one line on stderr and exits 1:
+
+  ```
+  recall: visibility config "<state-dir>/visibility.yaml" invalid: malformed poster ID (key grants, line 2)
+  ```
+
+- `recall query` and `recall annotate` fail with the same text, for every
+  caller, admin included. An invalid file that says `enforce: false` is
+  never disabled mode.
+- `recall status` and the poster reads keep working; status shows
+  `mode: undetermined` and the problem as a `config problem:` line.
+
+The line names the file, the kind of problem, and the schema key and line;
+it never echoes a value from the file. Fix the file, then restart serve.
+
+Deleting `visibility.yaml` never widens access. In a connector deployment
+without the file, every non-admin message read and annotate is refused with
+`visibility config missing`; admin and the poster reads keep working, and
+status shows:
+
+```
+mode: enforced
+config problem: visibility config missing
+```
+
+A running serve keeps the file it read at start until it restarts; the CLI
+applies the deletion at once. Install never recreates the file in a
+connector deployment. Restore it (or write the content your deployment
+needs), then restart serve.
+
+### Applying a change
+
+The [restart rule](#the-restart-rule) applies: serve reads
+`visibility.yaml` once, at start, so restart serve after every edit
+(`recall supervise restart serve`); one-shot CLI commands apply it on their
+next invocation. Memberships, unlike the file, apply on the next query.
+
+---
+
+## 3e. Bot onboarding
+
+Each bot that reads recall over MCP gets its own recall MCP entry, which
+declares the bot's poster ID to recall. The bot's host takes no other part:
+recall never reads another program's config, and nothing here depends on
+which program runs the bot. The steps use instance `work` and the bot
+poster ID `work:U0EXAMPLE01`.
+
+### Step 1: find the bot's poster ID
+
+List the bot posters recall knows:
+
+```
+recall poster list --bot --source work --include-gone=false
+```
+
+```
+ID                CURRENT NAME  BOT   GONE
+work:U0EXAMPLE01  Example Bot   true  false
+
+--- (no more results)
+```
+
+Take the poster ID from this list only, never from a name or from another
+program's files. The operator approves each pairing of a bot with its
+poster ID before any entry is written (an
+[operator-only step](#approving-a-per-bot-mcp-entry)). A bot that is not in
+the list yet has not been reported by a connector cycle; it cannot be
+declared until it is.
+
+### Step 2: the entry
+
+The entry launches the stdio bridge, `recall mcp-stdio`, with the bot's
+declaration. Use one of two forms:
+
+- **Literal**, `--principal <instance>:<native-id>`:
+
+  ```json
+  {
+    "mcpServers": {
+      "recall": {
+        "command": "recall",
+        "args": ["mcp-stdio", "--mcp-port", "7318", "--principal", "work:U0EXAMPLE01"]
+      }
+    }
+  }
+  ```
+
+- **By variable**, `--principal-env <variable>`, where the program that
+  starts the bot's sessions sets the variable to the bot's poster ID:
+
+  ```json
+  {
+    "mcpServers": {
+      "recall": {
+        "command": "recall",
+        "args": ["mcp-stdio", "--mcp-port", "7318", "--principal-env", "CALLER_ID"]
+      }
+    }
+  }
+  ```
+
+  `CALLER_ID` is any name you choose. recall defines no variable name and
+  never takes a caller from the environment unless `--principal-env` names
+  the variable. An unset or empty variable declares nothing.
+
+The flag semantics are in the surface reference under
+[Caller declaration](../reference/surfaces.md#caller-declaration) and
+[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio).
+`--mcp-port` must equal serve's port.
+
+### Step 3: write the entry in a per-bot scope
+
+- **One scope per bot.** Put each entry in a scope that only that bot's
+  sessions load, never in a shared or user-wide scope that every bot
+  loads. A shared entry with a literal `--principal` gives every bot the
+  same identity, which is the cross-bot leak visibility exists to prevent.
+  With the MCP client's scopes, only `--scope local` qualifies, and only
+  when no other bot's sessions start in that directory. `--scope user` is
+  user-wide, and `--scope project` writes a shared file into the bot's
+  working directory (which may be another program's repo); neither
+  qualifies.
+- **No scope, no entry.** A bot for which no such scope exists gets no
+  entry; tell the operator.
+- **Back up first.** Copy the MCP client's config file that holds the
+  scope, with its mode, before writing:
+  `cp -p <client-config> <client-config>.bak`.
+- **Config-only commands.** Write the entry with the MCP client's
+  config-only commands, which start no session, for example
+  `claude mcp add --scope local recall -- recall mcp-stdio --mcp-port 7318 --principal work:U0EXAMPLE01`
+  run in the bot's own directory.
+- **Read back.** Read back each entry's scope with config-only commands:
+  `claude mcp get recall` in the bot's directory shows the entry and its
+  scope, and `claude mcp get recall` in a neutral directory (one no bot
+  uses) must show no entry, or one without a literal `--principal`, since
+  only shared and user-wide entries appear there.
+- **Single-server commands only in a bot's directory.** The only commands
+  run in a bot's directory are the single-server commands for recall,
+  `claude mcp add` and `claude mcp get recall`. Never run `claude mcp list`
+  there: it starts every server it lists to check its health.
+
+### Step 4: restart the bot
+
+The operator restarts the bot so its sessions load the new entry (an
+[operator-only step](#restarting-a-bot-after-its-entry-is-added)). After the
+restart, run `claude mcp get recall` in the bot's directory again to confirm
+the entry is still there: a live bot session also writes the MCP client's
+config.
+
+### Step 5: verify from a neutral directory
+
+Never open a session in a bot's working directory: it can displace the
+bot's live session. Verify from a neutral directory, with
+`--strict-mcp-config` so the session loads only the config you give it,
+and a config that declares the bot's poster ID:
+
+```
+mkdir -p <neutral-dir> && cd <neutral-dir>
+cat > recall-verify.json <<'EOF'
+{"mcpServers":{"recall":{"command":"recall","args":["mcp-stdio","--mcp-port","7318","--principal","work:U0EXAMPLE01"]}}}
+EOF
+claude -p --strict-mcp-config --mcp-config recall-verify.json \
+  --allowedTools mcp__recall__recall_query \
+  "Call recall_query with text '<a token from one of the bot's conversations>' and intent 'onboarding check', then list the scope of every hit."
+```
+
+A correct result shows hits only from conversations the bot is a member
+of (plus its grants). Content known to exist only in a conversation the
+bot is not in returns nothing. The same check with `--principal` removed
+from the config shows the other side: `recall_query` returns
+`caller identity missing`, while `recall_poster_list` still works (for this
+variant, add `mcp__recall__recall_poster_list` to `--allowedTools`).
+
+The CLI gives the same answer without a session:
+
+```
+recall query "<token>" --mode lexical --principal work:U0EXAMPLE01 --state-dir <serve.state_dir>
+```
 
 ---
 
@@ -2788,7 +3226,8 @@ release-tagged test passed and the deployment is valid to ship.
 state-directory database (`recall.db`, §1). The one exception is a refusal for
 a [config problem](#invalid-or-missing-file), which is not recorded. A fresh
 query refused in a [connector deployment](#a-connector-deployment-is-permanent)
-with `caller identity missing` or `caller not recognized` is recorded as one
+with `visibility config missing`, `caller identity missing` or
+`caller not recognized` is recorded as one
 refused row with that text as its `refusal_reason` and no `query_results`
 rows; the caller's declaration is never stored. Refused continuations and
 refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
@@ -2914,11 +3353,19 @@ value exists and no class is ever derived from error prose:
   but before the core call.
 
 The [caller refusals](../reference/surfaces.md#caller-refusals)
-(`caller identity missing`, `caller not recognized`) and config-problem
-refusals of a connector deployment are not rejections: they write no
+(`visibility config missing`, `caller identity missing`,
+`caller not recognized`) and config-problem refusals of a connector
+deployment are not rejections: they write no
 `invocation_log` row. Both caller-flag rejections (both flags given, or a
 flag on `recall serve`, `recall supervise` or `recall secrets`) are
 `cli_validation` rows.
+
+**The install step writes no row.** Rejections of the hidden
+[`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
+(and of its `recall install` group) are classified `cli_parse` or
+`cli_validation` like any other, but are never recorded: writing a row
+opens the state directory's database, creating and migrating it when
+absent, and `make install` runs this step before any database may exist.
 
 **Three pre-dispatch MCP cases produce no row.** A malformed JSON-RPC frame, a
 call to an unknown JSON-RPC method (a method name the server does not implement,
@@ -2928,11 +3375,12 @@ unmarshal (the SDK screens the request shape before the receiving middleware, an
 the stdio bridge rejects it locally without forwarding) are turned away before the
 dispatch hook observes them, so none writes an `invocation_log` row.
 
-**Absence is ambiguous.** A rejection that produced no row can mean any of three
+**Absence is ambiguous.** A rejection that produced no row can mean any of four
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
 = `off`), the write was attempted and failed (a non-fatal write failure is
-swallowed — see the query-log non-fatality note above), or the rejection was one
-of the pre-dispatch MCP cases that never reaches the hook. Do not read a missing
+swallowed — see the query-log non-fatality note above), the rejection was one
+of the pre-dispatch MCP cases that never reaches the hook, or it was a rejection
+of the install step above. Do not read a missing
 row as proof an invocation was accepted.
 
 **JSON-RPC code and data are not stored.** For an MCP dispatch rejection only the

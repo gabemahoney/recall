@@ -23,6 +23,11 @@ go version -m ~/.local/bin/recall
 A clean install shows `vcs.revision` equal to `git rev-parse main` and
 `vcs.modified=false`.
 
+Install also creates an empty `visibility.yaml` in recall's state directory
+when none exists and no connector has ever been configured there. It never
+overwrites an existing one. In a connector deployment it never recreates a
+missing one; it warns instead.
+
 recall's supervisor runs `recall serve` and its two model sidecars: the
 embedding sidecar on the GPU (default port 8080) and the chunking sidecar on
 the CPU (default port 8081). `make install` also installs the supervisor's
@@ -82,14 +87,14 @@ credentials. Connector instances declared in `connectors.yaml` at the root of
 the state directory (the `jsonl` kind reads a file in recall's JSONL format)
 run inside `recall serve` on a fixed cycle. Once any instance has been
 configured, the state directory is a connector deployment: every query and
-annotate is refused unless the caller declares the admin secret (see Caller
-declaration below), while `recall status`, `recall poster list`,
-`recall poster get`, `recall poster lookup` and their MCP tools keep working
-for every caller.
+annotate is scoped to the declared caller by `visibility.yaml` at the root
+of the state directory (see Caller declaration below), while
+`recall status`, `recall poster list`, `recall poster get`,
+`recall poster lookup` and their MCP tools keep working for every caller.
 
-An edit to `connectors.yaml` reaches `recall serve` only after serve is
-restarted; one-shot CLI commands apply it on their next invocation. Under the
-supervisor:
+An edit to `connectors.yaml` or `visibility.yaml` reaches `recall serve` only
+after serve is restarted; one-shot CLI commands apply it on their next
+invocation. Under the supervisor:
 
 ```
 recall supervise restart serve
@@ -116,9 +121,20 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   sets it.
 - In open mode (no connector instance configured) the flags are accepted and
   ignored.
-- In a connector deployment, query and annotate proceed only for the admin
-  caller. Any other declaration is refused with `caller not recognized`, and
-  no declaration with `caller identity missing`.
+- In a connector deployment, a declared bot's query and annotate see only
+  the conversations its poster is currently a member of, plus the grants and
+  minus the denies in `visibility.yaml`. The admin caller sees everything.
+  No declaration is refused with `caller identity missing`. A declaration
+  is refused with `caller not recognized` when it is none of these:
+  - the poster ID of a known bot of a configured instance that is not gone;
+  - the poster ID of a human listed in `visibility.yaml`'s `human_callers`.
+
+  While `visibility.yaml` is absent, every non-admin query (message read)
+  and annotate is refused with `visibility config missing`; poster reads are
+  never refused.
+- `enforce: false` in `visibility.yaml` turns enforcement off: every caller
+  sees everything, and `recall query`, the poster reads and `recall serve`
+  print a warning on stderr while `recall status` shows `mode: disabled`.
 - The poster reads (`recall poster list`, `recall poster get`,
   `recall poster lookup` and their MCP tools) accept a declaration and ignore
   it in either mode: poster records are public, so they are never refused for
@@ -134,6 +150,13 @@ the bot and gone flags are returned to every caller alike by `recall poster
 list`, `recall poster get`, `recall poster lookup` and their MCP tools,
 whatever the caller declares, and visibility protects only message content and
 conversation membership.
+
+In a connector deployment each declared bot sees only the conversations it is
+a member of. This prevents inadvertent cross-bot visibility; it is not a
+defence against a hostile bot. recall trusts the declaration it is given, so a
+process that can choose its own declaration or read the operator's config can
+claim another bot's identity and read what that bot sees. Give each bot its
+own MCP entry, in a config scope only that bot loads.
 
 `recall poster lookup` ranks names as they are when each page is served, so
 paging through a lookup with `--cursor` can skip or repeat a poster whose

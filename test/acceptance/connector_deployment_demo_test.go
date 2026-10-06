@@ -68,6 +68,7 @@ func TestConnectorDeploymentDemo(t *testing.T) {
 			StateDir:   stateDir,
 			Env:        env,
 			Connectors: ptr(testkit.ConnectorsSingleCycle(source, testkit.ConnectorsServeCycleInterval)),
+			Visibility: ptr(testkit.VisibilityEmpty()),
 		})
 		if err != nil {
 			t.Fatalf("testkit.StartServe: %v", err)

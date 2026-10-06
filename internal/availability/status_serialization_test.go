@@ -19,13 +19,17 @@ package availability_test
 //     degraded-start keys and the embedder's selected device included),
 //     and its wire values, including the four device not_started
 //     reasons.
-//   - Deployment fields (SR-14.2, SR-3.4): the `mode` and
-//     `config_problem` keys appear only when set (a connector deployment
-//     or a config problem), with the testkit key sets and mode
-//     spellings; the config problem has no field that could carry a
-//     value from the file; such statuses round-trip through JSON. The
-//     open-mode tests above stay as they were and keep pinning the
-//     open-mode key sets.
+//   - Deployment fields (SR-14.2, SR-3.4, SR-13.1): the `mode`,
+//     `mode_warnings` and `config_problem` keys appear only when set (a
+//     connector deployment, disabled mode's warning, or a config
+//     problem), with the testkit key sets and mode spellings
+//     (enforced, disabled, undetermined); the config problem shapes
+//     cover connectors.yaml, visibility.yaml, the "visibility config
+//     missing" condition and the cross-file pair (pair_file, pair_key
+//     and pair_line beside file, key and line); the config problem has
+//     no field that could carry a value from a file; such statuses
+//     round-trip through JSON. The open-mode tests above stay as they
+//     were and keep pinning the open-mode key sets.
 //   - Connector health block (SR-14.3, SR-17): a connector deployment's
 //     status, built from health records through AggregateConnectors,
 //     emits the `connectors` block with the testkit key set for each
@@ -860,9 +864,11 @@ func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
 	assertKeySet(t, "SupervisorChild(sidecar)", decodeChild(plain), testkit.SupervisorChildKeysBase)
 }
 
-// Deployment fields (SR-14.2, SR-3.4). Mode and ConfigProblem are
-// omitempty: absent in open mode, present in a connector deployment
-// (mode only) or under a config problem (both).
+// Deployment fields (SR-14.2, SR-3.4, SR-13.1). Mode, ModeWarnings and
+// ConfigProblem are omitempty: absent in open mode, present in a
+// connector deployment (mode; disabled mode adds its warnings; the
+// "visibility config missing" condition adds a config problem) or under
+// a config problem (mode and problem).
 
 // configProblemOf builds the status form of a connectors config error,
 // its message the shared formatter's text.
@@ -877,17 +883,54 @@ func configProblemOf(e *config.ConnectorsConfigError) *availability.ConfigProble
 	}
 }
 
+// visibilityProblemOf builds the status form of a visibility config
+// error, its message the shared formatter's text.
+func visibilityProblemOf(e *config.VisibilityConfigError) *availability.ConfigProblem {
+	return &availability.ConfigProblem{
+		File:    e.Path,
+		Problem: e.Problem.Code(),
+		Key:     e.Key,
+		Line:    e.Line,
+		Message: config.FormatVisibilityConfigError(e),
+	}
+}
+
+// pairProblemOf builds the status form of a cross-file pair error:
+// connectors.yaml's file, key and line, then visibility.yaml's as the
+// pair fields, its message the shared formatter's text.
+func pairProblemOf(e *config.ConfigPairError) *availability.ConfigProblem {
+	return &availability.ConfigProblem{
+		File:     e.ConnectorsPath,
+		Problem:  config.ConfigPairProblemCode,
+		Key:      config.ConfigPairConnectorsKey,
+		Line:     e.ConnectorsLine,
+		PairFile: e.VisibilityPath,
+		PairKey:  config.ConfigPairVisibilityKey,
+		PairLine: e.VisibilityLine,
+		Message:  config.FormatConfigPairError(e),
+	}
+}
+
 // TestStatusJSON_DeploymentFieldsOnlyWhenSet pins the top-level key
-// set, the mode value and the config_problem key set for open mode, a
-// connector deployment and each config-problem shape, and that each
-// status round-trips through JSON unchanged.
+// set, the mode value, the mode warnings and the config_problem key set
+// for open mode, an enforced and a disabled connector deployment, the
+// "visibility config missing" condition and each config-problem shape
+// (connectors.yaml, visibility.yaml, the cross-file pair with and
+// without each line), and that each status round-trips through JSON
+// unchanged.
 func TestStatusJSON_DeploymentFieldsOnlyWhenSet(t *testing.T) {
-	path := config.ConnectorsConfigPath(t.TempDir())
+	dir := t.TempDir()
+	path := config.ConnectorsConfigPath(dir)
+	visPath := config.VisibilityConfigPath(dir)
 	up := availability.PathStatus{State: availability.StateOperational}
+	pair := func(connLine, visLine int) *availability.ConfigProblem {
+		return pairProblemOf(&config.ConfigPairError{ConnectorsPath: path, ConnectorsLine: connLine, VisibilityPath: visPath, VisibilityLine: visLine})
+	}
 	cases := []struct {
 		name        string
 		mode        availability.DeploymentMode
-		problem     *config.ConnectorsConfigError
+		warnings    []string
+		problem     *availability.ConfigProblem
 		wantKeys    []string
 		wantMode    string
 		problemKeys []string
@@ -898,40 +941,84 @@ func TestStatusJSON_DeploymentFieldsOnlyWhenSet(t *testing.T) {
 			wantKeys: testkit.StatusTopLevelKeysConnectorDeployment, wantMode: testkit.StatusModeEnforced,
 		},
 		{
+			name: "disabled_mode", mode: availability.ModeDisabled, warnings: []string{core.DisabledModeWarning},
+			wantKeys: testkit.StatusTopLevelKeysDisabled,
+			wantMode: testkit.StatusModeDisabled,
+		},
+		{
+			name: "visibility_config_missing", mode: availability.ModeEnforced,
+			problem: &availability.ConfigProblem{
+				File: visPath, Problem: availability.ConfigProblemVisibilityConfigMissing, Message: core.RefusalVisibilityConfigMissing,
+			},
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeEnforced,
+			problemKeys: testkit.ConfigProblemKeysVisibilityConfigMissing,
+		},
+		{
 			name: "config_problem_key_and_line", mode: availability.ModeUndetermined,
-			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigNonPositiveDuration, Key: "backfill_budget", Line: 3},
+			problem:  configProblemOf(&config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigNonPositiveDuration, Key: "backfill_budget", Line: 3}),
 			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
 			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
 		},
 		{
 			name: "config_problem_line_only", mode: availability.ModeUndetermined,
-			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigUnparsable, Line: 5},
+			problem:  configProblemOf(&config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigUnparsable, Line: 5}),
 			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
 			problemKeys: testkit.ConfigProblemKeysLineOnly,
 		},
 		{
 			name: "config_problem_file_only", mode: availability.ModeUndetermined,
-			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigFileUnreadable},
+			problem:  configProblemOf(&config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigFileUnreadable}),
 			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
 			problemKeys: testkit.ConfigProblemKeysFileOnly,
 		},
 		{
 			name: "config_problem_instance_omitted", mode: availability.ModeUndetermined,
-			problem:  &config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigInstanceOmitted, Instance: testkit.ConnectorsInstanceWork},
+			problem:  configProblemOf(&config.ConnectorsConfigError{Path: path, Problem: config.ConnectorsConfigInstanceOmitted, Instance: testkit.ConnectorsInstanceWork}),
 			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
 			problemKeys: testkit.ConfigProblemKeysInstance,
+		},
+		{
+			name: "visibility_config_problem_key_and_line", mode: availability.ModeUndetermined,
+			problem: visibilityProblemOf(&config.VisibilityConfigError{
+				Path: visPath, Problem: config.VisibilityConfigMalformedPosterID, Key: "grants", Line: 2,
+			}),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+		},
+		{
+			name: "visibility_config_problem_file_only", mode: availability.ModeUndetermined,
+			problem:  visibilityProblemOf(&config.VisibilityConfigError{Path: visPath, Problem: config.VisibilityConfigFileUnreadable}),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysFileOnly,
+		},
+		{
+			name: "config_pair_both_lines", mode: availability.ModeUndetermined, problem: pair(4, 2),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysPairLines(true, true),
+		},
+		{
+			name: "config_pair_cycle_line_only", mode: availability.ModeUndetermined, problem: pair(4, 0),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysPairLines(true, false),
+		},
+		{
+			name: "config_pair_max_age_line_only", mode: availability.ModeUndetermined, problem: pair(0, 2),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysPairLines(false, true),
+		},
+		{
+			name: "config_pair_both_defaults", mode: availability.ModeUndetermined, problem: pair(0, 0),
+			wantKeys: testkit.StatusTopLevelKeysConfigProblem, wantMode: testkit.StatusModeUndetermined,
+			problemKeys: testkit.ConfigProblemKeysPairLines(false, false),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := availability.Status{Query: up, Ingest: up, Mode: tc.mode}
-			if tc.problem != nil {
-				s.ConfigProblem = configProblemOf(tc.problem)
-			}
+			s := availability.Status{Query: up, Ingest: up, Mode: tc.mode, ModeWarnings: tc.warnings, ConfigProblem: tc.problem}
 			raw, m := decode(t, s)
 			assertKeySet(t, "Status", m, tc.wantKeys)
 			if tc.wantMode == "" {
-				for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem} {
+				for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldModeWarnings, testkit.StatusFieldConfigProblem} {
 					if strings.Contains(raw, `"`+k+`"`) {
 						t.Fatalf("open-mode Status emits %q: raw=%s", k, raw)
 					}
@@ -939,22 +1026,42 @@ func TestStatusJSON_DeploymentFieldsOnlyWhenSet(t *testing.T) {
 			} else if got := mustString(t, "Status", m, testkit.StatusFieldMode); got != tc.wantMode {
 				t.Fatalf("Status.%s = %q, want %q", testkit.StatusFieldMode, got, tc.wantMode)
 			}
-			if tc.problem != nil {
+			if tc.warnings != nil {
+				got, ok := m[testkit.StatusFieldModeWarnings].([]any)
+				if !ok || len(got) != len(tc.warnings) {
+					t.Fatalf("Status.%s = %v, want the list %q", testkit.StatusFieldModeWarnings, m[testkit.StatusFieldModeWarnings], tc.warnings)
+				}
+				for i, w := range tc.warnings {
+					if got[i] != w {
+						t.Fatalf("Status.%s[%d] = %v, want %q", testkit.StatusFieldModeWarnings, i, got[i], w)
+					}
+				}
+			}
+			if p := tc.problem; p != nil {
 				label := "Status." + testkit.StatusFieldConfigProblem
 				cp := mustPath(t, "Status", m, testkit.StatusFieldConfigProblem)
 				assertKeySet(t, label, cp, tc.problemKeys)
-				for field, want := range map[string]string{
-					testkit.ConfigProblemFieldFile:    tc.problem.Path,
-					testkit.ConfigProblemFieldProblem: tc.problem.Problem.Code(),
-					testkit.ConfigProblemFieldMessage: tc.problem.Error(),
-				} {
+				strs := map[string]string{
+					testkit.ConfigProblemFieldFile:    p.File,
+					testkit.ConfigProblemFieldProblem: p.Problem,
+					testkit.ConfigProblemFieldMessage: p.Message,
+				}
+				if p.PairFile != "" {
+					strs[testkit.ConfigProblemFieldKey] = p.Key
+					strs[testkit.ConfigProblemFieldPairFile] = p.PairFile
+					strs[testkit.ConfigProblemFieldPairKey] = p.PairKey
+				}
+				for field, want := range strs {
 					if got := mustString(t, label, cp, field); got != want {
 						t.Fatalf("%s.%s = %q, want %q", label, field, got, want)
 					}
 				}
-				if tc.problem.Line > 0 {
-					if got, ok := cp[testkit.ConfigProblemFieldLine].(float64); !ok || int(got) != tc.problem.Line {
-						t.Fatalf("%s.%s = %v, want the number %d", label, testkit.ConfigProblemFieldLine, cp[testkit.ConfigProblemFieldLine], tc.problem.Line)
+				for field, want := range map[string]int{testkit.ConfigProblemFieldLine: p.Line, testkit.ConfigProblemFieldPairLine: p.PairLine} {
+					if want == 0 {
+						continue
+					}
+					if got, ok := cp[field].(float64); !ok || int(got) != want {
+						t.Fatalf("%s.%s = %v, want the number %d", label, field, cp[field], want)
 					}
 				}
 			}
@@ -986,6 +1093,9 @@ func TestStatusJSON_ConfigProblemJSONTagsMatchTestkit(t *testing.T) {
 		testkit.ConfigProblemFieldKey,
 		testkit.ConfigProblemFieldLine,
 		testkit.ConfigProblemFieldInstance,
+		testkit.ConfigProblemFieldPairFile,
+		testkit.ConfigProblemFieldPairKey,
+		testkit.ConfigProblemFieldPairLine,
 		testkit.ConfigProblemFieldMessage,
 	}
 	sort.Strings(got)
@@ -1000,10 +1110,26 @@ func TestStatusJSON_ConfigProblemJSONTagsMatchTestkit(t *testing.T) {
 func TestStatusJSON_DeploymentModeWireValuesMatchTestkit(t *testing.T) {
 	for mode, want := range map[availability.DeploymentMode]string{
 		availability.ModeEnforced:     testkit.StatusModeEnforced,
+		availability.ModeDisabled:     testkit.StatusModeDisabled,
 		availability.ModeUndetermined: testkit.StatusModeUndetermined,
 	} {
 		if mode.String() != want {
 			t.Fatalf("mode %q has testkit spelling %q", mode, want)
+		}
+	}
+}
+
+// TestStatusJSON_ConfigProblemCodesMatchTestkit guards the testkit
+// spellings of the two config_problem codes no config problem kind
+// carries: the cross-file pair's and the "visibility config missing"
+// condition's.
+func TestStatusJSON_ConfigProblemCodesMatchTestkit(t *testing.T) {
+	for code, want := range map[string]string{
+		config.ConfigPairProblemCode:                      testkit.StatusConfigProblemPair,
+		availability.ConfigProblemVisibilityConfigMissing: testkit.StatusConfigProblemVisibilityConfigMissing,
+	} {
+		if code != want {
+			t.Fatalf("config_problem code %q has testkit spelling %q", code, want)
 		}
 	}
 }

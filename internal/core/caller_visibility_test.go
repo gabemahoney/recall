@@ -1,0 +1,855 @@
+package core_test
+
+// Scope: the read path x caller state table (SR-18.5; SR-11.2, SR-11.3,
+// SR-12.2, SR-12.3): what each caller state sees on every core message
+// read path and annotate, through the caller gate's own decision
+// (core.GatedVisibility, the one every surface passes), over the JSONL
+// main fixture with every admin-only population (testkit
+// jsonl_admin_only.go), in process, with membership freshness decided by
+// the injected test clock (core.Deployment.Clock), never by wall time.
+//
+//   - TestCallerVisibility_ReadPathTable: deployment state x caller state
+//     x read path. Deployment states: enforced (one resolved deployment
+//     per caller state, from the state directory's real connectors.yaml
+//     and the state's own visibility.yaml); a config error; visibility
+//     config missing; open; disabled. Caller states: testkit.CallerRoster
+//     (admin, one representative per refusal text a caller decides,
+//     fresh and stale bots, the allowlisted human in the DM, grants,
+//     denies, a member of nothing, a grant on the corpus-source item's
+//     (source, scope)); the deployment states take admin and
+//     the fresh bot as their representatives, and open and disabled every
+//     roster state. Read paths: browse (with total_matching), lexical,
+//     semantic, hybrid, the chunk lexical leg, the chunk semantic leg,
+//     annotate by internal and by external ID, each through both of its
+//     entry points (QueryPage and QueryPageStateDir; Annotate and
+//     AnnotateStateDir). A row that proceeds delivers exactly the items of
+//     the state's visible tokens (testkit.CallerRosterEntry.VisibleTokens,
+//     computed from fixture constants); a refused row gets exactly its
+//     fixed text and kind, no page, no result, and no declared value in
+//     the error. The never-snapshotted conversation, the unscoped item and
+//     the legacy-tail and corpus-source items in a connector
+//     conversation's scope are admin-only for every state.
+//   - TestCallerVisibility_DeploymentRequired: a call never reaches open
+//     access by omitting the deployment: the zero Deployment, as the
+//     gated decision or through WithDeployment / WithWriteDeployment,
+//     refuses every declaration on every entry point; and an explicit open
+//     (or restricted) decision with an enforced deployment's option gives
+//     an accepted caller only its own visible set (narrowed, never
+//     widened).
+//   - TestCallerVisibility_HandBuiltConfig: a configuration the loader
+//     never produces, built by hand, never widens an accepted caller's
+//     set: a zero or negative membership_max_age makes no membership
+//     fresh (grants only; none is the restricted-empty decision, never
+//     open), and a grant on the reserved legacy Slack source reaches no
+//     legacy-tail item.
+//
+// Not here: restriction mechanics (KNN paging, max_total, counts, cursor
+// replay, empty-set primitives) are Epic 8's internal/core/visibility_test.go
+// (read path x decision); every SR-11.2 resolution sub-cause is
+// access_precedence_test.go's; snapshot-state classification is
+// internal/store's fresh-membership tests; the real serve and CLI are
+// the end-to-end matrix's (test/acceptance/visibility_matrix_test.go).
+//
+// Helpers use the CV suffix. resolveCLID, configErrorTextA,
+// assertAccessRefusalA, annotationRowsV and assertNotFoundLikeV are shared
+// from their own files.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// pageKCV is the page size of every read: one page holds the fixture.
+const pageKCV = 100
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+// callerFixtureCV is one loaded JSONL state directory: the main fixture,
+// one cycle at the harness clock's start, every admin-only population,
+// every queue drained.
+type callerFixtureCV struct {
+	h *testkit.Handle
+	// items are every stored item, by ID.
+	items map[int64]coretype.Item
+	// tokenOf is each stored item's token: the one roster token its text
+	// carries, naming its conversation or admin-only population.
+	tokenOf map[int64]string
+	// chunkQueries are, per connector conversation in convTokens order,
+	// a two-word lexical query the chunk lexical leg alone answers with
+	// that conversation's chunk among others (chunkLegQueryCV);
+	// chunkQueryReach maps each to the tokens of the chunks it reaches.
+	chunkQueries    []string
+	chunkQueryReach map[string][]string
+	// convTokens are the connector conversations' tokens (the main
+	// fixture's and the never-snapshotted one), the ones with a chunk.
+	convTokens []string
+	// twin is an empty store: every annotate reference into it names a
+	// nonexistent item.
+	twin *callerFixtureCV
+}
+
+// loadCallerFixtureCV loads the fixture. With itemVectors false every item
+// vector is then deleted, so semantic reads reach the conversations only
+// through their chunks' vectors: the chunk semantic leg alone.
+func loadCallerFixtureCV(t *testing.T, itemVectors bool) *callerFixtureCV {
+	t.Helper()
+	ctx := context.Background()
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}, AdminOnly: testkit.AllAdminOnlyPopulations})
+	h.JSONL.DrainQueues(t)
+	fx := &callerFixtureCV{h: h, items: map[int64]coretype.Item{}, tokenOf: map[int64]string{}, chunkQueryReach: map[string][]string{},
+		twin: &callerFixtureCV{h: testkit.OpenEmptyStore(t)}}
+
+	list, err := h.Store.ListItems(ctx, store.ListFilter{})
+	if err != nil {
+		t.Fatalf("ListItems: %v", err)
+	}
+	perToken := map[string]int{}
+	for _, it := range list {
+		var toks []string
+		for _, tok := range testkit.AllRosterTokens() {
+			if strings.Contains(it.Text, tok) {
+				toks = append(toks, tok)
+			}
+		}
+		if len(toks) != 1 {
+			t.Fatalf("premise: item %d carries tokens %v, want exactly one", it.ID, toks)
+		}
+		fx.items[it.ID], fx.tokenOf[it.ID] = it, toks[0]
+		perToken[toks[0]]++
+		if !itemVectors {
+			if err := h.Store.DeleteEmbedding(ctx, store.EmbeddingKindItem, it.ID); err != nil {
+				t.Fatalf("DeleteEmbedding(item %d): %v", it.ID, err)
+			}
+		}
+		has, err := h.Store.HasEmbedding(ctx, store.EmbeddingKindItem, it.ID)
+		if err != nil || has != itemVectors {
+			t.Fatalf("premise: item %d has a vector: %v (%v), want %v", it.ID, has, err, itemVectors)
+		}
+	}
+	for _, tok := range testkit.AllRosterTokens() {
+		if perToken[tok] == 0 {
+			t.Fatalf("premise: no stored item carries %q", tok)
+		}
+	}
+
+	// Every connector conversation is one chunk with a vector; the
+	// admin-only items are in none.
+	ids, err := h.Store.ListChunkIDs(ctx, store.ListFilter{}, nil)
+	if err != nil {
+		t.Fatalf("ListChunkIDs: %v", err)
+	}
+	byID, err := h.Store.ChunksByIDs(ctx, ids)
+	if err != nil {
+		t.Fatalf("ChunksByIDs: %v", err)
+	}
+	chunks := make([]coretype.Chunk, 0, len(ids))
+	for _, id := range ids {
+		chunks = append(chunks, *byID[id])
+		if has, err := h.Store.HasEmbedding(ctx, store.EmbeddingKindChunk, id); err != nil || !has {
+			t.Fatalf("premise: chunk %d has no vector (%v)", id, err)
+		}
+	}
+	for _, c := range append(slices.Clone(testkit.JSONLExpectedConversations), testkit.JSONLConversationExpectation{ID: testkit.JSONLNeverSnapshottedConversation}) {
+		tok := testkit.RosterConversationToken(c.ID)
+		fx.convTokens = append(fx.convTokens, tok)
+		var mine []coretype.Chunk
+		for _, ch := range chunks {
+			if ch.Scope == c.ID {
+				mine = append(mine, ch)
+			}
+		}
+		if len(mine) != 1 || len(mine[0].ConstituentItemIDs) != perToken[tok] {
+			t.Fatalf("premise: conversation %s has %d chunk(s), want one holding its %d item(s)", c.ID, len(mine), perToken[tok])
+		}
+		q, reach := chunkLegQueryCV(t, fx, chunks, mine[0])
+		fx.chunkQueries = append(fx.chunkQueries, q)
+		fx.chunkQueryReach[q] = reach
+	}
+	if len(chunks) != len(fx.convTokens) {
+		t.Fatalf("premise: %d chunk(s), want one per connector conversation (%d)", len(chunks), len(fx.convTokens))
+	}
+	return fx
+}
+
+// wordsCV is the lower-cased word set of text, as unicode61 tokenizes it.
+func wordsCV(text string) map[string]bool {
+	set := map[string]bool{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		set[w] = true
+	}
+	return set
+}
+
+// chunkLegQueryCV derives, from the fixture's own texts, a two-word
+// lexical query the chunk lexical leg alone answers, reaching ch: one word
+// from each of two items of ch, no stored item carrying both (the item
+// leg ANDs its words, so it reaches nothing) and ch carrying both. The
+// chunk leg ORs its words, so the read reaches every chunk carrying
+// either; of the qualifying pairs it takes one reaching the fewest other
+// chunks, and returns the tokens of every chunk it reaches.
+func chunkLegQueryCV(t *testing.T, fx *callerFixtureCV, chunks []coretype.Chunk, ch coretype.Chunk) (string, []string) {
+	t.Helper()
+	both := func(text, a, b string) bool { w := wordsCV(text); return w[a] && w[b] }
+	reach := func(a, b string) []string {
+		var toks []string
+		for _, o := range chunks {
+			if w := wordsCV(o.ChunkText); w[a] || w[b] {
+				toks = append(toks, testkit.RosterConversationToken(o.Scope))
+			}
+		}
+		return toks
+	}
+	var best string
+	var bestReach []string
+	ids := ch.ConstituentItemIDs
+	for i := range ids {
+		for j := i + 1; j < len(ids); j++ {
+			for _, a := range slices.Sorted(maps.Keys(wordsCV(fx.items[ids[i]].Text))) {
+				for _, b := range slices.Sorted(maps.Keys(wordsCV(fx.items[ids[j]].Text))) {
+					if a == b || !both(ch.ChunkText, a, b) || slices.ContainsFunc(slices.Collect(maps.Values(fx.items)), func(it coretype.Item) bool { return both(it.Text, a, b) }) {
+						continue
+					}
+					if r := reach(a, b); best == "" || len(r) < len(bestReach) {
+						best, bestReach = a+" "+b, r
+					}
+				}
+			}
+		}
+	}
+	if best == "" {
+		t.Fatalf("premise: no word pair reaches chunk %d (%s) through the chunk lexical leg alone", ch.ID, ch.Scope)
+	}
+	return best, bestReach
+}
+
+// itemsOfCV is every stored item whose token is in toks, sorted.
+func (fx *callerFixtureCV) itemsOfCV(toks ...string) []int64 {
+	var out []int64
+	for id, tok := range fx.tokenOf {
+		if slices.Contains(toks, tok) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// targetCV is the first stored item carrying tok: the item an annotate
+// row names for tok's conversation or population.
+func (fx *callerFixtureCV) targetCV(tok string) coretype.Item {
+	return fx.items[fx.itemsOfCV(tok)[0]]
+}
+
+// ---------------------------------------------------------------------------
+// Deployment and caller states
+// ---------------------------------------------------------------------------
+
+// callerStateCV is one deployment state x caller state of the table.
+type callerStateCV struct {
+	name  string
+	entry testkit.CallerRosterEntry
+	d     core.Deployment
+	// refusal is the expected refusal; nil when the call proceeds and
+	// sees exactly tokens.
+	refusal *core.AccessRefusalError
+	tokens  []string
+}
+
+// callerSecretsCV is the test's secrets: the admin secret the deployments
+// load (WrittenSecrets.Setenv) and a wrong one.
+type callerSecretsCV struct {
+	admin, wrong testkit.TestSecret
+}
+
+// declareCV is entry's declaration.
+func (s callerSecretsCV) declareCV(e testkit.CallerRosterEntry) core.CallerDeclaration {
+	switch e.Declares {
+	case testkit.RosterDeclaresNothing:
+		return core.CallerDeclaration{}
+	case testkit.RosterDeclaresAdmin:
+		return core.DeclareCaller(s.admin.Reveal())
+	case testkit.RosterDeclaresWrongSecret:
+		return core.DeclareCaller(s.wrong.Reveal())
+	}
+	return core.DeclareCaller(e.Poster)
+}
+
+// resolveCV writes conn and vis into fx's state directory, resolves it the
+// way a CLI command does, loads the admin secret and sets clock.
+func (fx *callerFixtureCV) resolveCV(t *testing.T, conn testkit.ConnectorsFixture, vis testkit.VisibilityFixture, clock core.Clock) core.Deployment {
+	t.Helper()
+	conn.Write(t, fx.h.StateDir)
+	vis.Write(t, fx.h.StateDir)
+	d := resolveCLID(t, fx.h.StateDir).LoadAdminSecret(fx.h.StateDir)
+	d.Clock = clock
+	return d
+}
+
+// statesCV resolves every state of the table against fx, then leaves fx's
+// state directory enforced with an empty visibility.yaml. Fresh states
+// read at the harness clock, which has not moved since the cycle;
+// stale ones testkit.RosterStaleAfter later.
+func (fx *callerFixtureCV) statesCV(t *testing.T) []callerStateCV {
+	t.Helper()
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	fresh := fx.h.JSONL.Clock
+	stale := testkit.NewTestClock(fresh.Now().Add(testkit.RosterStaleAfter))
+	clockOf := func(e testkit.CallerRosterEntry) core.Clock {
+		if e.Stale {
+			return stale
+		}
+		return fresh
+	}
+	premise := func(name string, d core.Deployment, kind core.DeploymentKind, missing, disabled bool) {
+		t.Helper()
+		if d.Kind != kind || d.VisibilityConfigMissing != missing || d.EnforcementDisabled() != disabled {
+			t.Fatalf("premise: %s resolved to {%q, missing %v, disabled %v}, want {%q, %v, %v}",
+				name, d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled(), kind, missing, disabled)
+		}
+	}
+	callerRefusal := func(text string) *core.AccessRefusalError {
+		return &core.AccessRefusalError{Text: text, Kind: core.AccessRefusalCaller}
+	}
+	everything := testkit.AllRosterTokens()
+	var states []callerStateCV
+
+	// Enforced: each caller state under its own visibility.yaml.
+	for _, e := range testkit.CallerRoster {
+		d := fx.resolveCV(t, conn, e.Visibility(), clockOf(e))
+		premise("enforced/"+e.Name, d, core.DeploymentConnector, false, false)
+		st := callerStateCV{name: "enforced/" + e.Name, entry: e, d: d, tokens: e.VisibleTokens()}
+		if e.Refusal != "" {
+			st.refusal, st.tokens = callerRefusal(e.Refusal), nil
+		}
+		states = append(states, st)
+	}
+
+	// A config error refuses everyone, admin included.
+	d := fx.resolveCV(t, testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityEmpty(), fresh)
+	premise("config error", d, core.DeploymentConfigError, false, false)
+	cfgErr := &core.AccessRefusalError{Text: configErrorTextA(t, fx.h.StateDir), Kind: core.AccessRefusalConfig}
+	for _, e := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh} {
+		states = append(states, callerStateCV{name: "config error/" + e.Name, entry: e, d: d, refusal: cfgErr})
+	}
+
+	// Without visibility.yaml only admin proceeds.
+	d = fx.resolveCV(t, conn, testkit.VisibilityAbsent(), fresh)
+	premise("visibility config missing", d, core.DeploymentConnector, true, false)
+	states = append(states,
+		callerStateCV{name: "visibility config missing/" + testkit.RosterAdmin.Name, entry: testkit.RosterAdmin, d: d, tokens: everything},
+		callerStateCV{name: "visibility config missing/" + testkit.RosterBotFresh.Name, entry: testkit.RosterBotFresh, d: d,
+			refusal: &core.AccessRefusalError{Text: core.RefusalVisibilityConfigMissing, Kind: core.AccessRefusalVisibilityConfigMissing}},
+	)
+
+	// Open and disabled: every caller state sees everything. Open mode
+	// cannot be resolved over this database (its instance data needs its
+	// connectors.yaml), so it is resolved from an empty state directory;
+	// its gate reads no database.
+	openDir := t.TempDir()
+	testkit.ConnectorsEmpty().Write(t, openDir)
+	testkit.VisibilityEmpty().Write(t, openDir)
+	open := resolveCLID(t, openDir).LoadAdminSecret(openDir)
+	premise("open", open, core.DeploymentOpen, false, false)
+	disabled := fx.resolveCV(t, conn, testkit.VisibilityDisabled(), fresh)
+	premise("disabled", disabled, core.DeploymentConnector, false, true)
+	for _, m := range []struct {
+		name string
+		d    core.Deployment
+	}{{"open", open}, {"disabled", disabled}} {
+		for _, e := range testkit.CallerRoster {
+			md := m.d
+			md.Clock = clockOf(e)
+			states = append(states, callerStateCV{name: m.name + "/" + e.Name, entry: e, d: md, tokens: everything})
+		}
+	}
+
+	fx.resolveCV(t, conn, testkit.VisibilityEmpty(), fresh)
+	return states
+}
+
+// ---------------------------------------------------------------------------
+// Entry points and outcome checks
+// ---------------------------------------------------------------------------
+
+// pageEntryCV is one query entry point.
+type pageEntryCV struct {
+	name string
+	page func(fx *callerFixtureCV, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (*core.Page, error)
+}
+
+var pageEntriesCV = []pageEntryCV{
+	{"QueryPage", func(fx *callerFixtureCV, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (*core.Page, error) {
+		return core.QueryPage(context.Background(), fx.h.Store, req, vis, opts...)
+	}},
+	{"QueryPageStateDir", func(fx *callerFixtureCV, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (*core.Page, error) {
+		return core.QueryPageStateDir(context.Background(), fx.h.StateDir, req, vis, opts...)
+	}},
+}
+
+// annotateEntryCV is one annotate entry point.
+type annotateEntryCV struct {
+	name string
+	run  func(fx *callerFixtureCV, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error)
+}
+
+var annotateEntriesCV = []annotateEntryCV{
+	{"Annotate", func(fx *callerFixtureCV, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+		return core.Annotate(context.Background(), fx.h.Store, req, vis, opts...)
+	}},
+	{"AnnotateStateDir", func(fx *callerFixtureCV, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+		return core.AnnotateStateDir(context.Background(), fx.h.StateDir, req, vis, opts...)
+	}},
+}
+
+// callCV is one call of a row: its state, declaration and the secrets
+// the declaration may carry.
+type callCV struct {
+	st      callerStateCV
+	decl    core.CallerDeclaration
+	secrets callerSecretsCV
+}
+
+// refusedCV checks err against the state's expected outcome. A refused
+// state's err must be exactly its refusal, carrying no declared value, with
+// nothing delivered; it reports true. A proceeding state's err must be
+// nil; it reports false.
+func (c callCV) refusedCV(t *testing.T, what string, err error, delivered bool) bool {
+	t.Helper()
+	if c.st.refusal == nil {
+		if err != nil {
+			t.Fatalf("%s: %v, want it to proceed", what, err)
+		}
+		return false
+	}
+	var echoes []string
+	if c.st.entry.Declares == testkit.RosterDeclaresPoster {
+		echoes = []string{c.st.entry.Poster}
+	}
+	assertAccessRefusalA(t, err, c.st.refusal.Text, c.st.refusal.Kind, echoes)
+	if err != nil {
+		testkit.AssertNoSecrets(t, what+" refusal", []byte(err.Error()), c.secrets.admin, c.secrets.wrong)
+	}
+	if delivered {
+		t.Errorf("%s: a refused call delivered data", what)
+	}
+	return true
+}
+
+// readCV runs a fresh query of mode for text through e under the gated
+// decision of c's deployment and returns the page (nil when refused).
+func (c callCV) readCV(t *testing.T, fx *callerFixtureCV, e pageEntryCV, mode coretype.RetrievalMode, text string) (*core.Page, error) {
+	t.Helper()
+	f, err := core.NewFilter(core.FilterSpec{})
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	req := core.PageRequest{Filter: f, K: pageKCV, KHasValue: true, Mode: mode, Caller: c.decl}
+	if mode != coretype.RetrievalModeBrowse {
+		req.Text = text
+	}
+	p, err := e.page(fx, req, core.GatedVisibility(c.st.d), core.WithEmbedder(fx.h.Embedder))
+	if err == nil && p.HasMore {
+		t.Fatalf("%s %s %q: has_more, want one page", e.name, mode, text)
+	}
+	return p, err
+}
+
+// pageIDsCV is every constituent item of p's envelopes, sorted.
+func pageIDsCV(p *core.Page) []int64 {
+	var out []int64
+	for _, env := range p.Results {
+		for _, c := range env.Constituents {
+			out = append(out, c.ItemID)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// assertIDsCV checks got equals want, naming the tokens of both.
+func (fx *callerFixtureCV) assertIDsCV(t *testing.T, what string, got, want []int64) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s delivered items %v (tokens %v), want %v (tokens %v)", what, got, fx.tokensOfCV(got), want, fx.tokensOfCV(want))
+	}
+}
+
+// tokensOfCV names the tokens of ids, for failure text.
+func (fx *callerFixtureCV) tokensOfCV(ids []int64) []string {
+	set := map[string]bool{}
+	for _, id := range ids {
+		set[fx.tokenOf[id]] = true
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+// ---------------------------------------------------------------------------
+// Read paths
+// ---------------------------------------------------------------------------
+
+// readPathCV is one read path. vectorless selects the fixture without
+// item vectors.
+type readPathCV struct {
+	name       string
+	vectorless bool
+	run        func(t *testing.T, fx *callerFixtureCV, c callCV)
+}
+
+// queryPathCV is a read path of one fresh query per text, each of which
+// must deliver exactly want(text) when the state proceeds.
+func queryPathCV(name string, vectorless bool, mode coretype.RetrievalMode, texts func(fx *callerFixtureCV) []string, want func(fx *callerFixtureCV, visible []string, text string) []int64) readPathCV {
+	return readPathCV{name: name, vectorless: vectorless, run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
+		for _, e := range pageEntriesCV {
+			for _, text := range texts(fx) {
+				what := fmt.Sprintf("%s %s %q", e.name, mode, text)
+				p, err := c.readCV(t, fx, e, mode, text)
+				if c.refusedCV(t, what, err, p != nil) {
+					continue
+				}
+				want := want(fx, c.st.tokens, text)
+				fx.assertIDsCV(t, what, pageIDsCV(p), want)
+				if mode == coretype.RetrievalModeBrowse {
+					if p.TotalMatching == nil || *p.TotalMatching != int64(len(want)) {
+						t.Errorf("%s: total_matching %v, want %d", what, p.TotalMatching, len(want))
+					}
+				}
+				if vectorless {
+					for _, env := range p.Results {
+						if !testkit.IsChunkEnvelope(env) {
+							t.Errorf("%s: delivered a %d-item envelope; only chunks have vectors", what, len(env.Constituents))
+						}
+					}
+				}
+			}
+		}
+	}}
+}
+
+// annotatePathCV annotates the target of every token by form: a target of
+// a visible token is annotated (a new tag of the row's own, one annotations
+// row added), any other gets exactly the error the same request gets
+// against an empty store, a nonexistent item's, and, like a refused call,
+// writes nothing.
+func annotatePathCV(name string, ref func(it coretype.Item) core.ItemRef) readPathCV {
+	return readPathCV{name: name, run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
+		for _, e := range annotateEntriesCV {
+			for _, tok := range testkit.AllRosterTokens() {
+				tg := fx.targetCV(tok)
+				what := fmt.Sprintf("%s %s of the %s item", e.name, name, tok)
+				tag := fmt.Sprintf("caller-visibility-%d", annotateSeqCV.next())
+				req := core.AnnotateRequest{Ref: ref(tg), Tags: []string{tag}, Caller: c.decl}
+				before := annotationRowsV(t, fx.h.Store)
+				res, err := e.run(fx, req, core.GatedVisibility(c.st.d))
+				after := annotationRowsV(t, fx.h.Store)
+				var notFound bool
+				if c.st.refusal == nil && errors.Is(err, core.ErrItemNotFound) {
+					// The nonexistent item's error: the same request
+					// against the empty twin, under the open decision.
+					_, want := e.run(fx.twin, req, testkit.OpenVisibility)
+					assertNotFoundLikeV(t, err, want)
+					notFound, err = true, nil
+				}
+				if c.refusedCV(t, what, err, res.ItemID != 0) || notFound {
+					if !reflect.DeepEqual(res, core.AnnotateResult{}) {
+						t.Errorf("%s: a failed annotate returned %+v", what, res)
+					}
+					if !slices.Equal(after, before) {
+						t.Errorf("%s: a failed annotate changed the annotations table: %d -> %d row(s)", what, len(before), len(after))
+					}
+				}
+				if c.st.refusal != nil {
+					continue
+				}
+				switch visible := slices.Contains(c.st.tokens, tok); {
+				case visible && notFound:
+					t.Errorf("%s: not found, want it annotated (visible)", what)
+				case visible && (res.ItemID != tg.ID || !slices.Equal(res.NewTags, []string{tag})):
+					t.Errorf("%s: result %+v, want item %d with new tag %q", what, res, tg.ID, tag)
+				case visible && len(after) != len(before)+1:
+					t.Errorf("%s: annotations went from %d to %d row(s), want one added", what, len(before), len(after))
+				case !visible && !notFound:
+					t.Errorf("%s: result %+v, want the item not found (invisible)", what, res)
+				}
+			}
+		}
+	}}
+}
+
+// annotateSeqCV numbers the annotate rows' tags.
+var annotateSeqCV seqCV
+
+type seqCV struct{ n int }
+
+func (s *seqCV) next() int { s.n++; return s.n }
+
+// readPathsCV is the read-path axis.
+func readPathsCV() []readPathCV {
+	all := func(fx *callerFixtureCV) []string { return testkit.AllRosterTokens() }
+	one := func(*callerFixtureCV) []string { return []string{testkit.JSONLTokenChannelOne} }
+	chunkQueries := func(fx *callerFixtureCV) []string { return fx.chunkQueries }
+	// every: the items of every visible token (browse, and semantic and
+	// hybrid over the fixture whose items all have vectors).
+	every := func(fx *callerFixtureCV, visible []string, _ string) []int64 { return fx.itemsOfCV(visible...) }
+	// byToken: the read of token tok reaches tok's items, if visible.
+	byToken := func(fx *callerFixtureCV, visible []string, tok string) []int64 {
+		if !slices.Contains(visible, tok) {
+			return nil
+		}
+		return fx.itemsOfCV(tok)
+	}
+	// visibleConvs: the items of every visible connector conversation,
+	// each in its chunk.
+	visibleConvs := func(fx *callerFixtureCV, visible []string, _ string) []int64 {
+		var toks []string
+		for _, tok := range fx.convTokens {
+			if slices.Contains(visible, tok) {
+				toks = append(toks, tok)
+			}
+		}
+		return fx.itemsOfCV(toks...)
+	}
+	return []readPathCV{
+		queryPathCV("browse", false, coretype.RetrievalModeBrowse, one, every),
+		queryPathCV("lexical", false, coretype.RetrievalModeLexical, all, byToken),
+		queryPathCV("semantic", false, coretype.RetrievalModeSemantic, one, every),
+		queryPathCV("hybrid", false, coretype.RetrievalModeHybrid, one, every),
+		queryPathCV("chunk lexical leg", false, coretype.RetrievalModeLexical, chunkQueries,
+			func(fx *callerFixtureCV, visible []string, q string) []int64 {
+				var toks []string
+				for _, tok := range fx.chunkQueryReach[q] {
+					if slices.Contains(visible, tok) {
+						toks = append(toks, tok)
+					}
+				}
+				return fx.itemsOfCV(toks...)
+			}),
+		queryPathCV("chunk semantic leg", true, coretype.RetrievalModeSemantic, one, visibleConvs),
+		annotatePathCV("annotate by internal ID", func(it coretype.Item) core.ItemRef { return core.ItemRefByID(it.ID) }),
+		annotatePathCV("annotate by external ID", func(it coretype.Item) core.ItemRef {
+			return core.ItemRefByExternal(string(it.Source), it.ExternalID)
+		}),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+// TestCallerVisibility_ReadPathTable: deployment state x caller state x
+// read path (see the file comment). Rows run in sequence: the states'
+// deployments load the admin secret from the test's own secrets file.
+func TestCallerVisibility_ReadPathTable(t *testing.T) {
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	w.Setenv(t)
+	secrets := callerSecretsCV{admin: w.AdminSecret, wrong: testkit.NewWrongSecret(t, w.AdminSecret)}
+
+	withVectors := loadCallerFixtureCV(t, true)
+	vectorless := loadCallerFixtureCV(t, false)
+	states := withVectors.statesCV(t)
+	vectorlessStates := vectorless.statesCV(t)
+
+	// Premise: the roster's admin-only tokens are reachable by admin
+	// alone in enforced mode, and its accepted states differ, so a gate
+	// that ignored the caller would fail rows.
+	for _, st := range states {
+		if strings.HasPrefix(st.name, "enforced/") && !st.entry.Admin() {
+			for _, tok := range testkit.AdminOnlyTokens() {
+				if slices.Contains(st.tokens, tok) {
+					t.Fatalf("premise: %s may reach the admin-only token %q", st.name, tok)
+				}
+			}
+		}
+	}
+
+	for i, st := range states {
+		for _, path := range readPathsCV() {
+			fx, s := withVectors, st
+			if path.vectorless {
+				fx, s = vectorless, vectorlessStates[i]
+			}
+			t.Run(st.name+"/"+path.name, func(t *testing.T) {
+				path.run(t, fx, callCV{st: s, decl: secrets.declareCV(s.entry), secrets: secrets})
+			})
+		}
+	}
+}
+
+// TestCallerVisibility_DeploymentRequired: no call reaches open access by
+// leaving the deployment out. The zero Deployment, whether as the gated
+// decision or through the deployment options beside an explicit open
+// decision, refuses: nothing declared with "caller identity missing",
+// and a declaration that an enforced deployment accepts with "caller not
+// recognized". An enforced deployment's option beside an explicit open
+// decision gives an accepted caller only its own visible set, and beside
+// a restricted decision the intersection of the two.
+func TestCallerVisibility_DeploymentRequired(t *testing.T) {
+	fx := loadCallerFixtureCV(t, true)
+	bot := testkit.RosterBotFresh
+	enforced := fx.resolveCV(t, testkit.ConnectorsSingle(fx.h.JSONL.Path), bot.Visibility(), fx.h.JSONL.Clock)
+	if enforced.Kind != core.DeploymentConnector || enforced.VisibilityConfigMissing || enforced.EnforcementDisabled() {
+		t.Fatalf("premise: the bot's deployment resolved to %q, want an enforced connector deployment", enforced.Kind)
+	}
+	decl := core.DeclareCaller(bot.Poster)
+	everyToken := testkit.AllRosterTokens()
+
+	zero := core.Deployment{}
+	refusals := func(name string, vis core.Visibility, qopt []core.QueryOption, aopt []core.AnnotateOption) []wayCV {
+		return []wayCV{
+			{name + "/nothing declared", vis, qopt, aopt, callerStateCV{entry: testkit.RosterNothingDeclared,
+				refusal: &core.AccessRefusalError{Text: core.RefusalCallerIdentityMissing, Kind: core.AccessRefusalCaller}}},
+			{name + "/" + bot.Name, vis, qopt, aopt, callerStateCV{entry: bot,
+				refusal: &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller}}},
+		}
+	}
+	chOne := core.ConversationKey{Source: testkit.JSONLInstance, Scope: testkit.JSONLChannelOne}
+	chTwo := core.ConversationKey{Source: testkit.JSONLInstance, Scope: testkit.JSONLChannelTwo}
+	var ways []wayCV
+	ways = append(ways, refusals("zero Deployment as the gated decision", core.GatedVisibility(zero), nil, nil)...)
+	ways = append(ways, refusals("zero Deployment option beside the open decision", testkit.OpenVisibility,
+		[]core.QueryOption{core.WithDeployment(zero)}, []core.AnnotateOption{core.WithWriteDeployment(zero)})...)
+	ways = append(ways,
+		wayCV{"enforced option beside the open decision/" + bot.Name, testkit.OpenVisibility,
+			[]core.QueryOption{core.WithDeployment(enforced)}, []core.AnnotateOption{core.WithWriteDeployment(enforced)},
+			callerStateCV{entry: bot, tokens: bot.VisibleTokens()}},
+		wayCV{"enforced option beside a restricted decision/" + bot.Name, core.RestrictedVisibility([]core.ConversationKey{chTwo, chOne}),
+			[]core.QueryOption{core.WithDeployment(enforced)}, []core.AnnotateOption{core.WithWriteDeployment(enforced)},
+			callerStateCV{entry: bot, tokens: []string{testkit.JSONLTokenChannelOne}}},
+	)
+	// Premise: the bot's visible set is a strict part of everything, and
+	// the restricted decision admits a conversation it does not see.
+	if len(bot.VisibleTokens()) == 0 || len(bot.VisibleTokens()) == len(everyToken) || slices.Contains(bot.VisibleTokens(), testkit.JSONLTokenChannelTwo) {
+		t.Fatalf("premise: the bot sees %v of %v", bot.VisibleTokens(), everyToken)
+	}
+
+	runWaysCV(t, fx, ways, decl)
+}
+
+// TestCallerVisibility_HandBuiltConfig: an enforced deployment whose
+// visibility configuration is changed by hand into one the loader never
+// produces gives the fresh member bot no more than the rule allows. A
+// zero or negative membership_max_age makes no membership fresh: the
+// bot sees its grants alone, and with none the restricted-empty decision
+// (nothing, never everything). A grant on the reserved legacy Slack
+// source's channel one (a reference that does not load) reaches neither
+// the legacy-tail item nor anything else.
+func TestCallerVisibility_HandBuiltConfig(t *testing.T) {
+	fx := loadCallerFixtureCV(t, true)
+	bot := testkit.RosterBotFresh
+	base := fx.resolveCV(t, testkit.ConnectorsSingle(fx.h.JSONL.Path), bot.Visibility(), fx.h.JSONL.Clock)
+	if base.Kind != core.DeploymentConnector || base.VisibilityConfigMissing || base.EnforcementDisabled() || base.Config.Visibility.MembershipMaxAge <= 0 {
+		t.Fatalf("premise: the bot's deployment resolved to %q (membership_max_age %v), want an enforced connector deployment with a positive maximum age",
+			base.Kind, base.Config.Visibility.MembershipMaxAge)
+	}
+	// Premise: the bot's own set is its fresh memberships, so a row
+	// seeing less proves the membership was dropped.
+	if len(bot.VisibleTokens()) == 0 || slices.Contains(bot.VisibleTokens(), testkit.JSONLTokenChannelTwo) || slices.Contains(bot.VisibleTokens(), testkit.JSONLTokenLegacyTail) {
+		t.Fatalf("premise: the bot sees %v", bot.VisibleTokens())
+	}
+	// handBuilt is base with membership_max_age maxAge and the bot's
+	// grants entry exactly grants.
+	handBuilt := func(maxAge time.Duration, grants ...string) core.Deployment {
+		d := base
+		d.Config.Visibility.MembershipMaxAge = maxAge
+		d.Config.Visibility.Grants = map[string][]string{}
+		if len(grants) > 0 {
+			d.Config.Visibility.Grants[bot.Poster] = grants
+		}
+		return d
+	}
+	legacyChannelOne := ident.ReservedInstanceName + ident.Separator + testkit.JSONLChannelOne
+	if _, err := ident.ParseConversationRef(legacyChannelOne); err == nil {
+		t.Fatalf("premise: the legacy Slack source's reference parses")
+	}
+	cases := []struct {
+		name   string
+		d      core.Deployment
+		tokens []string
+	}{
+		{"zero membership_max_age", handBuilt(0), nil},
+		{"negative membership_max_age", handBuilt(-time.Minute), nil},
+		{"zero membership_max_age with a grant on channel two",
+			handBuilt(0, testkit.JSONLConversationRef(testkit.JSONLChannelTwo)), []string{testkit.JSONLTokenChannelTwo}},
+		{"grant on the legacy Slack source's channel one",
+			handBuilt(base.Config.Visibility.MembershipMaxAge, legacyChannelOne), bot.VisibleTokens()},
+	}
+	var ways []wayCV
+	for _, tc := range cases {
+		ways = append(ways, wayCV{tc.name + "/" + bot.Name, core.GatedVisibility(tc.d), nil, nil, callerStateCV{entry: bot, tokens: tc.tokens}})
+	}
+	runWaysCV(t, fx, ways, core.DeclareCaller(bot.Poster))
+}
+
+// wayCV is one way of calling the entry points: the decision passed, the
+// deployment options beside it, and the state whose outcome it must get.
+type wayCV struct {
+	name  string
+	vis   core.Visibility
+	qopt  []core.QueryOption
+	aopt  []core.AnnotateOption
+	state callerStateCV
+}
+
+// runWaysCV runs a browse on each query entry point and an annotate of
+// every token's target on each annotate entry point, per way: a state
+// that declares a poster declares decl, and each call gets exactly the
+// state's refusal or the items of its tokens.
+func runWaysCV(t *testing.T, fx *callerFixtureCV, ways []wayCV, decl core.CallerDeclaration) {
+	t.Helper()
+	for _, w := range ways {
+		c := callCV{st: w.state, decl: core.CallerDeclaration{}}
+		if w.state.entry.Declares == testkit.RosterDeclaresPoster {
+			c.decl = decl
+		}
+		for _, e := range pageEntriesCV {
+			t.Run(w.name+"/"+e.name, func(t *testing.T) {
+				f, err := core.NewFilter(core.FilterSpec{})
+				if err != nil {
+					t.Fatalf("NewFilter: %v", err)
+				}
+				req := core.PageRequest{Filter: f, K: pageKCV, KHasValue: true, Mode: coretype.RetrievalModeBrowse, Caller: c.decl}
+				p, err := e.page(fx, req, w.vis, w.qopt...)
+				if c.refusedCV(t, e.name, err, p != nil) {
+					return
+				}
+				fx.assertIDsCV(t, e.name, pageIDsCV(p), fx.itemsOfCV(w.state.tokens...))
+			})
+		}
+		for _, e := range annotateEntriesCV {
+			t.Run(w.name+"/"+e.name, func(t *testing.T) {
+				for _, tok := range testkit.AllRosterTokens() {
+					tg := fx.targetCV(tok)
+					tag := fmt.Sprintf("caller-visibility-required-%d", annotateSeqCV.next())
+					res, err := e.run(fx, core.AnnotateRequest{Ref: core.ItemRefByID(tg.ID), Tags: []string{tag}, Caller: c.decl}, w.vis, w.aopt...)
+					var notFound bool
+					if w.state.refusal == nil && errors.Is(err, core.ErrItemNotFound) {
+						notFound, err = true, nil
+					}
+					what := e.name + " of the " + tok + " item"
+					if c.refusedCV(t, what, err, res.ItemID != 0) {
+						continue
+					}
+					if visible := slices.Contains(w.state.tokens, tok); visible == notFound || (visible && res.ItemID != tg.ID) {
+						t.Errorf("%s: result %+v, not found %v; want visible %v", what, res, notFound, visible)
+					}
+				}
+			})
+		}
+	}
+}

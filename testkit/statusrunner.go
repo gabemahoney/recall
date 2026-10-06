@@ -239,8 +239,8 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, AdminSecret,
-// Connectors). The diff
+// (Query, Ingest, Upgrade, Supervisor, Mode, ModeWarnings,
+// ConfigProblem, AdminSecret, Connectors). The diff
 // walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code" or
@@ -291,7 +291,7 @@ type statusDiff struct {
 
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, upgrade, supervisor, mode,
-// config_problem, admin_secret, connectors) and returns
+// mode_warnings, config_problem, admin_secret, connectors) and returns
 // the first diverging field. Optional sub-objects are checked for
 // presence before their fields; a presence difference reports
 // "nil" / "present".
@@ -311,6 +311,7 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 		w.supervisor(StatusFieldSupervisor, a.Supervisor, b.Supervisor)
 	}
 	w.quoted(StatusFieldMode, a.Mode.String(), b.Mode.String())
+	w.quotedList(StatusFieldModeWarnings, a.ModeWarnings, b.ModeWarnings)
 	if w.presence(StatusFieldConfigProblem, a.ConfigProblem != nil, b.ConfigProblem != nil) {
 		w.configProblem(StatusFieldConfigProblem, a.ConfigProblem, b.ConfigProblem)
 	}
@@ -424,6 +425,9 @@ func (w *statusDiffWalker) configProblem(path string, a, b *availability.ConfigP
 	w.quoted(p+ConfigProblemFieldKey, a.Key, b.Key)
 	w.str(p+ConfigProblemFieldLine, fmt.Sprint(a.Line), fmt.Sprint(b.Line))
 	w.quoted(p+ConfigProblemFieldInstance, a.Instance, b.Instance)
+	w.quoted(p+ConfigProblemFieldPairFile, a.PairFile, b.PairFile)
+	w.quoted(p+ConfigProblemFieldPairKey, a.PairKey, b.PairKey)
+	w.str(p+ConfigProblemFieldPairLine, fmt.Sprint(a.PairLine), fmt.Sprint(b.PairLine))
 	w.quoted(p+ConfigProblemFieldMessage, a.Message, b.Message)
 }
 

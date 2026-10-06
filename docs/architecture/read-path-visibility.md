@@ -1,17 +1,16 @@
 # Read-path visibility
 
 Scope: the visibility decision every core message read, annotate and
-status takes, where it is enforced, and the rules it holds on each
-path. The decision is
+status takes, how a caller's decision is derived, where it is
+enforced, and the rules it holds on each path. The decision is
 defined in [`internal/core`](../../internal/core/visibility.go); the
 store-level restriction it converts to is in
-[`internal/store`](../../internal/store/visibility.go). Who the caller
-is, and how a caller's visible set is computed, are not covered here.
+[`internal/store`](../../internal/store/visibility.go).
 
-The deployment modes, the enforcement latch and the access gate's
-refusal order are in
-[ingester.md §1i](ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
-and are not repeated here.
+The deployment modes, `visibility.yaml`, the enforcement latch and the
+access gate's refusal order, which decide whether a read gets a
+decision at all, are in §2a. Who an accepted caller is, and what it
+sees, are in §2b.
 
 ---
 
@@ -31,8 +30,18 @@ A visibility decision (`core.Visibility`) is one of two things:
 
 The zero value is "no decision". It is never read as open.
 
-A decision carries no deployment state and the deployment carries no
-decision. They are separate inputs to a read.
+A third form, **gated** (`core.GatedVisibility(d)`), is the caller
+gate's outcome on deployment `d`, still to be taken. It is what every
+surface passes to a message read or an annotate. The entry point runs
+the gate (§2a) against the request's own declaration and the database
+as it is then, and replaces the gated decision with the outcome before
+anything else runs: a refusal, or one of the two explicit decisions
+above. A gated decision is never converted to a store restriction
+unresolved.
+
+An explicit decision (open or restricted) carries no deployment state,
+and the deployment carries no decision. The gated form is the one
+place they meet, and only until the gate has run.
 
 ## 2. Fail closed
 
@@ -45,25 +54,504 @@ required parameter, as does the operator forget path
 carries no message-derived data and no conversation identifier. It is
 not an access refusal: it does not unwrap to `core.ErrAccessRefused`.
 
+The deployment is part of the required parameter, so a call cannot
+reach open access by leaving it out:
+
+- **Open access has two routes only:** the gate's outcome (a gated
+  decision in open or disabled mode, or for admin), or an explicit
+  `core.OpenVisibility` passed by a path that is open by design (§4)
+  or by a test.
+- **An unresolved deployment fails closed.** A `Deployment` whose
+  `Kind` is the zero value (never resolved) or unknown refuses every
+  call: `caller identity missing` when nothing is declared,
+  `caller not recognized` otherwise. It never grants admin, open
+  access or an accepted caller. A hand-built `serve.Runtime` whose
+  `Deployment` is zero therefore refuses every message read and
+  annotate.
+- **The deployment options only narrow.** `core.WithDeployment`
+  (query) and `core.WithWriteDeployment` (annotate) run the same gate
+  beside an explicit decision. A refusal refuses; otherwise the call
+  proceeds under the narrower of the two (open yields the other; two
+  restricted sets yield their intersection), never the wider.
+
 `core.Status` also takes the decision as a required parameter, but
 status always answers, so a missing decision is never an error there.
-Status treats it like a restricted decision and withholds its
-message-derived numbers (§9). It is never read as open.
+Status treats a missing or gated decision like a restricted one and
+withholds its message-derived numbers (§9). It is never read as open.
+
+## 2a. Deployment modes, the latch and the refusal order
+
+A state directory is open, a connector deployment (enforced or
+disabled), or under a config error. The mode decides what a message
+read or an annotate does before anything else it does. One evaluation
+in [`internal/core`](../../internal/core/deployment.go)
+(`core.LoadDeploymentConfig`, then one of the resolvers) decides it from
+four inputs: `connectors.yaml` (through the
+[connector configuration](ingester.md#1h-connector-configuration)
+loader and its instance-data probe), `visibility.yaml`, the cross-file
+rule between the two, and the enforcement latch. `recall serve`
+evaluates once, at start; one-shot `query`, `annotate`, `status` and
+the poster reads evaluate on every invocation. Nothing else,
+environment variables and Slack credentials included, is an input.
+
+### The modes
+
+- **Open mode:** no instance is configured and the latch is unset.
+  Every surface behaves exactly as it does without connectors: no
+  refusal, no extra status output, and evaluating writes nothing. An
+  absent, empty or `enforce: false` `visibility.yaml` changes nothing
+  here.
+- **Connector deployment:** an instance is configured, enabled or not,
+  or the latch is set. `visibility.yaml` decides only its mode, never
+  whether the directory is one:
+  - **Enforced:** `visibility.yaml` does not say `enforce: false`
+    (including when it is missing, see
+    [Invalid or missing config never widens access](#invalid-or-missing-config-never-widens-access)).
+  - **Disabled:** a present, valid `visibility.yaml` says
+    `enforce: false`. Everyone sees everything: every read and
+    annotate proceeds, declared or not, through the explicit open
+    decision (§1). The operator is told every time: a fixed warning
+    line goes to stderr at every serve start and on every CLI read
+    (`query`, `poster list|get|lookup`), and status reports mode
+    `disabled` with the same text in `mode_warnings` (the table adds a
+    `mode warning:` line). Status and `annotate` write no stderr
+    warning; status carries it in-band, so stdout, `--json` and MCP
+    results stay identical across surfaces.
+
+The legacy Slack tail never counts. Legacy items, a running tail or
+Slack credentials never make a directory a connector deployment.
+
+### `visibility.yaml`
+
+The operator how-to (an example, when to use each key, disabled mode and
+recovery) is in the
+[setup guide](../operator/setup.md#3d-visibilityyaml).
+
+- **One file, one path helper.** The file sits at the state-directory
+  root, beside `connectors.yaml`. `config.VisibilityConfigPath` is the
+  only place its path is spelled; the loader, error text and testkit
+  resolve it through that helper.
+- **Keys and defaults.**
+
+  | Key | Value | Default |
+  |-----|-------|---------|
+  | `enforce` | boolean | `true` |
+  | `grants` | poster ID → list of conversation references the poster may also see | none |
+  | `denies` | poster ID → list of conversation references the poster never sees | none |
+  | `human_callers` | list of poster IDs of humans accepted as callers | none |
+  | `membership_max_age` | positive Go duration; an older membership snapshot is stale | `15m` |
+
+  Poster IDs and references are checked by
+  [`internal/ident`](../../internal/ident)'s rules and nowhere else.
+  How caller resolution and the visible set use `grants`, `denies`,
+  `human_callers` and `membership_max_age` is in §2b.
+- **An empty file is every default.** A file holding only whitespace,
+  comments or null is valid and means enforced with no grants, denies
+  or human callers and a 15-minute `membership_max_age`. `grants`,
+  `denies` or `human_callers` given with no value is none. An absent
+  file also yields every default, but is told apart from an empty one
+  (`VisibilityConfig.Present`): in a connector deployment its absence
+  is the "visibility config missing" condition.
+- **Install writes the empty file only before any connector exists.**
+  `make install` runs the hidden `recall install visibility-config`,
+  which never touches a present file and writes the empty one only when
+  `core.ClassifyInstallStateDir` says the directory is not a connector
+  deployment. That classification is
+  `ResolveDeploymentStateDirReadOnly`'s answer, with no second latch
+  read, so it never creates or migrates the database. A connector
+  deployment, or a state that cannot be established (a config error, a
+  database that cannot be read), gets a warning and no file, so a
+  deleted file is never silently recreated
+  ([setup guide](../operator/setup.md#empty-visibilityyaml)).
+- **Invalid classes.** Decoding is strict. The file is invalid when it
+  cannot be read, is not one YAML document or repeats a key (a poster
+  listed twice under `grants` included), has an unknown root key, has
+  a value of the wrong shape, has an empty value (`enforce` or
+  `membership_max_age` with no value, a `grants` or `denies` entry
+  with no list, or an empty list item), has a malformed poster ID (as
+  a `grants` or `denies` key or a `human_callers` entry) or a
+  malformed conversation reference, or has a `membership_max_age`
+  that is not a Go duration or is not positive.
+- **Errors never echo a value.** The error reports one problem, chosen
+  as [`connectors.yaml`'s are](ingester.md#config-errors-never-echo-a-value):
+  the highest-precedence kind (in the order above), then the earliest
+  position. Its one line, built by `config.FormatVisibilityConfigError`,
+  is `visibility config "<path>" invalid: <problem>`, followed by
+  ` (key <key>, line <n>)` with whichever apply. The key is a root
+  schema key, never one the operator typed, so not even a poster ID
+  appears. The kinds it shares with `connectors.yaml` use that file's
+  codes and texts; the two of its own are `malformed_poster_id`
+  (`malformed poster ID`) and `malformed_conversation_ref`
+  (`malformed conversation reference`).
+- **Load rule.** `recall serve` loads the file once, at start, and
+  keeps that snapshot for its lifetime: nothing re-reads, stats or
+  watches it. An edit or a deletion therefore never changes a running
+  serve; it takes effect at the next start. This is what keeps access
+  from widening while serve runs: deleting the file cannot open
+  anything to serve's callers, and the next start applies the missing-
+  file rule below. A one-shot CLI command reads the file on every
+  invocation, so it always applies the file as it is.
+- **The latch is not its business.** `visibility.yaml` never sets,
+  clears or otherwise affects the latch.
+
+### The cross-file rule
+
+The effective `cycle_interval` in `connectors.yaml` must be less than
+the effective `membership_max_age` in `visibility.yaml` (`15m` when it
+is unset). Membership is refreshed once per cycle
+([the generic connector core](ingester.md#1d-the-generic-connector-core)); a cycle at or above
+the max age would let a healthy instance's membership go stale between
+two refreshes.
+
+- **It needs both files**, so neither loader applies it.
+  `config.CheckConfigPair` is the one place it lives, run after both
+  files are valid on their own.
+- **It applies in every mode and with either file absent.** An absent
+  file contributes its default (`cycle_interval` `2m`,
+  `membership_max_age` `15m`), and the defaults satisfy the rule. A
+  `visibility.yaml` whose `membership_max_age` is `2m` or less, with
+  `cycle_interval` unset, breaks it even in open mode.
+- **A pair that breaks it is a config error** with exactly the effects
+  of an invalid file (below). Its one line, built by
+  `config.FormatConfigPairError`, names both files and both keys and
+  never either duration: `connectors config "<path>" and visibility
+  config "<path>" invalid together: cycle_interval not less than
+  membership_max_age (connectors.yaml key cycle_interval, line <n>;
+  visibility.yaml key membership_max_age, line <n>)`, each line left
+  out when that key is unset. Its status code is
+  `cycle_not_below_membership_max_age`.
+
+### The latch
+
+The latch is stored in its own table (migration 009). Any recall
+process that evaluates a valid configuration whose `connectors.yaml`
+declares at least one instance sets it: serve at start, and one-shot
+`query`, `annotate` and `status` on every invocation. Setting it again
+changes nothing; its time is the first set. The poster reads'
+disabled-mode check, and the operator's secrets-exposure check,
+evaluate read-only and never set it.
+
+The latch is never cleared. Removing `connectors.yaml`, or every
+instance from it, never returns the directory to open mode. A config
+error never sets the latch. A missing database, or one older than
+migration 009, reads as unset, and that read opens the database
+read-only and creates nothing.
+
+### Invalid or missing config never widens access
+
+A config error is any of: an invalid `connectors.yaml`, a missing one
+while the database holds instance data
+([instance names are permanent](ingester.md#instance-names-are-permanent)),
+an invalid `visibility.yaml`, or a pair that breaks the cross-file
+rule. Several at once report one, checked in that order:
+`connectors.yaml` (its name-permanence check included), then
+`visibility.yaml`, then the pair. A config error applies in every
+mode: under it the mode is undetermined, it is never treated as open
+or disabled (an invalid file that says `enforce: false` included), and:
+
+- **Serve** refuses to start. It evaluates before anything is written,
+  prints one stderr line, `recall: <text>` with the problem's one
+  formatter line, and exits 1. No invocation-log row is written and
+  the database is unchanged (a read-only probe may leave empty
+  `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
+- **CLI `query` and `annotate`** refuse with that text, for every
+  caller, admin included (step 1 below).
+- **Poster reads** (`recall poster list|get|lookup`) keep working.
+- **`status`** exits 0 and reports mode `undetermined` and the config
+  problem, so an operator can see what to fix. It still fails, like a
+  store that cannot be opened, if the database probe itself fails.
+
+A **missing `visibility.yaml` in a connector deployment** is not a
+config error: the configuration is known and valid, and the mode is
+enforced. It is the "visibility config missing" condition:
+
+- every non-admin read and annotate is refused with the fixed text
+  `visibility config missing` (step 3 below); admin proceeds;
+- serve starts normally, and poster reads keep working;
+- status reports it in `config_problem` (code
+  `visibility_config_missing`, the file's path, and the refusal text
+  as the message) with mode `enforced`.
+
+Serve fixes its mode at start. A later edit to either file, a
+deletion, or a latch set by another process does not change a running
+serve; it takes effect at the next start. Serve's `recall_status`
+reports the state evaluated at start, so only the CLI ever reports
+`undetermined`, and only the CLI reports a `visibility.yaml` deleted
+while serve runs.
+
+Status shows `mode` (`enforced`, `disabled` or `undetermined`),
+`mode_warnings` (disabled mode only), `config_problem` and
+`admin_secret` (the admin secret's state,
+[Secrets](engineering-best-practices.md#secrets)) only in a connector
+deployment or under a config error, and the connector health block
+([ingester.md §1j](ingester.md#1j-connectors-in-serve)) only in a
+connector deployment with an enabled instance. For a cross-file
+problem, `config_problem` names `connectors.yaml` and `cycle_interval`
+in `file`, `key` and `line`, and `visibility.yaml` and
+`membership_max_age` in `pair_file`, `pair_key` and `pair_line`; a
+line is absent when its key is unset. Open-mode status output is
+unchanged.
+
+### The refusal order
+
+Every message read (`query` in every mode, fresh and continued) and
+every `annotate` passes one gate first, before the availability gate.
+The gate is in [`internal/core`](../../internal/core/access.go): the
+entry points take it from a gated decision (§1) through
+`accessDecision`, the single enforcement point (over the store they
+were given), and `Deployment.CallerVisibilityStateDir` (over the state
+directory's database, read-only) exposes it to a binding that must
+refuse before it builds anything else. `gateSteps` runs steps 1 to 4. It takes the caller's declaration
+(`core.CallerDeclaration`, see
+[Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration))
+and yields a refusal or the decision the call proceeds under. The
+first step that applies decides:
+
+- **Step 1, config error.** The refusal text is the config problem's
+  one formatter line (`connectors.yaml`, `visibility.yaml` or the
+  pair), for every caller, admin included.
+- **Step 2, admin.** In an enforced connector deployment where the
+  admin secret's state is `present`
+  ([Secrets](engineering-best-practices.md#secrets)), a declaration
+  equal to the admin secret proceeds as admin. This compare runs
+  before any other caller check.
+- **Step 3, visibility config missing.** In a connector deployment
+  without `visibility.yaml`, every other call, declared or not, is
+  refused with `visibility config missing`.
+- **Step 4, nothing declared.** The refusal text is
+  `caller identity missing`.
+- **Step 5, not an accepted caller.** The declaration is resolved
+  (§2b). One that is not an accepted caller is refused with
+  `caller not recognized`, the same value whatever the cause, and so
+  is a wrong admin secret.
+- **Step 6, accepted caller.** The call proceeds under the caller's
+  restricted decision, its visible set (§2b), which may be empty.
+
+Steps 5 and 6 are `resolveDeclaredCaller`, the one place a non-admin
+declaration is judged, and the seam where an authentication check of
+the claim goes.
+
+In open mode the gate yields the open decision: the declaration is
+ignored and the secrets file is not read. In disabled mode only step 1
+applies, and a connector deployment has no config error, so every call
+proceeds under the open decision. A deployment of the zero or an
+unknown kind fails closed (§2).
+
+What the gate reads:
+
+- **Steps 1 to 4 read nothing.** They are a function of the resolved
+  deployment (with its loaded admin secret and `visibility.yaml`) and
+  the declaration.
+- **Steps 5 and 6 read the database, per request.** They read the
+  poster record and the poster's fresh current memberships every time
+  they run; nothing is cached between calls. The store-backed entry
+  points read the store they were given. The state-directory entry
+  points, and the CLI's early checks, read the database opened
+  read-only, and only when a declaration reaches step 5: a refusal
+  never creates, migrates or writes a database, and a missing database,
+  or one older than the connector schema, reads as empty, so every
+  declared poster is unknown.
+- **A failed read is not a refusal.** It fails the call, closed, with
+  an error prefixed `core: caller resolution` that never carries the
+  declared value.
+
+**A bridge with no declaration.** The stdio MCP bridge sends the
+declaration it was launched with on every forwarded call; launched
+without one, it starts normally and sends none. In an enforced
+connector deployment with valid config and `visibility.yaml` present,
+every message read and annotate it forwards therefore stops at step 4
+with `caller identity missing`. The poster reads still work (§12).
+
+Admin invariants:
+
+- **Constant-time compare.** `adminSecretMatches` hashes the secret and
+  the declaration to SHA-256 digests and compares the digests with
+  `subtle.ConstantTimeCompare`, so the compare time depends on neither
+  value's content nor their common prefix, and there is no early length
+  check: the two fixed-size digests are compared in constant time.
+  (Hashing time grows with the length of the caller's own declaration
+  only.) Neither value nor digest
+  leaves the function.
+- **A wrong secret is an unknown ID.** A declaration that does not
+  match goes on to step 3, 4 or 5 exactly as it would with admin
+  disabled. The refusal value, and so every surface's bytes and exit
+  code, is the same for a wrong secret and an unknown ID. No refusal
+  text mentions admin.
+- **No well-known admin name.** Admin is recognised only by the secret
+  value; there is no reserved ID that means admin, and admin is
+  disabled unless the state is `present`.
+- **Admin sees everything explicitly.** Admin reads through the
+  explicit open visibility decision (`core.OpenVisibility`, §1). The
+  gate never widens a decision.
+- **Where the secret is read.** CLI `query` and `annotate` use the
+  secrets file read of that invocation; MCP uses serve's start-time
+  read (a change takes effect at the next serve start).
+
+What a refusal carries:
+
+- **Fixed text only.** The texts echo no value: a config problem's
+  text carries none, and the step 3, 4 and 5 texts are constant. No
+  declared value is ever rendered, logged or stored.
+- **Nothing else.** No items, no counts, no `request_id` line. Gate
+  refusals omit the `request_id` line on both surfaces; availability
+  refusals, which come after the gate, keep theirs.
+- **The query log.** While the query log is on, a fresh query refused
+  at step 3, 4 or 5 writes one refused `query_log` row: a new request
+  id that is never rendered, the refusal text as the reason, no
+  `query_results` rows, `k` as requested (the default when none is
+  given) and the effective mode (the requested one when it is
+  invalid). Step 3 happens in a known, valid configuration, so it logs
+  as the caller refusals do. The declaration is not part of the row. A
+  refused continuation, a refused `annotate`, and any refused query
+  with logging off write no row. A config-error refusal (step 1)
+  writes no row and never opens the database. A logged refusal opens
+  an existing database to write its row and never creates one
+  (`core.CheckQueryAccessStateDir`).
+- **Not an invocation-log rejection.** A refusal writes no
+  `invocation_log` row; the five rejection classes are unchanged.
+- **One text, two renderings.** MCP returns the text as a tool error;
+  the CLI prints `recall: <text>` on stderr and exits 1. The two are
+  byte-identical apart from the `recall: ` prefix, as
+  [Surface parity](engineering-best-practices.md#surface-parity)
+  requires.
+- **First.** The gate runs before the availability gate, before any
+  embedder call, before the ingest gate on annotate, before cursor
+  decode and before any message is read. The CLI `query` runs it
+  before it builds its availability provider. A continued query with a
+  cursor issued in open mode is refused once the directory becomes a
+  connector deployment, unless it is in disabled mode.
+
+## 2b. Caller resolution and the visible set
+
+Both are in [`internal/core`](../../internal/core/caller_resolution.go)
+and run only at steps 5 and 6 of the refusal order (§2a), so only for
+a non-admin declaration in an enforced connector deployment with
+`visibility.yaml` present.
+
+### Acceptance
+
+A declaration is an accepted caller only when all of these hold,
+judged on the declared value bytewise (no normalisation, no name
+lookup):
+
+- it is a well-formed poster ID
+  ([`internal/ident`](../../internal/ident)'s rules);
+- its instance is configured in `connectors.yaml`, enabled or not;
+- the poster is known (it has a poster record);
+- the poster is not gone. An unknown gone flag counts as not gone;
+- the poster's bot flag is true, or its ID is listed in
+  `human_callers`. An unknown bot flag counts as not a bot.
+
+Anything else gets the one step 5 refusal. Resolution reports only
+accepted or not, and nothing tells the causes apart. It is evaluated
+on every request and never cached, so a poster record that changes
+(a bot that becomes gone, a bot flag that becomes known) applies on
+the next request. Grants, denies and memberships play no part in it:
+a grant never makes an unknown, gone or refused poster an accepted
+caller, and a poster that is a member of nothing is still accepted.
+
+### The visible set
+
+An accepted caller proceeds under one restricted decision whose
+conversations are its fresh current memberships, plus its grants,
+minus its denies:
+
+- **Fresh current memberships.** A conversation counts when the
+  poster's membership row is current and the conversation's last
+  successful membership snapshot is fresh. A row is current when the
+  last applied report lists the poster, whether that report is
+  complete, incomplete or partial; a former member's row is not. A
+  snapshot is fresh when its age at the request is no more than
+  `membership_max_age`; an age equal to the maximum counts as fresh.
+  A successful report, complete or incomplete, records a new
+  successful snapshot and so refreshes freshness. A failed attempt
+  never does, and that includes a partial report (one the source
+  produced before its read failed): it updates the rows but keeps the
+  older successful snapshot time. A poster a partial report lists
+  therefore counts while that older snapshot is still fresh, and a
+  poster it omits is no longer current. A conversation that has never had a successful
+  snapshot is never in the set. Freshness is measured on the
+  deployment's clock (`Deployment.Clock`, the wall clock unless a test
+  injects one). The read is `store.FreshCurrentMemberships` (or its
+  read-only twin, `store.ReadOnlyRecords`): one bounded query in one
+  read snapshot.
+- **Grants**, whatever the snapshot's freshness, and whether or not
+  the conversation is stored yet.
+- **Denies**, always, removed last, so a deny wins over a membership
+  and over a grant.
+
+Each conversation becomes the key its connector items carry: the
+instance name as source, the conversation's native ID as scope.
+Memberships and grants count only for configured instances, so a
+grant that names another source is dropped and can never reach a
+legacy or corpus item carrying the same (source, scope). A deployment
+whose `membership_max_age` is not positive (only a hand-built one can
+carry such a value; the loader refuses it) treats no membership as
+fresh; grants and denies still apply.
+
+An empty set is the restricted-empty decision: the caller sees
+nothing, never everything. A member of nothing therefore sees exactly
+its grants.
+
+### Admin-only
+
+These reach no accepted caller, only admin (and every caller in open
+or disabled mode):
+
+- items in a conversation whose membership is unknown, has never been
+  snapshotted successfully, or whose last successful snapshot is older
+  than `membership_max_age`, unless a grant names the conversation;
+- items with no scope, which no key matches (§1), grant or not;
+- items whose (source, scope) matches no connector conversation:
+  legacy Slack tail items (source `slack`, which can never be an
+  instance name), testkit corpus items and any other items already in
+  the database, including those whose scope equals a connector
+  conversation's native ID.
+
+### Changes over time
+
+- **Memberships apply on the next query.** Nothing is cached, so a
+  join applied by a connector cycle lets the next request see the
+  conversation's older history, and a leave removes it on the next
+  request.
+- **Renames never change access.** Acceptance and the set are keyed by
+  poster ID and conversation native ID; no name is consulted.
+- **`visibility.yaml` follows its load rule** (§2a): `recall serve`
+  uses the grants, denies, `human_callers` and `membership_max_age` it
+  read at start; one-shot CLI commands read the file every time.
+
+### Where the decision is built
+
+The caller-derived decision is built in one place, the gate's steps 5
+and 6 in core. Bindings only pass `core.GatedVisibility` on the
+deployment they resolved, with the caller's declaration on the
+request; none resolves a caller or computes a visible set. A binding
+that checks the gate early (the CLI `query` and `annotate`) and the
+core entry point it then calls each run the same gate, each reading
+the database as it is at that moment; the binding's run only decides
+whether to refuse early, and the call proceeds under core's outcome.
 
 ## 3. Check order
 
 On every query and annotate entry point:
 
 1. The access gate runs first
-   ([ingester.md §1i, The refusal order](ingester.md#the-refusal-order)).
+   ([§2a, The refusal order](#the-refusal-order)).
 2. The missing-decision check runs right after it.
 3. Everything else follows. On query: request validation, cursor
    decode, the availability gate, opening the store and any data read.
    On annotate: the ingest gate, request validation, reference
    resolution and the write.
 
+The access gate's outcome is the decision the rest of the call uses: a
+gated decision is replaced by it, and a deployment option's outcome
+narrows the explicit decision passed (§2). The gate runs once per entry
+point: an entry point that calls another passes on the outcome as an
+explicit decision, without the gate.
+
 `QueryPageStateDir` and `AnnotateStateDir` run both checks before they
-open the store, so a refused call creates no database.
+open the store, so a refused call creates no database. Their gate reads
+the database read-only (§2a).
 `QueryPageStateDir` and `CheckQueryAccessStateDir` may open an existing
 database after a caller refusal, only to write the refused fresh
 query's `query_log` row while the query log is on; they never create
@@ -87,11 +575,22 @@ Surface bindings only choose which decision to pass: the serve query,
 annotate and status closures behind both MCP transports, the CLI
 `query`, `annotate` and `status` commands, the operator forget command
 and the eval `score-probe` tool. Each has one seam where the decision
-is chosen, alongside any deployment option, and none computes
-visibility. Every one of them passes the explicit open decision today,
-so user-visible behaviour is the same as without the decision. The
-stdio MCP transport is a bridge that forwards every tool call to the
-serve process, so it reaches the same serve closures and holds no
+is chosen, and none computes visibility.
+
+- **Message reads and annotate** pass `core.GatedVisibility` on the
+  deployment the binding resolved: serve's start-time deployment for
+  the MCP query and annotate closures, the invocation's deployment for
+  the CLI `query` and `annotate`. Core takes the gate per request
+  (§2a, §2b). In open mode this yields the open decision, so
+  open-mode behaviour is unchanged.
+- **The paths open by design** pass the explicit open decision:
+  status (it takes no caller declaration), the operator forget command
+  (an operator command over legacy Slack items, which takes no
+  declaration) and `score-probe` (an operator scoring tool over a
+  corpus it seeds itself, with no caller and no connector deployment).
+
+The stdio MCP transport is a bridge that forwards every tool call to
+the serve process, so it reaches the same serve closures and holds no
 visibility logic. Both surfaces reach the same core entry points, as
 [Surface parity](engineering-best-practices.md#surface-parity)
 requires.
@@ -120,6 +619,69 @@ The restriction is one SQL predicate on the row's (source, scope) pair,
 bound as a single parameter whatever the set size, so a large set stays
 within SQLite's bind-parameter limit and the planner can use the
 (source, scope) indexes.
+
+### Restricted browse (migration 010)
+
+Without an `--author` filter, a restricted browse page and its
+`total_matching` cost the same whatever the size of the visible
+conversations, so an enforced browse does not slow down as the corpus
+grows. Author is not in the index, so with `--author` the page may
+read a whole visible conversation and the total is the items
+`COUNT(*)` (below). Migration 010
+([`010_conversation_recency.sql`](../../internal/store/migrations/010_conversation_recency.sql))
+adds what they read:
+
+- **`items_by_conversation_recency`**: an index on items
+  `(source, scope, timestamp DESC, id DESC)`, which is browse order
+  within each conversation.
+- **`item_conversation_counts`**: one row per (source, scope) that has
+  at least one item with a non-NULL scope, holding that conversation's
+  item count. Three triggers on items (insert, delete, and a change of
+  source or scope) keep every row equal to the `COUNT(*)` of its
+  conversation's items, in the same transaction as the write. A row
+  whose count reaches zero is deleted, so a forgotten conversation
+  leaves no row. Items with no scope belong to no conversation and are
+  not counted. Only the triggers and the migration's own fill write the
+  table. One rule is the application's: items are never written with
+  `INSERT OR REPLACE`, whose implicit delete fires no trigger. The
+  store inserts with a plain `INSERT` and deletes with `DELETE`.
+
+010 is a forward migration and only adds: one index, one table and
+three triggers. No existing table, index or trigger changes, and every
+existing row keeps its bytes. It fills the counts from the items
+present, so a database at an earlier version migrates with its counts
+exact. Every object is created `IF NOT EXISTS`, so running it again
+changes nothing. `internal/store/schema_test.go` pins the objects,
+their constraints, the counts across every item write, the fill from
+earlier versions and the re-run.
+
+The restricted plan:
+
+- **The page.** A restricted read with a page limit (in core, the
+  browse page without pair predicates) picks its IDs first, in a
+  subquery with the same filter, the same order (`timestamp DESC, id
+  DESC`) and the same limit, then reads only those rows in that order.
+  The subquery is answered from `items_by_conversation_recency` alone.
+  The index is in browse order within each conversation, so SQLite
+  stops reading a conversation once its next entry can no longer enter
+  the page: at most k entries per visible conversation, and k rows.
+- **The total.** A restricted `total_matching` with no `--after`,
+  `--before` or `--author` filter is the sum of the visible
+  conversations' rows in `item_conversation_counts`: one row per
+  visible conversation, not one index entry per visible item. The table
+  has the items' source and scope columns, so the same filter
+  construction (source, scope and the restriction) applies to it
+  unchanged. A restricted count with a time or author filter is the
+  items `COUNT(*)`. With pair predicates the page fetch is unbounded
+  and the total is counted from its rows, so neither applies.
+- **Same results.** The plan returns the same rows in the same order,
+  and the same total, as the single statement over items with the
+  restriction applied; only the access path differs. Unrestricted
+  (open) reads issue that single statement and the items `COUNT(*)`
+  unchanged. `internal/store/visibility_items_test.go` pins the page
+  and the total against an independent oracle for every restriction
+  shape, first-class filter and limit, before and after deletes and
+  moves between conversations.
 
 ## 6. Item-leg rules
 
@@ -248,13 +810,13 @@ are the upgrade re-embed done and total counts.
 
 - **Open** is exactly the provider's status, with the deployment's
   mode and config problem when a deployment is passed.
-- **Restricted, empty or missing** withholds those counts. The upgrade
+- **Restricted, empty, gated or missing** withholds those counts. The upgrade
   block keeps `in_progress` and reports done and total as 0, so the key
   set is unchanged. A query or ingest reason derived from the upgrade
   collapses to the bare `upgrade in progress`. Other reasons are
   unchanged.
-- **Under every decision**, the deployment's mode and config problem,
-  the supervisor block and connector health pass through unchanged.
+- **Under every decision**, the deployment's mode, mode warnings and
+  config problem, the supervisor block and connector health pass through unchanged.
   None of them is message-derived.
 - **Status always answers.** No decision makes it fail or refuse.
 
@@ -276,7 +838,10 @@ Every error constructed or wrapped on the query, chunk, annotate,
 status and forget paths in core, store and serve was audited against
 this rule, and, with the one known exception below, none breaks it:
 
-- the access refusals are fixed config or caller texts;
+- the access refusals are fixed config or caller texts, the same for
+  every resolution cause;
+- a caller-resolution read failure wraps the store error under a fixed
+  prefix and never carries the declared value;
 - the fail-closed error is fixed text and does not wrap them;
 - validation and cursor errors echo only caller input;
 - not-found texts are built from the caller's reference, never from a
@@ -316,7 +881,8 @@ with that call, whoever presents the cursor.
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
 | `Status` upgrade counts | `core.Status` withholds them unless the decision is open | Enforced |
-| MCP query, annotate and status (serve closures, both transports) and CLI `query`, `annotate`, `status` | Pass open; core enforces | Enforced in core |
+| MCP query and annotate (serve closures, both transports) and CLI `query`, `annotate` | Pass `GatedVisibility`; in a connector deployment core takes the caller-derived decision per request (§2b) | Enforced in core |
+| MCP status (serve closure, both transports) and CLI `status` | Pass open | Enforced in core |
 | Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE | Enforced; command passes open |
 | Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
 
@@ -331,10 +897,14 @@ they take no decision and read through the unrestricted zero value:
   and the upgrade engine;
 - the connector cycle's `ConnectorCore` and `ConnectorInstance`
   operations;
-- the deployment resolver (`ResolveDeployment` /
-  `ResolveDeploymentStateDir`) and the read-only instance-data probe
-  (`InstanceDataStateDir`);
+- the deployment evaluation (`LoadDeploymentConfig`,
+  `ResolveDeployment`, `ResolveDeploymentStateDir` and
+  `ResolveDeploymentStateDirReadOnly`) and the read-only instance-data
+  probe (`InstanceDataStateDir`);
 - the enforcement latch reads;
+- the caller gate's own reads at steps 5 and 6 (`store.GetPoster` and
+  `store.FreshCurrentMemberships`, or `store.WithReadOnlyRecords`),
+  which read poster and membership records, never messages;
 - status connector health;
 - `store.ItemExistsByID`, whose only callers are tests;
 - `store.ChunksByIDs`, `store.ChunksForItems` and `store.ItemsByIDs`,
@@ -372,6 +942,98 @@ they take no decision and read through the unrestricted zero value:
   lookup, including that the probe shares the write transaction.
 - **`internal/serve/forget_visibility_test.go`** pins the operator
   forget path.
+- **§2a** is pinned by `internal/config/visibility_test.go` (the
+  path helper, defaults, every invalid class, problem precedence and
+  the cross-file rule), `internal/core/deployment_test.go` and
+  `internal/core/access_precedence_test.go` (modes, config-error
+  precedence and the refusal order in every state), and
+  `test/acceptance/visibility_config_test.go` (disabled mode, serve's
+  load-once rule against the CLI's per-invocation read, status
+  content, and open mode byte-identical with an absent, empty or
+  `enforce: false` file). `internal/core/access_precedence_test.go`
+  also holds every resolution sub-cause of step 5.
+- **§2b** is pinned by `internal/core/caller_visibility_test.go`, the
+  read path × caller state table: every core message read path and
+  annotate, through both of its entry points, under the gated decision,
+  for every caller state of the testkit caller roster in an enforced
+  deployment and in every other deployment state, with the admin-only
+  populations present. It also pins that a zero deployment, gated or as
+  an option, refuses every call, and that an option only narrows.
+  `internal/store/fresh_memberships_test.go` pins the fresh-membership
+  read and its read-only twin: each snapshot state, the age boundary,
+  partial reports, no caching across an applied change, and a missing
+  or pre-connector database read as empty and left untouched.
+- **`test/acceptance/visibility_matrix_test.go`** is the hermetic
+  visibility matrix (SR-18.6): a JSONL-only connector deployment with
+  no network, served by the real `recall serve` and read through the
+  real CLI and MCP, built by the testkit matrix harness
+  (`testkit/visibility_matrix_harness.go`). Its paths are browse,
+  lexical (chunk leg and item leg), semantic, hybrid (both chunk legs),
+  pagination and cursor replay, browse `total_matching`, `has_more` and
+  `more_beyond_budget`, annotate by internal and by external ID, and the
+  error texts, each on both surfaces. Its assertion families: every
+  caller state of the caller roster reaches exactly its visible set on
+  every path (§2b), and the counts count only that set; the lexical
+  item leg is read with each item-leg token and with each
+  conversation's token on its own, and a caller reaches exactly that
+  conversation's visible items; unscoped, a member's lexical read of
+  its conversation's token reaches that conversation and a
+  non-member's page is empty, byte-identical (apart from `request_id`)
+  to the page for a token no item carries; invisible annotate targets
+  look nonexistent and nothing is written (§8); refused callers get the
+  fixed text on both surfaces, with no `request_id` or declared value,
+  and a wrong admin secret is byte-identical to an unknown poster ID
+  (§10); a replayed cursor returns only the presenter's visible results
+  (§11), and a cursor issued by one operation is rejected by every
+  other; a ranked replay reaches some of those results, except a
+  hybrid one, which may legitimately be empty: hybrid fuses ranks over
+  the presenter's visible results only, so they can all score above a
+  wider issuer's cursor position, and a leak would show as the
+  issuer's later results; a join, leave, rename or gone bot takes
+  effect on the next query (§2b); a missing `visibility.yaml` refuses
+  non-admin message reads while admin, poster reads and status keep
+  working, an invalid config stops serve from starting and the CLI
+  refuses message reads and annotate with the same bytes for every
+  caller (admin, an accepted bot, nothing declared, an unrecognized ID,
+  the wrong secret) while poster reads and status keep working (§2a),
+  and the refused `query_log` rows follow the query-log switch; a JSONL
+  record with `:` in an ID, appended with the harness's
+  `AppendMalformedRecord`, is refused as a malformed source with its
+  line in status, none of its content reaches the store or any caller
+  (admin included), and `RepairSource` restores the prepared source
+  before the next case; and no declared value or secret reaches
+  `query_log`, `invocation_log` or the serve log. Status rows and
+  membership reads are not in the matrix yet.
+- **`internal/core/open_visibility_sites_test.go`** holds
+  `TestOpenVisibility_ProductionSites`, a source audit of the module
+  that pins every production reference to `core.OpenVisibility`: the
+  gate (`gateSteps`), status (serve's status closure and the CLI
+  `status` command), the operator forget command, the eval score probe
+  and testkit's re-export. A new production site fails it until it is
+  listed with its reason.
 - The open-mode acceptance tests (`test/acceptance`: cross-surface
-  parity, MCP annotate and status) pin that the surfaces, passing open,
-  are unchanged.
+  parity, MCP annotate and status) pin that the surfaces are unchanged
+  in open mode.
+- **Overhead target (SR-20 as amended in Epic 13).** In each query
+  mode (browse, lexical, semantic, hybrid), an accepted caller's p95
+  in enforced mode is at most max(1.2 × open p95, open p95 + 1 ms),
+  the open p95 taken on the same corpus: at least 50,000 messages in
+  at least 50 conversations, with the caller a member of 10. The 1 ms
+  term is there because open browse is sub-millisecond: a pure ratio
+  would measure only the fixed cost of the caller gate and the
+  restricted page (§5). It is measured in process at core, over one
+  store handle: the explicit open decision against the accepted
+  caller's full path (the gate, caller resolution, the visible set and
+  the restricted query), with each query text embedded once, live, and
+  shared by both arms. The corpus is the connector shape of the seeded
+  generator (`test/perf/backlog`): connector conversations, bot
+  posters, complete membership snapshots and synthetic vectors at the
+  live model's dimension. `testkit/release_visibility_perf.go` is the
+  one home of the bound (`VisibilityOverheadMaxRatio`,
+  `VisibilityOverheadAllowance`, `VisibilityOverheadBound`) and holds
+  the measurement. Only the release-tagged `TestVisibilityOverheadPerf`
+  (`test/acceptance/visibility_overhead_perf_test.go`) asserts it: it
+  computes each mode's bound from SR-20's literals (1.2 and 1 ms),
+  checks testkit's bound and verdicts against it, and fails on any mode
+  over it. It runs only through `make release-validate`. Results are recorded
+  in the ticket, not in the repository.

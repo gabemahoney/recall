@@ -659,7 +659,7 @@ func TestCrossSurfaceCursor_LookupSurvivesRestart(t *testing.T) {
 
 	st := testkit.PrepareNameLookupState(t, testkit.NameLookupTwinSet)
 	start := func() *testkit.ServeHarness {
-		srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+		srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors, Visibility: ptr(testkit.VisibilityEmpty())})
 		if err != nil {
 			t.Fatalf("testkit.StartServe: %v", err)
 		}

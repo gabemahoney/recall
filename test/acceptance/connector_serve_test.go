@@ -109,6 +109,7 @@ func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
 		StateDir:   stateDir,
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsMulti(workPath, homePath, disabledPath)),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 	})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
@@ -197,6 +198,7 @@ func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
 		Env:      env,
 		Connectors: ptr(testkit.ConnectorsMultiCycle(workPath, homePath, disabledPath,
 			testkit.ConnectorsServeCycleInterval)),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 	})
 	if err != nil {
 		t.Fatalf("testkit.StartServe (1s cycle): %v", err)

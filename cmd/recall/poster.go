@@ -13,10 +13,13 @@ package main
 //
 // Poster records are not private, so these commands take no caller
 // input and pass through none of the message-read gates `recall query`
-// and `recall annotate` run: no deployment resolution, no
-// connectors.yaml read, no access gate, no availability provider, no
-// query-log write and no request_id. They are served whenever the
-// database is readable.
+// and `recall annotate` run: no access gate, no availability provider,
+// no query-log write and no request_id, and no config state ever fails
+// them. They are served whenever the database is readable. The one
+// deployment evaluation they make is read-only and only for the
+// disabled-mode warning (warnDisabledModeStateDir, SR-13.1): it never
+// sets the latch, never writes, and never changes the exit code or
+// stdout.
 //
 // # Error texts
 //
@@ -116,7 +119,7 @@ func posterCLICoreError(err error) error {
 // newPosterCmd registers the non-runnable `poster` parent. It defines
 // no hook of its own: only the root has a persistent pre-run hook
 // (SR-17, persistentprerun_guard_test.go).
-func newPosterCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
+func newPosterCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "poster",
 		Short: "List and read poster records",
@@ -127,9 +130,9 @@ func newPosterCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 			"conversation membership. recall knows a past name only if it observed the name in use, " +
 			"and name times are recall's observation times.",
 	}
-	cmd.AddCommand(newPosterListCmd(flags, stdout))
-	cmd.AddCommand(newPosterGetCmd(flags, stdout))
-	cmd.AddCommand(newPosterLookupCmd(flags, stdout))
+	cmd.AddCommand(newPosterListCmd(flags, stdout, stderr))
+	cmd.AddCommand(newPosterGetCmd(flags, stdout, stderr))
+	cmd.AddCommand(newPosterLookupCmd(flags, stdout, stderr))
 	return cmd
 }
 
@@ -147,7 +150,7 @@ func newPosterCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 //	--json          CLI rendering only
 //
 // The global --state-dir flag is inherited from the root command.
-func newPosterListCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
+func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		bot         bool
 		source      string
@@ -217,6 +220,7 @@ func newPosterListCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 				return posterCLIValidationError(err)
 			}
 
+			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
 			page, err := core.PosterListStateDir(cmd.Context(), stateDir, req)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
@@ -255,7 +259,7 @@ func newPosterListCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 // newPosterGetCmd registers `recall poster get <poster-id>` (SR-8.5).
 // The positional argument is the CLI form of recall_poster_get's
 // poster_id.
-func newPosterGetCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
+func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var asJSON bool
 
 	cmd := &cobra.Command{
@@ -282,6 +286,7 @@ func newPosterGetCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 				return posterCLIValidationError(err)
 			}
 
+			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
 			rec, err := core.PosterGetStateDir(cmd.Context(), stateDir, posterID)
 			if err != nil {
 				// A core result, unstamped: an unknown ID surfaces the
@@ -319,7 +324,7 @@ func newPosterGetCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 //	--json          CLI rendering only
 //
 // The global --state-dir flag is inherited from the root command.
-func newPosterLookupCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
+func newPosterLookupCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		exact    bool
 		k        int
@@ -389,6 +394,7 @@ func newPosterLookupCmd(flags *rootFlags, stdout io.Writer) *cobra.Command {
 				return posterCLIValidationError(err)
 			}
 
+			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
 			page, err := core.PosterLookupStateDir(cmd.Context(), stateDir, req)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
