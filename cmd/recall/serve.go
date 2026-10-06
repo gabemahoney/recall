@@ -764,6 +764,28 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 	}
 }
 
+// buildPosterListClosure binds the Runtime's store handle into the
+// core.PosterList closure recall_poster_list consumes (SR-8.4). Unlike
+// the query and annotate closures it attaches nothing else: poster
+// records are open (SR-8.3), so there is no deployment / access gate, no
+// visibility decision, no availability provider, no query-log capture
+// and no request ID (SR-8.1). The tool is served whenever the database
+// is readable.
+func buildPosterListClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
+	return func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
+		return core.PosterList(ctx, rt.Store, req)
+	}
+}
+
+// buildPosterGetClosure binds the Runtime's store handle into the
+// core.PosterGet closure recall_poster_get consumes (SR-8.5), under the
+// same open-records rules as buildPosterListClosure.
+func buildPosterGetClosure(rt *serve.Runtime) func(ctx context.Context, posterID string) (core.PosterRecord, error) {
+	return func(ctx context.Context, posterID string) (core.PosterRecord, error) {
+		return core.PosterGet(ctx, rt.Store, posterID)
+	}
+}
+
 // buildMCPDeps assembles the MCP surface's Deps from the shared
 // closures. The surface owns its own function-type aliases; the shared
 // builders above keep the wiring DRY without dragging a shared package
@@ -780,6 +802,8 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		Query:           buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
 		Annotate:        buildAnnotateClosure(rt),
 		Status:          buildStatusClosure(prov, rt.Deployment),
+		PosterList:      buildPosterListClosure(rt),
+		PosterGet:       buildPosterGetClosure(rt),
 		RecordRejection: recordRejection,
 		Diagnostics:     diag,
 	}

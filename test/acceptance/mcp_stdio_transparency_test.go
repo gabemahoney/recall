@@ -22,6 +22,14 @@ package acceptance
 //     deterministic registered-tool call (recall_status) returns a
 //     decoded result identical across transports — a single sanity case
 //     documenting the SR-4.4 forwarding AC.
+//   - Poster tools mirrored unchanged (SR-8.1): over a serve holding the
+//     testkit poster-paging fixture (two connector instances, fake
+//     sidecars), tools/list through the bridge is byte-identical to the
+//     resident's (names, descriptions, schemas) and holds both poster
+//     tools; one recall_poster_list call (a partial page carrying a
+//     cursor) and one recall_poster_get not-found call return results
+//     byte-identical to the resident's. The bridge carries no per-tool
+//     code, so this pins that new tools need no bridge change.
 //
 // HONEST DETECTOR SCOPE (pinned by the task; do not overclaim):
 // pre-change, the bridge's local unknown-tool rejection and the
@@ -38,25 +46,36 @@ package acceptance
 // Deliberately NOT covered here:
 //
 //   - invocation_log rows / mcp_dispatch counts — Epic t1.d9w.72.
-//   - three-tool decoded result parity — mcp_stdio_test.go (this file's
-//     recall_status case is a single sanity round-trip, not that suite).
+//   - decoded result parity for recall_query, recall_status and
+//     recall_annotate, healthy and backend-down — mcp_stdio_test.go
+//     (this file's recall_status case is a single sanity round-trip, not
+//     that suite).
+//   - poster list and get semantics (ordering, filters, cursor chains,
+//     validation, CLI/MCP parity, open records) — the poster acceptance
+//     files; here the poster calls only prove verbatim forwarding.
 //   - the bridge's failure/exit posture (unreachable target, upstream
 //     loss, exit-status attribution) — mcp_stdio_failure_test.go.
 //   - transport frames, _meta propagation, retry counts, or JSON-RPC
 //     session-ID / error-framing envelope fields.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // unknownToolName is a tool name that is deliberately NOT a registered
-// recall tool (the mirrored set is toolQuery/toolStatus/toolAnnotate)
-// and is NOT a corpus literal — it names nothing in the fixture. Driving
+// recall tool (the mirrored set is whatever the resident lists:
+// toolQuery/toolStatus/toolAnnotate and the two poster tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
 // a tools/call with it exercises the resident's authoritative
 // unknown-tool rejection (SR-4.4), whose wire error the bridge must
 // forward byte-identically. Named (not a bare string) per the
@@ -132,11 +151,152 @@ func dataEqual(a, b json.RawMessage) bool {
 // sanity round-trip: recall_status (argument-free, deterministic) called
 // through both transports returns a decoded result identical across
 // them. This documents the SR-4.4 forwarding AC on the success path;
-// full three-tool decoded parity remains mcp_stdio_test.go's job.
+// full query/status/annotate decoded parity remains mcp_stdio_test.go's
+// job.
 func TestMCPStdioTransparency_RegisteredToolRoundTrip(t *testing.T) {
 	http, bridge := startParityHarness(t)
 
 	httpStatus := decodeStatus(t, callTool(t, http, toolStatus, map[string]any{}))
 	bridgeStatus := decodeStatus(t, callTool(t, bridge, toolStatus, map[string]any{}))
 	assertJSONEqual(t, "recall_status round-trip", httpStatus, bridgeStatus)
+}
+
+// bridgePosterListK is the page size of the mirrored recall_poster_list
+// call: smaller than the fixture's poster count, so the page carries a
+// cursor and has_more, and the forwarded result holds every page field.
+const bridgePosterListK = testkit.PosterPagingMidChainK
+
+// TestMCPStdioTransparency_PosterToolsMirrored proves the bridge mirrors
+// the poster tools with no change to its mirroring logic (SR-8.1): the
+// tool list and two poster calls are byte-identical across the resident's
+// Streamable HTTP transport and the stdio bridge.
+func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
+	http, bridge := startPosterBridgeHarness(t)
+
+	t.Run("tools/list through the bridge equals the resident's", func(t *testing.T) {
+		httpTools := listTools(t, "HTTP", http)
+		bridgeTools := listTools(t, "stdio bridge", bridge)
+		httpJSON := mustMarshal(t, "HTTP tools/list", httpTools)
+		bridgeJSON := mustMarshal(t, "stdio bridge tools/list", bridgeTools)
+		if httpJSON != bridgeJSON {
+			t.Errorf("tools/list diverges across transports\n--- HTTP ---\n%s\n--- stdio bridge ---\n%s", httpJSON, bridgeJSON)
+		}
+		names := make([]string, len(bridgeTools))
+		for i, tool := range bridgeTools {
+			names[i] = tool.Name
+		}
+		for _, want := range []string{toolPosterList, toolPosterGet} {
+			if !slices.Contains(names, want) {
+				t.Errorf("stdio bridge tools/list = %v; missing %q", names, want)
+			}
+		}
+	})
+
+	t.Run("recall_poster_list is forwarded byte-identically", func(t *testing.T) {
+		args := map[string]any{string(core.PosterParamK): bridgePosterListK}
+		httpRes := callPosterTool(t, "HTTP", http, toolPosterList, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge, toolPosterList, args)
+		if httpRes.IsError {
+			t.Fatalf("HTTP %s returned IsError=true: %s", toolPosterList, textOf(httpRes))
+		}
+		assertResultIdentity(t, toolPosterList, httpRes, bridgeRes)
+
+		// Non-vacuity: the compared page is the fixture's first page,
+		// with a cursor, not an empty or exhausted one.
+		var page core.PosterPage
+		if err := json.Unmarshal([]byte(textOf(httpRes)), &page); err != nil {
+			t.Fatalf("decode %s page: %v\n--- payload ---\n%s", toolPosterList, err, textOf(httpRes))
+		}
+		got := make([]string, len(page.Results))
+		for i, r := range page.Results {
+			got[i] = r.ID
+		}
+		if want := testkit.PosterPagingAllIDs[:bridgePosterListK]; !slices.Equal(got, want) {
+			t.Errorf("%s page IDs = %v; want %v", toolPosterList, got, want)
+		}
+		if !page.HasMore || page.NextCursor == nil {
+			t.Errorf("%s page has_more=%v cursor=%v; want a partial page with a cursor", toolPosterList, page.HasMore, page.NextCursor)
+		}
+	})
+
+	t.Run("recall_poster_get not-found is forwarded byte-identically", func(t *testing.T) {
+		args := map[string]any{string(core.PosterParamPosterID): testkit.PosterPagingAbsentID}
+		httpRes := callPosterTool(t, "HTTP", http, toolPosterGet, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge, toolPosterGet, args)
+		if !httpRes.IsError {
+			t.Fatalf("HTTP %s for an absent poster returned success; want a not-found tool error. text=%q", toolPosterGet, textOf(httpRes))
+		}
+		if !strings.Contains(textOf(httpRes), testkit.PosterPagingAbsentID) {
+			t.Errorf("HTTP %s not-found text %q does not name the ID %q", toolPosterGet, textOf(httpRes), testkit.PosterPagingAbsentID)
+		}
+		assertResultIdentity(t, toolPosterGet, httpRes, bridgeRes)
+	})
+}
+
+// startPosterBridgeHarness serves the poster-paging state through
+// poster_surface_parity_test.go's startPosterServe — the base fixture
+// preloaded, a connector deployment of both instances whose sources are
+// absent, so no cycle changes a poster — with fake sidecars
+// (connectorServeEnv), and opens the HTTP and stdio-bridge sessions
+// through the shared dialBothTransports / spawnBridge seams. Both
+// transports therefore read the same, unchanging state.
+func startPosterBridgeHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
+	t.Helper()
+	harness, _ := startPosterServe(t, connectorServeEnv(t))
+	return dialBothTransports(t, harness)
+}
+
+// listTools returns a session's tools/list, fatalling on a transport
+// error.
+func listTools(t *testing.T, transport string, session *sdk.ClientSession) []*sdk.Tool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
+	defer cancel()
+	res, err := session.ListTools(ctx, &sdk.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("%s ListTools: %v", transport, err)
+	}
+	return res.Tools
+}
+
+// callPosterTool drives one tools/call through callToolRaw, fatalling on
+// a transport-level error: a poster call answers with a result, a tool
+// error included, never a JSON-RPC error.
+func callPosterTool(t *testing.T, transport string, session *sdk.ClientSession, name string, args map[string]any) *sdk.CallToolResult {
+	t.Helper()
+	res, err := callToolRaw(t, session, name, args)
+	if err != nil {
+		t.Fatalf("%s %s: unexpected transport error: %v", transport, name, err)
+	}
+	return res
+}
+
+// assertResultIdentity fails unless the two results are byte-identical:
+// the TextContent bytes, and the whole result (content, structured
+// content, isError) as serialised. The result _meta is left out: the
+// bridge's own SDK server stamps its serverInfo there, the accepted
+// serverInfo deviation of cmd/recall/mcpstdio.go, not a forwarding
+// change.
+func assertResultIdentity(t *testing.T, what string, httpRes, bridgeRes *sdk.CallToolResult) {
+	t.Helper()
+	if httpText, bridgeText := textOf(httpRes), textOf(bridgeRes); httpText != bridgeText {
+		t.Errorf("%s: text diverges across transports\n--- HTTP ---\n%s\n--- stdio bridge ---\n%s", what, httpText, bridgeText)
+	}
+	httpBody, bridgeBody := *httpRes, *bridgeRes
+	httpBody.Meta, bridgeBody.Meta = nil, nil
+	httpJSON := mustMarshal(t, what+" (HTTP)", httpBody)
+	bridgeJSON := mustMarshal(t, what+" (stdio bridge)", bridgeBody)
+	if httpJSON != bridgeJSON {
+		t.Errorf("%s: result diverges across transports\n--- HTTP ---\n%s\n--- stdio bridge ---\n%s", what, httpJSON, bridgeJSON)
+	}
+}
+
+// mustMarshal returns v's JSON, fatalling on a marshal error.
+func mustMarshal(t *testing.T, what string, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("%s: marshal: %v", what, err)
+	}
+	return string(b)
 }

@@ -215,6 +215,14 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		Query:    panicMCPQuery(t),
 		Annotate: panicMCPAnnotate(t),
 		Status:   mcp.StatusFunc(statusFn),
+		PosterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+			t.Errorf("Deps.PosterList invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
+		PosterGet: func(context.Context, string) (core.PosterRecord, error) {
+			t.Errorf("Deps.PosterGet invoked from a status-only test")
+			return core.PosterRecord{}, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

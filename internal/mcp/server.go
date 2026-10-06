@@ -1,7 +1,7 @@
 package mcp
 
 // Tool registration and thin handlers for the MCP surface (SR-7.1,
-// SR-7.2, E10 Task 2 subtask ws). The two tools land here:
+// SR-7.2, E10 Task 2 subtask ws). The tools land here:
 //
 //   - recall_query    — thin wrapper around core.QueryPage; the
 //                       structured result is the same *core.Page JSON
@@ -14,6 +14,14 @@ package mcp
 //                       core.AnnotateResult so SR-5.5's single
 //                       serialization source (the JSON tags on the
 //                       core type) covers all bindings.
+//   - recall_status   — the shared availability.Status.
+//   - recall_poster_list / recall_poster_get — thin wrappers around
+//                       core.PosterList / core.PosterGet (SR-8.1); the
+//                       structured result is the shared *core.PosterPage
+//                       / core.PosterRecord, byte-identical to
+//                       `recall poster list|get --json`. Poster records
+//                       are open (SR-8.3): no identity argument, and the
+//                       closures carry no gate.
 //
 // # Binding discipline
 //
@@ -82,6 +90,17 @@ type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.Anno
 // assembler owns provider construction; the tool renders.
 type StatusFunc func(ctx context.Context) availability.Status
 
+// PosterListFunc is the core.PosterList closure the assembler binds
+// (SR-8.4). Same seam discipline as QueryFunc: the store handle lives
+// inside the closure. It takes no caller or visibility input — poster
+// records are open (SR-8.3) — and the assembler binds it with no access,
+// refusal or availability gate, no query-log capture and no request ID.
+type PosterListFunc func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error)
+
+// PosterGetFunc is the core.PosterGet closure the assembler binds
+// (SR-8.5), under the same open-records rules as PosterListFunc.
+type PosterGetFunc func(ctx context.Context, posterID string) (core.PosterRecord, error)
+
 // RejectionRecorderFunc is the pre-core rejection-capture closure the
 // resident-process assembler binds at construction (SR-5.1). Same seam
 // discipline as QueryFunc: a named function type kept free of
@@ -117,8 +136,14 @@ type Deps struct {
 	// Status invokes core.Status against the assembled availability
 	// provider. Must not be nil.
 	Status StatusFunc
+	// PosterList invokes core.PosterList against the assembled store.
+	// Must not be nil.
+	PosterList PosterListFunc
+	// PosterGet invokes core.PosterGet against the assembled store. Must
+	// not be nil.
+	PosterGet PosterGetFunc
 	// RecordRejection captures a pre-core rejection for the invocation
-	// log (SR-5.1). Unlike the three closures above, nil is PERMITTED and
+	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
 	// RecordRejection, the dispatch middleware is never registered, and
 	// every hook site skips recording. A Deps with a nil RecordRejection
@@ -141,7 +166,7 @@ const (
 	implVersion = "0.1.0"
 )
 
-// queryToolName and annotateToolName are the wire names agents call.
+// The tool-name constants are the wire names agents call.
 // Snake_case matches the SDK's docs conventions and the SRD's
 // tool-manifest examples. These are the spellings; toolNames (below) is
 // the canonical set — a tool name has no standing in this package until
@@ -150,6 +175,10 @@ const (
 	queryToolName    = "recall_query"
 	annotateToolName = "recall_annotate"
 	statusToolName   = "recall_status"
+	// posterListToolName and posterGetToolName are the SR-8.1 poster
+	// record reads.
+	posterListToolName = "recall_poster_list"
+	posterGetToolName  = "recall_poster_get"
 )
 
 // toolNames is the SINGLE canonical collection of registered MCP tool
@@ -164,6 +193,8 @@ var toolNames = []string{
 	queryToolName,
 	annotateToolName,
 	statusToolName,
+	posterListToolName,
+	posterGetToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -181,13 +212,13 @@ func isRegisteredTool(name string) bool {
 	return false
 }
 
-// newSDKServer builds an *sdk.Server with the two recall tools
-// registered against deps. The caller owns the returned handle.
+// newSDKServer builds an *sdk.Server with every recall tool in
+// toolNames registered against deps. The caller owns the returned handle.
 // This function panics only if deps is invalid — that is a
 // programmer error (wiring bug) surfaced at construction, not a
 // runtime condition an operator can hit.
 // A nil deps.RecordRejection is deliberately NOT guarded here: unlike
-// the three closures above it is optional, and nil means NOT INSTALLED
+// the required closures it is optional, and nil means NOT INSTALLED
 // (see the field doc). When it is nil the dispatch middleware is never
 // registered and the hook sites skip recording, so the returned server
 // is bit-for-bit the pre-feature server — the logging-off path is the
@@ -202,6 +233,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.Status == nil {
 		panic("mcp.newSDKServer: Deps.Status is nil")
 	}
+	if deps.PosterList == nil {
+		panic("mcp.newSDKServer: Deps.PosterList is nil")
+	}
+	if deps.PosterGet == nil {
+		panic("mcp.newSDKServer: Deps.PosterGet is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -214,6 +251,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	queryValidator := mustResolveSchema(queryToolName, queryInputSchema)
 	annotateValidator := mustResolveSchema(annotateToolName, annotateInputSchema)
 	statusValidator := mustResolveSchema(statusToolName, statusInputSchema)
+	posterListValidator := mustResolveSchema(posterListToolName, posterListInputSchema)
+	posterGetValidator := mustResolveSchema(posterGetToolName, posterGetInputSchema)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -228,7 +267,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// (SR-1.3). Nil stays nil: logging off is still NOT INSTALLED.
 	record := recoverRecorderPanics(deps.RecordRejection, deps.Diagnostics)
 
-	// Arm the schema-boundary recorder on all three validators (SR-5.2). The
+	// Arm the schema-boundary recorder on every validator (SR-5.2). The
 	// recorder is nil when logging is off, in which case validate skips
 	// recording and the validators are bit-for-bit the pre-feature ones
 	// (SR-5.1). One assignment per tool, no per-tool stamping logic: the
@@ -236,6 +275,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	queryValidator.record = record
 	annotateValidator.record = record
 	statusValidator.record = record
+	posterListValidator.record = record
+	posterGetValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -292,6 +333,32 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return handleStatus(ctx, req, deps.Status, record)
 			},
 		},
+		posterListToolName: {
+			tool: &sdk.Tool{
+				Name:        posterListToolName,
+				Description: posterListToolDescription,
+				InputSchema: json.RawMessage(posterListInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := posterListValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handlePosterList(ctx, req, deps.PosterList, record)
+			},
+		},
+		posterGetToolName: {
+			tool: &sdk.Tool{
+				Name:        posterGetToolName,
+				Description: posterGetToolDescription,
+				InputSchema: json.RawMessage(posterGetInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := posterGetValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handlePosterGet(ctx, req, deps.PosterGet, record)
+			},
+		},
 	}
 
 	// Register by iterating the canonical collection: membership in
@@ -302,9 +369,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	//
 	// SR-4.3 invariant (1): every handler above returns its validation and
 	// execution failures as an IsError CallToolResult with a NIL Go error
-	// (see handleQuery/handleAnnotate/handleStatus and schemaValidator.
-	// validate — they call toolError(...) and return (res, nil), never a
-	// non-nil error). Consequently no recall-made failure for a REGISTERED
+	// (see handleQuery/handleAnnotate/handleStatus/handlePosterList/
+	// handlePosterGet and schemaValidator.validate — they call
+	// toolError(...) and return (res, nil), never a non-nil error). Consequently no recall-made failure for a REGISTERED
 	// tool ever surfaces to the dispatch middleware as a Go error; the only
 	// Go errors it can observe for a registered name come from the SDK's own
 	// machinery, which is exactly why discrimination is positive on the
@@ -465,7 +532,7 @@ func reshapeQuerySchemaError(instance map[string]any, err error) string {
 // dial helper drives this seam with the same CallTool signature.
 type InProcessSession = sdk.ClientSession
 
-// NewInProcess wires the three recall tools (via the same newSDKServer
+// NewInProcess wires the recall tools (via the same newSDKServer
 // path the HTTP transport uses) to an in-process client over the SDK's
 // in-memory transport pair (sdk.NewInMemoryTransports), and returns a
 // connected client session. It exists solely for in-process invocation
@@ -478,9 +545,9 @@ type InProcessSession = sdk.ClientSession
 // tool set with identical wire behavior.
 //
 // deps carries the full Deps bundle; every closure must be non-nil.
-// newSDKServer panics on a nil Query/Annotate/Status exactly as the
-// HTTP path does — the caller (testkit) supplies non-nil Annotate and
-// Status stubs, so this seam never relaxes that construction-time
+// newSDKServer panics on a nil Query/Annotate/Status/PosterList/PosterGet
+// exactly as the HTTP path does — the caller (testkit) supplies non-nil
+// stubs for the closures it does not exercise, so this seam never relaxes that construction-time
 // guard.
 //
 // The returned close func shuts down both the client session and the
@@ -666,7 +733,7 @@ type annotateArgs struct {
 }
 
 // handlerRejection is the structural mcp_handler stamp-and-return funnel
-// (SR-5.3) shared by all three handlers. Every PRE-CLOSURE tool-error raise
+// (SR-5.3) shared by every handler. Every PRE-CLOSURE tool-error raise
 // site returns handlerRejection(...) so a future site cannot silently skip
 // stamping: it records exactly one row — class mcp_handler, the attempted
 // tool name, the VERBATIM raw arguments (rawArgs pass-through; no
@@ -1091,4 +1158,160 @@ func reshapeAnnotateError(err error) string {
 		}
 	}
 	return err.Error()
+}
+
+// posterListToolDescription and posterGetToolDescription are the SR-8.1
+// poster tools' manifest hints.
+const posterListToolDescription = "List poster records sorted by poster ID ascending (bytewise). " +
+	"Each record is {id, current_name, names[{name, first_seen, last_seen, current}], is_bot, gone, source_identities}; " +
+	"current_name, is_bot and gone are null when unknown. " +
+	"Optional filters combine with AND: bot (an unknown flag matches neither value), " +
+	"source (a connector instance name, never a kind; no match gives an empty page), " +
+	"include_gone (default true; false drops posters known to be gone). " +
+	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
+	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
+	"A returned cursor resumes the same list and is exclusive with every other parameter; it resumes only this tool. " +
+	"Poster records are not private: visibility protects only message content and conversation membership."
+
+const posterGetToolDescription = "Get one poster's record by poster_id (<instance>:<native-id>): its current name, " +
+	"every known name with first- and last-seen observation times (RFC 3339 UTC), its bot and gone flags (null when unknown) " +
+	"and its linked source identities. An unknown poster_id is a not-found tool error naming the ID. " +
+	"Poster records are not private: visibility protects only message content and conversation membership."
+
+// posterListInputSchema mirrors `recall poster list`'s flag surface
+// (SR-8.1). Every parameter is optional; bot, k and max_total are
+// presence-tracked by the handler. No identity parameter (SR-8.3).
+const posterListInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bot":          {"type": "boolean", "description": "keep only posters whose bot flag is this value; absent means no bot filter (an unknown flag matches neither value)"},
+    "source":       {"type": "string", "description": "keep only posters of this connector instance (an instance name, never a kind); must not be empty"},
+    "include_gone": {"type": "boolean", "default": true, "description": "include posters known to be gone"},
+    "k":            {"type": "integer", "description": "page size; absent → 25, max 1000"},
+    "max_total":    {"type": "integer", "description": "delivery budget across the cursor chain; absent → 100"},
+    "cursor":       {"type": "string", "description": "opaque resume token from a prior recall_poster_list page; exclusive with every other parameter"}
+  }
+}`
+
+// posterGetInputSchema mirrors `recall poster get <poster-id>`: the
+// positional is the CLI form of poster_id.
+const posterGetInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "poster_id": {"type": "string", "description": "poster ID <instance>:<native-id>, e.g. work:U0EXAMPLE01"}
+  },
+  "required": ["poster_id"]
+}`
+
+// posterListArgs decodes recall_poster_list's arguments. Every fresh
+// parameter is a pointer so presence is tracked: an explicit value
+// (bot=false, k=0, source="") is distinct from absence. An empty cursor
+// is absent, as on recall_query.
+type posterListArgs struct {
+	Bot         *bool   `json:"bot,omitempty"`
+	Source      *string `json:"source,omitempty"`
+	IncludeGone *bool   `json:"include_gone,omitempty"`
+	K           *int    `json:"k,omitempty"`
+	MaxTotal    *int    `json:"max_total,omitempty"`
+	Cursor      string  `json:"cursor,omitempty"`
+}
+
+// posterGetArgs decodes recall_poster_get's arguments.
+type posterGetArgs struct {
+	PosterID string `json:"poster_id"`
+}
+
+// posterValidationMessage restates a core poster validation failure in
+// MCP spelling (the canonical core.PosterParam names are the MCP
+// parameter names) with recall_query's conventions after the tool-name
+// prefix: the query's cursor-exclusivity wording naming each offending
+// parameter; "<param> <reason>" for a bound on a list parameter, as
+// recall_query words "k must be >= 1 (got 0)"; and "<param>: <reason>"
+// for a malformed value, as recall_query words "after: not a valid
+// RFC3339 timestamp". The CLI restates the same core errors in its own
+// spelling (cmd/recall/poster.go).
+func posterValidationMessage(tool string, err error) string {
+	var conflict *core.PosterCursorConflictError
+	if errors.As(err, &conflict) {
+		names := make([]string, len(conflict.Offenders))
+		for i, p := range conflict.Offenders {
+			names[i] = string(p)
+		}
+		return tool + ": cursor is exclusive with fresh-query parameters; remove: " + strings.Join(names, ", ")
+	}
+	var verr *core.PosterValidationError
+	if errors.As(err, &verr) {
+		if verr.Param == core.PosterParamPosterID {
+			return tool + ": " + string(verr.Param) + ": " + verr.Reason
+		}
+		return tool + ": " + string(verr.Param) + " " + verr.Reason
+	}
+	return tool + ": " + err.Error()
+}
+
+// handlePosterList decodes recall_poster_list arguments, rejects an
+// invalid request through the core's exposed validation before the
+// closure (recorded mcp_handler), calls the injected PosterListFunc and
+// renders the shared page. Closure errors are tool errors and record
+// nothing: a cursor the core cannot decode — another operation's
+// included (SR-8.8) — carries the codec's re-issue guidance under
+// recall_query's "cursor: " convention.
+func handlePosterList(ctx context.Context, req *sdk.CallToolRequest, fn PosterListFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args posterListArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, posterListToolName, rawArgs, posterListToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	listReq := core.PosterListRequest{
+		Bot:         args.Bot,
+		Source:      args.Source,
+		IncludeGone: args.IncludeGone,
+		K:           args.K,
+		MaxTotal:    args.MaxTotal,
+		Cursor:      args.Cursor,
+	}
+	if err := core.ValidatePosterListRequest(listReq); err != nil {
+		return handlerRejection(record, posterListToolName, rawArgs, posterValidationMessage(posterListToolName, err))
+	}
+
+	page, err := fn(ctx, listReq)
+	if err != nil {
+		var cerr *core.CursorError
+		if errors.As(err, &cerr) {
+			return toolError(posterListToolName + ": cursor: " + cerr.Error()), nil
+		}
+		return toolError(posterValidationMessage(posterListToolName, err)), nil
+	}
+	return renderPosterPage(page)
+}
+
+// handlePosterGet decodes recall_poster_get arguments, rejects a
+// malformed poster_id before the closure (recorded mcp_handler), calls
+// the injected PosterGetFunc and renders the shared record. An unknown
+// ID is a closure result — a tool error carrying the core's
+// "poster not found: <id>" after the tool-name prefix, recording
+// nothing, as recall_annotate's unknown item is.
+func handlePosterGet(ctx context.Context, req *sdk.CallToolRequest, fn PosterGetFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args posterGetArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, posterGetToolName, rawArgs, posterGetToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	if err := core.ValidatePosterID(args.PosterID); err != nil {
+		return handlerRejection(record, posterGetToolName, rawArgs, posterValidationMessage(posterGetToolName, err))
+	}
+
+	res, err := fn(ctx, args.PosterID)
+	if err != nil {
+		return toolError(posterValidationMessage(posterGetToolName, err)), nil
+	}
+	return renderPosterRecord(res)
 }

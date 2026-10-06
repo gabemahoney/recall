@@ -19,6 +19,10 @@ package mcp
 //     A recorder that panics at the schema or handler hook site leaves the
 //     caller's rejection response exactly as it is with a quiet recorder,
 //     and the session keeps serving.
+//   - The tool guard around the SR-8.1 poster tools through the REAL
+//     server. A panicking poster closure is answered with the generic
+//     internal-error tool result under that tool's name, and the same
+//     session keeps serving the next call.
 //
 // Every case here fails rather than crashing the test binary when a guard
 // breaks. The direct calls run the guard on the test goroutine under
@@ -26,10 +30,16 @@ package mcp
 // case the tool guard catches an escaped recorder panic, which changes the
 // response the case compares.
 //
-// Out of scope: registering the tool guard and the dispatch middleware's
-// recorder site. Both run on the SDK's own per-request goroutine, where a
-// missing guard kills the process, so cmd/recall/serve_panic_recovery_test.go
-// pins them out of process.
+// The poster-closure case is the exception: it runs the panic on the SDK's
+// per-request goroutine, so if the guard were missing the test binary would
+// crash rather than fail. That still fails the run loudly; it is kept
+// in-process because it is the only check that the poster tools are
+// registered behind the guard with their own names.
+//
+// Out of scope: the dispatch middleware's recorder site, and the guard on
+// the original tools' registrations. Both run on the SDK's own per-request
+// goroutine, where a missing guard kills the process, so
+// cmd/recall/serve_panic_recovery_test.go pins them out of process.
 
 import (
 	"context"
@@ -326,6 +336,69 @@ func TestRecorderPanicLeavesRejectionResponseUnchanged(t *testing.T) {
 
 			res, err := callToolRaw(t, session, queryToolName, map[string]any{"mode": "browse", "intent": "list newest items"})
 			assertInvariants(t, queryToolName, res, err, false)
+		})
+	}
+}
+
+// TestPosterClosurePanicAnsweredAndSessionKeepsServing pins the tool guard
+// on both poster tools through the real server. The first call's closure
+// panics: the caller gets the internal-error tool result under that tool's
+// name (nil Go error, IsError), diagnostics get one entry naming the tool,
+// and a second call on the same session, whose closure returns normally,
+// succeeds.
+func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+		arm  func(rec *enforcementDeps, explode func())
+	}{
+		{
+			name: "poster list",
+			tool: posterListToolName,
+			args: map[string]any{},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.posterList = func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+					if rec.posterListCalls == 1 {
+						raisePanic(explode)
+					}
+					return &core.PosterPage{Results: []core.PosterRecord{}}, nil
+				}
+			},
+		},
+		{
+			name: "poster get",
+			tool: posterGetToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.posterGet = func(_ context.Context, posterID string) (core.PosterRecord, error) {
+					if rec.posterGetCalls == 1 {
+						raisePanic(explode)
+					}
+					return core.PosterRecord{ID: posterID}, nil
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			explode := func() { panic(injectedPanic) }
+			rec := &enforcementDeps{}
+			tc.arm(rec, explode)
+			diag := &diagWrites{}
+			deps := rec.baseDeps()
+			deps.Diagnostics = diag
+			session := newSessionFromDeps(t, deps)
+
+			got, err := callToolRaw(t, session, tc.tool, tc.args)
+			assertInvariants(t, tc.tool, got, err, true)
+			if g, w := textOfResult(got), tc.tool+": "+internalErrorText; g != w {
+				t.Errorf("client text = %q, want %q", g, w)
+			}
+			assertOnePanicEntry(t, diag, injectedPanic, tc.tool)
+
+			res, err := callToolRaw(t, session, tc.tool, tc.args)
+			assertInvariants(t, tc.tool, res, err, false)
 		})
 	}
 }

@@ -337,7 +337,12 @@ they take no decision and read through the unrestricted zero value:
   whose only callers are tests (the query path uses
   `ChunksByIDsWithin` and the two restricted snapshot readers);
 - the write-only `query_log` and `invocation_log` tables, which no
-  read path returns.
+  read path returns;
+- the poster reads (`PosterList` / `PosterListStateDir` and `PosterGet` /
+  `PosterGetStateDir`, behind `recall poster list|get` and
+  `recall_poster_list|get`), which return no message-derived data and are
+  open to every caller by design: they take no caller and no decision (see
+  [Poster records](../reference/surfaces.md#poster-records)).
 
 ## 13. How it is verified
 

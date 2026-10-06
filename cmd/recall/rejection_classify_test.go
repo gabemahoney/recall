@@ -9,10 +9,12 @@ package main
 //     value, invalid int value) AND for the unset-marker shapes (unknown
 //     command, positional-Args rejection);
 //   - cli_validation for run-phase, pre-core input-validation rejections
-//     stamped inside query.go and annotate.go;
+//     stamped inside query.go, annotate.go and poster.go;
 //   - NO classification (present==false) for an unstamped run-phase error
 //     (environment resolution failing on a state-dir that is a regular file,
-//     unwrapped per SR-3.3) and for every exit-0 path.
+//     unwrapped per SR-3.3), for the poster core results (an unknown
+//     poster ID, a cursor another operation issued), and for every exit-0
+//     path.
 //
 // Every class assertion compares against internal/core typed constants
 // (core.RejectionCLIParse / core.RejectionCLIValidation), NEVER a string
@@ -31,9 +33,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // runExecute drives the package-internal `execute` seam in-process, returning
@@ -114,6 +118,80 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		// --- poster list|get: parse rejections ---
+		{
+			name:        "cli_parse/poster_list_unknown_flag",
+			args:        []string{"poster", "list", "--no-such-flag"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_list_invalid_bool_value",
+			args:        []string{"poster", "list", "--bot=maybe"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_list_invalid_int_value",
+			args:        []string{"poster", "list", "--k", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_list_positional_rejection_noargs",
+			args:        []string{"poster", "list", "extra-arg"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_get_missing_id_exactargs",
+			args:        []string{"poster", "get"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_get_two_ids_exactargs",
+			args:        []string{"poster", "get", "a:1", "b:2"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		// --- poster list|get: pre-core validation (posterCLIValidationError) ---
+		{
+			name:        "cli_validation/poster_list_k_zero",
+			args:        []string{"poster", "list", "--k", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_list_k_over_max",
+			args:        []string{"poster", "list", "--k", strconv.Itoa(core.MaxK + 1)},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_list_max_total_zero",
+			args:        []string{"poster", "list", "--max-total", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_list_empty_source",
+			args:        []string{"poster", "list", "--source", ""},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_list_cursor_with_fresh_flag",
+			args:        []string{"poster", "list", "--cursor", "any-token", "--bot"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_get_malformed_id",
+			args:        []string{"poster", "get", "no-separator"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- no classification: exit-0 path never classifies ---
 		{
 			name:        "no_class/help_flag_exit_zero",
@@ -183,5 +261,38 @@ func TestExecute_UnstampedRunPhaseErrorNoClass(t *testing.T) {
 	}
 	if cls.present {
 		t.Fatalf("unstamped run-phase error must yield no class, got %q", cls.class)
+	}
+}
+
+// TestExecute_PosterCoreResultsNoClass pins that the poster rejections
+// the core returns stay unstamped, as annotate's unknown item and
+// query's undecodable cursor do: an unknown well-formed poster ID and a
+// cursor issued by `recall query` exit 1 with no class, so no rejection
+// row is written. Both reach the core, so each runs against a fresh
+// state directory.
+func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
+	queryCursor, err := core.EncodeCursor(&core.CursorPayload{Query: core.NormalizedQuery{K: 1, MaxTotal: 2}, Delivered: 1})
+	if err != nil {
+		t.Fatalf("encode query cursor: %v", err)
+	}
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "poster_get_not_found", args: []string{"poster", "get", testkit.PosterPagingAbsentID}},
+		{name: "poster_list_query_cursor", args: []string{"poster", "list", "--cursor", queryCursor}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			args := append([]string{"--state-dir", filepath.Join(t.TempDir(), "s")}, tc.args...)
+			code, _, stderr, cls := runExecute(t, args...)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1. stderr=%q", code, stderr)
+			}
+			if cls.present {
+				t.Fatalf("core result must yield no class, got %q (stderr=%q)", cls.class, stderr)
+			}
+		})
 	}
 }

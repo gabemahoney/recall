@@ -186,6 +186,22 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllConnectorsFixtureLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: poster-paging fixture IDs, names and conversation tokens
+	// (poster_paging_fixture.go). The distinctive native IDs, the
+	// message-ID and bulk-ID prefixes, the shared name stem and the
+	// tokens; never a generic value such as an instance name.
+	for _, s := range AllPosterPagingIDLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range AllPosterPagingTextLiterals {
+		set[s] = struct{}{}
+	}
+	// SR-18.4: the seeded poster performance dataset
+	// (poster_perf_dataset.go). Its native-ID prefix covers every
+	// generated poster ID by substring; its names are generic words.
+	for _, s := range AllPosterPerfIDLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

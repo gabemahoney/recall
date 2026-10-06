@@ -79,10 +79,12 @@ func callSchemaTool(t *testing.T, session *InProcessSession, name string, args a
 // TestMCPSchemaRecording_OneRowPerRejection is the SR-5.2 recording pin. Each
 // case is a body enforcement_test.go already proves is rejected at the schema
 // boundary; here we drive it through the CAPTURING recorder and assert the
-// single mcp_schema row it stamps. The four shapes cover the three validate
-// raise sites: the generic jsonschema violation (unknown property, wrong
-// type), the reshaped violation (mode enum), and the arguments-decode failure
-// (non-object body).
+// single mcp_schema row it stamps. The recall_query shapes cover the three
+// validate raise sites: the generic jsonschema violation (unknown property,
+// wrong type), the reshaped violation (mode enum), and the arguments-decode
+// failure (non-object body). The poster cases pin that the two SR-8.1 tools'
+// validators are armed with the recorder too: a generic violation of each
+// (unknown property, wrong type, missing required poster_id) stamps one row.
 func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 	cases := []struct {
 		name string
@@ -120,6 +122,26 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			name: "arguments-decode-failure",
 			tool: queryToolName,
 			args: []any{1, 2},
+		},
+		{
+			name: "poster-list/unknown-property",
+			tool: posterListToolName,
+			args: map[string]any{"bogus": true},
+		},
+		{
+			name: "poster-list/wrong-type",
+			tool: posterListToolName,
+			args: map[string]any{"bot": "yes"},
+		},
+		{
+			name: "poster-get/wrong-type",
+			tool: posterGetToolName,
+			args: map[string]any{"poster_id": 42},
+		},
+		{
+			name: "poster-get/missing-required",
+			tool: posterGetToolName,
+			args: map[string]any{},
 		},
 	}
 	for _, tc := range cases {
@@ -164,9 +186,9 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			}
 
 			// No core closure ran: recording is strictly pre-core.
-			if rec.queryCalls != 0 || rec.annotateCalls != 0 || rec.statusCalls != 0 {
-				t.Errorf("core closure ran on a recorded schema rejection: query=%d annotate=%d status=%d; want all 0",
-					rec.queryCalls, rec.annotateCalls, rec.statusCalls)
+			if rec.coreCalls() != 0 {
+				t.Errorf("core closure ran on a recorded schema rejection: query=%d annotate=%d status=%d poster_list=%d poster_get=%d; want all 0",
+					rec.queryCalls, rec.annotateCalls, rec.statusCalls, rec.posterListCalls, rec.posterGetCalls)
 			}
 		})
 	}

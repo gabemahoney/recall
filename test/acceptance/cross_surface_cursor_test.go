@@ -20,11 +20,22 @@ package acceptance
 // page"). Browse is deterministic across surfaces with no embedder
 // involvement — the cleanest mode in which to exercise cursor
 // portability across bindings.
+//
+// Cursor binding (SR-8.8) is the operation × operation table of
+// TestCrossSurfaceCursor_OperationBinding: a cursor issued by one
+// operation (a query, a poster list) and presented to another, on both
+// surfaces, is rejected with the codec's malformed-cursor re-issue
+// guidance and the same text apart from the per-surface prefix, with no
+// payload. Epics 14 and 16 add their operations to the table. The
+// codec-level binding, old query cursors and restart survival are
+// internal/core's (cursor_test.go); poster chains across surfaces are
+// poster_surface_parity_test.go's.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -477,6 +488,121 @@ func sanitisedCLIEnv(t *testing.T) []string {
 		out = append(out, "RECALL_EMBEDDER=fake", "RECALL_FAKE_CONCEPT_TABLE="+path)
 	}
 	return out
+}
+
+// cursorBindingSurface is what one surface returned for a cursor
+// presented to an operation.
+type cursorBindingSurface struct {
+	text     string
+	rejected bool
+	payload  bool
+}
+
+// TestCrossSurfaceCursor_OperationBinding presents each operation's
+// cursor to every other operation on both surfaces (SR-8.8). Every
+// cursor is presented in an open directory (the corpus, served with
+// connectorServeEnv's fake sidecars), where a query reaches its cursor
+// decode: a connector deployment refuses an undeclared query before it.
+// The poster-list cursor is issued by a serve of the poster-paging
+// fixture, so both cursors are real surface-issued tokens.
+func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
+	env := connectorServeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
+	defer cancel()
+
+	corpus := testkit.Load(t)
+	if err := corpus.Close(); err != nil {
+		t.Fatalf("testkit.Handle.Close: %v", err)
+	}
+	open, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: corpus.StateDir, Env: env})
+	if err != nil {
+		t.Fatalf("testkit.StartServe (open): %v", err)
+	}
+	posterSrv, _ := startPosterServe(t, env)
+
+	k := 1
+	queryPage, err := testkit.RunCLI(ctx, open, testkit.SurfaceRequest{
+		Mode: "browse", Source: testkit.SourceSlackfake, Scope: testkit.ChannelSecTriageRing, K: &k,
+	})
+	if err != nil || queryPage.NextCursor == nil {
+		t.Fatalf("query page 1 issued no cursor (err %v)", err)
+	}
+	posterPage := runPosterOn(t, ctx, posterSrv, testkit.StatusSurfaceCLI, testkit.PosterRequest{Op: testkit.PosterOpList, K: &k})
+	if posterPage.Page == nil || posterPage.Page.NextCursor == nil {
+		t.Fatalf("poster list page 1 issued no cursor: %s%s", posterPage.Output, posterPage.ErrText)
+	}
+
+	issuers := []struct {
+		op     string
+		cursor string
+	}{
+		{"query", *queryPage.NextCursor},
+		{"poster list", *posterPage.Page.NextCursor},
+	}
+	targets := []struct {
+		op   string
+		tool string
+		// decode is the target operation's codec entry point.
+		decode  func(string) error
+		present func(t *testing.T, cursor string) map[string]cursorBindingSurface
+	}{
+		{
+			op: "query", tool: testkit.MCPQueryToolName,
+			decode: func(c string) error { _, err := core.DecodeCursor(c); return err },
+			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				results, err := testkit.RunRefusal(ctx, open, queryOp(testkit.SurfaceRequest{Cursor: cursor}))
+				if err != nil {
+					t.Fatalf("query: %v", err)
+				}
+				out := map[string]cursorBindingSurface{}
+				for surface, r := range results {
+					out[surface] = cursorBindingSurface{r.Text, r.Refused(), r.Payload}
+				}
+				return out
+			},
+		},
+		{
+			op: "poster list", tool: toolPosterList,
+			decode: func(c string) error { _, err := core.DecodePosterListCursor(c); return err },
+			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: testkit.PosterOpList, Cursor: cursor})
+				if err != nil {
+					t.Fatalf("poster list: %v", err)
+				}
+				out := map[string]cursorBindingSurface{}
+				for surface, r := range results {
+					out[surface] = cursorBindingSurface{r.ErrText, r.Rejected(), len(r.Output) > 0}
+				}
+				return out
+			},
+		},
+	}
+
+	for _, issuer := range issuers {
+		for _, target := range targets {
+			if issuer.op == target.op {
+				continue
+			}
+			t.Run(issuer.op+" cursor presented to "+target.op, func(t *testing.T) {
+				derr := target.decode(issuer.cursor)
+				var cerr *core.CursorError
+				if !errors.Is(derr, core.ErrCursorOperation) || !errors.As(derr, &cerr) || !strings.Contains(cerr.Msg, "re-issue") {
+					t.Fatalf("codec decode = %v; want the wrong-operation cursor error with re-issue guidance", derr)
+				}
+				want := map[string]string{
+					testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + cerr.Error(),
+					testkit.StatusSurfaceMCP: target.tool + ": cursor: " + cerr.Error(),
+				}
+				got := target.present(t, issuer.cursor)
+				for surface, w := range want {
+					g, ok := got[surface]
+					if !ok || !g.rejected || g.payload || g.text != w {
+						t.Errorf("%s: %+v; want rejected with no payload and text %q", surface, g, w)
+					}
+				}
+			})
+		}
+	}
 }
 
 // mcpTextContent concatenates the TextContent blocks of a CallToolResult.
