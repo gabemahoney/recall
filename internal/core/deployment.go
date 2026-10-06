@@ -157,8 +157,9 @@ type Deployment struct {
 
 	// Clock is the clock the caller gate measures membership freshness
 	// on (membership_max_age, SR-12.3) when it builds an accepted
-	// caller's visible set. Nil is WallClock; the resolvers never set
-	// it, and tests inject one.
+	// caller's visible set, and the clock status measures a conversation
+	// row's lag and snapshot age on (SR-14.2). Nil is WallClock; the
+	// resolvers never set it, and tests inject one.
 	Clock Clock
 }
 

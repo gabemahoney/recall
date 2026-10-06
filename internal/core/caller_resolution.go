@@ -91,34 +91,34 @@ const errCallerResolution = "core: caller resolution"
 
 // resolveCaller is SR-11.2's resolution of a non-admin declaration
 // (declared, the raw value) in configuration cfg: accepted reports
-// whether it is an accepted caller, whose poster ID is then exactly
-// declared. A non-nil error is a failure to read the records, never a
-// refusal.
-func resolveCaller(ctx context.Context, recs callerRecords, cfg DeploymentConfig, declared string) (accepted bool, err error) {
+// whether it is an accepted caller, and poster is then its stored poster
+// record, whose ID is exactly declared. A non-nil error is a failure to
+// read the records, never a refusal.
+func resolveCaller(ctx context.Context, recs callerRecords, cfg DeploymentConfig, declared string) (poster store.Poster, accepted bool, err error) {
 	ref, perr := ident.ParsePosterID(declared)
 	if perr != nil {
-		return false, nil
+		return store.Poster{}, false, nil
 	}
 	if !instanceConfigured(cfg.Connectors, ref.Instance) {
-		return false, nil
+		return store.Poster{}, false, nil
 	}
 	if recs == nil {
-		return false, nil
+		return store.Poster{}, false, nil
 	}
 	poster, gerr := recs.GetPoster(ctx, declared)
 	if errors.Is(gerr, store.ErrNotFound) {
-		return false, nil
+		return store.Poster{}, false, nil
 	}
 	if gerr != nil {
-		return false, fmt.Errorf("%s: %w", errCallerResolution, gerr)
+		return store.Poster{}, false, fmt.Errorf("%s: %w", errCallerResolution, gerr)
 	}
 	if poster.EffectiveGone() {
-		return false, nil
+		return store.Poster{}, false, nil
 	}
-	if poster.EffectiveIsBot() {
-		return true, nil
+	if poster.EffectiveIsBot() || slices.Contains(cfg.Visibility.HumanCallers, declared) {
+		return poster, true, nil
 	}
-	return slices.Contains(cfg.Visibility.HumanCallers, declared), nil
+	return store.Poster{}, false, nil
 }
 
 // instanceConfigured reports whether name is a configured instance of

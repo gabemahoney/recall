@@ -52,11 +52,12 @@ package mcp
 //
 // # Caller declaration
 //
-// recall_query and recall_annotate read the caller's declaration from the
-// PrincipalHeader of the HTTP request carrying each call (callerFrom) and
-// pass it to core on the request; core's access gate is its only reader.
-// No tool schema has an identity argument, the status and poster tools
-// read no declaration, and no path in this package (handlers, the
+// recall_query, recall_annotate and recall_status read the caller's
+// declaration from the PrincipalHeader of the HTTP request carrying each
+// call (callerFrom) and pass it to core (on the request, or to the status
+// closure); core's caller classification is its only reader. No tool
+// schema has an identity argument, the poster tools read no declaration,
+// and no path in this package (handlers, the
 // rejection recorder, the dispatch middleware, panic recovery) logs or
 // records a request header.
 //
@@ -102,8 +103,12 @@ type AnnotateFunc func(ctx context.Context, req core.AnnotateRequest) (core.Anno
 // StatusFunc is the core.Status closure the assembler binds. Kept as
 // a closure rather than a *availability.Probes reference so this
 // package holds one dependency shape across every tool — the
-// assembler owns provider construction; the tool renders.
-type StatusFunc func(ctx context.Context) availability.Status
+// assembler owns provider construction; the tool renders. caller is the
+// declaration this request carried (callerFrom, the PrincipalHeader),
+// passed through uninterpreted: the closure hands it to core, which
+// scopes the status to the caller (SR-14.2). This package does no
+// scoping.
+type StatusFunc func(ctx context.Context, caller core.CallerDeclaration) availability.Status
 
 // PosterListFunc is the core.PosterList closure the assembler binds
 // (SR-8.4). Same seam discipline as QueryFunc: the store handle lives
@@ -153,7 +158,8 @@ type Deps struct {
 	// Must not be nil.
 	Annotate AnnotateFunc
 	// Status invokes core.Status against the assembled availability
-	// provider. Must not be nil.
+	// provider, scoped to the request's caller declaration. Must not be
+	// nil.
 	Status StatusFunc
 	// PosterList invokes core.PosterList against the assembled store.
 	// Must not be nil.
@@ -1173,8 +1179,9 @@ func reshapeQueryError(err error) string {
 	return "recall_query: " + err.Error()
 }
 
-// handleStatus fans out to the injected StatusFunc and renders the
-// shared availability.Status. Per design decision D2 the status tool
+// handleStatus fans out to the injected StatusFunc, with this request's
+// caller declaration (callerFrom), and renders the shared
+// availability.Status. Per design decision D2 the status tool
 // ALWAYS returns a success result — a down path is data, not an error.
 // The tool takes no arguments. The schema declaration alone never
 // enforced that: the SDK's method-form AddTool does not validate
@@ -1204,7 +1211,7 @@ func handleStatus(ctx context.Context, req *sdk.CallToolRequest, fn StatusFunc, 
 			return handlerRejection(record, statusToolName, rawArgs, "recall_status: takes no arguments")
 		}
 	}
-	return renderStatus(fn(ctx))
+	return renderStatus(fn(ctx, callerFrom(req)))
 }
 
 // reshapeAnnotateError trims the core's already-clear messages onto

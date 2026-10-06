@@ -1130,7 +1130,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		Annotate: func(context.Context, core.AnnotateRequest) (core.AnnotateResult, error) {
 			return core.AnnotateResult{}, nil
 		},
-		Status: func(context.Context) availability.Status {
+		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{}
 		},
 		PosterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {

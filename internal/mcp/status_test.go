@@ -49,6 +49,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/supervise"
 )
 
@@ -133,7 +134,7 @@ func argReq(arg string) *sdk.CallToolRequest {
 // countingStatusStub wraps s in a StatusFunc and increments *calls on
 // every invocation.
 func countingStatusStub(s availability.Status, calls *int) StatusFunc {
-	return func(context.Context) availability.Status {
+	return func(context.Context, core.CallerDeclaration) availability.Status {
 		*calls++
 		return s
 	}

@@ -141,7 +141,7 @@ func (d *enforcementDeps) baseDeps() Deps {
 			d.annotateCalls++
 			return core.AnnotateResult{}, nil
 		},
-		Status: func(context.Context) availability.Status {
+		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			d.statusCalls++
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},

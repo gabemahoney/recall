@@ -111,7 +111,7 @@ func (d *invariantDeps) deps() Deps {
 	}
 	s := d.status
 	if s == nil {
-		s = func(context.Context) availability.Status {
+		s = func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
 				Ingest: availability.PathStatus{State: availability.StateOperational},

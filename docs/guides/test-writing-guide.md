@@ -53,6 +53,31 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **Status shapes come from the testkit key sets.** Every new status
+  field or block gets its key constants and key sets in
+  `testkit/status_shapes.go` and is walked by `CheckStatusEquivalence`
+  (`testkit/statusrunner.go`); no test asserts a status shape ad hoc.
+  Key sets are per caller tier (`StatusTopLevelKeysRefused`,
+  `StatusTopLevelKeysAccepted`, `StatusTopLevelKeysAdmin`,
+  `StatusTopLevelKeysDisabledRows`, the config-problem and
+  visibility-config-missing caller sets, `StatusTopLevelKeysOpenMode`),
+  with the caller block's (`CallerKeysStateOnly`, `CallerKeysAccepted`,
+  `CallerKeysAcceptedZeroVisible`), the rows' (`ConversationKeysAccepted`,
+  `ConversationKeysAdmin`, `ConversationSnapshotKeys`) and the upgrade
+  object's (`UpgradeProgressKeys`, `UpgradeProgressKeysRedacted`);
+  compose a deployment's extra blocks with `StatusKeysWith`, never by
+  hand. Caller-scoped status is asserted per tier through the status
+  runners' caller siblings (below), usually over the connector-deployment
+  status fixture (`testkit.StartStatusDeployment`). Admin-only fields
+  (row `lag`, upgrade done and total) are asserted present for admin and
+  absent for every other tier, and the caller-scoped keys
+  (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot
+  age are compared across surfaces within `StatusAgeTolerance`, which
+  `CheckStatusEquivalence` applies; every other value compares exactly.
+  In process, a status test scopes `core.Status` with the audience
+  `core.Deployment.StatusAudience` builds on a resolved deployment, and
+  injects the time `lag` and snapshot age are measured at through
+  `core.Deployment.Clock`.
 - **Caller declarations go through the runners.** In capability, parity
   and refusal tests, never hand-build a `--principal` flag, a child
   environment or the MCP principal header. The exception is a test whose
@@ -166,8 +191,8 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   a new one.
 - **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
   test that calls `core.Query`, `core.QueryPage`,
-  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`,
-  `core.Status` or `serve.ForgetSlackChannel` with the open
+  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`
+  or `serve.ForgetSlackChannel` with the open
   decision passes `testkit.OpenVisibility`, never its own
   `core.OpenVisibility()`. Visibility tests build restricted and empty
   decisions only through `core.RestrictedVisibility`, with conversation

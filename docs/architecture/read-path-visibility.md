@@ -1,8 +1,9 @@
 # Read-path visibility
 
-Scope: the visibility decision every core message read, annotate and
-status takes, how a caller's decision is derived, where it is
-enforced, and the rules it holds on each path. The decision is
+Scope: the visibility decision every core message read and annotate
+takes, how a caller's decision is derived, where it is enforced, the
+rules it holds on each path, and what caller-scoped status shows
+(§9). The decision is
 defined in [`internal/core`](../../internal/core/visibility.go); the
 store-level restriction it converts to is in
 [`internal/store`](../../internal/store/visibility.go).
@@ -74,10 +75,11 @@ reach open access by leaving it out:
   proceeds under the narrower of the two (open yields the other; two
   restricted sets yield their intersection), never the wider.
 
-`core.Status` also takes the decision as a required parameter, but
-status always answers, so a missing decision is never an error there.
-Status treats a missing or gated decision like a restricted one and
-withholds its message-derived numbers (§9). It is never read as open.
+`core.Status` takes no decision. It takes a status audience, built by
+the same caller classification the gate uses (§9). Status always
+answers, so no caller state is an error there. The zero audience is
+never read as open: it withholds every admin-only field and adds
+nothing.
 
 ## 2a. Deployment modes, the latch and the refusal order
 
@@ -289,7 +291,9 @@ connector deployment with an enabled instance. For a cross-file
 problem, `config_problem` names `connectors.yaml` and `cycle_interval`
 in `file`, `key` and `line`, and `visibility.yaml` and
 `membership_max_age` in `pair_file`, `pair_key` and `pair_line`; a
-line is absent when its key is unset. Open-mode status output is
+line is absent when its key is unset. In a connector deployment or
+under a config error, status also carries the caller block and the
+conversation rows the caller may see (§9). Open-mode status output is
 unchanged.
 
 ### The refusal order
@@ -301,7 +305,7 @@ entry points take it from a gated decision (§1) through
 `accessDecision`, the single enforcement point (over the store they
 were given), and `Deployment.CallerVisibilityStateDir` (over the state
 directory's database, read-only) exposes it to a binding that must
-refuse before it builds anything else. `gateSteps` runs steps 1 to 4. It takes the caller's declaration
+refuse before it builds anything else. `classifySteps` runs steps 1 to 4. It takes the caller's declaration
 (`core.CallerDeclaration`, see
 [Recorded deviation: caller declaration](engineering-best-practices.md#recorded-deviation-caller-declaration))
 and yields a refusal or the decision the call proceeds under. The
@@ -327,7 +331,7 @@ first step that applies decides:
 - **Step 6, accepted caller.** The call proceeds under the caller's
   restricted decision, its visible set (§2b), which may be empty.
 
-Steps 5 and 6 are `resolveDeclaredCaller`, the one place a non-admin
+Steps 5 and 6 are `resolveAudience`, the one place a non-admin
 declaration is judged, and the seam where an authentication check of
 the claim goes.
 
@@ -426,7 +430,9 @@ What a refusal carries:
 Both are in [`internal/core`](../../internal/core/caller_resolution.go)
 and run only at steps 5 and 6 of the refusal order (§2a), so only for
 a non-admin declaration in an enforced connector deployment with
-`visibility.yaml` present.
+`visibility.yaml` present. Caller-scoped status runs the same
+resolution, and in disabled mode too, where it only reports the
+identity (§9).
 
 ### Acceptance
 
@@ -571,11 +577,12 @@ conversion (`Visibility.StoreRestriction`), and passes the
 resulting `store.ConversationRestriction` to every store call on the
 read path.
 
-Surface bindings only choose which decision to pass: the serve query,
-annotate and status closures behind both MCP transports, the CLI
-`query`, `annotate` and `status` commands, the operator forget command
-and the eval `score-probe` tool. Each has one seam where the decision
-is chosen, and none computes visibility.
+Surface bindings only choose which decision to pass: the serve query
+and annotate closures behind both MCP transports, the CLI `query` and
+`annotate` commands, the operator forget command and the eval
+`score-probe` tool. Each has one seam where the decision is chosen,
+and none computes visibility. Status bindings pass a declaration
+instead of a decision (below).
 
 - **Message reads and annotate** pass `core.GatedVisibility` on the
   deployment the binding resolved: serve's start-time deployment for
@@ -583,8 +590,12 @@ is chosen, and none computes visibility.
   the CLI `query` and `annotate`. Core takes the gate per request
   (§2a, §2b). In open mode this yields the open decision, so
   open-mode behaviour is unchanged.
-- **The paths open by design** pass the explicit open decision:
-  status (it takes no caller declaration), the operator forget command
+- **Status** (the serve status closure behind both MCP transports and
+  the CLI `status` command) passes the caller's declaration to
+  `core.Deployment.StatusAudience`, on serve's start-time deployment or
+  the invocation's; core scopes the result (§9).
+- **The paths open by design** pass the explicit open decision: the
+  operator forget command
   (an operator command over legacy Slack items, which takes no
   declaration) and `score-probe` (an operator scoring tool over a
   corpus it seeds itself, with no caller and no connector deployment).
@@ -805,26 +816,127 @@ row.
 
 ## 9. Status
 
-Status reports state, not messages. Its only message-derived numbers
-are the upgrade re-embed done and total counts.
+Status reports service state and, in a connector deployment, the
+conversations the caller may see. It is scoped by caller, in core
+([`internal/core`](../../internal/core/status.go)), from the same
+caller classification message reads use
+([`audience.go`](../../internal/core/audience.go)). The caller-facing
+shapes (JSON keys, table lines) are in
+[`recall status`](../reference/surfaces.md#recall-status) and
+[`recall_status`](../reference/surfaces.md#recall_status).
 
-- **Open** is exactly the provider's status, with the deployment's
-  mode and config problem when a deployment is passed.
-- **Restricted, empty, gated or missing** withholds those counts. The upgrade
-  block keeps `in_progress` and reports done and total as 0, so the key
-  set is unchanged. A query or ingest reason derived from the upgrade
-  collapses to the bare `upgrade in progress`. Other reasons are
-  unchanged.
-- **Under every decision**, the deployment's mode, mode warnings and
-  config problem, the supervisor block and connector health pass through unchanged.
-  None of them is message-derived.
-- **Status always answers.** No decision makes it fail or refuse.
+### Who sees what
 
-The provider's status is never mutated; the withholding works on a
-copy. Caller-scoped status rows are not covered here. The query
-refusal and annotate ingest-refusal texts still carry the upgrade done
-and total counts under every decision; withholding them there is
-caller-scoped status work and is not covered here (§10).
+**Open mode** is exactly the provider's status. The declaration is
+ignored, no caller block or conversation row is added, and the upgrade
+counts stay. Apart from the supervisor block, open-mode status is
+unchanged by everything in this section.
+
+In a **connector deployment**, and under a **config error**, every
+caller sees the service-level elements: the query and ingest path
+states and reasons, the supervisor block, the mode, its warnings, any
+config problem (including `visibility config missing`), the admin
+secret's state, per-instance connector health and the upgrade
+in-progress flag. Each caller also gets a caller block, and some get
+conversation rows:
+
+| Tier | Caller block | Conversation rows | Admin-only fields |
+|------|--------------|-------------------|-------------------|
+| Refused or undeclared (enforced, visibility config missing, config error) | `missing` when nothing is declared, `not_recognized` for every other declaration | None | Withheld |
+| Accepted (enforced, `visibility.yaml` present) | `accepted`, with poster ID, name and visible-conversation count | Its visible set only | Withheld |
+| Admin (every connector state, config error included) | `admin` | Every included conversation | Shown |
+| Disabled mode, non-admin | The identity result enforced mode would give: `missing`, `not_recognized` or `accepted` | Every included conversation | Withheld |
+
+- **A refused caller sees service-level health only.** A wrong admin
+  secret, an unknown, gone or non-allowlisted poster, a malformed ID
+  and any declaration under a config error or with `visibility.yaml`
+  missing all read `not_recognized`, byte-identical to each other.
+  Status names no refusal cause.
+- **Admin is checked first.** Status compares the declaration with
+  the admin secret before anything else, so admin sees every row under
+  a config error or with `visibility.yaml` missing. Message reads still
+  refuse admin under a config error (§2a, step 1); status never
+  refuses.
+- **Disabled mode.** Everyone sees every row, as everyone reads
+  everything (§2a). Status still resolves a non-admin declaration, only
+  to report the identity it would have in enforced mode.
+
+### The caller block
+
+- **States.** `missing`, `not_recognized`, `accepted` or `admin`;
+  only `accepted` carries more.
+- **An accepted caller** carries its poster ID and current name, both
+  from its stored poster record (the name is null when the poster has
+  none), never the declared value. Its visible-conversation count is
+  exactly the number of rows shown: conversations of its visible set
+  that the connector currently includes. A grant for a conversation
+  that is not included, or not stored yet, adds no row and no count.
+- **The zero-visible warning.** An accepted caller with no row also
+  carries the fixed warning `this caller sees no conversation`. It
+  carries no value from any file or declaration. It claims nothing about
+  message reads: a grant for a conversation the connector no longer
+  includes adds no row, yet reads can still return that conversation's
+  stored messages.
+- **Per-instance health carries no conversation identity**
+  ([ingester.md §1j](ingester.md#health-is-durable-state)), so it is
+  the same for every caller and takes no scoping.
+
+### Conversation rows
+
+Each row is read from durable state
+([ingester.md §1j](ingester.md#status-rows-are-durable-state)): one
+per conversation the connector currently includes, sorted bytewise by
+reference. The row read (`store.ConversationStatusRows`) takes the
+caller's store restriction, the same one its message reads take
+(§5): unrestricted for admin and disabled mode, the visible set for an
+accepted caller, and no read at all for a refused one. A restricted
+read with an empty set returns no row, never every row.
+
+### Invariants
+
+- **Status always answers.** No caller, mode or config state makes it
+  fail or refuse. A declared non-admin whose resolution cannot
+  complete (the database is unreadable) reads `not_recognized` and
+  gets no rows, or every row in disabled mode, as any disabled-mode
+  caller does. A failed row read gives no rows for every caller (an
+  accepted caller then counts zero). Neither failure ever yields more.
+- **One scoping, in core.** Bindings pass the caller's declaration and
+  nothing else: MCP the request's principal header, the CLI
+  `--principal` or `--principal-env`. `core.Deployment.StatusAudience`
+  classifies it, resolves it against the database as it is at the call
+  and reads the rows it may see; `core.Status` applies the audience. No
+  binding computes scoping. MCP uses serve's start-time deployment
+  (mode, admin secret and `visibility.yaml` read once at start), and
+  the CLI that invocation's.
+- **The same visible set as message reads.** An accepted caller's rows
+  come from the visible set the gate builds for its reads (§2b), with
+  freshness on the same clock.
+- **Admin-only fields are selected in one place.** `withholdAdminOnly`
+  in core removes them for every audience but admin and open mode:
+  - the upgrade block's done and total (the block keeps
+    `in_progress`, and the two keys are absent);
+  - a query or ingest path reason derived from the upgrade, which
+    falls back to the bare `upgrade in progress`;
+  - each conversation row's `lag`.
+  The zero audience (no deployment) is never read as open: it gets the
+  same withholding and nothing added.
+- **Count redaction covers every caller-facing text.** Status JSON,
+  the status table, the query refusal (fresh and continued, every mode)
+  and annotate's ingest refusal carry the upgrade done and total only
+  for admin and open mode. In a connector deployment every other caller
+  that reaches those refusals (an accepted caller, or any non-admin in
+  disabled mode) gets the bare `upgrade in progress`. The read gate
+  passes the caller's audience to the refusal, so the same
+  classification decides both. A refused caller stops at the caller
+  gate first and never sees an upgrade text.
+- **`lag`.** For admin, a row's `lag` is the status call's time minus
+  the timestamp of the conversation's newest stored item, in whole
+  seconds, never capped. It is null when the conversation stores
+  nothing. A row's snapshot age, shown to every caller that sees the
+  row, is measured the same way from its last successful snapshot. Both use the deployment's clock
+  (`Deployment.Clock`), at the moment the status is built.
+- **The provider's status is never mutated.** Scoping works on a copy,
+  and every block it changes is replaced.
 
 ## 10. Error text
 
@@ -836,7 +948,7 @@ where its text is identical for an invisible and a nonexistent item.
 
 Every error constructed or wrapped on the query, chunk, annotate,
 status and forget paths in core, store and serve was audited against
-this rule, and, with the one known exception below, none breaks it:
+this rule, and none breaks it:
 
 - the access refusals are fixed config or caller texts, the same for
   every resolution cause;
@@ -852,11 +964,10 @@ this rule, and, with the one known exception below, none breaks it:
 - store errors are fixed texts or wrap the operation name and an
   underlying error, never row data.
 
-The one known exception: the query refusal and annotate
-ingest-refusal texts still carry the upgrade done and total counts
-under every decision. Those counts are message-derived and status
-withholds them (§9); withholding them in these texts is caller-scoped
-status work and is not covered here.
+The upgrade done and total counts are message-derived. The query
+refusal and annotate's ingest refusal carry them only for admin and
+open mode; every other caller in a connector deployment gets the bare
+`upgrade in progress`, as in status (§9).
 
 ## 11. Cursors
 
@@ -880,9 +991,11 @@ with that call, whoever presents the cursor.
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
-| `Status` upgrade counts | `core.Status` withholds them unless the decision is open | Enforced |
+| `Status` conversation rows (`Deployment.StatusAudience` → `store.ConversationStatusRows`) | The caller's store restriction in the row read's WHERE; no read for a refused caller | Enforced |
+| `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
+| Query and annotate refusal texts, upgrade counts | The read gate's audience, passed to the availability and ingest refusals | Enforced |
 | MCP query and annotate (serve closures, both transports) and CLI `query`, `annotate` | Pass `GatedVisibility`; in a connector deployment core takes the caller-derived decision per request (§2b) | Enforced in core |
-| MCP status (serve closure, both transports) and CLI `status` | Pass open | Enforced in core |
+| MCP status (serve closure, both transports) and CLI `status` | Pass the caller's declaration; core builds the audience per request (§9) | Enforced in core |
 | Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE | Enforced; command passes open |
 | Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
 
@@ -924,16 +1037,34 @@ they take no decision and read through the unrestricted zero value:
 - **`internal/core/visibility_test.go`** holds the read path ×
   decision table: every path above under the open, restricted and
   empty decisions, and the missing decision's fail-closed place in the
-  check order, on the item legs, the chunk legs, annotate and
-  status. It pins visible-only counts, invisible equal to nonexistent
-  (pages, not-found errors and texts), the check order, nothing written
-  on a refused or not-found annotate, the status withholding with open
-  byte-identical, error text free of message data, and KNN past 4096
-  and `max_total` at the max int under restriction.
+  check order, on the item legs, the chunk legs and annotate, plus
+  status under every audience built with no store. It pins visible-only
+  counts, invisible equal to nonexistent (pages, not-found errors and
+  texts), the check order, nothing written on a refused or not-found
+  annotate, the admin-only withholding with open mode byte-identical,
+  error text free of message data, and KNN past 4096 and `max_total`
+  at the max int under restriction.
   `TestVisibility_CoversEverySR124Path` maps SR-12.4 items 1–12 to
   their coverage. It fails if a core path (items 1–10) names no table
   group, if a surface or operator path (items 11–12) names no existing
   test file, or if a table group serves no item.
+- **§9** is pinned by `internal/core/status_scoping_test.go` (the
+  caller-by-state table over the JSONL fixture: every deployment state
+  with and without an upgrade, times every caller class, checking the
+  caller block, which rows and whether they carry `lag`, and the
+  upgrade counts; admin row columns against durable state, `lag` and
+  snapshot age on an injected clock, uncapped; a failed row read giving
+  no rows), `internal/store/conversation_status_test.go` (the row
+  read's restriction), `internal/core/upgrade_refusal_redaction_test.go`
+  (refusal-text redaction per audience and under combined gates),
+  `test/acceptance/cross_surface_status_test.go` (every caller in every
+  deployment state on both surfaces: tier shapes and rows, a wrong
+  admin secret identical to an unknown ID, no fixture conversation in a
+  refused output, and rows from durable state equal while serve runs
+  and after it stops) and
+  `test/acceptance/status_upgrade_redaction_test.go` (no non-admin
+  status, query or annotate output carries the seeded counts, enforced
+  and disabled).
 - **`internal/store/visibility_items_test.go`** and
   **`internal/store/visibility_chunks_test.go`** pin the store
   restriction on each primitive: the zero value unrestricted, empty
@@ -1007,8 +1138,7 @@ they take no decision and read through the unrestricted zero value:
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the
-  gate (`gateSteps`), status (serve's status closure and the CLI
-  `status` command), the operator forget command, the eval score probe
+  caller classification (`classifySteps`), the operator forget command, the eval score probe
   and testkit's re-export. A new production site fails it until it is
   listed with its reason.
 - The open-mode acceptance tests (`test/acceptance`: cross-surface

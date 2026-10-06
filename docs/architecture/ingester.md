@@ -1428,11 +1428,58 @@ An enabled instance with no health row yet shows its name only.
 
 The block carries no conversation, poster or member identity, so it
 is the same for every caller. It appears as the JSON key `connectors`
-(the last key) and as a table after the mode lines, before the
-supervisor block, with `-` for a missing value. It is omitted in open
+(before the caller block and the conversation rows) and as a table
+after the mode lines, before the caller line and the supervisor block,
+with `-` for a missing value. It is omitted in open
 mode, under a config error (the enabled set is unknown, mode
 `undetermined`), when no instance is enabled, and when the health read
 fails.
+
+### Status rows are durable state
+
+In a connector deployment status also shows one row per conversation,
+for the callers allowed to see it. Like health, every row is read on
+every status call from durable state, in one statement and so one read
+snapshot (`store.ConversationStatusRows`), and nothing is held in
+serve's memory. So serve's `recall_status` and one-shot `recall
+status` report the same rows for the same state directory, including
+while serve is down. A row combines:
+
+- **the conversation** (`conversations`, §1c): its reference, current
+  name and kind;
+- **its ingest state** (`conversation_ingest_state`): backfill in
+  progress or complete, the last successful sync, the last sync's
+  error class and the fetched count;
+- **its membership snapshot state** (`membership_snapshots`): the last
+  attempt's result, time and error class, and the last successful
+  snapshot, its completeness and its age;
+- **the stored-item count** for the conversation's (instance, native
+  ID), from `item_conversation_counts`
+  ([read-path-visibility.md §5](read-path-visibility.md#restricted-browse-migration-010)).
+
+Which conversations get rows, and what each holds:
+
+- **Only those currently included.** A conversation the selection
+  rules include (`included`) has a row; one no longer included has
+  none, and its items stay where they are. Rows are sorted bytewise by
+  reference.
+- **State rows are created lazily.** A conversation with no ingest
+  state yet reads as never synced, backfill in progress, no error and
+  fetched count 0; one never snapshotted reads as snapshot result
+  `never`; one storing nothing has stored count 0.
+- **Fetched versus stored is the backfill completeness check.** The
+  fetched count excludes exactly the messages the connector skips
+  (§1c), so once backfill is complete the two counts agree unless
+  something was lost.
+- **Admin's `lag`** is the time since the conversation's newest stored
+  message, read from the newest item's timestamp over its (instance,
+  native ID), and is null when nothing is stored.
+
+Which rows a caller sees, and which fields reach it, are decided by
+caller-scoped status in core
+([read-path-visibility.md §9](read-path-visibility.md#9-status)). The
+row read takes the caller's store restriction, so it never returns a
+conversation the caller's message reads cannot reach.
 
 ### The ingest-path rules
 

@@ -481,7 +481,7 @@ func (d *boundaryDeps) deps() Deps {
 			d.posterLookupCalls++
 			return d.posterLookup(ctx, req)
 		},
-		Status: func(context.Context) availability.Status {
+		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
 				Ingest: availability.PathStatus{State: availability.StateOperational},

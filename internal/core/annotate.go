@@ -203,6 +203,10 @@ type annotateConfig struct {
 	// gate (access.go) checks first. Nil is open mode's no-op. Set via
 	// WithWriteDeployment by every surface.
 	deployment *Deployment
+	// withholdUpgradeCounts records that an access gate already taken
+	// classified a caller whose ingest refusal may not carry the upgrade
+	// done and total counts (SR-14.2). Set only by withoutWriteGate.
+	withholdUpgradeCounts bool
 }
 
 // WithIngestAvailability installs the SR-8 ingest-refusal gate on an
@@ -251,7 +255,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	// A gated decision becomes the gate's outcome (open, or an accepted
 	// caller's visible set); a deployment option narrows the decision.
 	// No-op in open mode. A refused annotate writes nothing.
-	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
+	vis, aud, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
@@ -264,8 +268,9 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	}
 	// SR-8 ingest-refusal gate (E15 D4). Runs FIRST so a caller hitting
 	// the gate never sees a downstream validation error mask the real
-	// reason — an upgrade-in-progress refusal must land verbatim.
-	if err := checkIngestGate(ctx, cfg.ingest); err != nil {
+	// reason — an upgrade-in-progress refusal must land verbatim, with
+	// its counts only for an audience that may see them (SR-14.2).
+	if err := checkCallerIngestGate(ctx, cfg.ingest, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return AnnotateResult{}, err
 	}
 	// 1) Zero-payload rejection — the ticket names this explicitly so
@@ -364,7 +369,7 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest,
 		o(&cfg)
 	}
 	// The access gate refuses before the store is opened.
-	vis, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
+	vis, aud, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
@@ -377,7 +382,7 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest,
 		return AnnotateResult{}, err
 	}
 	defer func() { _ = s.Close() }()
-	gated := append(append([]AnnotateOption(nil), opts...), withoutWriteGate())
+	gated := append(append([]AnnotateOption(nil), opts...), withoutWriteGate(aud))
 	return Annotate(ctx, s, req, vis, gated...)
 }
 

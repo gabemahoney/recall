@@ -36,8 +36,11 @@ package main
 //     status locations not searched (MCP unreachable), the admin run's
 //     declaration reaches only the configured port and the second server
 //     receives nothing, exit 1;
-//   - the CLI status producer gives identical output for the undeclared
-//     and the admin declaration (status is not caller-scoped yet);
+//   - the CLI status producer ("CLI status, as admin") is scoped to its
+//     declaration: identical output for the undeclared and the admin
+//     declaration in open mode and with no database, admin's rows and
+//     lag against the undeclared caller's service-level health in a
+//     connector deployment;
 //   - nothing running: every location not searched with its reason (no
 //     log directory, no database, no supervisor config or nothing on the
 //     MCP port, admin not enabled for an insecure secret, no control
@@ -64,10 +67,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -75,6 +80,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -574,13 +580,21 @@ func TestSecretsCheckExposure_MCPRedirectNotFollowed(t *testing.T) {
 	}
 }
 
-// TestCLIStatusOutput_DeclarationNotUsedYet: the CLI status producer
-// takes the run's caller declaration but `recall status` is not
-// caller-scoped yet, so the undeclared and the admin runs give identical
-// output, with a database and without one; neither holds the secret.
-func TestCLIStatusOutput_DeclarationNotUsedYet(t *testing.T) {
+// TestCLIStatusOutput_ScopedToDeclaration: the CLI status producer
+// scopes the status to the run's declaration exactly as `recall status`
+// does (SR-14.2). Where status is not caller-scoped (open mode, and no
+// database at all) the undeclared and the admin runs give identical
+// output. In a connector deployment the "as admin" run is admin's
+// status (the caller block reads admin, every included conversation has
+// a row with its lag, in the table and in --json) and the undeclared run
+// is service-level health only (caller missing, no row, no conversation
+// reference anywhere). No output holds the secret.
+func TestCLIStatusOutput_ScopedToDeclaration(t *testing.T) {
 	isolateExposure(t)
-	admin := testkit.NewAdminSecret(t)
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	w.Setenv(t)
+	admin := w.AdminSecret
+	ctx := context.Background()
 
 	seeded := t.TempDir()
 	// `recall status` creates and migrates the database.
@@ -592,11 +606,10 @@ func TestCLIStatusOutput_DeclarationNotUsedYet(t *testing.T) {
 		stateDir string
 		wantOut  bool
 	}{
-		{"a database", seeded, true},
+		{"open mode", seeded, true},
 		{"no database", t.TempDir(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
 			undeclared := cliStatusOutput(ctx, tc.stateDir, core.CallerDeclaration{})
 			asAdmin := cliStatusOutput(ctx, tc.stateDir, core.DeclareCaller(admin.Reveal()))
 			testkit.AssertNoSecrets(t, "CLI status, undeclared", undeclared.Output, admin)
@@ -613,6 +626,75 @@ func TestCLIStatusOutput_DeclarationNotUsedYet(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("connector deployment", func(t *testing.T) {
+		// The JSONL main fixture loaded in process, served by no one: a
+		// connector deployment (its instance disabled) whose included
+		// conversations are the fixture's.
+		h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+		if err := h.Close(); err != nil {
+			t.Fatalf("testkit.Handle.Close: %v", err)
+		}
+		testkit.ConnectorsSingleDisabled(h.JSONL.Path).Write(t, h.StateDir)
+		testkit.VisibilityEnforced().Write(t, h.StateDir)
+		refs := []string{
+			testkit.JSONLConversationRef(testkit.JSONLChannelOne), testkit.JSONLConversationRef(testkit.JSONLChannelTwo),
+			testkit.JSONLConversationRef(testkit.JSONLNoBotConversation), testkit.JSONLConversationRef(testkit.JSONLDM),
+		}
+
+		asAdmin := cliStatusOutput(ctx, h.StateDir, core.DeclareCaller(admin.Reveal()))
+		testkit.AssertNoSecrets(t, "CLI status, as admin", asAdmin.Output, admin)
+		st := exposureStatusJSON(t, "as admin", asAdmin, admin)
+		if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerAdmin {
+			t.Errorf("as admin: %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerAdmin)
+		}
+		var got []string
+		for _, r := range st.Conversations {
+			got = append(got, r.Ref)
+			if r.Lag == nil {
+				t.Errorf("as admin: row %s has no %s; admin rows carry it", r.Ref, testkit.ConversationFieldLag)
+			}
+		}
+		if slices.Sort(refs); !slices.Equal(got, refs) {
+			t.Errorf("as admin: rows %v, want every included conversation %v", got, refs)
+		}
+		// The table rendering: admin's caller line, then the conversation
+		// table with its LAG column.
+		lines := strings.Split(string(asAdmin.Output), "\n")
+		header := append(slices.Clone(testkit.ConversationTableColumns), testkit.ConversationTableLagColumn)
+		i := slices.Index(lines, testkit.StatusTableCallerPrefix+testkit.StatusCallerAdmin)
+		if i < 0 || i+1 >= len(lines) || !slices.Equal(strings.Fields(lines[i+1]), header) {
+			t.Errorf("as admin: table lacks the %q line followed by the header %v:\n%s",
+				testkit.StatusTableCallerPrefix+testkit.StatusCallerAdmin, header, shown(string(asAdmin.Output), admin))
+		}
+
+		undeclared := cliStatusOutput(ctx, h.StateDir, core.CallerDeclaration{})
+		testkit.AssertNoSecrets(t, "CLI status, undeclared", undeclared.Output, admin)
+		st = exposureStatusJSON(t, "undeclared", undeclared, admin)
+		if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing || len(st.Conversations) != 0 {
+			t.Errorf("undeclared: %s %+v with %d rows, want state %q and no row", testkit.StatusFieldCaller, st.Caller, len(st.Conversations), testkit.StatusCallerMissing)
+		}
+		for _, ref := range refs {
+			if bytes.Contains(undeclared.Output, []byte(ref)) {
+				t.Errorf("undeclared: output names conversation %s:\n%s", ref, undeclared.Output)
+			}
+		}
+	})
+}
+
+// exposureStatusJSON decodes the --json rendering from a CLI status
+// output (the table, then the JSON object, then any stderr line).
+func exposureStatusJSON(t *testing.T, run string, out exposure.StatusOutput, secrets ...testkit.TestSecret) availability.Status {
+	t.Helper()
+	i := bytes.Index(out.Output, []byte("\n{\n"))
+	if i < 0 {
+		t.Fatalf("%s: no --json object in the CLI status output (reason %q):\n%s", run, out.Reason, shown(string(out.Output), secrets...))
+	}
+	var st availability.Status
+	if err := json.NewDecoder(bytes.NewReader(out.Output[i+1:])).Decode(&st); err != nil {
+		t.Fatalf("%s: decode the --json object: %v", run, err)
+	}
+	return st
 }
 
 // exposureDeployment is a supervised deployment for the check: testkit's

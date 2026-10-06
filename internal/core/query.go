@@ -192,6 +192,11 @@ type queryConfig struct {
 	// gate (access.go) checks before anything else the query does. Nil
 	// is open mode's no-op. Set via WithDeployment by every surface.
 	deployment *Deployment
+	// withholdUpgradeCounts records that an access gate already taken
+	// classified a caller whose availability refusal may not carry the
+	// upgrade done and total counts (SR-14.2). Set only by
+	// withoutAccessGate.
+	withholdUpgradeCounts bool
 }
 
 // queryLoggingEnabled reports whether the SR-3 capture stage should run
@@ -305,7 +310,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// any embedder access, mode resolution and any other store read. A
 	// gated decision becomes the gate's outcome; a deployment option
 	// narrows the decision. No-op in open mode.
-	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
+	vis, aud, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return nil, err
 	}
@@ -320,8 +325,9 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// modes — semantic, lexical, hybrid, browse — refuse with byte-
 	// identical text when the query path is down (see
 	// core/status.go). No-op when WithAvailability is not set (test
-	// entry points).
-	if err := checkAvailabilityGate(ctx, cfg); err != nil {
+	// entry points). An audience that may not see the upgrade counts
+	// gets the bare upgrade reason (SR-14.2).
+	if err := checkAvailabilityGate(ctx, cfg, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return nil, err
 	}
 	mode, err := req.resolveMode()

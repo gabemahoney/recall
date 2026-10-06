@@ -34,8 +34,9 @@ package main
 //     no file and with no admin key, rejected, insecure, present): in
 //     --json the admin_secret block comes right after config_problem, in
 //     the table "admin secret: <state>" comes right after the
-//     config-problem line, and stderr is the fixed line for rejected and
-//     insecure and empty otherwise. `query` and `annotate` write the
+//     config-problem line, the undeclared caller's block reads
+//     `missing`, and stderr is the fixed line for rejected and insecure
+//     and empty otherwise. `query` and `annotate` write the
 //     fixed line first, then their unchanged config-error refusal, with
 //     the refusal's exit code and empty stdout.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
@@ -358,8 +359,13 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 			if st.AdminSecret == nil || st.AdminSecret.State.String() != c.state {
 				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldAdminSecret, st.AdminSecret, c.state)
 			}
+			// Undeclared under a config error: the caller block reads
+			// missing, and no row is shown (SR-14.2).
+			if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing {
+				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerMissing)
+			}
 			keys := topLevelKeysInOrderSR(t, js.stdout)
-			if got, want := slices.Sorted(slices.Values(keys)), slices.Sorted(slices.Values(testkit.StatusTopLevelKeysConfigProblemAdminSecret)); !reflect.DeepEqual(got, want) {
+			if got, want := slices.Sorted(slices.Values(keys)), slices.Sorted(slices.Values(testkit.StatusTopLevelKeysConfigProblemCaller)); !reflect.DeepEqual(got, want) {
 				t.Errorf("status --json top-level keys = %v, want %v", got, want)
 			}
 			if i := slices.Index(keys, testkit.StatusFieldConfigProblem); i < 0 || i+1 >= len(keys) || keys[i+1] != testkit.StatusFieldAdminSecret {

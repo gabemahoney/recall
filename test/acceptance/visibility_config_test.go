@@ -36,8 +36,10 @@ package acceptance
 //     deployment, status reports "visibility config missing" (both
 //     surfaces, over a serve), every invalid visibility.yaml variant and
 //     every invalid pair (CLI, since serve refuses to start), with the
-//     same bytes for an undeclared, a refused and an admin caller,
-//     naming the file and key (both files and both keys for a pair), and
+//     same status for an undeclared, a refused and an admin caller apart
+//     from the caller block each reads (missing, not_recognized, admin;
+//     SR-14.2), naming the file and key (both files and both keys for a
+//     pair), and
 //     no output holds a planted file value, the admin secret or the
 //     declared ID.
 //   - Open mode (TestVisibilityConfig_OpenMode, SR-17): an absent, an
@@ -253,14 +255,19 @@ func assertJSONKeys(t *testing.T, what string, raw []byte, key string, want []st
 }
 
 // visCLIStatusEveryCaller runs `recall status --json` against h for every
-// caller and requires the same bytes for each, then `recall status`
+// caller and requires the same status for each apart from the caller
+// block, which reads each caller's state under a config problem or with
+// visibility.yaml missing (visRefusedCallerState), then `recall status`
 // (table) undeclared; neither may hold the admin secret, the declared ID
-// or a value of forbidden. It returns the decoded status, the raw JSON
-// and the table.
+// or a value of forbidden. It returns the first caller's decoded status,
+// raw JSON and the table.
 func visCLIStatusEveryCaller(t *testing.T, ctx context.Context, h *testkit.ServeHarness, callers []visCaller, secret testkit.TestSecret, forbidden []string) (availability.Status, []byte, string) {
 	t.Helper()
 	forbidden = append(append([]string(nil), forbidden...), testkit.ContractPosterID)
-	var raw []byte
+	var (
+		raw   []byte
+		first availability.Status
+	)
 	for _, c := range callers {
 		out, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c.caller)
 		if err != nil {
@@ -268,10 +275,18 @@ func visCLIStatusEveryCaller(t *testing.T, ctx context.Context, h *testkit.Serve
 		}
 		testkit.AssertNoSecrets(t, "CLI status --json ("+c.name+")", out, secret)
 		assertNoneOf(t, "CLI status --json ("+c.name+")", string(out), forbidden)
+		var st availability.Status
+		if err := json.Unmarshal(out, &st); err != nil {
+			t.Fatalf("decode CLI status (%s): %v\n%s", c.name, err, out)
+		}
+		if want := visRefusedCallerState(c.name); st.Caller == nil || st.Caller.State.String() != want {
+			t.Errorf("CLI status --json (%s): %s %+v; want state %q", c.name, testkit.StatusFieldCaller, st.Caller, want)
+		}
+		st.Caller = nil
 		if raw == nil {
-			raw = out
-		} else if string(out) != string(raw) {
-			t.Errorf("CLI status --json for the %s caller differs from the %s caller's:\n got %s\nwant %s", c.name, callers[0].name, out, raw)
+			raw, first = out, st
+		} else if !reflect.DeepEqual(st, first) {
+			t.Errorf("CLI status --json for the %s caller differs from the %s caller's beyond the caller block:\n got %s\nwant %s", c.name, callers[0].name, out, raw)
 		}
 	}
 	table, err := testkit.RunCLIStatusOutput(ctx, h, false)
@@ -285,6 +300,21 @@ func visCLIStatusEveryCaller(t *testing.T, ctx context.Context, h *testkit.Serve
 		t.Fatalf("decode CLI status: %v\n%s", err, raw)
 	}
 	return st, raw, string(table)
+}
+
+// visRefusedCallerState is the caller block a visCallers caller reads
+// under a config problem or with visibility.yaml missing (SR-14.2):
+// admin is recognised, nothing declared reads missing, and every other
+// declaration reads not_recognized. No conversation row is shown to
+// anyone here: these deployments hold no connector conversation.
+func visRefusedCallerState(name string) string {
+	switch name {
+	case "admin":
+		return testkit.StatusCallerAdmin
+	case "undeclared":
+		return testkit.StatusCallerMissing
+	}
+	return testkit.StatusCallerNotRecognized
 }
 
 // TestVisibilityConfig_DisabledMode: enforce: false in a connector
@@ -326,7 +356,7 @@ func TestVisibilityConfig_DisabledMode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("recall status --json: %v", err)
 		}
-		assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysDisabledAdminSecret)
+		assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysDisabledEveryCaller)
 		table, err := testkit.RunCLIStatusOutput(ctx, srv, false)
 		if err != nil {
 			t.Fatalf("recall status: %v", err)
@@ -641,7 +671,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 			assertNoneOf(t, "MCP status ("+c.name+")", text, []string{testkit.ContractPosterID})
 		}
 		_, raw, table := visCLIStatusEveryCaller(t, ctx, srv, callers, secret, nil)
-		assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysVisibilityConfigMissingAdminSecret)
+		assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysVisibilityConfigMissingCaller)
 		assertJSONKeys(t, "CLI status --json", raw, testkit.StatusFieldConfigProblem, testkit.ConfigProblemKeysVisibilityConfigMissing)
 		if line := testkit.StatusTableConfigProblemPrefix + core.RefusalVisibilityConfigMissing; countLines(table, line) != 1 {
 			t.Errorf("CLI table lacks one %q line:\n%s", line, table)
@@ -669,7 +699,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 			visConnectors(t).Write(t, stateDir)
 			f.Write(t, stateDir)
 			st, raw, table := visCLIStatusEveryCaller(t, ctx, cliHarness(t, stateDir), callers, w.AdminSecret, f.Planted)
-			assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysConfigProblemAdminSecret)
+			assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysConfigProblemCaller)
 			assertVisInvalidProblem(t, "CLI status", st, stateDir, f)
 			if line := testkit.StatusTableConfigProblemPrefix + st.ConfigProblem.Message; countLines(table, line) != 1 {
 				t.Errorf("CLI table lacks one %q line:\n%s", line, table)
@@ -684,7 +714,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 			f.Write(t, stateDir)
 			forbidden := append(append([]string(nil), f.Planted...), testkit.ConnectorsPlantSourcePath)
 			st, raw, table := visCLIStatusEveryCaller(t, ctx, cliHarness(t, stateDir), callers, w.AdminSecret, forbidden)
-			assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysConfigProblemAdminSecret)
+			assertJSONKeys(t, "CLI status --json", raw, "", testkit.StatusTopLevelKeysConfigProblemCaller)
 			assertJSONKeys(t, "CLI status --json", raw, testkit.StatusFieldConfigProblem, f.ProblemKeys)
 			if st.Mode.String() != testkit.StatusModeUndetermined {
 				t.Errorf("mode %q; want %q", st.Mode, testkit.StatusModeUndetermined)

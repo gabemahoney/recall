@@ -39,7 +39,9 @@
 package availability
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -84,10 +86,60 @@ type PathStatus struct {
 //
 // Total may be zero even during an upgrade (E15 has not yet counted the
 // work) — reason formatting tolerates that.
+//
+// CountsWithheld marks a block whose done and total counts are withheld
+// from the status audience (SR-14.2: they reach only admin and open
+// mode). Such a block serializes as {"in_progress": ...} alone, with no
+// done or total key, and carries Done and Total as 0 in process. Every
+// other block serializes all three keys, zeros included, exactly as
+// before the flag existed. Decoding sets CountsWithheld exactly when
+// both count keys are absent, so a block round-trips.
 type UpgradeProgress struct {
+	InProgress     bool `json:"in_progress"`
+	Done           int  `json:"done"`
+	Total          int  `json:"total"`
+	CountsWithheld bool `json:"-"`
+}
+
+// upgradeProgressWire is UpgradeProgress's full wire shape, without its
+// methods, so the default encoding serves the unwithheld block.
+type upgradeProgressWire struct {
 	InProgress bool `json:"in_progress"`
 	Done       int  `json:"done"`
 	Total      int  `json:"total"`
+}
+
+// MarshalJSON writes the in-progress flag alone when the counts are
+// withheld, and the full block, byte-identical to the default encoding,
+// otherwise.
+func (p UpgradeProgress) MarshalJSON() ([]byte, error) {
+	if p.CountsWithheld {
+		return json.Marshal(struct {
+			InProgress bool `json:"in_progress"`
+		}{p.InProgress})
+	}
+	return json.Marshal(upgradeProgressWire{InProgress: p.InProgress, Done: p.Done, Total: p.Total})
+}
+
+// UnmarshalJSON reads either shape. A block with neither count key is a
+// withheld one.
+func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
+	var w struct {
+		InProgress bool `json:"in_progress"`
+		Done       *int `json:"done"`
+		Total      *int `json:"total"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	*p = UpgradeProgress{InProgress: w.InProgress, CountsWithheld: w.Done == nil && w.Total == nil}
+	if w.Done != nil {
+		p.Done = *w.Done
+	}
+	if w.Total != nil {
+		p.Total = *w.Total
+	}
+	return nil
 }
 
 // Status is the top-level SR-8 result: two independent path statuses
@@ -119,16 +171,224 @@ type UpgradeProgress struct {
 // connector deployment with at least one enabled instance, so open mode
 // (and a config problem, where the enabled set is unknown) leaves it
 // out.
+//
+// Caller and Conversations are the caller-scoped blocks (SR-14.2), set
+// by core's status scoping in a connector deployment or under a config
+// problem and absent in open mode. Caller says who the status answers;
+// Conversations holds one row per conversation that caller may see
+// (none for a refused or undeclared caller outside disabled mode).
+// Neither carries a value read from a config file, the secrets file or a
+// declaration: an accepted caller's poster ID and name come from its
+// stored poster record.
 type Status struct {
-	Query         PathStatus         `json:"query"`
-	Ingest        PathStatus         `json:"ingest"`
-	Upgrade       *UpgradeProgress   `json:"upgrade,omitempty"`
-	Supervisor    *SupervisorStatus  `json:"supervisor,omitempty"`
-	Mode          DeploymentMode     `json:"mode,omitempty"`
-	ModeWarnings  []string           `json:"mode_warnings,omitempty"`
-	ConfigProblem *ConfigProblem     `json:"config_problem,omitempty"`
-	AdminSecret   *AdminSecretStatus `json:"admin_secret,omitempty"`
-	Connectors    []ConnectorStatus  `json:"connectors,omitempty"`
+	Query         PathStatus           `json:"query"`
+	Ingest        PathStatus           `json:"ingest"`
+	Upgrade       *UpgradeProgress     `json:"upgrade,omitempty"`
+	Supervisor    *SupervisorStatus    `json:"supervisor,omitempty"`
+	Mode          DeploymentMode       `json:"mode,omitempty"`
+	ModeWarnings  []string             `json:"mode_warnings,omitempty"`
+	ConfigProblem *ConfigProblem       `json:"config_problem,omitempty"`
+	AdminSecret   *AdminSecretStatus   `json:"admin_secret,omitempty"`
+	Connectors    []ConnectorStatus    `json:"connectors,omitempty"`
+	Caller        *CallerStatus        `json:"caller,omitempty"`
+	Conversations []ConversationStatus `json:"conversations,omitempty"`
+}
+
+// CallerState is the caller block's state on the wire (SR-14.2).
+type CallerState string
+
+// Caller states on the wire.
+const (
+	// CallerMissing: nothing is declared.
+	CallerMissing CallerState = "missing"
+
+	// CallerNotRecognized: a declaration that is not an accepted caller:
+	// an unknown, gone or non-allowlisted poster, a malformed ID, a wrong
+	// admin secret, a resolution that could not complete, and any
+	// declaration under a config problem or with visibility.yaml missing.
+	CallerNotRecognized CallerState = "not_recognized"
+
+	// CallerAccepted: an accepted caller (SR-11.2). In disabled mode it
+	// is the identity result enforced mode would give.
+	CallerAccepted CallerState = "accepted"
+
+	// CallerAdmin: the declaration matches the admin secret.
+	CallerAdmin CallerState = "admin"
+)
+
+// String returns the wire spelling of s.
+func (s CallerState) String() string { return string(s) }
+
+// ZeroVisibleConversationsWarning is the caller block's fixed warning for
+// an accepted caller that can see no conversation (SR-14.2). It names no
+// value from any file or declaration.
+const ZeroVisibleConversationsWarning = "this caller sees no conversation"
+
+// CallerStatus is the caller block (SR-14.2). State is always present.
+// For an accepted caller (CallerAccepted) the embedded CallerPoster adds
+// its poster ID, current name, visible-conversation count and, when that
+// count is 0, the fixed warning; for every other state it is nil and
+// those keys are absent.
+type CallerStatus struct {
+	State CallerState `json:"state"`
+	*CallerPoster
+}
+
+// CallerPoster is an accepted caller's part of the caller block.
+type CallerPoster struct {
+	// PosterID is the caller's poster ID, from its stored poster record.
+	PosterID string `json:"poster_id"`
+
+	// Name is the poster's current name; null when it has none.
+	Name *string `json:"name"`
+
+	// VisibleConversations is the number of conversations the caller
+	// sees: exactly the number of conversation rows the status carries.
+	VisibleConversations int `json:"visible_conversations"`
+
+	// Warning is ZeroVisibleConversationsWarning when
+	// VisibleConversations is 0, and absent otherwise.
+	Warning string `json:"warning,omitempty"`
+}
+
+// Conversation backfill states on the wire (SR-14.3).
+const (
+	// BackfillInProgress: the conversation's backfill has not reached
+	// the present, including before its first sync.
+	BackfillInProgress = "in_progress"
+
+	// BackfillComplete: the backfill reached the present; the
+	// conversation only polls.
+	BackfillComplete = "complete"
+)
+
+// Membership snapshot results on the wire: the result of a
+// conversation's last snapshot attempt.
+const (
+	// SnapshotNever: no snapshot was ever attempted.
+	SnapshotNever = "never"
+
+	// SnapshotOK: the last attempt succeeded.
+	SnapshotOK = "ok"
+
+	// SnapshotFailed: the last attempt failed; the snapshot's error
+	// class says how.
+	SnapshotFailed = "failed"
+)
+
+// ConversationStatus is one conversation row (SR-14.2): a pure function
+// of the conversation's durable state, read through the caller's
+// visibility, plus two ages measured at the status call's clock. Every
+// key but lag is present on every row, with null for an unknown or
+// absent value, so the row's key set is fixed.
+type ConversationStatus struct {
+	// Ref is the conversation reference `<instance>:<native-id>`.
+	Ref string `json:"ref"`
+
+	// Name is the conversation's current name; null when unknown.
+	Name *string `json:"name"`
+
+	// Kind is public_channel, private_channel, dm or group_dm.
+	Kind string `json:"kind"`
+
+	// Snapshot is the membership snapshot state and age.
+	Snapshot ConversationSnapshot `json:"snapshot"`
+
+	// Backfill is BackfillInProgress or BackfillComplete.
+	Backfill string `json:"backfill"`
+
+	// LastSyncAt is the last successful sync (UTC, to the second); null
+	// when the conversation never synced.
+	LastSyncAt *time.Time `json:"last_sync_at"`
+
+	// ErrorClass is the class of the conversation's last failed sync
+	// (its ingest state's error class); null when the last sync step did
+	// not fail.
+	ErrorClass *string `json:"error_class"`
+
+	// FetchedCount is the number of distinct messages fetched from the
+	// source and not since seen deleted (SR-2.2).
+	FetchedCount int64 `json:"fetched_count"`
+
+	// StoredCount is the number of items stored for the conversation.
+	StoredCount int64 `json:"stored_count"`
+
+	// Lag is admin-only (SR-14.2): nil, and the key absent, for every
+	// other audience. For admin it is present: now minus the newest
+	// stored item's timestamp in seconds, never capped, or null when no
+	// item is stored (a non-nil Lag with nil Seconds).
+	Lag *ConversationLag `json:"lag,omitempty"`
+}
+
+// UnmarshalJSON decodes a row, keeping a present null lag apart from an
+// absent one: "lag": null decodes to a non-nil Lag with nil Seconds, so
+// an admin row round-trips.
+func (c *ConversationStatus) UnmarshalJSON(b []byte) error {
+	type plain ConversationStatus
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	if _, ok := keys["lag"]; ok && p.Lag == nil {
+		p.Lag = &ConversationLag{}
+	}
+	*c = ConversationStatus(p)
+	return nil
+}
+
+// ConversationSnapshot is a conversation row's membership snapshot state.
+type ConversationSnapshot struct {
+	// Result is the last attempt's result: SnapshotNever, SnapshotOK or
+	// SnapshotFailed.
+	Result string `json:"result"`
+
+	// ErrorClass is a failed last attempt's error class; null otherwise.
+	ErrorClass *string `json:"error_class"`
+
+	// LastAttemptAt is the last attempt's time (UTC, to the second);
+	// null when none was made.
+	LastAttemptAt *time.Time `json:"last_attempt_at"`
+
+	// LastSuccessfulAt is the last successful snapshot's time (UTC, to
+	// the second); null when none succeeded.
+	LastSuccessfulAt *time.Time `json:"last_successful_at"`
+
+	// Complete is the completeness of the last successful snapshot; null
+	// when none succeeded.
+	Complete *bool `json:"complete"`
+
+	// AgeSeconds is now minus LastSuccessfulAt, in whole seconds; null
+	// when none succeeded.
+	AgeSeconds *int64 `json:"age_seconds"`
+}
+
+// ConversationLag is admin's lag value: Seconds is now minus the newest
+// stored item's timestamp, in whole seconds, never capped, and nil when
+// no item is stored, which serializes as null.
+type ConversationLag struct {
+	Seconds *int64
+}
+
+// MarshalJSON writes the seconds, or null when nothing is stored.
+func (l ConversationLag) MarshalJSON() ([]byte, error) {
+	if l.Seconds == nil {
+		return []byte("null"), nil
+	}
+	return []byte(strconv.FormatInt(*l.Seconds, 10)), nil
+}
+
+// UnmarshalJSON reads a number of seconds or null.
+func (l *ConversationLag) UnmarshalJSON(b []byte) error {
+	var v *int64
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	l.Seconds = v
+	return nil
 }
 
 // AdminSecretState is the admin secret's state on the wire (SR-15.1):

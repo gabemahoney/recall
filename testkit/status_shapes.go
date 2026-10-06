@@ -15,6 +15,7 @@ package testkit
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Top-level Status field names. Match the json tags on
@@ -730,3 +731,258 @@ func SupervisorTableDegradedDetail(missing ...string) string {
 
 // SupervisorTableColumns is the child table header, in column order.
 var SupervisorTableColumns = []string{"CHILD", "STATE", "RESTARTS_LAST_HOUR", "LAST_EXIT", "DETAIL"}
+
+// Caller-scoped blocks (SR-14.2, SR-18.3). In a connector deployment and
+// under a config problem every status carries the `caller` block, and an
+// accepted caller, admin and every disabled-mode non-admin caller also
+// carry the `conversations` rows they may see; open mode carries neither
+// (SR-14.1). The spellings match the json tags on
+// internal/availability.CallerStatus, CallerPoster, ConversationStatus
+// and ConversationSnapshot. Tests outside testkit name these keys, the
+// caller states, the backfill states and the snapshot results only
+// through these constants.
+const (
+	StatusFieldCaller        = "caller"
+	StatusFieldConversations = "conversations"
+
+	CallerFieldState                = "state"
+	CallerFieldPosterID             = "poster_id"
+	CallerFieldName                 = "name"
+	CallerFieldVisibleConversations = "visible_conversations"
+	CallerFieldWarning              = "warning"
+
+	ConversationFieldRef          = "ref"
+	ConversationFieldName         = "name"
+	ConversationFieldKind         = "kind"
+	ConversationFieldSnapshot     = "snapshot"
+	ConversationFieldBackfill     = "backfill"
+	ConversationFieldLastSyncAt   = "last_sync_at"
+	ConversationFieldErrorClass   = "error_class"
+	ConversationFieldFetchedCount = "fetched_count"
+	ConversationFieldStoredCount  = "stored_count"
+
+	// ConversationFieldLag is admin-only: present on every admin row
+	// (null when the conversation stores nothing) and absent from every
+	// other row.
+	ConversationFieldLag = "lag"
+
+	SnapshotFieldResult           = "result"
+	SnapshotFieldErrorClass       = "error_class"
+	SnapshotFieldLastAttemptAt    = "last_attempt_at"
+	SnapshotFieldLastSuccessfulAt = "last_successful_at"
+	SnapshotFieldComplete         = "complete"
+	SnapshotFieldAgeSeconds       = "age_seconds"
+)
+
+// Caller block state wire values. A refused or undeclared caller reads
+// StatusCallerMissing (nothing declared) or StatusCallerNotRecognized
+// (every other declaration, a wrong admin secret included).
+const (
+	StatusCallerMissing       = "missing"
+	StatusCallerNotRecognized = "not_recognized"
+	StatusCallerAccepted      = "accepted"
+	StatusCallerAdmin         = "admin"
+)
+
+// StatusCallerStates lists the four caller states, for tests that show
+// each one.
+var StatusCallerStates = []string{
+	StatusCallerMissing,
+	StatusCallerNotRecognized,
+	StatusCallerAccepted,
+	StatusCallerAdmin,
+}
+
+// StatusCallerZeroVisibleWarning is the caller block's fixed warning for
+// an accepted caller that sees no conversation. It is wire text: a test
+// pins availability.ZeroVisibleConversationsWarning to it.
+const StatusCallerZeroVisibleWarning = "this caller sees no conversation"
+
+// Conversation row wire values: the backfill states and the membership
+// snapshot results.
+const (
+	ConversationBackfillInProgress = "in_progress"
+	ConversationBackfillComplete   = "complete"
+
+	SnapshotResultNever  = "never"
+	SnapshotResultOK     = "ok"
+	SnapshotResultFailed = "failed"
+)
+
+// StatusAgeTolerance bounds how far the now-relative values of two
+// status reads of the same state (a row's lag and its snapshot age, in
+// seconds) may differ and still compare equal (CheckStatusEquivalence):
+// two reads moments apart measure them at different instants. Presence
+// and null are always compared exactly.
+const StatusAgeTolerance = 10 * time.Second
+
+// StatusKeysWith returns base followed by extra, as a new slice: the
+// composition rule for the per-tier key sets below (for example
+// StatusKeysWith(StatusTopLevelKeysAccepted, StatusFieldUpgrade) for an
+// accepted caller during an upgrade, or with StatusFieldConnectors for a
+// deployment with an enabled instance).
+func StatusKeysWith(base []string, extra ...string) []string {
+	return append(append([]string(nil), base...), extra...)
+}
+
+// CallerKeysStateOnly is the caller block's key set for every state but
+// accepted (missing, not_recognized, admin): the state alone.
+var CallerKeysStateOnly = []string{
+	CallerFieldState,
+}
+
+// CallerKeysAccepted is an accepted caller's block key set when it sees
+// at least one conversation. The name key is present (null when the
+// poster has none).
+var CallerKeysAccepted = []string{
+	CallerFieldState,
+	CallerFieldPosterID,
+	CallerFieldName,
+	CallerFieldVisibleConversations,
+}
+
+// CallerKeysAcceptedZeroVisible is an accepted caller's block key set
+// when it sees no conversation: CallerKeysAccepted plus the warning.
+var CallerKeysAcceptedZeroVisible = StatusKeysWith(CallerKeysAccepted, CallerFieldWarning)
+
+// ConversationKeysAccepted is the row key set every non-admin row
+// carries (an accepted caller's, and every disabled-mode non-admin
+// caller's): every column but lag, nullable ones as null.
+var ConversationKeysAccepted = []string{
+	ConversationFieldRef,
+	ConversationFieldName,
+	ConversationFieldKind,
+	ConversationFieldSnapshot,
+	ConversationFieldBackfill,
+	ConversationFieldLastSyncAt,
+	ConversationFieldErrorClass,
+	ConversationFieldFetchedCount,
+	ConversationFieldStoredCount,
+}
+
+// ConversationKeysAdmin is admin's row key set: the accepted columns
+// plus lag.
+var ConversationKeysAdmin = StatusKeysWith(ConversationKeysAccepted, ConversationFieldLag)
+
+// ConversationSnapshotKeys is a row's snapshot key set: every key is
+// always present, null when unknown.
+var ConversationSnapshotKeys = []string{
+	SnapshotFieldResult,
+	SnapshotFieldErrorClass,
+	SnapshotFieldLastAttemptAt,
+	SnapshotFieldLastSuccessfulAt,
+	SnapshotFieldComplete,
+	SnapshotFieldAgeSeconds,
+}
+
+// UpgradeProgressKeysRedacted is the `upgrade` sub-object's key set for
+// every audience the counts are withheld from (every non-admin caller in
+// a connector deployment or under a config problem): the in-progress
+// flag alone. Admin and open mode get UpgradeProgressKeys.
+var UpgradeProgressKeysRedacted = []string{
+	StatusFieldInProgress,
+}
+
+// Per-tier top-level key sets (SR-14.2), each for a deployment with no
+// enabled instance, no upgrade and no supervisor state; compose the
+// rest with StatusKeysWith (StatusFieldConnectors, StatusFieldUpgrade,
+// StatusFieldSupervisor). Each is an earlier Epic's set plus the
+// caller-scoped blocks.
+var (
+	// StatusTopLevelKeysEveryCaller is what every caller of an enforced
+	// connector deployment sees: the paths, the mode, the admin-secret
+	// block and the caller block. A refused or undeclared caller sees
+	// exactly this (StatusTopLevelKeysRefused), and so does an accepted
+	// caller that sees no conversation.
+	StatusTopLevelKeysEveryCaller = StatusKeysWith(StatusTopLevelKeysConnectorDeploymentAdminSecret, StatusFieldCaller)
+
+	// StatusTopLevelKeysRefused is a refused or undeclared caller's set
+	// outside disabled mode: service-level health and the caller block,
+	// no rows.
+	StatusTopLevelKeysRefused = StatusTopLevelKeysEveryCaller
+
+	// StatusTopLevelKeysAccepted is an accepted caller's set when it
+	// sees at least one conversation: the every-caller set plus its
+	// rows.
+	StatusTopLevelKeysAccepted = StatusKeysWith(StatusTopLevelKeysEveryCaller, StatusFieldConversations)
+
+	// StatusTopLevelKeysAdmin is admin's set when at least one
+	// conversation is included. Admin rows differ from accepted rows
+	// only below the top level (ConversationKeysAdmin), as the upgrade
+	// object does (UpgradeProgressKeys).
+	StatusTopLevelKeysAdmin = StatusKeysWith(StatusTopLevelKeysEveryCaller, StatusFieldConversations)
+
+	// StatusTopLevelKeysDisabledEveryCaller is what every caller of a
+	// disabled-mode deployment sees: the disabled set, the admin-secret
+	// block and the caller block. With no included conversation every
+	// caller sees exactly this.
+	StatusTopLevelKeysDisabledEveryCaller = StatusKeysWith(StatusTopLevelKeysDisabledAdminSecret, StatusFieldCaller)
+
+	// StatusTopLevelKeysDisabledRows is the set of every disabled-mode
+	// caller, admin or not, when at least one conversation is included:
+	// every caller sees every row.
+	StatusTopLevelKeysDisabledRows = StatusKeysWith(StatusTopLevelKeysDisabledEveryCaller, StatusFieldConversations)
+
+	// StatusTopLevelKeysConfigProblemCaller is a non-admin caller's set
+	// under a config problem (and admin's when no conversation is
+	// included): the config-problem set, the admin-secret block and the
+	// caller block. Admin with an included conversation adds
+	// StatusFieldConversations.
+	StatusTopLevelKeysConfigProblemCaller = StatusKeysWith(StatusTopLevelKeysConfigProblemAdminSecret, StatusFieldCaller)
+
+	// StatusTopLevelKeysVisibilityConfigMissingCaller is a non-admin
+	// caller's set with visibility.yaml missing: the same keys as
+	// StatusTopLevelKeysConfigProblemCaller (only the mode differs).
+	StatusTopLevelKeysVisibilityConfigMissingCaller = StatusKeysWith(StatusTopLevelKeysVisibilityConfigMissingAdminSecret, StatusFieldCaller)
+
+	// StatusTopLevelKeysOpenMode is open mode's set: the 237ea59 set,
+	// unchanged for every caller and declaration. Supervisor state adds
+	// StatusFieldSupervisor (StatusTopLevelKeysWithSupervisor) and an
+	// upgrade StatusFieldUpgrade (StatusTopLevelKeysWithUpgrade); nothing
+	// else is ever added.
+	StatusTopLevelKeysOpenMode = StatusTopLevelKeysNoUpgrade
+)
+
+// StatusScopedKeys lists every key the caller-scoped work added to the
+// status (the caller and conversations blocks): none may appear in open
+// mode.
+var StatusScopedKeys = []string{
+	StatusFieldCaller,
+	StatusFieldConversations,
+}
+
+// Caller and conversation table rendering (`recall status` without
+// --json). After the connector table and before the supervisor block:
+// one line StatusTableCallerPrefix + state (an accepted caller's adds
+// StatusTableCallerPosterFormat), then StatusTableCallerWarningPrefix +
+// the warning when it carries one, then, when rows are shown, a header
+// row with ConversationTableColumns (plus ConversationTableLagColumn when
+// the rows carry lag), then one row per conversation. Absent values
+// render as ConversationTableEmptyCell, times as RFC 3339 and ages as
+// whole seconds with ConversationTableSecondsSuffix.
+const (
+	StatusTableCallerPrefix        = "caller: "
+	StatusTableCallerWarningPrefix = "caller warning: "
+
+	// StatusTableCallerPosterFormat follows the state on an accepted
+	// caller's line: poster ID, current name (ConversationTableEmptyCell
+	// when it has none) and visible-conversation count.
+	StatusTableCallerPosterFormat = ", poster %s, name %s, visible conversations %d"
+
+	ConversationTableEmptyCell     = "-"
+	ConversationTableSecondsSuffix = "s"
+	ConversationTableLagColumn     = "LAG"
+
+	// StatusTableUpgradeInProgress is the upgrade line when no counts
+	// are shown (withheld from the caller, or not yet counted), and
+	// StatusTableUpgradeCountsFormat the line with them.
+	StatusTableUpgradeInProgress   = "upgrade: in progress"
+	StatusTableUpgradeCountsFormat = "upgrade: re-embedded %d of %d"
+)
+
+// ConversationTableColumns is the conversation table header without the
+// admin-only LAG column, in column order.
+var ConversationTableColumns = []string{
+	"CONVERSATION", "NAME", "KIND", "SNAPSHOT", "SNAPSHOT_ERROR", "COMPLETE",
+	"LAST_SNAPSHOT", "SNAPSHOT_AGE", "BACKFILL", "LAST_SYNC", "ERROR", "FETCHED", "STORED",
+}

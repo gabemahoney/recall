@@ -2,9 +2,11 @@ package core
 
 // The visibility decision (SR-12.1, SR-12.4, SR-12.5).
 //
-// Every core read entry point (Query, QueryPage, QueryPageStateDir), the
-// caller write (Annotate, AnnotateStateDir) and Status take a Visibility
-// as a required parameter. A decision is one of three things:
+// Every core read entry point (Query, QueryPage, QueryPageStateDir) and
+// the caller write (Annotate, AnnotateStateDir) take a Visibility as a
+// required parameter. (Status takes a StatusAudience instead, built by the
+// same caller classification: audience.go.) A decision is one of three
+// things:
 //
 //   - open (OpenVisibility): an explicit choice meaning every row is
 //     visible, today's behaviour;
@@ -23,10 +25,7 @@ package core
 // The zero Visibility is "no decision". It is never read as open: an
 // entry point that receives it returns *MissingVisibilityError before any
 // data read. Open mode is itself an explicit decision; there is no
-// implicit see-everything default. Status is the one exception to the
-// error: it always answers (SR-14.1), so it treats a missing (or gated)
-// decision like a restricted one and withholds its message-derived
-// numbers instead.
+// implicit see-everything default.
 //
 // # Where it is enforced
 //
@@ -95,10 +94,10 @@ type Visibility struct {
 }
 
 // OpenVisibility returns the explicit open decision: every row is
-// visible. The paths that are open by design pass it (status until it is
-// caller-scoped, legacy forget, the eval tools), as do testkit and
-// in-process suites. No message read or annotate seam builds it: they pass
-// GatedVisibility, whose gate yields it where it applies.
+// visible. The paths that are open by design pass it (legacy forget, the
+// eval tools), as do testkit and in-process suites. No message read or
+// annotate seam builds it: they pass GatedVisibility, whose gate yields
+// it where it applies.
 func OpenVisibility() Visibility {
 	return Visibility{kind: visibilityOpen}
 }

@@ -89,7 +89,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	for _, o := range opts {
 		o(&gateCfg)
 	}
-	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, gateCfg.deployment)
+	vis, aud, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, gateCfg.deployment)
 	if err != nil {
 		var refusal *AccessRefusalError
 		if errors.As(err, &refusal) && accessRefusalLogged(req, refusal, opts) {
@@ -352,9 +352,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// MaxInt items is physically impossible, so the budget can never be the
 	// binding stop and moreBeyondBudget can never be owed.
 	widened := append([]QueryOption(nil), opts...)
-	// The gate ran above: Query runs under its outcome (vis) and does
-	// not run it again.
-	widened = append(widened, withRetrievalLimit(retrievalLimit), withoutAccessGate())
+	// The gate ran above: Query runs under its outcome (vis) and the
+	// caller's audience, and does not run it again.
+	widened = append(widened, withRetrievalLimit(retrievalLimit), withoutAccessGate(aud))
 	// Arm the SR-5.3 decay stage from the normalized-query blob so
 	// resumed pages decay against the same half-life the fresh query
 	// captured. refTime is the frozen page-1 instant round-tripped via
@@ -532,7 +532,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 // under the gate's outcome, without running the gate again.
 func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// The access gate refuses before the store is opened.
-	vis, err := checkQueryAccessStateDir(ctx, stateDir, req, vis, opts)
+	vis, aud, err := checkQueryAccessStateDir(ctx, stateDir, req, vis, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +545,7 @@ func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vi
 		return nil, err
 	}
 	defer func() { _ = s.Close() }()
-	gated := append(append([]QueryOption(nil), opts...), withoutAccessGate())
+	gated := append(append([]QueryOption(nil), opts...), withoutAccessGate(aud))
 	return QueryPage(ctx, s, req, vis, gated...)
 }
 

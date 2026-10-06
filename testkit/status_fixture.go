@@ -1,0 +1,238 @@
+package testkit
+
+// The connector-deployment status fixture (SR-14.2, SR-14.3, SR-18.3):
+// a prepared JSONL connector deployment whose included conversations sit
+// in every state a status row shows, served by the real `recall serve`
+// and read through the real CLI and MCP. It is a MatrixDeployment
+// (visibility_matrix_harness.go), so every runner, caller and restart
+// helper of the matrix applies to it unchanged.
+//
+// # The prepared state
+//
+// StartStatusDeployment loads the JSONL main fixture as instance
+// JSONLInstance by one in-process cycle on a test clock at
+// ContractEpoch, adds the never-snapshotted admin-only population
+// (AdminOnlyNeverSnapshotted), then moves the clock to StatusFixtureFreshAge
+// before the wall clock and, through the instance's core handle (the
+// cycle runner's own calls, never ad hoc SQL), leaves the included
+// conversations in these states:
+//
+//   - fresh: channel one, the DM and StatusFixtureEmptyConversation,
+//     snapshotted complete at the moved clock. Bot one is a member of
+//     all three, so it sees exactly StatusFixtureBotOneRefs;
+//   - stale: channel two and the no-bot conversation keep their
+//     ContractEpoch snapshot, far older than any membership_max_age.
+//     Bot two is a member of channel two only, so it sees nothing (the
+//     zero-visible caller);
+//   - never successfully snapshotted: JSONLNeverSnapshottedConversation,
+//     included again with its stored messages and its one failed
+//     attempt (snapshot result failed, no successful snapshot);
+//   - no stored items: StatusFixtureEmptyConversation, declared and
+//     snapshotted but holding no message (stored count 0, null lag).
+//
+// Every queue is then drained with the existing fakes. The deployment's
+// connectors.yaml names the instance disabled (ConnectorsSingleDisabled),
+// so serve runs no cycle and the state stays exactly as prepared for the
+// deployment's life: two reads moments apart differ only in the
+// now-relative lag and snapshot age (StatusAgeTolerance). The
+// connector health block is therefore absent (it lists enabled
+// instances only). To have serve write state instead, a test replaces
+// connectors.yaml with an enabled instance over SourcePath
+// (ConnectorsSingle, at the default cycle interval) and restarts: serve's
+// first cycle then re-snapshots the main fixture's conversations at wall
+// time and excludes the two the source does not declare.
+//
+// The fresh snapshots are stamped when the deployment is prepared, so a
+// test reads them well within the default membership_max_age.
+//
+// visibility.yaml defaults to VisibilityEnforced: no grants, no human
+// callers, so the human is a non-allowlisted caller. The secrets file
+// holds a run-time admin secret (WriteSecretsFile); declare it only
+// through MatrixDeployment.Admin. SeedUpgrade writes a durable
+// upgrade-in-progress row; call it after serve started, as the
+// open-mode upgrade tests do (a row present at serve's start routes
+// serve to resume an upgrade).
+//
+// The fixture's one new distinctive literal (the empty conversation's
+// ID) is registered in the SR-10.1 deny-set (AllStatusFixtureLiterals,
+// see lint_test.go); its name carries the JSONL name stem.
+
+import (
+	"context"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
+)
+
+// The status fixture's included conversation with no stored items.
+const (
+	// StatusFixtureEmptyConversation is its native ID, in the JSONL
+	// instance.
+	StatusFixtureEmptyConversation = "C0EXAMPLE21"
+	// StatusFixtureEmptyConversationName is its name.
+	StatusFixtureEmptyConversationName = "corvantine-hollow"
+)
+
+// StatusFixtureEmptyMembers are its current members: bot one and the
+// human.
+var StatusFixtureEmptyMembers = []string{JSONLBotOne, JSONLHuman}
+
+// StatusFixtureFreshAge is how long before the wall clock, at
+// preparation, the fresh snapshots are stamped: positive, so every fresh
+// row has a snapshot age, and far below the default membership_max_age.
+const StatusFixtureFreshAge = time.Minute
+
+// AllStatusFixtureLiterals enumerates the fixture's distinctive literals
+// for the SR-10.1 deny-set.
+var AllStatusFixtureLiterals = []string{StatusFixtureEmptyConversation}
+
+// Conversation references of the status fixture, each sorted bytewise as
+// status rows are.
+var (
+	// StatusFixtureRefs are every included conversation: admin's rows,
+	// and every disabled-mode caller's.
+	StatusFixtureRefs = sortedRefs(JSONLChannelOne, JSONLChannelTwo, JSONLDM, JSONLNoBotConversation,
+		JSONLNeverSnapshottedConversation, StatusFixtureEmptyConversation)
+
+	// StatusFixtureBotOneRefs are bot one's visible conversations: its
+	// fresh memberships.
+	StatusFixtureBotOneRefs = sortedRefs(JSONLChannelOne, JSONLDM, StatusFixtureEmptyConversation)
+
+	// StatusFixtureFreshRefs are the conversations snapshotted fresh.
+	StatusFixtureFreshRefs = StatusFixtureBotOneRefs
+
+	// StatusFixtureStaleRefs are the conversations whose only snapshot
+	// is the stale ContractEpoch one.
+	StatusFixtureStaleRefs = sortedRefs(JSONLChannelTwo, JSONLNoBotConversation)
+)
+
+// StatusFixtureConversationNames are the names of the fixture's named
+// conversations (the DM and the group DM have none), for scans proving a
+// refused caller's output names no conversation.
+var StatusFixtureConversationNames = []string{
+	JSONLChannelOneName,
+	JSONLChannelTwoName,
+	JSONLNeverSnapshottedConversationName,
+	StatusFixtureEmptyConversationName,
+}
+
+// sortedRefs returns the JSONL conversation references of natives,
+// sorted bytewise.
+func sortedRefs(natives ...string) []string {
+	out := make([]string, 0, len(natives))
+	for _, n := range natives {
+		out = append(out, JSONLConversationRef(n))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// StartStatusDeployment prepares the status fixture (see the file
+// comment) in a new deployment owned by tb and, unless opts.NoStart,
+// starts serve and waits for it to be ready. opts.Visibility replaces
+// the default VisibilityEnforced; opts.QueryLog applies as for
+// StartVisibilityMatrix; opts.Membership must be MatrixMembershipFresh
+// (the fixture fixes its own freshness).
+func StartStatusDeployment(tb testing.TB, opts MatrixOptions) *MatrixDeployment {
+	tb.Helper()
+	if opts.Membership != MatrixMembershipFresh {
+		tb.Fatalf("testkit.StartStatusDeployment: the status fixture fixes its own membership freshness")
+	}
+	d := newMatrixDeployment(tb, prepareStatusTemplate(tb), opts.QueryLog, false)
+	d.static = true
+	d.Connectors().Write(tb, d.StateDir)
+	vis := VisibilityEnforced()
+	if opts.Visibility != nil {
+		vis = *opts.Visibility
+	}
+	vis.Write(tb, d.StateDir)
+	if !opts.NoStart {
+		d.Start(tb)
+	}
+	return d
+}
+
+// SeedUpgrade writes the durable upgrade-in-progress row (done of total)
+// into the deployment's database through SeedUpgradeState, with serve
+// running or not: every later status, query and annotate reads it.
+func (d *MatrixDeployment) SeedUpgrade(tb testing.TB, done, total int) {
+	tb.Helper()
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatalf("testkit: SeedUpgrade: open store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	SeedUpgradeState(tb, s.DB(), done, total)
+}
+
+// prepareStatusTemplate builds the status fixture's state directory (see
+// the file comment) under tb and returns it as file bytes. It is built
+// per deployment, never cached, so its fresh snapshots are always
+// StatusFixtureFreshAge old when the deployment starts.
+func prepareStatusTemplate(tb testing.TB) *matrixTemplate {
+	tb.Helper()
+	clock := NewTestClock(time.Time{})
+	h := Load(tb, Options{
+		StateDir:  tb.TempDir(),
+		JSONL:     &JSONLOptions{Clock: clock},
+		AdminOnly: []AdminOnlyPopulation{AdminOnlyNeverSnapshotted},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
+	defer cancel()
+
+	freshAt := time.Now().UTC().Add(-StatusFixtureFreshAge).Truncate(time.Second)
+	clock.Advance(freshAt.Sub(clock.Now()))
+
+	ci := h.JSONL.Instance()
+	included, err := ci.IncludedConversations(ctx)
+	if err != nil {
+		tb.Fatalf("testkit: status fixture: included conversations: %v", err)
+	}
+	convs := make([]ingest.Conversation, 0, len(included)+2)
+	for _, c := range included {
+		convs = append(convs, ingest.Conversation{ID: c.NativeID, Name: c.Name, Kind: ingest.ConversationKind(c.Kind)})
+	}
+	convs = append(convs,
+		ingest.Conversation{ID: JSONLNeverSnapshottedConversation, Name: JSONLNeverSnapshottedConversationName, Kind: ingest.ConversationPublicChannel},
+		ingest.Conversation{ID: StatusFixtureEmptyConversation, Name: StatusFixtureEmptyConversationName, Kind: ingest.ConversationPrivateChannel},
+	)
+	if err := ci.SyncConversations(ctx, convs); err != nil {
+		tb.Fatalf("testkit: status fixture: include the conversations: %v", err)
+	}
+	for _, m := range []struct {
+		id      string
+		members []string
+	}{
+		{JSONLChannelOne, JSONLChannelOneMembers},
+		{JSONLDM, JSONLDMMembers},
+		{StatusFixtureEmptyConversation, StatusFixtureEmptyMembers},
+	} {
+		if _, err := ci.ApplyMembership(ctx, m.id, ingest.MembershipReport{Members: m.members, Complete: true}); err != nil {
+			tb.Fatalf("testkit: status fixture: snapshot %s: %v", m.id, err)
+		}
+	}
+	h.JSONL.DrainQueues(tb)
+
+	items := h.JSONL.Items(tb)
+	adminOnly := make(map[AdminOnlyPopulation][]coretype.Item, len(h.AdminOnly))
+	for p, its := range h.AdminOnly {
+		adminOnly[p] = append([]coretype.Item(nil), its...)
+	}
+	source, err := os.ReadFile(h.JSONL.Path)
+	if err != nil {
+		tb.Fatalf("testkit: status fixture: read prepared source: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		tb.Fatalf("testkit: status fixture: close prepared store: %v", err)
+	}
+	files, err := readTree(h.StateDir)
+	if err != nil {
+		tb.Fatalf("testkit: status fixture: read prepared state directory: %v", err)
+	}
+	return &matrixTemplate{files: files, source: source, items: items, adminOnly: adminOnly, preparedAt: freshAt}
+}

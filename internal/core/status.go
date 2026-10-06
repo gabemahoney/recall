@@ -53,35 +53,39 @@ type StatusProvider interface {
 }
 
 // Status returns the current SR-8 status by fanning out through the
-// provider. Bindings (MCP recall_status, CLI `recall
-// status`) call this rather than availability.Probes.Status directly
-// so the core stays the single import surface every binding shares
-// (SR-7.2). The core adds only the deployment state and the
-// visibility withholding described below; the fan-out discipline
-// (concurrency, per-probe timeouts, aggregation) is owned by the
-// availability package.
+// provider, scoped to aud (SR-14.1, SR-14.2). Bindings (MCP recall_status,
+// CLI `recall status`) call this rather than availability.Probes.Status
+// directly so the core stays the single import surface every binding
+// shares (SR-7.2). The fan-out discipline (concurrency, per-probe
+// timeouts, aggregation) is owned by the availability package; this
+// function owns the scoping, in one place, for every audience:
 //
-// opts add the deployment state (WithStatusDeployment): the mode and
-// any config problem, present only in a connector deployment or under a
-// config error, and the admin-secret state, present in the same two
-// states (SR-14.2, SR-15.1). Without it, or in open mode, the status is
-// exactly the provider's (SR-14.1).
+//   - every caller: the path states and reasons, the supervisor block,
+//     the mode, its warnings and any config problem (including
+//     "visibility config missing"), the admin-secret state, per-instance
+//     connector health (which carries no conversation identity) and the
+//     upgrade in-progress flag;
+//   - open mode: the provider's status exactly, nothing added (SR-14.1);
+//   - admin: a caller block (admin), every included conversation's row
+//     with lag, and the upgrade done and total counts;
+//   - accepted: a caller block with its poster ID, current name and
+//     visible-conversation count (the number of rows shown, with the
+//     fixed warning at zero), and the rows of its visible set;
+//   - disabled mode, non-admin: every row, with the accepted columns, and
+//     a caller block with the identity result enforced mode would give;
+//   - refused or undeclared, outside disabled mode: a caller block
+//     (missing, or not_recognized for every other declaration) and
+//     nothing more.
 //
-// vis is the caller's visibility decision (SR-12.1, SR-12.4 item 10),
-// required. Status always answers (SR-14.1): a missing decision is never
-// an error, and it is never read as open. Under the open decision the
-// status is exactly the provider's status, with the deployment's mode
-// and config problem when a deployment is passed. Under any other
-// decision (restricted, empty or missing) the status carries no
-// message-derived number: the upgrade re-embed done and total counts are
-// withheld (see withholdUpgradeCounts). The mode, config problem,
-// supervisor block and connector health are not message-derived and pass
-// through unchanged under every decision.
-func Status(ctx context.Context, prov StatusProvider, vis Visibility, opts ...StatusOption) availability.Status {
-	var cfg statusConfig
-	for _, o := range opts {
-		o(&cfg)
-	}
+// Every audience but admin and open mode goes through withholdAdminOnly,
+// so no upgrade count reaches it in any field or reason. Lag and the
+// snapshot age are measured on the deployment's clock (Deployment.Clock).
+//
+// Status always answers (SR-14.1): it never errors and never refuses.
+// The zero StatusAudience has no deployment; it is never read as open, and
+// gets the provider's status with every admin-only field withheld and
+// nothing added.
+func Status(ctx context.Context, prov StatusProvider, aud StatusAudience) availability.Status {
 	var st availability.Status
 	if prov == nil {
 		// A nil provider means the binding has not wired availability
@@ -95,39 +99,61 @@ func Status(ctx context.Context, prov StatusProvider, vis Visibility, opts ...St
 	} else {
 		st = prov.Status(ctx)
 	}
-	if cfg.deployment != nil {
-		st.Mode = cfg.deployment.Mode()
-		st.ModeWarnings = cfg.deployment.StatusModeWarnings()
-		st.ConfigProblem = cfg.deployment.StatusConfigProblem()
-		st.AdminSecret = cfg.deployment.StatusAdminSecret()
-	}
-	if !vis.IsOpen() {
-		st = withholdUpgradeCounts(st)
-	}
-	return st
+	return aud.scope(st)
 }
 
-// withholdUpgradeCounts removes the only message-derived numbers status
-// carries, the upgrade re-embed done and total counts, for a caller whose
-// decision is not open (SR-12.4 item 10):
+// scope applies the audience's view to the provider's status st (see
+// Status). st is a value and every block it changes is replaced, never
+// written through, so the provider's status is never mutated.
+func (aud StatusAudience) scope(st availability.Status) availability.Status {
+	d := aud.deployment
+	if d == nil {
+		return withholdAdminOnly(st)
+	}
+	if aud.caller.kind == audienceOpen {
+		return st
+	}
+	st.Mode = d.Mode()
+	st.ModeWarnings = d.StatusModeWarnings()
+	st.ConfigProblem = d.StatusConfigProblem()
+	st.AdminSecret = d.StatusAdminSecret()
+	now := d.now()
+	if len(aud.rows) > 0 {
+		st.Conversations = make([]availability.ConversationStatus, len(aud.rows))
+		for i, r := range aud.rows {
+			st.Conversations[i] = statusConversation(r, now)
+		}
+	}
+	st.Caller = aud.caller.statusCaller(len(st.Conversations))
+	if aud.caller.kind == audienceAdmin {
+		return st
+	}
+	return withholdAdminOnly(st)
+}
+
+// withholdAdminOnly is the one admin-only field selection (SR-14.2): it
+// removes from st every field reserved for admin, for every audience but
+// admin and open mode. Epics 19 and 20 add the Slack per-method request
+// counts and the poster IDs behind each DM-list warning here.
 //
-//   - the upgrade block keeps in_progress and reports done and total as
-//     0, the values the block carries before the upgrade has counted its
-//     work, so the JSON key set is unchanged;
-//   - a path reason derived from the upgrade (availability.FormatUpgradeReason,
-//     "upgrade in progress: re-embedded X of Y") falls back to the bare
-//     availability.ReasonUpgradeInProgress, the reason
-//     FormatUpgradeReason itself renders when no total is known.
+//   - the upgrade block keeps in_progress and withholds done and total
+//     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
+//   - a path reason derived from the upgrade falls back to the bare
+//     availability.ReasonUpgradeInProgress (withholdUpgradeReason);
+//   - each conversation row loses its lag.
 //
-// Every other field is returned as is. st is a value, and the upgrade
-// block is replaced rather than written through, so the provider's
-// status is never mutated.
-func withholdUpgradeCounts(st availability.Status) availability.Status {
+// Every other field is returned as is. The upgrade block is replaced
+// rather than written through, and the rows st carries were built for
+// this call.
+func withholdAdminOnly(st availability.Status) availability.Status {
 	if st.Upgrade != nil {
-		st.Upgrade = &availability.UpgradeProgress{InProgress: st.Upgrade.InProgress}
+		st.Upgrade = &availability.UpgradeProgress{InProgress: st.Upgrade.InProgress, CountsWithheld: true}
 	}
 	st.Query.Reason = withholdUpgradeReason(st.Query.Reason)
 	st.Ingest.Reason = withholdUpgradeReason(st.Ingest.Reason)
+	for i := range st.Conversations {
+		st.Conversations[i].Lag = nil
+	}
 	return st
 }
 
@@ -141,24 +167,6 @@ func withholdUpgradeReason(reason string) string {
 		return availability.ReasonUpgradeInProgress
 	}
 	return reason
-}
-
-// StatusOption tunes one Status call.
-type StatusOption func(*statusConfig)
-
-type statusConfig struct {
-	// deployment, when non-nil, is the resolved deployment whose mode
-	// and config problem the status reports.
-	deployment *Deployment
-}
-
-// WithStatusDeployment adds the resolved deployment's mode, config
-// problem and admin-secret state to the status. One-shot `recall status`
-// passes the state it resolved (and the admin secret it loaded) for this
-// invocation; serve's recall_status passes the state serve resolved and
-// loaded at start.
-func WithStatusDeployment(d Deployment) StatusOption {
-	return func(c *statusConfig) { c.deployment = &d }
 }
 
 // AvailabilityChecker is the narrow interface the query-refusal gate
@@ -269,6 +277,15 @@ func (e *IngestRefusalError) Unwrap() error { return ErrIngestRefused }
 // its body so the "identical reason across entry points" property
 // holds by construction.
 func checkIngestGate(ctx context.Context, c IngestChecker) error {
+	return checkCallerIngestGate(ctx, c, false)
+}
+
+// checkCallerIngestGate is checkIngestGate for annotate, the one ingest
+// entry point a caller reaches: when withhold is set (the caller's
+// audience may not see the upgrade counts, SR-14.2) an upgrade reason is
+// the bare availability.ReasonUpgradeInProgress. Every other reason, and
+// every reason when withhold is unset, is verbatim.
+func checkCallerIngestGate(ctx context.Context, c IngestChecker, withhold bool) error {
 	if c == nil {
 		return nil
 	}
@@ -276,22 +293,30 @@ func checkIngestGate(ctx context.Context, c IngestChecker) error {
 	if !refuse {
 		return nil
 	}
+	if withhold {
+		reason = withholdUpgradeReason(reason)
+	}
 	return &IngestRefusalError{Reason: reason}
 }
 
 // checkAvailabilityGate is the single point of gate enforcement. When
 // no checker is configured the gate is a no-op; otherwise it consults
 // the checker and, on refusal, returns *QueryRefusalError with the
-// verbatim reason string. Every mode (browse, lexical, semantic,
-// hybrid) inherits the same call site inside Query so the "identical
-// reason across modes" property holds by construction.
-func checkAvailabilityGate(ctx context.Context, cfg queryConfig) error {
+// verbatim reason string, except that when withhold is set (the caller's
+// audience may not see the upgrade counts, SR-14.2) an upgrade reason is
+// the bare availability.ReasonUpgradeInProgress. Every mode (browse,
+// lexical, semantic, hybrid) inherits the same call site inside Query so
+// the "identical reason across modes" property holds by construction.
+func checkAvailabilityGate(ctx context.Context, cfg queryConfig, withhold bool) error {
 	if cfg.availability == nil {
 		return nil
 	}
 	reason, refuse := cfg.availability.QueryRefusalReason(ctx)
 	if !refuse {
 		return nil
+	}
+	if withhold {
+		reason = withholdUpgradeReason(reason)
 	}
 	return &QueryRefusalError{Reason: reason}
 }

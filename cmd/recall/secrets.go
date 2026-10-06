@@ -273,14 +273,14 @@ func loadExposureSecrets(stateDir string) (*config.SecretsFile, *config.SecretMa
 // both renderings plus every stderr line.
 //
 // caller is the run's declaration (the zero value when undeclared, the
-// admin secret for the "as admin" run). `recall status` takes no caller
-// today, so it is not used yet; it is the seam that keeps the "as admin"
-// location truthful once status output depends on the caller. It is
-// never printed (core.CallerDeclaration renders only the placeholder).
+// admin secret for the "as admin" run), and the status is scoped to it
+// exactly as `recall status` scopes it (SR-14.2): the "as admin" run
+// produces admin's status, every conversation row and its lag included.
+// It is never printed (core.CallerDeclaration renders only the
+// placeholder).
 func cliStatusOutput(ctx context.Context, stateDir string, caller core.CallerDeclaration) exposure.StatusOutput {
-	_ = caller // seam: status is not caller-scoped yet
 	var out, errOut bytes.Buffer
-	status, err := buildStatus(ctx, stateDir, true, &errOut)
+	status, err := buildStatus(ctx, stateDir, true, caller, &errOut)
 	if err != nil {
 		if errors.Is(err, core.ErrNoDatabase) {
 			return exposure.StatusOutput{Reason: exposure.ReasonNoDatabase}

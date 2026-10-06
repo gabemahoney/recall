@@ -9,15 +9,18 @@ package main
 // # Two render modes, one logical shape
 //
 // The table mode is the operator affordance: one row per path plus an
-// optional upgrade progress line, then, only in a connector deployment
+// optional upgrade progress line (without counts when they are withheld
+// from the caller), then, only in a connector deployment
 // or under a config problem, the mode line, one line per mode warning
 // (disabled mode) and any config-problem line,
 // then, in a connector deployment or under a config problem, the
 // admin-secret line, then,
 // only in a connector deployment with an enabled instance, the
-// connector health table, then, only when a supervisor has written
-// state to the state directory, the supervisor block (verdict line and
-// one row per child). The --json mode emits the shared
+// connector health table, then, in a connector deployment or under a
+// config problem, the caller line (and its zero-count warning) and the
+// conversation rows the caller may see, then, only when a supervisor has
+// written state to the state directory, the supervisor block (verdict
+// line and one row per child). The --json mode emits the shared
 // availability.Status struct verbatim (SR-5.5 single serialization
 // source). Both carry byte-identical logical content — reasons and
 // state names come from availability.Reason* / availability.PathState
@@ -57,7 +60,11 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"When an upgrade is in progress the reason includes the re-embed progress fraction. " +
 			"A one-shot CLI has no ingest tail — the ingest row reports down with the tail-unavailable reason when the process runs alone; " +
 			"a resident `recall serve` against the same state directory serves live tail signals via its own status surface. " +
-			"The tail signal does not apply when only connector instances are configured (no legacy Slack tail).",
+			"The tail signal does not apply when only connector instances are configured (no legacy Slack tail). " +
+			"In a connector deployment, and whenever a recall config file is invalid, what status shows depends on the caller " +
+			"(--principal or --principal-env): every caller sees service-level health and a caller block; an accepted caller also sees " +
+			"one row per conversation it can see (in disabled mode, every row); admin sees every row with its lag, and the upgrade progress counts. " +
+			"Status always exits 0, whoever the caller is.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -66,7 +73,11 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			status, err := buildStatus(cmd.Context(), stateDir, false, stderr)
+			// The caller's declaration (--principal / --principal-env),
+			// resolved once before RunE; core's caller classification is
+			// its only reader. It scopes what status shows, never whether
+			// status answers.
+			status, err := buildStatus(cmd.Context(), stateDir, false, flags.callerDeclaration(), stderr)
 			if err != nil {
 				return err
 			}
@@ -82,10 +93,10 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-// buildStatus produces the CLI status for stateDir: the one pipeline
-// behind `recall status` and the secrets-exposure check's CLI status.
-// Its stderr lines (the admin secret's fixed message, probe warnings)
-// go to stderr.
+// buildStatus produces the CLI status for stateDir, scoped to caller:
+// the one pipeline behind `recall status` and the secrets-exposure
+// check's CLI status. Its stderr lines (the admin secret's fixed message,
+// probe warnings) go to stderr.
 //
 // readOnly is the exposure check's mode, which must write nothing: the
 // deployment is resolved without setting the latch
@@ -93,7 +104,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // read-only (serve.WithOneshotReadOnly), so a state directory with no
 // database is an error wrapping core.ErrNoDatabase. The status is the
 // same either way.
-func buildStatus(ctx context.Context, stateDir string, readOnly bool, stderr io.Writer) (availability.Status, error) {
+func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller core.CallerDeclaration, stderr io.Writer) (availability.Status, error) {
 	// SR-13 deployment, resolved on every invocation like any one-shot
 	// command (outside readOnly it may set the latch). Status never
 	// refuses on it (SR-14.1): a config problem is reported, with the
@@ -120,13 +131,14 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, stderr io.
 	}
 	defer func() { _ = av.Close() }()
 
-	// SR-12.1 visibility decision: the CLI status's one seam for it. It
-	// stays the explicit open decision, under which status is unchanged:
-	// status takes no caller declaration, and caller-scoped status is
-	// later work (Epic 14). Message reads and annotate pass the gate's
-	// outcome instead (GatedVisibility).
-	vis := core.OpenVisibility()
-	return core.Status(ctx, av.Provider, vis, core.WithStatusDeployment(deployment)), nil
+	// SR-14.2 caller scoping: the CLI status's one seam for it. Core
+	// classifies the declaration in this invocation's deployment (admin
+	// first, under a config error too), resolves it against the database
+	// as it is now and reads the conversation rows it may see, all from
+	// the one-shot store. The binding computes no scoping; status never
+	// refuses.
+	aud := av.StatusAudience(ctx, deployment, caller)
+	return core.Status(ctx, av.Provider, aud), nil
 }
 
 // renderStatusJSON emits the shared availability.Status struct
@@ -161,7 +173,7 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 		return err
 	}
 	if s.Upgrade != nil && s.Upgrade.InProgress {
-		if s.Upgrade.Total > 0 {
+		if s.Upgrade.Total > 0 && !s.Upgrade.CountsWithheld {
 			if _, err := fmt.Fprintf(w, "upgrade: re-embedded %d of %d\n", s.Upgrade.Done, s.Upgrade.Total); err != nil {
 				return err
 			}
@@ -177,7 +189,110 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	if err := renderConnectorTable(w, s.Connectors); err != nil {
 		return err
 	}
+	if err := renderCallerLines(w, s.Caller); err != nil {
+		return err
+	}
+	if err := renderConversationTable(w, s.Conversations); err != nil {
+		return err
+	}
 	return renderSupervisorTable(w, s.Supervisor)
+}
+
+// renderCallerLines appends the caller block (SR-14.2) after the
+// connector table: "caller: <state>", and for an accepted caller its
+// poster ID, current name ("-" when it has none) and visible-conversation
+// count, then "caller warning: <warning>" when the block carries the
+// zero-count warning. A nil block (open mode) writes nothing.
+func renderCallerLines(w io.Writer, c *availability.CallerStatus) error {
+	if c == nil {
+		return nil
+	}
+	line := "caller: " + c.State.String()
+	if p := c.CallerPoster; p != nil {
+		line += fmt.Sprintf(", poster %s, name %s, visible conversations %d", p.PosterID, dashIfNil(p.Name), p.VisibleConversations)
+	}
+	if _, err := fmt.Fprintln(w, line); err != nil {
+		return err
+	}
+	if p := c.CallerPoster; p != nil && p.Warning != "" {
+		if _, err := fmt.Fprintln(w, "caller warning: "+p.Warning); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderConversationTable appends the conversation rows (SR-14.2) after
+// the caller lines: a tab-aligned table with one row per conversation in
+// the block's (reference) order. The LAG column is present only when the
+// rows carry lag (admin). Absent values render as "-", times as RFC 3339
+// and ages as whole seconds ("42s"). No rows write nothing, so open
+// mode's table is unchanged.
+func renderConversationTable(w io.Writer, rows []availability.ConversationStatus) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	withLag := false
+	for _, r := range rows {
+		if r.Lag != nil {
+			withLag = true
+			break
+		}
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	header := "CONVERSATION\tNAME\tKIND\tSNAPSHOT\tSNAPSHOT_ERROR\tCOMPLETE\tLAST_SNAPSHOT\tSNAPSHOT_AGE\tBACKFILL\tLAST_SYNC\tERROR\tFETCHED\tSTORED"
+	if withLag {
+		header += "\tLAG"
+	}
+	if _, err := fmt.Fprintln(tw, header); err != nil {
+		return err
+	}
+	for _, r := range rows {
+		snap := r.Snapshot
+		complete := "-"
+		if snap.Complete != nil {
+			complete = fmt.Sprint(*snap.Complete)
+		}
+		line := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d",
+			r.Ref, dashIfNil(r.Name), r.Kind,
+			snap.Result, dashIfNil(snap.ErrorClass), complete, timeOrDash(snap.LastSuccessfulAt), secondsOrDash(snap.AgeSeconds),
+			r.Backfill, timeOrDash(r.LastSyncAt), dashIfNil(r.ErrorClass), r.FetchedCount, r.StoredCount)
+		if withLag {
+			lag := "-"
+			if r.Lag != nil {
+				lag = secondsOrDash(r.Lag.Seconds)
+			}
+			line += "\t" + lag
+		}
+		if _, err := fmt.Fprintln(tw, line); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// dashIfNil renders a nil string as "-" and any other as itself.
+func dashIfNil(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	return dashIfEmpty(*s)
+}
+
+// timeOrDash renders a time as RFC 3339, or "-" when nil.
+func timeOrDash(t *time.Time) string {
+	if t == nil {
+		return "-"
+	}
+	return t.Format(time.RFC3339)
+}
+
+// secondsOrDash renders a number of seconds as "<n>s", or "-" when nil.
+func secondsOrDash(n *int64) string {
+	if n == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%ds", *n)
 }
 
 // renderConnectorTable appends the connector health block (SR-14.3)

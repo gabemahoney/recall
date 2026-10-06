@@ -5,7 +5,9 @@ package serve
 //
 //   - `recall status` (cmd/recall/status.go) — renders the SR-8 status
 //     shared struct on both surfaces; the one-shot CLI variant
-//     builds its provider here, then calls core.Status through it.
+//     builds its provider here, takes its caller-scoped audience from
+//     the same store (OneshotAvailability.StatusAudience), then calls
+//     core.Status through them.
 //   - `recall query`  (cmd/recall/query.go)  — the pre-dispatch
 //     query-refusal gate (SR-4.2) must hold in every process that
 //     runs a query, including a one-shot CLI. The provider built here
@@ -176,6 +178,17 @@ func WithOneshotReadOnly() OneshotOption {
 // connector one.
 func WithOneshotDeployment(d core.Deployment) OneshotOption {
 	return func(c *oneshotConfig) { c.deployment = &d }
+}
+
+// StatusAudience is the caller-scoped status audience for caller in
+// deployment d (core.Deployment.StatusAudience) over this handle's store:
+// the caller is resolved and the conversation rows it may see are read
+// from the one-shot database, so `recall status` scopes its output from
+// the same durable state serve's recall_status reads (SR-14.3) without
+// cmd/ touching the store. It never fails: status never refuses. Call it
+// before Close.
+func (o *OneshotAvailability) StatusAudience(ctx context.Context, d core.Deployment, caller core.CallerDeclaration) core.StatusAudience {
+	return d.StatusAudience(ctx, o.store, caller)
 }
 
 // Close releases the underlying store handle. Idempotent — a second
