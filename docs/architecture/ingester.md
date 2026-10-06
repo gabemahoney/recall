@@ -797,6 +797,8 @@ in §1c.
   one normalization implementation. The store applies both forms on
   every name write, and name lookup applies `Lookup` to queries. A
   second implementation would let stored rows and queries drift apart.
+  How lookup forms are matched is in
+  [name-matching.md](name-matching.md).
 - A name already known to the poster is not duplicated. Only its
   last-seen time and sequence number move forward.
 - An author name accrues when the message's item is created. A
