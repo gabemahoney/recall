@@ -906,20 +906,37 @@ they take no decision and read through the unrestricted zero value:
   `more_beyond_budget`, annotate by internal and by external ID, and the
   error texts, each on both surfaces. Its assertion families: every
   caller state of the caller roster reaches exactly its visible set on
-  every path (§2b), and the counts count only that set; invisible
-  annotate targets look nonexistent and nothing is written (§8);
-  refused callers get the fixed text on both surfaces, with no
-  `request_id` or declared value, and a wrong admin secret is
-  byte-identical to an unknown poster ID (§10); a replayed cursor
-  returns only the presenter's visible results (§11), and a cursor
-  issued by one operation is rejected by every other; a join, leave, rename or gone bot takes effect
-  on the next query (§2b); a missing `visibility.yaml` refuses
+  every path (§2b), and the counts count only that set; the lexical
+  item leg is read with each item-leg token and with each
+  conversation's token on its own, and a caller reaches exactly that
+  conversation's visible items; unscoped, a member's lexical read of
+  its conversation's token reaches that conversation and a
+  non-member's page is empty, byte-identical (apart from `request_id`)
+  to the page for a token no item carries; invisible annotate targets
+  look nonexistent and nothing is written (§8); refused callers get the
+  fixed text on both surfaces, with no `request_id` or declared value,
+  and a wrong admin secret is byte-identical to an unknown poster ID
+  (§10); a replayed cursor returns only the presenter's visible results
+  (§11), and a cursor issued by one operation is rejected by every
+  other; a ranked replay reaches some of those results, except a
+  hybrid one, which may legitimately be empty: hybrid fuses ranks over
+  the presenter's visible results only, so they can all score above a
+  wider issuer's cursor position, and a leak would show as the
+  issuer's later results; a join, leave, rename or gone bot takes
+  effect on the next query (§2b); a missing `visibility.yaml` refuses
   non-admin message reads while admin, poster reads and status keep
-  working, an invalid config stops serve from starting (§2a), and the
-  refused `query_log` rows follow the query-log switch; a JSONL record
-  with `:` in an ID reaches no caller; and no declared value or secret
-  reaches `query_log`, `invocation_log` or the serve log. Status rows
-  and membership reads are not in the matrix yet.
+  working, an invalid config stops serve from starting and the CLI
+  refuses message reads and annotate with the same bytes for every
+  caller (admin, an accepted bot, nothing declared, an unrecognized ID,
+  the wrong secret) while poster reads and status keep working (§2a),
+  and the refused `query_log` rows follow the query-log switch; a JSONL
+  record with `:` in an ID, appended with the harness's
+  `AppendMalformedRecord`, is refused as a malformed source with its
+  line in status, none of its content reaches the store or any caller
+  (admin included), and `RepairSource` restores the prepared source
+  before the next case; and no declared value or secret reaches
+  `query_log`, `invocation_log` or the serve log. Status rows and
+  membership reads are not in the matrix yet.
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the

@@ -10,8 +10,9 @@ package acceptance
 // output.
 //
 // The read paths: browse, lexical (its chunk leg, which matches any
-// token, and its item leg, which needs every token, so each admin-only
-// item population's token is read on its own), semantic, hybrid, both
+// token, and its item leg, which needs every token, so each
+// conversation's and each admin-only item population's token is read on
+// its own), semantic, hybrid, both
 // chunk legs (the chunk envelopes of lexical, semantic and hybrid),
 // pagination and cursor replay, browse total_matching, annotate by
 // internal and by external ID, and the error texts. Each read runs on
@@ -24,7 +25,10 @@ package acceptance
 //     CallerRosterNotRecognized, query log on): per roster entry, under
 //     a subtest named for its SR-18.6 bullet:
 //   - AC1 a bot sees only its member conversations; the DM is visible
-//     to its two members only; grants and denies apply; AC4 stale
+//     to its two members only (the human's row, and a DM-scoped read
+//     by admin and every accepted caller of the group: its members and
+//     admin reach it, the rest get an empty page); grants and denies
+//     apply; AC4 stale
 //     membership and never-snapshotted, unscoped, legacy and
 //     corpus-source items are admin-only (with admin still seeing
 //     everything on the stale deployment); admin sees everything; a
@@ -53,7 +57,8 @@ package acceptance
 //   - TestVisibilityMatrix_Scenario: AC1 a member finds its
 //     conversation's token while a non-member gets an empty page,
 //     byte-identical (apart from request_id) to a nonexistent
-//     conversation's; AC2 a join exposes older history and a leave
+//     conversation's (scoped, every mode) or to an unmatched token's
+//     (unscoped lexical); AC2 a join exposes older history and a leave
 //     removes access on the next query; AC3 a rename A->B, B->A and
 //     A->B->A in one append changes no access; a bot reported gone is
 //     refused on the next query.
@@ -74,8 +79,9 @@ package acceptance
 //     an invalid connectors.yaml, an invalid pair and a missing
 //     connectors.yaml over instance data each stop serve from starting
 //     (non-zero exit, output naming the file); CLI message reads and
-//     annotate fail byte-identically for every caller, admin included;
-//     CLI poster reads and status keep working.
+//     annotate fail byte-identically for every caller (admin, an
+//     accepted bot, nothing declared, an unknown poster ID, the wrong
+//     secret); CLI poster reads and status keep working.
 //   - TestVisibilityMatrix_ColonRecord: a JSONL record whose
 //     conversation ID or message ID contains ':' is refused as
 //     malformed with its line in status, and its content is reachable
@@ -218,7 +224,8 @@ func matrixRequest(mode coretype.RetrievalMode, c testkit.SurfaceCaller) testkit
 	return req
 }
 
-// matrixItemLegRequest is a lexical read of one token.
+// matrixItemLegRequest is a lexical read of one token, unscoped: the
+// item leg matches every item carrying it.
 func matrixItemLegRequest(token string, c testkit.SurfaceCaller) testkit.SurfaceRequest {
 	k := matrixPageK
 	return testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: token, K: &k, Caller: c}
@@ -660,6 +667,11 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 								}
 							})
 						}
+						if b == bulletDM {
+							t.Run("DM_read_by_every_accepted_caller_of_the_group", func(t *testing.T) {
+								runDMReads(t, ctx, d, entries)
+							})
+						}
 					})
 				}
 			})
@@ -710,6 +722,26 @@ func runAcceptedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e t
 						t.Errorf("lexical %s item: reached %v; want %v", p, got, want)
 					}
 				}
+				// Each conversation's token on its own: the item leg
+				// matches every message of that conversation, so a leak
+				// shows as an invisible conversation's items.
+				for _, conv := range matrixConversations() {
+					tok := testkit.RosterConversationToken(conv)
+					pages := matrixWalk(t, ctx, d, surface, matrixItemLegRequest(tok, c))
+					if got, want := d.Tokens(t, pages...), keepTokens(e.VisibleTokens(), []string{tok}); !slices.Equal(got, want) {
+						t.Errorf("lexical %s token of %s: reached %v; want %v", tok, conv, got, want)
+					}
+					want := map[int64]bool{}
+					for id := range itemIDs(d.ConversationItems(conv)...) {
+						if visible[id] {
+							want[id] = true
+						}
+					}
+					if got := constituentIDs(pages...); !maps.Equal(got, want) {
+						t.Errorf("lexical %s token of %s: items %v; want that conversation's visible items %v",
+							tok, conv, slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+					}
+				}
 			})
 		case coretype.RetrievalModeSemantic:
 			t.Run("chunk_semantic_leg", func(t *testing.T) { assertChunkLeg(t, d, e, pages) })
@@ -736,6 +768,35 @@ func assertChunkLeg(t *testing.T, d *testkit.MatrixDeployment, e testkit.CallerR
 	}
 }
 
+// runDMReads reads the DM, scoped to it, as admin and every accepted
+// caller of entries, on every mode and surface: its two members (bot
+// one and the human, both in the fixture's member set) and admin reach
+// exactly its items; every other accepted caller gets an empty page.
+func runDMReads(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, entries []testkit.CallerRosterEntry) {
+	dm := itemIDs(d.ConversationItems(testkit.JSONLDM)...)
+	dmToken := testkit.RosterConversationToken(testkit.JSONLDM)
+	for _, e := range entries {
+		if !e.Admin() && !e.Accepted() {
+			continue
+		}
+		t.Run(e.Name, func(t *testing.T) {
+			want := map[int64]bool{}
+			if slices.Contains(e.VisibleTokens(), dmToken) {
+				want = dm
+			}
+			forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+				pages := matrixWalk(t, ctx, d, surface, matrixScopedRequest(mode, testkit.JSONLDM, d.Caller(e)))
+				if got, wantTokens := d.Tokens(t, pages...), keepTokens(e.VisibleTokens(), []string{dmToken}); !slices.Equal(got, wantTokens) {
+					t.Errorf("DM read reached %v; want %v", got, wantTokens)
+				}
+				if got := constituentIDs(pages...); !maps.Equal(got, want) {
+					t.Errorf("DM read reached items %v; want %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+				}
+			})
+		})
+	}
+}
+
 // assertCounts checks that has_more, more_beyond_budget and browse
 // total_matching count only e's visible results: the walk ended with
 // has_more false (matrixWalk), browse total_matching is the visible item
@@ -755,8 +816,11 @@ func assertCounts(t *testing.T, ctx context.Context, g *matrixRosterGroup, e tes
 		}
 	}
 	if e.Admin() {
-		// Admin's read has no invisible match to leave out: it is the
-		// premise of the other rows' budget reads.
+		// Admin's read has no invisible match to leave out (it is the
+		// premise of the other rows' budget reads), and its budget read
+		// hits bug b.vwm: semantic and hybrid at k = max_total near the
+		// result count under-deliver with more_beyond_budget false once
+		// chunkify folds items (admin semantic at 8 delivers 7 of 8).
 		return
 	}
 	budget := max(n, 1)
@@ -1045,6 +1109,35 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 			}
 			emptyPage(t, mode, surface, testkit.JSONLChannelTwo)
 		})
+		// Unscoped, channel two's token on its own: the lexical legs match
+		// only channel two's chunk and messages, so the member reaches them
+		// and the non-member gets an empty page, byte-identical (apart from
+		// request_id) to a token no item carries.
+		t.Run("unscoped_lexical", func(t *testing.T) {
+			for _, surface := range matrixSurfaces {
+				t.Run(surface, func(t *testing.T) {
+					t.Parallel()
+					tok := testkit.JSONLTokenChannelTwo
+					page := matrixSinglePage(t, ctx, d, surface, matrixItemLegRequest(tok, bot2))
+					if got, want := d.Tokens(t, page), []string{tok}; !slices.Equal(got, want) {
+						t.Errorf("member bot two reached %v; want %v", got, want)
+					}
+					if got, want := constituentIDs(page), itemIDs(d.ConversationItems(testkit.JSONLChannelTwo)...); !maps.Equal(got, want) {
+						t.Errorf("member bot two reached items %v; want channel two's %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+					}
+					o := matrixQuery(t, ctx, d, surface, matrixItemLegRequest(tok, bot1))
+					p := requirePage(t, "non-member read", o)
+					if len(p.Results) != 0 || p.HasMore || p.MoreBeyondBudget {
+						t.Errorf("non-member read: %d results, has_more %v, more_beyond_budget %v; want an empty page", len(p.Results), p.HasMore, p.MoreBeyondBudget)
+					}
+					none := matrixQuery(t, ctx, d, surface, matrixItemLegRequest(testkit.NonexistentConversation, bot1))
+					requirePage(t, "unmatched token read", none)
+					if a, b := rawPage(o), rawPage(none); a != b {
+						t.Errorf("non-member page differs from an unmatched token's:\n%s\n---\n%s", a, b)
+					}
+				})
+			}
+		})
 	})
 
 	d.AppendScript(t, ctx, testkit.JSONLScriptJoin)
@@ -1133,7 +1226,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 			t.Run(string(mode), func(t *testing.T) {
 				t.Parallel()
 				wantTokens := presenter.VisibleTokens()
-				own := constituentIDs(matrixWalk(t, ctx, d, testkit.StatusSurfaceMCP, matrixRequest(mode, bot1))...)
+				own := matrixVisibleItems(d, presenter)
 				for _, is := range issuers {
 					for _, issuedOn := range matrixSurfaces {
 						req := matrixRequest(mode, is.caller)
@@ -1145,8 +1238,10 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 						}
 						for _, presentedOn := range matrixSurfaces {
 							if issuedOn == testkit.StatusSurfaceCLI && presentedOn == testkit.StatusSurfaceCLI {
-								// The CLI's replay is MCP-issued; one surface's
-								// own replay is MCP->MCP.
+								// Skipped to save reads, losing nothing: a
+								// CLI-issued cursor is covered by CLI->MCP,
+								// the CLI presenting a cursor by MCP->CLI, and
+								// a same-surface replay by MCP->MCP.
 								continue
 							}
 							t.Run(is.name+"/issued_on_"+issuedOn+"_replayed_on_"+presentedOn, func(t *testing.T) {
@@ -1157,11 +1252,16 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 								got := constituentIDs(pages...)
 								for id := range got {
 									if !own[id] {
-										t.Errorf("replay reached item %d, outside bot one's own read", id)
+										t.Errorf("replay reached item %d, outside bot one's visible items", id)
 									}
 								}
-								if mode == coretype.RetrievalModeBrowse && len(got) == 0 {
-									t.Errorf("premise: the browse replay reached nothing; want bot one's older items")
+								// Hybrid fuses ranks over the presenter's own visible
+								// candidates, so its scores do not compare with a wider
+								// issuer's position: here every one of bot one's hybrid
+								// results scores above it and the replay is empty. A
+								// leak still shows, as the issuer's later results.
+								if len(got) == 0 && mode != coretype.RetrievalModeHybrid {
+									t.Errorf("premise: the %s replay reached nothing; want some of bot one's visible results", mode)
 								}
 							})
 						}
@@ -1435,6 +1535,19 @@ func TestVisibilityMatrix_RefusedQueryLogRows_LogOff(t *testing.T) {
 // Invalid config
 // ---------------------------------------------------------------------
 
+// rosterEntryDeclaring returns the first roster entry (CallerRoster,
+// then CallerRosterNotRecognized) that declares declares.
+func rosterEntryDeclaring(t *testing.T, declares testkit.RosterDeclares) testkit.CallerRosterEntry {
+	t.Helper()
+	for _, e := range append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...) {
+		if e.Declares == declares {
+			return e
+		}
+	}
+	t.Fatalf("no roster entry declares %v", declares)
+	return testkit.CallerRosterEntry{}
+}
+
 // TestVisibilityMatrix_InvalidConfig puts each config serve refuses
 // into a prepared deployment: serve does not start, every caller's CLI
 // message reads and annotate fail byte-identically, and CLI poster
@@ -1468,8 +1581,16 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 			return []string{config.ConnectorsConfigPath(d.StateDir)}, nil
 		}},
 	}
-	// Admin, and a caller every valid config accepts.
-	callers := []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh}
+	// Admin, a caller every valid config accepts, and three a valid
+	// config refuses (nothing declared, an unrecognized ID, the wrong
+	// secret): the config refusal comes first for all of them.
+	callers := []testkit.CallerRosterEntry{
+		testkit.RosterAdmin,
+		testkit.RosterBotFresh,
+		testkit.RosterNothingDeclared,
+		testkit.RosterUnknownPoster,
+		rosterEntryDeclaring(t, testkit.RosterDeclaresWrongSecret),
+	}
 	for _, st := range states {
 		t.Run(st.name, func(t *testing.T) {
 			t.Parallel()
@@ -1508,6 +1629,9 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 						t.Errorf("%s: exit %d, stdout %q; want a refusal", e.Name, o.CLI.ExitCode, o.CLI.Stdout)
 					}
 					names(t, e.Name+" stderr", o.CLI.Stderr)
+					if e.Declares == testkit.RosterDeclaresPoster && strings.Contains(o.CLI.Stderr, e.Poster) {
+						t.Errorf("%s: the refusal shows the declared value", e.Name)
+					}
 					if i == 0 {
 						first = o
 					} else if o.CLI != first.CLI {
@@ -1608,11 +1732,15 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 	ctx := matrixContext(t)
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	callers := []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh}
-	// before is admin's items per mode before any append: admin reaches
-	// whatever any caller does.
+	// before is admin's items per mode, from the roster, before any
+	// append: every prepared item (the lexical read reaches no item-leg
+	// population). Admin reaches whatever any caller does.
 	before := map[coretype.RetrievalMode]map[int64]bool{}
 	for _, mode := range testkit.MatrixModes {
-		before[mode] = constituentIDs(matrixSinglePage(t, ctx, d, testkit.StatusSurfaceMCP, matrixRequest(mode, d.Admin())))
+		before[mode] = matrixVisibleItems(d, testkit.RosterAdmin)
+		if mode == coretype.RetrievalModeLexical {
+			before[mode] = withoutItemLeg(d, before[mode])
+		}
 	}
 	cases := []struct {
 		name, id string

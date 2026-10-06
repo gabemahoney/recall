@@ -249,11 +249,12 @@
 // AnnotateByID or AnnotateByExternalID, Posters, Status, each result a
 // MatrixOutcome or the runner's own), maps pages to roster tokens
 // (Tokens), and changes the deployment between reads with bounded
-// status polling: AppendScript, AppendColonRecord,
-// AppendMalformedRecord, RepairSource, RemoveSource, RestoreSource,
-// WaitNextCycle and WaitConnectorState; Stop, Start, Restart,
-// StartWithoutWait and StartExpectingRefusal (a MatrixServeRefusal);
-// SetVisibility and SetConnectors. The prefix of the admin caller's
+// status polling: AppendScript, AppendMalformedRecord, RepairSource
+// (which rewrites the source without the malformed records),
+// WaitNextCycle and WaitConnectorState; Stop, Start, StartWithoutWait
+// and StartExpectingRefusal (a MatrixServeRefusal); SetVisibility,
+// SetConnectors and Connectors (the deployment's valid
+// connectors.yaml). The prefix of the admin caller's
 // variable is registered in the SR-10.1 deny-set as
 // AllVisibilityMatrixLiterals. Epic 14 extends the harness with status
 // rows and membership reads; they are not in the matrix yet.

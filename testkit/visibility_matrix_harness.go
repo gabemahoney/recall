@@ -54,8 +54,8 @@ package testkit
 //   - MatrixMembershipStale: the source file is absent when serve
 //     starts, so every cycle fails with source_unavailable and refreshes
 //     nothing: every snapshot keeps its ContractEpoch stamp, stale
-//     without any real-time wait. Start waits for that state. RestoreSource
-//     puts the file back, after which the next cycle makes them fresh.
+//     without any real-time wait. Start waits for that state. The source
+//     stays absent for the deployment's life.
 //
 // # Scenario steps
 //
@@ -63,10 +63,11 @@ package testkit
 // JSONLScriptRename, JSONLScriptGoingGone, ...) to the source and waits,
 // by bounded polling of status, for a successful cycle that started
 // after the append (WaitNextCycle); never a fixed sleep.
-// AppendColonRecord appends a record whose message ID contains ':' and
-// waits for status to report malformed_source with its line, and
-// AppendMalformedRecord does the same for any record the connector
-// refuses; RepairSource takes them out again.
+// AppendMalformedRecord appends a record the connector refuses (one
+// whose conversation or message ID contains ':', say) and waits for
+// status to report malformed_source at its line; RepairSource rewrites
+// the source without every such record and waits for the next
+// successful cycle.
 //
 // # Restarts
 //
@@ -225,7 +226,8 @@ type MatrixDeployment struct {
 	StateDir string
 
 	// SourcePath is the JSONL source the connectors.yaml names, in its
-	// own tb.TempDir(). It is absent while the source is removed.
+	// own tb.TempDir(). It is absent in a MatrixMembershipStale
+	// deployment.
 	SourcePath string
 
 	// Env is what every serve and CLI child gets after
@@ -526,13 +528,6 @@ func (d *MatrixDeployment) Stop(tb testing.TB) {
 	if err := srv.Close(); err != nil {
 		tb.Fatalf("testkit: visibility matrix: stop serve: %v\n--- serve output ---\n%s", err, srv.Output.String())
 	}
-}
-
-// Restart is Stop then Start.
-func (d *MatrixDeployment) Restart(tb testing.TB) {
-	tb.Helper()
-	d.Stop(tb)
-	d.Start(tb)
 }
 
 // MatrixServeRefusal is how a serve that refused to start ended.
@@ -1083,27 +1078,6 @@ func (d *MatrixDeployment) AppendScript(tb testing.TB, ctx context.Context, scri
 	return d.WaitNextCycle(tb, ctx)
 }
 
-// MatrixColonRecord is a channel one message whose message ID contains
-// ':' (JSONLColonMessageID): the connector refuses it as malformed.
-func MatrixColonRecord() JSONLRecord {
-	return jsonlMessage(JSONLChannelOne, JSONLColonMessageID, JSONLBotOne, 52, JSONLTextFailure)
-}
-
-// AppendColonRecord appends MatrixColonRecord and, while serve runs,
-// waits for status to report the instance malformed_source at its line.
-// It returns the line. Every later cycle stops at it until RepairSource.
-func (d *MatrixDeployment) AppendColonRecord(tb testing.TB, ctx context.Context) int {
-	tb.Helper()
-	line := d.appendRecords(tb, MatrixColonRecord())
-	if d.Serve != nil {
-		d.waitStatus(tb, ctx, fmt.Sprintf("instance %s malformed_source at line %d", JSONLInstance, line), func(st availability.Status) bool {
-			c, ok := d.connector(st)
-			return ok && c.State == string(ingest.ClassMalformedSource) && c.Line == line
-		})
-	}
-	return line
-}
-
 // AppendMalformedRecord appends rec, a record the connector refuses as
 // malformed (a record of JSONLFixtureColonConversation or
 // JSONLFixtureColonMessage, say), and, while serve runs, waits for
@@ -1121,43 +1095,17 @@ func (d *MatrixDeployment) AppendMalformedRecord(tb testing.TB, ctx context.Cont
 	return line
 }
 
-// RepairSource rewrites the source in place without the records
-// AppendColonRecord appended and, while serve runs, waits for the next
-// successful cycle.
+// RepairSource rewrites the source file in place with the prepared
+// source plus every AppendScript record so far, dropping every record
+// AppendMalformedRecord appended, and, while serve runs, waits for the
+// next successful cycle (WaitNextCycle). It fails tb in a
+// MatrixMembershipStale deployment, which has no source file.
 func (d *MatrixDeployment) RepairSource(tb testing.TB, ctx context.Context) {
 	tb.Helper()
 	if d.sourceGone {
-		tb.Fatalf("testkit: visibility matrix: RepairSource: the source is removed")
+		tb.Fatalf("testkit: visibility matrix: RepairSource: the deployment has no source file")
 	}
 	d.source = append([]byte(nil), d.sourceGood...)
-	d.writeSource(tb)
-	if d.Serve != nil {
-		d.WaitNextCycle(tb, ctx)
-	}
-}
-
-// RemoveSource deletes the source file, so serve's next cycles fail with
-// source_unavailable and refresh no membership; while serve runs it
-// waits for that state. Snapshots serve already refreshed stay fresh
-// for membership_max_age of wall time: for stale membership, prepare the
-// deployment with MatrixMembershipStale instead.
-func (d *MatrixDeployment) RemoveSource(tb testing.TB, ctx context.Context) {
-	tb.Helper()
-	if err := os.Remove(d.SourcePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		tb.Fatalf("testkit: visibility matrix: remove source: %v", err)
-	}
-	d.sourceGone = true
-	if d.Serve != nil {
-		d.WaitConnectorState(tb, ctx, string(ingest.ClassSourceUnavailable))
-	}
-}
-
-// RestoreSource writes the source back (with every script appended so
-// far) and, while serve runs, waits for the next successful cycle, after
-// which every snapshot the source declares is fresh.
-func (d *MatrixDeployment) RestoreSource(tb testing.TB, ctx context.Context) {
-	tb.Helper()
-	d.sourceGone = false
 	d.writeSource(tb)
 	if d.Serve != nil {
 		d.WaitNextCycle(tb, ctx)
