@@ -1,11 +1,17 @@
-# recall retrieval eval
+# recall evals
 
-A repeatable end-to-end evaluation of recall's retrieval quality: a
-realistic Slack-shaped corpus, a hand-labeled natural-language query
-set, and a harness that hands the whole batch of questions to a single
-repo-local planner skill (`.claude/skills/eval-planner/`), which
-designates one `recall query` invocation per question; the harness then
-executes each invocation and grades the results.
+This directory holds two evals: the retrieval eval, which the sections
+from "What the corpus is" through "Score-probe tool" describe, and the
+name-matching eval, described in
+[The name-matching eval](#the-name-matching-eval). "Tests" covers both.
+
+The retrieval eval is a repeatable end-to-end evaluation of recall's
+retrieval quality: a realistic Slack-shaped corpus, a hand-labeled
+natural-language query set, and a harness that hands the whole batch of
+questions to a single repo-local planner skill
+(`.claude/skills/eval-planner/`), which designates one `recall query`
+invocation per question; the harness then executes each invocation and
+grades the results.
 
 The planner is the eval-planner skill and nothing else — there is no
 backend selection, availability probe, or fallback, and nothing reads
@@ -513,6 +519,118 @@ Use this tool when tuning score-normalization constants or after changing the
 TEI model to verify that the precision gates (econnrefused=A, ts2345=B) hold
 against the real-embedder signal.
 
+## The name-matching eval
+
+Measures poster name lookup: how well the name matcher
+([docs/architecture/name-matching.md](../../docs/architecture/name-matching.md))
+finds the one poster a misspelled, nicknamed or partial name refers to.
+It runs offline over a committed labeled set.
+
+The set lives in `test/eval/names/`:
+
+| file | contents |
+|------|----------|
+| `posters.yaml` | posters, each with a placeholder ID and its names; every name part records its source |
+| `queries.yaml` | labeled queries, each with a category, exactly one label (the correct poster's ID) and a source |
+| `provenance.yaml` | the provenance record: sources, licences, retrieval dates, selection rules, category definitions, the overlap rule, rejected sources, and the recorded per-category counts and shortfall |
+| `names.go` | the loader (package `names`), which embeds the three files and validates them |
+
+### Categories and targets
+
+Every query is in one of four categories, in this fixed order:
+
+- **sound-alike** — a different registered given-name spelling with an
+  identical recorded pronunciation ("Jonn" for "John"). An abbreviation
+  the pronouncing dictionary reads as the full name counts ("Wm" for
+  "William").
+- **transposition** — a registered given-name spelling equal to the
+  poster's given name with one pair of adjacent letters swapped.
+- **nickname** — a listed nickname for the given name that is not a
+  leading part of it ("Bob" for "Robert", "Liz" for "Elizabeth").
+- **partial-name** — a listed nickname that is a leading part (proper
+  prefix) of the given name.
+
+The PRD examples ("mycc" for "Mike" as a sound-alike, "Bob" for
+"Robert" and "Liz" for "Elizabeth" as nicknames) are in their
+categories because the PRD places them there, not by these rules. The
+record holds the exact definitions and the overlap rule that places a
+query fitting two categories. The targets are at least 100
+queries overall and at least 15 per category. The actual counts and any
+shortfall are in the `counts` section of
+[`names/provenance.yaml`](names/provenance.yaml); a shortfall is
+recorded, never filled.
+
+### Real-world data only
+
+Every entry comes from a permissively licensed public source recorded
+in the provenance record (URL, licence, licence URL, retrieval date,
+selection method, attribution): US given names from the CC0 `babynames`
+package of US Social Security Administration data, 2010 US Census
+surnames (public domain), the carltonnorthern/nicknames list
+(Apache-2.0) and the CMU Pronouncing Dictionary (BSD-2-Clause). The
+licence policy accepts public domain, CC0, MIT, BSD, Apache-2.0, CC BY
+and OGL v3 with attribution recorded, and excludes share-alike,
+non-commercial and research-only terms; sources considered and refused
+are listed in the record with the reason.
+
+Nothing is synthesized to fill a gap, and no entry is generated or
+chosen by the matcher's edit, phonetic or n-gram operations: every
+entry the recorded selection rules yield is kept. The last rule is a
+deterministic cap: per category, targets are visited in common-name
+rank order, each target with an eligible candidate contributes one
+query (the candidate with the most SSA births), and a category stops
+after 30 targets. The PRD examples sit outside the cap. The `cap` rule
+in [`names/provenance.yaml`](names/provenance.yaml) records, per
+category, the uncapped eligible entries and the targets that have one.
+
+The only entries not taken from a public source are the three PRD
+examples and the given names of the "Mike" and "Mick" posters, which
+carry the `prd-examples` source; a query with that source is marked as
+a PRD example.
+
+### Labeling rules
+
+- Each query has exactly one correct poster, and no query equals (after
+  the matcher's normalization) a name or name token of any other
+  poster.
+- Distractor posters, which no query labels, are present: for example
+  "Mick", a sound-alike of "Mike".
+- Names are ordinary given names and surnames; poster IDs are
+  placeholders on the instance `work`.
+
+### What the loader checks
+
+Loading the set reports every violation at once, each naming the file
+and entry. It rejects:
+
+- a query with zero or several labels, or a label naming no poster;
+- an ambiguous label: a query that equals, after normalization, a whole
+  name or name token of a poster other than its label;
+- a query or name part with no source, a source absent from the record,
+  or a source whose `feeds` list does not cover the entry's category
+  (or poster names);
+- a provenance source missing a title, URL, licence, licence URL,
+  retrieval date, `feeds` or selection method, or with a licence outside
+  the policy;
+- an unknown category;
+- recorded targets, counts or shortfall that disagree with the data;
+- a structurally invalid set (unknown field, missing or duplicate ID,
+  empty text, malformed poster ID, duplicate query text).
+
+It reports the per-category counts and shortfall against the targets;
+a shortfall is reported, never rejected.
+
+### Extending the set
+
+1. Add a real entry: a poster to `names/posters.yaml` or a query to
+   `names/queries.yaml`, taken from a recorded source by the recorded
+   selection rules, with its source ID set. A new source gets a full
+   entry in the record's `sources` list and must be within the licence
+   policy; a changed rule is updated in `selection_rules`.
+2. Update the `counts` section of the record to match the data.
+3. `go test ./test/eval/names/` — the loader tests and the committed-set
+   integrity tests (listed under "Tests") catch a malformed addition.
+
 ## Tests
 
     go vet ./test/eval/...
@@ -582,6 +700,27 @@ state-dir isolation, not storylines):
   live T18 invocation and pins its F grade (the matched-constituents
   limitation described under "The `current_decision` kind"). Skipped
   under `-short`.
+
+Name-matching eval set coverage (package `test/eval/names`):
+
+- `loader_test.go` — `TestLoaderRejectsInvalidSets`,
+  `TestLoaderAcceptsNearMisses` and `TestLoaderCountsAndShortfall`:
+  every loader rejection class, each naming its file and entry, near
+  misses that must load, and the per-category counts and shortfall, all
+  on synthetic sets built by `synthset_test.go`.
+- `integrity_test.go` — `TestIntegrity*`: the committed set loads with
+  all four categories in order; exactly the three PRD examples are
+  marked, in their categories; the "Mick" distractor exists and no query
+  labels it; no label is ambiguous; poster names hold nothing ID-shaped
+  and poster IDs are placeholders. `TestIntegrityCapRule` requires the
+  record's `cap` rule to carry its `uncapped` rows and checks each
+  category's count of corpus-sourced (non-PRD) queries equals its
+  targets with an entry, capped at 30. `go test -v -run TestIntegrity
+  ./test/eval/names/` logs the counts and shortfall; it never asserts a
+  target is met.
+- `testkit/name_eval_constants.go` holds the names these tests compare
+  against, registered in the no-corpus-literals deny-set in
+  `testkit/lint_test.go`, so no test types a real name.
 
 ### Live smoke (`make eval-live`)
 

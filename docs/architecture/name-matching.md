@@ -219,6 +219,8 @@ recorded name-eval run: the offline name eval is run before and after
 the change, and both runs' metrics are recorded with the change. The
 table-driven matrix next to the matcher changes in the same change.
 A value changed without both is a regression, whatever it fixes.
+The eval's labeled set and its rules are described in
+[test/eval/README.md](../../test/eval/README.md#the-name-matching-eval).
 
 ## 9. Dependencies
 

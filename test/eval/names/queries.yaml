@@ -1,0 +1,620 @@
+# Labeled queries of the name-eval set (SR-10.1). Each query has exactly
+# one label (a poster ID from posters.yaml), one category and a source
+# from provenance.yaml. Queries whose source is "prd-examples" are the
+# PRD-named examples. Grouped by category in the fixed category order.
+queries:
+  - id: sa-001
+    text: "Jonn"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV048]
+    source: cmudict
+  - id: sa-002
+    text: "Merry"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV065]
+    source: cmudict
+  - id: sa-003
+    text: "Wm"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV101]
+    source: cmudict
+  - id: sa-004
+    text: "Josef"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV050]
+    source: cmudict
+  - id: sa-005
+    text: "Richerd"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV081]
+    source: cmudict
+  - id: sa-006
+    text: "Charls"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV017]
+    source: cmudict
+  - id: sa-007
+    text: "Kristopher"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV019]
+    source: cmudict
+  - id: sa-008
+    text: "Elisabeth"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV029]
+    source: cmudict
+  - id: sa-009
+    text: "Mathew"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV066]
+    source: cmudict
+  - id: sa-010
+    text: "Lynda"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV061]
+    source: cmudict
+  - id: sa-011
+    text: "Barbra"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV009]
+    source: cmudict
+  - id: sa-012
+    text: "Pol"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV078]
+    source: cmudict
+  - id: sa-013
+    text: "Marc"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV064]
+    source: cmudict
+  - id: sa-014
+    text: "Eduard"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV028]
+    source: cmudict
+  - id: sa-015
+    text: "Andreu"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV004]
+    source: cmudict
+  - id: sa-016
+    text: "Bryan"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV014]
+    source: cmudict
+  - id: sa-017
+    text: "Dorthy"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV027]
+    source: cmudict
+  - id: sa-018
+    text: "Sara"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV088]
+    source: cmudict
+  - id: sa-019
+    text: "Hellen"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV038]
+    source: cmudict
+  - id: sa-020
+    text: "Bette"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV011]
+    source: cmudict
+  - id: sa-021
+    text: "Karon"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV053]
+    source: cmudict
+  - id: sa-022
+    text: "Geoffrey"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV044]
+    source: cmudict
+  - id: sa-023
+    text: "Lesa"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV062]
+    source: cmudict
+  - id: sa-024
+    text: "Ryen"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV085]
+    source: cmudict
+  - id: sa-025
+    text: "Franck"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV034]
+    source: cmudict
+  - id: sa-026
+    text: "Garry"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV035]
+    source: cmudict
+  - id: sa-027
+    text: "Nicolas"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV073]
+    source: cmudict
+  - id: sa-028
+    text: "Ana"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV006]
+    source: cmudict
+  - id: sa-029
+    text: "Erik"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV032]
+    source: cmudict
+  - id: sa-030
+    text: "Kimberley"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV058]
+    source: cmudict
+  - id: sa-031
+    text: "mycc"
+    category: sound-alike
+    labels: [work:U0EXAMPLEV071]
+    source: prd-examples
+  - id: tr-001
+    text: "Jamse"
+    category: transposition
+    labels: [work:U0EXAMPLEV042]
+    source: ssa-babynames
+  - id: tr-002
+    text: "Jhon"
+    category: transposition
+    labels: [work:U0EXAMPLEV048]
+    source: ssa-babynames
+  - id: tr-003
+    text: "Robret"
+    category: transposition
+    labels: [work:U0EXAMPLEV082]
+    source: ssa-babynames
+  - id: tr-004
+    text: "Micheal"
+    category: transposition
+    labels: [work:U0EXAMPLEV068]
+    source: ssa-babynames
+  - id: tr-005
+    text: "Amry"
+    category: transposition
+    labels: [work:U0EXAMPLEV065]
+    source: ssa-babynames
+  - id: tr-006
+    text: "Willaim"
+    category: transposition
+    labels: [work:U0EXAMPLEV101]
+    source: ssa-babynames
+  - id: tr-007
+    text: "Daivd"
+    category: transposition
+    labels: [work:U0EXAMPLEV022]
+    source: ssa-babynames
+  - id: tr-008
+    text: "Joesph"
+    category: transposition
+    labels: [work:U0EXAMPLEV050]
+    source: ssa-babynames
+  - id: tr-009
+    text: "Ricahrd"
+    category: transposition
+    labels: [work:U0EXAMPLEV081]
+    source: ssa-babynames
+  - id: tr-010
+    text: "Charels"
+    category: transposition
+    labels: [work:U0EXAMPLEV017]
+    source: ssa-babynames
+  - id: tr-011
+    text: "Thoams"
+    category: transposition
+    labels: [work:U0EXAMPLEV096]
+    source: ssa-babynames
+  - id: tr-012
+    text: "Chirstopher"
+    category: transposition
+    labels: [work:U0EXAMPLEV019]
+    source: ssa-babynames
+  - id: tr-013
+    text: "Daneil"
+    category: transposition
+    labels: [work:U0EXAMPLEV021]
+    source: ssa-babynames
+  - id: tr-014
+    text: "Elizabeht"
+    category: transposition
+    labels: [work:U0EXAMPLEV029]
+    source: ssa-babynames
+  - id: tr-015
+    text: "Particia"
+    category: transposition
+    labels: [work:U0EXAMPLEV076]
+    source: ssa-babynames
+  - id: tr-016
+    text: "Geroge"
+    category: transposition
+    labels: [work:U0EXAMPLEV036]
+    source: ssa-babynames
+  - id: tr-017
+    text: "Jennfier"
+    category: transposition
+    labels: [work:U0EXAMPLEV045]
+    source: ssa-babynames
+  - id: tr-018
+    text: "Antohny"
+    category: transposition
+    labels: [work:U0EXAMPLEV007]
+    source: ssa-babynames
+  - id: tr-019
+    text: "Barabra"
+    category: transposition
+    labels: [work:U0EXAMPLEV009]
+    source: ssa-babynames
+  - id: tr-020
+    text: "Doanld"
+    category: transposition
+    labels: [work:U0EXAMPLEV025]
+    source: ssa-babynames
+  - id: tr-021
+    text: "Pual"
+    category: transposition
+    labels: [work:U0EXAMPLEV078]
+    source: ssa-babynames
+  - id: tr-022
+    text: "Deward"
+    category: transposition
+    labels: [work:U0EXAMPLEV028]
+    source: ssa-babynames
+  - id: tr-023
+    text: "Anderw"
+    category: transposition
+    labels: [work:U0EXAMPLEV004]
+    source: ssa-babynames
+  - id: tr-024
+    text: "Kenenth"
+    category: transposition
+    labels: [work:U0EXAMPLEV056]
+    source: ssa-babynames
+  - id: tr-025
+    text: "Maragret"
+    category: transposition
+    labels: [work:U0EXAMPLEV063]
+    source: ssa-babynames
+  - id: tr-026
+    text: "Josuha"
+    category: transposition
+    labels: [work:U0EXAMPLEV051]
+    source: ssa-babynames
+  - id: tr-027
+    text: "Keivn"
+    category: transposition
+    labels: [work:U0EXAMPLEV057]
+    source: ssa-babynames
+  - id: tr-028
+    text: "Brain"
+    category: transposition
+    labels: [work:U0EXAMPLEV014]
+    source: ssa-babynames
+  - id: tr-029
+    text: "Dorohty"
+    category: transposition
+    labels: [work:U0EXAMPLEV027]
+    source: ssa-babynames
+  - id: tr-030
+    text: "Roanld"
+    category: transposition
+    labels: [work:U0EXAMPLEV083]
+    source: ssa-babynames
+  - id: nn-001
+    text: "jimmy"
+    category: nickname
+    labels: [work:U0EXAMPLEV042]
+    source: carltonnorthern-nicknames
+  - id: nn-002
+    text: "johnny"
+    category: nickname
+    labels: [work:U0EXAMPLEV048]
+    source: carltonnorthern-nicknames
+  - id: nn-003
+    text: "bobby"
+    category: nickname
+    labels: [work:U0EXAMPLEV082]
+    source: carltonnorthern-nicknames
+  - id: nn-004
+    text: "micah"
+    category: nickname
+    labels: [work:U0EXAMPLEV068]
+    source: carltonnorthern-nicknames
+  - id: nn-005
+    text: "marie"
+    category: nickname
+    labels: [work:U0EXAMPLEV065]
+    source: carltonnorthern-nicknames
+  - id: nn-006
+    text: "bell"
+    category: nickname
+    labels: [work:U0EXAMPLEV101]
+    source: carltonnorthern-nicknames
+  - id: nn-007
+    text: "dave"
+    category: nickname
+    labels: [work:U0EXAMPLEV022]
+    source: carltonnorthern-nicknames
+  - id: nn-008
+    text: "jody"
+    category: nickname
+    labels: [work:U0EXAMPLEV050]
+    source: carltonnorthern-nicknames
+  - id: nn-009
+    text: "dick"
+    category: nickname
+    labels: [work:U0EXAMPLEV081]
+    source: carltonnorthern-nicknames
+  - id: nn-010
+    text: "carl"
+    category: nickname
+    labels: [work:U0EXAMPLEV017]
+    source: carltonnorthern-nicknames
+  - id: nn-011
+    text: "tommy"
+    category: nickname
+    labels: [work:U0EXAMPLEV096]
+    source: carltonnorthern-nicknames
+  - id: nn-012
+    text: "danny"
+    category: nickname
+    labels: [work:U0EXAMPLEV021]
+    source: carltonnorthern-nicknames
+  - id: nn-013
+    text: "bessie"
+    category: nickname
+    labels: [work:U0EXAMPLEV029]
+    source: carltonnorthern-nicknames
+  - id: nn-014
+    text: "mattie"
+    category: nickname
+    labels: [work:U0EXAMPLEV066]
+    source: carltonnorthern-nicknames
+  - id: nn-015
+    text: "patty"
+    category: nickname
+    labels: [work:U0EXAMPLEV076]
+    source: carltonnorthern-nicknames
+  - id: nn-016
+    text: "georgie"
+    category: nickname
+    labels: [work:U0EXAMPLEV036]
+    source: carltonnorthern-nicknames
+  - id: nn-017
+    text: "jenny"
+    category: nickname
+    labels: [work:U0EXAMPLEV045]
+    source: carltonnorthern-nicknames
+  - id: nn-018
+    text: "lindy"
+    category: nickname
+    labels: [work:U0EXAMPLEV061]
+    source: carltonnorthern-nicknames
+  - id: nn-019
+    text: "tony"
+    category: nickname
+    labels: [work:U0EXAMPLEV007]
+    source: carltonnorthern-nicknames
+  - id: nn-020
+    text: "bobbie"
+    category: nickname
+    labels: [work:U0EXAMPLEV009]
+    source: carltonnorthern-nicknames
+  - id: nn-021
+    text: "donnie"
+    category: nickname
+    labels: [work:U0EXAMPLEV025]
+    source: carltonnorthern-nicknames
+  - id: nn-022
+    text: "eddie"
+    category: nickname
+    labels: [work:U0EXAMPLEV028]
+    source: carltonnorthern-nicknames
+  - id: nn-023
+    text: "randy"
+    category: nickname
+    labels: [work:U0EXAMPLEV004]
+    source: carltonnorthern-nicknames
+  - id: nn-024
+    text: "kenny"
+    category: nickname
+    labels: [work:U0EXAMPLEV056]
+    source: carltonnorthern-nicknames
+  - id: nn-025
+    text: "peggy"
+    category: nickname
+    labels: [work:U0EXAMPLEV063]
+    source: carltonnorthern-nicknames
+  - id: nn-026
+    text: "bryant"
+    category: nickname
+    labels: [work:U0EXAMPLEV014]
+    source: carltonnorthern-nicknames
+  - id: nn-027
+    text: "hannah"
+    category: nickname
+    labels: [work:U0EXAMPLEV095]
+    source: carltonnorthern-nicknames
+  - id: nn-028
+    text: "dora"
+    category: nickname
+    labels: [work:U0EXAMPLEV027]
+    source: carltonnorthern-nicknames
+  - id: nn-029
+    text: "ronnie"
+    category: nickname
+    labels: [work:U0EXAMPLEV083]
+    source: carltonnorthern-nicknames
+  - id: nn-030
+    text: "sally"
+    category: nickname
+    labels: [work:U0EXAMPLEV088]
+    source: carltonnorthern-nicknames
+  - id: nn-031
+    text: "Bob"
+    category: nickname
+    labels: [work:U0EXAMPLEV082]
+    source: prd-examples
+  - id: nn-032
+    text: "Liz"
+    category: nickname
+    labels: [work:U0EXAMPLEV029]
+    source: prd-examples
+  - id: pn-001
+    text: "rob"
+    category: partial-name
+    labels: [work:U0EXAMPLEV082]
+    source: carltonnorthern-nicknames
+  - id: pn-002
+    text: "will"
+    category: partial-name
+    labels: [work:U0EXAMPLEV101]
+    source: carltonnorthern-nicknames
+  - id: pn-003
+    text: "rich"
+    category: partial-name
+    labels: [work:U0EXAMPLEV081]
+    source: carltonnorthern-nicknames
+  - id: pn-004
+    text: "thom"
+    category: partial-name
+    labels: [work:U0EXAMPLEV096]
+    source: carltonnorthern-nicknames
+  - id: pn-005
+    text: "dan"
+    category: partial-name
+    labels: [work:U0EXAMPLEV021]
+    source: carltonnorthern-nicknames
+  - id: pn-006
+    text: "eliza"
+    category: partial-name
+    labels: [work:U0EXAMPLEV029]
+    source: carltonnorthern-nicknames
+  - id: pn-007
+    text: "matt"
+    category: partial-name
+    labels: [work:U0EXAMPLEV066]
+    source: carltonnorthern-nicknames
+  - id: pn-008
+    text: "jenni"
+    category: partial-name
+    labels: [work:U0EXAMPLEV045]
+    source: carltonnorthern-nicknames
+  - id: pn-009
+    text: "ant"
+    category: partial-name
+    labels: [work:U0EXAMPLEV007]
+    source: carltonnorthern-nicknames
+  - id: pn-010
+    text: "don"
+    category: partial-name
+    labels: [work:U0EXAMPLEV025]
+    source: carltonnorthern-nicknames
+  - id: pn-011
+    text: "ed"
+    category: partial-name
+    labels: [work:U0EXAMPLEV028]
+    source: carltonnorthern-nicknames
+  - id: pn-012
+    text: "ken"
+    category: partial-name
+    labels: [work:U0EXAMPLEV056]
+    source: carltonnorthern-nicknames
+  - id: pn-013
+    text: "josh"
+    category: partial-name
+    labels: [work:U0EXAMPLEV051]
+    source: carltonnorthern-nicknames
+  - id: pn-014
+    text: "kev"
+    category: partial-name
+    labels: [work:U0EXAMPLEV057]
+    source: carltonnorthern-nicknames
+  - id: pn-015
+    text: "ron"
+    category: partial-name
+    labels: [work:U0EXAMPLEV083]
+    source: carltonnorthern-nicknames
+  - id: pn-016
+    text: "tim"
+    category: partial-name
+    labels: [work:U0EXAMPLEV097]
+    source: carltonnorthern-nicknames
+  - id: pn-017
+    text: "jess"
+    category: partial-name
+    labels: [work:U0EXAMPLEV047]
+    source: carltonnorthern-nicknames
+  - id: pn-018
+    text: "jeff"
+    category: partial-name
+    labels: [work:U0EXAMPLEV044]
+    source: carltonnorthern-nicknames
+  - id: pn-019
+    text: "ry"
+    category: partial-name
+    labels: [work:U0EXAMPLEV085]
+    source: carltonnorthern-nicknames
+  - id: pn-020
+    text: "nic"
+    category: partial-name
+    labels: [work:U0EXAMPLEV073]
+    source: carltonnorthern-nicknames
+  - id: pn-021
+    text: "ash"
+    category: partial-name
+    labels: [work:U0EXAMPLEV008]
+    source: carltonnorthern-nicknames
+  - id: pn-022
+    text: "kim"
+    category: partial-name
+    labels: [work:U0EXAMPLEV058]
+    source: carltonnorthern-nicknames
+  - id: pn-023
+    text: "ray"
+    category: partial-name
+    labels: [work:U0EXAMPLEV079]
+    source: carltonnorthern-nicknames
+  - id: pn-024
+    text: "sam"
+    category: partial-name
+    labels: [work:U0EXAMPLEV086]
+    source: carltonnorthern-nicknames
+  - id: pn-025
+    text: "deb"
+    category: partial-name
+    labels: [work:U0EXAMPLEV023]
+    source: carltonnorthern-nicknames
+  - id: pn-026
+    text: "ben"
+    category: partial-name
+    labels: [work:U0EXAMPLEV010]
+    source: carltonnorthern-nicknames
+  - id: pn-027
+    text: "sha"
+    category: partial-name
+    labels: [work:U0EXAMPLEV090]
+    source: carltonnorthern-nicknames
+  - id: pn-028
+    text: "greg"
+    category: partial-name
+    labels: [work:U0EXAMPLEV037]
+    source: carltonnorthern-nicknames
+  - id: pn-029
+    text: "shirl"
+    category: partial-name
+    labels: [work:U0EXAMPLEV091]
+    source: carltonnorthern-nicknames
+  - id: pn-030
+    text: "angel"
+    category: partial-name
+    labels: [work:U0EXAMPLEV005]
+    source: carltonnorthern-nicknames
