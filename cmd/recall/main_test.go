@@ -120,6 +120,8 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 // directory and `recall supervise stop` never writes the real one. Each is
 // a fresh, empty temp dir rather than "" so a value in the developer's
 // shell can't leak through and the fallback below $HOME is never needed.
+// RECALL_SECRETS_FILE (config.SecretsFileEnvVar) is pinned to empty, so
+// the secrets file resolves inside that fresh config home (SR-18.3).
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.StateDirEnvVar, "")
@@ -127,6 +129,11 @@ func isolate(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(config.ConfigHomeEnvVar, t.TempDir())
 	t.Setenv(config.StateHomeEnvVar, t.TempDir())
+	// Pin the secrets-file override to empty, so the secrets path resolves
+	// inside the fresh config home above, where no file exists: no test
+	// reads a developer's secrets file. A test that wants one writes it
+	// with testkit.WriteSecretsFile and applies WrittenSecrets.Setenv.
+	t.Setenv(config.SecretsFileEnvVar, "")
 	// Pin the SR-3 query-log switch to its unset-equivalent so a value in
 	// the developer's shell can't flip existing CLI tests (empty==unset
 	// ruling — config.ResolveQueryLogging treats "" as the enabled

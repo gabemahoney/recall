@@ -63,7 +63,8 @@ type StatusProvider interface {
 //
 // opts add the deployment state (WithStatusDeployment): the mode and
 // any config problem, present only in a connector deployment or under a
-// config error (SR-14.2). Without it, or in open mode, the status is
+// config error, and the admin-secret state, present in the same two
+// states (SR-14.2, SR-15.1). Without it, or in open mode, the status is
 // exactly the provider's (SR-14.1).
 //
 // vis is the caller's visibility decision (SR-12.1, SR-12.4 item 10),
@@ -97,6 +98,7 @@ func Status(ctx context.Context, prov StatusProvider, vis Visibility, opts ...St
 	if cfg.deployment != nil {
 		st.Mode = cfg.deployment.Mode()
 		st.ConfigProblem = cfg.deployment.StatusConfigProblem()
+		st.AdminSecret = cfg.deployment.StatusAdminSecret()
 	}
 	if !vis.IsOpen() {
 		st = withholdUpgradeCounts(st)
@@ -149,10 +151,11 @@ type statusConfig struct {
 	deployment *Deployment
 }
 
-// WithStatusDeployment adds the resolved deployment's mode and config
-// problem to the status. One-shot `recall status` passes the state it
-// resolved for this invocation; serve's recall_status passes the state
-// serve resolved at start.
+// WithStatusDeployment adds the resolved deployment's mode, config
+// problem and admin-secret state to the status. One-shot `recall status`
+// passes the state it resolved (and the admin secret it loaded) for this
+// invocation; serve's recall_status passes the state serve resolved and
+// loaded at start.
 func WithStatusDeployment(d Deployment) StatusOption {
 	return func(c *statusConfig) { c.deployment = &d }
 }

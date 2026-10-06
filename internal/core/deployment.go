@@ -29,9 +29,11 @@ package core
 //
 // # Extension
 //
-// Later work adds inputs (visibility.yaml, the admin secret) as fields
-// of DeploymentConfig and Deployment and outcomes as DeploymentKind
-// values, so the callers here keep their shape.
+// Later work adds inputs (visibility.yaml) as fields of
+// DeploymentConfig and Deployment and outcomes as DeploymentKind values,
+// so the callers here keep their shape. The admin secret is the one
+// input the resolvers do not read: it comes from the secrets file, which
+// only that file's readers load (LoadAdminSecret).
 
 import (
 	"context"
@@ -98,10 +100,75 @@ type Deployment struct {
 	// Latch is the enforcement latch after resolution. Under
 	// DeploymentConfigError it is not read and stays zero.
 	Latch EnforcementLatch
+
+	// AdminSecret is the classified admin secret (SR-15.1, SR-11.2).
+	// The resolvers never set it: a binding that reads the secrets file
+	// calls LoadAdminSecret, which loads it in a connector deployment or
+	// under a config error (readsSecretsFile). Everywhere else it is the
+	// zero value: absent, admin disabled. Its value never renders
+	// (config.Secret), and core's caller gate is the one reader of the
+	// value.
+	AdminSecret config.AdminSecret
 }
 
 // IsConnectorDeployment reports whether d is a connector deployment.
 func (d Deployment) IsConnectorDeployment() bool { return d.Kind == DeploymentConnector }
+
+// readsSecretsFile reports whether d is a state in which the secrets
+// file is read and its admin-secret state reported: a connector
+// deployment or a config error (SR-15.1 excludes open mode only; the
+// SR-14.2 status block covers the invalid-config states). It names the
+// two kinds rather than excluding open, so an unresolved (zero) Kind
+// never reads the file. LoadAdminSecret and StatusAdminSecret share it,
+// so the file is read exactly where its state is reported.
+func (d Deployment) readsSecretsFile() bool {
+	return d.Kind == DeploymentConnector || d.Kind == DeploymentConfigError
+}
+
+// LoadAdminSecret returns d with its admin secret loaded from the
+// secrets file (config.LoadAdminSecret, checked against stateDir) when d
+// is a connector deployment or a config error, and d unchanged
+// otherwise: in open mode nothing touches the file (SR-15.1, SR-17).
+//
+// Only the secrets file's readers call it: `recall serve` once at start
+// (always a connector or open deployment: serve refuses to start under
+// a config error), and the CLI commands that resolve a caller (query,
+// annotate, status) on every invocation. The binding writes
+// AdminSecret.Message, when non-empty, to its stderr; a rejected or
+// insecure secret leaves admin disabled and is never an error.
+func (d Deployment) LoadAdminSecret(stateDir string) Deployment {
+	if !d.readsSecretsFile() {
+		return d
+	}
+	d.AdminSecret = config.LoadAdminSecret(config.SecretsLoadOptions{StateDir: stateDir})
+	return d
+}
+
+// StatusAdminSecret is the admin-secret state as status reports it in a
+// connector deployment or under a config error, and nil otherwise, so
+// open-mode status is unchanged (SR-14.1). It carries the state only,
+// never the value or a message.
+func (d Deployment) StatusAdminSecret() *availability.AdminSecretStatus {
+	if !d.readsSecretsFile() {
+		return nil
+	}
+	return &availability.AdminSecretStatus{State: statusAdminSecretState(d.AdminSecret.State())}
+}
+
+// statusAdminSecretState maps a config.AdminSecretState onto its wire
+// value. An unknown state reads as absent: admin is disabled in it.
+func statusAdminSecretState(s config.AdminSecretState) availability.AdminSecretState {
+	switch s {
+	case config.AdminSecretRejected:
+		return availability.AdminSecretRejected
+	case config.AdminSecretInsecure:
+		return availability.AdminSecretInsecure
+	case config.AdminSecretPresent:
+		return availability.AdminSecretPresent
+	default:
+		return availability.AdminSecretAbsent
+	}
+}
 
 // Mode is the mode status reports: availability.ModeEnforced in a
 // connector deployment, availability.ModeUndetermined under a config

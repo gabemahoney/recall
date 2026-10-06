@@ -191,6 +191,11 @@ func serveEnv() []string {
 		// so no child resolves the developer's real supervisor config
 		// (SR-18.3). Mirrors testkit.sanitisedServeEnv.
 		config.ConfigHomeEnvVar: {},
+		// RECALL_SECRETS_FILE is re-pinned below to empty, so the secrets
+		// file resolves inside that harness config home, where none
+		// exists: no child reads a developer's secrets file. Mirrors
+		// testkit.sanitisedServeEnv.
+		config.SecretsFileEnvVar: {},
 	}
 	for _, kv := range os.Environ() {
 		for k := range strip {
@@ -201,7 +206,10 @@ func serveEnv() []string {
 		filtered = append(filtered, kv)
 	skip:
 	}
-	filtered = append(filtered, config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome())
+	filtered = append(filtered,
+		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
+		config.SecretsFileEnvVar+"=",
+	)
 	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
 		filtered = append(filtered,
 			"RECALL_EMBEDDER=fake",

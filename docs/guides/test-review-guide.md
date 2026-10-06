@@ -29,6 +29,14 @@ meaningful. Coverage comes from cases, not test count.
       `core.RestrictedVisibility`, from testkit constants or the test's
       own seeded fixture; the zero `core.Visibility{}` appears only in
       missing-decision tests.
+- [ ] **Secrets generated, never shown (SR-15.1, SR-15.2).** Every
+      secret comes from a testkit generator at run time (no constant or
+      literal), is never printed or put in a failure message, reaches
+      the CLI only through `--principal-env` (`testkit.CallerEnv`), and
+      lives in a file from `ServeOptions.Secrets` or
+      `testkit.WriteSecretsFile`, never one built by hand; process
+      launchers keep the `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE`
+      pins.
 - [ ] **Expected corpus IDs derived, not pinned (SR-13).** Scope:
       eval-corpus fixtures under `test/eval/`, where the named-constant
       rule of SR-10.1 does not apply. Expected result item IDs are resolved

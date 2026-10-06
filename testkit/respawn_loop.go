@@ -111,6 +111,7 @@ var RespawnLoopCarriedEnv = []string{
 	"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 	"RECALL_STATE_DIR",
 	"TMPDIR", "RECALL_QUERY_LOG", "RECALL_INVOCATION_LOG_CAP",
+	"RECALL_SECRETS_FILE",
 }
 
 // Stable fragments of the loop's and start command's output.

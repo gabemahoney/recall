@@ -29,8 +29,9 @@ package testkit
 // upgrade presence and fields, supervisor presence, and inside the
 // supervisor block down to one child's field, such as
 // supervisor.children[0].backoff.delay; then mode, config_problem
-// presence and fields, such as config_problem.line, and the connector
-// health block down to one entry's field, such as connectors[0].state)
+// presence and fields, such as config_problem.line, admin_secret
+// presence and admin_secret.state, and the connector health block down
+// to one entry's field, such as connectors[0].state)
 // — the SR-10.2
 // acceptance rule "reports which surface diverged" answered concretely.
 //
@@ -238,7 +239,8 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, Connectors). The diff
+// (Query, Ingest, Upgrade, Supervisor, Mode, ConfigProblem, AdminSecret,
+// Connectors). The diff
 // walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code" or
@@ -289,7 +291,7 @@ type statusDiff struct {
 
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, upgrade, supervisor, mode,
-// config_problem, connectors) and returns
+// config_problem, admin_secret, connectors) and returns
 // the first diverging field. Optional sub-objects are checked for
 // presence before their fields; a presence difference reports
 // "nil" / "present".
@@ -311,6 +313,9 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	w.quoted(StatusFieldMode, a.Mode.String(), b.Mode.String())
 	if w.presence(StatusFieldConfigProblem, a.ConfigProblem != nil, b.ConfigProblem != nil) {
 		w.configProblem(StatusFieldConfigProblem, a.ConfigProblem, b.ConfigProblem)
+	}
+	if w.presence(StatusFieldAdminSecret, a.AdminSecret != nil, b.AdminSecret != nil) {
+		w.quoted(StatusFieldAdminSecret+"."+AdminSecretFieldState, a.AdminSecret.State.String(), b.AdminSecret.State.String())
 	}
 	if w.presence(StatusFieldConnectors, a.Connectors != nil, b.Connectors != nil) {
 		w.connectors(StatusFieldConnectors, a.Connectors, b.Connectors)

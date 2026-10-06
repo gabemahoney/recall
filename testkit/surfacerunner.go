@@ -204,6 +204,16 @@ type ServeOptions struct {
 	// removes it). Nil leaves the state directory's connectors.yaml
 	// untouched.
 	Connectors *ConnectorsFixture
+
+	// Secrets, when non-nil, is the secrets file (secrets.go): its
+	// location (default under a test-owned config home, or an override
+	// path) and its run-time admin secret. StartServe writes it before
+	// launching serve, outside StateDir, and appends its pins
+	// (XDG_CONFIG_HOME, RECALL_SECRETS_FILE) after Env in serve's
+	// environment and in ServeHarness.Env, so every runner's child reads
+	// the same file. Env may then set neither variable. Nil leaves
+	// sanitisedServeEnv's pins: no secrets file.
+	Secrets *SecretsFixture
 }
 
 // ServeHarness owns one live `recall serve` subprocess plus the
@@ -226,8 +236,13 @@ type ServeHarness struct {
 	// where the embedder tier is picked from RECALL_EMBEDDER +
 	// tier-specific knobs (RECALL_TEI_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE).
 	// One source of truth: whatever a test passed to ServeOptions.Env
-	// flows into every executor.
+	// flows into every executor. With ServeOptions.Secrets set it also
+	// ends with the secrets file's pins (Secrets.Env).
 	Env []string
+
+	// Secrets is the secrets file StartServe wrote for
+	// ServeOptions.Secrets, or nil.
+	Secrets *WrittenSecrets
 
 	// Cmd is the running subprocess. ProcessState is nil until Close
 	// (or an out-of-band exit) is observed.
@@ -365,12 +380,15 @@ func PickFreePort() (int, error) {
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
 // RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
 // (config.QueryLogEnvVar) are stripped from the parent env before
-// opts.Env is appended, and XDG_CONFIG_HOME is pinned to
-// HarnessConfigHome(). This prevents a stray value on the developer's
+// opts.Env is appended, XDG_CONFIG_HOME is pinned to
+// HarnessConfigHome() and RECALL_SECRETS_FILE (config.SecretsFileEnvVar)
+// to empty. This prevents a stray value on the developer's
 // shell from steering the subprocess into an unreachable backend or the
 // wrong query-log posture, or into reading the developer's real
-// supervisor config; a suite that WANTS a specific embedder tier,
-// query-log posture or config home passes the env vars via opts.Env.
+// supervisor config or secrets file; a suite that WANTS a specific
+// embedder tier, query-log posture or config home passes the env vars
+// via opts.Env, and a secrets file via opts.Secrets (written before
+// launch; its pins are appended after opts.Env).
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
 	if opts.StateDir == "" {
@@ -410,6 +428,14 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 			return nil, err
 		}
 	}
+	secrets, err := startServeSecrets(tb, opts)
+	if err != nil {
+		return nil, err
+	}
+	env := append([]string(nil), opts.Env...)
+	if secrets != nil {
+		env = append(env, secrets.Env...)
+	}
 
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,
@@ -417,7 +443,7 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		"serve",
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
-	cmd.Env = append(sanitisedServeEnv(), opts.Env...)
+	cmd.Env = append(sanitisedServeEnv(), env...)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	if err := cmd.Start(); err != nil {
@@ -428,7 +454,8 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		MCPPort:         mcpPort,
 		MCPURL:          fmt.Sprintf("http://127.0.0.1:%d", mcpPort),
 		BinPath:         bin,
-		Env:             append([]string(nil), opts.Env...),
+		Env:             env,
+		Secrets:         secrets,
 		Cmd:             cmd,
 		Output:          buf,
 		shutdownTimeout: shutdown,
@@ -919,7 +946,8 @@ func sortStrings(s []string) {
 
 // sanitisedServeEnv returns the parent process env with the recall
 // backend selectors stripped, XDG_CONFIG_HOME pinned to
-// HarnessConfigHome(), and a fake-tier default APPENDED:
+// HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty, and a
+// fake-tier default APPENDED:
 // RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
 // process-wide testkit concept table file (EnsureFakeConceptTablePath).
 //
@@ -945,7 +973,12 @@ func sortStrings(s []string) {
 //     pin applies even when the developer's shell leaves the variable unset:
 //     the unset branch would fall back to $HOME/.config. A test that wants a
 //     supervisor config appends SupervisorConfigFixture.Env() via
-//     ServeOptions.Env.
+//     ServeOptions.Env. RECALL_SECRETS_FILE (config.SecretsFileEnvVar)
+//     is pinned with it, to empty, so the secrets file resolves to
+//     HarnessConfigHome()/recall/secrets.env, which never exists: no
+//     harness child reads a developer's secrets file through either
+//     variable. A test that wants one passes ServeOptions.Secrets or
+//     WrittenSecrets.Env (secrets.go).
 //
 // Callers that WANT a different tier append their own env vars via
 // ServeOptions.Env — later Env entries override earlier ones per the
@@ -983,6 +1016,9 @@ func sanitisedServeEnv() []string {
 		config.InvocationLogCapEnvVar: {},
 		// Re-set below to the harness-owned config home.
 		config.ConfigHomeEnvVar: {},
+		// Re-set below to empty, so the secrets path resolves inside the
+		// harness config home, where no secrets file exists.
+		config.SecretsFileEnvVar: {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+3)
@@ -997,7 +1033,7 @@ func sanitisedServeEnv() []string {
 		}
 		out = append(out, kv)
 	}
-	out = append(out, config.ConfigHomeEnvVar+"="+HarnessConfigHome())
+	out = append(out, secretsEnv(HarnessConfigHome(), "")...)
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out,
 			"RECALL_EMBEDDER=fake",

@@ -270,6 +270,8 @@ recall reads only these inputs:
   channel disallow list and the fake-tier concept table);
 - the supervisor's config file, `supervisor.yaml`, in
   `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
+- its secrets file, `secrets.env`, in the same directory or at the path
+  named by `RECALL_SECRETS_FILE` (see [Secrets](#secrets));
 - paths an operator names in `supervisor.yaml` (the sidecar binaries, the
   model directories and the directory named by `embedder.runtime_lib_dir`,
   whose entries the config loader lists);
@@ -306,6 +308,64 @@ host-specific behaviour that dodges the pattern list, for example:
 
 Tracked files use placeholder IDs only, for example the instance `work`, the
 poster ID `work:U0EXAMPLE01` and the conversation ID `C0EXAMPLE01`.
+
+---
+
+## Secrets
+
+**Rule:** every secret value lives in one recall-only file and never
+leaves it: not on argv, not in a log, a row, status, an error, an MCP
+config, a doc, a ticket or the repo. Code: `internal/config/secrets.go`.
+Operator steps: [setup.md](../operator/setup.md).
+
+**Location.** `$XDG_CONFIG_HOME/recall/secrets.env` (default
+`~/.config/recall/secrets.env`), or the path in `RECALL_SECRETS_FILE`
+when set and non-empty. Both variables name a path, never a secret;
+the supervisor passes both to serve and never opens the file
+([supervisor.md §10](supervisor.md#10-least-privilege)).
+
+**Readers.** In a connector deployment: `recall serve` once at start
+(a change takes effect at the next start), and `recall query`,
+`recall annotate` and `recall status` on every invocation. Under a
+deployment config error the same three CLI commands still read it
+(serve refuses to start then). In open mode, and before the deployment
+resolves, nothing reads it, so open-mode output is unchanged. No other
+command reads it.
+
+**Acceptance.** A missing file is not an error. Otherwise the checks
+run in this order and the first failure rejects the whole file:
+regular file (not followed through a link); owned by the running user;
+no group or other permission bit; outside the state directory and every
+git work tree; readable; every line blank, a `#` comment or `KEY=value`
+with a valid key, no control characters, no repeated key. The error
+names the path, the problem and, for a parse failure, the line number,
+never file content. Unknown well-formed keys are ignored (connector
+token keys are named in `connectors.yaml`).
+
+**Admin secret** (key `admin_secret`). Status reports its state as
+`admin_secret.state` (table line `admin secret: <state>`), never the
+value:
+
+| State | When |
+|---|---|
+| `absent` | no file, no key, or an empty value |
+| `rejected` | the file failed acceptance |
+| `insecure` | the value fails the strength rule |
+| `present` | otherwise; the only state that enables admin |
+
+`rejected` and `insecure` are not errors: the reader writes one line to
+stderr naming the path and problem (never the value or its length) and
+runs with admin disabled. Strength rule: at least 43 characters (32
+random bytes, unpadded URL-safe base64), only URL-safe base64
+characters, and not parseable as a poster ID, so it can never equal a
+declared poster ID.
+
+**Never exposed.** A loaded value renders as `[redacted]` in every
+format; only the caller comparison reads it. A caller supplies it only
+through a named environment variable (`--principal-env`), never argv.
+
+**Tests** generate every secret at run time and never print one; see
+[test-writing-guide.md — Repo-specific contracts](../guides/test-writing-guide.md#repo-specific-contracts).
 
 ---
 

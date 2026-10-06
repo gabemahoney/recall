@@ -460,7 +460,8 @@ func rawMCPPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, 
 
 // sanitisedCLIEnv mirrors testkit's unexported sanitisedServeEnv: the
 // parent env minus the RECALL_* backend selectors, with XDG_CONFIG_HOME
-// pinned to testkit.HarnessConfigHome() and the fake embedder tier primed. Re-derived here (rather than exported from testkit, which
+// pinned to testkit.HarnessConfigHome(), RECALL_SECRETS_FILE pinned to
+// empty and the fake embedder tier primed. Re-derived here (rather than exported from testkit, which
 // this lane must not touch) so the raw CLI subprocess sees the same env
 // RunCLI would hand it — browse resume needs no embedder, but the CLI
 // still initializes one, so a stray inherited selector must be scrubbed.
@@ -472,6 +473,7 @@ func sanitisedCLIEnv(t *testing.T) []string {
 		"RECALL_LLM_ENDPOINT":       {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
 		config.ConfigHomeEnvVar:     {},
+		config.SecretsFileEnvVar:    {},
 	}
 	out := make([]string, 0, len(os.Environ())+3)
 	for _, kv := range os.Environ() {
@@ -483,7 +485,10 @@ func sanitisedCLIEnv(t *testing.T) []string {
 		}
 		out = append(out, kv)
 	}
-	out = append(out, config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome())
+	out = append(out,
+		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
+		config.SecretsFileEnvVar+"=",
+	)
 	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out, "RECALL_EMBEDDER=fake", "RECALL_FAKE_CONCEPT_TABLE="+path)
 	}

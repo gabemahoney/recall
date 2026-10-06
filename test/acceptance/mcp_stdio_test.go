@@ -72,7 +72,6 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -157,8 +156,8 @@ func spawnBridge(t *testing.T, stateDir string, mcpPort int) *bridgeSession {
 }
 
 // bridgeDeclaration is how a spawned bridge declares its caller. The
-// zero value declares nothing and leaves the bridge's environment
-// inherited unchanged, which is spawnBridge's behaviour.
+// zero value declares nothing and leaves the bridge's base environment
+// unchanged, which is spawnBridge's behaviour.
 type bridgeDeclaration struct {
 	// Args are the declaration flags, appended after the subcommand's
 	// own flags.
@@ -217,13 +216,9 @@ func (d bridgeDeclaration) command(stateDir string, mcpPort int) []string {
 	return append(args, d.Args...)
 }
 
-// env returns the bridge's environment over base: nil (inherit) for a
-// declaration that touches no variable, otherwise base without the Unset
-// names, plus Env.
+// env returns the bridge's environment over base: base without the
+// Unset names, plus Env.
 func (d bridgeDeclaration) env(base []string) []string {
-	if len(d.Env) == 0 && len(d.Unset) == 0 {
-		return nil
-	}
 	out := make([]string, 0, len(base)+len(d.Env))
 	for _, kv := range base {
 		name, _, _ := strings.Cut(kv, "=")
@@ -253,8 +248,12 @@ func spawnBridgeDeclaring(t *testing.T, stateDir string, mcpPort int, decl bridg
 	// The bridge inherits the global --state-dir flag but does not open
 	// the store itself (the resident process owns it); passing it keeps
 	// the invocation contract identical across surfaces (SR-2.1).
+	// The base is serveEnv(), so the bridge, like every recall child,
+	// runs with XDG_CONFIG_HOME on the harness config home and
+	// RECALL_SECRETS_FILE pinned to empty (SR-18.3): it never resolves
+	// a developer's config or secrets file.
 	cmd := exec.Command(bin, decl.command(stateDir, mcpPort)...)
-	cmd.Env = decl.env(os.Environ())
+	cmd.Env = decl.env(serveEnv())
 
 	transport := &sdk.CommandTransport{Command: cmd}
 	client := sdk.NewClient(&sdk.Implementation{

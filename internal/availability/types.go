@@ -106,19 +106,59 @@ type UpgradeProgress struct {
 // omitted in open mode, so open-mode status stays byte-identical
 // (SR-14.1).
 //
+// AdminSecret is the admin-secret block (SR-15.1, SR-14.2): the admin
+// secret's state, present in every connector deployment and under a
+// config problem, so only open mode leaves it out. It never carries the
+// secret or anything derived from it.
+//
 // Connectors is the per-instance connector health block (SR-14.3): one
 // entry per enabled instance, sorted by name. It is present only in a
 // connector deployment with at least one enabled instance, so open mode
 // (and a config problem, where the enabled set is unknown) leaves it
 // out.
 type Status struct {
-	Query         PathStatus        `json:"query"`
-	Ingest        PathStatus        `json:"ingest"`
-	Upgrade       *UpgradeProgress  `json:"upgrade,omitempty"`
-	Supervisor    *SupervisorStatus `json:"supervisor,omitempty"`
-	Mode          DeploymentMode    `json:"mode,omitempty"`
-	ConfigProblem *ConfigProblem    `json:"config_problem,omitempty"`
-	Connectors    []ConnectorStatus `json:"connectors,omitempty"`
+	Query         PathStatus         `json:"query"`
+	Ingest        PathStatus         `json:"ingest"`
+	Upgrade       *UpgradeProgress   `json:"upgrade,omitempty"`
+	Supervisor    *SupervisorStatus  `json:"supervisor,omitempty"`
+	Mode          DeploymentMode     `json:"mode,omitempty"`
+	ConfigProblem *ConfigProblem     `json:"config_problem,omitempty"`
+	AdminSecret   *AdminSecretStatus `json:"admin_secret,omitempty"`
+	Connectors    []ConnectorStatus  `json:"connectors,omitempty"`
+}
+
+// AdminSecretState is the admin secret's state on the wire (SR-15.1):
+// exactly one of the four constants below. The values match
+// internal/config's AdminSecretState, which core maps onto these.
+type AdminSecretState string
+
+// Admin-secret states on the wire.
+const (
+	// AdminSecretAbsent: no secrets file, no admin secret in it, or an
+	// empty one. Admin is disabled.
+	AdminSecretAbsent AdminSecretState = "absent"
+
+	// AdminSecretRejected: the secrets file failed its load checks or
+	// its parse, so nothing in it is used. Admin is disabled.
+	AdminSecretRejected AdminSecretState = "rejected"
+
+	// AdminSecretInsecure: the admin secret fails the strength rule
+	// (SR-11.2). Admin is disabled.
+	AdminSecretInsecure AdminSecretState = "insecure"
+
+	// AdminSecretPresent: the admin secret passes the strength rule.
+	// Admin is enabled.
+	AdminSecretPresent AdminSecretState = "present"
+)
+
+// String returns the wire spelling of s.
+func (s AdminSecretState) String() string { return string(s) }
+
+// AdminSecretStatus is the admin-secret block. Every caller sees it
+// (SR-14.2); it holds the state alone.
+type AdminSecretStatus struct {
+	// State is the admin secret's state.
+	State AdminSecretState `json:"state"`
 }
 
 // ConnectorStatus is one enabled connector instance's health as status

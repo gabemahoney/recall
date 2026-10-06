@@ -2825,10 +2825,17 @@ func (d visStatusDeploymentV) opts() []core.StatusOption {
 }
 
 // today is what Status returned for prov's st before it took a decision:
-// st, with the deployment's mode and config problem when one is passed.
+// st, with the deployment's mode and config problem when one is passed,
+// and, in a connector deployment or under a config error, the
+// admin-secret block: absent, since neither fixture deployment loads a
+// secrets file. The key-set check compares against this, so the block's
+// keys are pinned under every decision too.
 func (d visStatusDeploymentV) today(st availability.Status) availability.Status {
 	if d.dep != nil {
 		st.Mode, st.ConfigProblem = d.dep.Mode(), d.dep.StatusConfigProblem()
+		if d.dep.Kind == core.DeploymentConnector || d.dep.Kind == core.DeploymentConfigError {
+			st.AdminSecret = &availability.AdminSecretStatus{State: availability.AdminSecretAbsent}
+		}
 	}
 	return st
 }

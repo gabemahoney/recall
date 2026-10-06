@@ -503,7 +503,11 @@ func contains(hay, needle string) bool {
 // env is appended to sanitisedServeEnv() so the child sees byte-
 // identical environment to the resident harness process; pass the
 // same ServeOptions.Env the acceptance test handed StartServe to keep
-// both sides on the same embedder tier.
+// both sides on the same embedder tier, or the harness's
+// ServeHarness.Env, which also carries a ServeOptions.Secrets file's
+// pins. The base pins XDG_CONFIG_HOME to HarnessConfigHome() and
+// RECALL_SECRETS_FILE to empty, so with neither the child reads no
+// secrets file (secrets.go).
 func SpawnStandaloneCLI(ctx context.Context, stateDir string, env []string, args ...string) (int, []byte, error) {
 	if stateDir == "" {
 		return -1, nil, errors.New("testkit.SpawnStandaloneCLI: empty stateDir")

@@ -48,6 +48,16 @@ package main
 // against a config-error state directory is covered in
 // connectors_config_error_test.go.
 //
+// Admin-secret block (SR-15.1): a connector-deployment status carrying
+// each of the four states (absent, rejected, insecure, present)
+// round-trips through --json with the testkit top-level key set and the
+// testkit admin_secret key set and state spelling, and the table adds
+// only the "admin secret: <state>" line, after the mode line and before
+// the supervisor block (and, with an enabled instance, before the
+// connector table). Open mode emits neither the key nor the line. The
+// real readers, over a real serve and secrets file, are covered in
+// test/acceptance/status_admin_secret_test.go.
+//
 // Connector health block (SR-14.3, SR-17): a status carrying the block
 // round-trips through --json with the testkit top-level and per-entry
 // key sets; the table adds only the connector table (header, then one
@@ -1033,13 +1043,15 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 // neither.
 
 // deploymentStatusCase is one status with deployment fields, the
-// top-level and config_problem key sets --json must emit for it, and
-// the deployment lines the table must print.
+// top-level and config_problem key sets --json must emit for it, the
+// admin-secret state spelling it must carry ("" when it has no block),
+// and the deployment lines the table must print.
 type deploymentStatusCase struct {
 	name        string
 	in          availability.Status
 	wantKeys    []string
 	problemKeys []string
+	adminState  string
 	wantLines   []string
 }
 
@@ -1081,10 +1093,58 @@ func deploymentStatusCases() []deploymentStatusCase {
 	}
 	modeLine := func(m string) string { return testkit.StatusTableModePrefix + m }
 	problemLine := func(p *availability.ConfigProblem) string { return testkit.StatusTableConfigProblemPrefix + p.Message }
+	adminLine := func(state string) string { return testkit.StatusTableAdminSecretPrefix + state }
+	admin := func(state availability.AdminSecretState) *availability.AdminSecretStatus {
+		return &availability.AdminSecretStatus{State: state}
+	}
 	withKeys := func(base []string, extra ...string) []string {
 		return append(append([]string(nil), base...), extra...)
 	}
-	return []deploymentStatusCase{
+	// One connector deployment per admin-secret state: the wire value
+	// (availability) must render as the testkit spelling.
+	adminStates := []struct {
+		in   availability.AdminSecretState
+		want string
+	}{
+		{availability.AdminSecretAbsent, testkit.StatusAdminSecretAbsent},
+		{availability.AdminSecretRejected, testkit.StatusAdminSecretRejected},
+		{availability.AdminSecretInsecure, testkit.StatusAdminSecretInsecure},
+		{availability.AdminSecretPresent, testkit.StatusAdminSecretPresent},
+	}
+	var adminCases []deploymentStatusCase
+	for _, a := range adminStates {
+		adminCases = append(adminCases, deploymentStatusCase{
+			name:       "connector_deployment_admin_secret_" + a.want,
+			in:         availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: admin(a.in)},
+			wantKeys:   testkit.StatusTopLevelKeysConnectorDeploymentAdminSecret,
+			adminState: a.want,
+			wantLines:  []string{modeLine(testkit.StatusModeEnforced), adminLine(a.want)},
+		})
+	}
+	adminCases = append(adminCases, deploymentStatusCase{
+		name: "connector_deployment_admin_secret_upgrade_and_supervisor",
+		in: availability.Status{
+			Query: progDown, Ingest: progDown, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced,
+			AdminSecret: admin(availability.AdminSecretRejected),
+		},
+		wantKeys:   withKeys(testkit.StatusTopLevelKeysConnectorDeploymentAdminSecret, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor),
+		adminState: testkit.StatusAdminSecretRejected,
+		wantLines:  []string{modeLine(testkit.StatusModeEnforced), adminLine(testkit.StatusAdminSecretRejected)},
+	})
+	// Under a config problem the admin-secret line follows the
+	// config-problem line.
+	adminCases = append(adminCases, deploymentStatusCase{
+		name: "config_problem_admin_secret_insecure",
+		in: availability.Status{
+			Query: up, Ingest: up, Mode: availability.ModeUndetermined, ConfigProblem: keyLine,
+			AdminSecret: admin(availability.AdminSecretInsecure),
+		},
+		wantKeys:    testkit.StatusTopLevelKeysConfigProblemAdminSecret,
+		problemKeys: testkit.ConfigProblemKeysKeyAndLine,
+		adminState:  testkit.StatusAdminSecretInsecure,
+		wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(keyLine), adminLine(testkit.StatusAdminSecretInsecure)},
+	})
+	return append([]deploymentStatusCase{
 		{
 			name:      "connector_deployment",
 			in:        availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced},
@@ -1130,21 +1190,24 @@ func deploymentStatusCases() []deploymentStatusCase {
 			problemKeys: testkit.ConfigProblemKeysInstance,
 			wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(missing)},
 		},
-	}
+	}, adminCases...)
 }
 
-// withoutDeployment returns s with its mode and config problem removed:
-// the open-mode status for the same service state.
+// withoutDeployment returns s with its mode, config problem and
+// admin-secret block removed: the open-mode status for the same service
+// state.
 func withoutDeployment(s availability.Status) availability.Status {
 	s.Mode = ""
 	s.ConfigProblem = nil
+	s.AdminSecret = nil
 	return s
 }
 
 // TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys proves --json
-// carries the mode and config problem verbatim (round-trip DeepEqual),
-// with exactly the testkit top-level and config_problem key sets and
-// the testkit mode spelling.
+// carries the mode, config problem and admin-secret block verbatim
+// (round-trip DeepEqual), with exactly the testkit top-level,
+// config_problem and admin_secret key sets and the testkit mode and
+// admin-secret state spellings.
 func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
 	for _, tc := range deploymentStatusCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1169,6 +1232,18 @@ func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
 			if mode, _ := m[testkit.StatusFieldMode].(string); mode != tc.in.Mode.String() {
 				t.Fatalf("--json %s = %q, want %q", testkit.StatusFieldMode, mode, tc.in.Mode)
 			}
+			if tc.adminState != "" {
+				as, ok := m[testkit.StatusFieldAdminSecret].(map[string]any)
+				if !ok {
+					t.Fatalf("--json %s is %T, want an object", testkit.StatusFieldAdminSecret, m[testkit.StatusFieldAdminSecret])
+				}
+				if gotKeys, want := sortedKeys(as), sortedCopy(testkit.AdminSecretKeys); !reflect.DeepEqual(gotKeys, want) {
+					t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldAdminSecret, gotKeys, want)
+				}
+				if state, _ := as[testkit.AdminSecretFieldState].(string); state != tc.adminState {
+					t.Fatalf("--json %s.%s = %q, want %q", testkit.StatusFieldAdminSecret, testkit.AdminSecretFieldState, state, tc.adminState)
+				}
+			}
 			if tc.problemKeys == nil {
 				return
 			}
@@ -1187,9 +1262,10 @@ func TestStatusCLI_DeploymentJSONRoundTripsWithTestkitKeys(t *testing.T) {
 }
 
 // TestStatusCLI_DeploymentTableLines pins the table's deployment lines:
-// "mode: <mode>" and, under a config problem, "config problem: <message>",
-// in that order, after the path table and any upgrade line and before
-// the supervisor block. Removing them leaves exactly the open-mode table
+// "mode: <mode>", then under a config problem "config problem:
+// <message>", then in a connector deployment or under a config problem
+// "admin secret: <state>", in that order, after the path table and any
+// upgrade line and before the supervisor block. Removing them leaves exactly the open-mode table
 // of the same service state, so they are the only addition.
 func TestStatusCLI_DeploymentTableLines(t *testing.T) {
 	for _, tc := range deploymentStatusCases() {
@@ -1218,9 +1294,9 @@ func TestStatusCLI_DeploymentTableLines(t *testing.T) {
 }
 
 // TestStatusCLI_OpenModeHasNoDeploymentFields pins that an open-mode
-// status (every case above: no mode, no config problem, with or without
-// an upgrade or a supervisor block) emits neither deployment key in
-// --json and neither deployment line in the table.
+// status (every case above: no mode, no config problem, no admin-secret
+// block, with or without an upgrade or a supervisor block) emits no
+// deployment key in --json and no deployment line in the table.
 func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 	var open []availability.Status
 	for _, tc := range statusCases() {
@@ -1238,7 +1314,7 @@ func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 		if err := json.Unmarshal(js.Bytes(), &m); err != nil {
 			t.Fatalf("case %d: decode --json: %v", i, err)
 		}
-		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem} {
+		for _, k := range []string{testkit.StatusFieldMode, testkit.StatusFieldConfigProblem, testkit.StatusFieldAdminSecret} {
 			if _, ok := m[k]; ok {
 				t.Fatalf("case %d: open-mode --json has %q:\n%s", i, k, js.String())
 			}
@@ -1248,7 +1324,8 @@ func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 			t.Fatalf("case %d: renderStatusTable: %v", i, err)
 		}
 		for _, l := range strings.Split(tb.String(), "\n") {
-			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) {
+			if strings.HasPrefix(l, testkit.StatusTableModePrefix) || strings.HasPrefix(l, testkit.StatusTableConfigProblemPrefix) ||
+				strings.HasPrefix(l, testkit.StatusTableAdminSecretPrefix) {
 				t.Fatalf("case %d: open-mode table has deployment line %q:\n%s", i, l, tb.String())
 			}
 		}
@@ -1337,6 +1414,19 @@ func connectorStatusCases() []connectorStatusCase {
 				{home, testkit.ConnectorStateBackfilling, dash, stamp},
 				{work, auth, dash, dash},
 			},
+		},
+		{
+			// As real serve and the CLI report a connector deployment: the
+			// admin-secret line sits between the mode line and the table.
+			name: "ok_with_admin_secret",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced,
+				AdminSecret: &availability.AdminSecretStatus{State: availability.AdminSecretInsecure},
+				Connectors:  []availability.ConnectorStatus{{Name: home, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last}},
+			},
+			wantKeys:  testkit.StatusTopLevelKeysConnectorHealthAdminSecret,
+			entryKeys: [][]string{testkit.ConnectorKeysSucceeded},
+			wantRows:  [][]string{{home, testkit.ConnectorStateOK, dash, stamp}},
 		},
 	}
 }
@@ -1441,8 +1531,17 @@ func TestStatusCLI_ConnectorTable(t *testing.T) {
 					t.Fatalf("connector row %d = %q, want %q\n%s", i, got, want, out)
 				}
 			}
-			if !strings.HasPrefix(lines[start-1], testkit.StatusTableModePrefix) {
-				t.Fatalf("connector table does not follow the mode line:\n%s", out)
+			// The table follows the last deployment line: the admin-secret
+			// line when the status carries the block, else the mode line.
+			before := lines[start-1]
+			if tc.in.AdminSecret != nil {
+				if want := testkit.StatusTableAdminSecretPrefix + tc.in.AdminSecret.State.String() + "\n"; before != want {
+					t.Fatalf("connector table does not follow the admin-secret line %q:\n%s", want, out)
+				}
+				before = lines[start-2]
+			}
+			if !strings.HasPrefix(before, testkit.StatusTableModePrefix) {
+				t.Fatalf("connector table does not follow the deployment lines:\n%s", out)
 			}
 			if tc.in.Supervisor != nil && !strings.HasPrefix(lines[end], "supervisor: ") {
 				t.Fatalf("connector table is not followed by the supervisor block:\n%s", out)

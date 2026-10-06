@@ -1,0 +1,40 @@
+package main
+
+// The secrets file's readers on the CLI (SR-15.1, SR-11.2).
+//
+// The admin secret is read by `recall serve` once at start and by the
+// CLI commands that resolve a caller (query, annotate and status) on
+// every invocation, in a connector deployment or under a config error
+// (serve never reaches the latter: it refuses to start on one). poster,
+// ingest, mcp-stdio and supervise never read it, and in open mode
+// nothing does (core.Deployment.LoadAdminSecret returns an open
+// deployment unchanged), so open-mode output stays byte-identical
+// (SR-17).
+//
+// Under a config error query and annotate still read the file before
+// their access gate refuses, so stderr carries the secret's message
+// line (when there is one) and then the refusal: the operator sees
+// every problem with the deployment in one run.
+//
+// A rejected or insecure secret is never an error: the reader writes
+// its fixed message (which names the file and the problem, never a
+// value or its length) to stderr and carries on with admin disabled.
+
+import (
+	"fmt"
+	"io"
+
+	"github.com/gabemahoney/recall/internal/core"
+)
+
+// loadAdminSecret returns dep with its admin secret loaded
+// (core.Deployment.LoadAdminSecret) and writes the secret's fixed
+// message, when there is one, to stderr as one line after prefix
+// ("recall:" for the CLI commands, "recall serve:" for serve).
+func loadAdminSecret(dep core.Deployment, stateDir string, stderr io.Writer, prefix string) core.Deployment {
+	dep = dep.LoadAdminSecret(stateDir)
+	if msg := dep.AdminSecret.Message(); msg != "" {
+		fmt.Fprintln(stderr, prefix, msg)
+	}
+	return dep
+}

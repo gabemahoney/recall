@@ -268,10 +268,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// instance sets the enforcement latch durably. The result
 			// stays on rt.Deployment, fixed until the next start: the
 			// MCP query and annotate closures gate on it and
-			// recall_status reports its mode.
+			// recall_status reports its mode and admin-secret state.
 			if _, err := rt.ResolveDeployment(runCtx, deploymentConfig); err != nil {
 				return err
 			}
+			// SR-15.1 admin secret, loaded ONCE at start and only in a
+			// connector deployment (open mode never touches the
+			// secrets file). A rejected or insecure secret writes its
+			// fixed message here and serve keeps running with admin
+			// disabled. The secret rides on rt.Deployment into the MCP
+			// query and annotate closures (buildMCPDeps), whose access
+			// gate is its one reader, and recall_status reports its
+			// state; its value never renders (config.Secret).
+			rt.Deployment = loadAdminSecret(rt.Deployment, stateDir, stderr, "recall serve:")
 
 			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
 			// switch as the query log: the recorder is built ONLY when

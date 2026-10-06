@@ -139,6 +139,38 @@ llama-server sidecars carry the `release` build tag and run only through
   restriction itself use `store.Unrestricted` and
   `store.RestrictToConversations`. The rules are in
   [read-path-visibility.md](../architecture/read-path-visibility.md).
+- **Secrets are generated at run time and never shown (SR-15.1,
+  SR-15.2).** Every admin secret a test uses comes from the testkit
+  generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong
+  value), `testkit.NewWrongSecret`, `testkit.NewWeakSecret` with a
+  `WeakSecretKind` (table tests range over `testkit.WeakSecretKinds`),
+  `testkit.NewAdminSecretOfLength` and `testkit.SecretWithAt` (a value
+  with a chosen character at a chosen position). Never write a secret as
+  a constant or literal, and never print one: not in `t.Log`, not in a
+  failure message, not in a subtest name. A `testkit.TestSecret` renders
+  as a fixed marker; call `Reveal` only to hand the value to the code
+  under test or to compare bytes. To check that output carries no
+  secret, use `testkit.AssertNoSecrets` (it reports the location and a
+  count, never the value).
+  - A test that needs a secrets file gets it from the testkit, never by
+    building one by hand: `ServeOptions.Secrets` for a serve harness,
+    or `testkit.WriteSecretsFile` with a `testkit.SecretsFixture`
+    (its `Variant` covers the absent, rejected and parse-failure
+    cases). Both write the file with mode 0600 in a test-owned
+    directory outside the state directory, and never touch the
+    developer's real config home.
+  - The admin secret reaches the CLI only through `--principal-env`
+    (`testkit.CallerEnv`), never `--principal` or any other argv slot.
+    `testkit.CallerLiteral` is for non-secret values only (placeholder
+    poster IDs, a `NewWrongSecret` value).
+  - Every helper that launches a recall process keeps the config
+    isolation pins: `XDG_CONFIG_HOME` set to a test-owned directory and
+    `RECALL_SECRETS_FILE` set (empty, or to the test's own file), so no
+    child can read the developer's real secrets file. Pass the
+    harness's environment on (`ServeHarness.Env`, `WrittenSecrets.Env`)
+    rather than building a new one, and in an in-process test call
+    `WrittenSecrets.Setenv`. A new process-launching helper adds both
+    pins.
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes

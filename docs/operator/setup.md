@@ -513,15 +513,17 @@ the shell or session that ran the start command. Its environment holds only:
 | `HOME` | From the caller; required, and must be an absolute path |
 | `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | From the caller, when set and non-empty |
 | `RECALL_STATE_DIR` | From the caller, when set and non-empty |
-| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP` | From the caller, when set and non-empty |
+| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP`, `RECALL_SECRETS_FILE` | From the caller, when set and non-empty |
 
 - The XDG variables locate the control directory, `supervisor.yaml` and the
   default state directory. Run `recall supervise stop` and `recall status`
   with the same values as the start, or they look at different files.
 - `RECALL_STATE_DIR` gives the default state directory when
   `supervisor.yaml` has no `serve.state_dir`.
-- The last row is what the supervisor passes on to serve (see
-  [Child environments](#child-environments)). serve's TEI and LLM endpoints
+- The last row, with `HOME` and `XDG_CONFIG_HOME`, is what the supervisor
+  passes on to serve (see [Child environments](#child-environments)).
+  `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE` locate serve's secrets file;
+  they name a path, never a secret. serve's TEI and LLM endpoints
   are not among them: the supervisor sets them from `embedder.port` and
   `chunker.port`.
 
@@ -761,6 +763,8 @@ serve:
 | `RECALL_LLM_ENDPOINT` | Derived: `http://127.0.0.1:<chunker.port>` |
 | `RECALL_QUERY_LOG` | Passed through |
 | `RECALL_INVOCATION_LOG_CAP` | Passed through |
+| `XDG_CONFIG_HOME` | Passed through (locates the secrets file; a path, never a secret) |
+| `RECALL_SECRETS_FILE` | Passed through (the secrets-file path override; never a secret) |
 
 The embedder:
 

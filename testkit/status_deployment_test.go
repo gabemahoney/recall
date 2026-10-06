@@ -1,10 +1,11 @@
 package testkit
 
 // Self-test for CheckStatusEquivalence's deployment fields (SR-14.2,
-// SR-3.4) and connector health block (SR-14.3): the diff walker names
-// `mode`, each `config_problem` field and each connector entry's field
-// by its JSON path, and reports a config problem or a connector block
-// present on one surface only as a presence divergence. The walker's
+// SR-3.4), admin-secret block (SR-15.1) and connector health block
+// (SR-14.3): the diff walker names `mode`, each `config_problem` field,
+// `admin_secret.state` and each connector entry's field by its JSON
+// path, and reports a config problem, an admin-secret block or a
+// connector block present on one surface only as a presence divergence. The walker's
 // path and supervisor fields are covered in status_supervisor_test.go.
 
 import (
@@ -239,5 +240,66 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 	s := connectorStatusFixture()
 	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
 		t.Fatalf("identical connector blocks reported divergent: %v", err)
+	}
+}
+
+// TestCheckStatusEquivalence_NamesAdminSecretFieldPath: the walker
+// reports the admin-secret block present on one surface only, and a
+// state that differs, at its JSON path; the same state on both surfaces
+// is no divergence, for each of the four states.
+func TestCheckStatusEquivalence_NamesAdminSecretFieldPath(t *testing.T) {
+	withState := func(state availability.AdminSecretState) availability.Status {
+		s := connectorStatusFixture()
+		s.AdminSecret = &availability.AdminSecretStatus{State: state}
+		return s
+	}
+	cases := []struct {
+		name     string
+		mutate   func(*availability.Status)
+		wantPath string
+		wantVals []string
+	}{
+		{
+			name:     "block absent on one surface",
+			mutate:   func(s *availability.Status) { s.AdminSecret = nil },
+			wantPath: StatusFieldAdminSecret,
+			wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "state",
+			mutate:   func(s *availability.Status) { s.AdminSecret.State = availability.AdminSecretRejected },
+			wantPath: StatusFieldAdminSecret + "." + AdminSecretFieldState,
+			wantVals: []string{`"` + StatusAdminSecretPresent + `"`, `"` + StatusAdminSecretRejected + `"`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := withState(availability.AdminSecretPresent)
+			other := cloneStatus(t, base)
+			tc.mutate(&other)
+			err := CheckStatusEquivalence(map[string]availability.Status{
+				StatusSurfaceCLI: base,
+				StatusSurfaceMCP: other,
+			})
+			if err == nil {
+				t.Fatalf("divergence not reported")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, `at field "`+tc.wantPath+`"`) {
+				t.Fatalf("diagnostic does not name field %q:\n%s", tc.wantPath, msg)
+			}
+			if !strings.Contains(msg, StatusSurfaceCLI+"="+tc.wantVals[0]) || !strings.Contains(msg, StatusSurfaceMCP+"="+tc.wantVals[1]) {
+				t.Fatalf("diagnostic does not show %s=%s vs %s=%s:\n%s",
+					StatusSurfaceCLI, tc.wantVals[0], StatusSurfaceMCP, tc.wantVals[1], msg)
+			}
+		})
+	}
+	for _, state := range StatusAdminSecretStates {
+		t.Run("identical "+state, func(t *testing.T) {
+			s := withState(availability.AdminSecretState(state))
+			if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
+				t.Fatalf("identical admin-secret blocks reported divergent: %v", err)
+			}
+		})
 	}
 }

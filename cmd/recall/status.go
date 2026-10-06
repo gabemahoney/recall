@@ -11,7 +11,9 @@ package main
 // The table mode is the operator affordance: one row per path plus an
 // optional upgrade progress line, then, only in a connector deployment
 // or under a config problem, the mode line and any config-problem line,
-// then, only in a connector deployment with an enabled instance, the
+// then, in a connector deployment or under a config problem, the
+// admin-secret line, then,
+// only in a connector deployment with an enabled instance, the
 // connector health table, then, only when a supervisor has written
 // state to the state directory, the supervisor block (verdict line and
 // one row per child). The --json mode emits the shared
@@ -71,6 +73,12 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// SR-15.1: in a connector deployment or under a config
+			// problem, status reads the admin secret on every invocation
+			// and reports its state; a rejected or insecure secret also
+			// writes its fixed message to stderr. Open mode reads
+			// nothing and adds nothing.
+			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
 
 			av, err := serve.OpenOneshotAvailability(stateDir, stderr, serve.WithOneshotDeployment(deployment))
 			if err != nil {
@@ -181,7 +189,9 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 // the path table and any upgrade line: "mode: <mode>" in a connector
 // deployment or under a config problem, then, under a config problem,
 // "config problem: <message>", the same one-line text the read
-// refusals show. Open mode writes nothing, so its table is unchanged.
+// refusals show, then, in a connector deployment or under a config
+// problem, "admin secret: <state>" (SR-15.1). Open mode writes nothing,
+// so its table is unchanged.
 func renderDeploymentTable(w io.Writer, s availability.Status) error {
 	if s.Mode != "" {
 		if _, err := fmt.Fprintln(w, "mode: "+s.Mode.String()); err != nil {
@@ -190,6 +200,11 @@ func renderDeploymentTable(w io.Writer, s availability.Status) error {
 	}
 	if s.ConfigProblem != nil {
 		if _, err := fmt.Fprintln(w, "config problem: "+s.ConfigProblem.Message); err != nil {
+			return err
+		}
+	}
+	if s.AdminSecret != nil {
+		if _, err := fmt.Fprintln(w, "admin secret: "+s.AdminSecret.State.String()); err != nil {
 			return err
 		}
 	}

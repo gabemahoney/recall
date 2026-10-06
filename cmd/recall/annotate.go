@@ -106,6 +106,13 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// SR-15.1: in a connector deployment or under a config
+			// error the admin secret is read on every invocation,
+			// before the access gate that compares it (or, under a
+			// config error, refuses); a rejected or insecure secret
+			// writes its fixed message to stderr ahead of any refusal.
+			// Open mode reads nothing.
+			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
 			if err := deployment.CheckMessageAccess(); err != nil {
 				return err
 			}
