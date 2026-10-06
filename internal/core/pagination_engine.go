@@ -60,11 +60,12 @@ import (
 // runs first, then the missing-decision check (the zero Visibility returns
 // *MissingVisibilityError), and both run before validation, cursor decode,
 // request-id minting, the availability gate, any store read, any embed
-// call and any query_log write. The decision restricts every item leg's
-// candidate population, so k, max_total, has_more, more_beyond_budget and
-// total_matching count visible results only. Cursors carry no visibility:
-// a resumed page is evaluated under the decision passed with that call
-// (SR-12.5), and the internal Query call carries the same decision.
+// call and any query_log write. The decision restricts every item and
+// chunk leg's candidate population, so k, max_total, has_more,
+// more_beyond_budget and total_matching count visible results only.
+// Cursors carry no visibility: a resumed page is evaluated under the
+// decision passed with that call (SR-12.5), and the internal Query call
+// carries the same decision.
 func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// Monotonic entry instant for the SR-1.1 latency_ms measurement,
 	// captured BEFORE validation so a fresh-gate refusal's latency also

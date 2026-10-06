@@ -73,14 +73,25 @@ type visItem struct {
 	Embedded bool
 }
 
-// visFixture is a store seeded by seedVisStore.
-type visFixture struct {
-	S     *Store
-	Ctx   context.Context
-	Items []visItem // insertion order
+// visChunk is one seeded chunk: the row as the store reads it back (topic
+// summary included) and the conversation it belongs to.
+type visChunk struct {
+	coretype.Chunk
+	Key ConversationKey
 }
 
-// seedVisStore opens a fresh store with visModel active and seeds:
+// visFixture is a store seeded by seedVisStore.
+type visFixture struct {
+	S      *Store
+	Ctx    context.Context
+	Items  []visItem  // insertion order
+	Chunks []visChunk // insertion order
+	// Tags maps each annotated item ID to its one tag.
+	Tags map[int64]string
+}
+
+// seedVisStore opens a fresh store with visModel active and seeds the
+// items:
 //
 //	name          (source, scope)        vector  minute  text
 //	a1-old        (A, conv-1)            yes     0       visterm + padding
@@ -91,12 +102,26 @@ type visFixture struct {
 //	b1            (B, conv-1)            yes     5       visterm visterm
 //	a-null-scope  (A, NULL)              yes     6       visterm visterm
 //	a-empty-scope (A, empty string)      no      7       visterm visterm
+//	b1-second     (B, conv-1)            no      8       visterm visterm
+//
+// and one chunk per seeded conversation, each with two constituents, a
+// distinct text and topic summary, a chunk-kind vector at distance d from
+// visChunkQuery(), and a tag on its first constituent:
+//
+//	chunk  constituents            d    text
+//	a1     a1-old, a1-mid          0.3  visterm + padding + vischunka1
+//	a2     a2, a2-unembedded       0    visterm visterm vischunka2
+//	b1     b1, b1-second           0.1  visterm visterm vischunkb1
+//
+// a1-unembedded is in no chunk (a singleton).
 //
 // Conversation A1 is the oldest and its text is the longest, so every
 // other item ranks above every A1 item both newest-first (browse) and by
 // BM25 (lexical): a restriction to A1 that were applied after LIMIT would
-// return nothing. InsertItem stores an empty scope as NULL, so the
-// a-empty-scope row is given an empty-string scope by a direct UPDATE.
+// return nothing. The same holds for the chunks: chunk a1 ranks last both
+// by BM25 and by vector distance. InsertItem stores an empty scope as
+// NULL, so the a-empty-scope row is given an empty-string scope by a
+// direct UPDATE.
 func seedVisStore(t *testing.T) *visFixture {
 	t.Helper()
 	s, err := Open(t.TempDir())
@@ -125,9 +150,10 @@ func seedVisStore(t *testing.T) *visFixture {
 		{"b1", visSourceB, visScope1, short, true},
 		{"a-null-scope", visSourceA, "", short, true},
 		{"a-empty-scope", visSourceA, "vis-scope-to-blank", short, false},
+		{"b1-second", visSourceB, visScope1, short, false},
 	}
 	base := time.Unix(1_700_000_000, 0).UTC()
-	fx := &visFixture{S: s, Ctx: ctx}
+	fx := &visFixture{S: s, Ctx: ctx, Tags: map[int64]string{}}
 	for i, r := range rows {
 		it, err := s.InsertItem(ctx, coretype.Item{
 			Source:     r.source,
@@ -158,7 +184,64 @@ func seedVisStore(t *testing.T) *visFixture {
 		}
 		fx.Items = append(fx.Items, visItem{Item: it, Embedded: r.embedded})
 	}
+
+	byName := func(name string) coretype.Item {
+		t.Helper()
+		for _, it := range fx.Items {
+			if it.ExternalID == "vis-"+name {
+				return it.Item
+			}
+		}
+		t.Fatalf("no seeded item %s", name)
+		return coretype.Item{}
+	}
+	for _, c := range []struct {
+		name         string
+		key          ConversationKey
+		constituents [2]string
+		text         string
+		distance     float32
+	}{
+		{"a1", visConvA1, [2]string{"a1-old", "a1-mid"}, long + " vischunka1", 0.3},
+		{"a2", visConvA2, [2]string{"a2", "a2-unembedded"}, short + " vischunka2", 0},
+		{"b1", visConvB1, [2]string{"b1", "b1-second"}, short + " vischunkb1", 0.1},
+	} {
+		first, second := byName(c.constituents[0]), byName(c.constituents[1])
+		vec := visChunkQuery()
+		vec[1] = c.distance
+		ch, err := s.WriteChunk(ctx, ChunkWrite{
+			Source:             c.key.Source,
+			Scope:              c.key.Scope,
+			ConstituentItemIDs: []int64{first.ID, second.ID},
+			ChunkText:          c.text,
+			TSStart:            first.Timestamp,
+			TSEnd:              second.Timestamp,
+			ModelID:            visModel,
+			Vector:             vec,
+		})
+		if err != nil {
+			t.Fatalf("WriteChunk(%s): %v", c.name, err)
+		}
+		ch.TopicSummary = "vis-summary-" + c.name
+		if err := s.UpdateChunkTopicSummary(ctx, ch.ID, ch.TopicSummary); err != nil {
+			t.Fatalf("UpdateChunkTopicSummary(%s): %v", c.name, err)
+		}
+		tag := "vis-tag-" + c.name
+		if _, err := s.AttachAnnotations(ctx, first.ID, []string{tag}, nil); err != nil {
+			t.Fatalf("AttachAnnotations(%s): %v", c.constituents[0], err)
+		}
+		fx.Tags[first.ID] = tag
+		fx.Chunks = append(fx.Chunks, visChunk{Chunk: ch, Key: c.key})
+	}
 	return fx
+}
+
+// visChunkQuery is the query vector the seeded chunk vectors are placed
+// around.
+func visChunkQuery() []float32 {
+	v := make([]float32, EmbeddingDim)
+	v[0] = 1
+	return v
 }
 
 // allIDs returns every seeded item ID, ascending.
@@ -181,6 +264,54 @@ func (fx *visFixture) idsIn(keys ...ConversationKey) []int64 {
 		}
 	}
 	return ids
+}
+
+// allChunkIDs returns every seeded chunk ID, ascending.
+func (fx *visFixture) allChunkIDs() []int64 {
+	ids := make([]int64, 0, len(fx.Chunks))
+	for _, c := range fx.Chunks {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// chunkIDsIn returns the IDs of the seeded chunks in the given
+// conversations, ascending.
+func (fx *visFixture) chunkIDsIn(keys ...ConversationKey) []int64 {
+	ids := make([]int64, 0)
+	for _, c := range fx.Chunks {
+		if slices.Contains(keys, c.Key) {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
+}
+
+// visRestrictionCase is one restriction shape the visibility tests cross
+// every primitive with. visible is nil for an unrestricted case (the whole
+// population), and otherwise lists the conversations the case must
+// expose, which is not always the restriction's own key list.
+type visRestrictionCase struct {
+	name    string
+	r       ConversationRestriction
+	visible []ConversationKey
+}
+
+// visRestrictionCases returns every restriction shape: the unrestricted
+// controls, restrictions to seeded conversations, and the shapes that
+// admit nothing.
+func visRestrictionCases() []visRestrictionCase {
+	return []visRestrictionCase{
+		{"unrestricted zero value", ConversationRestriction{}, nil},
+		{"unrestricted", Unrestricted(), nil},
+		{"restricted to one conversation", RestrictToConversations([]ConversationKey{visConvA1}), []ConversationKey{visConvA1}},
+		{"restricted to two conversations", RestrictToConversations([]ConversationKey{visConvA1, visConvA2}), []ConversationKey{visConvA1, visConvA2}},
+		{"restricted to same scope under another source", RestrictToConversations([]ConversationKey{visConvB1}), []ConversationKey{visConvB1}},
+		{"restricted to nonexistent conversation", RestrictToConversations([]ConversationKey{visConvGhost}), []ConversationKey{}},
+		{"restricted empty nil", RestrictToConversations(nil), []ConversationKey{}},
+		{"restricted empty slice", RestrictToConversations([]ConversationKey{}), []ConversationKey{}},
+		{"restricted to empty-scope key", RestrictToConversations([]ConversationKey{{Source: visSourceA, Scope: ""}}), []ConversationKey{}},
+	}
 }
 
 // sortedVis returns ids sorted ascending, non-nil.
@@ -266,24 +397,7 @@ func TestVisibilityItems_PrimitivesHonourRestriction(t *testing.T) {
 		}},
 	}
 
-	// visible is nil for an unrestricted case (the whole population), and
-	// otherwise lists the conversations the case must expose, which is not
-	// always the restriction's own key list.
-	restrictions := []struct {
-		name    string
-		r       ConversationRestriction
-		visible []ConversationKey
-	}{
-		{"unrestricted zero value", ConversationRestriction{}, nil},
-		{"unrestricted", Unrestricted(), nil},
-		{"restricted to one conversation", RestrictToConversations([]ConversationKey{visConvA1}), []ConversationKey{visConvA1}},
-		{"restricted to two conversations", RestrictToConversations([]ConversationKey{visConvA1, visConvA2}), []ConversationKey{visConvA1, visConvA2}},
-		{"restricted to same scope under another source", RestrictToConversations([]ConversationKey{visConvB1}), []ConversationKey{visConvB1}},
-		{"restricted to nonexistent conversation", RestrictToConversations([]ConversationKey{visConvGhost}), []ConversationKey{}},
-		{"restricted empty nil", RestrictToConversations(nil), []ConversationKey{}},
-		{"restricted empty slice", RestrictToConversations([]ConversationKey{}), []ConversationKey{}},
-		{"restricted to empty-scope key", RestrictToConversations([]ConversationKey{{Source: visSourceA, Scope: ""}}), []ConversationKey{}},
-	}
+	restrictions := visRestrictionCases()
 
 	for _, p := range primitives {
 		for _, rc := range restrictions {

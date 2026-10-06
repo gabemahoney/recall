@@ -1,8 +1,8 @@
 package store
 
-// Chunk write primitives (SR-1.3, SR-1.5, SR-1.4). This file owns the
-// transactional entry point the E7 tier-1 heuristic chunker uses to
-// commit a confident chunk span. Three writes happen inside ONE
+// Chunk write and read primitives (SR-1.3, SR-1.5, SR-1.4). This file
+// owns the transactional entry point the E7 tier-1 heuristic chunker
+// uses to commit a confident chunk span. Three writes happen inside ONE
 // transaction:
 //
 //   1. The chunks row (canonical derived record — SR-1.3).
@@ -38,13 +38,13 @@ package store
 // chunks.id for hydration by future chunk-side retrievers. This file
 // is the single construction site for the negative-rowid encoding.
 //
-// # SR-9 isolation
+// # Query-path reads
 //
-// This file writes chunks and is completely orthogonal to the query
-// path. Nothing in this file reads pending_work, nothing here is
-// imported by internal/core query files, and the chunk KNN / chunk
-// FTS reads are NOT wired to any retrieval surface in E7 (deliberate
-// forward seam — E7 writes chunks; a later Epic consults them).
+// This file also holds the chunk reads the query path uses. Each one
+// takes a ConversationRestriction (directly, or through
+// ListFilter.Conversations for ListChunkIDs), so an invisible chunk is
+// never ranked or hydrated; see docs/architecture/read-path-visibility.md
+// §7. Nothing in this file reads pending_work.
 
 import (
 	"context"
@@ -443,7 +443,7 @@ func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (
 //
 // An empty ids slice returns an empty map without touching the store.
 func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*coretype.Chunk, error) {
-	return chunksForItemsOn(ctx, s.db, ids)
+	return chunksForItemsOn(ctx, s.db, ids, Unrestricted())
 }
 
 // chunksForItemsOn is the ChunksForItems body factored to accept any
@@ -452,7 +452,12 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 // lookup and the constituent hydration observe the same WAL snapshot;
 // the direct *sql.DB caller (ChunksForItems) preserves the original
 // per-call behaviour.
-func chunksForItemsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*coretype.Chunk, error) {
+//
+// r is the conversation restriction on the chunk's own (source, scope)
+// (SR-12.4 item 6): a chunk outside a restricted set is never returned,
+// so none of its text, topic summary or constituent IDs leave the store.
+// Unrestricted issues the same SQL as before.
+func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r ConversationRestriction) (map[int64]*coretype.Chunk, error) {
 	out := make(map[int64]*coretype.Chunk, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -476,6 +481,10 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*c
 	          SELECT 1 FROM json_each(c.constituent_item_ids) je
 	          WHERE je.value IN (` + strings.Join(ph, ",") + `)
 	      )`
+	if pred, pargs := r.sqlPredicate("c.source", "c.scope"); pred != "" {
+		sqlQ += " AND " + pred
+		args = append(args, pargs...)
+	}
 	rows, err := q.QueryContext(ctx, sqlQ, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store.ChunksForItems: query: %w", err)
@@ -535,17 +544,33 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*c
 // into envelopes after FTS or KNN scoring.
 //
 // An empty ids slice returns an empty map without touching the store.
+//
+// ChunksByIDs is unrestricted; the query path uses ChunksByIDsWithin.
 func (s *Store) ChunksByIDs(ctx context.Context, ids []int64) (map[int64]*coretype.Chunk, error) {
-	return chunksByIDsOn(ctx, s.db, ids)
+	return chunksByIDsOn(ctx, s.db, ids, Unrestricted())
+}
+
+// ChunksByIDsWithin is ChunksByIDs under a conversation restriction
+// (SR-12.4 item 7). A chunk is visible if and only if its conversation
+// (the chunk's own source and scope) is, so the restriction is applied to
+// the chunk row in the same statement: an ID naming a chunk outside a
+// restricted set is absent from the map exactly as a nonexistent ID is,
+// and none of that chunk's text, topic summary or constituent IDs is
+// returned, even when the caller passes the invisible ID directly. A
+// restricted empty set returns an empty map. Unrestricted issues the same
+// SQL as ChunksByIDs.
+func (s *Store) ChunksByIDsWithin(ctx context.Context, ids []int64, r ConversationRestriction) (map[int64]*coretype.Chunk, error) {
+	return chunksByIDsOn(ctx, s.db, ids, r)
 }
 
 // chunksByIDsOn is the ChunksByIDs body factored to accept any queryer
 // (a *sql.DB or a *sql.Tx). Snapshot-spanning read paths (see
 // ReadDirectChunkSnapshot) pass a read-only *sql.Tx so both the chunk
 // lookup and the constituent hydration observe the same WAL snapshot;
-// the direct *sql.DB caller (ChunksByIDs) preserves the original
-// per-call behaviour.
-func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*coretype.Chunk, error) {
+// the direct *sql.DB callers (ChunksByIDs, ChunksByIDsWithin) preserve
+// the original per-call behaviour. r restricts the chunk rows on their own
+// (source, scope); unrestricted adds no SQL.
+func chunksByIDsOn(ctx context.Context, q queryer, ids []int64, r ConversationRestriction) (map[int64]*coretype.Chunk, error) {
 	out := make(map[int64]*coretype.Chunk, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -560,6 +585,10 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*core
 	             c.topic_summary, c.ts_start, c.ts_end
 	      FROM chunks c
 	      WHERE c.id IN (` + strings.Join(ph, ",") + `)`
+	if pred, pargs := r.sqlPredicate("c.source", "c.scope"); pred != "" {
+		sqlQ += " AND " + pred
+		args = append(args, pargs...)
+	}
 	rows, err := q.QueryContext(ctx, sqlQ, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store.ChunksByIDs: query: %w", err)
@@ -608,24 +637,42 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64) (map[int64]*core
 // on chunks the caller will reject. A nil *ConstituentFilter means no
 // restriction, and the primitives issue exactly the SQL they issue
 // without one.
+//
+// The predicates intersect: a constituent passes only if it passes Items
+// (first-class predicates and the conversation restriction) AND, when an
+// ID set is present, is in ItemIDs.
+//
+// # Empty ID set (SR-12.4)
+//
+// An ID set that is present but empty is never "no filter". It admits no
+// chunk on every primitive that takes a ConstituentFilter (ListChunkIDs,
+// LexicalSearchChunks): they return an empty result without querying,
+// and constituentExists, should it ever be reached with one, renders an
+// IN over an empty json_each, which also matches nothing. Only a nil
+// ItemIDs means "no ID predicate". Callers building ItemIDs from a
+// population that may be empty must therefore hand over a non-nil slice
+// (core.chunkConstituentFilter does).
 type ConstituentFilter struct {
 	// Items carries the first-class predicates (source, scope, after,
 	// before, author) and the conversation restriction (Conversations),
 	// evaluated per constituent against the items table through the same
 	// construction as ListItems (itemPredicates). Limit and
-	// WithAnnotations are ignored.
+	// WithAnnotations are ignored. A restricted Conversations admits only
+	// chunks with a constituent in the set; restricted-empty admits none.
 	Items ListFilter
 
 	// ItemIDs, when non-nil, additionally requires the constituent to be
 	// one of these item IDs. Callers use it for predicates the store
 	// cannot evaluate (pair predicates, evaluated in Go per SR-1.6): the
 	// set is the items that passed them. A non-nil empty set admits no
-	// chunk, and the primitives return an empty result without querying.
+	// chunk (see "Empty ID set" above).
 	ItemIDs []int64
 }
 
-// admitsNone reports whether cf provably admits no chunk (an empty
-// ItemIDs restriction), so callers can skip the query.
+// admitsNone reports whether cf provably admits no chunk (a present but
+// empty ItemIDs set), so callers can skip the query. It tests presence
+// (non-nil) rather than length alone, so an empty set is never read as
+// "no ID predicate".
 func (cf *ConstituentFilter) admitsNone() bool {
 	return cf != nil && cf.ItemIDs != nil && len(cf.ItemIDs) == 0
 }
@@ -693,7 +740,15 @@ func jsonIntArray(ids []int64) string {
 //
 // A non-nil cf further keeps only chunks with >= 1 constituent passing
 // it (see ConstituentFilter), so the KNN's top-k is taken over the
-// admissible chunks.
+// admissible chunks. A cf with a present but empty ItemIDs set returns
+// no IDs without querying.
+//
+// f.Conversations restricts the chunks on their own (source, scope)
+// (SR-12.4 item 8): a chunk is visible if and only if its conversation
+// is, so the KNN candidate population, and therefore its top-k, holds
+// visible chunks only. Restricted-empty returns no IDs. f.Author is
+// ignored (a chunk has no single author; use cf). Unrestricted adds no
+// SQL.
 func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter, cf *ConstituentFilter) ([]int64, error) {
 	if cf.admitsNone() {
 		return nil, nil
@@ -715,6 +770,10 @@ func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter, cf *ConstituentF
 	if !f.Before.IsZero() {
 		conds = append(conds, "ts_start <= ?")
 		args = append(args, f.Before.Unix())
+	}
+	if pred, pargs := f.Conversations.sqlPredicate("chunks.source", "chunks.scope"); pred != "" {
+		conds = append(conds, pred)
+		args = append(args, pargs...)
 	}
 	if cf != nil {
 		exists, existsArgs := constituentExists("chunks.constituent_item_ids", *cf)

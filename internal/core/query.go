@@ -288,7 +288,8 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 // vis is the required visibility decision (visibility.go). The zero
 // Visibility fails closed with *MissingVisibilityError after the access
 // gate and before anything else; any other decision restricts the
-// candidate population of every item leg in store query construction,
+// candidate population of every item leg and every chunk leg (the
+// chunkify fold and both direct chunk legs) in store query construction,
 // before ranking and k.
 func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility, opts ...QueryOption) ([]coretype.Envelope, error) {
 	var cfg queryConfig
@@ -391,12 +392,10 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// the decay stage's SR-5.4 mirror-the-pipeline-order property intact
 	// for cursor keyset compares.
 	//
-	// INTERIM (Epic 8, until T2 t2.4oh.9c.ye lands): restr is threaded to
-	// every chunk-leg call site below (chunkifyEnvelopes,
+	// restr reaches every chunk-leg call site below (chunkifyEnvelopes,
 	// chunkConstituentFilter, appendChunkLexicalHits,
-	// appendChunkSemanticHits) but not yet enforced there; the item legs
-	// above enforce it. T2 enforces it on the chunk legs and removes this
-	// note.
+	// appendChunkSemanticHits), each of which applies it in store query
+	// construction (SR-12.4 items 6-8), as the item legs above do.
 	envs, cerr := chunkifyEnvelopes(ctx, s, envs, mode, restr)
 	if cerr != nil {
 		return nil, cerr
@@ -419,8 +418,9 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	}
 
 	// SR-5.2 filter-first restriction shared by both chunk legs: nil
-	// unless --author or a --filter pair is active (see
-	// chunkConstituentFilter and the query_chunk.go file header).
+	// unless --author or a --filter pair is active or the decision is
+	// restricted (see chunkConstituentFilter and the query_chunk.go file
+	// header).
 	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, restr, passingIDs)
 	if cerr != nil {
 		return nil, cerr

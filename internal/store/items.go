@@ -236,13 +236,21 @@ func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID s
 // An empty or nil id list returns an empty map (never nil) so callers
 // can range without a length check.
 func (s *Store) ItemsByIDs(ctx context.Context, ids []int64) (map[int64]coretype.Item, error) {
-	return itemsByIDsOn(ctx, s.db, ids)
+	return itemsByIDsOn(ctx, s.db, ids, Unrestricted())
 }
 
 // itemsByIDsOn is the ItemsByIDs body factored to accept any queryer
 // so snapshot-spanning read paths (see ReadChunkifySnapshot) can hydrate
 // items in the same WAL read snapshot as the ChunksForItems lookup.
-func itemsByIDsOn(ctx context.Context, qer queryer, ids []int64) (map[int64]coretype.Item, error) {
+//
+// r is the conversation restriction (SR-12.4 items 6-8), applied in the
+// same statement: an item outside a restricted set is absent from the map
+// exactly as a nonexistent one is. The snapshot readers pass the caller's
+// restriction so a chunk hydration never returns an invisible item, even
+// though a visible chunk's constituents share its conversation (WriteChunk
+// enforces one source and scope per chunk). Unrestricted issues the same
+// SQL as before.
+func itemsByIDsOn(ctx context.Context, qer queryer, ids []int64, r ConversationRestriction) (map[int64]coretype.Item, error) {
 	out := make(map[int64]coretype.Item, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -255,6 +263,10 @@ func itemsByIDsOn(ctx context.Context, qer queryer, ids []int64) (map[int64]core
 	}
 	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
 	      FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
+	if pred, pargs := r.sqlPredicate("source", "scope"); pred != "" {
+		q += " AND " + pred
+		args = append(args, pargs...)
+	}
 	rows, err := qer.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store.ItemsByIDs: query: %w", err)

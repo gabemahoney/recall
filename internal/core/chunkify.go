@@ -67,12 +67,12 @@ package core
 //
 // # Point-lookups only
 //
-// Envelope construction issues at most two batched SQL point-lookups:
-// one to store.ChunksForItems (chunk-for-item map) and one to
-// store.ItemsByIDs (hydrate non-hit constituents so they can carry
-// source_ref on the wire). No FTS5 scan, no vec0 scan. This upper-bound
-// is what makes chunk-envelope construction cost proportional to K, not
-// to the corpus size.
+// Envelope construction makes one store.ReadChunkifySnapshot call: two
+// batched SQL point-lookups in one read snapshot, both under the
+// visibility restriction (the chunk-for-item map, then hydration of
+// non-hit constituents so they can carry source_ref on the wire). No
+// FTS5 scan, no vec0 scan. This upper-bound is what makes chunk-envelope
+// construction cost proportional to K, not to the corpus size.
 
 import (
 	"context"
@@ -95,9 +95,14 @@ import (
 // yields semantic chunk envelopes, and so on. Score aggregation is MAX
 // across scored constituents (see file header).
 //
-// restr is the converted visibility decision. INTERIM (Epic 8): it is
-// threaded here but not yet enforced; T2 (t2.4oh.9c.ye) enforces it on the
-// hydration below and removes this note.
+// restr is the converted visibility decision (SR-12.4 item 6). It is
+// applied inside the snapshot read, so no chunk row (text, topic summary,
+// constituent list) and no hydrated constituent from an invisible
+// conversation reaches the fold. The hits arriving here already come from
+// visible-only item legs, and a chunk shares its constituents'
+// conversation, so under a correct store the restriction removes nothing
+// the fold would otherwise use; it is applied regardless, so visibility
+// never rests on that invariant alone.
 func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Envelope, mode coretype.RetrievalMode, restr store.ConversationRestriction) ([]coretype.Envelope, error) {
 	if len(envs) == 0 {
 		return envs, nil
@@ -145,7 +150,7 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 	// contention). This is where the SR-2.3 "internally consistent
 	// pre- or post-change state, never a mix" guarantee is enforced on
 	// the query path.
-	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs)
+	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs, restr)
 	if err != nil {
 		return nil, fmt.Errorf("core.chunkifyEnvelopes: snapshot read: %w", err)
 	}

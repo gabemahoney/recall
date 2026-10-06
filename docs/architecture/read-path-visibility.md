@@ -12,10 +12,10 @@ refusal order are in
 [ingester.md §1i](ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
 and are not repeated here.
 
-Coverage is being built up per read path. The item legs, the query
-surfaces and the operator forget path enforce the decision today. The
-chunk legs, annotate and status message counts are listed as pending
-in the [inventory](#8-inventory) and do not enforce it yet.
+Coverage is being built up per read path. The item legs, the chunk
+legs, the query surfaces and the operator forget path enforce the
+decision today. Annotate and status message counts are listed as
+pending in the [inventory](#9-inventory) and do not enforce it yet.
 
 ---
 
@@ -142,14 +142,74 @@ the channel's items, so a channel outside a restricted set behaves
 exactly like a nonexistent channel: nothing is forgotten and the
 high-water mark is untouched.
 
-## 7. Cursors
+## 7. Chunk-leg rules
+
+These hold on the chunkify fold (the item legs' hits folded into chunk
+envelopes) and on the two direct chunk legs (chunk lexical and chunk
+semantic):
+
+- **A chunk is visible if and only if its conversation is.** The
+  restriction is applied to the chunk row's own (source, scope) and,
+  separately, to every item hydrated for it. A chunk's constituents
+  share its conversation, so on a correct store the two agree; both
+  are applied so visibility never rests on that alone.
+- **Nothing from an invisible conversation is returned.** No chunk
+  text, topic summary, constituent or hydrated neighbour from an
+  invisible conversation reaches an envelope, on every chunk read:
+  the chunkify snapshot (`ReadChunkifySnapshot`), the direct-leg
+  snapshot (`ReadDirectChunkSnapshot`, whose annotations are read for
+  visible items only) and the chunk-row lookup (`ChunksByIDsWithin`).
+  An invisible chunk ID is absent from the lookup exactly as a
+  nonexistent ID is, even when it is passed directly.
+- **A corrupt store never leaks.** If a visible chunk names a
+  constituent in an invisible conversation, item hydration does not
+  return that item. What happens next depends on the path:
+  - The chunkify fold (`chunkifyEnvelopes`) fails the read with the
+    "chunk N constituent M missing from hydration set" error. The error
+    carries internal row IDs only: no text and no conversation
+    identifier.
+  - The direct chunk legs drop the chunk silently, with no error and no
+    envelope. The lexical leg does not count it against its `k` slots,
+    so the next ranked hit can take the slot. The semantic leg has
+    already spent one of its KNN `k` on it, so that leg returns one
+    fewer chunk.
+- **Restriction before ranking.** The chunk lexical leg applies the
+  restriction in the same statement as the full-text match, before
+  ranking and `LIMIT`. The chunk semantic leg restricts its candidate
+  population (`ListChunkIDs`) before the KNN top-k, and pages past the
+  vector index's per-statement limit within the visible candidates. An
+  invisible chunk never takes a rank, a `LIMIT` slot or one of the
+  leg's `k` slots, so the item-leg counting rules (§6) hold across both
+  chunk legs. A restricted decision alone does not switch the lexical
+  leg from its capped fetch to its uncapped walk; only `--author` or a
+  `--filter` pair does.
+- **Per-constituent admission.** Under a restricted decision the
+  constituent filter (`store.ConstituentFilter`) is always built and
+  carries the restriction, checked per constituent and ANDed with the
+  author, source, scope, time and `ItemIDs` predicates. Under the open
+  decision it is built only for `--author` or a `--filter` pair, and
+  adds no SQL otherwise.
+- **An empty ID set never means "no filter".** A present but empty
+  `ConstituentFilter.ItemIDs` admits no chunk; the store returns
+  nothing without querying. Only a nil `ItemIDs` means no ID predicate.
+- **An empty restriction never widens.** A restricted-empty decision
+  yields no chunk candidates on either leg; the semantic leg returns
+  before any vector read.
+
+`max_total` at the max int delivers the whole visible population on the
+chunk legs too. On a chunked store, semantic and hybrid can
+under-deliver when `max_total` is near the result count, and can report
+`more_beyond_budget` false when more remains. That is a budget bug
+unrelated to visibility (b.vwm).
+
+## 8. Cursors
 
 Cursors carry no visibility (SR-12.5). A decision holds no caller
 identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
 with that call, whoever presents the cursor.
 
-## 8. Inventory
+## 9. Inventory
 
 ### Paths that take a decision
 
@@ -160,9 +220,9 @@ with that call, whoever presents the cursor.
 | Lexical (`queryLexicalImpl` → `LexicalSearch` / `LexicalSearchAny`) | Same statement as the full-text match | Enforced |
 | Semantic (`filteredItems` → `ListItems` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
 | Hybrid (`queryHybrid`) | Both legs, as above | Enforced |
-| Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Receives the restriction | Pending |
-| Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits`) | Receives the restriction | Pending |
-| Chunk semantic leg (`appendChunkSemanticHits`) | Receives the restriction | Pending |
+| Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
+| Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
+| Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` | Takes no decision yet | Pending |
 | `Status` message counts | Takes no decision yet | Pending |
 | MCP query (serve closure, both transports) and CLI `query` | Pass open; core enforces | Enforced in core |
@@ -188,5 +248,8 @@ they take no decision and read through the unrestricted zero value:
 - the enforcement latch reads;
 - status connector health;
 - `store.ItemExistsByID`, whose only callers are tests;
+- `store.ChunksByIDs`, `store.ChunksForItems` and `store.ItemsByIDs`,
+  whose only callers are tests (the query path uses
+  `ChunksByIDsWithin` and the two restricted snapshot readers);
 - the write-only `query_log` and `invocation_log` tables, which no
   read path returns.

@@ -70,7 +70,16 @@ type queryer interface {
 // The caller (core.chunkifyEnvelopes) is responsible for the envelope
 // assembly logic — this method only owns the store-side "two reads,
 // one snapshot" primitive.
-func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
+//
+// r is the caller's conversation restriction (SR-12.4 item 6), applied
+// inside the snapshot to both reads: a chunk whose own (source, scope) is
+// outside a restricted set is never returned (so none of its text, topic
+// summary or constituent IDs leaves the store, and a hit in it passes
+// through as a singleton), and no invisible item is hydrated. A chunk is
+// visible if and only if its conversation is; WriteChunk keeps every
+// constituent in its chunk's conversation, so a visible chunk's
+// constituents are all visible. Unrestricted issues the same SQL as before.
+func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r ConversationRestriction) (
 	map[int64]*coretype.Chunk,
 	map[int64]coretype.Item,
 	error,
@@ -89,7 +98,7 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
 	// panic on the assembly path still releases the snapshot.
 	defer func() { _ = tx.Rollback() }()
 
-	chunkForItem, err := chunksForItemsOn(ctx, tx, hitIDs)
+	chunkForItem, err := chunksForItemsOn(ctx, tx, hitIDs, r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadChunkifySnapshot: %w", err)
 	}
@@ -114,7 +123,7 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
 		hydrateIDs = append(hydrateIDs, ch.ConstituentItemIDs...)
 	}
 
-	items, err := itemsByIDsOn(ctx, tx, hydrateIDs)
+	items, err := itemsByIDsOn(ctx, tx, hydrateIDs, r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadChunkifySnapshot: %w", err)
 	}
@@ -148,7 +157,15 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64) (
 // The caller (core.appendChunkLexicalHits / appendChunkSemanticHits) is
 // responsible for the dedup, filter admission and envelope assembly
 // logic — this method only owns the "reads in one snapshot" primitive.
-func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, withAnnotations bool) (
+//
+// r is the caller's conversation restriction (SR-12.4 items 7-8), applied
+// inside the snapshot: a chunk ID naming a chunk outside a restricted set
+// is absent from chunks exactly as a nonexistent ID is, even when the
+// caller passes it directly, so its text and topic summary never leave
+// the store; no invisible item is hydrated; and annotations are attached
+// only to the visible items returned. Unrestricted issues the same SQL as
+// before.
+func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, withAnnotations bool, r ConversationRestriction) (
 	map[int64]*coretype.Chunk,
 	map[int64]coretype.Item,
 	error,
@@ -166,7 +183,7 @@ func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, w
 	// query_only=on discipline forbids writes anyway.
 	defer func() { _ = tx.Rollback() }()
 
-	chunks, err := chunksByIDsOn(ctx, tx, chunkIDs)
+	chunks, err := chunksByIDsOn(ctx, tx, chunkIDs, r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
 	}
@@ -187,7 +204,7 @@ func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, w
 		}
 	}
 
-	items, err := itemsByIDsOn(ctx, tx, hydrateIDs)
+	items, err := itemsByIDsOn(ctx, tx, hydrateIDs, r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
 	}

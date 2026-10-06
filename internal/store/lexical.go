@@ -193,7 +193,7 @@ func (s *Store) lexicalSearchImpl(ctx context.Context, text string, f ListFilter
 
 // ChunkLexicalHit is one ranked FTS5 result from the chunk-kind rows:
 // the chunk's internal ID and its BM25 score (higher-is-better).
-// Callers hydrate the full chunk row separately via ChunksByIDs.
+// Callers hydrate the full chunk row separately via ChunksByIDsWithin.
 type ChunkLexicalHit struct {
 	ChunkID int64
 	Score   float64
@@ -213,7 +213,14 @@ type ChunkLexicalHit struct {
 // A non-nil cf further keeps only chunks with >= 1 constituent passing
 // it (see ConstituentFilter), evaluated in the same statement before
 // ranking, so limit caps the admissible chunks rather than every chunk
-// that matched.
+// that matched. A cf with a present but empty ItemIDs set returns no hits
+// without querying.
+//
+// f.Conversations restricts the chunks on their own (source, scope)
+// (SR-12.4 item 7), in the same WHERE as MATCH, so an invisible chunk
+// never takes a rank or a LIMIT slot. Restricted-empty returns no hits.
+// f.Author is ignored (a chunk has no single author; use cf).
+// Unrestricted adds no SQL.
 func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilter, cf *ConstituentFilter, limit int, anyToken bool) ([]ChunkLexicalHit, error) {
 	matchExpr, ok := buildFTSMatchExprWith(text, anyToken)
 	if !ok || cf.admitsNone() {
@@ -242,6 +249,10 @@ func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilt
 	if !f.Before.IsZero() {
 		conds = append(conds, "c.ts_start <= ?")
 		args = append(args, f.Before.Unix())
+	}
+	if pred, pargs := f.Conversations.sqlPredicate("c.source", "c.scope"); pred != "" {
+		conds = append(conds, pred)
+		args = append(args, pargs...)
 	}
 	if cf != nil {
 		exists, existsArgs := constituentExists("c.constituent_item_ids", *cf)

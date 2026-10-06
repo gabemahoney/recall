@@ -22,10 +22,28 @@ package core_test
 //     Real KNN paging across vec0 statements needs a visible population
 //     past 4096, so it has its own fixture and test
 //     (TestVisibility_RestrictedSemanticPagesPastVec0MaxK).
-//   - t2.4oh.9c.ye adds the chunk-leg rows. The item-leg fixture holds no
-//     chunks (loadVisFixtureV asserts it), so no row above reaches a chunk
-//     leg; the chunk rows need a chunk-drained handle, wrapped with
-//     newVisFixtureV.
+//   - t2.4oh.9c.ye, the chunk legs (TestVisibility_ChunkLegTable): the
+//     item-leg fixture holds no chunks (loadVisFixtureV asserts it), so
+//     the chunk rows have their own chunk- and summary-drained fixture
+//     (loadVisChunkFixtureV), with chunks in three conversations: the
+//     visible one, one apart from it only by source and one only by
+//     scope. Rows: browse over the chunked store, chunkify of item hits,
+//     the chunk lexical leg and the chunk semantic leg, in lexical,
+//     semantic and hybrid modes, with and without an annotation-pair
+//     filter, under {open, restricted, nonexistent, empty, absent}; a
+//     k=1 read where an invisible chunk outranks the visible one under
+//     open; the capped chunk FTS fetch a restricted query without
+//     --author or a pair takes (a k=1 lexical read whose top visible hit
+//     admission suppresses, so an uncapped walk would deliver the next
+//     hit and differ); visible-only counts with chunk
+//     envelopes; an invisible filter byte-identical to the nonexistent
+//     conversation; max_total at the max int; and cursor replay. Every
+//     chunk row also checks the delivered JSON holds no envelope,
+//     constituent, chunk text or topic summary of an invisible
+//     conversation (assertNoInvisibleV). Chunk-kind KNN paging past 4096
+//     has its own fixture (TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK),
+//     and a store whose visible chunk has an invisible constituent its own
+//     test (TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent).
 //   - The annotate and status rows come from the Task that enforces them
 //     there.
 //
@@ -48,6 +66,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"reflect"
 	"slices"
@@ -59,6 +78,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
+	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -101,17 +121,18 @@ var (
 // Fixture
 // ---------------------------------------------------------------------------
 
-// visFixtureV is what the rows read: the handle, every item in its store
-// and which items have a vector.
+// visFixtureV is what the rows read: the handle, every item in its store,
+// which items have a vector, and every chunk.
 type visFixtureV struct {
 	h        *testkit.Handle
 	items    []coretype.Item
 	embedded map[int64]bool
+	chunks   []coretype.Chunk
 }
 
-// newVisFixtureV wraps any loaded handle, reading its items and their
-// embedding state from the store after all setup is done. Later Tasks
-// wrap their own handles (a chunk-drained one, say) with it.
+// newVisFixtureV wraps any loaded handle, reading its items, their
+// embedding state and its chunks from the store after all setup is done.
+// Later Tasks wrap their own handles (a chunk-drained one, say) with it.
 func newVisFixtureV(t *testing.T, h *testkit.Handle) *visFixtureV {
 	t.Helper()
 	ctx := context.Background()
@@ -127,7 +148,19 @@ func newVisFixtureV(t *testing.T, h *testkit.Handle) *visFixtureV {
 		}
 		embedded[it.ID] = has
 	}
-	return &visFixtureV{h: h, items: items, embedded: embedded}
+	chunkIDs, err := h.Store.ListChunkIDs(ctx, store.ListFilter{}, nil)
+	if err != nil {
+		t.Fatalf("ListChunkIDs: %v", err)
+	}
+	byID, err := h.Store.ChunksByIDs(ctx, chunkIDs)
+	if err != nil {
+		t.Fatalf("ChunksByIDs: %v", err)
+	}
+	chunks := make([]coretype.Chunk, 0, len(chunkIDs))
+	for _, id := range chunkIDs {
+		chunks = append(chunks, *byID[id])
+	}
+	return &visFixtureV{h: h, items: items, embedded: embedded, chunks: chunks}
 }
 
 // loadVisFixtureV is the item-leg fixture: the corpus plus the optional
@@ -243,8 +276,9 @@ func (fx *visFixtureV) want(mode coretype.RetrievalMode, token string, d visDeci
 }
 
 // leakNeedlesV is what no error text may contain under d: every item's
-// message text and its prefix, and every scope or source that only
-// conversations invisible under d carry.
+// message text and its prefix, every chunk's topic summary (derived from
+// message text), and every scope or source that only conversations
+// invisible under d carry.
 func (fx *visFixtureV) leakNeedlesV(d visDecisionV) []string {
 	visScopes, visSources := map[string]bool{}, map[string]bool{}
 	for _, it := range fx.items {
@@ -254,6 +288,9 @@ func (fx *visFixtureV) leakNeedlesV(d visDecisionV) []string {
 		}
 	}
 	set := map[string]bool{}
+	for _, ch := range fx.chunks {
+		set[ch.TopicSummary] = true
+	}
 	for _, it := range fx.items {
 		set[it.Text] = true
 		if r := []rune(it.Text); len(r) > leakPrefixRunesV {
@@ -269,6 +306,11 @@ func (fx *visFixtureV) leakNeedlesV(d visDecisionV) []string {
 			set[string(it.Source)] = true
 		}
 	}
+	return sortedNonEmptyV(set)
+}
+
+// sortedNonEmptyV is the non-empty members of set, sorted.
+func sortedNonEmptyV(set map[string]bool) []string {
 	return slices.Sorted(func(yield func(string) bool) {
 		for s := range set {
 			if s != "" && !yield(s) {
@@ -396,6 +438,16 @@ func (r visReadV) ids(t *testing.T) []int64 {
 			t.Fatalf("envelope with %d constituents: the item-leg rows expect single-item envelopes only", len(e.Constituents))
 		}
 		out = append(out, e.Constituents[0].ItemID)
+	}
+	return out
+}
+
+// keys is the envelope key (envKeyV) of every delivered envelope, in
+// order. Unlike ids it takes chunk envelopes.
+func (r visReadV) keys() []string {
+	out := make([]string, 0, len(r.envs))
+	for _, e := range r.envs {
+		out = append(out, envKeyV(e))
 	}
 	return out
 }
@@ -1098,4 +1150,1139 @@ func TestVisibility_RestrictedSemanticPagesPastVec0MaxK(t *testing.T) {
 		}
 		return nil
 	}}})
+}
+
+// ---------------------------------------------------------------------------
+// Chunk legs (t2.4oh.9c.ye): fixture
+// ---------------------------------------------------------------------------
+
+const (
+	// The chunk fixture's query tokens, carried only by the fixture's own
+	// items. visTokSemV is carried by none, so a hybrid read of it reaches
+	// no FTS row and only the semantic legs answer it.
+	visTokFoldV = "visfoldbeacon"
+	visTokLexAV = "vislexalpha"
+	visTokLexBV = "vislexbravo"
+	visTokSemV  = "vissemprobe"
+
+	// visLexBoostV is how often chunkSourceConvV's lexical-leg chunk
+	// repeats each token, so that under open it outranks the visible one.
+	visLexBoostV = 3
+
+	// visChunkPairKeyV=visChunkPairValueV is the annotation pair of the
+	// pair-filter rows. It sits on the first item of every lexical-leg and
+	// semantic-leg chunk, in every conversation.
+	visChunkPairKeyV   = "visibility-chunk-tier"
+	visChunkPairValueV = "gold"
+
+	// visChunkSpanV separates two chunks of one conversation: past the
+	// chunker's 30-minute split, so every kind is its own chunk.
+	visChunkSpanV = 3 * time.Hour
+)
+
+// visChunkKindV is a fixture chunk's role: which leg reaches it.
+type visChunkKindV string
+
+const (
+	// chunkFoldV: the first item carries visTokFoldV; every item has a
+	// vector. A visTokFoldV read hits the first item, and chunkify
+	// hydrates its two neighbours.
+	chunkFoldV visChunkKindV = "fold"
+	// chunkLexV: the first item carries visTokLexAV and the second
+	// visTokLexBV; every item has a vector. No item carries both, so a
+	// lexical read of both tokens (AND on items, OR on chunks) reaches it
+	// only through the chunk lexical leg.
+	chunkLexV visChunkKindV = "lex"
+	// chunkSemV: no token, and no item vector, only the chunk's own, so
+	// only the chunk semantic leg reaches it.
+	chunkSemV visChunkKindV = "sem"
+	// chunkUnembV: in the visible conversation only; no token and no
+	// vector at all, the chunk's included. A visible chunk KNN candidate
+	// that must never blank the visible results.
+	chunkUnembV visChunkKindV = "unemb"
+)
+
+// visChunkKindsV is the time order of the kinds within a conversation.
+var visChunkKindsV = []visChunkKindV{chunkFoldV, chunkLexV, chunkSemV, chunkUnembV}
+
+// visChunkBaseV is when the first fixture chunk of every conversation
+// starts; the fixture's chunks sit at the same times in every
+// conversation, so a time window selects one kind in all of them.
+var visChunkBaseV = time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+
+var (
+	// chunkSourceConvV is invisible under visibleDecisionV by its source
+	// alone.
+	chunkSourceConvV = core.ConversationKey{Source: otherSourceV, Scope: visibleConvV.Scope}
+	// chunkScopeConvV is invisible under visibleDecisionV by its scope
+	// alone. It also holds the corpus's standup chunk.
+	chunkScopeConvV = core.ConversationKey{Source: visibleConvV.Source, Scope: testkit.ChannelRecallStandup}
+	// visChunkConvsV are the chunk fixture's conversations, each with the
+	// tag its items' IDs and text carry.
+	visChunkConvsV = []struct {
+		tag string
+		key core.ConversationKey
+	}{{"vis", visibleConvV}, {"src", chunkSourceConvV}, {"scp", chunkScopeConvV}}
+)
+
+// visChunkRoleV names one fixture chunk.
+type visChunkRoleV struct {
+	conv core.ConversationKey
+	kind visChunkKindV
+}
+
+// visChunkFixtureV is the chunk rows' fixture: a visFixtureV whose chunks
+// are also indexed by role.
+type visChunkFixtureV struct {
+	*visFixtureV
+	chunkOf map[visChunkRoleV]coretype.Chunk
+}
+
+// visTopicSummaryV is the fake summariser: a summary distinct per chunk
+// (it hashes the prompt, which carries the chunk text), so a leaked
+// summary names its chunk.
+func visTopicSummaryV(prompt string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(prompt))
+	return fmt.Sprintf("visibility topic %016x", h.Sum64())
+}
+
+// visChunkTokensV is the token suffix of item i of a kind's chunk in conv.
+func visChunkTokensV(conv core.ConversationKey, kind visChunkKindV, i int) string {
+	n := 1
+	if conv == chunkSourceConvV {
+		n = visLexBoostV
+	}
+	switch {
+	case kind == chunkFoldV && i == 0:
+		return " carries " + visTokFoldV
+	case kind == chunkLexV && i == 0:
+		return " carries" + strings.Repeat(" "+visTokLexAV, n)
+	case kind == chunkLexV && i == 1:
+		return " carries" + strings.Repeat(" "+visTokLexBV, n)
+	}
+	return ""
+}
+
+// loadVisChunkFixtureV is the chunk rows' fixture: the corpus channels
+// ChannelSearchQualityAlpha (the visible conversation) and
+// ChannelRecallStandup (chunkScopeConvV, with the corpus's standup chunk),
+// embedded and drained; then in each of visChunkConvsV a fold, a lexical
+// and a semantic chunk of three same-author items one minute apart (and
+// in the visible conversation an unembedded chunk too), the fold and
+// lexical items embedded and the rest left pending; then the chunk and
+// summary queues drained, so every chunk carries its own topic summary.
+func loadVisChunkFixtureV(t *testing.T) *visChunkFixtureV {
+	t.Helper()
+	ctx := context.Background()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	h := testkit.Load(t, testkit.Options{
+		Channels: []string{testkit.ChannelSearchQualityAlpha, testkit.ChannelRecallStandup},
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainFull},
+		Chunker:  &testkit.ChunkerOptions{Kind: testkit.LLMFake, FakeOptions: []llmfake.Option{llmfake.WithSummaryFunc(visTopicSummaryV)}},
+	})
+	roleOf := map[string]visChunkRoleV{} // external ID -> its chunk's role
+	emit := func(kinds ...visChunkKindV) {
+		t.Helper()
+		for _, c := range visChunkConvsV {
+			for _, kind := range kinds {
+				if kind == chunkUnembV && c.key != visibleConvV {
+					continue
+				}
+				start := visChunkBaseV.Add(time.Duration(slices.Index(visChunkKindsV, kind)) * visChunkSpanV)
+				for i := range 3 {
+					id := fmt.Sprintf("vis-chunk-%s-%s-%d", c.tag, kind, i)
+					roleOf[id] = visChunkRoleV{c.key, kind}
+					if err := h.Sink.Emit(ctx, ingest.Event{Kind: ingest.KindNewItem, NewItem: &ingest.NewItem{
+						Source:     c.key.Source,
+						ExternalID: id,
+						Scope:      c.key.Scope,
+						Timestamp:  start.Add(time.Duration(i) * time.Minute),
+						Author:     "visibility-chunk-author",
+						SourceRef:  "visibility-chunk-ref-" + id,
+						Text:       fmt.Sprintf("visibility chunk %s %s item %d%s", c.tag, kind, i, visChunkTokensV(c.key, kind, i)),
+					}}); err != nil {
+						t.Fatalf("emit %s: %v", id, err)
+					}
+				}
+			}
+		}
+	}
+	emit(chunkFoldV, chunkLexV)
+	if _, err := h.Worker.Drain(ctx); err != nil {
+		t.Fatalf("drain the fold and lexical items: %v", err)
+	}
+	emit(chunkSemV, chunkUnembV)
+	testkit.DrainChunkQueue(t, h)
+	testkit.DrainSummaryQueue(t, h)
+
+	for id, role := range roleOf {
+		if !strings.HasSuffix(id, "-0") {
+			continue
+		}
+		it, err := h.Store.LookupItemByExternalID(ctx, role.conv.Source, id)
+		if err != nil {
+			t.Fatalf("LookupItemByExternalID(%s): %v", id, err)
+		}
+		switch role.kind {
+		case chunkLexV, chunkSemV:
+			if _, err := h.Store.AttachAnnotations(ctx, it.ID, nil, []store.AnnotationEntry{{Key: visChunkPairKeyV, Value: visChunkPairValueV}}); err != nil {
+				t.Fatalf("AttachAnnotations(%s): %v", id, err)
+			}
+		case chunkUnembV:
+			byItem, err := h.Store.ChunksForItems(ctx, []int64{it.ID})
+			if err != nil || byItem[it.ID] == nil {
+				t.Fatalf("ChunksForItems(%s): %v, %v", id, byItem, err)
+			}
+			if err := h.Store.DeleteEmbedding(ctx, store.EmbeddingKindChunk, byItem[it.ID].ID); err != nil {
+				t.Fatalf("DeleteEmbedding(chunk of %s): %v", id, err)
+			}
+		}
+	}
+
+	fx := &visChunkFixtureV{visFixtureV: newVisFixtureV(t, h), chunkOf: map[visChunkRoleV]coretype.Chunk{}}
+
+	// Premises the rows rely on.
+	extOf := make(map[int64]string, len(fx.items))
+	for _, it := range fx.items {
+		extOf[it.ID] = it.ExternalID
+		if it.Scope == testkit.NonexistentConversation {
+			t.Fatalf("premise: item %d is in testkit.NonexistentConversation", it.ID)
+		}
+		if role, ok := roleOf[it.ExternalID]; ok {
+			if want := role.kind == chunkFoldV || role.kind == chunkLexV; fx.embedded[it.ID] != want {
+				t.Fatalf("premise: item %s has a vector: %v, want %v", it.ExternalID, fx.embedded[it.ID], want)
+			}
+		}
+	}
+	summaries := map[string]bool{}
+	for _, ch := range fx.chunks {
+		if ch.TopicSummary == "" || summaries[ch.TopicSummary] {
+			t.Fatalf("premise: chunk %d has topic summary %q, want one of its own", ch.ID, ch.TopicSummary)
+		}
+		summaries[ch.TopicSummary] = true
+		role, ok := roleOf[extOf[ch.ConstituentItemIDs[0]]]
+		if !ok {
+			continue // a corpus chunk
+		}
+		if len(ch.ConstituentItemIDs) != 3 {
+			t.Fatalf("premise: the %v chunk has %d items, want 3", role, len(ch.ConstituentItemIDs))
+		}
+		for _, id := range ch.ConstituentItemIDs {
+			if roleOf[extOf[id]] != role {
+				t.Fatalf("premise: the %v chunk holds item %s of another chunk", role, extOf[id])
+			}
+		}
+		has, err := fx.h.Store.HasEmbedding(ctx, store.EmbeddingKindChunk, ch.ID)
+		if err != nil || has != (role.kind != chunkUnembV) {
+			t.Fatalf("premise: the %v chunk has a vector: %v (%v)", role, has, err)
+		}
+		fx.chunkOf[role] = ch
+	}
+	for _, c := range visChunkConvsV {
+		for _, kind := range visChunkKindsV {
+			_, ok := fx.chunkOf[visChunkRoleV{c.key, kind}]
+			if want := kind != chunkUnembV || c.key == visibleConvV; ok != want {
+				t.Fatalf("premise: %s has a %s chunk: %v, want %v", c.tag, kind, ok, want)
+			}
+		}
+	}
+	if len(fx.chunks) == len(fx.chunkOf) {
+		t.Fatal("premise: the corpus standup chunk is missing")
+	}
+	return fx
+}
+
+// ---------------------------------------------------------------------------
+// Chunk legs: helpers
+// ---------------------------------------------------------------------------
+
+// envKeyV identifies an envelope by its sorted constituent item IDs: the
+// item of a singleton, the chunk's items of a chunk envelope.
+func envKeyV(e coretype.Envelope) string {
+	ids := make([]int64, 0, len(e.Constituents))
+	for _, c := range e.Constituents {
+		ids = append(ids, c.ItemID)
+	}
+	slices.Sort(ids)
+	return fmt.Sprint(ids)
+}
+
+// chunkKeyV is the envKeyV of ch's envelope.
+func chunkKeyV(ch coretype.Chunk) string {
+	return fmt.Sprint(slices.Sorted(slices.Values(ch.ConstituentItemIDs)))
+}
+
+// envConvV is an envelope's conversation.
+func envConvV(e coretype.Envelope) core.ConversationKey {
+	return core.ConversationKey{Source: e.Source, Scope: e.Scope}
+}
+
+// admittedKeysV is the key of every envelope of r whose conversation d
+// admits: what a read under d must deliver when r is the open read.
+// Sorted.
+func admittedKeysV(r visReadV, d visDecisionV) []string {
+	var out []string
+	for _, e := range r.envs {
+		if d.admits(envConvV(e)) {
+			out = append(out, envKeyV(e))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// assertKeysV checks got holds exactly want, each once, in any order.
+func assertKeysV(t *testing.T, got, want []string) {
+	t.Helper()
+	got = slices.Sorted(slices.Values(got))
+	want = slices.Sorted(slices.Values(want))
+	if !slices.Equal(got, want) {
+		t.Errorf("delivered %d envelope(s) %v, want exactly %d %v", len(got), got, len(want), want)
+	}
+}
+
+// withConvV is spec narrowed, by filter, to what the restricted decision d
+// admits (see oracleSpecV).
+func withConvV(t *testing.T, spec core.FilterSpec, d visDecisionV) core.FilterSpec {
+	t.Helper()
+	o := d.oracleSpecV(t)
+	spec.Source, spec.Scope = o.Source, o.Scope
+	return spec
+}
+
+// invisibleNeedlesV is what no delivered JSON may contain under d, JSON-
+// encoded as it would appear there: the text and source_ref of every item
+// in a conversation d does not admit, the text and topic summary of every
+// chunk in one, and every scope or source only such conversations carry.
+func (fx *visFixtureV) invisibleNeedlesV(d visDecisionV) []string {
+	visScopes, visSources := map[string]bool{}, map[string]bool{}
+	for _, it := range fx.items {
+		if d.admits(keyOfV(it)) {
+			visScopes[it.Scope] = true
+			visSources[string(it.Source)] = true
+		}
+	}
+	set := map[string]bool{}
+	for _, it := range fx.items {
+		if d.admits(keyOfV(it)) {
+			continue
+		}
+		set[it.Text], set[it.SourceRef] = true, true
+		if !visScopes[it.Scope] {
+			set[it.Scope] = true
+		}
+		if !visSources[string(it.Source)] {
+			set[string(it.Source)] = true
+		}
+	}
+	for _, ch := range fx.chunks {
+		if !d.admits(core.ConversationKey{Source: string(ch.Source), Scope: ch.Scope}) {
+			set[ch.ChunkText], set[ch.TopicSummary] = true, true
+		}
+	}
+	var out []string
+	for _, s := range sortedNonEmptyV(set) {
+		b, _ := json.Marshal(s) // a string always encodes
+		out = append(out, string(b[1:len(b)-1]))
+	}
+	return out
+}
+
+// assertNoInvisibleV checks nothing r delivered comes from a conversation
+// d does not admit: no envelope of one, no constituent or matched
+// constituent that is an item of one, and in r's JSON no needle of
+// invisibleNeedlesV.
+func (fx *visFixtureV) assertNoInvisibleV(t *testing.T, d visDecisionV, r visReadV) {
+	t.Helper()
+	conv := make(map[int64]core.ConversationKey, len(fx.items))
+	for _, it := range fx.items {
+		conv[it.ID] = keyOfV(it)
+	}
+	for i, e := range r.envs {
+		if !d.admits(envConvV(e)) {
+			t.Errorf("envelope %d (%s) is in a conversation %q does not admit", i, envKeyV(e), d.name)
+		}
+		for _, c := range slices.Concat(e.Constituents, e.MatchedConstituents) {
+			if k, ok := conv[c.ItemID]; !ok || !d.admits(k) {
+				t.Errorf("envelope %d (%s) carries item %d, which %q does not admit", i, envKeyV(e), c.ItemID, d.name)
+			}
+		}
+	}
+	js := r.jsonV(t, true)
+	for _, n := range fx.invisibleNeedlesV(d) {
+		if strings.Contains(js, n) {
+			t.Errorf("delivered JSON contains %q, from a conversation %q does not admit", n, d.name)
+		}
+	}
+}
+
+// assertReachesV is the premise of a chunk row: the open read r delivers
+// something invisible under visibleDecisionV, and either every
+// conversation's chunk of kind (a chunk leg) or only singletons (browse,
+// kind "").
+func (fx *visChunkFixtureV) assertReachesV(t *testing.T, r visReadV, kind visChunkKindV) {
+	t.Helper()
+	if len(admittedKeysV(r, visibleDecisionV)) == len(r.envs) {
+		t.Fatalf("premise: the open read delivers nothing invisible (%d envelope(s))", len(r.envs))
+	}
+	keys := r.keys()
+	if kind == "" {
+		for _, e := range r.envs {
+			if len(e.Constituents) != 1 {
+				t.Fatalf("premise: browse delivered a %d-item envelope, want singletons only", len(e.Constituents))
+			}
+		}
+		return
+	}
+	for _, c := range visChunkConvsV {
+		if !slices.Contains(keys, chunkKeyV(fx.chunkOf[visChunkRoleV{c.key, kind}])) {
+			t.Fatalf("premise: the open read does not deliver the %s %s chunk", c.tag, kind)
+		}
+	}
+}
+
+// visChunkLegV is one chunk-leg read: mode and text, an optional filter,
+// and the chunk kind it must reach under open in every conversation.
+type visChunkLegV struct {
+	name  string
+	mode  coretype.RetrievalMode
+	text  string
+	spec  core.FilterSpec
+	reach visChunkKindV // "" for browse
+}
+
+// visPairSpecV selects the items carrying the fixture's annotation pair.
+var visPairSpecV = core.FilterSpec{Pairs: []core.KV{{Key: visChunkPairKeyV, Value: visChunkPairValueV, ValueSet: true}}}
+
+// visLexTextV is the chunk lexical leg's query: both lexical tokens.
+const visLexTextV = visTokLexAV + " " + visTokLexBV
+
+// visChunkLegsV is the leg axis of the chunk table. In lexical mode the
+// lexical chunk is reached only through the chunk lexical leg; in hybrid
+// its first items also fold in through chunkify (hybrid's item lexical
+// leg is OR). The semantic chunk is reached only through the chunk
+// semantic leg in both modes. The pair-filter legs route the pair
+// through the ConstituentFilter ID set.
+func visChunkLegsV() []visChunkLegV {
+	return []visChunkLegV{
+		{name: "browse over the chunked store", mode: coretype.RetrievalModeBrowse},
+		{name: "chunkify of item hits", mode: coretype.RetrievalModeLexical, text: visTokFoldV, reach: chunkFoldV},
+		{name: "chunkify of item hits", mode: coretype.RetrievalModeSemantic, text: visTokFoldV, reach: chunkFoldV},
+		{name: "chunkify of item hits", mode: coretype.RetrievalModeHybrid, text: visTokFoldV, reach: chunkFoldV},
+		{name: "chunk lexical leg", mode: coretype.RetrievalModeLexical, text: visLexTextV, reach: chunkLexV},
+		{name: "chunk lexical leg", mode: coretype.RetrievalModeHybrid, text: visLexTextV, reach: chunkLexV},
+		{name: "chunk semantic leg", mode: coretype.RetrievalModeSemantic, text: visTokSemV, reach: chunkSemV},
+		{name: "chunk semantic leg", mode: coretype.RetrievalModeHybrid, text: visTokSemV, reach: chunkSemV},
+		{name: "chunk lexical leg with an annotation pair", mode: coretype.RetrievalModeLexical, text: visLexTextV, spec: visPairSpecV, reach: chunkLexV},
+		{name: "chunk lexical leg with an annotation pair", mode: coretype.RetrievalModeHybrid, text: visLexTextV, spec: visPairSpecV, reach: chunkLexV},
+		{name: "chunk semantic leg with an annotation pair", mode: coretype.RetrievalModeSemantic, text: visTokSemV, spec: visPairSpecV, reach: chunkSemV},
+		{name: "chunk semantic leg with an annotation pair", mode: coretype.RetrievalModeHybrid, text: visTokSemV, spec: visPairSpecV, reach: chunkSemV},
+	}
+}
+
+// visChunkModeLegsV is one chunk-reaching leg per ranked mode, for the
+// rows that need one read per mode rather than every leg. Each reaches at
+// least two visible envelopes, so its chains span pages. The lexical read
+// of all three lexical tokens is answered by the chunk lexical leg alone
+// (no item carries all three) and reaches the fold and lexical chunks.
+func visChunkModeLegsV() []visChunkLegV {
+	return []visChunkLegV{
+		{name: "chunk lexical leg", mode: coretype.RetrievalModeLexical, text: visTokFoldV + " " + visLexTextV, reach: chunkLexV},
+		{name: "chunk semantic leg", mode: coretype.RetrievalModeSemantic, text: visTokSemV, reach: chunkSemV},
+		{name: "chunkify of item hits", mode: coretype.RetrievalModeHybrid, text: visTokFoldV, reach: chunkFoldV},
+	}
+}
+
+// visibleKeysV is, from the open read filtered to what d admits (Query at
+// MaxK), the key of every envelope leg reaches under d. Its premise is
+// that a chunk envelope is among them.
+func (fx *visChunkFixtureV) visibleKeysV(t *testing.T, leg visChunkLegV, d visDecisionV) []string {
+	t.Helper()
+	f, err := core.NewFilter(withConvV(t, leg.spec, d))
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+	envs, err := core.Query(context.Background(), fx.h.Store, core.QueryRequest{Filter: f, K: core.MaxK, Text: leg.text, Mode: leg.mode}, testkit.OpenVisibility, core.WithEmbedder(fx.h.Embedder))
+	if err != nil {
+		t.Fatalf("oracle Query: %v", err)
+	}
+	r := visReadV{envs: envs}
+	if !slices.ContainsFunc(envs, testkit.IsChunkEnvelope) {
+		t.Fatalf("premise: %s reaches no chunk envelope under %q", leg.name, d.name)
+	}
+	return slices.Sorted(slices.Values(r.keys()))
+}
+
+// ---------------------------------------------------------------------------
+// Chunk legs: the table
+// ---------------------------------------------------------------------------
+
+func TestVisibility_ChunkLegTable(t *testing.T) {
+	fx := loadVisChunkFixtureV(t)
+	groups := []struct {
+		name string
+		rows func(*visChunkFixtureV) []visRowV
+	}{
+		{"chunk legs", chunkLegRowsV},
+		{"invisible chunk outranks the visible one", chunkOutrankRowsV},
+		{"capped chunk FTS fetch under restriction", chunkCappedFetchRowsV},
+		{"visible-only counts", chunkCountRowsV},
+		{"invisible filter matches nonexistent", chunkInvisibleFilterRowsV},
+		{"max_total at max int under restriction", chunkMaxIntRowsV},
+		{"cursors", chunkCursorRowsV},
+	}
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) { runVisRowsV(t, fx.visFixtureV, g.rows(fx)) })
+	}
+}
+
+// chunkLegRowsV: entry point x leg x decision. Absent fails closed and
+// delivers nothing. Otherwise the read delivers exactly the open read's
+// envelopes in conversations the decision admits, nothing of any other
+// (assertNoInvisibleV), and under a restricted decision JSON equal to the
+// open read filtered to what it admits; the nonexistent and empty
+// decisions deliver nothing, also with a pair filter, whose ID set is
+// then empty.
+func chunkLegRowsV(fx *visChunkFixtureV) []visRowV {
+	emb := core.WithEmbedder(fx.h.Embedder)
+	var rows []visRowV
+	for _, e := range entriesV(fx.visFixtureV) {
+		for _, leg := range visChunkLegsV() {
+			for _, d := range decisionsV() {
+				rows = append(rows, visRowV{name: e.name + "/" + leg.name + "/" + string(leg.mode) + "/" + d.name, decision: d, run: func(t *testing.T) error {
+					req := reqV(t, leg.mode, leg.text, leg.spec, visPageKV, visMaxTotalV)
+					got, err := e.read(t, req, d.vis, emb)
+					if d.absent() {
+						assertMissingV(t, err)
+						if got.delivered() {
+							t.Error("a refused read delivered data")
+						}
+						return err
+					}
+					if err != nil {
+						t.Fatalf("read: %v", err)
+					}
+					fx.assertNoInvisibleV(t, d, got)
+					open, err := e.read(t, req, testkit.OpenVisibility, emb)
+					if err != nil {
+						t.Fatalf("open read: %v", err)
+					}
+					fx.assertReachesV(t, open, leg.reach)
+					assertKeysV(t, got.keys(), admittedKeysV(open, d))
+					if d.vis.IsRestricted() {
+						oracle, err := e.read(t, reqV(t, leg.mode, leg.text, withConvV(t, leg.spec, d), visPageKV, visMaxTotalV), testkit.OpenVisibility, emb)
+						if err != nil {
+							t.Fatalf("oracle read: %v", err)
+						}
+						if g, w := got.jsonV(t, true), oracle.jsonV(t, true); g != w {
+							t.Errorf("restricted read differs from the open read filtered to what the decision admits\n got: %s\nwant: %s", g, w)
+						}
+					}
+					return nil
+				}})
+			}
+		}
+	}
+	return rows
+}
+
+// chunkOutrankRowsV: at k=1 an invisible chunk outranks the visible one
+// under open, so the restriction must apply before the chunk legs' FTS
+// LIMIT and KNN top-k for the restricted read to deliver the visible
+// chunk. The lexical rows deliver the same as the open read filtered to
+// the visible conversation. They do not tell the capped chunk FTS fetch
+// from an uncapped one, since the visible chunk is admitted either way;
+// chunkCappedFetchRowsV does. The semantic and
+// hybrid rows query the source-invisible semantic chunk's own text
+// within a window holding only semantic chunks, whose items have no
+// vector.
+func chunkOutrankRowsV(fx *visChunkFixtureV) []visRowV {
+	ctx := context.Background()
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := visibleDecisionV
+	semStart := visChunkBaseV.Add(time.Duration(slices.Index(visChunkKindsV, chunkSemV)) * visChunkSpanV)
+	window := core.FilterSpec{After: semStart, Before: semStart.Add(10 * time.Minute)}
+	semText := fx.chunkOf[visChunkRoleV{chunkSourceConvV, chunkSemV}].ChunkText
+	cases := []struct {
+		leg  visChunkLegV
+		kind visChunkKindV
+	}{
+		{visChunkLegV{name: "chunk lexical leg", mode: coretype.RetrievalModeLexical, text: visLexTextV}, chunkLexV},
+		{visChunkLegV{name: "chunk semantic leg", mode: coretype.RetrievalModeSemantic, text: semText, spec: window}, chunkSemV},
+		{visChunkLegV{name: "chunk semantic leg", mode: coretype.RetrievalModeHybrid, text: semText, spec: window}, chunkSemV},
+	}
+	filter := func(t *testing.T, spec core.FilterSpec) core.Filter {
+		t.Helper()
+		f, err := core.NewFilter(spec)
+		if err != nil {
+			t.Fatalf("NewFilter: %v", err)
+		}
+		return f
+	}
+	var rows []visRowV
+	for _, c := range cases {
+		visible := chunkKeyV(fx.chunkOf[visChunkRoleV{visibleConvV, c.kind}])
+		rows = append(rows,
+			visRowV{name: "Query k=1/" + c.leg.name + "/" + string(c.leg.mode), decision: d, run: func(t *testing.T) error {
+				q := func(spec core.FilterSpec, vis core.Visibility) visReadV {
+					t.Helper()
+					envs, err := core.Query(ctx, fx.h.Store, core.QueryRequest{Filter: filter(t, spec), K: 1, Text: c.leg.text, Mode: c.leg.mode}, vis, emb)
+					if err != nil {
+						t.Fatalf("Query: %v", err)
+					}
+					return visReadV{envs: envs}
+				}
+				if open := q(c.leg.spec, testkit.OpenVisibility); len(open.envs) != 1 || d.admits(envConvV(open.envs[0])) || !testkit.IsChunkEnvelope(open.envs[0]) {
+					t.Fatalf("premise: under open the top envelope is not an invisible chunk: %v", open.keys())
+				}
+				got := q(c.leg.spec, d.vis)
+				fx.assertNoInvisibleV(t, d, got)
+				assertKeysV(t, got.keys(), []string{visible})
+				if g, w := got.jsonV(t, true), q(withConvV(t, c.leg.spec, d), testkit.OpenVisibility).jsonV(t, true); g != w {
+					t.Errorf("restricted read differs from the open read filtered to the visible conversation\n got: %s\nwant: %s", g, w)
+				}
+				return nil
+			}},
+			visRowV{name: "QueryPage k=1 max_total=1/" + c.leg.name + "/" + string(c.leg.mode), decision: d, run: func(t *testing.T) error {
+				page := func(vis core.Visibility) *core.Page {
+					t.Helper()
+					p, err := core.QueryPage(ctx, fx.h.Store, reqV(t, c.leg.mode, c.leg.text, c.leg.spec, 1, 1), vis, emb)
+					if err != nil {
+						t.Fatalf("QueryPage: %v", err)
+					}
+					return p
+				}
+				if open := page(testkit.OpenVisibility); len(open.Results) != 1 || d.admits(envConvV(open.Results[0])) {
+					t.Fatalf("premise: under open the top envelope is not invisible: %v", visReadV{envs: open.Results}.keys())
+				}
+				p := page(d.vis)
+				got := visReadV{envs: p.Results, pages: []*core.Page{p}}
+				fx.assertNoInvisibleV(t, d, got)
+				assertKeysV(t, got.keys(), []string{visible})
+				return nil
+			}},
+		)
+	}
+	return rows
+}
+
+// chunkCappedFetchRowsV: a restricted query with no --author or pair
+// keeps the chunk FTS leg's fetch capped at k (chunkAdmissionFiltered),
+// though the restriction always gives the leg a ConstituentFilter. The
+// read is lexical at k=1 for both lexical tokens plus "sem", which no item
+// carries all of, so only the chunk lexical leg answers. Its window starts
+// after the visible lexical chunk's two token-matching items and before
+// its third, and ends after the visible semantic chunk, whose items all
+// carry "sem". The lexical chunk overlaps the window, so it takes the one
+// capped slot, and admission then suppresses it (the file header's "Depth
+// caveat" in query_chunk.go): the read delivers nothing, as the open read
+// filtered to the visible conversation does. An uncapped fetch would walk
+// on to the semantic chunk and deliver it. The premise is that at k=2 the
+// semantic chunk is delivered alone, so it is admissible and the lexical
+// chunk is the hit that took the slot.
+func chunkCappedFetchRowsV(fx *visChunkFixtureV) []visRowV {
+	ctx := context.Background()
+	d := visibleDecisionV
+	start := func(kind visChunkKindV) time.Time {
+		return visChunkBaseV.Add(time.Duration(slices.Index(visChunkKindsV, kind)) * visChunkSpanV)
+	}
+	window := core.FilterSpec{After: start(chunkLexV).Add(90 * time.Second), Before: start(chunkSemV).Add(10 * time.Minute)}
+	text := visLexTextV + " sem"
+	q := func(t *testing.T, k int, spec core.FilterSpec, vis core.Visibility) visReadV {
+		t.Helper()
+		f, err := core.NewFilter(spec)
+		if err != nil {
+			t.Fatalf("NewFilter: %v", err)
+		}
+		envs, err := core.Query(ctx, fx.h.Store, core.QueryRequest{Filter: f, K: k, Text: text, Mode: coretype.RetrievalModeLexical}, vis)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		return visReadV{envs: envs}
+	}
+	return []visRowV{{name: "Query k=1/chunk lexical leg/window past the top chunk's token-matching items", decision: d, run: func(t *testing.T) error {
+		sem := chunkKeyV(fx.chunkOf[visChunkRoleV{visibleConvV, chunkSemV}])
+		if got := q(t, 2, window, d.vis).keys(); !slices.Equal(got, []string{sem}) {
+			t.Fatalf("premise: at k=2 the restricted read delivers %v, want only the visible semantic chunk %s", got, sem)
+		}
+		got := q(t, 1, window, d.vis)
+		fx.assertNoInvisibleV(t, d, got)
+		if len(got.envs) != 0 {
+			t.Errorf("delivered %v; want nothing: the capped fetch's one slot goes to the lexical chunk, which admission suppresses", got.keys())
+		}
+		if g, w := got.jsonV(t, true), q(t, 1, withConvV(t, window, d), testkit.OpenVisibility).jsonV(t, true); g != w {
+			t.Errorf("restricted read differs from the open read filtered to the visible conversation\n got: %s\nwant: %s", g, w)
+		}
+		return nil
+	}}}
+}
+
+// chunkCountRowsV: with chunk envelopes among the results, k, max_total,
+// has_more and more_beyond_budget count visible envelopes only. Each
+// row's premise is that the same request under open does see more.
+// total_matching is browse's alone, and browse delivers no chunk
+// envelope, so the item-leg count rows pin it.
+func chunkCountRowsV(fx *visChunkFixtureV) []visRowV {
+	ctx := context.Background()
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := visibleDecisionV
+	page := func(t *testing.T, req core.PageRequest, vis core.Visibility) *core.Page {
+		t.Helper()
+		p, err := core.QueryPage(ctx, fx.h.Store, req, vis, emb)
+		if err != nil {
+			t.Fatalf("QueryPage: %v", err)
+		}
+		return p
+	}
+	var rows []visRowV
+	for _, leg := range visChunkModeLegsV() {
+		prefix := leg.name + "/" + string(leg.mode) + "/"
+		rows = append(rows,
+			visRowV{name: prefix + "k equals the visible count", decision: d, run: func(t *testing.T) error {
+				want := fx.visibleKeysV(t, leg, d)
+				req := reqV(t, leg.mode, leg.text, leg.spec, len(want), visMaxTotalV)
+				if !page(t, req, testkit.OpenVisibility).HasMore {
+					t.Fatal("premise: under open the same request has more")
+				}
+				p := page(t, req, d.vis)
+				got := visReadV{envs: p.Results, pages: []*core.Page{p}}
+				fx.assertNoInvisibleV(t, d, got)
+				assertKeysV(t, got.keys(), want)
+				if p.HasMore || p.MoreBeyondBudget || p.NextCursor != nil {
+					t.Errorf("has_more=%v, more_beyond_budget=%v, cursor=%v; want all %d visible envelopes and nothing more",
+						p.HasMore, p.MoreBeyondBudget, p.NextCursor != nil, len(want))
+				}
+				return nil
+			}},
+			// Bug b.vwm: the legs' depth is max_total+1 items, which
+			// chunkify folds into fewer envelopes, so at a budget near the
+			// envelope count semantic and hybrid can deliver fewer than the
+			// budget allows, short by as many as the fold removed, and
+			// can report more_beyond_budget false when more remains (at
+			// max_total n-1, say). It happens under open with the
+			// conversation filter too. The row therefore compares with
+			// that open read, not with every visible envelope; tighten it
+			// when b.vwm is fixed.
+			visRowV{name: prefix + "max_total equals the visible count", decision: d, run: func(t *testing.T) error {
+				n := len(fx.visibleKeysV(t, leg, d))
+				req := reqV(t, leg.mode, leg.text, leg.spec, core.MaxK, n)
+				if !page(t, req, testkit.OpenVisibility).MoreBeyondBudget {
+					t.Fatal("premise: under open the same request ends with more_beyond_budget")
+				}
+				p := page(t, req, d.vis)
+				got := visReadV{envs: p.Results, pages: []*core.Page{p}}
+				fx.assertNoInvisibleV(t, d, got)
+				oracle := page(t, reqV(t, leg.mode, leg.text, withConvV(t, leg.spec, d), core.MaxK, n), testkit.OpenVisibility)
+				if g, w := got.jsonV(t, true), (visReadV{pages: []*core.Page{oracle}}).jsonV(t, true); g != w {
+					t.Errorf("restricted page differs from the open page filtered to the visible conversation\n got: %s\nwant: %s", g, w)
+				}
+				if p.HasMore || p.MoreBeyondBudget {
+					t.Errorf("has_more=%v, more_beyond_budget=%v; want the budget not exceeded", p.HasMore, p.MoreBeyondBudget)
+				}
+				return nil
+			}},
+			visRowV{name: prefix + "k one short of the visible count", decision: d, run: func(t *testing.T) error {
+				want := fx.visibleKeysV(t, leg, d)
+				n := len(want)
+				got, err := walkV(t, reqV(t, leg.mode, leg.text, leg.spec, n-1, visMaxTotalV), func(r core.PageRequest) (*core.Page, error) {
+					return core.QueryPage(ctx, fx.h.Store, r, d.vis, emb)
+				})
+				if err != nil {
+					t.Fatalf("walk: %v", err)
+				}
+				fx.assertNoInvisibleV(t, d, got)
+				if len(got.pages) != 2 || len(got.pages[0].Results) != n-1 || len(got.pages[1].Results) != 1 || got.pages[1].MoreBeyondBudget {
+					t.Errorf("chain of %d page(s); want a page of %d then a last page of 1 with more_beyond_budget false", len(got.pages), n-1)
+				}
+				assertKeysV(t, got.keys(), want)
+				return nil
+			}},
+		)
+	}
+	return rows
+}
+
+// chunkInvisibleFilterRowsV: under restriction, a filter naming a
+// conversation whose chunks are invisible answers with JSON byte-
+// identical (request_id normalised) to a filter naming the nonexistent
+// conversation. Each filter's premise is that under open it selects a
+// chunk envelope.
+func chunkInvisibleFilterRowsV(fx *visChunkFixtureV) []visRowV {
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := visibleDecisionV
+	filters := []struct {
+		name string
+		spec core.FilterSpec
+	}{
+		{"filter names an invisible conversation by scope", core.FilterSpec{Scope: chunkScopeConvV.Scope}},
+		{"filter names an invisible conversation by source", core.FilterSpec{Source: chunkSourceConvV.Source}},
+		{"filter names an invisible conversation by source and scope", core.FilterSpec{Source: chunkSourceConvV.Source, Scope: chunkSourceConvV.Scope}},
+	}
+	var rows []visRowV
+	for _, e := range entriesV(fx.visFixtureV) {
+		for _, leg := range visChunkModeLegsV() {
+			for _, f := range filters {
+				rows = append(rows, visRowV{name: e.name + "/" + leg.name + "/" + string(leg.mode) + "/" + f.name, decision: d, run: func(t *testing.T) error {
+					req := reqV(t, leg.mode, leg.text, f.spec, visPageKV, visMaxTotalV)
+					open, err := e.read(t, req, testkit.OpenVisibility, emb)
+					if err != nil || !slices.ContainsFunc(open.envs, testkit.IsChunkEnvelope) {
+						t.Fatalf("premise: under open the filter selects no chunk envelope (err %v)", err)
+					}
+					got, err := e.read(t, req, d.vis, emb)
+					if err != nil {
+						return err
+					}
+					want, err := e.read(t, reqV(t, leg.mode, leg.text, core.FilterSpec{Scope: testkit.NonexistentConversation}, visPageKV, visMaxTotalV), d.vis, emb)
+					if err != nil {
+						t.Fatalf("nonexistent-conversation read: %v", err)
+					}
+					if len(want.envs) != 0 {
+						t.Fatalf("premise: the nonexistent-conversation read delivered %d envelope(s)", len(want.envs))
+					}
+					if g, w := got.jsonV(t, false), want.jsonV(t, false); g != w {
+						t.Errorf("invisible-filter read is not byte-identical to the nonexistent-conversation read\n got: %s\nwant: %s", g, w)
+					}
+					return nil
+				}})
+			}
+		}
+	}
+	return rows
+}
+
+// chunkMaxIntRowsV is b.im2 under restriction with chunk envelopes:
+// max_total at the max int delivers every visible envelope once and ends
+// with more_beyond_budget false. The chunk paging test below does the
+// same over a visible population past vec0's limit.
+func chunkMaxIntRowsV(fx *visChunkFixtureV) []visRowV {
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := visibleDecisionV
+	var rows []visRowV
+	for _, leg := range visChunkModeLegsV() {
+		for _, k := range []int{1, core.MaxK} {
+			rows = append(rows, visRowV{name: fmt.Sprintf("%s/%s/k=%d", leg.name, leg.mode, k), decision: d, run: func(t *testing.T) error {
+				want := fx.visibleKeysV(t, leg, d)
+				pages := testkit.WalkAllPages(context.Background(), t, fx.h, reqV(t, leg.mode, leg.text, leg.spec, k, math.MaxInt), d.vis, visMaxPagesV, emb)
+				got := visReadV{pages: pages}
+				for _, p := range pages {
+					got.envs = append(got.envs, p.Results...)
+				}
+				fx.assertNoInvisibleV(t, d, got)
+				assertKeysV(t, got.keys(), want)
+				if pages[len(pages)-1].MoreBeyondBudget {
+					t.Error("the chain ends with more_beyond_budget true, want false")
+				}
+				return nil
+			}})
+		}
+	}
+	return rows
+}
+
+// chunkCursorRowsV is SR-12.5 with chunk envelopes: a resumed page is
+// evaluated under the decision passed with it, whichever decision issued
+// the cursor. Lexical and semantic scores do not depend on the
+// population, so those chains are exactly the rest of that decision's
+// order; hybrid's RRF scores do, so its rows check only which envelopes
+// the chain may reach.
+func chunkCursorRowsV(fx *visChunkFixtureV) []visRowV {
+	ctx := context.Background()
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := visibleDecisionV
+	firstPage := func(t *testing.T, req core.PageRequest, vis core.Visibility) *core.Page {
+		t.Helper()
+		p, err := core.QueryPage(ctx, fx.h.Store, req, vis, emb)
+		if err != nil || p.NextCursor == nil {
+			t.Fatalf("page 1: %+v, %v; want a page with a cursor", p, err)
+		}
+		return p
+	}
+	resume := func(t *testing.T, cursor string, vis core.Visibility) (visReadV, error) {
+		return walkV(t, core.PageRequest{Cursor: cursor}, func(r core.PageRequest) (*core.Page, error) {
+			return core.QueryPage(ctx, fx.h.Store, r, vis, emb)
+		})
+	}
+	var rows []visRowV
+	for _, leg := range visChunkModeLegsV() {
+		exact := leg.mode != coretype.RetrievalModeHybrid
+		suffix := "/" + leg.name + "/" + string(leg.mode)
+		rows = append(rows,
+			visRowV{name: "issued under open, replayed under restricted" + suffix, decision: d, run: func(t *testing.T) error {
+				visible := fx.visibleKeysV(t, leg, d)
+				p1 := firstPage(t, reqV(t, leg.mode, leg.text, leg.spec, 1, visMaxTotalV), testkit.OpenVisibility)
+				rest, err := resume(t, *p1.NextCursor, d.vis)
+				if err != nil {
+					return err
+				}
+				fx.assertNoInvisibleV(t, d, rest)
+				first := visReadV{envs: p1.Results}.keys()
+				want := slices.DeleteFunc(visible, func(k string) bool { return slices.Contains(first, k) })
+				if exact {
+					assertKeysV(t, rest.keys(), want)
+					return nil
+				}
+				for _, k := range rest.keys() {
+					if !slices.Contains(want, k) {
+						t.Errorf("resumed chain delivered %s, which is invisible or was on page 1", k)
+					}
+				}
+				return nil
+			}},
+			visRowV{name: "issued under restricted, replayed under open" + suffix, decision: openDecisionV, run: func(t *testing.T) error {
+				p1 := firstPage(t, reqV(t, leg.mode, leg.text, leg.spec, 1, visMaxTotalV), d.vis)
+				rest, err := resume(t, *p1.NextCursor, testkit.OpenVisibility)
+				if err != nil {
+					return err
+				}
+				if !slices.ContainsFunc(rest.envs, func(e coretype.Envelope) bool {
+					return testkit.IsChunkEnvelope(e) && !d.admits(envConvV(e))
+				}) {
+					t.Errorf("resumed chain delivered no invisible chunk envelope %v; under open it must reach them", rest.keys())
+				}
+				all, err := core.QueryPage(ctx, fx.h.Store, reqV(t, leg.mode, leg.text, leg.spec, core.MaxK, visMaxTotalV), testkit.OpenVisibility, emb)
+				if err != nil {
+					t.Fatalf("open order: %v", err)
+				}
+				order := visReadV{envs: all.Results}.keys()
+				if !exact {
+					// RRF scores rise when the population shrinks (see
+					// cursorRowsV): only check the chain stays within the
+					// open matches.
+					for _, k := range rest.keys() {
+						if !slices.Contains(order, k) {
+							t.Errorf("resumed chain delivered %s, which no open read matches", k)
+						}
+					}
+					return nil
+				}
+				at := slices.Index(order, envKeyV(p1.Results[0]))
+				if at < 0 {
+					t.Fatalf("page 1's envelope %s is not in the open order", envKeyV(p1.Results[0]))
+				}
+				assertKeysV(t, rest.keys(), order[at+1:])
+				return nil
+			}},
+		)
+	}
+	return rows
+}
+
+// ---------------------------------------------------------------------------
+// Chunk KNN paging past vec0MaxK within a restricted population
+// ---------------------------------------------------------------------------
+
+// visBulkInvisibleChunksV is how many invisible chunks the chunk paging
+// test seeds nearest the query.
+const visBulkInvisibleChunksV = 5
+
+// loadVisBulkChunkFixtureV is the chunk paging test's fixture: the corpus
+// channel ChannelSearchQualityBeta, unembedded; visBulkVisibleV two-item
+// chunks in visBulkConvV at distinct distances from the query vector,
+// plus two more whose chunk vector is deleted; and
+// visBulkInvisibleChunksV two-item chunks in the corpus channel's
+// conversation (invisible under the test's decision) whose vector is the
+// query vector itself, so a restricted chunk KNN that lost its candidate
+// constraint would return them first. No item has a vector, so every
+// envelope comes from the chunk semantic leg. Chunks are written directly
+// (WriteChunk with its vector), not through the chunker, which would
+// embed thousands of chunk texts one by one; the fixture records its
+// items and chunks itself rather than through newVisFixtureV, whose
+// per-item HasEmbedding is quadratic at this size.
+func loadVisBulkChunkFixtureV(t *testing.T) *visFixtureV {
+	t.Helper()
+	ctx := context.Background()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	h := testkit.Load(t, testkit.Options{
+		Channels: []string{testkit.ChannelSearchQualityBeta},
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+	})
+	model, ok, err := h.Store.GetActiveModelID(ctx)
+	if err != nil || !ok {
+		t.Fatalf("GetActiveModelID: %q, %v, %v", model, ok, err)
+	}
+	query, err := h.Embedder.EmbedOne(ctx, visTokSemV)
+	if err != nil {
+		t.Fatalf("EmbedOne: %v", err)
+	}
+	base := time.Date(2027, 4, 1, 0, 0, 0, 0, time.UTC)
+	var chunks []coretype.Chunk
+	var n int
+	write := func(conv core.ConversationKey, vec []float32, embedded bool) {
+		t.Helper()
+		var ids []int64
+		var texts []string
+		var first, last time.Time
+		for range 2 {
+			n++
+			it, err := h.Store.InsertItem(ctx, coretype.Item{
+				Source:     coretype.Source(conv.Source),
+				ExternalID: fmt.Sprintf("vis-bulk-chunk-%d", n),
+				Scope:      conv.Scope,
+				Timestamp:  base.Add(time.Duration(n) * time.Second),
+				Author:     "visibility-chunk-author",
+				SourceRef:  fmt.Sprintf("visibility-bulk-chunk-ref-%d", n),
+				Text:       fmt.Sprintf("visibility bulk chunk item %d", n),
+			})
+			if err != nil {
+				t.Fatalf("InsertItem %d: %v", n, err)
+			}
+			if first.IsZero() {
+				first = it.Timestamp
+			}
+			last = it.Timestamp
+			ids, texts = append(ids, it.ID), append(texts, it.Text)
+		}
+		ch, err := h.Store.WriteChunk(ctx, store.ChunkWrite{
+			Source: conv.Source, Scope: conv.Scope, ConstituentItemIDs: ids, ChunkText: strings.Join(texts, "\n"),
+			TSStart: first, TSEnd: last, ModelID: model, Vector: vec,
+		})
+		if err != nil {
+			t.Fatalf("WriteChunk: %v", err)
+		}
+		if !embedded {
+			if err := h.Store.DeleteEmbedding(ctx, store.EmbeddingKindChunk, ch.ID); err != nil {
+				t.Fatalf("DeleteEmbedding(chunk %d): %v", ch.ID, err)
+			}
+		}
+		chunks = append(chunks, ch)
+	}
+	for i := range visBulkVisibleV + 2 {
+		v := slices.Clone(query)
+		v[0] += float32(i+1) / 1000
+		write(visBulkConvV, v, i < visBulkVisibleV)
+	}
+	for range visBulkInvisibleChunksV {
+		write(core.ConversationKey{Source: testkit.SourceSlackfake, Scope: testkit.ChannelSearchQualityBeta}, query, true)
+	}
+	items, err := h.Store.ListItems(ctx, store.ListFilter{})
+	if err != nil {
+		t.Fatalf("ListItems: %v", err)
+	}
+	if want := 2*len(chunks) + len(h.Items); len(items) != want {
+		t.Fatalf("premise: the store holds %d item(s), want %d", len(items), want)
+	}
+	// Load without a drain leaves the corpus unembedded, and the fixture
+	// writes no item vector.
+	return &visFixtureV{h: h, items: items, embedded: map[int64]bool{}, chunks: chunks}
+}
+
+// TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK is b.e4t and b.im2
+// for the chunk semantic leg under restriction: with more than 4096
+// visible embedded chunks, max_total at the max int pages the restricted
+// chunk KNN across vec0 statements and delivers every visible embedded
+// chunk once, ending with more_beyond_budget false, while the invisible
+// chunks that rank first under open never appear and the two visible
+// chunks without a vector blank nothing. Hybrid's query reaches no FTS
+// row, so its envelopes come from the same leg.
+func TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK(t *testing.T) {
+	fx := loadVisBulkChunkFixtureV(t)
+	ctx := context.Background()
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := restrictedV("restricted to the bulk conversation", visBulkConvV)
+	var want, invisible []string
+	for i, ch := range fx.chunks {
+		switch {
+		case !d.admits(core.ConversationKey{Source: string(ch.Source), Scope: ch.Scope}):
+			invisible = append(invisible, chunkKeyV(ch))
+		case i < visBulkVisibleV:
+			want = append(want, chunkKeyV(ch))
+		}
+	}
+	var rows []visRowV
+	for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+		rows = append(rows, visRowV{name: string(mode) + "/max_total at the max int delivers every embedded visible chunk", decision: d, run: func(t *testing.T) error {
+			if len(want) != visBulkVisibleV || len(invisible) != visBulkInvisibleChunksV {
+				t.Fatalf("premise: %d visible embedded and %d invisible chunk(s)", len(want), len(invisible))
+			}
+			open, err := core.QueryPage(ctx, fx.h.Store, reqV(t, mode, visTokSemV, core.FilterSpec{}, len(invisible), math.MaxInt), testkit.OpenVisibility, emb)
+			if err != nil {
+				t.Fatalf("open QueryPage: %v", err)
+			}
+			assertKeysV(t, visReadV{envs: open.Results}.keys(), invisible)
+			if t.Failed() {
+				t.Fatal("premise: under open the invisible chunks must rank first")
+			}
+			got, err := walkV(t, reqV(t, mode, visTokSemV, core.FilterSpec{}, core.MaxK, math.MaxInt), func(r core.PageRequest) (*core.Page, error) {
+				return core.QueryPage(ctx, fx.h.Store, r, d.vis, emb)
+			})
+			if err != nil {
+				return err
+			}
+			fx.assertNoInvisibleV(t, d, got)
+			assertKeysV(t, got.keys(), want)
+			if last := got.pages[len(got.pages)-1]; last.MoreBeyondBudget {
+				t.Error("the chain ends with more_beyond_budget true, want false")
+			}
+			return nil
+		}})
+	}
+	runVisRowsV(t, fx, rows)
+}
+
+// ---------------------------------------------------------------------------
+// A visible chunk with an invisible constituent
+// ---------------------------------------------------------------------------
+
+// TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent: chunkify
+// hydrates every constituent of a chunk an item hit falls in, neighbours
+// included. A store whose visible chunk holds an item now in an
+// invisible conversation (the standup chunk's last item moved out by
+// hand; the chunker never writes this) must, under a decision admitting
+// only the chunk's conversation, deliver neither that item nor its text,
+// which the chunk text carries too: the read either fails, with nothing
+// delivered and no message text in the error, or delivers no trace of
+// it. The premise is that under open the neighbour is delivered.
+func TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent(t *testing.T) {
+	ctx := context.Background()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatalf("NewFakeConceptTable: %v", err)
+	}
+	h := testkit.Load(t, testkit.Options{
+		Channels: []string{testkit.ChannelRecallStandup},
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainFull},
+	})
+	testkit.DrainChunkQueue(t, h)
+	moved := h.Item(testkit.ItemStandupChunkFour)
+	if _, err := h.Store.DB().ExecContext(ctx, `UPDATE items SET scope = ? WHERE id = ?`, testkit.ChannelSearchQualityBeta, moved.ID); err != nil {
+		t.Fatalf("move item %d: %v", moved.ID, err)
+	}
+	fx := newVisFixtureV(t, h)
+	standup := core.ConversationKey{Source: testkit.SourceSlackfake, Scope: testkit.ChannelRecallStandup}
+	if len(fx.chunks) != 1 || !slices.Contains(fx.chunks[0].ConstituentItemIDs, moved.ID) || fx.chunks[0].Scope != standup.Scope {
+		t.Fatalf("premise: want the one standup chunk, holding item %d; got %+v", moved.ID, fx.chunks)
+	}
+	emb := core.WithEmbedder(fx.h.Embedder)
+	d := restrictedV("restricted to the standup channel", standup)
+	var rows []visRowV
+	for _, e := range entriesV(fx) {
+		for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeLexical, coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+			rows = append(rows, visRowV{name: e.name + "/" + string(mode), decision: d, run: func(t *testing.T) error {
+				req := reqV(t, mode, testkit.TokenChunkable, core.FilterSpec{}, visPageKV, visMaxTotalV)
+				open, err := e.read(t, req, testkit.OpenVisibility, emb)
+				if err != nil || !slices.Contains(open.keys(), chunkKeyV(fx.chunks[0])) {
+					t.Fatalf("premise: under open the chunk with its moved neighbour is not delivered (err %v)", err)
+				}
+				got, err := e.read(t, req, d.vis, emb)
+				if err != nil {
+					if got.delivered() {
+						t.Error("a failed read delivered data")
+					}
+					return err
+				}
+				fx.assertNoInvisibleV(t, d, got)
+				return nil
+			}})
+		}
+	}
+	runVisRowsV(t, fx, rows)
 }
