@@ -108,6 +108,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
 )
 
@@ -289,7 +290,7 @@ func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.Clie
 		// like the SDK's default client, it must not sever the
 		// long-lived session.
 		transport.HTTPClient = &http.Client{
-			Transport: principalRoundTripper{base: http.DefaultTransport, value: principal},
+			Transport: principalRoundTripper{base: http.DefaultTransport, value: &principal},
 		}
 	}
 	// Bound only the handshake: the deadline lives on this derived ctx,
@@ -423,17 +424,37 @@ func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
 
 // principalRoundTripper sets the mcp.PrincipalHeader on every request it
 // carries. It clones the request first, as http.RoundTripper requires, so
-// the caller's request is never modified. value is never printed.
+// the caller's request is never modified.
+//
+// value is never printed (SR-11.4, SR-15.2): every fmt rendering of the
+// round tripper is core.CallerPlaceholder, and the value sits behind a
+// pointer, so a reflective print of an enclosing value (an http.Client,
+// the SDK transport) that reaches the struct without calling its
+// methods shows an address, never the value (the same rule as
+// core.CallerDeclaration).
 type principalRoundTripper struct {
 	base  http.RoundTripper
-	value string
+	value *string
 }
 
 // RoundTrip sends a clone of req carrying the header.
 func (t principalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	out := req.Clone(req.Context())
-	out.Header.Set(mcp.PrincipalHeader, t.value)
+	if t.value != nil {
+		out.Header.Set(mcp.PrincipalHeader, *t.value)
+	}
 	return t.base.RoundTrip(out)
+}
+
+// String returns core.CallerPlaceholder.
+func (t principalRoundTripper) String() string { return core.CallerPlaceholder }
+
+// GoString returns core.CallerPlaceholder, so %#v never shows the value.
+func (t principalRoundTripper) GoString() string { return core.CallerPlaceholder }
+
+// Format writes core.CallerPlaceholder for every verb and flag.
+func (t principalRoundTripper) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, core.CallerPlaceholder)
 }
 
 // principalHeaderValueOK reports whether v arrives unchanged as an HTTP

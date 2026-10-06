@@ -173,7 +173,11 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 // secrets-file locators with the config isolation pins: XDG_CONFIG_HOME
 // set to configHome (a test-owned directory) and RECALL_SECRETS_FILE
 // set empty, so the secrets path resolves inside configHome, where no
-// file exists.
+// file exists. The default state directory is pinned the same way:
+// RECALL_STATE_DIR is dropped and XDG_DATA_HOME set to configHome/data,
+// so a child that ever resolved the state directory without the
+// --state-dir flag Args always passes would land inside configHome,
+// never the developer's real ~/.local/share/recall.
 func sanitizedEnv(configHome string) []string {
 	drop := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
@@ -181,6 +185,8 @@ func sanitizedEnv(configHome string) []string {
 		"RECALL_FAKE_CONCEPT_TABLE": {},
 		config.ConfigHomeEnvVar:     {},
 		config.SecretsFileEnvVar:    {},
+		config.StateDirEnvVar:       {},
+		"XDG_DATA_HOME":             {},
 	}
 	var out []string
 	for _, kv := range os.Environ() {
@@ -192,6 +198,7 @@ func sanitizedEnv(configHome string) []string {
 	return append(out,
 		config.ConfigHomeEnvVar+"="+configHome,
 		config.SecretsFileEnvVar+"=",
+		"XDG_DATA_HOME="+filepath.Join(configHome, "data"),
 	)
 }
 

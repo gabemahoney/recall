@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -204,4 +205,62 @@ func TestQueryLogSwitch_UnsetWritesRows_B(t *testing.T) {
 	if got := queryLogRowCount(t, h.StateDir); got != 1 {
 		t.Fatalf("unset-default query wrote %d query_log rows, want exactly 1 (capture on by default)", got)
 	}
+}
+
+// TestQueryLogSwitch_OffRefusedConnectorQueryWritesZeroRows_B pins SR-3
+// for caller refusals (SR-11.3): in a connector deployment over an
+// existing database, a CLI query refused "caller identity missing" or
+// "caller not recognized" with RECALL_QUERY_LOG=off exits non-zero and
+// writes zero query_log rows. The same undeclared query with the switch
+// on then writes exactly one row, so the off result is a real
+// suppression, not a refusal that never logs. (What the refused row
+// holds is pinned by the acceptance placement test.)
+func TestQueryLogSwitch_OffRefusedConnectorQueryWritesZeroRows_B(t *testing.T) {
+	isolateConnectorCLI(t)
+	st := testkit.PrepareConnectorInstanceData(t)
+	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+	if got := queryLogRowCount(t, st.StateDir); got != 0 {
+		t.Fatalf("test invariant: the prepared directory holds %d query_log rows, want 0", got)
+	}
+
+	refusedQuery := func(declare ...string) (int, string, string) {
+		args := append([]string{"--state-dir", st.StateDir}, declare...)
+		return run(t, append(args, "query", configErrorQueryText, "--json")...)
+	}
+
+	t.Setenv(config.QueryLogEnvVar, config.QueryLogOff)
+	cases := []struct {
+		name    string
+		declare []string
+		want    string
+	}{
+		{"caller identity missing", nil, core.RefusalCallerIdentityMissing},
+		{"caller not recognized", []string{"--principal", testkit.ContractPosterID}, core.RefusalCallerNotRecognized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := refusedQuery(tc.declare...)
+			if code == 0 {
+				t.Fatalf("refused query exited 0; want non-zero. stdout=%q", stdout)
+			}
+			if !strings.Contains(stderr, tc.want) {
+				t.Fatalf("stderr %q does not carry the refusal %q", stderr, tc.want)
+			}
+			if got := queryLogRowCount(t, st.StateDir); got != 0 {
+				t.Fatalf("refused query with %s=%s wrote %d query_log rows, want 0",
+					config.QueryLogEnvVar, config.QueryLogOff, got)
+			}
+		})
+	}
+
+	t.Run("control: logging on writes the refused row", func(t *testing.T) {
+		t.Setenv(config.QueryLogEnvVar, config.QueryLogOn)
+		if code, _, stderr := refusedQuery(); code == 0 || !strings.Contains(stderr, core.RefusalCallerIdentityMissing) {
+			t.Fatalf("control query: exit %d, stderr %q; want the refusal %q", code, stderr, core.RefusalCallerIdentityMissing)
+		}
+		if got := queryLogRowCount(t, st.StateDir); got != 1 {
+			t.Fatalf("refused query with %s=%s wrote %d query_log rows, want 1",
+				config.QueryLogEnvVar, config.QueryLogOn, got)
+		}
+	})
 }

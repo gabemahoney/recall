@@ -737,15 +737,20 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
-		// SR-11.3 access gate on the deployment serve resolved at
-		// start. Core runs it before everything else, the availability
-		// gate included; open mode is a no-op.
+		// SR-11.3 caller gate on the deployment serve resolved at
+		// start, with the admin secret serve read once at start (a
+		// changed secrets file reaches MCP only after a restart). The
+		// caller is the request's own declaration (req.Caller, from
+		// this request's X-Recall-Principal header). Core runs the gate
+		// before everything else, the availability gate and any
+		// embedder call included; open mode is a no-op.
 		opts = append(opts, core.WithDeployment(rt.Deployment))
 		// SR-12.1 visibility decision: this is the MCP surface's one seam
-		// for it. Until callers are resolved (Epics 12-13 substitute the
-		// caller's decision here) every query passes the explicit open
-		// decision. The binding only chooses the decision; core enforces
-		// it, and the access gate above still runs first.
+		// for it. Only open mode and admin pass the caller gate, and
+		// both see everything, so every query passes the explicit open
+		// decision (later work substitutes accepted callers' decisions
+		// here). The binding only chooses the decision; core enforces
+		// it, and the caller gate above still runs first.
 		vis := core.OpenVisibility()
 		return core.QueryPage(ctx, rt.Store, req, vis, opts...)
 	}
@@ -764,16 +769,18 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 // provider (early-boot ordering, tests) preserves pre-gate behaviour.
 func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 	return func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
-		// SR-11.3 access gate on the deployment serve resolved at
-		// start, ahead of the ingest gate; open mode is a no-op.
+		// SR-11.3 caller gate on the deployment (and admin secret)
+		// serve resolved at start, ahead of the ingest gate; open mode
+		// is a no-op.
 		opts := []core.AnnotateOption{core.WithWriteDeployment(rt.Deployment)}
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
 		// SR-12.1 visibility decision: the MCP annotate's one seam for
-		// it. Until callers are resolved (Epics 12-13 substitute the
-		// caller's decision here) it is the explicit open decision. Core
-		// enforces it, after the access gate above.
+		// it. Only open mode and admin pass the caller gate, so it is
+		// the explicit open decision (later work substitutes accepted
+		// callers' decisions here). Core enforces it, after the caller
+		// gate above.
 		vis := core.OpenVisibility()
 		return core.Annotate(ctx, rt.Store, req, vis, opts...)
 	}

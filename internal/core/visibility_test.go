@@ -98,8 +98,9 @@ package core_test
 // behaviour through the real surfaces, which belongs to Epic 13's matrix.
 //
 // Helpers use the V suffix to keep clear of the other helpers in package
-// core_test. allFourModes, readQueryLog, stubAvailability, dbExistsD and
-// assertAccessRefusalA are shared from their own files.
+// core_test. allFourModes, readQueryLog, stubAvailability, dbExistsD,
+// assertAccessRefusalA and assertRefusedRowA are shared from their own
+// files.
 
 import (
 	"context"
@@ -552,7 +553,11 @@ func (r visReadV) jsonV(t *testing.T, dropCursors bool) string {
 // of req under vis.
 type visEntryV struct {
 	name string
-	read func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error)
+	// logsRefusal: a fresh query the caller gate refuses writes one
+	// refused query_log row (QueryPage and QueryPageStateDir; the bare
+	// Query writes no query log).
+	logsRefusal bool
+	read        func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error)
 }
 
 // entriesV is the entry-point axis. Query has no chain, so it reads at
@@ -560,19 +565,19 @@ type visEntryV struct {
 func entriesV(fx *visFixtureV) []visEntryV {
 	ctx := context.Background()
 	return []visEntryV{
-		{"Query", func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
+		{"Query", false, func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
 			envs, err := core.Query(ctx, fx.h.Store, core.QueryRequest{Filter: req.Filter, K: core.MaxK, Text: req.Text, Mode: req.Mode}, vis, opts...)
 			if err != nil {
 				return visReadV{data: envs != nil}, err
 			}
 			return visReadV{envs: envs}, nil
 		}},
-		{"QueryPage", func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
+		{"QueryPage", true, func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
 			return walkV(t, req, func(r core.PageRequest) (*core.Page, error) {
 				return core.QueryPage(ctx, fx.h.Store, r, vis, opts...)
 			})
 		}},
-		{"QueryPageStateDir", func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
+		{"QueryPageStateDir", true, func(t *testing.T, req core.PageRequest, vis core.Visibility, opts ...core.QueryOption) (visReadV, error) {
 			return walkV(t, req, func(r core.PageRequest) (*core.Page, error) {
 				return core.QueryPageStateDir(ctx, fx.h.StateDir, r, vis, opts...)
 			})
@@ -666,7 +671,9 @@ func TestVisibility_ReadPathTable(t *testing.T) {
 // filtered to the visible conversation; the nonexistent and empty
 // decisions reach nothing; absent fails closed. A refusing deployment
 // refuses every decision, absent included. A refused read delivers no
-// data and writes no query_log row.
+// data. The caller refusal of a fresh query writes exactly one refused
+// query_log row through the entry points that keep the query log (and
+// none through Query); the missing-decision refusal writes none.
 func itemLegRowsV(fx *visFixtureV) []visRowV {
 	refusing := core.WithDeployment(core.Deployment{Kind: core.DeploymentConnector})
 	emb := core.WithEmbedder(fx.h.Embedder)
@@ -689,14 +696,16 @@ func itemLegRowsV(fx *visFixtureV) []visRowV {
 						got, err := e.read(t, req, d.vis, opts...)
 						if refused || d.absent() {
 							if refused {
-								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, nil)
+								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
 							} else {
 								assertMissingV(t, err)
 							}
 							if got.delivered() {
 								t.Error("a refused read delivered data")
 							}
-							if n := len(readQueryLog(t, fx.h.Store)); n != logsBefore {
+							if refused && e.logsRefusal {
+								assertRefusedRowA(t, fx.h.Store, logsBefore, core.RefusalCallerIdentityMissing)
+							} else if n := len(readQueryLog(t, fx.h.Store)); n != logsBefore {
 								t.Errorf("a refused read wrote query_log rows: %d -> %d", logsBefore, n)
 							}
 							return err
@@ -2634,7 +2643,7 @@ func annotateRowsV(fx *visAnnotFixtureV) []visRowV {
 
 							switch {
 							case refused:
-								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, nil)
+								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
 							case d.absent():
 								assertMissingV(t, err)
 							default:
@@ -2746,7 +2755,7 @@ func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 				}
 				_, err := core.AnnotateStateDir(ctx, dir, req, dd.vis, opts...)
 				if refused {
-					assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, nil)
+					assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, core.AccessRefusalCaller, nil)
 				} else {
 					assertMissingV(t, err)
 				}

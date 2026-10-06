@@ -158,6 +158,20 @@ actionable.
 - Error messages tell the operator what went wrong and what to do about it
   (the Makefile's "fail fast naming the missing backend" is the house style —
   keep it).
+- Identity and secret errors are the exception to echoing what went wrong.
+  The caller refusals (`caller identity missing`, `caller not recognized`)
+  are fixed texts, and the secrets-file errors name only the path, the
+  problem and a line number. None echoes a declared value, a secret, its
+  length or file content, and none says whether a
+  declaration resembled the admin secret. They stay actionable through
+  `status` (`admin_secret.state`) and the operator docs. The never-exposed
+  test (`test/acceptance/secrets_never_exposed_test.go`) enforces this: it
+  sweeps every CLI stdout and stderr, MCP tool result, runner error, serve
+  output, serve's argv and environment, the stdio bridge's argv and stderr
+  (including a bridge whose upstream is unreachable), every file under the state
+  directory, every `query_log`, `query_results` and `invocation_log` column,
+  and the supervisor's and its children's output, logs, argv and
+  environment. Add any new place a value could surface to that sweep.
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
   availability probe goroutines (`internal/availability/probes.go`, plus

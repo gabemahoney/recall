@@ -291,25 +291,40 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// SR-13 deployment, resolved on EVERY invocation (SR-3.2):
 			// connectors.yaml and the latch are read now, and a valid
-			// file declaring an instance sets the latch. Then the
-			// SR-11.3 access gate, before the availability provider is
-			// opened or consulted: a refusal prints exactly
-			// "recall: <text>" (no request_id line) and exits 1, and is
-			// left unstamped so no invocation-log row is written. The
-			// same deployment rides into core below, whose gate makes
-			// the same decision. Open mode passes straight through.
+			// file declaring an instance sets the latch.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
 			}
 			// SR-15.1: in a connector deployment or under a config
-			// error the admin secret is read on every invocation,
-			// before the access gate that compares it (or, under a
-			// config error, refuses); a rejected or insecure secret
-			// writes its fixed message to stderr ahead of any refusal.
-			// Open mode reads nothing.
+			// error the admin secret is read on every invocation (this
+			// command's own read, never serve's), before the caller
+			// gate that compares it (or, under a config error, refuses);
+			// a rejected or insecure secret writes its fixed message to
+			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
-			if err := deployment.CheckMessageAccess(); err != nil {
+
+			// The options every core call below shares: the deployment
+			// (the SR-11.3 caller gate), the SR-3.1 surface label, and
+			// the SR-3 capture settings. SR-3.4 query-log diagnostics go
+			// to stderr, NEVER stdout (stdout carries the result
+			// payload); RECALL_QUERY_LOG=off suppresses every write.
+			gateOpts := []core.QueryOption{
+				core.WithDeployment(deployment),
+				core.WithSurface(core.SurfaceCLI),
+				core.WithQueryLogDiagnostics(stderr),
+				core.WithQueryLogging(queryLoggingEnabled),
+			}
+
+			// SR-11.3 caller gate, before the availability provider is
+			// opened or consulted and before any embedder call: a
+			// refusal prints exactly "recall: <text>" (no request_id
+			// line, though a refused fresh query is logged with one
+			// while the query log is on) and exits 1, and is left
+			// unstamped so no invocation-log row is written. The same
+			// deployment rides into core below, whose gate makes the
+			// same decision. Open mode passes straight through.
+			if err := core.CheckQueryAccessStateDir(cmd.Context(), stateDir, pageReq, gateOpts...); err != nil {
 				return err
 			}
 
@@ -330,23 +345,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			defer func() { _ = av.Close() }()
 
 			// SR-12.1 visibility decision: the CLI query's one seam for
-			// it. Until callers are resolved (Epics 12-13 substitute the
-			// caller's decision here) it is the explicit open decision.
+			// it. Only open mode and admin pass the caller gate, and
+			// both see everything, so it is the explicit open decision
+			// (later work substitutes accepted callers' decisions here).
 			// The binding only chooses the decision; core enforces it,
-			// after the access gate.
+			// after the caller gate.
 			vis := core.OpenVisibility()
-			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, vis,
-				core.WithDeployment(deployment),
-				core.WithSurface(core.SurfaceCLI),
+			queryOpts := append(append([]core.QueryOption(nil), gateOpts...),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
-				// SR-3.4 query-log diagnostics on the command's stderr —
-				// NEVER stdout (stdout carries the query result payload).
-				core.WithQueryLogDiagnostics(stderr),
-				// SR-3 capture gate resolved above from RECALL_QUERY_LOG;
-				// off suppresses all query-log writes for this invocation.
-				core.WithQueryLogging(queryLoggingEnabled),
 			)
+			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, vis, queryOpts...)
 			if err != nil {
 				// BOUNDARY (t2.d9w.4i.7z): everything below arrives FROM the
 				// core.QueryPageStateDir call — it is post-core and is NOT

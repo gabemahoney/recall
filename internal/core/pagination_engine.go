@@ -75,11 +75,18 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// not the latency origin).
 	entry := time.Now()
 
-	// SR-11.3 access gate (steps 1 and 4). First of all: before
-	// validation, cursor decode, request-id minting, the availability
-	// gate and any store read or write, so a refusal carries nothing
-	// and writes no query_log row. No-op in open mode.
-	if err := queryAccessGate(opts); err != nil {
+	// SR-11.3 caller gate (access.go). First of all: before
+	// validation, cursor decode, the availability gate, any embedder
+	// access and any other store read or write, so a refusal carries
+	// nothing. A fresh query's caller refusal writes its one refused
+	// query_log row while logging is on (logAccessRefusal); a
+	// continuation or a config-error refusal writes nothing. No-op in
+	// open mode.
+	if err := queryAccessGate(req.Caller, opts); err != nil {
+		var refusal *AccessRefusalError
+		if errors.As(err, &refusal) && accessRefusalLogged(req, refusal, opts) {
+			logAccessRefusal(ctx, s, newRequestID(), req, refusal, opts, entry)
+		}
 		return nil, err
 	}
 	// SR-12.1 missing-decision check, right after the access gate. restr
@@ -508,11 +515,13 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 // embedder without this function knowing anything about backends.
 //
 // vis is the required visibility decision, forwarded to QueryPage. The
-// access gate and then the missing-decision check both refuse before the
-// store is opened, so a refused call creates no database.
+// access gate (CheckQueryAccessStateDir) and then the missing-decision
+// check both refuse before the store is opened for the query, so a
+// refused call creates no database; the gate opens an existing one only
+// to log a refused fresh query.
 func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// The access gate refuses before the store is opened.
-	if err := queryAccessGate(opts); err != nil {
+	if err := CheckQueryAccessStateDir(ctx, stateDir, req, opts...); err != nil {
 		return nil, err
 	}
 	// So does a missing decision.

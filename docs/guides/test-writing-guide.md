@@ -56,7 +56,8 @@ llama-server sidecars carry the `release` build tag and run only through
   declares nothing) on `SurfaceRequest.Caller` or `RefusalOp.Caller`,
   or pass it to the status siblings (`RunCLIStatusCaller`,
   `RunCLIStatusOutputCaller`, `RunMCPStatusCaller`,
-  `RunMCPStatusTextCaller`, `StatusCaller`). Tests that inspect a full
+  `RunMCPStatusTextCaller`, `StatusCaller`) or the poster siblings
+  (`RunCLIPosterCaller`, `RunMCPPosterCaller`). Tests that inspect a full
   outcome, accepted or refused, use the raw-outcome runners
   (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
   `RunMCPAnnotateResult`); a session whose header changes between
@@ -166,11 +167,22 @@ llama-server sidecars carry the `release` build tag and run only through
   - Every helper that launches a recall process keeps the config
     isolation pins: `XDG_CONFIG_HOME` set to a test-owned directory and
     `RECALL_SECRETS_FILE` set (empty, or to the test's own file), so no
-    child can read the developer's real secrets file. Pass the
-    harness's environment on (`ServeHarness.Env`, `WrittenSecrets.Env`)
-    rather than building a new one, and in an in-process test call
-    `WrittenSecrets.Setenv`. A new process-launching helper adds both
-    pins.
+    child can read the developer's real secrets file; and
+    `XDG_DATA_HOME` set to a test-owned directory with
+    `RECALL_STATE_DIR` stripped, so a child that resolves the default
+    state directory (an unknown command is rejected before `--state-dir`
+    is parsed, and its invocation-log row goes to the default) can never
+    reach the developer's real state directory. The harness pins
+    `XDG_DATA_HOME` to `testkit.HarnessDataHome()`, a read-only
+    directory where no state directory can be created; `cmd/recall`'s
+    `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`
+    and points `XDG_DATA_HOME` at a package-owned temp dir for every
+    in-process test and re-exec'd child. Pass the harness's environment
+    on (`ServeHarness.Env`, `WrittenSecrets.Env`) rather than building a
+    new one, and in an in-process test call `WrittenSecrets.Setenv`. A
+    new process-launching helper adds all four pins; a test that wants
+    an environment-resolved state directory sets `RECALL_STATE_DIR` to
+    its own temp dir explicitly.
 - **Fixtures and helpers go in `testkit/`,** not copy-pasted setup blocks.
   If two test files need the same setup, promote it to a testkit helper.
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes

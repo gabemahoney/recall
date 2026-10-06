@@ -62,9 +62,10 @@ package testkit
 // Epics 14 and 16 add their operations (conversations, members,
 // lookup) as PosterOp values with rows in PosterOperations and, for new
 // parameters, fields on PosterRequest with rows in
-// PosterParamSpellings; Epic 12 adds the caller declaration as a
-// request field the runners pass alongside. The runners and the checker
-// need no other change.
+// PosterParamSpellings. The runners and the checker need no other
+// change. A caller declaration is not a request field: the sibling
+// runners RunCLIPosterCaller and RunMCPPosterCaller (postercaller.go)
+// take it as a SurfaceCaller alongside the same PosterRequest.
 //
 // Nothing here fails a testing.TB except the two loaders:
 // runners return transport and decode failures as errors and a

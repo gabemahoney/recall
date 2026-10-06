@@ -301,9 +301,10 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// SR-11.3 access gate (steps 1 and 4): before the availability gate,
-	// mode resolution and any store read. No-op in open mode.
-	if err := checkAccessGate(cfg.deployment); err != nil {
+	// SR-11.3 caller gate (access.go): before the availability gate,
+	// any embedder access, mode resolution and any store read. No-op in
+	// open mode.
+	if err := checkAccessGate(cfg.deployment, req.Caller); err != nil {
 		return nil, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before

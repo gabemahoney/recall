@@ -946,8 +946,9 @@ func sortStrings(s []string) {
 
 // sanitisedServeEnv returns the parent process env with the recall
 // backend selectors stripped, XDG_CONFIG_HOME pinned to
-// HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty, and a
-// fake-tier default APPENDED:
+// HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
+// RECALL_STATE_DIR stripped, XDG_DATA_HOME pinned to HarnessDataHome(),
+// and a fake-tier default APPENDED:
 // RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE pointing at the
 // process-wide testkit concept table file (EnsureFakeConceptTablePath).
 //
@@ -979,6 +980,16 @@ func sortStrings(s []string) {
 //     harness child reads a developer's secrets file through either
 //     variable. A test that wants one passes ServeOptions.Secrets or
 //     WrittenSecrets.Env (secrets.go).
+//   - Pin: RECALL_STATE_DIR (config.StateDirEnvVar) is stripped and
+//     XDG_DATA_HOME re-set to HarnessDataHome(), a read-only directory,
+//     so a child that resolves the default state directory (an unknown
+//     command is rejected before cobra parses --state-dir, and its
+//     invocation-log write falls back to the environment) can never land
+//     on the developer's real ~/.local/share/recall: the default resolves
+//     inside HarnessDataHome(), where the resolver cannot create it. An
+//     explicit --state-dir is unaffected (the flag wins); a test that
+//     wants an env-resolved state dir appends RECALL_STATE_DIR via
+//     ServeOptions.Env.
 //
 // Callers that WANT a different tier append their own env vars via
 // ServeOptions.Env — later Env entries override earlier ones per the
@@ -1019,6 +1030,11 @@ func sanitisedServeEnv() []string {
 		// Re-set below to empty, so the secrets path resolves inside the
 		// harness config home, where no secrets file exists.
 		config.SecretsFileEnvVar: {},
+		// Stripped, and XDG_DATA_HOME re-set below to the read-only
+		// harness data home, so no child resolves the real default state
+		// directory.
+		config.StateDirEnvVar: {},
+		xdgDataHomeEnvVar:     {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+3)
@@ -1034,6 +1050,7 @@ func sanitisedServeEnv() []string {
 		out = append(out, kv)
 	}
 	out = append(out, secretsEnv(HarnessConfigHome(), "")...)
+	out = append(out, xdgDataHomeEnvVar+"="+HarnessDataHome())
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out,
 			"RECALL_EMBEDDER=fake",

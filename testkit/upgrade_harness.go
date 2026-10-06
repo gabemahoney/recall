@@ -507,7 +507,10 @@ func contains(hay, needle string) bool {
 // ServeHarness.Env, which also carries a ServeOptions.Secrets file's
 // pins. The base pins XDG_CONFIG_HOME to HarnessConfigHome() and
 // RECALL_SECRETS_FILE to empty, so with neither the child reads no
-// secrets file (secrets.go).
+// secrets file (secrets.go). It also strips RECALL_STATE_DIR and pins
+// XDG_DATA_HOME to the read-only HarnessDataHome(), so a rejection that
+// fires before --state-dir is parsed (an unknown command) can never
+// resolve, or write to, the developer's real default state directory.
 func SpawnStandaloneCLI(ctx context.Context, stateDir string, env []string, args ...string) (int, []byte, error) {
 	if stateDir == "" {
 		return -1, nil, errors.New("testkit.SpawnStandaloneCLI: empty stateDir")

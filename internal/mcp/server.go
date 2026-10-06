@@ -962,10 +962,13 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		// Non-refusal errors keep flowing through reshapeQueryError.
 		//
 		// SR-11.3 access refusal (config error, caller identity
-		// missing): the bare fixed text — no tool-name prefix, no
-		// request_id line — byte-identical to the CLI's text after its
-		// "recall: " prefix. A closure return, so never recorded as an
-		// mcp_handler rejection.
+		// missing, caller not recognized): the bare fixed text — no
+		// tool-name prefix, no request_id line (core logs a refused
+		// fresh query's request id but never returns it), never the
+		// declared value — byte-identical to the CLI's text after its
+		// "recall: " prefix, so a wrong admin secret and an unknown ID
+		// give the same tool result. A closure return, so never
+		// recorded as an mcp_handler rejection.
 		var access *core.AccessRefusalError
 		if errors.As(qerr, &access) {
 			return toolError(access.Text), nil

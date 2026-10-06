@@ -150,7 +150,9 @@ func prepareStateDir(t *testing.T) string {
 }
 
 // serveEnv returns a sanitised env for the subprocess: parent env
-// with the recall-specific backend selectors stripped, then a
+// with the recall-specific backend selectors stripped, the config,
+// secrets and default-state-dir locations pinned (RECALL_STATE_DIR
+// stripped, XDG_DATA_HOME on testkit.HarnessDataHome()), then a
 // fake-tier default appended (RECALL_EMBEDDER=fake +
 // RECALL_FAKE_CONCEPT_TABLE=<process-wide testkit path>).
 //
@@ -196,6 +198,13 @@ func serveEnv() []string {
 		// exists: no child reads a developer's secrets file. Mirrors
 		// testkit.sanitisedServeEnv.
 		config.SecretsFileEnvVar: {},
+		// RECALL_STATE_DIR is stripped and XDG_DATA_HOME re-pinned below to
+		// the read-only testkit.HarnessDataHome(), so a child that resolves
+		// the default state directory (an unknown command is rejected before
+		// cobra parses --state-dir) can never land on the developer's real
+		// ~/.local/share/recall. Mirrors testkit.sanitisedServeEnv.
+		config.StateDirEnvVar: {},
+		"XDG_DATA_HOME":       {},
 	}
 	for _, kv := range os.Environ() {
 		for k := range strip {
@@ -209,6 +218,7 @@ func serveEnv() []string {
 	filtered = append(filtered,
 		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
 		config.SecretsFileEnvVar+"=",
+		"XDG_DATA_HOME="+testkit.HarnessDataHome(),
 	)
 	if path, err := testkit.EnsureFakeConceptTablePath(); err == nil && path != "" {
 		filtered = append(filtered,

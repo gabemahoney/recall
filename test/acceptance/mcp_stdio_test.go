@@ -231,8 +231,18 @@ func (d bridgeDeclaration) env(base []string) []string {
 
 // spawnBridgeDeclaring is spawnBridge with a caller declaration: the
 // same guard, binary, SDK connection and cleanup, with decl's flags on
-// the bridge's argv and its variables in the bridge's environment.
+// the bridge's argv and its variables in the bridge's environment. The
+// bridge's stderr is discarded; spawnBridgeCapturingStderr keeps it.
 func spawnBridgeDeclaring(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration) *bridgeSession {
+	t.Helper()
+	return spawnBridgeCapturingStderr(t, stateDir, mcpPort, decl, nil)
+}
+
+// spawnBridgeCapturingStderr is spawnBridgeDeclaring with the bridge's
+// stderr written to stderr (nil discards it, as before). stderr must be
+// safe for concurrent use (safeBuffer); its content is complete once
+// Session.Close has returned, which waits for the bridge to exit.
+func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration, stderr *safeBuffer) *bridgeSession {
 	t.Helper()
 
 	// PM guard: never let an ephemeral 0 cross the process boundary.
@@ -254,6 +264,9 @@ func spawnBridgeDeclaring(t *testing.T, stateDir string, mcpPort int, decl bridg
 	// a developer's config or secrets file.
 	cmd := exec.Command(bin, decl.command(stateDir, mcpPort)...)
 	cmd.Env = decl.env(serveEnv())
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
 
 	transport := &sdk.CommandTransport{Command: cmd}
 	client := sdk.NewClient(&sdk.Implementation{

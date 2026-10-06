@@ -1,11 +1,12 @@
 package testkit
 
 // Tests: the harness subprocess environment's config-home and
-// secrets-file pins (SR-18.3).
+// secrets-file pins (SR-18.3), and its default-state-directory pin.
 //
 // sanitisedServeEnv is the env every harness subprocess (serve, CLI,
 // status, standalone CLI) starts from. This file covers only its
-// XDG_CONFIG_HOME and RECALL_SECRETS_FILE pins: whatever the developer's
+// XDG_CONFIG_HOME, RECALL_SECRETS_FILE, RECALL_STATE_DIR and
+// XDG_DATA_HOME pins. Config and secrets: whatever the developer's
 // shell holds, the child sees HarnessConfigHome(), an empty read-only
 // directory with no supervisor config or secrets file in it, and an
 // empty secrets-file override. The backend-selector strip and fake-tier
@@ -14,6 +15,7 @@ package testkit
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -90,4 +92,69 @@ func pinnedChildValue(t *testing.T, env []string, name string) string {
 		t.Fatalf("child env has %d %s entries, want exactly 1", len(got), name)
 	}
 	return got[0]
+}
+
+// TestSanitisedServeEnv_PinsDefaultStateDir: whatever RECALL_STATE_DIR
+// and XDG_DATA_HOME the parent holds (set to a developer-shaped path, or
+// unset so the default would fall back below $HOME), the child sees no
+// RECALL_STATE_DIR and exactly one XDG_DATA_HOME, the read-only, empty
+// HarnessDataHome(). The default state directory a child resolves
+// without --state-dir is therefore HarnessDataHome()/recall, which the
+// resolver cannot create, never the developer's real one.
+func TestSanitisedServeEnv_PinsDefaultStateDir(t *testing.T) {
+	cases := []struct {
+		name   string
+		parent func(t *testing.T)
+	}{
+		{
+			name: "state dir and data home set in the parent",
+			parent: func(t *testing.T) {
+				dev := t.TempDir()
+				t.Setenv(config.StateDirEnvVar, filepath.Join(dev, "state"))
+				t.Setenv(xdgDataHomeEnvVar, filepath.Join(dev, "data"))
+			},
+		},
+		{
+			name: "state dir and data home unset in the parent",
+			parent: func(t *testing.T) {
+				for _, name := range []string{config.StateDirEnvVar, xdgDataHomeEnvVar} {
+					t.Setenv(name, "")
+					if err := os.Unsetenv(name); err != nil {
+						t.Fatalf("unset %s: %v", name, err)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.parent(t)
+			child := sanitisedServeEnv()
+
+			for _, kv := range child {
+				if strings.HasPrefix(kv, config.StateDirEnvVar+"=") {
+					t.Fatalf("child env carries %s; want it stripped", config.StateDirEnvVar)
+				}
+			}
+			got := pinnedChildValue(t, child, xdgDataHomeEnvVar)
+			if got != HarnessDataHome() {
+				t.Fatalf("child %s = %q, want the harness data home %q", xdgDataHomeEnvVar, got, HarnessDataHome())
+			}
+
+			info, err := os.Stat(got)
+			if err != nil || !info.IsDir() {
+				t.Fatalf("harness data home %q is not a directory: %v", got, err)
+			}
+			if perm := info.Mode().Perm(); perm != harnessDataHomePerm {
+				t.Fatalf("harness data home mode = %v, want read-only %v", perm, harnessDataHomePerm)
+			}
+			entries, err := os.ReadDir(got)
+			if err != nil {
+				t.Fatalf("read harness data home: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("harness data home %q holds %d entries, want none", got, len(entries))
+			}
+		})
+	}
 }

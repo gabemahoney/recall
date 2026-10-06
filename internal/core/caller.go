@@ -89,6 +89,16 @@ func DeclareCaller(value string) CallerDeclaration {
 // Declared reports whether a value was declared.
 func (d CallerDeclaration) Declared() bool { return d.claim != nil }
 
+// value returns the declared value, or "" when nothing was declared. Only
+// the caller gate (access.go) calls it, and it never logs, stores,
+// renders or wraps the result into an error.
+func (d CallerDeclaration) value() string {
+	if d.claim == nil {
+		return ""
+	}
+	return *d.claim
+}
+
 // String returns CallerPlaceholder.
 func (d CallerDeclaration) String() string { return CallerPlaceholder }
 
