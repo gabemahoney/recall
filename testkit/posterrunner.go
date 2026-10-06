@@ -3,13 +3,14 @@ package testkit
 // Cross-surface poster runners (SR-8.1, SR-18.3). Sibling of
 // surfacerunner.go (query pages), statusrunner.go (status) and
 // refusalrunner.go (refusals): the same ServeHarness and env
-// discipline, for the poster operations `recall poster list|get` and
-// recall_poster_list|get.
+// discipline, for the poster operations `recall poster list|get|lookup`
+// and recall_poster_list|get|lookup.
 //
 // # Scope
 //
 //   - PosterRequest, the surface-neutral request: an operation, the
-//     positional poster ID and the list parameters. Every field the
+//     positional poster ID or lookup name, and the list and lookup
+//     parameters. Every field the
 //     caller sets is sent, exactly as set, on both surfaces, including
 //     combinations a surface rejects (a cursor with fresh parameters),
 //     so rejection tests drive the real validation.
@@ -20,8 +21,9 @@ package testkit
 //     parity test pins the names against it.
 //   - RunCLIPoster runs the real binary with --json; RunMCPPoster calls
 //     the real MCP Streamable HTTP endpoint. Both return a PosterResult:
-//     the output bytes unmodified, the decoded page or record, or the
-//     rejection text with the exit code or IsError flag.
+//     the output bytes unmodified, the decoded list page, record or
+//     lookup page, or the rejection text with the exit code or IsError
+//     flag.
 //   - CheckPosterEquivalence compares any number of results (two
 //     surfaces, or a baseline and a row) under the per-surface
 //     conventions below and reports the first difference.
@@ -59,13 +61,20 @@ package testkit
 //
 // # Extension
 //
-// Epics 14 and 16 add their operations (conversations, members,
-// lookup) as PosterOp values with rows in PosterOperations and, for new
-// parameters, fields on PosterRequest with rows in
-// PosterParamSpellings. The runners and the checker need no other
-// change. A caller declaration is not a request field: the sibling
-// runners RunCLIPosterCaller and RunMCPPosterCaller (postercaller.go)
-// take it as a SurfaceCaller alongside the same PosterRequest.
+// A later operation (Epic 14's conversations and members) is a PosterOp
+// value with a row in PosterOperations and, for new parameters, fields
+// on PosterRequest with rows in PosterParamSpellings, a decode case in
+// decodePosterOutput and, for a paged result, a case in
+// PosterResult.NextCursor; Epic 16 added lookup that way. The runners
+// and the checker need no other change.
+//
+// A caller declaration is not a request field: the sibling runners
+// RunCLIPosterCaller and RunMCPPosterCaller (postercaller.go) take it
+// as a SurfaceCaller alongside the same PosterRequest, and build the
+// argv, argument map and decoded result through the same
+// posterCLIArgs, posterMCPArgs and decodePosterOutput, so every
+// operation in PosterOperations, lookup and its continuation cursors
+// included, runs with a declaration without further change.
 //
 // Nothing here fails a testing.TB except the two loaders:
 // runners return transport and decode failures as errors and a
@@ -99,17 +108,25 @@ const (
 	PosterOpList PosterOp = "list"
 	// PosterOpGet is `recall poster get <poster-id>` / recall_poster_get.
 	PosterOpGet PosterOp = "get"
+	// PosterOpLookup is `recall poster lookup <name>` /
+	// recall_poster_lookup.
+	PosterOpLookup PosterOp = "lookup"
 )
 
 // PosterRequest is the surface-neutral poster request. Pointer fields
 // keep an absent parameter apart from an explicit zero value
-// (--bot=false, --k 0, --source ""); an empty PosterID or Cursor is
-// absent.
+// (--bot=false, --k 0, --source "", an empty lookup name); an empty
+// PosterID or Cursor is absent.
 type PosterRequest struct {
 	Op PosterOp
 
 	// PosterID is get's positional <poster-id> / poster_id.
 	PosterID string
+
+	// Name is lookup's positional <name> / name, sent raw; Exact is
+	// lookup's --exact / exact.
+	Name  *string
+	Exact *bool
 
 	Bot         *bool
 	Source      *string
@@ -147,6 +164,15 @@ var PosterOperations = []PosterOperation{
 		Tool:    "recall_poster_get",
 		Params:  []core.PosterParam{core.PosterParamPosterID},
 	},
+	{
+		Op:      PosterOpLookup,
+		Command: []string{"poster", "lookup"},
+		Tool:    "recall_poster_lookup",
+		Params: []core.PosterParam{
+			core.PosterParamName, core.PosterParamExact,
+			core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamCursor,
+		},
+	},
 }
 
 // PosterParamSpelling is one parameter's names: MCP is the canonical
@@ -166,6 +192,8 @@ type PosterParamSpelling struct {
 // and the only place a poster parameter is spelled for either surface.
 var PosterParamSpellings = []PosterParamSpelling{
 	{MCP: core.PosterParamPosterID, CLI: "<poster-id>", Positional: true, value: func(r PosterRequest) (any, bool) { return r.PosterID, r.PosterID != "" }},
+	{MCP: core.PosterParamName, CLI: "<name>", Positional: true, value: func(r PosterRequest) (any, bool) { return derefAny(r.Name) }},
+	{MCP: core.PosterParamExact, CLI: "--exact", value: func(r PosterRequest) (any, bool) { return derefAny(r.Exact) }},
 	{MCP: core.PosterParamBot, CLI: "--bot", value: func(r PosterRequest) (any, bool) { return derefAny(r.Bot) }},
 	{MCP: core.PosterParamSource, CLI: "--source", value: func(r PosterRequest) (any, bool) { return derefAny(r.Source) }},
 	{MCP: core.PosterParamIncludeGone, CLI: "--include-gone", value: func(r PosterRequest) (any, bool) { return derefAny(r.IncludeGone) }},
@@ -205,10 +233,11 @@ type PosterResult struct {
 	// on an MCP rejection it is empty.
 	Output []byte
 
-	// Page is the decoded list page and Record the decoded record, on
-	// success.
-	Page   *core.PosterPage
-	Record *core.PosterRecord
+	// Page is the decoded list page, Record the decoded record and
+	// LookupPage the decoded lookup page, on success.
+	Page       *core.PosterPage
+	Record     *core.PosterRecord
+	LookupPage *core.PosterLookupPage
 
 	// ErrText is the CLI's stderr without its final newline (so
 	// "recall: <text>" for a rejection, empty on a clean success), or
@@ -228,6 +257,19 @@ func (r PosterResult) Rejected() bool {
 		return r.IsError
 	}
 	return r.ExitCode != 0
+}
+
+// NextCursor returns the resume cursor of a successful paged result (a
+// list or lookup page), or "" on the final page, for a record and for a
+// rejection.
+func (r PosterResult) NextCursor() string {
+	switch {
+	case r.Page != nil && r.Page.NextCursor != nil:
+		return *r.Page.NextCursor
+	case r.LookupPage != nil && r.LookupPage.NextCursor != nil:
+		return *r.LookupPage.NextCursor
+	}
+	return ""
 }
 
 // posterCLIArgs maps req onto `recall --state-dir <dir> poster <op>
@@ -351,8 +393,8 @@ func RunMCPPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 	return res, decodePosterOutput(&res)
 }
 
-// decodePosterOutput decodes a success output into res.Page or
-// res.Record.
+// decodePosterOutput decodes a success output into res.Page,
+// res.Record or res.LookupPage.
 func decodePosterOutput(res *PosterResult) error {
 	var err error
 	switch res.Op {
@@ -362,6 +404,9 @@ func decodePosterOutput(res *PosterResult) error {
 	case PosterOpGet:
 		res.Record = &core.PosterRecord{}
 		err = json.Unmarshal(res.Output, res.Record)
+	case PosterOpLookup:
+		res.LookupPage = &core.PosterLookupPage{}
+		err = json.Unmarshal(res.Output, res.LookupPage)
 	default:
 		return fmt.Errorf("testkit: unknown poster operation %q", res.Op)
 	}
@@ -438,7 +483,9 @@ func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error
 }
 
 // canonicalPosterBound rewrites MCP's "<param> <reason>" for a list
-// parameter other than the cursor to "<param>: <reason>".
+// parameter other than the cursor to "<param>: <reason>". Lookup's
+// bounded parameters (k, max_total) are list parameters too; its name
+// errors are already worded "name: <reason>" on MCP.
 func canonicalPosterBound(text string) string {
 	for _, p := range core.PosterListFreshParams() {
 		if rest, ok := strings.CutPrefix(text, string(p)+" "); ok {

@@ -1070,7 +1070,8 @@ instance data, is a config problem:
   `recall: `, for every caller, admin included.
 - `recall status` keeps working, exits 0 and reports the problem with
   `mode: undetermined`.
-- `recall poster list` and `recall poster get` keep working.
+- `recall poster list`, `recall poster get` and `recall poster lookup` keep
+  working.
 
 No value from the file is ever echoed. A name-permanence problem names the
 instance that holds data and says what to do instead:
@@ -1099,8 +1100,9 @@ covers the mark and the refusal order). In a connector deployment:
   declaration (see [Admin through the CLI](#admin-through-the-cli));
 - `recall status` and `recall_status` keep working and report the admin
   secret's state;
-- the poster reads (`recall poster list|get`, `recall_poster_list|get`) keep
-  working and return the same records to every caller (see
+- the poster reads (`recall poster list|get|lookup`,
+  `recall_poster_list|get|lookup`) keep working and return the same records
+  to every caller, whatever it declares (see
   [Privacy and limits](#3b-privacy-and-limits)).
 
 Removing `connectors.yaml` never returns the directory to open mode. With
@@ -1207,10 +1209,15 @@ Poster existence, poster IDs, names, name history and the bot and gone flags
 are not private. Visibility protects only message content and conversation
 membership. Anyone who can reach recall, through the CLI on this host or
 through the MCP surface, can enumerate every poster of every connector
-instance and read each poster's name history with `recall poster list` and
-`recall poster get` (or `recall_poster_list` and `recall_poster_get`). Every
-caller gets the same poster records, whatever it declares: a caller with no
-declaration, one refused for message reads, and admin alike. Before ingesting a source, decide whether
+instance, read each poster's name history and find posters by any name they
+have been seen under, with `recall poster list`, `recall poster get` and
+`recall poster lookup` (or `recall_poster_list`, `recall_poster_get` and
+`recall_poster_lookup`). Every caller gets the same poster records, whatever
+it declares: a caller with no declaration, one refused for message reads, and
+admin alike. A declaration (`--principal`, `--principal-env` or the
+`X-Recall-Principal` header) given to a poster read is accepted and ignored,
+never refused; only message reads and annotates check it. Before ingesting a
+source, decide whether
 its posters' names and name changes may be visible to every caller. The
 operations are described in the
 [surface reference](../reference/surfaces.md#poster-records).
@@ -1227,6 +1234,18 @@ operations are described in the
   and its last-seen time is when recall last saw it. A long interval between
   cycles, or a source backfilled long after the fact, makes these times later
   than the changes they record.
+
+### Paged name lookups can skip or repeat a poster
+
+`recall poster lookup` and `recall_poster_lookup` rank posters by the names
+recorded when each page is served. If a connector cycle or an ingested message
+records a new or changed name for a poster while a caller is paging through a
+lookup with its cursor, the remaining pages may leave that poster out or list
+it again. Lookups over names that do not change while they are paged are
+complete, with no poster listed twice. Callers that need a consistent answer
+after names may have changed start the lookup again without the cursor. The
+[surface reference](../reference/surfaces.md#poster-lookup-results) describes
+the lookup results.
 
 ---
 
@@ -2772,8 +2791,9 @@ query refused in a [connector deployment](#a-connector-deployment-is-permanent)
 with `caller identity missing` or `caller not recognized` is recorded as one
 refused row with that text as its `refusal_reason` and no `query_results`
 rows; the caller's declaration is never stored. Refused continuations and
-refused annotates write no row. Poster reads (`recall poster list|get`,
-`recall_poster_list|get`) are not queries and write no `query_log` rows; their
+refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
+`recall_poster_list|get|lookup`) are not queries and write no `query_log`
+rows; their
 rejections are still recorded in `invocation_log` (see
 [Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging)).
 The log lets feedback and eval

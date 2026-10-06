@@ -171,7 +171,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
 attaches to the resident process at `127.0.0.1:<--mcp-port>` and re-serves that
 MCP session over its own stdin/stdout, so a standard stdio MCP client drives the
-same five tools against live resident state. The tool set is mirrored verbatim
+same six tools against live resident state. The tool set is mirrored verbatim
 from the resident process at attach time, so the poster tools are mirrored like
 every other tool; the bridge carries no tool logic of its own.
 
@@ -1115,6 +1115,70 @@ malformed ID is rejected. The texts are in [Poster errors](#poster-errors).
 
 ---
 
+### `recall poster lookup`
+
+```
+recall poster lookup <name> [--exact] [--k <n>] [--max-total <n>]
+                     [--json] [--state-dir <path>]
+recall poster lookup --cursor <token> [--json] [--state-dir <path>]
+```
+
+Find posters by name. `<name>` is matched against every name each poster has
+been observed using, and every poster scoring at least `0.30` is listed, best
+match first, under its best-matching name. Nothing is picked for you: when
+several posters match, all of them are listed. How names are normalized and
+scored is in [Name matching](#name-matching); the result and what a chain
+guarantees are in [Poster lookup results](#poster-lookup-results). Poster
+records are not private, and every caller gets the same candidates (see
+[Privacy and limits](#privacy-and-limits)).
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<name>` positional | `name` | — | Required without `--cursor`. Passed as typed; case, accents, extra whitespace and one leading `@` are ignored. A name that is empty after [normalization](#name-matching) is rejected. |
+| `--exact` | `exact` | Off | Lists only posters with a name equal to `<name>` after normalization (score `1`, kind `exact`). See [Exact mode](#exact-mode). |
+| `--k <n>` | `k` | `25` | Page size, max `1000`. |
+| `--max-total <n>` | `max_total` | `100` | Delivery budget across the cursor chain. |
+| `--cursor <token>` | `cursor` | — | Resume token from a prior poster-lookup page. Exclusive with `<name>` and every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster lookup (see [Cursor binding](#cursor-binding)). |
+| `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+
+`--exact` is a boolean flag: a value is given only in the `=` form
+(`--exact=false`). Paging follows the
+[Shared pagination contract](#shared-pagination-contract). Each page re-ranks
+the current data, so a lookup chain may skip or repeat a poster whose names
+change while the chain is being paged; unlike the poster list, which never
+skips or repeats, a lookup chain is exact only while names stay unchanged.
+Re-issue a fresh lookup when names may have changed (see
+[Poster lookup results](#poster-lookup-results)).
+
+`--json` emits the lookup page verbatim:
+`{results, has_more, more_beyond_budget, cursor?}`, where each element of
+`results` is a [lookup candidate](#poster-lookup-results). The page carries no
+`total_matching` and no `request_id`. The bytes are those
+[`recall_poster_lookup`](#recall_poster_lookup) returns, plus one final
+newline.
+
+The table has one row per candidate: `ID`, `MATCHED NAME`, `CURRENT` (`yes`
+when the matched name is the poster's current name, otherwise `no`),
+`CURRENT NAME` (`-` when unknown), `SCORE` (two decimals; `--json` carries the
+exact score) and `KIND`. It ends with the pagination trailer line
+`recall query` prints (the same lines as
+[`recall poster list`](#recall-poster-list)), and has no `request_id` footer. For
+`recall poster lookup mycc`, with the posters of the
+[worked example](#worked-example):
+
+```
+ID                MATCHED NAME  CURRENT  CURRENT NAME  SCORE  KIND
+work:U0EXAMPLE01  Mike          yes      Mike          0.60   phonetic
+work:U0EXAMPLE02  Mick          yes      Mick          0.60   phonetic
+
+--- (no more results)
+```
+
+Rejections and their texts are in [Poster errors](#poster-errors).
+
+---
+
 ### `recall ingest slack forget` (CLI-only, destructive)
 
 ```
@@ -1259,10 +1323,10 @@ The MCP surface is served over two transports:
   and re-serves the same session over stdin/stdout for stdio MCP clients (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same five tools via the official
+Both transports carry the same six tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Five tools: `recall_query`, `recall_annotate`, `recall_status`,
-`recall_poster_list` and `recall_poster_get`.
+both. Six tools: `recall_query`, `recall_annotate`, `recall_status`,
+`recall_poster_list`, `recall_poster_get` and `recall_poster_lookup`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -1274,7 +1338,9 @@ directly sets the same header itself. `recall serve` reads the header of the
 HTTP request that carries each tool call, per request, and never caches it on
 the session or the server, so two calls on one session can declare different
 callers. An absent or empty header declares nothing. Only `recall_query` and
-`recall_annotate` read it; `recall_status` and the poster tools ignore it. The
+`recall_annotate` read it; `recall_status` and the poster tools
+(`recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`) accept and
+ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
 and the refusals are in [Caller refusals](#caller-refusals). `recall serve`
 never logs or records a request header.
@@ -1401,8 +1467,43 @@ one `TextContent`, byte-identical to `recall poster get --json` without its
 final newline. An unknown `poster_id` is a not-found tool error naming the ID
 (see [Poster errors](#poster-errors)).
 
-Pagination for `recall_query` and `recall_poster_list` is a `cursor` parameter
-on the tool itself, not a separate tool.
+### `recall_poster_lookup`
+
+Find posters by name: every poster scoring at least `0.30` is returned, ranked
+by score descending, then `poster_id` ascending, under its best-matching name.
+Nothing is auto-picked: when several posters match, all of them are returned
+and the choice is the caller's. The parameters mirror
+[`recall poster lookup`](#recall-poster-lookup) one to one. There is no
+identity parameter: poster records are not private, and every caller gets the
+same candidates (see [Privacy and limits](#privacy-and-limits)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `name` | string | — | `<name>` positional | Required unless `cursor` is given. Passed as typed; case, accents, extra whitespace and one leading `@` are ignored. A name that is empty after [normalization](#name-matching) is rejected. |
+| `exact` | boolean | `false` | `--exact` | `true` returns only posters with a name equal to `name` after normalization (score `1`, `match_kind` `exact`). See [Exact mode](#exact-mode). |
+| `k` | integer | `25` | `--k` | Page size, max `1000`. |
+| `max_total` | integer | `100` | `--max-total` | Delivery budget across the cursor chain. |
+| `cursor` | string | — | `--cursor` | Resume token from a prior `recall_poster_lookup` page. Exclusive with every other parameter (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster lookup (see [Cursor binding](#cursor-binding)). |
+
+Response: the lookup page `{results, has_more, more_beyond_budget, cursor?}`
+as JSON, in `structuredContent` and as the text of one `TextContent`. The text
+is byte-identical to `recall poster lookup --json` without its final newline.
+The candidate fields, exact mode and paging are in
+[Poster lookup results](#poster-lookup-results); scores and kinds are in
+[Name matching](#name-matching); rejections are in
+[Poster errors](#poster-errors). Each page re-ranks the current data, so a
+lookup chain may skip or repeat a poster whose names change while the chain is
+being paged, where a poster-list chain never does; re-issue a fresh lookup
+when names may have changed.
+
+The tool description states the normalization, the match kinds best first,
+the `0.30` threshold, the order, that nothing is auto-picked, the result
+fields, exact mode, the page shape with the `k` and `max_total` defaults, the
+cursor rules, the skip-or-repeat caveat and that poster records are not
+private, as `recall poster lookup --help` does.
+
+Pagination for `recall_query`, `recall_poster_list` and `recall_poster_lookup`
+is a `cursor` parameter on the tool itself, not a separate tool.
 
 ### Argument validation
 
@@ -1555,8 +1656,8 @@ Elsewhere in a connector deployment:
   [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
   never return the config-problem text: they proceed for admin or return a
   caller refusal.
-- **Poster reads keep working**: `recall poster list|get` and
-  `recall_poster_list|get` are never refused
+- **Poster reads keep working**: `recall poster list|get|lookup` and
+  `recall_poster_list|get|lookup` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
 
 ---
@@ -1571,12 +1672,23 @@ on every surface.
 Poster existence, poster IDs, names, name history and the bot and gone flags
 are not private. Visibility protects only message content and conversation
 membership. The poster operations (`recall poster list`, `recall poster get`,
-`recall_poster_list`, `recall_poster_get`) ignore any caller declaration, so
-every caller gets identical poster results, in open mode and in a
+`recall poster lookup`, `recall_poster_list`, `recall_poster_get`,
+`recall_poster_lookup`) ignore any caller declaration, so every caller gets
+identical poster results, in open mode and in a
 [connector deployment](#connector-deployments) alike: a caller that declares
 nothing, one whose declaration is refused for message reads, and admin all
 read the same records. Anyone who can reach recall can enumerate every poster
-and its name history.
+and its name history, and find posters by any name they have been seen under.
+
+### Name lookup chains can skip or repeat a poster
+
+A name lookup ranks the posters' names as they are when each page is served.
+If a poster gains or changes a name while a lookup chain is being paged, its
+score can move across the page boundary, so the rest of the chain may miss
+that poster or list it a second time. A chain over unchanged names delivers
+every candidate exactly once. This differs from the poster list, which never
+skips or repeats a poster. When names may have changed, start a fresh lookup
+rather than resuming the old cursor.
 
 ### Name history limits
 
@@ -1594,7 +1706,9 @@ The poster operations read the posters recall has recorded from connector
 instances: [`recall poster list`](#recall-poster-list) /
 [`recall_poster_list`](#recall_poster_list) and
 [`recall poster get`](#recall-poster-get) /
-[`recall_poster_get`](#recall_poster_get). Each pair runs one core
+[`recall_poster_get`](#recall_poster_get) and
+[`recall poster lookup`](#recall-poster-lookup) /
+[`recall_poster_lookup`](#recall_poster_lookup). Each pair runs one core
 implementation and returns the same struct on both surfaces. Poster records
 are not private ([Privacy and limits](#privacy-and-limits)).
 
@@ -1668,6 +1782,158 @@ result.
   chain appears in that chain if and only if its ID sorts after the cursor
   position.
 
+### Poster lookup results
+
+A lookup returns one candidate per matching poster, ranked as described in
+[Name matching](#name-matching). Each element of `results`:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `poster_id` | string | The poster ID, `<instance>:<native-id>`. |
+| `matched_name` | string | The poster's best-matching name, as recorded. It can be a past name. |
+| `matched_name_is_current` | boolean | `true` when `matched_name` is the poster's current name. |
+| `current_name` | string or `null` | The poster's current name; `null` when unknown. Shows who a matched past name belongs to now. |
+| `score` | number | The matched name's score, from `0.30` to `1`. The JSON carries the exact value (for example `0.8166666666666667`). |
+| `match_kind` | string | `exact`, `prefix`, `substring`, `typo`, `phonetic` or `ngram`. |
+
+```json
+{
+  "results": [
+    {
+      "poster_id": "work:U0EXAMPLE01",
+      "matched_name": "Mike",
+      "matched_name_is_current": true,
+      "current_name": "Mike",
+      "score": 0.6,
+      "match_kind": "phonetic"
+    },
+    {
+      "poster_id": "work:U0EXAMPLE02",
+      "matched_name": "Mick",
+      "matched_name_is_current": true,
+      "current_name": "Mick",
+      "score": 0.6,
+      "match_kind": "phonetic"
+    }
+  ],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+- **Page shape.** `{results, has_more, more_beyond_budget, cursor?}`, with the
+  fields of the [Shared pagination contract](#shared-pagination-contract).
+  `results` is `[]` when nothing matches. The page carries no
+  `total_matching` and no `request_id`.
+- **No auto-pick.** Ambiguity is returned as a ranked list. Posters tied on
+  score are all returned, in poster-ID order; no field marks a chosen poster.
+- **Exact mode** returns only posters with a name equal to the query after
+  normalization (see [Exact mode](#exact-mode)).
+- **Paging** is keyed on score, then poster ID: each page resumes strictly
+  after the score and poster ID of the last candidate delivered. The cursor
+  carries the name as given, the exact flag, `k` and `max_total`.
+- **Changes during a chain.** Each page re-ranks the current names. A chain
+  over unchanged names delivers every candidate once, in order, including
+  across a page boundary inside a group of equal scores. A poster whose names
+  change while the chain is being paged may be skipped or repeated, unlike in
+  the poster list; re-issue a fresh lookup when names may have changed (see
+  [Name lookup chains can skip or repeat a poster](#name-lookup-chains-can-skip-or-repeat-a-poster)).
+- **Open records.** Lookup takes no caller identity and applies no visibility
+  filter: every caller gets identical candidates, in every mode and caller
+  state, and a lookup is never refused for who is asking. A
+  [caller declaration](#caller-declaration) (`--principal`, `--principal-env`
+  or the `X-Recall-Principal` header) is accepted and ignored, as for the
+  poster list and get.
+
+### Name matching
+
+How `recall poster lookup` and `recall_poster_lookup` turn a name into ranked
+candidates. Matching uses only the names recall has recorded: there are no
+name embeddings and no nickname table, so the embedder is never called, and a
+nickname that shares no spelling or sound with a name is not found.
+
+**Normalization.** The query and every recorded name are compared in one
+lookup form, produced in this order:
+
+1. Unicode compatibility normalization (NFKC);
+2. case folding;
+3. removal of combining accents (`é` becomes `e`);
+4. trimming, and collapsing every run of internal whitespace to one space;
+5. removal of one leading `@`, then trimming again, so `@mike`, `@ mike` and
+   ` Mike ` all become `mike`.
+
+A query that is empty after normalization (whitespace only, a lone `@`) is
+rejected, never answered with an empty page. Every length below is counted in
+code points, not bytes. The tokens of a lookup form are its space-separated
+parts.
+
+**Scoring table.** Each name gets the score of the best kind it reaches. The
+kinds, best first (for a one-token query):
+
+| Kind | Matches when | Score | Range |
+|------|--------------|-------|-------|
+| `exact` | The query equals the whole name. | `1.00` | `1` |
+| `prefix` | The name, or one of its tokens, starts with the query. | `0.90 + 0.05 × (query length ÷ length of the name or token it starts)`, the highest over the name and its tokens | above `0.90`, up to `0.95` |
+| `substring` | The name contains the query somewhere other than the start of the name or a token. | `0.80 + 0.05 × (query length ÷ name length)` | above `0.80`, below `0.85` |
+| `typo` | The Damerau–Levenshtein distance `d` (an adjacent transposition is one edit) between the query and the name, or a token of it, is at least 1 and within the allowance; the smallest `d` counts. | `0.75 − 0.05 × d` | `0.70` (1 edit) or `0.65` (2 edits) |
+| `phonetic` | A Double Metaphone code of the query equals a code of the name or of a token of it. | `0.60` when primary code equals primary code; `0.55` for any other pair of codes | `0.60` or `0.55` |
+| `ngram` | The character-trigram sets of the query and the whole name share at least one trigram (each string padded with two leading spaces and one trailing space). | `0.50 × ` the Dice coefficient of the two sets | above `0`, up to `0.50` |
+
+- **Typo allowance**, from the code-point length of the shorter of the two
+  strings compared: `0` edits below 3, `1` edit from 3 to 5, `2` edits from 6.
+- **Double Metaphone** codes are the algorithm's primary and alternate codes,
+  four characters long, over the letters A–Z only. A name in another script
+  never matches phonetically; the other kinds still apply.
+- **The bands do not overlap** for a one-token query: every score of a kind is
+  above every score of each lower kind, so `match_kind` states the match
+  quality. **Only a whole-name exact match scores `1`**; a prefix tops out at
+  `0.95` even when the query is a whole token of the name.
+
+**Multi-token queries.** A query with more than one token is scored as a whole
+by the table, and also token by token: each query token takes its own best
+score against the name. When every token scores above zero, the combined score
+is the exact mean of the token scores, capped at `0.95`. Its kind is the
+lowest of the token kinds, and never higher than `prefix`, since only the
+whole query equalling the whole name is `exact`. The combined score replaces
+the whole-query score only when it is strictly higher. Bands can overlap for
+multi-token scores; the kind still reports the weakest token.
+
+**Poster score.** A poster's score is the score of its best-matching name,
+among every name recall has recorded for it, past names included. Among names
+with equal scores, the reported `matched_name` is chosen by: the current name
+first, then the more recently observed name, then the bytewise-smaller name.
+
+**Threshold and order.** A poster is returned only when its score is at least
+`0.30`. Results are ordered by score as reported, descending, then poster ID
+ascending, bytewise; two scores that report as the same number are ordered by
+poster ID. The threshold is applied to the exact score, so a score equal to
+`0.30` is returned. The order is identical on both surfaces, on every run and
+for every caller, and is the order paging resumes by.
+
+These table values and the threshold are the current defaults. They change
+only together with a recorded name-eval run, under the
+[tuning rule](../architecture/name-matching.md#8-tuning-rule).
+
+#### Exact mode
+
+With `--exact` / `exact: true`, only names whose lookup form equals the
+query's lookup form match. Every candidate scores `1` with `match_kind`
+`exact`. The name tie-breaks, the order and paging are those of a fuzzy
+lookup, so several posters sharing a name come back as a ranked list here
+too. A poster matched through a past name reports it with
+`matched_name_is_current: false` and its `current_name`.
+
+#### Worked example
+
+Two posters are named `Mike` (`work:U0EXAMPLE01`) and `Mick`
+(`work:U0EXAMPLE02`). The query `mycc` is three edits from `Mike`, past any
+typo allowance, but both `mycc` and `Mike` have the primary Double Metaphone
+code `MK`, so `Mike` scores `0.60` `phonetic`. `Mick` codes `MK` too and ties
+at `0.60` `phonetic`. Both are returned, ordered by poster ID; neither is
+picked (the page is shown under
+[Poster lookup results](#poster-lookup-results)). With `--exact`, `mycc`
+matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
+
 ### Poster availability and logging
 
 - **Served whenever the database is readable.** Embedder, chunker, tail,
@@ -1699,16 +1965,26 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
 | Malformed poster ID | `recall: <poster-id>: malformed poster ID "bad": missing ':' between instance and native ID` | `recall_poster_get: poster_id: malformed poster ID "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
 | Unknown poster ID | `recall: poster not found: work:U0EXAMPLE01` | `recall_poster_get: poster not found: work:U0EXAMPLE01` | Not a rejection; no row |
 | Cursor that is not a poster-list cursor | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
-| Unknown flag or parameter, wrong value type, missing or extra argument | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
+| Lookup without a name or cursor | `recall: <name>: required on a fresh lookup` | `recall_poster_lookup: name: required on a fresh lookup` | `cli_validation` / `mcp_handler` |
+| Lookup name empty after normalization | `recall: <name>: must not be empty after normalization` | `recall_poster_lookup: name: must not be empty after normalization` | Not a rejection; no row |
+| Lookup cursor with fresh parameters | `recall: --cursor is exclusive with fresh-query parameters; remove: <name>, --exact, --k, --max-total` | `recall_poster_lookup: cursor is exclusive with fresh-query parameters; remove: name, exact, k, max_total` | `cli_validation` / `mcp_handler` |
+| Cursor that is not a poster-lookup cursor | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_lookup: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Unknown flag or parameter, wrong value type, extra argument, missing `<poster-id>` | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
 
+- The `k` and `max_total` rows apply to the lookup in the same words, with
+  `recall_poster_lookup: ` before the MCP text.
 - The continuation rejection names every offender present, in the order
-  `bot`, `source`, `include_gone`, `k`, `max_total` (CLI spelling on the CLI).
+  `bot`, `source`, `include_gone`, `k`, `max_total` for the list and `name`,
+  `exact`, `k`, `max_total` for the lookup (CLI spelling on the CLI).
   `--json` and `--state-dir` are never offenders.
+- An empty `name` (`""`) counts as given: it is an offender alongside a cursor,
+  and without one it gets the empty-after-normalization error.
+- A lookup has at most one positional; a second is the flag parser's error.
 - The malformed-ID reason after the quoted value names what is wrong with the
   ID.
 - A cursor that cannot be decoded at all gets the other
   [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the same
-  `--cursor: cursor: …` / `recall_poster_list: cursor: cursor: …` form.
+  `--cursor: cursor: …` / `<tool>: cursor: cursor: …` form.
 
 ---
 
@@ -1716,9 +1992,11 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
 
 This section applies identically to both surfaces and to every paginated
 operation: queries ([`recall query`](#recall-query) /
-[`recall_query`](#recall_query)) and the poster list
+[`recall_query`](#recall_query)), the poster list
 ([`recall poster list`](#recall-poster-list) /
-[`recall_poster_list`](#recall_poster_list)). "The operation" below is the
+[`recall_poster_list`](#recall_poster_list)) and the poster lookup
+([`recall poster lookup`](#recall-poster-lookup) /
+[`recall_poster_lookup`](#recall_poster_lookup)). "The operation" below is the
 one that issued the page. [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
@@ -1733,7 +2011,7 @@ One result of the operation counts as one result against `k` and
 - **Queries:** one result envelope (a multi-item chunk or a singleton item)
   is one result. A chunk envelope containing three constituent items counts
   as **1**, not 3.
-- **Poster list:** one poster is one result.
+- **Poster list and poster lookup:** one poster is one result.
 
 ### Defaults and limits
 
@@ -1771,10 +2049,14 @@ issuing operation's normalized parameters and its position in the chain:
 - **Poster list:** the filters (`bot`, `source`, `include_gone`), `k`,
   `max_total`, the last delivered poster ID and the running count of posters
   delivered so far.
+- **Poster lookup:** the name as given, the exact flag, `k`, `max_total`, the
+  score and poster ID of the last delivered candidate and the running count of
+  candidates delivered so far.
 
 The cursor is cross-surface: a cursor obtained from a CLI response resumes
 the same operation via its MCP tool, and vice versa (`recall query` and
-`recall_query`; `recall poster list` and `recall_poster_list`). It resumes
+`recall_query`; `recall poster list` and `recall_poster_list`;
+`recall poster lookup` and `recall_poster_lookup`). It resumes
 only the operation that issued it (see [Cursor binding](#cursor-binding)).
 
 The cursor survives service restarts (no server-side session).
@@ -1797,7 +2079,8 @@ recall_query: cursor is exclusive with fresh-query parameters; remove: mode, k
 
 The fresh parameters are the operation's own: for queries, the positional
 text and every query flag or parameter (`intent` included); for the poster
-list, `bot`, `source`, `include_gone`, `k` and `max_total`. The `--json` flag
+list, `bot`, `source`, `include_gone`, `k` and `max_total`; for the poster
+lookup, `name` (the CLI positional), `exact`, `k` and `max_total`. The `--json` flag
 and `--state-dir` are presentation and environment — they are allowed
 alongside `--cursor` and are never offenders.
 
@@ -1818,8 +2101,8 @@ recall_query: cursor: cursor: malformed base64; re-issue the query from page 1
 The reasons are `malformed base64`, `missing version byte`,
 `unsupported wire version <n> (want 1)`, `empty payload`,
 `unparseable payload` and `issued by a different operation`, plus, for the
-poster list only, `invalid payload` (a payload no poster-list page could have
-issued). None of these rejections is recorded in `invocation_log`.
+poster list and the poster lookup only, `invalid payload` (a payload no page of
+that operation could have issued). None of these rejections is recorded in `invocation_log`.
 
 ### Cursor binding
 
@@ -1874,8 +2157,9 @@ versus a genuinely complete chain (the caller has everything):
 
 The field lands identically on both surfaces (CLI `--json` and MCP), because
 both marshal the operation's one page struct verbatim (`*core.Page` for
-queries, the poster page for the poster list). In the CLI human table
-(`recall query` and `recall poster list`) a budget-exhausted terminal page
+queries, the poster page for the poster list, the lookup page for the poster
+lookup). In the CLI human table (`recall query`, `recall poster list` and
+`recall poster lookup`) a budget-exhausted terminal page
 prints a truthful trailer line —
 `--- delivery budget (max-total) reached; more matching results exist — raise
 --max-total to retrieve them` — where genuine completion prints

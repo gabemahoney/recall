@@ -808,6 +808,15 @@ func buildPosterGetClosure(rt *serve.Runtime) func(ctx context.Context, posterID
 	}
 }
 
+// buildPosterLookupClosure binds the Runtime's store handle into the
+// core.PosterLookup closure recall_poster_lookup consumes (SR-8.6),
+// under the same open-records rules as buildPosterListClosure.
+func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+	return func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+		return core.PosterLookup(ctx, rt.Store, req)
+	}
+}
+
 // buildMCPDeps assembles the MCP surface's Deps from the shared
 // closures. The surface owns its own function-type aliases; the shared
 // builders above keep the wiring DRY without dragging a shared package
@@ -826,6 +835,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		Status:          buildStatusClosure(prov, rt.Deployment),
 		PosterList:      buildPosterListClosure(rt),
 		PosterGet:       buildPosterGetClosure(rt),
+		PosterLookup:    buildPosterLookupClosure(rt),
 		RecordRejection: recordRejection,
 		Diagnostics:     diag,
 	}

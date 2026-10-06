@@ -24,10 +24,11 @@ package main
 //     keep their stdout and exit code. The rejection message
 //     names the path and the problem (and the line of a parse failure);
 //     the insecure one is config.AdminSecretInsecureMessage, never an
-//     echo. The non-readers, `poster list`, `poster get`, `mcp-stdio`
-//     start-up and `ingest slack forget`, give the no-file outcome byte
-//     for byte. `ingest …` stays a non-reader until Epic 14 adds its read
-//     with the admin gate; it then moves to the reader table.
+//     echo. The non-readers, `poster list`, `poster get`,
+//     `poster lookup`, `mcp-stdio` start-up and `ingest slack forget`,
+//     give the no-file outcome byte for byte. `ingest …` stays a
+//     non-reader until Epic 14 adds its read with the admin gate; it then
+//     moves to the reader table.
 //   - Config error (an invalid connectors.yaml): the readers still read
 //     the file. `status` reports every admin-secret state (absent with
 //     no file and with no admin key, rejected, insecure, present): in
@@ -189,7 +190,8 @@ const annotateTagSR = "secrets-readers"
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
 // exactly query, annotate and status react to a rejected or insecure
 // secrets file, each with one fixed line ahead of its unchanged output;
-// poster list, poster get, mcp-stdio start-up and ingest do not.
+// poster list, poster get, poster lookup, mcp-stdio start-up and ingest
+// do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
@@ -210,6 +212,7 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	nonReaders := []invocationSR{
 		{"poster list", []string{"poster", "list"}},
 		{"poster get", []string{"poster", "get", testkit.ContractPosterID}},
+		{"poster lookup", []string{"poster", "lookup", testkit.NameLookupQueryLadder}},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 		// A reader from Epic 14 on (its admin gate); a non-reader here.
 		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
@@ -398,6 +401,7 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"status json", []string{"status", "--json"}},
 		{"poster list", []string{"poster", "list"}},
 		{"poster get", []string{"poster", "get", testkit.ContractPosterID}},
+		{"poster lookup", []string{"poster", "lookup", testkit.NameLookupQueryLadder}},
 		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}

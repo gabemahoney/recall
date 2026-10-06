@@ -84,7 +84,8 @@ run inside `recall serve` on a fixed cycle. Once any instance has been
 configured, the state directory is a connector deployment: every query and
 annotate is refused unless the caller declares the admin secret (see Caller
 declaration below), while `recall status`, `recall poster list`,
-`recall poster get` and their MCP tools keep working for every caller.
+`recall poster get`, `recall poster lookup` and their MCP tools keep working
+for every caller.
 
 An edit to `connectors.yaml` reaches `recall serve` only after serve is
 restarted; one-shot CLI commands apply it on their next invocation. Under the
@@ -118,6 +119,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
 - In a connector deployment, query and annotate proceed only for the admin
   caller. Any other declaration is refused with `caller not recognized`, and
   no declaration with `caller identity missing`.
+- The poster reads (`recall poster list`, `recall poster get`,
+  `recall poster lookup` and their MCP tools) accept a declaration and ignore
+  it in either mode: poster records are public, so they are never refused for
+  who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
   holds the admin secret from recall's secrets file. The admin secret never
   goes on the command line, so never use `--principal` for it.
@@ -126,8 +131,14 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
 
 Poster records are not private: poster existence, IDs, names, name history and
 the bot and gone flags are returned to every caller alike by `recall poster
-list`, `recall poster get` and their MCP tools, whatever the caller declares,
-and visibility protects only message content and conversation membership.
+list`, `recall poster get`, `recall poster lookup` and their MCP tools,
+whatever the caller declares, and visibility protects only message content and
+conversation membership.
+
+`recall poster lookup` ranks names as they are when each page is served, so
+paging through a lookup with `--cursor` can skip or repeat a poster whose
+names change in the meantime; run the lookup again from the start if names
+may have changed.
 
 ## Release validation
 

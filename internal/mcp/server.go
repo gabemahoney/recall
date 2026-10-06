@@ -22,6 +22,11 @@ package mcp
 //                       `recall poster list|get --json`. Poster records
 //                       are open (SR-8.3): no identity argument, and the
 //                       closures carry no gate.
+//   - recall_poster_lookup — thin wrapper around core.PosterLookup
+//                       (SR-8.6) under the same open-records rules; the
+//                       structured result is the shared
+//                       *core.PosterLookupPage, byte-identical to
+//                       `recall poster lookup --json`.
 //
 // # Binding discipline
 //
@@ -111,6 +116,10 @@ type PosterListFunc func(ctx context.Context, req core.PosterListRequest) (*core
 // (SR-8.5), under the same open-records rules as PosterListFunc.
 type PosterGetFunc func(ctx context.Context, posterID string) (core.PosterRecord, error)
 
+// PosterLookupFunc is the core.PosterLookup closure the assembler binds
+// (SR-8.6), under the same open-records rules as PosterListFunc.
+type PosterLookupFunc func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error)
+
 // RejectionRecorderFunc is the pre-core rejection-capture closure the
 // resident-process assembler binds at construction (SR-5.1). Same seam
 // discipline as QueryFunc: a named function type kept free of
@@ -152,6 +161,9 @@ type Deps struct {
 	// PosterGet invokes core.PosterGet against the assembled store. Must
 	// not be nil.
 	PosterGet PosterGetFunc
+	// PosterLookup invokes core.PosterLookup against the assembled
+	// store. Must not be nil.
+	PosterLookup PosterLookupFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -185,10 +197,11 @@ const (
 	queryToolName    = "recall_query"
 	annotateToolName = "recall_annotate"
 	statusToolName   = "recall_status"
-	// posterListToolName and posterGetToolName are the SR-8.1 poster
-	// record reads.
-	posterListToolName = "recall_poster_list"
-	posterGetToolName  = "recall_poster_get"
+	// posterListToolName, posterGetToolName and posterLookupToolName
+	// are the SR-8.1 poster record reads.
+	posterListToolName   = "recall_poster_list"
+	posterGetToolName    = "recall_poster_get"
+	posterLookupToolName = "recall_poster_lookup"
 )
 
 // StatusToolName is statusToolName for callers outside this package: the
@@ -210,6 +223,7 @@ var toolNames = []string{
 	statusToolName,
 	posterListToolName,
 	posterGetToolName,
+	posterLookupToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -254,6 +268,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.PosterGet == nil {
 		panic("mcp.newSDKServer: Deps.PosterGet is nil")
 	}
+	if deps.PosterLookup == nil {
+		panic("mcp.newSDKServer: Deps.PosterLookup is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -268,6 +285,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	statusValidator := mustResolveSchema(statusToolName, statusInputSchema)
 	posterListValidator := mustResolveSchema(posterListToolName, posterListInputSchema)
 	posterGetValidator := mustResolveSchema(posterGetToolName, posterGetInputSchema)
+	posterLookupValidator := mustResolveSchema(posterLookupToolName, posterLookupInputSchema)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -292,6 +310,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	statusValidator.record = record
 	posterListValidator.record = record
 	posterGetValidator.record = record
+	posterLookupValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -374,6 +393,19 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return handlePosterGet(ctx, req, deps.PosterGet, record)
 			},
 		},
+		posterLookupToolName: {
+			tool: &sdk.Tool{
+				Name:        posterLookupToolName,
+				Description: posterLookupToolDescription,
+				InputSchema: json.RawMessage(posterLookupInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := posterLookupValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handlePosterLookup(ctx, req, deps.PosterLookup, record)
+			},
+		},
 	}
 
 	// Register by iterating the canonical collection: membership in
@@ -385,7 +417,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// SR-4.3 invariant (1): every handler above returns its validation and
 	// execution failures as an IsError CallToolResult with a NIL Go error
 	// (see handleQuery/handleAnnotate/handleStatus/handlePosterList/
-	// handlePosterGet and schemaValidator.validate — they call
+	// handlePosterGet/handlePosterLookup and schemaValidator.validate — they call
 	// toolError(...) and return (res, nil), never a non-nil error). Consequently no recall-made failure for a REGISTERED
 	// tool ever surfaces to the dispatch middleware as a Go error; the only
 	// Go errors it can observe for a registered name come from the SDK's own
@@ -560,7 +592,7 @@ type InProcessSession = sdk.ClientSession
 // tool set with identical wire behavior.
 //
 // deps carries the full Deps bundle; every closure must be non-nil.
-// newSDKServer panics on a nil Query/Annotate/Status/PosterList/PosterGet
+// newSDKServer panics on a nil Query/Annotate/Status/PosterList/PosterGet/PosterLookup
 // exactly as the HTTP path does — the caller (testkit) supplies non-nil
 // stubs for the closures it does not exercise, so this seam never relaxes that construction-time
 // guard.
@@ -1262,10 +1294,10 @@ type posterGetArgs struct {
 // MCP spelling (the canonical core.PosterParam names are the MCP
 // parameter names) with recall_query's conventions after the tool-name
 // prefix: the query's cursor-exclusivity wording naming each offending
-// parameter; "<param> <reason>" for a bound on a list parameter, as
+// parameter; "<param> <reason>" for a bound on a paged parameter, as
 // recall_query words "k must be >= 1 (got 0)"; and "<param>: <reason>"
-// for a malformed value, as recall_query words "after: not a valid
-// RFC3339 timestamp". The CLI restates the same core errors in its own
+// for a missing or malformed value (poster_id, lookup's name), as
+// recall_query words "after: not a valid RFC3339 timestamp". The CLI restates the same core errors in its own
 // spelling (cmd/recall/poster.go).
 func posterValidationMessage(tool string, err error) string {
 	var conflict *core.PosterCursorConflictError
@@ -1278,7 +1310,7 @@ func posterValidationMessage(tool string, err error) string {
 	}
 	var verr *core.PosterValidationError
 	if errors.As(err, &verr) {
-		if verr.Param == core.PosterParamPosterID {
+		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName {
 			return tool + ": " + string(verr.Param) + ": " + verr.Reason
 		}
 		return tool + ": " + string(verr.Param) + " " + verr.Reason
@@ -1349,4 +1381,95 @@ func handlePosterGet(ctx context.Context, req *sdk.CallToolRequest, fn PosterGet
 		return toolError(posterValidationMessage(posterGetToolName, err)), nil
 	}
 	return renderPosterRecord(res)
+}
+
+// posterLookupToolDescription is recall_poster_lookup's manifest hint
+// (SR-8.6): the match kinds, the threshold, no auto-pick, exact mode and
+// the paging caveat.
+const posterLookupToolDescription = "Look up posters by name. name is matched against every name each poster has ever been observed using, " +
+	"after normalization (case, accents, extra whitespace and one leading @ are ignored). " +
+	"Match kinds, best first: exact (the whole name equals name; the only kind that scores 1), prefix, substring, " +
+	"typo (1 or 2 edits, by length), phonetic (sounds alike, by Double Metaphone) and ngram (shared character trigrams). " +
+	"Each poster appears once, under its best-matching name, and every poster scoring at least 0.30 is returned, " +
+	"ranked by score descending then poster_id ascending. Nothing is auto-picked: when several posters match, " +
+	"all of them are returned and the choice is yours. " +
+	"Each result is {poster_id, matched_name, matched_name_is_current, current_name, score, match_kind}; " +
+	"current_name is null when unknown. " +
+	"exact=true returns only posters with a name equal to name after normalization (score 1, match_kind exact). " +
+	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
+	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
+	"A returned cursor resumes the same lookup (same name and mode), is exclusive with every other parameter " +
+	"and resumes only this tool. Each page re-ranks the current data, so a lookup chain may skip or repeat " +
+	"a poster whose names change while the chain is being paged. " +
+	"Poster records are not private: visibility protects only message content and conversation membership."
+
+// posterLookupInputSchema mirrors `recall poster lookup <name>`'s
+// surface (SR-8.1): the positional is the CLI form of name. name is
+// required only on a fresh lookup, which a flat schema cannot express,
+// so the handler enforces it. No identity parameter (SR-8.3).
+const posterLookupInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name":      {"type": "string", "description": "the name to look up; required unless cursor is given. Case, accents, extra whitespace and one leading @ are ignored"},
+    "exact":     {"type": "boolean", "default": false, "description": "return only posters with a name equal to name after normalization"},
+    "k":         {"type": "integer", "description": "page size; absent → 25, max 1000"},
+    "max_total": {"type": "integer", "description": "delivery budget across the cursor chain; absent → 100"},
+    "cursor":    {"type": "string", "description": "opaque resume token from a prior recall_poster_lookup page; exclusive with every other parameter"}
+  }
+}`
+
+// posterLookupArgs decodes recall_poster_lookup's arguments. Every
+// fresh parameter is a pointer so presence is tracked: an explicit value
+// (name="", exact=false, k=0) is distinct from absence. An empty cursor
+// is absent, as on recall_query. The name is passed through raw: this
+// binding never normalizes it, so name="" reaches the core and gets its
+// empty-after-normalization error.
+type posterLookupArgs struct {
+	Name     *string `json:"name,omitempty"`
+	Exact    *bool   `json:"exact,omitempty"`
+	K        *int    `json:"k,omitempty"`
+	MaxTotal *int    `json:"max_total,omitempty"`
+	Cursor   string  `json:"cursor,omitempty"`
+}
+
+// handlePosterLookup decodes recall_poster_lookup arguments, rejects an
+// invalid request through the core's exposed validation before the
+// closure (recorded mcp_handler): cursor exclusivity naming every
+// offender, name missing on a fresh lookup, and the k and max_total
+// bounds. It then calls the injected PosterLookupFunc and renders the
+// shared page. Closure errors are tool errors and record nothing: a name
+// empty after normalization ("name: must not be empty after
+// normalization") and a cursor the core cannot decode — another
+// operation's included (SR-8.8), under recall_query's "cursor: "
+// convention.
+func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn PosterLookupFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args posterLookupArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, posterLookupToolName, rawArgs, posterLookupToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	lookupReq := core.PosterLookupRequest{
+		Name:     args.Name,
+		Exact:    args.Exact,
+		K:        args.K,
+		MaxTotal: args.MaxTotal,
+		Cursor:   args.Cursor,
+	}
+	if err := core.ValidatePosterLookupRequest(lookupReq); err != nil {
+		return handlerRejection(record, posterLookupToolName, rawArgs, posterValidationMessage(posterLookupToolName, err))
+	}
+
+	page, err := fn(ctx, lookupReq)
+	if err != nil {
+		var cerr *core.CursorError
+		if errors.As(err, &cerr) {
+			return toolError(posterLookupToolName + ": cursor: " + cerr.Error()), nil
+		}
+		return toolError(posterValidationMessage(posterLookupToolName, err)), nil
+	}
+	return renderPosterLookupPage(page)
 }

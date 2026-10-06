@@ -30,7 +30,14 @@ package acceptance
 //     holding another strong secret;
 //   - insecure (a short secret) and rejected (a duplicate admin key)
 //     serves: the same reads, annotate, rejections and status, every
-//     declaration refused.
+//     declaration refused;
+//   - poster lookup (a present secrets file over the name-lookup twin
+//     set, so lookups return posters and a k=1 chain has a continuation):
+//     a fuzzy lookup, its k=1 chain with the declaration on the
+//     continuation, an exact lookup and a k=0 rejection on both
+//     surfaces, with no declaration and with every declaration of the
+//     test. Poster records are open, so every declared read must equal
+//     the undeclared one; the k=0 rejections write invocation_log rows.
 //
 // Swept for every value of the test (all three files' secrets, the wrong
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
@@ -61,10 +68,12 @@ package acceptance
 // the secrets file itself.
 //
 // Not covered here: the refusal texts and their byte identity
-// (caller_refusal_test.go and internal/core), request_id placement and
-// refused-row contents (refusal_request_id_placement_test.go), raw_input
-// redaction case by case (invocation_log_cli_rows_test.go), the bridge's
-// header forwarding (mcp_stdio_test.go), the admin-secret status states
+// (caller_refusal_test.go and internal/core), the poster reads under
+// each caller and config state (poster_open_records_test.go),
+// request_id placement and refused-row contents
+// (refusal_request_id_placement_test.go), raw_input redaction case by
+// case (invocation_log_cli_rows_test.go), the bridge's header forwarding
+// (mcp_stdio_test.go), the admin-secret status states
 // (status_admin_secret_test.go), and the children's environment
 // allowlists (internal/supervise).
 
@@ -77,12 +86,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -97,7 +109,7 @@ import (
 )
 
 const (
-	// neverExposedTimeout bounds the serve test: three serves and their
+	// neverExposedTimeout bounds the serve test: four serves and their
 	// surface calls.
 	neverExposedTimeout = 5 * time.Minute
 
@@ -155,16 +167,17 @@ func (v neverExposedValues) all() []testkit.TestSecret {
 }
 
 // neverExposedSweep checks each location for every value and counts the
-// locations it checked.
+// locations it checked. Parallel subtests share one sweep, so the count
+// is atomic; values is read-only.
 type neverExposedSweep struct {
 	values    []testkit.TestSecret
-	locations int
+	locations atomic.Int64
 }
 
 func (s *neverExposedSweep) bytes(t *testing.T, location string, data []byte) {
 	t.Helper()
 	testkit.AssertNoSecrets(t, location, data, s.values...)
-	s.locations++
+	s.locations.Add(1)
 }
 
 func (s *neverExposedSweep) text(t *testing.T, location, data string) {
@@ -443,59 +456,19 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 	srv := d.srv
 	callers := neverExposedCallers(v, d.fileSecret, d.adminEnabled)
 
-	for _, c := range callers {
-		t.Run("reads and annotate/"+c.name, func(t *testing.T) {
-			for _, op := range []struct {
-				name string
-				req  testkit.SurfaceRequest
-			}{{"browse", neverExposedBrowse()}, {"lexical", neverExposedLexical()}} {
-				req := op.req
-				req.Caller = c.caller
-				out, err := testkit.RunCLIQueryOutcome(ctx, srv, req)
-				checkCLIOutcome(t, sw, "CLI "+op.name, out, err, c.accepted)
-				res, err := testkit.RunMCPQueryResult(ctx, srv, req)
-				checkMCPResult(t, sw, "MCP "+op.name, res, err, c.accepted)
-
-				if op.name == "browse" && c.accepted {
-					driveContinuations(t, ctx, sw, v, srv, out, c.caller)
-				}
-			}
-			out, err := testkit.RunCLIAnnotateOutcome(ctx, srv, d.target, c.caller)
-			checkCLIOutcome(t, sw, "CLI annotate", out, err, c.accepted)
-			res, err := testkit.RunMCPAnnotateResult(ctx, srv, d.target, c.caller)
-			checkMCPResult(t, sw, "MCP annotate", res, err, c.accepted)
-
-			if !c.accepted {
-				// The runners' own failure texts quote the refusal.
-				req := neverExposedLexical()
-				req.Caller = c.caller
-				_, err := testkit.RunCLI(ctx, srv, req)
-				sw.runnerErr(t, "RunCLI failure text", err)
-				_, err = testkit.RunMCP(ctx, srv, req)
-				sw.runnerErr(t, "RunMCP failure text", err)
-			}
-
-			// A validation rejection with the caller declared writes an
-			// invocation_log row (or is refused at the gate first).
-			bad := neverExposedLexical()
-			bad.K = ptr(0)
-			bad.Caller = c.caller
-			out, err = testkit.RunCLIQueryOutcome(ctx, srv, bad)
-			if err != nil {
-				t.Fatalf("CLI k=0: %v", err)
-			}
-			sw.text(t, "CLI k=0 stdout", out.Stdout)
-			sw.text(t, "CLI k=0 stderr", out.Stderr)
-			if out.ExitCode == 0 {
-				t.Errorf("CLI k=0 exited 0; want a rejection")
-			}
-			res, err = testkit.RunMCPQueryResult(ctx, srv, bad)
-			if err != nil {
-				t.Fatalf("MCP k=0: %v", err)
-			}
-			sw.json(t, "MCP k=0 result", res)
-		})
-	}
+	// The callers run in parallel against the one serve: each reads and
+	// writes only its own outputs, and at most one caller is accepted, so
+	// only it annotates and continues a cursor. The group returns when
+	// every caller has finished, before the flag rejections count their
+	// own invocation_log rows.
+	t.Run("reads and annotate", func(t *testing.T) {
+		for _, c := range callers {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				driveCaller(t, ctx, sw, v, d, c)
+			})
+		}
+	})
 
 	t.Run("one session, header changes between calls", func(t *testing.T) {
 		admin := testkit.CallerEnv(v.callerVar, d.fileSecret.Reveal())
@@ -617,6 +590,62 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 	})
 }
 
+// driveCaller runs the battery's reads, annotate, refusal texts and k=0
+// rejection for one declaration c against d on both surfaces.
+func driveCaller(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, d neverExposedDeployment, c neverExposedCaller) {
+	t.Helper()
+	srv := d.srv
+	for _, op := range []struct {
+		name string
+		req  testkit.SurfaceRequest
+	}{{"browse", neverExposedBrowse()}, {"lexical", neverExposedLexical()}} {
+		req := op.req
+		req.Caller = c.caller
+		out, err := testkit.RunCLIQueryOutcome(ctx, srv, req)
+		checkCLIOutcome(t, sw, "CLI "+op.name, out, err, c.accepted)
+		res, err := testkit.RunMCPQueryResult(ctx, srv, req)
+		checkMCPResult(t, sw, "MCP "+op.name, res, err, c.accepted)
+
+		if op.name == "browse" && c.accepted {
+			driveContinuations(t, ctx, sw, v, srv, out, c.caller)
+		}
+	}
+	out, err := testkit.RunCLIAnnotateOutcome(ctx, srv, d.target, c.caller)
+	checkCLIOutcome(t, sw, "CLI annotate", out, err, c.accepted)
+	res, err := testkit.RunMCPAnnotateResult(ctx, srv, d.target, c.caller)
+	checkMCPResult(t, sw, "MCP annotate", res, err, c.accepted)
+
+	if !c.accepted {
+		// The runners' own failure texts quote the refusal.
+		req := neverExposedLexical()
+		req.Caller = c.caller
+		_, err := testkit.RunCLI(ctx, srv, req)
+		sw.runnerErr(t, "RunCLI failure text", err)
+		_, err = testkit.RunMCP(ctx, srv, req)
+		sw.runnerErr(t, "RunMCP failure text", err)
+	}
+
+	// A validation rejection with the caller declared writes an
+	// invocation_log row (or is refused at the gate first).
+	bad := neverExposedLexical()
+	bad.K = ptr(0)
+	bad.Caller = c.caller
+	out, err = testkit.RunCLIQueryOutcome(ctx, srv, bad)
+	if err != nil {
+		t.Fatalf("CLI k=0: %v", err)
+	}
+	sw.text(t, "CLI k=0 stdout", out.Stdout)
+	sw.text(t, "CLI k=0 stderr", out.Stderr)
+	if out.ExitCode == 0 {
+		t.Errorf("CLI k=0 exited 0; want a rejection")
+	}
+	res, err = testkit.RunMCPQueryResult(ctx, srv, bad)
+	if err != nil {
+		t.Fatalf("MCP k=0: %v", err)
+	}
+	sw.json(t, "MCP k=0 result", res)
+}
+
 // driveContinuations continues an accepted browse page with the same
 // caller (accepted) and with the unknown ID (refused).
 func driveContinuations(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.ServeHarness, first testkit.CLIOutcome, caller testkit.SurfaceCaller) {
@@ -637,6 +666,127 @@ func driveContinuations(t *testing.T, ctx context.Context, sw *neverExposedSweep
 		checkCLIOutcome(t, sw, "CLI "+c.name, out, err, c.accepted)
 		res, err := testkit.RunMCPQueryResult(ctx, srv, req)
 		checkMCPResult(t, sw, "MCP "+c.name, res, err, c.accepted)
+	}
+}
+
+// neverExposedLookupReads are the poster lookup reads of the sweep over
+// the twin set: a fuzzy lookup, its k=1 chain (two pages, the
+// continuation declaring the same caller), an exact lookup and a k=0
+// rejection.
+func neverExposedLookupReads() []posterOpenRead {
+	fuzzy, exact, one, zero, yes := testkit.NameLookupQueryMycc, testkit.NameLookupMyccTargetName, 1, 0, true
+	return []posterOpenRead{
+		{"lookup", testkit.PosterRequest{Op: testkit.PosterOpLookup, Name: &fuzzy}},
+		{"lookup chain", testkit.PosterRequest{Op: testkit.PosterOpLookup, Name: &fuzzy, K: &one}},
+		{"lookup exact", testkit.PosterRequest{Op: testkit.PosterOpLookup, Name: &exact, Exact: &yes}},
+		{"lookup k=0", testkit.PosterRequest{Op: testkit.PosterOpLookup, Name: &fuzzy, K: &zero}},
+	}
+}
+
+// sweepLookupReads runs neverExposedLookupReads on surface of srv
+// declaring caller, sweeping every output, error text and runner error
+// before anything can print it, and returns each result keyed "<read>
+// page <n>".
+func sweepLookupReads(t *testing.T, ctx context.Context, sw *neverExposedSweep, srv *testkit.ServeHarness, surface, label string, caller testkit.SurfaceCaller) map[string]testkit.PosterResult {
+	t.Helper()
+	run := testkit.RunCLIPosterCaller
+	if surface == testkit.StatusSurfaceMCP {
+		run = testkit.RunMCPPosterCaller
+	}
+	out := map[string]testkit.PosterResult{}
+	for _, rd := range neverExposedLookupReads() {
+		req := rd.req
+		for page := 1; ; page++ {
+			key := fmt.Sprintf("%s page %d", rd.name, page)
+			where := fmt.Sprintf("%s %s (%s)", surface, key, label)
+			if page > posterMaxChainPages {
+				t.Fatalf("%s: chain did not end within %d pages", where, posterMaxChainPages)
+			}
+			r, err := run(ctx, srv, req, caller)
+			if err != nil {
+				sw.text(t, where+" runner error", err.Error())
+				t.Fatalf("%s: runner failed (its text is swept, not shown)", where)
+			}
+			sw.bytes(t, where+" output", r.Output)
+			sw.text(t, where+" error text", r.ErrText)
+			if testkit.CountSecretMatches(append(slices.Clone(r.Output), r.ErrText...), sw.values...) > 0 {
+				// Reported by the sweep; stop before a later check prints it.
+				t.FailNow()
+			}
+			out[key] = r
+			if r.NextCursor() == "" {
+				break
+			}
+			req = testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: r.NextCursor()}
+		}
+	}
+	return out
+}
+
+// driveLookup runs the lookup reads on both surfaces of srv with no
+// declaration, checks that baseline (the twin set's IDs, the k=0
+// rejection), then runs them with every declaration of v and requires
+// each declared read to equal the undeclared one on its surface: poster
+// records are open, whatever the declaration. Each k=0 rejection must
+// write an invocation_log row, so the table sweep sees each declared
+// invocation's recorded input.
+func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.ServeHarness) {
+	t.Helper()
+	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+	callers := neverExposedCallers(v, v.admin, true)
+	invBefore := invocationRows(t, ctx, srv.StateDir)
+
+	baseline := map[string]map[string]testkit.PosterResult{}
+	for _, surface := range surfaces {
+		baseline[surface] = sweepLookupReads(t, ctx, sw, srv, surface, "no declaration", testkit.SurfaceCaller{})
+		want := map[string][]string{
+			"lookup page 1":       {testkit.NameLookupMyccTargetID, testkit.NameLookupMyccTwinID},
+			"lookup chain page 1": {testkit.NameLookupMyccTargetID},
+			"lookup chain page 2": {testkit.NameLookupMyccTwinID},
+			"lookup exact page 1": {testkit.NameLookupMyccTargetID},
+		}
+		for key, ids := range want {
+			if p := baseline[surface][key].LookupPage; p == nil || !slices.Equal(lookupPageIDs(p), ids) {
+				t.Fatalf("undeclared %s %s = %s%s; want IDs %q", surface, key, baseline[surface][key].Output, baseline[surface][key].ErrText, ids)
+			}
+		}
+		if r := baseline[surface]["lookup k=0 page 1"]; !r.Rejected() {
+			t.Fatalf("undeclared %s lookup k=0 = %s; want a rejection", surface, r.Output)
+		}
+	}
+
+	// The declarations run in parallel against the one serve (baseline is
+	// read-only from here); the group returns when every one has finished,
+	// before the invocation_log count.
+	t.Run("declared", func(t *testing.T) {
+		for _, c := range callers {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				for _, surface := range surfaces {
+					got := sweepLookupReads(t, ctx, sw, srv, surface, c.name, c.caller)
+					if !slices.Equal(slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(baseline[surface]))) {
+						t.Errorf("%s (%s) reads %q; undeclared reads %q", surface, c.name,
+							slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(baseline[surface])))
+						continue
+					}
+					for key, r := range got {
+						// Both results were swept above, so the checker's text
+						// holds no value of the test.
+						if err := testkit.CheckPosterEquivalence(map[string]testkit.PosterResult{
+							"undeclared": baseline[surface][key], c.name: r,
+						}); err != nil {
+							t.Errorf("%s %s: %v", surface, key, err)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	// One k=0 rejection on each surface with no declaration and per
+	// declaration; every other read succeeds and writes no row.
+	if got, want := invocationRows(t, ctx, srv.StateDir)-invBefore, len(surfaces)*(1+len(callers)); got != want {
+		t.Errorf("the lookup reads wrote %d invocation_log rows; want %d (one per k=0 rejection)", got, want)
 	}
 }
 
@@ -753,15 +903,25 @@ func startNeverExposedServe(t *testing.T, env []string, stateDir string, fixture
 }
 
 // TestSecretsNeverExposed_ServeAndSurfaces is the serve and surface
-// sweep of the file comment.
+// sweep of the file comment. The four deployments run in parallel: each
+// has its own serve, state directory and secrets file, and every
+// invocation_log count is taken within one deployment. They share the
+// run-time values and the sweep, so each deployment's sweep looks for
+// every value of the test, as before.
 func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	ctx, cancel := context.WithTimeout(context.Background(), neverExposedTimeout)
-	defer cancel()
+	// Cleanups run after the parallel subtests; a deferred cancel would
+	// run before them.
+	t.Cleanup(cancel)
 	v := newNeverExposedValues(t)
 	sw := &neverExposedSweep{values: v.all()}
+	t.Cleanup(func() {
+		t.Logf("swept %d locations for %d run-time values; no value found in any", sw.locations.Load(), len(sw.values))
+	})
 
 	t.Run("present", func(t *testing.T) {
+		t.Parallel()
 		h := testkit.Load(t)
 		item := h.Item(testkit.ItemInfraOncallBoot)
 		if err := h.Close(); err != nil {
@@ -805,7 +965,10 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 				testkit.SecretsGroupBits, testkit.SecretsOtherBits, testkit.SecretsSymlink,
 				testkit.SecretsParseFailure, testkit.SecretsDuplicateKey,
 			} {
+				// Each variant has its own secrets file and CLI-only
+				// harness and reads nothing another variant writes.
 				t.Run(variant.String(), func(t *testing.T) {
+					t.Parallel()
 					w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{Variant: variant, AdminSecret: v.rejected})
 					positiveControl(t, variant.String()+" secrets file", w.Path, v.rejected)
 					cliEnv := append(append([]string(nil), env...), w.Env...)
@@ -852,6 +1015,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		{"rejected duplicate key", testkit.SecretsFixture{Variant: testkit.SecretsDuplicateKey, AdminSecret: v.rejected}, v.rejected, testkit.StatusAdminSecretRejected},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := startNeverExposedServe(t, env, t.TempDir(), sc.fixture)
 			d := neverExposedDeployment{
 				srv: srv, fileSecret: sc.secret, adminState: sc.state,
@@ -865,7 +1029,19 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 			t.Logf("%s: swept query_log %d rows (%d refused), invocation_log %d rows", sc.name, q, r, inv)
 		})
 	}
-	t.Logf("swept %d locations for %d run-time values; no value found in any", sw.locations, len(sw.values))
+
+	t.Run("poster lookup", func(t *testing.T) {
+		t.Parallel()
+		st := testkit.PrepareNameLookupState(t, testkit.NameLookupTwinSet)
+		srv := startNeverExposedServe(t, env, st.StateDir, testkit.SecretsFixture{AdminSecret: v.admin})
+		driveLookup(t, ctx, sw, v, srv)
+		d := neverExposedDeployment{srv: srv, fileSecret: v.admin}
+		q, _, _, inv := sweepDeployment(t, ctx, sw, "poster lookup", d)
+		if inv == 0 {
+			t.Errorf("poster lookup: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
+		}
+		t.Logf("poster lookup: swept query_log %d rows, invocation_log %d rows", q, inv)
+	})
 }
 
 // neverExposedSupervisor is a started supervisor: its PID, its output
@@ -957,7 +1133,7 @@ func TestSecretsNeverExposed_Supervisor(t *testing.T) {
 			}
 			sw.tree(t, "harness root", h.Root, w.Path)
 			sw.tree(t, "config fixture root", h.ConfigRoot, w.Path)
-			t.Logf("swept %d supervisor locations; no value found in any", sw.locations)
+			t.Logf("swept %d supervisor locations; no value found in any", sw.locations.Load())
 		})
 	}
 }

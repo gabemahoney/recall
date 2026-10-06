@@ -5,8 +5,8 @@ package main
 // Execute under isolate(), like query_flags_test.go.
 //
 // Covers:
-//   - acceptance: query, annotate, status, poster list, poster get, the
-//     ingest subcommands and mcp-stdio take `--principal V`,
+//   - acceptance: query, annotate, status, poster list, poster get,
+//     poster lookup, the ingest subcommands and mcp-stdio take `--principal V`,
 //     `--principal=V` and `--principal-env VAR`, before or after the
 //     command, and in open mode give exactly the exit code, stdout and
 //     stderr of the same invocation with no flag. An unset or empty
@@ -21,8 +21,9 @@ package main
 //   - `recall serve`, `recall supervise …` and `recall secrets …` refuse
 //     either flag with the fixed errCallerFlagsNotAccepted before doing
 //     anything;
-//   - `--cursor` exemption on `query` and `poster list`: the flags are
-//     allowed alongside --cursor and never named as offenders.
+//   - `--cursor` exemption on `query`, `poster list` and `poster lookup`:
+//     the flags are allowed alongside --cursor and never named as
+//     offenders.
 //
 // Not here: the cli_validation row class and argv redaction
 // (test/acceptance/invocation_log_cli_rows_test.go), the bridge's header
@@ -175,6 +176,7 @@ func acceptingCommandsPF(port int) map[string][]string {
 		"status":                {"status"},
 		"poster list":           {"poster", "list"},
 		"poster get":            {"poster", "get", testkit.ContractPosterID},
+		"poster lookup":         {"poster", "lookup", testkit.NameLookupQueryMycc},
 		"ingest slack forget":   {"ingest", "slack", "forget", testkit.NonexistentConversation},
 		"mcp-stdio unreachable": {"mcp-stdio", "--mcp-port", fmt.Sprint(port)},
 	}
@@ -406,8 +408,8 @@ func refusedFormsPF(d declarationPF) map[string][]string {
 	return forms
 }
 
-// TestPrincipalFlags_AllowedWithCursor: on `query` and `poster list` the
-// flags are allowed alongside --cursor (the outcome is the undeclared
+// TestPrincipalFlags_AllowedWithCursor: on `query`, `poster list` and
+// `poster lookup` the flags are allowed alongside --cursor (the outcome is the undeclared
 // one), and with a fresh-query flag also present the offender list names
 // only that flag.
 func TestPrincipalFlags_AllowedWithCursor(t *testing.T) {
@@ -416,8 +418,9 @@ func TestPrincipalFlags_AllowedWithCursor(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "s")
 
 	commands := map[string][]string{
-		"query":       {"query"},
-		"poster list": {"poster", "list"},
+		"query":         {"query"},
+		"poster list":   {"poster", "list"},
+		"poster lookup": {"poster", "lookup"},
 	}
 	for cmdName, cmdArgs := range commands {
 		t.Run(cmdName, func(t *testing.T) {

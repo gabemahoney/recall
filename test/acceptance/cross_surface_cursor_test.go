@@ -23,11 +23,13 @@ package acceptance
 //
 // Cursor binding (SR-8.8) is the operation × operation table of
 // TestCrossSurfaceCursor_OperationBinding: a cursor issued by one
-// operation (a query, a poster list) and presented to another, on both
-// surfaces, is rejected with the codec's malformed-cursor re-issue
-// guidance and the same text apart from the per-surface prefix, with no
-// payload. Epics 14 and 16 add their operations to the table. The
-// codec-level binding, old query cursors and restart survival are
+// operation (a query, a poster list, a poster lookup) and presented to
+// another, on both surfaces, is rejected with the codec's
+// malformed-cursor re-issue guidance and the same text apart from the
+// per-surface prefix, with no payload. Epic 14 adds its operations to
+// the table. TestCrossSurfaceCursor_LookupSurvivesRestart resumes a
+// lookup cursor issued before a serve restart. The codec-level binding,
+// old query cursors and query and poster-list restart survival are
 // internal/core's (cursor_test.go); poster chains across surfaces are
 // poster_surface_parity_test.go's.
 
@@ -39,6 +41,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -514,7 +517,8 @@ type cursorBindingSurface struct {
 // connectorServeEnv's fake sidecars), where a query reaches its cursor
 // decode: a connector deployment refuses an undeclared query before it.
 // The poster-list cursor is issued by a serve of the poster-paging
-// fixture, so both cursors are real surface-issued tokens.
+// fixture and the poster-lookup cursor by a serve of the name-lookup
+// fixture's twin set, so every cursor is a real surface-issued token.
 func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
@@ -529,6 +533,11 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		t.Fatalf("testkit.StartServe (open): %v", err)
 	}
 	posterSrv, _ := startPosterServe(t, env)
+	lookupSrv := startNameLookupServe(t, env, testkit.NameLookupTwinSet)
+	lookupOp, err := testkit.PosterOperationFor(testkit.PosterOpLookup)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	k := 1
 	queryPage, err := testkit.RunCLI(ctx, open, testkit.SurfaceRequest{
@@ -541,6 +550,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	if posterPage.Page == nil || posterPage.Page.NextCursor == nil {
 		t.Fatalf("poster list page 1 issued no cursor: %s%s", posterPage.Output, posterPage.ErrText)
 	}
+	lookupCursor := lookupParityCursor(t, ctx, lookupSrv)
 
 	issuers := []struct {
 		op     string
@@ -548,6 +558,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	}{
 		{"query", *queryPage.NextCursor},
 		{"poster list", *posterPage.Page.NextCursor},
+		{"poster lookup", lookupCursor},
 	}
 	targets := []struct {
 		op   string
@@ -586,6 +597,21 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 				return out
 			},
 		},
+		{
+			op: "poster lookup", tool: lookupOp.Tool,
+			decode: func(c string) error { _, err := core.DecodePosterLookupCursor(c); return err },
+			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: cursor})
+				if err != nil {
+					t.Fatalf("poster lookup: %v", err)
+				}
+				out := map[string]cursorBindingSurface{}
+				for surface, r := range results {
+					out[surface] = cursorBindingSurface{r.ErrText, r.Rejected(), len(r.Output) > 0}
+				}
+				return out
+			},
+		},
 	}
 
 	for _, issuer := range issuers {
@@ -612,6 +638,50 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestCrossSurfaceCursor_LookupSurvivesRestart issues a lookup page 1
+// over MCP and reads its native page 2, restarts serve on the same
+// directory, and requires the same cursor to resume to an identical
+// page on both surfaces: the cursor holds no reference to the process
+// that issued it.
+func TestCrossSurfaceCursor_LookupSurvivesRestart(t *testing.T) {
+	env := connectorServeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
+	defer cancel()
+
+	st := testkit.PrepareNameLookupState(t, testkit.NameLookupTwinSet)
+	start := func() *testkit.ServeHarness {
+		srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+		if err != nil {
+			t.Fatalf("testkit.StartServe: %v", err)
+		}
+		return srv
+	}
+
+	before := start()
+	k, name := 1, testkit.NameLookupQueryMycc
+	p1 := runPosterOn(t, ctx, before, testkit.StatusSurfaceMCP, testkit.PosterRequest{Op: testkit.PosterOpLookup, Name: &name, K: &k})
+	if p1.NextCursor() == "" {
+		t.Fatalf("lookup page 1 issued no cursor: %s%s", p1.Output, p1.ErrText)
+	}
+	next := testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: p1.NextCursor()}
+	native := runPosterOn(t, ctx, before, testkit.StatusSurfaceMCP, next)
+	if native.LookupPage == nil || !slices.Equal(lookupPageIDs(native.LookupPage), []string{testkit.NameLookupMyccTwinID}) {
+		t.Fatalf("native page 2 = %s%s; want IDs %q", native.Output, native.ErrText, []string{testkit.NameLookupMyccTwinID})
+	}
+	if err := before.Close(); err != nil {
+		t.Fatalf("stop serve: %v", err)
+	}
+
+	after := start()
+	results := map[string]testkit.PosterResult{"before restart mcp": native}
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		results["after restart "+surface] = runPosterOn(t, ctx, after, surface, next)
+	}
+	if err := testkit.CheckPosterEquivalence(results); err != nil {
+		t.Errorf("a lookup cursor resumed after a serve restart: %v", err)
 	}
 }
 

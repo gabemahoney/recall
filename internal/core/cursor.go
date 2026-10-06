@@ -25,7 +25,8 @@ package core
 //     minted now is byte-identical to one minted then. Every other
 //     operation writes its own non-empty tag first in its payload. Each
 //     operation has ONE decode entry point (DecodeCursor for query,
-//     DecodePosterListCursor for the poster list); it reads the tag
+//     DecodePosterListCursor for the poster list,
+//     DecodePosterLookupCursor for poster name lookup); it reads the tag
 //     before anything else and rejects a token whose tag is not its
 //     own — another operation's, a future one's, or (for every
 //     non-query operation) an absent one — as a CursorErrMalformed
@@ -38,10 +39,10 @@ package core
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
 //     byte, version mismatch, unparseable payload, wrong operation,
-//     invalid poster-list contents — returns a *CursorError with a
-//     human-readable message telling the caller to re-issue the query
-//     from page 1. Callers detect the class via errors.As so the CLI
-//     can exit non-zero with a legible message.
+//     invalid poster-list or poster-lookup contents — returns a
+//     *CursorError with a human-readable message telling the caller to
+//     re-issue the query from page 1. Callers detect the class via
+//     errors.As so the CLI can exit non-zero with a legible message.
 //
 // # Choice of JSON over gob
 //
@@ -81,8 +82,8 @@ const (
 	// version byte, the payload JSON was unparseable, the payload's
 	// operation tag was not the decoding operation's ("issued by a
 	// different operation"; Err is ErrCursorOperation), or a poster-list
-	// payload held values no poster-list page could have issued
-	// ("invalid payload").
+	// or poster-lookup payload held values no page of its operation
+	// could have issued ("invalid payload").
 	CursorErrMalformed
 	// CursorErrVersion: base64 decoded fine and the payload had at
 	// least one byte, but the leading version byte was not the codec's
@@ -92,13 +93,13 @@ const (
 )
 
 // CursorError is the typed error returned by every operation's decode
-// entry point (DecodeCursor, DecodePosterListCursor) for every
-// decode-side failure. Msg is the human-facing message (already
-// includes reIssueSuffix); Kind lets callers switch on the class. Err,
-// if set, is the underlying cause — a stdlib error (e.g.
-// base64.CorruptInputError, *json.SyntaxError) or, for a token issued
-// by a different operation, ErrCursorOperation — surfaced via Unwrap so
-// callers can inspect it but not required to.
+// entry point (DecodeCursor, DecodePosterListCursor,
+// DecodePosterLookupCursor) for every decode-side failure. Msg is the
+// human-facing message (already includes reIssueSuffix); Kind lets
+// callers switch on the class. Err, if set, is the underlying cause — a
+// stdlib error (e.g. base64.CorruptInputError, *json.SyntaxError) or,
+// for a token issued by a different operation, ErrCursorOperation —
+// surfaced via Unwrap so callers can inspect it but not required to.
 type CursorError struct {
 	Kind CursorErrorKind
 	Msg  string
@@ -131,6 +132,8 @@ const (
 	CursorOpQuery CursorOp = ""
 	// CursorOpPosterList tags poster-list cursors (SR-8.4).
 	CursorOpPosterList CursorOp = "poster_list"
+	// CursorOpPosterLookup tags poster name-lookup cursors (SR-8.6).
+	CursorOpPosterLookup CursorOp = "poster_lookup"
 )
 
 // ErrCursorOperation is wrapped (as CursorError.Err) by the decode
@@ -240,6 +243,87 @@ func DecodePosterListCursor(token string) (*PosterListCursor, error) {
 		}
 	}
 	return &p, nil
+}
+
+// PosterLookupCursor is the poster name-lookup cursor payload (SR-8.6,
+// SR-8.8): the frozen fresh parameters of the chain plus its keyset
+// position. A continuation takes every value from here; no fresh
+// parameter is accepted alongside it. It carries no reference time,
+// request ID, caller or visibility data (SR-8.1, SR-12.5).
+//
+// The position is the (score, poster ID) of the last delivered
+// candidate; the next page starts strictly after it in (score
+// descending, poster ID ascending) order. AfterScore round-trips
+// bit-exactly: encoding/json writes a float64 as the shortest decimal
+// that parses back to the same value, and the decoder parses it with
+// strconv.ParseFloat.
+type PosterLookupCursor struct {
+	// Query is the name as the chain's first request gave it, raw: the
+	// matcher normalizes it on every page (normalization is not
+	// idempotent, so the normalized form is never stored).
+	Query string
+	// Exact keeps the chain in exact mode.
+	Exact bool
+	// K and MaxTotal are the resolved page size and chain budget.
+	K        int
+	MaxTotal int
+	// Delivered is the number of candidates delivered by every previous
+	// page of the chain.
+	Delivered int
+	// AfterScore and AfterID are the score and poster ID of the last
+	// delivered candidate.
+	AfterScore float64
+	AfterID    string
+}
+
+// posterLookupCursorWire is the poster-lookup payload as written: the
+// operation tag first, then the payload's fields.
+type posterLookupCursorWire struct {
+	Op CursorOp
+	PosterLookupCursor
+}
+
+// EncodePosterLookupCursor serializes a poster-lookup payload, tagged
+// CursorOpPosterLookup, into the shared wire format.
+func EncodePosterLookupCursor(p *PosterLookupCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodePosterLookupCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(posterLookupCursorWire{Op: CursorOpPosterLookup, PosterLookupCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodePosterLookupCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodePosterLookupCursor is the poster-lookup operation's decode
+// entry point. Besides the shared failure modes, it rejects a token
+// issued by any other operation — a discriminator-less query token and
+// a poster-list token included — as CursorErrMalformed wrapping
+// ErrCursorOperation, and a payload whose values no poster-lookup page
+// could have issued (k outside 1..MaxK, a non-positive budget, a
+// delivered count outside 0..budget-1, an empty query or position, a
+// position score outside (0, 1]) as CursorErrMalformed.
+func DecodePosterLookupCursor(token string) (*PosterLookupCursor, error) {
+	var w posterLookupCursorWire
+	if err := decodeCursorAs(token, CursorOpPosterLookup, &w); err != nil {
+		return nil, err
+	}
+	p := w.PosterLookupCursor
+	if p.K < 1 || p.K > MaxK || p.MaxTotal < 1 || p.Delivered < 0 || p.Delivered >= p.MaxTotal ||
+		p.Query == "" || p.AfterID == "" || !(p.AfterScore > 0 && p.AfterScore <= 1) {
+		return nil, errPosterLookupCursorPayload()
+	}
+	return &p, nil
+}
+
+// errPosterLookupCursorPayload is the decode error for a poster-lookup
+// payload no page could have issued.
+func errPosterLookupCursorPayload() *CursorError {
+	return &CursorError{
+		Kind: CursorErrMalformed,
+		Msg:  "cursor: invalid payload" + reIssueSuffix,
+	}
 }
 
 // encodeCursorBody marshals v and frames it as a v1 token.

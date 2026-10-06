@@ -32,7 +32,7 @@ package mcp
 // # Shared rejection-recorder fixture (SR-9.4)
 //
 // enforcementDeps counts every core-closure invocation (query, annotate,
-// status, poster list, poster get) and additionally captures every
+// status, poster list, poster get, poster lookup) and additionally captures every
 // RecordRejection call so
 // in-package tests can assert pre-core rejection recording without a real
 // store: rejectionCalls counts them and rejections holds the full row
@@ -51,6 +51,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -82,11 +83,12 @@ type rejectionRecord struct {
 // short-circuit.
 //
 // The poster closures also capture the request they received
-// (posterListReqs / posterGetIDs), and their results are overridable
-// per test through posterList / posterGet: a non-nil override is consulted
-// at call time (after the counter and capture), so a test may set it after
-// building the session. A nil override returns an empty page / a bare
-// record carrying the requested ID.
+// (posterListReqs / posterGetIDs / posterLookupReqs), and their results
+// are overridable per test through posterList / posterGet / posterLookup:
+// a non-nil override is consulted at call time (after the counter and
+// capture), so a test may set it after building the session. A nil
+// override returns an empty page / a bare record carrying the requested
+// ID / an empty lookup page.
 //
 // It also captures every Deps.RecordRejection call (SR-9.4): rejectionCalls
 // counts them and rejections holds the full row. These fields are populated
@@ -94,16 +96,19 @@ type rejectionRecord struct {
 // deps()/newEnforcementSession path leaves RecordRejection nil (the SR-5.1
 // control shape), so rejectionCalls stays 0 there.
 type enforcementDeps struct {
-	queryCalls      int
-	annotateCalls   int
-	statusCalls     int
-	posterListCalls int
-	posterGetCalls  int
+	queryCalls        int
+	annotateCalls     int
+	statusCalls       int
+	posterListCalls   int
+	posterGetCalls    int
+	posterLookupCalls int
 
-	posterListReqs []core.PosterListRequest
-	posterGetIDs   []string
-	posterList     PosterListFunc
-	posterGet      PosterGetFunc
+	posterListReqs   []core.PosterListRequest
+	posterGetIDs     []string
+	posterLookupReqs []core.PosterLookupRequest
+	posterList       PosterListFunc
+	posterGet        PosterGetFunc
+	posterLookup     PosterLookupFunc
 
 	rejectionCalls int
 	rejections     []rejectionRecord
@@ -112,7 +117,13 @@ type enforcementDeps struct {
 // coreCalls is the total number of core-closure invocations across every
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
-	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls
+	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls
+}
+
+// describeCoreCalls names every closure counter, for failure messages.
+func (d *enforcementDeps) describeCoreCalls() string {
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d",
+		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -152,6 +163,14 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.posterGet(ctx, posterID)
 			}
 			return core.PosterRecord{ID: posterID, Names: []core.PosterNameEntry{}, SourceIdentities: []string{}}, nil
+		},
+		PosterLookup: func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
+			d.posterLookupCalls++
+			d.posterLookupReqs = append(d.posterLookupReqs, req)
+			if d.posterLookup != nil {
+				return d.posterLookup(ctx, req)
+			}
+			return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
 		},
 	}
 }
@@ -241,9 +260,9 @@ func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforceme
 //
 // The recall_query txet case IS the canonical bug repro: {"txet": "..."}
 // must NOT degrade to a browse success. The poster cases pin SR-8.1's
-// boundary for recall_poster_list and recall_poster_get: an identity-shaped
-// argument (`caller`) is an unknown property like any other, since neither
-// poster tool takes one.
+// boundary for recall_poster_list, recall_poster_get and
+// recall_poster_lookup: an identity-shaped argument (`caller`) is an
+// unknown property like any other, since no poster tool takes one.
 func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -336,6 +355,32 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			args:     map[string]any{},
 			property: "poster_id",
 		},
+		{
+			// An identity-shaped argument is an unknown property: the
+			// lookup takes no caller (SR-8.3).
+			name:     "recall_poster_lookup/unknown-property",
+			tool:     posterLookupToolName,
+			args:     map[string]any{"name": mcpTestLookupName, "caller": mcpTestPosterID},
+			property: "caller",
+		},
+		{
+			name:     "recall_poster_lookup/name-not-string",
+			tool:     posterLookupToolName,
+			args:     map[string]any{"name": 7},
+			property: string(core.PosterParamName),
+		},
+		{
+			name:     "recall_poster_lookup/exact-not-boolean",
+			tool:     posterLookupToolName,
+			args:     map[string]any{"name": mcpTestLookupName, "exact": "true"},
+			property: string(core.PosterParamExact),
+		},
+		{
+			name:     "recall_poster_lookup/k-string",
+			tool:     posterLookupToolName,
+			args:     map[string]any{"name": mcpTestLookupName, "k": "5"},
+			property: string(core.PosterParamK),
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -363,9 +408,9 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			// tc.tool's) is the stronger claim — it proves the violating body
 			// short-circuited at the schema boundary and no handler executed.
 			if n := rec.coreCalls(); n != 0 {
-				t.Fatalf("core closure(s) ran %d time(s) on a schema reject: query=%d annotate=%d status=%d poster_list=%d poster_get=%d; want all 0 "+
+				t.Fatalf("core closure(s) ran %d time(s) on a schema reject: %s; want all 0 "+
 					"(the bug was that {\"txet\":...} degraded to a browse success — no handler must run)",
-					n, rec.queryCalls, rec.annotateCalls, rec.statusCalls, rec.posterListCalls, rec.posterGetCalls)
+					n, rec.describeCoreCalls())
 			}
 		})
 	}
@@ -414,7 +459,10 @@ func TestMCPEnforcement_EnumViolationRejectedAtBoundary(t *testing.T) {
 //     start rejecting the legitimate browse path),
 //   - recall_poster_list with no arguments and with every fresh parameter
 //     (all of its parameters are optional), and
-//   - recall_poster_get with a well-formed poster_id.
+//   - recall_poster_get with a well-formed poster_id, and
+//   - recall_poster_lookup with every fresh parameter, and with a cursor
+//     alone (name is required only on a fresh lookup, which the handler,
+//     not the schema, enforces).
 //
 // If the validator over-rejected (e.g. treated {} or a browse as a
 // violation), these would flip to IsError and the handlers would never run.
@@ -481,4 +529,26 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			t.Fatalf("PosterGetFunc invoked %d times on a valid call; want 1", rec.posterGetCalls)
 		}
 	})
+
+	posterLookup := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_poster_lookup/every-fresh-parameter", map[string]any{
+			"name": mcpTestLookupName, "exact": true, "k": 10, "max_total": 20,
+		}},
+		{"recall_poster_lookup/cursor-alone", map[string]any{"cursor": "opaque"}},
+	}
+	for _, tc := range posterLookup {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, posterLookupToolName, tc.args)
+			if res.IsError {
+				t.Fatalf("valid recall_poster_lookup must succeed; got IsError=true payload=%s", textOfResult(res))
+			}
+			if rec.posterLookupCalls != 1 {
+				t.Fatalf("PosterLookupFunc invoked %d times on a valid call; want 1", rec.posterLookupCalls)
+			}
+		})
+	}
 }

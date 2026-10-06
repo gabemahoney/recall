@@ -9,9 +9,10 @@ package mcp
 //     unstructured (a single TextContent carrying the same JSON
 //     text — the fallback for MCP clients that do not consume
 //     structuredContent).
-//   - renderAnnotate, renderStatus, renderPosterPage and
-//     renderPosterRecord do the same for core.AnnotateResult,
-//     availability.Status, *core.PosterPage and core.PosterRecord.
+//   - renderAnnotate, renderStatus, renderPosterPage,
+//     renderPosterRecord and renderPosterLookupPage do the same for
+//     core.AnnotateResult, availability.Status, *core.PosterPage,
+//     core.PosterRecord and *core.PosterLookupPage.
 //
 // The dual rendering is deliberate. Per SR-5.5, JSON tags on the
 // core structs are the single serialization source; the SDK's
@@ -132,5 +133,22 @@ func renderPosterRecord(rec core.PosterRecord) (*sdk.CallToolResult, error) {
 			&sdk.TextContent{Text: string(buf)},
 		},
 		StructuredContent: rec,
+	}, nil
+}
+
+// renderPosterLookupPage builds a CallToolResult whose StructuredContent
+// is the shared *core.PosterLookupPage and whose Content mirrors the
+// same JSON bytes — the bytes `recall poster lookup --json` prints. Same
+// marshal-once, dual-attach discipline as renderPage.
+func renderPosterLookupPage(page *core.PosterLookupPage) (*sdk.CallToolResult, error) {
+	buf, err := json.MarshalIndent(page, "", "  ")
+	if err != nil {
+		return toolError(fmt.Sprintf("recall_poster_lookup: encode result: %v", err)), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: page,
 	}, nil
 }

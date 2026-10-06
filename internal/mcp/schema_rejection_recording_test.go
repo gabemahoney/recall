@@ -82,9 +82,10 @@ func callSchemaTool(t *testing.T, session *InProcessSession, name string, args a
 // single mcp_schema row it stamps. The recall_query shapes cover the three
 // validate raise sites: the generic jsonschema violation (unknown property,
 // wrong type), the reshaped violation (mode enum), and the arguments-decode
-// failure (non-object body). The poster cases pin that the two SR-8.1 tools'
-// validators are armed with the recorder too: a generic violation of each
-// (unknown property, wrong type, missing required poster_id) stamps one row.
+// failure (non-object body). The poster cases pin that the three SR-8.1
+// tools' validators are armed with the recorder too: a generic violation of
+// each (unknown property, wrong type, missing required poster_id) stamps one
+// row.
 func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 	cases := []struct {
 		name string
@@ -143,6 +144,21 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			tool: posterGetToolName,
 			args: map[string]any{},
 		},
+		{
+			name: "poster-lookup/unknown-property",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupName, "caller": mcpTestPosterID},
+		},
+		{
+			name: "poster-lookup/wrong-type-name",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": 7},
+		},
+		{
+			name: "poster-lookup/wrong-type-exact",
+			tool: posterLookupToolName,
+			args: map[string]any{"name": mcpTestLookupName, "exact": "true"},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -187,8 +203,7 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 
 			// No core closure ran: recording is strictly pre-core.
 			if rec.coreCalls() != 0 {
-				t.Errorf("core closure ran on a recorded schema rejection: query=%d annotate=%d status=%d poster_list=%d poster_get=%d; want all 0",
-					rec.queryCalls, rec.annotateCalls, rec.statusCalls, rec.posterListCalls, rec.posterGetCalls)
+				t.Errorf("core closure ran on a recorded schema rejection: %s; want all 0", rec.describeCoreCalls())
 			}
 		})
 	}

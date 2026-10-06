@@ -156,6 +156,8 @@ type FakeTEIServer struct {
 
 	state *fakeHealthState
 	srv   *httptest.Server
+	// embeds counts /embed requests (EmbedRequests).
+	embeds atomic.Int64
 }
 
 // modelIDFakeTEI is the deterministic model identity /info returns on
@@ -249,6 +251,7 @@ func (f *FakeTEIServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 // the store's canonical dimension per input. Not fault-controlled — a
 // hung /info must not wedge /embed.
 func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
+	f.embeds.Add(1)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -268,6 +271,12 @@ func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(vecs)
 }
+
+// EmbedRequests returns the number of requests /embed has received,
+// whatever their method or body, so a test can prove an operation sends
+// the embedder nothing by reading it before and after. /info probes are
+// not counted.
+func (f *FakeTEIServer) EmbedRequests() int64 { return f.embeds.Load() }
 
 // ModelID returns the model identity /info reports on the happy path.
 // A caller that writes a model_config.yaml for a serve pointed at this

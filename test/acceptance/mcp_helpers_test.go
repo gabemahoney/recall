@@ -66,6 +66,8 @@ const (
 	toolAnnotate   = "recall_annotate"
 	toolPosterList = "recall_poster_list"
 	toolPosterGet  = "recall_poster_get"
+	// toolPosterLookup is the SR-8.6 name lookup.
+	toolPosterLookup = "recall_poster_lookup"
 )
 
 // mcpTest bundles the transport-layer artifacts each MCP test needs.
