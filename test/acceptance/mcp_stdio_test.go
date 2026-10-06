@@ -2,8 +2,8 @@ package acceptance
 
 // mcp_stdio_test.go — cross-transport parity for the `recall mcp-stdio`
 // bridge (E2 Task 7 subtask t3.8ym.ak.7e.eq; SR-5.1 / SR-8.3). Scope:
-// decoded tool-call results for all three recall tools must be
-// IDENTICAL whether a client speaks to the resident MCP surface over
+// decoded tool-call results for recall_query, recall_status and
+// recall_annotate must be IDENTICAL whether a client speaks to the resident MCP surface over
 // its loopback Streamable HTTP transport OR to the stdio bridge that
 // re-serves that same surface. Two sessions, one resident process:
 //
@@ -18,6 +18,8 @@ package acceptance
 // error-path call (identical IsError + byte-identical error text). The
 // backend-unavailable row (FakeTEIServer.SetHealthy(false)) drives all
 // three tools on both transports and pins byte-identical refusal text.
+// The poster tools' mirroring (tools/list and byte-identical calls) is
+// pinned in mcp_stdio_transparency_test.go.
 //
 // Deliberately NOT asserted here (accepted deviations per mcpstdio.go):
 // serverInfo/capabilities (the bridge's local mirror answers

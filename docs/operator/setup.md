@@ -1042,6 +1042,7 @@ instance data, is a config problem:
   `recall: `, for every caller.
 - `recall status` keeps working, exits 0 and reports the problem with
   `mode: undetermined`.
+- `recall poster list` and `recall poster get` keep working.
 
 No value from the file is ever echoed. A name-permanence problem names the
 instance that holds data and says what to do instead:
@@ -1066,7 +1067,10 @@ covers the mark and the refusal order). In a connector deployment:
 - every message read (`recall query` in every mode, `recall_query`) and every
   annotate (`recall annotate`, `recall_annotate`) is refused with
   `caller identity missing`, because no caller can identify itself;
-- `recall status` and `recall_status` keep working.
+- `recall status` and `recall_status` keep working;
+- the poster reads (`recall poster list|get`, `recall_poster_list|get`) keep
+  working and return the same records to every caller (see
+  [Privacy and limits](#3b-privacy-and-limits)).
 
 Removing `connectors.yaml` never returns the directory to open mode. With
 instance data in the database, a missing file is the config problem above;
@@ -1158,6 +1162,39 @@ record against the rules above, and correct it in place. The next cycle
 resumes from that line, and the state returns to `ok` once it succeeds.
 Nothing is ingested twice. After 5 minutes without a successful cycle the
 ingest path also reads not operational.
+
+---
+
+## 3b. Privacy and limits
+
+What recall protects and what it can know, for an operator deciding what to
+ingest.
+
+### Poster records are not private
+
+Poster existence, poster IDs, names, name history and the bot and gone flags
+are not private. Visibility protects only message content and conversation
+membership. Anyone who can reach recall, through the CLI on this host or
+through the MCP surface, can enumerate every poster of every connector
+instance and read each poster's name history with `recall poster list` and
+`recall poster get` (or `recall_poster_list` and `recall_poster_get`). Every
+caller gets the same poster records. Before ingesting a source, decide whether
+its posters' names and name changes may be visible to every caller. The
+operations are described in the
+[surface reference](../reference/surfaces.md#poster-records).
+
+### What recall knows about names
+
+- **recall knows a past name only if it observed that name while it was in
+  use.** recall records a poster's name when a connector cycle reports it or
+  when it ingests a message the poster wrote under it. A name the poster took
+  and dropped between two observations is never recorded, so the name history
+  can have gaps.
+- **Name times are recall's observation times, not the source's.** A name's
+  first-seen time is when recall first saw it, not when the poster adopted it,
+  and its last-seen time is when recall last saw it. A long interval between
+  cycles, or a source backfilled long after the fact, makes these times later
+  than the changes they record.
 
 ---
 
@@ -2405,7 +2442,11 @@ release-tagged test passed and the deployment is valid to ship.
 `recall` records every executed query — and every fresh-query refusal — to the
 state-directory database (`recall.db`, §1). The one exception is the refusal
 of every query in a [connector deployment](#a-connector-deployment-is-permanent),
-which is not recorded. The log lets feedback and eval
+which is not recorded. Poster reads (`recall poster list|get`,
+`recall_poster_list|get`) are not queries and write no `query_log` rows; their
+rejections are still recorded in `invocation_log` (see
+[Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging)).
+The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
 

@@ -41,6 +41,7 @@ const rootUsageBlock = "Usage:\n" +
 	"  help        Help about any command\n" +
 	"  ingest      Operator commands for ingestion pipelines\n" +
 	"  mcp-stdio   Bridge a stdio MCP client to a running recall serve MCP surface\n" +
+	"  poster      List and read poster records\n" +
 	"  query       Browse or search items in the recall index\n" +
 	"  serve       Run the recall service as a resident process\n" +
 	"  status      Report the query and ingest path availability\n" +

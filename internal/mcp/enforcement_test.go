@@ -6,17 +6,18 @@ package mcp
 //
 // Scope: proves that the hand-written input schemas' "additionalProperties":
 // false declaration is now ENFORCED at the tool-call boundary, not merely
-// declared. Before the fix, internal/mcp registered all three tools via the
-// SDK's method-form AddTool, which never validates arguments against the
-// schema — so an unknown property (e.g. the canonical `recall_query
-// {"txet": "deploy rollback"}` typo) was silently dropped and the request
-// degraded to a plausible-looking success. status_test.go pins the schema
-// DECLARATION (additionalProperties:false is present in the literal); this
-// file pins the ENFORCEMENT (a violating body yields an IsError tool result
-// naming the offending property).
+// declared, for every registered tool. Before the fix, internal/mcp
+// registered its tools via the SDK's method-form AddTool, which never
+// validates arguments against the schema — so an unknown property (e.g. the
+// canonical `recall_query {"txet": "deploy rollback"}` typo) was silently
+// dropped and the request degraded to a plausible-looking success.
+// status_test.go and poster_test.go pin the schema DECLARATIONS; this file
+// pins the ENFORCEMENT (a violating body — an unknown property, a value of
+// the wrong type, a missing required property — yields an IsError tool
+// result naming the offending property, and no core closure runs).
 //
-// The tests drive the REAL tool-call path: mcp.NewInProcess wires the three
-// tools through the same newSDKServer registration the HTTP transport uses,
+// The tests drive the REAL tool-call path: mcp.NewInProcess wires every
+// tool through the same newSDKServer registration the HTTP transport uses,
 // over the SDK's in-memory transport pair (no net.Listen, no subprocess).
 // A validator-in-isolation unit test would not exercise the registration
 // wiring where the bug lived — the point of the bug was that the wiring
@@ -30,7 +31,9 @@ package mcp
 //
 // # Shared rejection-recorder fixture (SR-9.4)
 //
-// enforcementDeps additionally captures every RecordRejection call so
+// enforcementDeps counts every core-closure invocation (query, annotate,
+// status, poster list, poster get) and additionally captures every
+// RecordRejection call so
 // in-package tests can assert pre-core rejection recording without a real
 // store: rejectionCalls counts them and rejections holds the full row
 // (class, tool name, verbatim raw arguments, error text — matching the
@@ -70,13 +73,20 @@ type rejectionRecord struct {
 	errText   string
 }
 
-// enforcementDeps returns a Deps bundle whose Query closure records whether
-// it was invoked. The bug's signature is that a violating recall_query
-// reaches QueryFunc and returns a browse success; a recorder proves the
+// enforcementDeps returns a Deps bundle whose closures record whether they
+// were invoked. The bug's signature is that a violating recall_query
+// reaches QueryFunc and returns a browse success; the counters prove the
 // schema boundary short-circuits BEFORE the handler dispatches to the core.
-// Annotate and Status closures are trivial non-nil stubs (newSDKServer
-// requires all three non-nil); their invocation is tracked too so the
-// annotate/status enforcement cases can assert the same short-circuit.
+// Every closure is non-nil (newSDKServer requires them all) and succeeds by
+// default, so every tool's enforcement case can assert the same
+// short-circuit.
+//
+// The poster closures also capture the request they received
+// (posterListReqs / posterGetIDs), and their results are overridable
+// per test through posterList / posterGet: a non-nil override is consulted
+// at call time (after the counter and capture), so a test may set it after
+// building the session. A nil override returns an empty page / a bare
+// record carrying the requested ID.
 //
 // It also captures every Deps.RecordRejection call (SR-9.4): rejectionCalls
 // counts them and rejections holds the full row. These fields are populated
@@ -84,17 +94,30 @@ type rejectionRecord struct {
 // deps()/newEnforcementSession path leaves RecordRejection nil (the SR-5.1
 // control shape), so rejectionCalls stays 0 there.
 type enforcementDeps struct {
-	queryCalls    int
-	annotateCalls int
-	statusCalls   int
+	queryCalls      int
+	annotateCalls   int
+	statusCalls     int
+	posterListCalls int
+	posterGetCalls  int
+
+	posterListReqs []core.PosterListRequest
+	posterGetIDs   []string
+	posterList     PosterListFunc
+	posterGet      PosterGetFunc
 
 	rejectionCalls int
 	rejections     []rejectionRecord
 }
 
-// baseDeps builds the three always-non-nil handler closures shared by both
-// the nil-recorder and capturing construction shapes. RecordRejection is
-// left unset by the caller (deps) or set by depsRecording.
+// coreCalls is the total number of core-closure invocations across every
+// tool: a schema- or handler-boundary rejection must leave it at zero.
+func (d *enforcementDeps) coreCalls() int {
+	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls
+}
+
+// baseDeps builds the always-non-nil handler closures shared by both the
+// nil-recorder and capturing construction shapes. RecordRejection is left
+// unset by the caller (deps) or set by depsRecording.
 func (d *enforcementDeps) baseDeps() Deps {
 	return Deps{
 		Query: func(context.Context, core.PageRequest) (*core.Page, error) {
@@ -113,6 +136,22 @@ func (d *enforcementDeps) baseDeps() Deps {
 				Query:  availability.PathStatus{State: availability.StateOperational},
 				Ingest: availability.PathStatus{State: availability.StateOperational},
 			}
+		},
+		PosterList: func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
+			d.posterListCalls++
+			d.posterListReqs = append(d.posterListReqs, req)
+			if d.posterList != nil {
+				return d.posterList(ctx, req)
+			}
+			return &core.PosterPage{Results: []core.PosterRecord{}}, nil
+		},
+		PosterGet: func(ctx context.Context, posterID string) (core.PosterRecord, error) {
+			d.posterGetCalls++
+			d.posterGetIDs = append(d.posterGetIDs, posterID)
+			if d.posterGet != nil {
+				return d.posterGet(ctx, posterID)
+			}
+			return core.PosterRecord{ID: posterID, Names: []core.PosterNameEntry{}, SourceIdentities: []string{}}, nil
 		},
 	}
 }
@@ -190,41 +229,112 @@ func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforceme
 	return session, rec
 }
 
-// TestMCPEnforcement_UnknownPropertyRejected is the b.sa4 regression pin for
-// all three tools. Each tool receives an argument body carrying one unknown
-// property alongside otherwise-valid fields; the schema boundary must reject
-// it with IsError=true and a message naming the offending property. Before
-// the fix, the unknown key was silently dropped and the call succeeded — so
-// this test fails against pre-fix code (recall_query would return a browse
-// success, recall_status/annotate would proceed to their handlers).
+// TestMCPEnforcement_SchemaViolationRejected is the b.sa4 regression pin
+// for every registered tool. Each case sends an argument body that violates
+// the tool's schema in exactly one property — an unknown property alongside
+// otherwise-valid fields, a value of the wrong JSON type, or a missing
+// required property — and the schema boundary must reject it with
+// IsError=true and a message naming the offending property. Before the fix,
+// an unknown key was silently dropped and the call succeeded — so this test
+// fails against pre-fix code (recall_query would return a browse success,
+// the other tools would proceed to their handlers).
 //
-// The recall_query case IS the canonical bug repro: {"txet": "..."} must NOT
-// degrade to a browse success.
-func TestMCPEnforcement_UnknownPropertyRejected(t *testing.T) {
+// The recall_query txet case IS the canonical bug repro: {"txet": "..."}
+// must NOT degrade to a browse success. The poster cases pin SR-8.1's
+// boundary for recall_poster_list and recall_poster_get: an identity-shaped
+// argument (`caller`) is an unknown property like any other, since neither
+// poster tool takes one.
+func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 	cases := []struct {
-		name    string
-		tool    string
-		args    map[string]any
-		unknown string // the offending property that must be named
+		name     string
+		tool     string
+		args     map[string]any
+		property string // the offending property that must be named
 	}{
 		{
 			// Canonical repro from the ticket: a misspelled `text`.
-			name:    "recall_query/txet-typo",
-			tool:    queryToolName,
-			args:    map[string]any{"txet": "deploy rollback", "intent": "find deploy rollback discussion"},
-			unknown: "txet",
+			name:     "recall_query/txet-typo",
+			tool:     queryToolName,
+			args:     map[string]any{"txet": "deploy rollback", "intent": "find deploy rollback discussion"},
+			property: "txet",
 		},
 		{
-			name:    "recall_annotate/bogus-property",
-			tool:    annotateToolName,
-			args:    map[string]any{"item_id": 1, "tags": []any{"x"}, "bogus": true},
-			unknown: "bogus",
+			name:     "recall_annotate/bogus-property",
+			tool:     annotateToolName,
+			args:     map[string]any{"item_id": 1, "tags": []any{"x"}, "bogus": true},
+			property: "bogus",
 		},
 		{
-			name:    "recall_status/stray-argument",
-			tool:    statusToolName,
-			args:    map[string]any{"unexpected": "value"},
-			unknown: "unexpected",
+			name:     "recall_status/stray-argument",
+			tool:     statusToolName,
+			args:     map[string]any{"unexpected": "value"},
+			property: "unexpected",
+		},
+		{
+			name:     "recall_poster_list/unknown-property",
+			tool:     posterListToolName,
+			args:     map[string]any{"k": 5, "bogus": true},
+			property: "bogus",
+		},
+		{
+			name:     "recall_poster_list/identity-argument",
+			tool:     posterListToolName,
+			args:     map[string]any{"caller": mcpTestPosterID},
+			property: "caller",
+		},
+		{
+			name:     "recall_poster_list/bot-not-boolean",
+			tool:     posterListToolName,
+			args:     map[string]any{"bot": "yes"},
+			property: "bot",
+		},
+		{
+			name:     "recall_poster_list/include-gone-not-boolean",
+			tool:     posterListToolName,
+			args:     map[string]any{"include_gone": "false"},
+			property: "include_gone",
+		},
+		{
+			name:     "recall_poster_list/k-string",
+			tool:     posterListToolName,
+			args:     map[string]any{"k": "5"},
+			property: "k",
+		},
+		{
+			name:     "recall_poster_list/max-total-string",
+			tool:     posterListToolName,
+			args:     map[string]any{"max_total": "100"},
+			property: "max_total",
+		},
+		{
+			name:     "recall_poster_list/source-number",
+			tool:     posterListToolName,
+			args:     map[string]any{"source": 7},
+			property: "source",
+		},
+		{
+			name:     "recall_poster_list/cursor-number",
+			tool:     posterListToolName,
+			args:     map[string]any{"cursor": 7},
+			property: "cursor",
+		},
+		{
+			name:     "recall_poster_get/unknown-property",
+			tool:     posterGetToolName,
+			args:     map[string]any{"poster_id": mcpTestPosterID, "caller": mcpTestPosterID},
+			property: "caller",
+		},
+		{
+			name:     "recall_poster_get/poster-id-number",
+			tool:     posterGetToolName,
+			args:     map[string]any{"poster_id": 42},
+			property: "poster_id",
+		},
+		{
+			name:     "recall_poster_get/poster-id-missing",
+			tool:     posterGetToolName,
+			args:     map[string]any{},
+			property: "poster_id",
 		},
 	}
 	for _, tc := range cases {
@@ -233,33 +343,29 @@ func TestMCPEnforcement_UnknownPropertyRejected(t *testing.T) {
 			session, rec := newEnforcementSession(t)
 			res := callTool(t, session, tc.tool, tc.args)
 			if !res.IsError {
-				t.Fatalf("%s with unknown property %q: IsError=false; want a schema rejection. payload=%s",
-					tc.tool, tc.unknown, textOfResult(res))
+				t.Fatalf("%s violating property %q: IsError=false; want a schema rejection. payload=%s",
+					tc.tool, tc.property, textOfResult(res))
 			}
 			body := textOfResult(res)
 			if body == "" {
 				t.Fatalf("%s: expected non-empty error TextContent; got none", tc.tool)
 			}
 			// The message must name the tool and the offending property so an
-			// LLM caller can self-correct the exact typo.
-			if !strings.Contains(body, tc.tool) {
-				t.Errorf("error text = %q; want it to name the tool %q", body, tc.tool)
+			// LLM caller can self-correct the exact mistake.
+			if !strings.HasPrefix(body, tc.tool+": invalid arguments: ") {
+				t.Errorf("error text = %q; want the schema-rejection prefix %q", body, tc.tool+": invalid arguments: ")
 			}
-			if !strings.Contains(body, "invalid arguments") {
-				t.Errorf("error text = %q; want it to carry the schema-rejection marker %q", body, "invalid arguments")
+			if !strings.Contains(body, tc.property) {
+				t.Errorf("error text = %q; want it to name the offending property %q", body, tc.property)
 			}
-			if !strings.Contains(body, tc.unknown) {
-				t.Errorf("error text = %q; want it to name the offending property %q", body, tc.unknown)
-			}
-			// The reject must precede dispatch for EVERY tool: none of the
-			// three handlers may have run. Asserting all three counters are
-			// zero (not just the one for tc.tool) is the stronger claim —
-			// it proves the unknown-property body short-circuited at the
-			// schema boundary and no handler executed at all.
-			if rec.queryCalls != 0 || rec.annotateCalls != 0 || rec.statusCalls != 0 {
-				t.Fatalf("handler(s) ran on unknown-property reject: query=%d annotate=%d status=%d; want all 0 "+
+			// The reject must precede dispatch for EVERY tool: no core closure
+			// may have run. Asserting the total across all tools (not just
+			// tc.tool's) is the stronger claim — it proves the violating body
+			// short-circuited at the schema boundary and no handler executed.
+			if n := rec.coreCalls(); n != 0 {
+				t.Fatalf("core closure(s) ran %d time(s) on a schema reject: query=%d annotate=%d status=%d poster_list=%d poster_get=%d; want all 0 "+
 					"(the bug was that {\"txet\":...} degraded to a browse success — no handler must run)",
-					rec.queryCalls, rec.annotateCalls, rec.statusCalls)
+					n, rec.queryCalls, rec.annotateCalls, rec.statusCalls, rec.posterListCalls, rec.posterGetCalls)
 			}
 		})
 	}
@@ -299,13 +405,16 @@ func TestMCPEnforcement_EnumViolationRejectedAtBoundary(t *testing.T) {
 }
 
 // TestMCPEnforcement_ValidCallsUntouched pins the no-regression side of the
-// fix: valid argument bodies still reach their handlers and succeed. Two
-// shapes the schema must keep accepting —
+// fix: valid argument bodies still reach their handlers and succeed. Shapes
+// the schema must keep accepting —
 //
 //   - recall_status with an empty {} object (nullary tool, empty instance
-//     validates), and
+//     validates),
 //   - a no-text browse recall_query (text absent → browse; the fix must not
-//     start rejecting the legitimate browse path).
+//     start rejecting the legitimate browse path),
+//   - recall_poster_list with no arguments and with every fresh parameter
+//     (all of its parameters are optional), and
+//   - recall_poster_get with a well-formed poster_id.
 //
 // If the validator over-rejected (e.g. treated {} or a browse as a
 // violation), these would flip to IsError and the handlers would never run.
@@ -335,6 +444,41 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 		}
 		if rec.queryCalls != 1 {
 			t.Fatalf("QueryFunc invoked %d times on valid browse; want 1", rec.queryCalls)
+		}
+	})
+
+	posterList := []struct {
+		name string
+		args map[string]any
+	}{
+		{"recall_poster_list/absent-arguments", nil},
+		{"recall_poster_list/empty-object", map[string]any{}},
+		{"recall_poster_list/every-fresh-parameter", map[string]any{
+			"bot": false, "source": "work", "include_gone": false, "k": 10, "max_total": 20,
+		}},
+		{"recall_poster_list/cursor-alone", map[string]any{"cursor": "opaque"}},
+	}
+	for _, tc := range posterList {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, posterListToolName, tc.args)
+			if res.IsError {
+				t.Fatalf("valid recall_poster_list must succeed; got IsError=true payload=%s", textOfResult(res))
+			}
+			if rec.posterListCalls != 1 {
+				t.Fatalf("PosterListFunc invoked %d times on a valid call; want 1", rec.posterListCalls)
+			}
+		})
+	}
+
+	t.Run("recall_poster_get/well-formed-id", func(t *testing.T) {
+		session, rec := newEnforcementSession(t)
+		res := callTool(t, session, posterGetToolName, map[string]any{"poster_id": mcpTestPosterID})
+		if res.IsError {
+			t.Fatalf("valid recall_poster_get must succeed; got IsError=true payload=%s", textOfResult(res))
+		}
+		if rec.posterGetCalls != 1 {
+			t.Fatalf("PosterGetFunc invoked %d times on a valid call; want 1", rec.posterGetCalls)
 		}
 	})
 }

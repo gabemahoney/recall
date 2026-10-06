@@ -67,31 +67,11 @@ func absentStateDirPR(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "absent")
 }
 
-// loadPosterPagingPR loads each instance's source records into one
-// test-owned state directory, one JSONL harness per instance on one
-// test clock at ContractEpoch, with one cycle each. It returns the
-// state directory and each instance's handle.
-func loadPosterPagingPR(t *testing.T, sources map[string][]testkit.JSONLRecord) (string, map[string]*testkit.Handle) {
-	t.Helper()
-	stateDir := t.TempDir()
-	clk := testkit.NewTestClock(time.Time{})
-	handles := make(map[string]*testkit.Handle, len(sources))
-	for _, inst := range slices.Sorted(maps.Keys(sources)) {
-		h := testkit.Load(t, testkit.Options{StateDir: stateDir, JSONL: &testkit.JSONLOptions{
-			NoFile: true, Instance: inst, Clock: clk,
-		}})
-		h.JSONL.RewriteSource(t, testkit.RenderJSONLFile(sources[inst]...))
-		cyclePR(t, h.JSONL)
-		handles[inst] = h
-	}
-	return stateDir, handles
-}
-
 // loadBasePR loads the base poster-paging fixture (both instances) and
 // returns the state directory and the work instance's handle.
 func loadBasePR(t *testing.T) (string, *testkit.Handle) {
 	t.Helper()
-	dir, hs := loadPosterPagingPR(t, map[string][]testkit.JSONLRecord{
+	dir, hs := testkit.LoadPosterPagingSources(t, map[string][]testkit.JSONLRecord{
 		testkit.PosterPagingInstanceWork: testkit.PosterPagingWorkRecords,
 		testkit.PosterPagingInstanceHome: testkit.PosterPagingHomeRecords,
 	})
@@ -360,7 +340,7 @@ func TestPosterList_Defaults(t *testing.T) {
 	if testkit.PosterPagingBulkCount <= wantDefaultMaxTotalPR {
 		t.Fatalf("bulk set has %d posters; the defaults need more than %d", testkit.PosterPagingBulkCount, wantDefaultMaxTotalPR)
 	}
-	dir, _ := loadPosterPagingPR(t, map[string][]testkit.JSONLRecord{
+	dir, _ := testkit.LoadPosterPagingSources(t, map[string][]testkit.JSONLRecord{
 		testkit.PosterPagingInstanceWork: testkit.PosterPagingBulkRecords,
 	})
 	pages := chainPR(t, dir, core.PosterListRequest{})

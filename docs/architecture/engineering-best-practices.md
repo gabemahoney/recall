@@ -49,11 +49,11 @@ breaking-change callout are documented in
 
 This generalizes the SR-7.1 principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
-core implementation — query, annotate, and status execute through one core
-package, and the bindings only parse args and render results. The
-MCP surface's stdio and HTTP transports are not secondary access paths; both
-expose the shared core tool set (`recall_query`, `recall_annotate`,
-`recall_status`) through that same core package.
+core implementation — every operation executes through one core package, and
+the bindings only parse args and render results. The MCP surface's stdio and
+HTTP transports are not secondary access paths; both expose every registered
+tool (the canonical `toolNames` collection in `internal/mcp`) through that
+same core package.
 
 ### Guidance parity: query-shape advice lives in FOUR places
 

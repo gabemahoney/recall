@@ -2,14 +2,14 @@ package mcp
 
 // mcp_handler rejection-recording and boundary-rule tests (SR-5.3 / SR-8.2,
 // epic t1.d9w.ph). This file pins the handler-tier half of the pre-core
-// rejection log: the mcp_handler class the three handlers stamp through the
+// rejection log: the mcp_handler class the handlers stamp through the
 // shared handlerRejection funnel (server.go), and the SR-5.3 discriminator
 // that separates a recorded row from a silent tool error.
 //
 // # The SR-5.3 discriminator: "closure invoked"
 //
 // The MCP no-record set is defined by whether the bound CORE CLOSURE
-// (Query / Annotate / Status) was INVOKED — NOT by whether a core call
+// (Query / Annotate / Status / PosterList / PosterGet) was INVOKED — NOT by whether a core call
 // conceptually happened. This is the deliberate asymmetry with the CLI's
 // SR-3.3 rule (which keys on the core CALL). Concretely:
 //
@@ -18,8 +18,9 @@ package mcp
 //     closure counter stays ZERO: row recorded => closure not invoked.
 //
 //   - A post-closure error (the closure ran and returned a plain error, a
-//     QueryRefusalError, an IngestRefusalError, or a CursorError that
-//     reshapeQueryError restates) surfaces a tool error to the client but
+//     QueryRefusalError, an IngestRefusalError, a CursorError that
+//     reshapeQueryError or handlePosterList restates, or a
+//     PosterNotFoundError) surfaces a tool error to the client but
 //     records ZERO rows, with the closure counter proving the closure WAS
 //     invoked: closure invoked => no row.
 //
@@ -27,7 +28,8 @@ package mcp
 // pins the pre-closure direction (one row, zero closure calls) for every
 // reachable pre-closure raise site; the boundary-rule test pins the
 // post-closure direction (zero rows, closure demonstrably invoked) for
-// failing closures, both refusal shapes, and a reshaped CursorError.
+// failing closures, both refusal shapes, reshaped CursorErrors (query and
+// poster list) and poster get's not-found.
 //
 // # Reachability notes (structurally-covered, not tested here)
 //
@@ -54,7 +56,7 @@ package mcp
 //
 // Every case drives the REAL in-process registration path (NewInProcess via
 // newEnforcementSessionRecording, reusing enforcement_test.go's capturing
-// recorder and its Query/Annotate/Status invocation counters). The verbatim
+// recorder and its per-closure invocation counters). The verbatim
 // raw arguments are asserted byte-for-byte against the exact JSON payload the
 // caller sent (json.RawMessage in, bytesEqual out — the recorder must not
 // reserialize or normalize). Class comparisons use core.RejectionMCPHandler;
@@ -64,6 +66,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -72,13 +75,14 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // callRawRecording drives one tool call through a fresh recording in-process
 // session with the VERBATIM raw JSON bytes (not a map, so the recorded
 // rawArgs can be asserted byte-for-byte). It returns the result and the
-// recorder holding the captured rows and the Query/Annotate/Status
-// invocation counters.
+// recorder holding the captured rows and the per-closure invocation
+// counters.
 func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.CallToolResult, *enforcementDeps) {
 	t.Helper()
 	session, rec := newEnforcementSessionRecording(t)
@@ -99,9 +103,14 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 // mcp_handler row and dispatches to NO core closure. Each row carries the
 // class (core.RejectionMCPHandler), the attempted tool name, the VERBATIM raw
 // arguments (byte-identical to what the caller sent), and error_text equal to
-// the exact tool-error text the client sees. The closure counters (queryCalls
-// / annotateCalls / statusCalls) must all be zero: a recorded row means the
-// bound closure was NOT invoked.
+// the exact tool-error text the client sees. Every closure counter must be
+// zero: a recorded row means the bound closure was NOT invoked.
+//
+// The poster cases pin SR-8.1's pre-closure rejections, each worded in
+// recall_query's conventions: a cursor with one or with every fresh
+// parameter (every offender named in snake_case, in canonical order), the
+// k / max_total bounds, an empty source, and a malformed or empty
+// poster_id.
 //
 // Only raise sites REACHABLE through the real registration path appear here.
 // The schema-shadowed sites (core.NewFilter, the recall_status probe, the
@@ -243,6 +252,70 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			wantMsg:      "recall_annotate: item reference: item_id and source/external_id are mutually exclusive; supply exactly one form",
 			pinExactText: true,
 		},
+		{
+			name:         "poster-list/cursor-with-one-fresh-parameter",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","k":5}`),
+			wantMsg:      "recall_poster_list: cursor is exclusive with fresh-query parameters; remove: k",
+			pinExactText: true,
+		},
+		{
+			// Every fresh parameter, sent in non-canonical order and with
+			// falsy values (bot=false, include_gone=false, source=""): each
+			// is still present, so each is an offender, named in canonical
+			// order.
+			name:         "poster-list/cursor-with-every-fresh-parameter",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"max_total":1,"k":1,"include_gone":false,"source":"","bot":false,"cursor":"opaque"}`),
+			wantMsg:      "recall_poster_list: cursor is exclusive with fresh-query parameters; remove: bot, source, include_gone, k, max_total",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-list/k-non-positive",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"k":0}`),
+			wantMsg:      "recall_poster_list: k must be >= 1 (got 0)",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-list/k-over-max",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"k":1001}`),
+			wantMsg:      "recall_poster_list: k must be <= 1000 (got 1001)",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-list/max-total-non-positive",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"max_total":0}`),
+			wantMsg:      "recall_poster_list: max_total must be >= 1 (got 0)",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-list/empty-source",
+			tool:         posterListToolName,
+			raw:          json.RawMessage(`{"source":""}`),
+			wantMsg:      "recall_poster_list: source must not be empty",
+			pinExactText: true,
+		},
+		{
+			// The reason after the quoted ID is internal/ident's parse
+			// error, owned by that package's tests, so only the
+			// product-owned prefix (parameter name and quoted value) is
+			// pinned here.
+			name:       "poster-get/malformed-poster-id",
+			tool:       posterGetToolName,
+			raw:        json.RawMessage(`{"poster_id":"no-separator"}`),
+			wantPrefix: `recall_poster_get: poster_id: malformed poster ID "no-separator": `,
+		},
+		{
+			// An empty string satisfies the schema's required string; the
+			// handler rejects it as malformed.
+			name:       "poster-get/empty-poster-id",
+			tool:       posterGetToolName,
+			raw:        json.RawMessage(`{"poster_id":""}`),
+			wantPrefix: `recall_poster_get: poster_id: malformed poster ID "": `,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -290,19 +363,20 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 
 			// The discriminator's pre-closure direction: NO core closure ran.
 			// A recorded row means the closure was NOT invoked.
-			if rec.queryCalls != 0 || rec.annotateCalls != 0 || rec.statusCalls != 0 {
-				t.Fatalf("%s: closure invoked on a pre-closure rejection: query=%d annotate=%d status=%d; want all 0 "+
+			if rec.coreCalls() != 0 {
+				t.Fatalf("%s: closure invoked on a pre-closure rejection: query=%d annotate=%d status=%d poster_list=%d poster_get=%d; want all 0 "+
 					"(a recorded mcp_handler row means the bound closure was NOT reached)",
-					tc.tool, rec.queryCalls, rec.annotateCalls, rec.statusCalls)
+					tc.tool, rec.queryCalls, rec.annotateCalls, rec.statusCalls, rec.posterListCalls, rec.posterGetCalls)
 			}
 		})
 	}
 }
 
-// boundaryDeps builds a capturing Deps whose Query and Annotate closures are
-// supplied per-case (so a case can inject a closure that returns a plain
-// error, a QueryRefusalError, an IngestRefusalError, or a reshaped
-// CursorError) while COUNTING its own invocation. The rejection recorder is
+// boundaryDeps builds a capturing Deps whose Query, Annotate, PosterList and
+// PosterGet closures are supplied per-case (so a case can inject a closure
+// that returns a plain error, a QueryRefusalError, an IngestRefusalError, a
+// reshaped CursorError or a PosterNotFoundError) while COUNTING its own
+// invocation. A case sets only the closures its tool calls. The rejection recorder is
 // always wired, so "zero rows" is a positive assertion on captured state.
 // This is the post-closure fixture the shared enforcementDeps cannot provide:
 // enforcementDeps counts invocations but its closures always succeed, and
@@ -310,11 +384,15 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 // boundary pin needs BOTH (an error-returning closure whose invocation is
 // proven), so it lives here rather than mutating a sibling helper.
 type boundaryDeps struct {
-	query    QueryFunc
-	annotate AnnotateFunc
+	query      QueryFunc
+	annotate   AnnotateFunc
+	posterList PosterListFunc
+	posterGet  PosterGetFunc
 
-	queryCalls    int
-	annotateCalls int
+	queryCalls      int
+	annotateCalls   int
+	posterListCalls int
+	posterGetCalls  int
 
 	rejections []rejectionRecord
 }
@@ -328,6 +406,14 @@ func (d *boundaryDeps) deps() Deps {
 		Annotate: func(ctx context.Context, req core.AnnotateRequest) (core.AnnotateResult, error) {
 			d.annotateCalls++
 			return d.annotate(ctx, req)
+		},
+		PosterList: func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
+			d.posterListCalls++
+			return d.posterList(ctx, req)
+		},
+		PosterGet: func(ctx context.Context, posterID string) (core.PosterRecord, error) {
+			d.posterGetCalls++
+			return d.posterGet(ctx, posterID)
 		},
 		Status: func(context.Context) availability.Status {
 			return availability.Status{
@@ -348,8 +434,9 @@ func (d *boundaryDeps) deps() Deps {
 
 // TestMCPHandlerBoundaryRule_ClosureInvokedNoRow is the post-closure direction
 // of the SR-5.3 discriminator: when the bound core closure IS invoked and then
-// fails — a plain error, a QueryRefusalError, an IngestRefusalError, or a
-// CursorError that reshapeQueryError restates — the client sees a tool error
+// fails — a plain error, a QueryRefusalError, an IngestRefusalError, a
+// CursorError the handler restates, or poster get's PosterNotFoundError —
+// the client sees a tool error
 // but ZERO rows are recorded, with the closure counter proving the closure
 // ran. This is the mirror of the recording table above: closure invoked => no
 // row.
@@ -359,15 +446,31 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 	// error; the tool-error text carries the reshaped "cursor:" prefix.
 	cursorErr := &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor decode failed; re-issue the query"}
 
+	// The real codec's rejection of a query cursor handed to the poster
+	// list (SR-8.8): what core.PosterList returns for it.
+	queryToken, err := core.EncodeCursor(&core.CursorPayload{
+		Query: core.NormalizedQuery{Mode: coretype.RetrievalModeBrowse, K: 1, MaxTotal: 2},
+	})
+	if err != nil {
+		t.Fatalf("encode query cursor: %v", err)
+	}
+	_, wrongOpErr := core.DecodePosterListCursor(queryToken)
+	if !errors.Is(wrongOpErr, core.ErrCursorOperation) {
+		t.Fatalf("decoding a query cursor as a poster-list cursor: err = %v; want one wrapping core.ErrCursorOperation", wrongOpErr)
+	}
+
 	cases := []struct {
 		name    string
 		tool    string
 		raw     json.RawMessage
 		deps    func() *boundaryDeps
 		wantMsg string
-		// wantQuery / wantAnnotate: which closure counter must be 1 afterward.
-		wantQuery    int
-		wantAnnotate int
+		// wantQuery / wantAnnotate / wantPosterList / wantPosterGet: which
+		// closure counter must be 1 afterward.
+		wantQuery      int
+		wantAnnotate   int
+		wantPosterList int
+		wantPosterGet  int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -448,6 +551,56 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:      "ingest path is down",
 			wantAnnotate: 1,
 		},
+		{
+			// Poster-list closure rejects another operation's cursor: the
+			// codec's text under recall_query's "cursor: " convention. The
+			// codec's own message already starts "cursor: ", so the word
+			// repeats — exactly as recall_query renders its own cursor
+			// errors (poster_test.go pins that parity).
+			name: "poster-list/cursor-wrong-operation",
+			tool: posterListToolName,
+			raw:  json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+						return nil, wrongOpErr
+					},
+				}
+			},
+			wantMsg:        "recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantPosterList: 1,
+		},
+		{
+			name: "poster-list/plain-error",
+			tool: posterListToolName,
+			raw:  json.RawMessage(`{}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+						return nil, errString("store closed")
+					},
+				}
+			},
+			wantMsg:        "recall_poster_list: store closed",
+			wantPosterList: 1,
+		},
+		{
+			// A well-formed ID naming no poster: the read's own result,
+			// handled like recall_annotate's unknown item (no row), with the
+			// text naming the requested ID.
+			name: "poster-get/not-found",
+			tool: posterGetToolName,
+			raw:  json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterGet: func(_ context.Context, posterID string) (core.PosterRecord, error) {
+						return core.PosterRecord{}, &core.PosterNotFoundError{ID: posterID}
+					},
+				}
+			},
+			wantMsg:       "recall_poster_get: poster not found: " + mcpTestPosterID,
+			wantPosterGet: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -484,6 +637,12 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			if d.annotateCalls != tc.wantAnnotate {
 				t.Fatalf("%s: annotateCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.annotateCalls, tc.wantAnnotate)
+			}
+			if d.posterListCalls != tc.wantPosterList {
+				t.Fatalf("%s: posterListCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.posterListCalls, tc.wantPosterList)
+			}
+			if d.posterGetCalls != tc.wantPosterGet {
+				t.Fatalf("%s: posterGetCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.posterGetCalls, tc.wantPosterGet)
 			}
 		})
 	}

@@ -11,8 +11,9 @@ package mcp
 //   - the in-package membership predicate (isRegisteredTool) agrees with
 //     the collection — every member is registered, a mutated spelling is
 //     not;
-//   - the collection holds exactly the three current tools, named through
-//     the queryToolName/annotateToolName/statusToolName constants.
+//   - the collection holds exactly the five current tools, named through
+//     the queryToolName/annotateToolName/statusToolName/posterListToolName/
+//     posterGetToolName constants.
 //
 // It deliberately references tool names ONLY through those constants — no
 // tool-name string literal appears anywhere in this file, so the test
@@ -32,7 +33,7 @@ import (
 // the tools/list name set is EXACTLY the canonical collection. Set
 // equality is checked in both directions: a name advertised but not in
 // toolNames, or a name in toolNames but not advertised, fails. This is the
-// registration↔collection drift guard — a hypothetical fourth tool wired
+// registration↔collection drift guard — a hypothetical sixth tool wired
 // into registrations without joining toolNames would not be registered
 // (newSDKServer iterates toolNames), and a name added to toolNames without
 // a registrations entry would panic at construction; either way the
@@ -81,22 +82,23 @@ func TestToolset_MembershipPredicateMatchesCollection(t *testing.T) {
 	}
 }
 
-// TestToolset_CollectionIsExactlyTheThreeConstants pins the collection's
-// contents to exactly the three current tools, named through the existing
-// constants — no tool-name literals. If a fourth constant is added to the
-// collection (or one is dropped) without updating this expectation, the
-// set-equality assertion fails, forcing the change to be deliberate.
-func TestToolset_CollectionIsExactlyTheThreeConstants(t *testing.T) {
-	expected := []string{queryToolName, annotateToolName, statusToolName}
+// TestToolset_CollectionIsExactlyTheFiveConstants pins the collection's
+// contents to exactly the five current tools (SR-8.1 added the two poster
+// reads), named through the existing constants — no tool-name literals. If
+// a sixth constant is added to the collection (or one is dropped) without
+// updating this expectation, the set-equality assertion fails, forcing the
+// change to be deliberate.
+func TestToolset_CollectionIsExactlyTheFiveConstants(t *testing.T) {
+	expected := []string{queryToolName, annotateToolName, statusToolName, posterListToolName, posterGetToolName}
 
 	if !equalStringSets(toolNames, expected) {
-		t.Fatalf("canonical collection is %v; expected exactly the three tool-name constants %v",
+		t.Fatalf("canonical collection is %v; expected exactly the five tool-name constants %v",
 			sorted(toolNames), sorted(expected))
 	}
 
-	// The three constants must themselves be distinct — a collection built
+	// The five constants must themselves be distinct — a collection built
 	// from two equal constants would pass a naive length check but break
-	// registration. Set equality above already implies this given len==3,
+	// registration. Set equality above already implies this given len==5,
 	// but assert it directly so the failure names the collision.
 	seen := make(map[string]struct{}, len(expected))
 	for _, name := range expected {

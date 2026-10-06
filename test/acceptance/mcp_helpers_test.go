@@ -56,13 +56,16 @@ import (
 
 // Tool-name literals for the registered recall tool set, mirroring
 // internal/mcp's registration. Shared package-wide so no MCP acceptance
-// test carries a bare "recall_query"/"recall_status"/"recall_annotate"
-// literal (test-writing-guide: no hardcoded surface strings). These are
-// the surface contract, not corpus literals.
+// test carries a bare tool-name literal (test-writing-guide: no
+// hardcoded surface strings). These are the surface contract, not corpus
+// literals. poster_surface_parity_test.go deliberately restates the
+// poster names in its own SR-8.1 table, to pin them independently.
 const (
-	toolQuery    = "recall_query"
-	toolStatus   = "recall_status"
-	toolAnnotate = "recall_annotate"
+	toolQuery      = "recall_query"
+	toolStatus     = "recall_status"
+	toolAnnotate   = "recall_annotate"
+	toolPosterList = "recall_poster_list"
+	toolPosterGet  = "recall_poster_get"
 )
 
 // mcpTest bundles the transport-layer artifacts each MCP test needs.

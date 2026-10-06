@@ -30,8 +30,10 @@ package mcp
 //     and success cases assert zero rows of ANY class (true forever per
 //     SR-2.2: rows are only ever written for unregistered names).
 //
-//   - Execution failure (a failing Query / Annotate closure): nil Go error,
-//     IsError=true, no InputRequests, zero rows of any class. recall_status
+//   - Execution failure (a failing Query / Annotate closure, a poster-list
+//     closure returning a cursor error, a poster-get closure returning
+//     not-found): nil Go error, IsError=true, no InputRequests, zero rows of
+//     any class. recall_status
 //     has no execution-failure case by design — StatusFunc returns
 //     availability.Status with no error in its signature, so the status
 //     handler cannot fail past validation; that exception is documented on
@@ -70,17 +72,19 @@ import (
 )
 
 // invariantDeps builds a capturing Deps whose handler closures are supplied
-// per-case, so an execution-failure case can inject a Query / Annotate that
-// returns an error while the success case injects one that returns a valid
-// value. The rejection recorder is always wired (non-nil), arming the
+// per-case, so an execution-failure case can inject a Query / Annotate /
+// PosterList / PosterGet that returns an error while the success case
+// injects one that returns a valid value. The rejection recorder is always wired (non-nil), arming the
 // dispatch middleware and hook sites so "no row" is a positive assertion on
 // captured state. Any closure left nil falls back to a benign success stub
-// (a well-formed empty page / result / operational status) so a case only
-// has to override the seam it exercises.
+// (a well-formed empty page / result / operational status / poster record)
+// so a case only has to override the seam it exercises.
 type invariantDeps struct {
-	query    QueryFunc
-	annotate AnnotateFunc
-	status   StatusFunc
+	query      QueryFunc
+	annotate   AnnotateFunc
+	status     StatusFunc
+	posterList PosterListFunc
+	posterGet  PosterGetFunc
 
 	rejections []rejectionRecord
 }
@@ -107,10 +111,24 @@ func (d *invariantDeps) deps() Deps {
 			}
 		}
 	}
+	pl := d.posterList
+	if pl == nil {
+		pl = func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+			return &core.PosterPage{Results: []core.PosterRecord{}}, nil
+		}
+	}
+	pg := d.posterGet
+	if pg == nil {
+		pg = func(_ context.Context, posterID string) (core.PosterRecord, error) {
+			return core.PosterRecord{ID: posterID, Names: []core.PosterNameEntry{}, SourceIdentities: []string{}}, nil
+		}
+	}
 	return Deps{
-		Query:    q,
-		Annotate: a,
-		Status:   s,
+		Query:      q,
+		Annotate:   a,
+		Status:     s,
+		PosterList: pl,
+		PosterGet:  pg,
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -207,6 +225,25 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			tool: annotateToolName,
 			args: map[string]any{"tags": []any{"x"}},
 		},
+		{
+			// k below 1: core.ValidatePosterListRequest reject (an integer
+			// passes the schema; the bound is a handler check).
+			name: "recall_poster_list/k-zero",
+			tool: posterListToolName,
+			args: map[string]any{"k": 0},
+		},
+		{
+			// A cursor with a fresh parameter: the exclusivity reject.
+			name: "recall_poster_list/cursor-with-fresh-parameter",
+			tool: posterListToolName,
+			args: map[string]any{"cursor": "opaque", "bot": true},
+		},
+		{
+			// A string that is not <instance>:<native-id>: ValidatePosterID.
+			name: "recall_poster_get/malformed-poster-id",
+			tool: posterGetToolName,
+			args: map[string]any{"poster_id": "no-separator"},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -266,6 +303,45 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 				}
 			},
 		},
+		{
+			// The core rejects a cursor at decode time (another operation's,
+			// or an unparseable one): a closure failure, not a rejection.
+			name: "recall_poster_list/cursor-error",
+			tool: posterListToolName,
+			args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+						return nil, &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor: issued by a different operation", Err: core.ErrCursorOperation}
+					},
+				}
+			},
+		},
+		{
+			name: "recall_poster_list/list-fails",
+			tool: posterListToolName,
+			args: map[string]any{},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+						return nil, execErr
+					},
+				}
+			},
+		},
+		{
+			// A well-formed ID that names no poster: the read's own result.
+			name: "recall_poster_get/not-found",
+			tool: posterGetToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterGet: func(_ context.Context, posterID string) (core.PosterRecord, error) {
+						return core.PosterRecord{}, &core.PosterNotFoundError{ID: posterID}
+					},
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -310,6 +386,16 @@ func TestSR43Invariants_Success(t *testing.T) {
 			name: "recall_status/empty",
 			tool: statusToolName,
 			args: map[string]any{},
+		},
+		{
+			name: "recall_poster_list/defaults",
+			tool: posterListToolName,
+			args: map[string]any{},
+		},
+		{
+			name: "recall_poster_get/well-formed-id",
+			tool: posterGetToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
 		},
 	}
 	for _, tc := range cases {

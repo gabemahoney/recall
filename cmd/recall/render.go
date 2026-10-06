@@ -1,6 +1,8 @@
 package main
 
-// Renderers for the `query` binding. Two paths:
+// Renderers for the `query` binding (and, below, `annotate` and
+// `poster list|get`, which share the JSON encoder settings and the
+// pagination trailer). Two paths:
 //
 //   - renderJSON serializes the shared coretype.Envelope slice DIRECTLY
 //     — no field renaming, no wrapper object. SR-5.5's "single
@@ -106,30 +108,8 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 			return err
 		}
 	}
-	// Pagination trailer (SR-5.4): a non-final page shows the resume
-	// cursor; the final page shows a terminal marker so an operator
-	// can distinguish "done" from "output was truncated by their pager".
-	// The cursor is entirely absent from the JSON path on a final page;
-	// this table variant is a human affordance and prints an explicit
-	// "(no more results)" instead — the JSON path is the machine
-	// contract.
-	if page.HasMore && page.NextCursor != nil {
-		if _, err := fmt.Fprintf(w, "\n--- more results available; resume with --cursor %s\n", *page.NextCursor); err != nil {
-			return err
-		}
-	} else if page.MoreBeyondBudget {
-		// b.rgh: the chain stopped because the delivery budget (max_total)
-		// was exhausted while matching items remain — NOT genuine
-		// completion. The old "(no more results)" marker lied here; say so
-		// truthfully so an operator knows raising --max-total retrieves the
-		// rest. (Exact remaining count on ranked modes is deferred to b.wxp.)
-		if _, err := fmt.Fprintln(w, "\n--- delivery budget (max-total) reached; more matching results exist — raise --max-total to retrieve them"); err != nil {
-			return err
-		}
-	} else {
-		if _, err := fmt.Fprintln(w, "\n--- (no more results)"); err != nil {
-			return err
-		}
+	if err := renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget); err != nil {
+		return err
 	}
 	// Request-id footer (SR-2.2). Printed LAST in the trailer block so
 	// the pagination marker stays adjacent to the results. Emitted only
@@ -142,6 +122,32 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 		}
 	}
 	return nil
+}
+
+// renderPaginationTrailer writes the shared pagination trailer line of
+// every paged table (SR-5.4): `recall query` and `recall poster list`
+// (SR-8.4) print exactly these strings. A non-final page shows the
+// resume cursor; the final page shows a terminal marker so an operator
+// can distinguish "done" from "output was truncated by their pager".
+// The cursor is entirely absent from the JSON path on a final page;
+// this table variant is a human affordance and prints an explicit
+// "(no more results)" instead — the JSON path is the machine contract.
+func renderPaginationTrailer(w io.Writer, hasMore bool, nextCursor *string, moreBeyondBudget bool) error {
+	if hasMore && nextCursor != nil {
+		_, err := fmt.Fprintf(w, "\n--- more results available; resume with --cursor %s\n", *nextCursor)
+		return err
+	}
+	if moreBeyondBudget {
+		// b.rgh: the chain stopped because the delivery budget (max_total)
+		// was exhausted while matching items remain — NOT genuine
+		// completion. The old "(no more results)" marker lied here; say so
+		// truthfully so an operator knows raising --max-total retrieves the
+		// rest. (Exact remaining count on ranked modes is deferred to b.wxp.)
+		_, err := fmt.Fprintln(w, "\n--- delivery budget (max-total) reached; more matching results exist — raise --max-total to retrieve them")
+		return err
+	}
+	_, err := fmt.Fprintln(w, "\n--- (no more results)")
+	return err
 }
 
 // authorFrom returns the envelope's Author field. Kept as a named
@@ -227,6 +233,116 @@ func renderAnnotateText(w io.Writer, res core.AnnotateResult) error {
 		}
 	}
 	return nil
+}
+
+// renderPosterJSON writes a poster result — the shared *core.PosterPage
+// of `recall poster list` or the core.PosterRecord of `recall poster
+// get` — verbatim, with the encoder settings of `recall query --json`
+// (renderJSON). The JSON tags on the core types are the contract
+// (SR-8.1, SR-8.2); recall_poster_list / recall_poster_get carry the
+// same bytes.
+func renderPosterJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("render json: %w", err)
+	}
+	return nil
+}
+
+// renderPosterListTable writes one row per poster (ID, current name,
+// bot and gone flags) followed by the pagination trailer `recall query`
+// prints (renderPaginationTrailer). The page carries no request_id, so
+// there is no request-id footer.
+func renderPosterListTable(w io.Writer, page *core.PosterPage) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "ID\tCURRENT NAME\tBOT\tGONE"); err != nil {
+		return err
+	}
+	for _, p := range page.Results {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			p.ID,
+			posterNameCell(p.CurrentName),
+			triState(p.IsBot),
+			triState(p.Gone),
+		); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget)
+}
+
+// renderPosterRecordText writes one poster record: its fields, then its
+// name history in first-seen order with the RFC 3339 UTC observation
+// times.
+func renderPosterRecordText(w io.Writer, rec core.PosterRecord) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	rows := [][2]string{
+		{"ID", rec.ID},
+		{"CURRENT NAME", posterNameCell(rec.CurrentName)},
+		{"BOT", triState(rec.IsBot)},
+		{"GONE", triState(rec.Gone)},
+		{"SOURCE IDENTITIES", strings.Join(rec.SourceIdentities, ", ")},
+	}
+	for _, r := range rows {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\n", r[0], r[1]); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if len(rec.Names) == 0 {
+		_, err := fmt.Fprintln(w, "(no names observed)")
+		return err
+	}
+	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "NAME\tFIRST SEEN\tLAST SEEN\tCURRENT"); err != nil {
+		return err
+	}
+	for _, n := range rec.Names {
+		current := "no"
+		if n.Current {
+			current = "yes"
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			nonEmpty(oneLine(n.Name)),
+			n.FirstSeen.UTC().Format(time.RFC3339),
+			n.LastSeen.UTC().Format(time.RFC3339),
+			current,
+		); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+// posterNameCell renders a nullable poster name for a table cell: "-"
+// when unknown, flattened to one line otherwise.
+func posterNameCell(name *string) string {
+	if name == nil {
+		return "-"
+	}
+	return nonEmpty(oneLine(*name))
+}
+
+// triState renders a tri-state poster flag (SR-8.2): true, false, or
+// unknown when the flag is null.
+func triState(b *bool) string {
+	switch {
+	case b == nil:
+		return "unknown"
+	case *b:
+		return "true"
+	default:
+		return "false"
+	}
 }
 
 // truncate caps s at n runes, appending "…" when truncated. Rune-aware

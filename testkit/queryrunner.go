@@ -1065,8 +1065,8 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 //   - filter fields from entry.FilterSpec.
 //
 // Stub ownership: the MCP seam takes a full mcp.Deps; the runner
-// supplies the non-nil Annotate/Status stubs here (mcp never defaults
-// them), and the Query closure re-dispatches to core.QueryPage so a
+// supplies the non-nil Annotate/Status/PosterList/PosterGet stubs here
+// (mcp never defaults them), and the Query closure re-dispatches to core.QueryPage so a
 // hypothetical FUTURE core-tier runtime rejection also fires from this
 // call site (belt-and-braces).
 //
@@ -1116,8 +1116,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	}
 
 	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
-	// the Annotate/Status stubs are non-nil (the seam never defaults them)
-	// but are never invoked by the recall_query path exercised here.
+	// the Annotate/Status/PosterList/PosterGet stubs are non-nil (the seam
+	// never defaults them) but are never invoked by the recall_query path
+	// exercised here.
 	// Diagnostics goes to stderr so a core panic recovered by the MCP layer
 	// still surfaces its value and stack in the test output instead of only
 	// the generic internal-error text. RunEntry has no *testing.T to log to.
@@ -1131,6 +1132,12 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		},
 		Status: func(context.Context) availability.Status {
 			return availability.Status{}
+		},
+		PosterList: func(context.Context, core.PosterListRequest) (*core.PosterPage, error) {
+			return &core.PosterPage{Results: []core.PosterRecord{}}, nil
+		},
+		PosterGet: func(context.Context, string) (core.PosterRecord, error) {
+			return core.PosterRecord{}, nil
 		},
 	}
 	session, closeFn, err := mcp.NewInProcess(ctx, deps)

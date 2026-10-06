@@ -35,7 +35,8 @@ import (
 // parseFilterPairs, annotate.go parseAnnotateRef/parseSetEntries) or at the
 // RunE raise site for inline checks with no helper (query.go --cursor
 // exclusivity, --k, --max-total, --half-life-days; ingest.go empty channel
-// ID). Environment resolution, core-call errors, and post-core reshapes stay
+// ID; poster.go posterCLIValidationError, which restates the core's exposed
+// poster validation). Environment resolution, core-call errors, and post-core reshapes stay
 // UNWRAPPED (SR-2.2 default-deny: no stamp => no row). Audit result: status.go,
 // serve.go, and mcpstdio.go contain NO pre-core input validation — nothing to
 // stamp there, so a future subcommand author touching them adds none.
@@ -347,6 +348,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
+	root.AddCommand(newPosterCmd(flags, stdout))
 	root.AddCommand(newServeCmd(flags, stdout, stderr))
 	root.AddCommand(newIngestCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))

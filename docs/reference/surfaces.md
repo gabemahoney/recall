@@ -2,9 +2,9 @@
 
 Complete caller-facing reference for the two `recall` surfaces: the CLI and the
 MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
-Both surfaces share one implementation (SR-7.1): query, annotate, and status
-execute through one core package; the bindings only parse arguments and render
-results.
+Both surfaces share one implementation (SR-7.1): every operation — query,
+annotate, status and the poster reads — executes through one core package;
+the bindings only parse arguments and render results.
 
 recall is designed to be used by LLM agents, via a skill: agents call the MCP
 tools directly, or invoke the CLI from a skill's shell commands. The REST
@@ -46,6 +46,8 @@ text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
 the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
+The poster reads are not queries and write no `query_log` rows (see
+[Poster availability and logging](#poster-availability-and-logging)).
 
 The same gate governs rejection logging: caller-error rejections on both
 surfaces are recorded to the `invocation_log` table under `RECALL_QUERY_LOG`,
@@ -120,9 +122,9 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
 attaches to the resident process at `127.0.0.1:<--mcp-port>` and re-serves that
 MCP session over its own stdin/stdout, so a standard stdio MCP client drives the
-same three tools against live resident state. The tool set is mirrored verbatim
-from the resident process at attach time; the bridge carries no tool logic of
-its own.
+same five tools against live resident state. The tool set is mirrored verbatim
+from the resident process at attach time, so the poster tools are mirrored like
+every other tool; the bridge carries no tool logic of its own.
 
 | Flag | Default | Notes |
 |------|---------|-------|
@@ -900,6 +902,109 @@ states, and status still exits 0 whatever the supervisor state is.
 
 ---
 
+### `recall poster list`
+
+```
+recall poster list [--bot | --bot=false] [--source <instance>] [--include-gone=false]
+                   [--k <n>] [--max-total <n>] [--cursor <token>]
+                   [--json] [--state-dir <path>]
+```
+
+List [poster records](#poster-records), sorted by poster ID ascending
+(bytewise). Filters, ordering and what a chain guarantees are in
+[Poster list semantics](#poster-list-semantics). Poster records are not
+private, and every caller gets the same list (see
+[Privacy and limits](#privacy-and-limits)).
+
+#### Flags
+
+Each flag is the CLI form of one [`recall_poster_list`](#recall_poster_list)
+parameter.
+
+| Flag | MCP parameter | Default | Notes |
+|------|---------------|---------|-------|
+| `--bot` | `bot` | Absent: no bot filter | `--bot` keeps posters flagged as bots; `--bot=false` keeps posters flagged as non-bots. A poster whose flag is unknown matches neither. |
+| `--source <name>` | `source` | Absent: no filter | Keeps posters of one connector instance. An instance name, never a kind. Must not be empty. |
+| `--include-gone` | `include_gone` | `true` | `--include-gone=false` drops posters known to be gone. |
+| `--k <n>` | `k` | `25` | Page size, max `1000`. |
+| `--max-total <n>` | `max_total` | `100` | Delivery budget across the cursor chain. |
+| `--cursor <token>` | `cursor` | — | Resume token from a prior poster-list page. Exclusive with every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster list (see [Cursor binding](#cursor-binding)). |
+| `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+
+`--bot` and `--include-gone` are boolean flags: a value is given only in the
+`=` form (`--bot=false`), never as a separate argument. Paging follows the
+[Shared pagination contract](#shared-pagination-contract).
+
+#### Output
+
+`--json` emits the shared poster page verbatim:
+`{results, has_more, more_beyond_budget, cursor?}`, where each element of
+`results` is a [poster record](#poster-record). The page carries no
+`total_matching` and no `request_id`. The bytes are those
+[`recall_poster_list`](#recall_poster_list) returns, plus one final newline.
+
+The table has one row per poster: `ID`, `CURRENT NAME` (`-` when unknown),
+`BOT` and `GONE` (`true`, `false` or `unknown`). It ends with the same
+pagination trailer line `recall query` prints, and has no `request_id`
+footer:
+
+| Page | Trailer line |
+|------|--------------|
+| More results in this chain | `--- more results available; resume with --cursor <token>` |
+| Terminal page cut by the budget | `--- delivery budget (max-total) reached; more matching results exist — raise --max-total to retrieve them` |
+| Final page | `--- (no more results)` |
+
+```
+ID                CURRENT NAME    BOT      GONE
+work:U0EXAMPLE01  Example Poster  false    false
+work:U0EXAMPLE02  -               unknown  unknown
+
+--- (no more results)
+```
+
+Rejections and their texts are in [Poster errors](#poster-errors).
+
+---
+
+### `recall poster get`
+
+```
+recall poster get <poster-id> [--json] [--state-dir <path>]
+```
+
+Show one poster's [record](#poster-record), including its name history.
+Poster records are not private (see [Privacy and limits](#privacy-and-limits)).
+
+| Argument or flag | MCP parameter | Notes |
+|------------------|---------------|-------|
+| `<poster-id>` positional | `poster_id` | Required. `<instance>:<native-id>`, for example `work:U0EXAMPLE01`. |
+| `--json` | — | Emit the record as JSON instead of text. CLI rendering only. |
+| `--state-dir <path>` | — | Global flag. |
+
+`--json` emits the poster record verbatim: the bytes
+[`recall_poster_get`](#recall_poster_get) returns, plus one final newline.
+The text form lists the record's fields, then its name history in first-seen
+order, with `CURRENT` `yes` on the current name only. A poster with no
+observed names prints `(no names observed)` in place of the history table.
+
+```
+ID                 work:U0EXAMPLE01
+CURRENT NAME       Example Poster
+BOT                false
+GONE               false
+SOURCE IDENTITIES  work:U0EXAMPLE01
+
+NAME            FIRST SEEN            LAST SEEN             CURRENT
+Example Name    2026-10-01T09:00:00Z  2026-10-03T09:00:00Z  no
+Example Poster  2026-10-03T09:30:00Z  2026-10-05T12:00:00Z  yes
+```
+
+An ID that names no poster exits 1 with a not-found error naming it; a
+malformed ID is rejected. The texts are in [Poster errors](#poster-errors).
+
+---
+
 ### `recall ingest slack forget` (CLI-only, destructive)
 
 ```
@@ -981,9 +1086,10 @@ The MCP surface is served over two transports:
   and re-serves the same session over stdin/stdout for stdio MCP clients (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same three tools via the official
+Both transports carry the same five tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Three tools:
+both. Five tools: `recall_query`, `recall_annotate`, `recall_status`,
+`recall_poster_list` and `recall_poster_get`.
 
 ### `recall_query`
 
@@ -1012,7 +1118,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `intent` | string | **required on fresh queries** | The underlying natural-language question this query serves; pass it verbatim. **Required on every fresh query (no cursor)** — a fresh call that omits it or supplies only whitespace is rejected (see the breaking-change callout above). **Forbidden with `cursor`**: supplying both names `intent` in the cursor-exclusivity offender list. Diagnostics-only — whitespace-trimmed, stored in `query_log.intent`, no ranking effect; empty-after-trim = SQL NULL. |
 | `k` | integer | `25` | Page size (max `1000`). |
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
-| `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). |
+| `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). Accepts only a cursor `recall_query` or `recall query` issued (see [Cursor binding](#cursor-binding)). |
 
 Response: the shared `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?}`
 JSON envelope, including the `more_beyond_budget` truncation-honesty flag (see
@@ -1065,13 +1171,51 @@ serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
 same health.
 
-Pagination for `recall_query` is a `cursor` parameter on the tool itself, not
-a separate tool.
+### `recall_poster_list`
+
+List [poster records](#poster-records), sorted by poster ID ascending
+(bytewise). The parameters mirror
+[`recall poster list`](#recall-poster-list) one to one. There is no identity
+parameter: poster records are not private, and every caller gets the same
+list (see [Privacy and limits](#privacy-and-limits)).
+
+| Parameter | Type | Default | CLI flag | Notes |
+|-----------|------|---------|----------|-------|
+| `bot` | boolean | Absent: no bot filter | `--bot` | `true` keeps posters flagged as bots, `false` posters flagged as non-bots. A poster whose flag is unknown matches neither. |
+| `source` | string | Absent: no filter | `--source` | Keeps posters of one connector instance. An instance name, never a kind. Must not be empty. |
+| `include_gone` | boolean | `true` | `--include-gone` | `false` drops posters known to be gone. |
+| `k` | integer | `25` | `--k` | Page size, max `1000`. |
+| `max_total` | integer | `100` | `--max-total` | Delivery budget across the cursor chain. |
+| `cursor` | string | — | `--cursor` | Resume token from a prior `recall_poster_list` page. Exclusive with every other parameter (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster list (see [Cursor binding](#cursor-binding)). |
+
+Response: the shared poster page `{results, has_more, more_beyond_budget, cursor?}`
+as JSON, in `structuredContent` and as the text of one `TextContent`. The
+text is byte-identical to `recall poster list --json` without its final
+newline. Paging follows the [Shared pagination contract](#shared-pagination-contract);
+filters and ordering are in [Poster list semantics](#poster-list-semantics);
+rejections are in [Poster errors](#poster-errors).
+
+### `recall_poster_get`
+
+Get one poster's [record](#poster-record), including its name history. No
+identity parameter (see [Privacy and limits](#privacy-and-limits)).
+
+| Parameter | Type | CLI form | Notes |
+|-----------|------|----------|-------|
+| `poster_id` | string, required | `<poster-id>` positional | `<instance>:<native-id>`, for example `work:U0EXAMPLE01`. |
+
+Response: the poster record as JSON, in `structuredContent` and as the text of
+one `TextContent`, byte-identical to `recall poster get --json` without its
+final newline. An unknown `poster_id` is a not-found tool error naming the ID
+(see [Poster errors](#poster-errors)).
+
+Pagination for `recall_query` and `recall_poster_list` is a `cursor` parameter
+on the tool itself, not a separate tool.
 
 ### Argument validation
 
 Every tool call's arguments are validated against the tool's input schema at
-the MCP boundary, before the handler runs. This holds for all three tools:
+the MCP boundary, before the handler runs. This holds for every tool:
 
 - **Unknown properties are rejected.** A property the schema does not declare
   (`additionalProperties: false`) fails validation rather than being silently
@@ -1171,20 +1315,183 @@ two fixed texts:
 - **`recall serve` does not start** under a config problem (see
   [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
   only ever return `caller identity missing`.
+- **Poster reads keep working**: `recall poster list|get` and
+  `recall_poster_list|get` are never refused
+  ([Availability and logging](#poster-availability-and-logging)).
+
+---
+
+## Privacy and limits
+
+What recall protects, and what it can and cannot know. These statements hold
+on every surface.
+
+### Poster records are not private
+
+Poster existence, poster IDs, names, name history and the bot and gone flags
+are not private. Visibility protects only message content and conversation
+membership. The poster operations (`recall poster list`, `recall poster get`,
+`recall_poster_list`, `recall_poster_get`) take no caller identity, so every
+caller gets identical poster results, in open mode and in a
+[connector deployment](#connector-deployments) alike. Anyone who can reach
+recall can enumerate every poster and its name history.
+
+### Name history limits
+
+- **recall knows a past name only if it observed that name while it was in
+  use.** A name a poster adopted and dropped between two observations never
+  appears in `names`.
+- **Name times are recall's observation times, not the source's.** A name's
+  `first_seen` is when recall first saw it, not when the poster adopted it.
+
+---
+
+## Poster records
+
+The poster operations read the posters recall has recorded from connector
+instances: [`recall poster list`](#recall-poster-list) /
+[`recall_poster_list`](#recall_poster_list) and
+[`recall poster get`](#recall-poster-get) /
+[`recall_poster_get`](#recall_poster_get). Each pair runs one core
+implementation and returns the same struct on both surfaces. Poster records
+are not private ([Privacy and limits](#privacy-and-limits)).
+
+### Poster record
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | string | The poster ID, `<instance>:<native-id>`. |
+| `current_name` | string or `null` | The poster's current name; `null` when unknown. |
+| `names` | array | Every name recall has observed for the poster, in first-seen order. Never `null`; `[]` when none. |
+| `names[].name` | string | The name. |
+| `names[].first_seen` | string (RFC 3339, UTC) | When recall first observed the name in use. |
+| `names[].last_seen` | string (RFC 3339, UTC) | When recall last observed the name in use. |
+| `names[].current` | boolean | `true` on the current name only; `false` on every entry when `current_name` is `null`. |
+| `is_bot` | boolean or `null` | The bot flag; `null` when unknown. The key is always present. |
+| `gone` | boolean or `null` | Whether the poster is known to be gone; `null` when unknown. The key is always present. |
+| `source_identities` | array of string | The poster's linked source identities: exactly one entry, its own `id`. |
+
+The name times are observation times, and a name appears only if recall
+observed it in use (see [Name history limits](#name-history-limits)). The
+record carries no message-derived data: no conversation IDs, no message IDs,
+no message counts and no text.
+
+```json
+{
+  "id": "work:U0EXAMPLE01",
+  "current_name": "Example Poster",
+  "names": [
+    {
+      "name": "Example Name",
+      "first_seen": "2026-10-01T09:00:00Z",
+      "last_seen": "2026-10-03T09:00:00Z",
+      "current": false
+    },
+    {
+      "name": "Example Poster",
+      "first_seen": "2026-10-03T09:30:00Z",
+      "last_seen": "2026-10-05T12:00:00Z",
+      "current": true
+    }
+  ],
+  "is_bot": false,
+  "gone": false,
+  "source_identities": [
+    "work:U0EXAMPLE01"
+  ]
+}
+```
+
+### Poster list semantics
+
+The poster list pages under the
+[Shared pagination contract](#shared-pagination-contract); one poster is one
+result.
+
+- **Order.** The only sort order is poster ID ascending, bytewise.
+- **Filters** combine with AND, and the cursor carries them, with `k` and
+  `max_total`, for the rest of the chain:
+  - `bot` / `--bot` keeps posters whose bot flag equals the value. A poster
+    whose flag is unknown matches neither value.
+  - `source` / `--source` keeps posters of one connector instance, named by
+    its instance name (`work`), never by its kind (`jsonl`). A name that
+    matches no instance gives an empty page, not an error. An empty value is
+    a validation error.
+  - `include_gone` / `--include-gone` defaults to `true`. `false` excludes
+    only posters whose `gone` is `true`; a poster whose gone flag is unknown
+    stays.
+- **Changes during a chain.** A chain never repeats or skips a poster, even
+  when names, flags or gone-ness change between pages: each page resumes
+  strictly after the last poster ID delivered. A poster created during a
+  chain appears in that chain if and only if its ID sorts after the cursor
+  position.
+
+### Poster availability and logging
+
+- **Served whenever the database is readable.** Embedder, chunker, tail,
+  connector and upgrade state do not affect the poster operations, and they
+  never refuse on caller identity or on configuration state. The CLI commands
+  answer even when `connectors.yaml` is invalid, or missing while the
+  database holds instance data; `recall serve` does not start then (see
+  [`recall serve`](#recall-serve)), so the MCP tools are unavailable until the
+  file is fixed.
+- **No query log.** The poster operations write no `query_log` rows, and
+  their results carry no `request_id`. Their rejections are recorded in
+  `invocation_log` under the existing classes, as the table below shows.
+- **The stdio bridge** mirrors the poster tools like every other tool.
+
+### Poster errors
+
+On the CLI the text follows `recall: ` on stderr and the exit code is 1; on
+MCP it is a tool error (an `isError` result) after the tool-name prefix. The
+`invocation_log` column gives the class a rejection is recorded under (see the
+[evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+
+| Case | CLI | MCP | `invocation_log` |
+|------|-----|-----|------------------|
+| Cursor with fresh parameters | `recall: --cursor is exclusive with fresh-query parameters; remove: --bot, --k` | `recall_poster_list: cursor is exclusive with fresh-query parameters; remove: bot, k` | `cli_validation` / `mcp_handler` |
+| `k` below 1 | `recall: --k: must be >= 1 (got 0)` | `recall_poster_list: k must be >= 1 (got 0)` | `cli_validation` / `mcp_handler` |
+| `k` above 1000 | `recall: --k: must be <= 1000 (got 1001)` | `recall_poster_list: k must be <= 1000 (got 1001)` | `cli_validation` / `mcp_handler` |
+| `max_total` below 1 | `recall: --max-total: must be >= 1 (got 0)` | `recall_poster_list: max_total must be >= 1 (got 0)` | `cli_validation` / `mcp_handler` |
+| Empty `source` | `recall: --source: must not be empty` | `recall_poster_list: source must not be empty` | `cli_validation` / `mcp_handler` |
+| Malformed poster ID | `recall: <poster-id>: malformed poster ID "bad": missing ':' between instance and native ID` | `recall_poster_get: poster_id: malformed poster ID "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
+| Unknown poster ID | `recall: poster not found: work:U0EXAMPLE01` | `recall_poster_get: poster not found: work:U0EXAMPLE01` | Not a rejection; no row |
+| Cursor that is not a poster-list cursor | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Unknown flag or parameter, wrong value type, missing or extra argument | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
+
+- The continuation rejection names every offender present, in the order
+  `bot`, `source`, `include_gone`, `k`, `max_total` (CLI spelling on the CLI).
+  `--json` and `--state-dir` are never offenders.
+- The malformed-ID reason after the quoted value names what is wrong with the
+  ID.
+- A cursor that cannot be decoded at all gets the other
+  [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the same
+  `--cursor: cursor: …` / `recall_poster_list: cursor: cursor: …` form.
 
 ---
 
 ## Shared pagination contract
 
-This section applies identically to both surfaces.
+This section applies identically to both surfaces and to every paginated
+operation: queries ([`recall query`](#recall-query) /
+[`recall_query`](#recall_query)) and the poster list
+([`recall poster list`](#recall-poster-list) /
+[`recall_poster_list`](#recall_poster_list)). "The operation" below is the
+one that issued the page. [Browse total_matching](#browse-total_matching),
+[half_life_days validation](#half_life_days-validation) and
+[Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
+apply to queries only.
 
 ### Pagination unit
 
-One result envelope (a multi-item chunk or a singleton item) counts as one
-result against `k` and `max_total`. A chunk envelope containing three
-constituent items counts as **1**, not 3. `k` controls the maximum number of
-envelopes per page; `max_total` controls the total number of envelopes across
-all pages of a cursor chain.
+One result of the operation counts as one result against `k` and
+`max_total`: `k` controls the maximum number of results per page, and
+`max_total` the total number of results across all pages of a cursor chain.
+
+- **Queries:** one result envelope (a multi-item chunk or a singleton item)
+  is one result. A chunk envelope containing three constituent items counts
+  as **1**, not 3.
+- **Poster list:** one poster is one result.
 
 ### Defaults and limits
 
@@ -1193,9 +1500,9 @@ all pages of a cursor chain.
 | `k` | `25` | `1000` | Non-positive or > 1000 → validation error |
 | `max_total` | `100` | — (caller-controlled) | Non-positive → validation error |
 
-`max_total` defaults to `100` across both surfaces. It is documented here
-in the shared section to avoid duplication; every surface section above also
-states the default.
+`max_total` defaults to `100` across both surfaces and every paginated
+operation. It is documented here in the shared section to avoid duplication;
+every surface section above also states the default.
 
 `max_total` has no service-imposed maximum. Both surfaces accept any value up
 to 9223372036854775807, the largest signed 64-bit integer, fresh or carried in
@@ -1203,39 +1510,88 @@ a cursor. A chain delivers every matching result up to its budget, so a chain
 at that value delivers the whole matching population and ends with
 `more_beyond_budget: false`. A larger value cannot be represented and is
 rejected: the CLI reports the `--max-total` flag value out of range, and MCP
-returns a `recall_query: invalid arguments: …` tool error.
+returns a `<tool>: invalid arguments: …` tool error (for example
+`recall_query: invalid arguments: …`).
+
+No result is silently dropped: a chain ends either with every matching result
+delivered or with `more_beyond_budget: true` (see
+[more_beyond_budget](#more_beyond_budget)).
 
 ### Cursor
 
-The cursor is a stateless, opaque, URL-safe base64 token. It encodes the full
-normalized query (mode, text, filters, k, max_total, half-life), the frozen
-reference time used for recency scoring, the keyset position of the last
-delivered result, and the running count of results delivered so far.
+The cursor is a stateless, opaque, URL-safe base64 token. It encodes the
+issuing operation's normalized parameters and its position in the chain:
 
-The cursor is cross-surface: a cursor obtained from a CLI response can be
-resumed via the MCP `recall_query` tool, and vice versa.
+- **Queries:** the full normalized query (mode, text, filters, k, max_total,
+  half-life), the frozen reference time used for recency scoring, the keyset
+  position of the last delivered result, and the running count of results
+  delivered so far.
+- **Poster list:** the filters (`bot`, `source`, `include_gone`), `k`,
+  `max_total`, the last delivered poster ID and the running count of posters
+  delivered so far.
+
+The cursor is cross-surface: a cursor obtained from a CLI response resumes
+the same operation via its MCP tool, and vice versa (`recall query` and
+`recall_query`; `recall poster list` and `recall_poster_list`). It resumes
+only the operation that issued it (see [Cursor binding](#cursor-binding)).
 
 The cursor survives service restarts (no server-side session).
 
 ### Cursor exclusivity
 
-A call that supplies a cursor alongside any fresh-query parameter is rejected
-at the surface. Offending parameters are named in the error message:
+A continuation carries only the cursor. A call that supplies a cursor
+alongside any fresh parameter of the operation is rejected at the surface,
+and the error names every offender:
 
 ```
 --cursor is exclusive with fresh-query parameters; remove: --mode, --k
 ```
 
-(CLI phrasing; MCP uses equivalent field-name wording.)
+MCP uses the same wording with parameter names after the tool-name prefix:
 
-The `--json` flag and `--state-dir` are presentation and environment — they
-are allowed alongside `--cursor`.
+```
+recall_query: cursor is exclusive with fresh-query parameters; remove: mode, k
+```
+
+The fresh parameters are the operation's own: for queries, the positional
+text and every query flag or parameter (`intent` included); for the poster
+list, `bot`, `source`, `include_gone`, `k` and `max_total`. The `--json` flag
+and `--state-dir` are presentation and environment — they are allowed
+alongside `--cursor` and are never offenders.
 
 ### Malformed or version-mismatched cursor
 
-A cursor that cannot be decoded, or that carries a version byte the current
-binary does not support, is rejected with an error instructing the caller to
-re-issue the query from scratch. The cursor is never silently ignored.
+A cursor that cannot be decoded, that carries a version byte the current
+binary does not support, or that another operation issued (see
+[Cursor binding](#cursor-binding)) is rejected with an error instructing the
+caller to re-issue the query from page 1. The cursor is never silently
+ignored. The text is `cursor: <reason>; re-issue the query from page 1`,
+after `--cursor: ` on the CLI and after `<tool>: cursor: ` on MCP:
+
+```
+recall: --cursor: cursor: malformed base64; re-issue the query from page 1
+recall_query: cursor: cursor: malformed base64; re-issue the query from page 1
+```
+
+The reasons are `malformed base64`, `missing version byte`,
+`unsupported wire version <n> (want 1)`, `empty payload`,
+`unparseable payload` and `issued by a different operation`, plus, for the
+poster list only, `invalid payload` (a payload no poster-list page could have
+issued). None of these rejections is recorded in `invocation_log`.
+
+### Cursor binding
+
+A cursor is valid only for the operation that issued it. Any other operation,
+`recall_query` included, rejects it with the re-issue guidance above, on
+either surface, wherever the cursor was issued:
+
+```
+recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1
+recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1
+```
+
+Every query cursor, whenever it was issued, resumes on `recall query` and
+`recall_query`. No cursor carries visibility or caller identity.
 
 ### has-more and final-page cursor
 
@@ -1275,14 +1631,16 @@ versus a genuinely complete chain (the caller has everything):
 ```
 
 The field lands identically on both surfaces (CLI `--json` and MCP), because
-both marshal the same `*core.Page` struct verbatim. In the CLI human table a
-budget-exhausted terminal page prints a truthful trailer line —
+both marshal the operation's one page struct verbatim (`*core.Page` for
+queries, the poster page for the poster list). In the CLI human table
+(`recall query` and `recall poster list`) a budget-exhausted terminal page
+prints a truthful trailer line —
 `--- delivery budget (max-total) reached; more matching results exist — raise
 --max-total to retrieve them` — where genuine completion prints
 `--- (no more results)`.
 
-`more_beyond_budget` carries only the boolean signal, not a magnitude. The exact
-remaining/total count on ranked modes (`semantic`/`lexical`/`hybrid`) is deferred
+`more_beyond_budget` carries only the boolean signal, not a magnitude, on
+every paginated operation. The exact remaining/total count on ranked query modes (`semantic`/`lexical`/`hybrid`) is deferred
 (idea bee b.wxp); today no such count is emitted. On browse the population
 magnitude is available separately via [`total_matching`](#browse-total_matching).
 

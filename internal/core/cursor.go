@@ -78,7 +78,11 @@ const (
 	CursorErrEmpty CursorErrorKind = iota + 1
 	// CursorErrMalformed: base64 decode failed, the byte string was
 	// shorter than one version byte, the payload was empty after the
-	// version byte, or the payload JSON was unparseable.
+	// version byte, the payload JSON was unparseable, the payload's
+	// operation tag was not the decoding operation's ("issued by a
+	// different operation"; Err is ErrCursorOperation), or a poster-list
+	// payload held values no poster-list page could have issued
+	// ("invalid payload").
 	CursorErrMalformed
 	// CursorErrVersion: base64 decoded fine and the payload had at
 	// least one byte, but the leading version byte was not the codec's
@@ -87,12 +91,14 @@ const (
 	CursorErrVersion
 )
 
-// CursorError is the typed error returned by DecodeCursor for every
+// CursorError is the typed error returned by every operation's decode
+// entry point (DecodeCursor, DecodePosterListCursor) for every
 // decode-side failure. Msg is the human-facing message (already
 // includes reIssueSuffix); Kind lets callers switch on the class. Err,
-// if set, is the underlying stdlib error (e.g. base64.CorruptInputError,
-// *json.SyntaxError) — surfaced via Unwrap so callers can inspect it
-// but not required to.
+// if set, is the underlying cause — a stdlib error (e.g.
+// base64.CorruptInputError, *json.SyntaxError) or, for a token issued
+// by a different operation, ErrCursorOperation — surfaced via Unwrap so
+// callers can inspect it but not required to.
 type CursorError struct {
 	Kind CursorErrorKind
 	Msg  string

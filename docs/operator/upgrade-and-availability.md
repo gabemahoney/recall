@@ -214,6 +214,17 @@ ingest availability gate runs the same probes, except `supervisor` and
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
+### Poster reads keep answering
+
+`recall poster list|get` and `recall_poster_list|get` answer whenever the
+database is readable. Embedder, chunker, tail, connector and upgrade state do
+not affect them, and the query-path state `recall status` reports does not
+apply to them: they keep answering throughout an upgrade and while the query
+path is `not_operational`. When `connectors.yaml` is invalid, or missing
+while the database holds instance data, `recall serve` does not start, so
+only the CLI commands answer until the file is fixed. See
+[Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging).
+
 ### All query modes fail together
 
 When the query path is down, every retrieval mode returns the same refusal
