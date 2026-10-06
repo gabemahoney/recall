@@ -123,6 +123,10 @@ Slack credentials never make a directory a connector deployment.
 
 ### `visibility.yaml`
 
+The operator how-to (an example, when to use each key, disabled mode and
+recovery) is in the
+[setup guide](../operator/setup.md#3d-visibilityyaml).
+
 - **One file, one path helper.** The file sits at the state-directory
   root, beside `connectors.yaml`. `config.VisibilityConfigPath` is the
   only place its path is spelled; the loader, error text and testkit

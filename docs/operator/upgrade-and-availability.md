@@ -221,9 +221,10 @@ whenever the database is readable. Embedder, chunker, tail, connector and
 upgrade state do not affect them (a name lookup never calls the embedder),
 and the query-path state `recall status` reports does not apply to them: they
 keep answering throughout an upgrade and while the query path is
-`not_operational`. When `connectors.yaml` is invalid, or missing
-while the database holds instance data, `recall serve` does not start, so
-only the CLI commands answer until the file is fixed. See
+`not_operational`. Under a config problem (`connectors.yaml` invalid, or
+missing while the database holds instance data; `visibility.yaml` invalid;
+or the pair breaking the cross-file rule), `recall serve` does not start, so
+only the CLI commands answer until the problem is fixed. See
 [Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging).
 
 ### All query modes fail together
@@ -325,8 +326,8 @@ query-refusal gate uses the same constants as the status surface, so
 `supervisor` is present only when a supervisor has written its state to the
 queried state directory; its fields are in the
 [surface reference](../reference/surfaces.md#supervisor-block). `mode`,
-`config_problem` and `connectors` are present only in a connector deployment
-or under a connector config problem; see
+`mode_warnings`, `config_problem`, `admin_secret` and `connectors` are
+present only in a connector deployment or under a config problem; see
 [Connector deployment status](../reference/surfaces.md#connector-deployment-status).
 
 `state` serializes as exactly `"operational"` or `"not_operational"`.
