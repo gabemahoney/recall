@@ -80,8 +80,13 @@ Invariants an engineer must preserve:
   environment: `--principal-env` reads only the variable the caller names.
 - The flags are environment, not query parameters: they never join a
   cursor-exclusivity offender list.
-- `recall serve`, `recall supervise` and `recall secrets` (each group and
-  every subcommand) reject both flags (`rejectsCallerFlagsAnnotation`).
+- `recall serve`, `recall supervise`, `recall secrets` and the hidden
+  `recall install` group (each group and every subcommand) reject both flags
+  (`rejectsCallerFlagsAnnotation`).
+- `recall install` and its subcommands also carry
+  `invocationLogExemptAnnotation` (`cmd/recall/main.go`): their argument
+  rejections are never written to the invocation log, so no install path
+  opens the state database.
 - `invocation_log` redacts every `--principal` value, in both the
   `--principal=<v>` and `--principal <v>` forms, and keeps `--principal-env`
   variable names as given.

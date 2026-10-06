@@ -119,6 +119,17 @@ Slack credentials never make a directory a connector deployment.
   file also yields every default, but is told apart from an empty one
   (`VisibilityConfig.Present`): in a connector deployment its absence
   is the "visibility config missing" condition.
+- **Install writes the empty file only before any connector exists.**
+  `make install` runs the hidden `recall install visibility-config`,
+  which never touches a present file and writes the empty one only when
+  `core.ClassifyInstallStateDir` says the directory is not a connector
+  deployment. That classification is
+  `ResolveDeploymentStateDirReadOnly`'s answer, with no second latch
+  read, so it never creates or migrates the database. A connector
+  deployment, or a state that cannot be established (a config error, a
+  database that cannot be read), gets a warning and no file, so a
+  deleted file is never silently recreated
+  ([setup guide](../operator/setup.md#empty-visibilityyaml)).
 - **Invalid classes.** Decoding is strict. The file is invalid when it
   cannot be read, is not one YAML document or repeats a key (a poster
   listed twice under `grants` included), has an unknown root key, has

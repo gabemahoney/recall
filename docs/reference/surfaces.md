@@ -67,7 +67,10 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   `recall secrets` (each group and every subcommand) reject both flags as
   `cli_validation`, before doing anything:
   `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them`.
-  Their `--help` still lists the flags under Global Flags.
+  Their `--help` still lists the flags under Global Flags. The hidden
+  install step
+  [`recall install visibility-config`](#recall-install-visibility-config-cli-only-install-step)
+  rejects them with the same text.
 - **Open mode ignores them.** Without connectors the flags are accepted and
   have no effect. In a [connector deployment](#connector-deployments) the
   declaration decides whether a message read or an annotate proceeds (see
@@ -1308,6 +1311,47 @@ be callable by a model. It is the one documented exception to the secrets
 file's reader list
 ([engineering best practices — Secrets](../architecture/engineering-best-practices.md#secrets)).
 `recall secrets` with no subcommand prints the group's help.
+
+---
+
+### `recall install visibility-config` (CLI-only, install step)
+
+```
+recall --state-dir <path> install visibility-config
+```
+
+The step `make install` runs, with the binary it has just installed, to
+write the empty `visibility.yaml` before any connector exists. It is not an
+operator command: the `recall install` group and its one subcommand are
+hidden from `--help`. What it decides and prints is in the
+[operator setup guide](../operator/setup.md#empty-visibilityyaml).
+
+**Rationale for CLI-only surface:** it is an install step, not an agent
+capability. Its decision needs recall's config loaders and the latch
+schema, which the Makefile cannot read, so install hands it to recall.
+
+- **State directory taken as given.** `--state-dir` is required.
+  `RECALL_STATE_DIR` and the default state directory never apply.
+- **Never creates the database.** Not on any path, including its own
+  rejections: none of them is recorded in `invocation_log`, because that
+  write would create the database (see the
+  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+
+| Invocation | Outcome | Exit |
+|------------|---------|------|
+| `recall install` | Prints the group's help | 0 |
+| `visibility.yaml` present | stdout: `install: kept the existing <state>/visibility.yaml (never overwritten)`; nothing is touched | 0 |
+| Absent, not a connector deployment | stdout: `install: created <state>/visibility.yaml (empty: visibility defaults)` | 0 |
+| Absent, a connector deployment or cannot be established | stderr: the fixed warning in the [setup guide](../operator/setup.md#empty-visibilityyaml); nothing is written | 0 |
+| An I/O failure (for example, the state directory is a regular file or cannot be created) | `recall: install visibility-config: <error>`; nothing is written | 1 |
+| No or an empty `--state-dir` | `recall: install visibility-config: --state-dir is required` (`cli_validation`) | 1 |
+| An unknown flag | `recall: unknown flag: <flag>` (`cli_parse`) | 1 |
+| An extra argument, or an unknown step under `recall install` | `recall: unknown command "<arg>" for "<command>"` and usage (`cli_parse`) | 1 |
+| `--principal` or `--principal-env` given | `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them` (`cli_validation`; see [Caller declaration](#caller-declaration)) | 1 |
+
+The `cli_validation` and `cli_parse` rejections are classified like every
+other CLI rejection but write no `invocation_log` row, and no rejection
+creates the state directory.
 
 ---
 

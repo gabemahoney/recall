@@ -33,10 +33,24 @@ package testkit
 //     stricter variant for refused runs (.git/index and the install-owned
 //     paths included).
 //   - PlaceOldBinary: a known prior executable at the install path.
+//   - The visibility step (SR-16.1): InstallStateDirSeed values put a
+//     state directory into one state each (SeedInstallStateDir, or
+//     InstallFixture.SeedStateDir for the fixture's StateDir): absent,
+//     empty, connectors.yaml with no instance, with an instance (enabled
+//     or disabled) or invalid, a database at the latest schema with the
+//     latch unset or set, one whose schema predates the latch (version 8,
+//     or 237ea59's version 6, each built by applying the store's own
+//     migration files up to that version, never a committed binary
+//     database), a corrupt or unreadable database, instance data with no
+//     connectors.yaml, and an operator-edited visibility.yaml.
+//     SnapshotInstallStateDir is the "state directory unchanged" snapshot
+//     around a classification. UseRecallHelper points the visibility
+//     step's helper binary (RECALL_INSTALL_HELPER_BIN) at the
+//     testkit-built recall; without it the step runs the installed
+//     stand-in, which does nothing.
 //
-// Later work extends this fixture rather than adding a parallel one: the
-// visibility Epic adds state-directory and connector-deployment states.
-// Add new InstallState values and helpers here.
+// Later work extends this fixture rather than adding a parallel one. Add
+// new InstallState and InstallStateDirSeed values and helpers here.
 //
 // Why a stand-in main package and not recall's sources: the Makefile's
 // mechanics are what is under test. Building the full sources in every
@@ -74,14 +88,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -90,6 +107,7 @@ import (
 
 	"github.com/gabemahoney/recall/deploy"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/store"
 )
 
 // InstallBinaryName is the file name `make install` writes in the install
@@ -235,6 +253,31 @@ type InstallFixture struct {
 	// mode file (off). UseConfigHome points it at another test-owned
 	// config home; a refusal case may set it to a bad value directly.
 	ConfigHome string
+	// HelperBin is the RECALL_INSTALL_HELPER_BIN both runners pass when
+	// non-empty. Empty passes none, so the visibility step runs the
+	// Makefile's default, the binary just installed: here the stand-in,
+	// which does nothing. UseRecallHelper sets it to the testkit-built
+	// recall; a refusal case may set it to a bad value directly.
+	HelperBin string
+}
+
+// UseRecallHelper sets HelperBin to the recall binary testkit builds
+// (EnsureRecallBinary), so the install's visibility step runs the real
+// `recall install visibility-config` against the fixture's state
+// directory.
+func (f *InstallFixture) UseRecallHelper(tb testing.TB) {
+	tb.Helper()
+	bin, err := EnsureRecallBinary()
+	if err != nil {
+		tb.Fatalf("install fixture: build recall for the visibility step: %v", err)
+	}
+	f.HelperBin = bin
+}
+
+// SeedStateDir puts StateDir into the given states (SeedInstallStateDir).
+func (f *InstallFixture) SeedStateDir(tb testing.TB, seeds ...InstallStateDirSeed) {
+	tb.Helper()
+	SeedInstallStateDir(tb, f.StateDir, seeds...)
 }
 
 // turnOffGoTelemetry writes the file `go telemetry off` writes under
@@ -644,6 +687,390 @@ func (f *InstallFixture) PlaceOldBinary(t testing.TB, dir string) []byte {
 	return content
 }
 
+// ---------------------------------------------------------------------
+// State-directory states for the visibility step (SR-16.1)
+// ---------------------------------------------------------------------
+
+// InstallStateDirSeed is one state of a state directory as `make
+// install`'s visibility step finds it. Each comes from one
+// SeedInstallStateDir call; states from different groups combine (see
+// SeedInstallStateDir).
+type InstallStateDirSeed int
+
+const (
+	// InstallSeedAbsent: the state directory does not exist. It
+	// combines with no other state.
+	InstallSeedAbsent InstallStateDirSeed = iota
+	// InstallSeedEmpty: the state directory exists and holds nothing:
+	// no database and no config file.
+	InstallSeedEmpty
+
+	// connectors.yaml group (no database unless a database state is
+	// added).
+
+	// InstallSeedConnectorsNoInstance: a valid connectors.yaml with no
+	// instance (ConnectorsEmpty).
+	InstallSeedConnectorsNoInstance
+	// InstallSeedConnectorsInstance: one enabled instance
+	// (ConnectorsSingle).
+	InstallSeedConnectorsInstance
+	// InstallSeedConnectorsDisabledInstance: one disabled instance
+	// (ConnectorsSingleDisabled).
+	InstallSeedConnectorsDisabledInstance
+	// InstallSeedConnectorsInvalid: a connectors.yaml that does not
+	// parse (ConnectorsInvalidUnparsable).
+	InstallSeedConnectorsInvalid
+
+	// Database group (no connectors.yaml unless a connectors state is
+	// added).
+
+	// InstallSeedDatabaseLatchUnset: a database at the latest schema
+	// with the enforcement latch unset.
+	InstallSeedDatabaseLatchUnset
+	// InstallSeedDatabaseLatchSet: a database at the latest schema with
+	// the latch set: an instance was configured once and its
+	// connectors.yaml entry has since gone.
+	InstallSeedDatabaseLatchSet
+	// InstallSeedDatabasePreLatch: a database whose schema predates the
+	// latch (InstallSeedPreLatchVersion: migrations through 008).
+	InstallSeedDatabasePreLatch
+	// InstallSeedDatabase237ea59: a database at commit 237ea59's schema
+	// (InstallSeed237ea59Version: migrations through 006), before the
+	// connector tables and the latch.
+	InstallSeedDatabase237ea59
+	// InstallSeedDatabaseCorrupt: a database file that is not SQLite.
+	InstallSeedDatabaseCorrupt
+	// InstallSeedDatabaseUnreadable: a database at the latest schema
+	// whose file the test process cannot read (mode 000).
+	InstallSeedDatabaseUnreadable
+	// InstallSeedInstanceDataNoConnectors: a database holding connector
+	// instance data and no connectors.yaml (PrepareConnectorInstanceData's
+	// state, a config error); it takes the connectors.yaml group's place
+	// too.
+	InstallSeedInstanceDataNoConnectors
+
+	// visibility.yaml group.
+
+	// InstallSeedVisibilityEdited: an operator-edited visibility.yaml
+	// (InstallSeedEditedVisibility), never the empty file install
+	// writes.
+	InstallSeedVisibilityEdited
+)
+
+// The schema versions of the pre-latch database states.
+const (
+	// InstallSeedPreLatchVersion is the last schema version before the
+	// latch (009_enforcement_latch).
+	InstallSeedPreLatchVersion = 8
+	// InstallSeed237ea59Version is the schema version of commit
+	// 237ea59, before the posters (007) and connector (008) tables.
+	InstallSeed237ea59Version = 6
+)
+
+var installStateDirSeedNames = map[InstallStateDirSeed]string{
+	InstallSeedAbsent:                     "absent state directory",
+	InstallSeedEmpty:                      "empty state directory",
+	InstallSeedConnectorsNoInstance:       "connectors.yaml with no instance",
+	InstallSeedConnectorsInstance:         "connectors.yaml with an instance",
+	InstallSeedConnectorsDisabledInstance: "connectors.yaml with a disabled instance",
+	InstallSeedConnectorsInvalid:          "invalid connectors.yaml",
+	InstallSeedDatabaseLatchUnset:         "database with the latch unset",
+	InstallSeedDatabaseLatchSet:           "database with the latch set",
+	InstallSeedDatabasePreLatch:           "pre-latch database",
+	InstallSeedDatabase237ea59:            "237ea59 database",
+	InstallSeedDatabaseCorrupt:            "corrupt database",
+	InstallSeedDatabaseUnreadable:         "unreadable database",
+	InstallSeedInstanceDataNoConnectors:   "instance data with no connectors.yaml",
+	InstallSeedVisibilityEdited:           "operator-edited visibility.yaml",
+}
+
+// String names the state for subtest and failure messages.
+func (s InstallStateDirSeed) String() string {
+	if n, ok := installStateDirSeedNames[s]; ok {
+		return n
+	}
+	return fmt.Sprintf("InstallStateDirSeed(%d)", int(s))
+}
+
+// installSeedGroup is the group a state belongs to: at most one state
+// per group is applied.
+func installSeedGroup(s InstallStateDirSeed) string {
+	switch s {
+	case InstallSeedConnectorsNoInstance, InstallSeedConnectorsInstance,
+		InstallSeedConnectorsDisabledInstance, InstallSeedConnectorsInvalid:
+		return "connectors.yaml"
+	case InstallSeedDatabaseLatchUnset, InstallSeedDatabaseLatchSet, InstallSeedDatabasePreLatch,
+		InstallSeedDatabase237ea59, InstallSeedDatabaseCorrupt, InstallSeedDatabaseUnreadable:
+		return "database"
+	case InstallSeedVisibilityEdited:
+		return "visibility.yaml"
+	default:
+		return s.String()
+	}
+}
+
+// InstallSeedEditedVisibility is the operator-edited visibility.yaml
+// InstallSeedVisibilityEdited writes: a grant and a human caller from
+// the JSONL fixture's constants.
+func InstallSeedEditedVisibility() VisibilityFixture {
+	return VisibilityPresent("operator-edited", VisibilitySpec{
+		Grants:       []VisibilityEntry{VisibilityGrant(JSONLBotOne, JSONLChannelTwo)},
+		HumanCallers: []string{JSONLPosterID(JSONLHuman)},
+	})
+}
+
+// installSeedCorruptDatabase is the corrupt database's content: one
+// page-sized block that is not an SQLite header.
+var installSeedCorruptDatabase = func() []byte {
+	b := make([]byte, 4096)
+	copy(b, "install fixture: this file is not a database")
+	return b
+}()
+
+// SeedInstallStateDir puts stateDir (absolute; created unless
+// InstallSeedAbsent) into the given states, failing tb on any error. At
+// most one state of each group applies: connectors.yaml (no instance,
+// an instance, a disabled instance, invalid), database (latch unset,
+// latch set, pre-latch, 237ea59, corrupt, unreadable) and
+// visibility.yaml (edited). InstallSeedInstanceDataNoConnectors takes
+// both the connectors.yaml and the database group; InstallSeedAbsent
+// and InstallSeedEmpty combine with nothing. A state that cannot be
+// produced (an unreadable file the test process can still read, as
+// root) fails tb rather than seeding something else.
+func SeedInstallStateDir(tb testing.TB, stateDir string, seeds ...InstallStateDirSeed) {
+	tb.Helper()
+	if !filepath.IsAbs(stateDir) {
+		tb.Fatalf("install fixture: state directory %q is not absolute", stateDir)
+	}
+	groups := map[string]InstallStateDirSeed{}
+	for _, s := range seeds {
+		if _, ok := installStateDirSeedNames[s]; !ok {
+			tb.Fatalf("install fixture: unknown state-directory state %v", s)
+		}
+		gs := []string{installSeedGroup(s)}
+		if s == InstallSeedInstanceDataNoConnectors {
+			gs = []string{"connectors.yaml", "database"}
+		}
+		for _, g := range gs {
+			if prev, dup := groups[g]; dup {
+				tb.Fatalf("install fixture: states %v and %v both set %s", prev, s, g)
+			}
+			groups[g] = s
+		}
+	}
+	for _, alone := range []InstallStateDirSeed{InstallSeedAbsent, InstallSeedEmpty} {
+		if _, ok := groups[alone.String()]; ok && len(seeds) > 1 {
+			tb.Fatalf("install fixture: %v combines with no other state, got %v", alone, seeds)
+		}
+	}
+
+	if _, ok := groups[InstallSeedAbsent.String()]; ok {
+		if err := os.RemoveAll(stateDir); err != nil {
+			tb.Fatalf("install fixture: %v", err)
+		}
+		return
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		tb.Fatalf("install fixture: %v", err)
+	}
+	// The database first: the instance-data state loads a corpus, which
+	// writes files of its own, and connectors.yaml goes on top.
+	if s, ok := groups["database"]; ok {
+		seedInstallDatabase(tb, stateDir, s)
+	}
+	if s, ok := groups["connectors.yaml"]; ok && s != InstallSeedInstanceDataNoConnectors {
+		source := filepath.Join(tb.TempDir(), "source.jsonl")
+		f := map[InstallStateDirSeed]ConnectorsFixture{
+			InstallSeedConnectorsNoInstance:       ConnectorsEmpty(),
+			InstallSeedConnectorsInstance:         ConnectorsSingle(source),
+			InstallSeedConnectorsDisabledInstance: ConnectorsSingleDisabled(source),
+			InstallSeedConnectorsInvalid:          ConnectorsInvalidUnparsable(),
+		}[s]
+		f.Write(tb, stateDir)
+	}
+	if _, ok := groups["visibility.yaml"]; ok {
+		InstallSeedEditedVisibility().Write(tb, stateDir)
+	}
+}
+
+// seedInstallDatabase creates stateDir's database in state s (a
+// database-group state).
+func seedInstallDatabase(tb testing.TB, stateDir string, s InstallStateDirSeed) {
+	tb.Helper()
+	switch s {
+	case InstallSeedDatabaseLatchUnset, InstallSeedDatabaseLatchSet, InstallSeedDatabaseUnreadable:
+		st, err := store.Open(stateDir)
+		if err != nil {
+			tb.Fatalf("install fixture: store.Open: %v", err)
+		}
+		if s == InstallSeedDatabaseLatchSet {
+			if _, err := st.SetEnforcementLatch(context.Background()); err != nil {
+				_ = st.Close()
+				tb.Fatalf("install fixture: SetEnforcementLatch: %v", err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			tb.Fatalf("install fixture: close store: %v", err)
+		}
+		if s == InstallSeedDatabaseUnreadable {
+			path := config.DBPath(stateDir)
+			if err := os.Chmod(path, 0); err != nil {
+				tb.Fatalf("install fixture: %v", err)
+			}
+			if fh, err := os.Open(path); err == nil {
+				_ = fh.Close()
+				tb.Fatalf("install fixture: %s is still readable at mode 000 (running as root?)", path)
+			}
+		}
+	case InstallSeedDatabasePreLatch:
+		seedInstallDatabaseAtVersion(tb, stateDir, InstallSeedPreLatchVersion)
+	case InstallSeedDatabase237ea59:
+		seedInstallDatabaseAtVersion(tb, stateDir, InstallSeed237ea59Version)
+	case InstallSeedDatabaseCorrupt:
+		if err := os.WriteFile(config.DBPath(stateDir), installSeedCorruptDatabase, 0o600); err != nil {
+			tb.Fatalf("install fixture: %v", err)
+		}
+	case InstallSeedInstanceDataNoConnectors:
+		h := Load(tb, Options{StateDir: stateDir, JSONL: &JSONLOptions{Instance: ConnectorsInstanceWork}})
+		if err := h.Close(); err != nil {
+			tb.Fatalf("install fixture: close store: %v", err)
+		}
+		ConnectorsAbsent().Write(tb, stateDir)
+	default:
+		tb.Fatalf("install fixture: %v is not a database state", s)
+	}
+}
+
+// installMigrationsDir is the store's migration directory, relative to
+// the module root.
+const installMigrationsDir = "internal/store/migrations"
+
+// seedInstallDatabaseAtVersion creates stateDir's database at schema
+// version: the store's own migration files, read from the module root
+// at run time, applied in order through version, each in one
+// transaction that also sets user_version, as store.Migrate applies
+// them. The connection takes store.Open's journal and foreign-key
+// pragmas. It fails tb unless the result is exactly at version and a
+// later migration exists (the state is older than the latest schema).
+func seedInstallDatabaseAtVersion(tb testing.TB, stateDir string, version int) {
+	tb.Helper()
+	root, err := moduleRootFromRuntime()
+	if err != nil {
+		tb.Fatalf("install fixture: %v", err)
+	}
+	dir := filepath.Join(root, filepath.FromSlash(installMigrationsDir))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		tb.Fatalf("install fixture: %v", err)
+	}
+	type migration struct {
+		version int
+		path    string
+	}
+	var ms []migration
+	for _, e := range entries {
+		prefix, _, ok := strings.Cut(e.Name(), "_")
+		if e.IsDir() || !ok || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		v, err := strconv.Atoi(prefix)
+		if err != nil {
+			tb.Fatalf("install fixture: migration %s: %v", e.Name(), err)
+		}
+		ms = append(ms, migration{v, filepath.Join(dir, e.Name())})
+	}
+	sort.Slice(ms, func(i, j int) bool { return ms[i].version < ms[j].version })
+	if len(ms) == 0 || ms[len(ms)-1].version <= version {
+		tb.Fatalf("install fixture: no migration after version %d in %s", version, dir)
+	}
+
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	db, err := sql.Open(store.DriverName, "file:"+config.DBPath(stateDir)+"?"+q.Encode())
+	if err != nil {
+		tb.Fatalf("install fixture: open database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	applied := 0
+	for _, m := range ms {
+		if m.version > version {
+			break
+		}
+		body, err := os.ReadFile(m.path)
+		if err != nil {
+			tb.Fatalf("install fixture: %v", err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			tb.Fatalf("install fixture: begin: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+			_ = tx.Rollback()
+			tb.Fatalf("install fixture: migration %s: %v", filepath.Base(m.path), err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", m.version)); err != nil {
+			_ = tx.Rollback()
+			tb.Fatalf("install fixture: set user_version: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			tb.Fatalf("install fixture: commit migration %s: %v", filepath.Base(m.path), err)
+		}
+		applied = m.version
+	}
+	if applied != version {
+		tb.Fatalf("install fixture: migrations reach version %d, want %d", applied, version)
+	}
+	if err := db.Close(); err != nil {
+		tb.Fatalf("install fixture: close database: %v", err)
+	}
+}
+
+// installDBName and installDBCompanions are the database file's name and
+// SQLite's -wal and -shm companions beside it.
+const installDBName = config.DBFileName
+
+var installDBCompanions = []string{installDBName + "-wal", installDBName + "-shm"}
+
+// SnapshotInstallStateDir snapshots a state directory to prove a
+// read-only classification left it unchanged. It is SnapshotDir with two
+// adjustments:
+//
+//   - While the database file exists, its -wal and -shm companions are
+//     left out: a read-only open creates them empty beside a database
+//     that lacks them (internal/store/readonly.go). With no database
+//     they are listed, so neither a database nor a companion may appear
+//     where none was.
+//   - A database file the test process cannot read is recorded by mode,
+//     inode, size and modification time instead of its content hash.
+func SnapshotInstallStateDir(tb testing.TB, stateDir string) DirSnapshot {
+	tb.Helper()
+	dbPath := filepath.Join(stateDir, installDBName)
+	info, err := os.Lstat(dbPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return SnapshotDir(tb, stateDir)
+	}
+	if err != nil {
+		tb.Fatalf("snapshot %s: %v", dbPath, err)
+	}
+	snap := SnapshotDir(tb, stateDir, append([]string{installDBName}, installDBCompanions...)...)
+	e := SnapshotEntry{Mode: info.Mode()}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		e.Inode = st.Ino
+	}
+	if content, err := os.ReadFile(dbPath); err == nil {
+		sum := sha256.Sum256(content)
+		e.SHA256 = hex.EncodeToString(sum[:])
+	} else if errors.Is(err, fs.ErrPermission) {
+		e.SHA256 = fmt.Sprintf("unreadable: %d bytes, modified %s", info.Size(), info.ModTime().Format(time.RFC3339Nano))
+	} else {
+		tb.Fatalf("snapshot %s: %v", dbPath, err)
+	}
+	snap.Entries[installDBName] = e
+	return snap
+}
+
 // InstallResult is one `make install` run.
 type InstallResult struct {
 	// ExitCode is make's exit status (2 when the recipe fails).
@@ -684,11 +1111,22 @@ func (f *InstallFixture) runInstall(t testing.TB, overrideDirs bool) InstallResu
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), installRunTimeout)
 	defer cancel()
+	if f.HelperBin != "" {
+		args = append(args, "RECALL_INSTALL_HELPER_BIN="+f.HelperBin)
+	}
 	cmd := exec.CommandContext(ctx, makeBin, args...)
 	cmd.Dir = f.Root
 	cmd.Env = f.installEnv(t)
 	if overrideDirs {
 		cmd.Env = append(cmd.Env, config.ConfigHomeEnvVar+"="+f.ConfigHome)
+	}
+	if f.HelperBin != "" {
+		// The helper is a recall process, so it gets the config
+		// isolation pins: RECALL_SECRETS_FILE empty, HOME and the
+		// config home test-owned. XDG_DATA_HOME stays unset, because it
+		// would move the Makefile's default state directory; HOME is
+		// test-owned anyway.
+		cmd.Env = append(cmd.Env, config.SecretsFileEnvVar+"=")
 	}
 	// Own process group, so a timeout kills make and every child it spawned.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

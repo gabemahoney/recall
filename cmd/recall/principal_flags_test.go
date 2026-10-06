@@ -18,9 +18,10 @@ package main
 //     an undeclared one;
 //   - both flags together: the fixed errCallerFlagsExclusive on every
 //     accepting command, whatever the values;
-//   - `recall serve`, `recall supervise …` and `recall secrets …` refuse
-//     either flag with the fixed errCallerFlagsNotAccepted before doing
-//     anything;
+//   - `recall serve`, `recall supervise …`, `recall secrets …` and the
+//     hidden `recall install …` refuse either flag with the fixed
+//     errCallerFlagsNotAccepted before doing anything (install's refusal
+//     also creates no state directory or database);
 //   - `--cursor` exemption on `query`, `poster list` and `poster lookup`:
 //     the flags are allowed alongside --cursor and never named as
 //     offenders.
@@ -397,8 +398,44 @@ func TestPrincipalFlags_SecretsRefuses(t *testing.T) {
 	}
 }
 
-// refusedFormsPF are the argv fragments serve, supervise and secrets
-// refuse: every supplied flag, declaring or not, and both together.
+// TestPrincipalFlags_InstallRefuses: the hidden `install` group and
+// `install visibility-config` refuse either flag before doing anything.
+// The state directory is absent, so a helper that got past the refusal
+// would create it with an empty visibility.yaml; and the refusal is not
+// recorded in the invocation log (the funnel exemption), so neither the
+// state directory nor its database appears.
+func TestPrincipalFlags_InstallRefuses(t *testing.T) {
+	commands := map[string][]string{
+		"install":                   {"install"},
+		"install visibility-config": {"install", "visibility-config"},
+	}
+	want := outcomePF{code: 1, stderr: "recall: " + errCallerFlagsNotAccepted.Error() + "\n"}
+	for cmdName, cmdArgs := range commands {
+		t.Run(cmdName, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "state")
+			d := newDeclarationPF(t)
+			for formName, form := range refusedFormsPF(d) {
+				for _, before := range []bool{true, false} {
+					args := []string{"--state-dir", stateDir}
+					if before {
+						args = append(append(args, form...), cmdArgs...)
+					} else {
+						args = append(append(args, cmdArgs...), form...)
+					}
+					if got := runPF(t, args...); got != want {
+						t.Errorf("%s (before command: %v): got %+v\nwant %+v", formName, before, got, want)
+					}
+				}
+			}
+			assertAbsent(t, "state directory", stateDir)
+		})
+	}
+}
+
+// refusedFormsPF are the argv fragments serve, supervise, secrets and
+// install refuse: every supplied flag, declaring or not, and both
+// together.
 func refusedFormsPF(d declarationPF) map[string][]string {
 	forms := d.declaringForms()
 	for name, f := range d.emptyForms() {

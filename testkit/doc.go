@@ -190,6 +190,24 @@
 // Options.Visibility. A pair is written with its own Write or WriteTo,
 // or passed to StartServe as its Connectors and Visibility.
 //
+// # The install fixture
+//
+// install_fixture.go runs the repo's real `make install` hermetically
+// against a throwaway checkout (InstallFixture, NewInstallFixture,
+// RunInstall, RunInstallDefaultDirs); its file comment lists every
+// helper. For install's visibility step (SR-16.1), InstallStateDirSeed
+// values (InstallSeedAbsent, InstallSeedEmpty, the InstallSeedConnectors*,
+// InstallSeedDatabase* and InstallSeedVisibilityEdited states and
+// InstallSeedInstanceDataNoConnectors) put a state directory into one
+// state each through SeedInstallStateDir, or InstallFixture.SeedStateDir
+// for the fixture's StateDir. SnapshotInstallStateDir is the "state
+// directory unchanged" snapshot around a read-only classification (it
+// leaves out the database's -wal and -shm companions while the database
+// exists). InstallFixture.HelperBin is the RECALL_INSTALL_HELPER_BIN the
+// runners pass; UseRecallHelper sets it to the testkit-built recall so
+// the step runs the real `recall install visibility-config`, and without
+// it the step runs the installed stand-in, which does nothing.
+//
 // # The poster performance dataset
 //
 // poster_perf_dataset.go is the shared poster performance dataset of
