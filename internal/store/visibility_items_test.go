@@ -23,12 +23,21 @@ package store
 //   - the semantic leg's restricted read (ListItems under a restriction,
 //     then KNN over those candidate IDs) pages past vec0MaxK within the
 //     visible population: more than vec0MaxK visible embedded items all
-//     come back once, in rank order, and no invisible one does.
+//     come back once, in rank order, and no invisible one does;
+//   - the annotate path's two primitives (SR-12.4 item 9):
+//     LookupItemByExternalIDWithin and AttachAnnotationsWithin. An item
+//     outside the restriction (including a NULL- or empty-scope item under
+//     any restriction) gives ErrNotFound with the same text as a
+//     nonexistent item, and a refused attach writes no annotation row; a
+//     visible item is looked up or annotated as unrestricted. The attach's
+//     visibility probe runs inside its write transaction, so a conversation
+//     move committed while the attach waits on the write lock is seen.
 //
 // Not here: chunk primitives (visibility_chunks_test.go), the core read
-// path x decision matrix (internal/core/visibility_test.go), the forget
-// path's decision handling (internal/serve/forget_visibility_test.go),
-// and unrestricted candidate-set KNN paging itself (modelid_test.go).
+// path x decision matrix, including core annotate by both reference forms
+// and status (internal/core/visibility_test.go), the forget path's
+// decision handling (internal/serve/forget_visibility_test.go), and
+// unrestricted candidate-set KNN paging itself (modelid_test.go).
 //
 // The seeding helper (seedVisStore) is the store-package visibility
 // fixture: package store cannot import testkit, so it is synthetic and
@@ -37,7 +46,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -885,4 +896,311 @@ func TestVisibilityItems_RestrictedKNNPagesPastVec0MaxK(t *testing.T) {
 			t.Fatalf("SemanticSearch: %s", d)
 		}
 	})
+}
+
+// visNoSuchItemID is an item ID no seeded row has, and visNoSuchExternalID
+// an external ID no seeded row has under any source.
+const (
+	visNoSuchItemID     int64 = 1 << 40
+	visNoSuchExternalID       = "vis-no-such-item"
+)
+
+// itemVis returns the seeded item with the given seedVisStore row name.
+func (fx *visFixture) itemVis(t *testing.T, name string) coretype.Item {
+	t.Helper()
+	for _, it := range fx.Items {
+		if it.ExternalID == "vis-"+name {
+			return it.Item
+		}
+	}
+	t.Fatalf("no seeded item %s", name)
+	return coretype.Item{}
+}
+
+// visAnnRow is one annotations row as stored.
+type visAnnRow struct {
+	ID, ItemID int64
+	Kind, Key  string
+	Value      sql.NullString
+	AttachedAt int64
+}
+
+// annotationRowsVis returns every annotations row (tags and key/value
+// entries alike; the table holds both) by ID, read straight from the
+// table, with no restriction.
+func annotationRowsVis(t *testing.T, fx *visFixture) []visAnnRow {
+	t.Helper()
+	rows, err := fx.S.db.QueryContext(fx.Ctx, `SELECT id, item_id, kind, key, value, attached_at FROM annotations ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read annotations: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]visAnnRow, 0)
+	for rows.Next() {
+		var r visAnnRow
+		if err := rows.Scan(&r.ID, &r.ItemID, &r.Kind, &r.Key, &r.Value, &r.AttachedAt); err != nil {
+			t.Fatalf("scan annotation: %v", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read annotations: %v", err)
+	}
+	return out
+}
+
+// visibleUnder reports whether the seeded item id is visible under a case
+// exposing visible (nil: unrestricted, every seeded item).
+func (fx *visFixture) visibleUnder(id int64, visible []ConversationKey) bool {
+	if visible == nil {
+		return slices.Contains(fx.allIDs(), id)
+	}
+	return slices.Contains(fx.idsIn(visible...), id)
+}
+
+// TestVisibilityItems_AttachAnnotationsWithinHonoursRestriction crosses the
+// attach primitive with every restriction shape and every seeded item, plus
+// a nonexistent item ID. AttachAnnotations (the restriction-free call) is
+// the control row.
+//
+// Each attach carries a fresh tag and a fresh key/value entry, and, for an
+// item that already has a tag, that tag first. An invisible item returns
+// ErrNotFound with the nonexistent item's exact text, a zero result (not an
+// Existed outcome for the tag it already has), and leaves the annotations
+// table row-for-row unchanged. A visible item gets exactly the fresh tag and
+// entry rows, stamped by the store clock, and Existed for its existing tag.
+func TestVisibilityItems_AttachAnnotationsWithinHonoursRestriction(t *testing.T) {
+	fx := seedVisStore(t)
+	attachedAt := time.Unix(1_800_000_000, 0).UTC()
+	fx.S.SetClock(func() time.Time { return attachedAt })
+
+	_, notFound := fx.S.AttachAnnotations(fx.Ctx, visNoSuchItemID, []string{"vis-probe"}, nil)
+	if !errors.Is(notFound, ErrNotFound) {
+		t.Fatalf("AttachAnnotations(nonexistent) err = %v, want ErrNotFound", notFound)
+	}
+
+	type attachFunc func(itemID int64, tags []string, entries []AnnotationEntry) (AttachAnnotationsResult, error)
+	cases := []struct {
+		name    string
+		visible []ConversationKey
+		attach  attachFunc
+	}{
+		{"AttachAnnotations", nil, func(id int64, tags []string, entries []AnnotationEntry) (AttachAnnotationsResult, error) {
+			return fx.S.AttachAnnotations(fx.Ctx, id, tags, entries)
+		}},
+	}
+	for _, rc := range visRestrictionCases() {
+		cases = append(cases, struct {
+			name    string
+			visible []ConversationKey
+			attach  attachFunc
+		}{"AttachAnnotationsWithin/" + rc.name, rc.visible, func(id int64, tags []string, entries []AnnotationEntry) (AttachAnnotationsResult, error) {
+			return fx.S.AttachAnnotationsWithin(fx.Ctx, id, tags, entries, rc.r)
+		}})
+	}
+
+	type target struct {
+		name string
+		id   int64
+	}
+	targets := []target{{"nonexistent item", visNoSuchItemID}}
+	for _, it := range fx.Items {
+		targets = append(targets, target{it.ExternalID, it.ID})
+	}
+
+	n := 0
+	for _, c := range cases {
+		for _, tg := range targets {
+			n++
+			fresh := fmt.Sprintf("vis-attach-%d", n)
+			t.Run(c.name+"/"+tg.name, func(t *testing.T) {
+				tags := []string{fresh}
+				wantTags := []AttachOutcome{{}}
+				if existing, ok := fx.Tags[tg.id]; ok {
+					tags = []string{existing, fresh}
+					wantTags = []AttachOutcome{{Existed: true}, {}}
+				}
+				entries := []AnnotationEntry{{Key: "vis-attach-key", Value: fresh}}
+
+				before := annotationRowsVis(t, fx)
+				res, err := c.attach(tg.id, tags, entries)
+				after := annotationRowsVis(t, fx)
+
+				if !fx.visibleUnder(tg.id, c.visible) {
+					if !errors.Is(err, ErrNotFound) || err.Error() != notFound.Error() {
+						t.Fatalf("err = %v, want ErrNotFound with the nonexistent item's text %q", err, notFound)
+					}
+					if res.TagOutcomes != nil || res.EntryOutcomes != nil {
+						t.Fatalf("result = %+v, want the zero result", res)
+					}
+					if !slices.Equal(after, before) {
+						t.Fatalf("annotations changed by a refused attach:\nbefore %+v\nafter  %+v", before, after)
+					}
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("attach: %v", err)
+				}
+				if !slices.Equal(res.TagOutcomes, wantTags) || !slices.Equal(res.EntryOutcomes, []AttachOutcome{{}}) {
+					t.Fatalf("outcomes = %+v, want tags %+v and one new entry", res, wantTags)
+				}
+				if len(after) != len(before)+2 || !slices.Equal(after[:len(before)], before) {
+					t.Fatalf("annotations: before %+v, after %+v; want exactly two rows appended", before, after)
+				}
+				added := after[len(before):]
+				want := []visAnnRow{
+					{ID: added[0].ID, ItemID: tg.id, Kind: "tag", Key: fresh, AttachedAt: attachedAt.Unix()},
+					{ID: added[1].ID, ItemID: tg.id, Kind: "kv", Key: "vis-attach-key", Value: sql.NullString{String: fresh, Valid: true}, AttachedAt: attachedAt.Unix()},
+				}
+				if !slices.Equal(added, want) {
+					t.Fatalf("appended rows = %+v, want %+v", added, want)
+				}
+			})
+		}
+	}
+}
+
+// TestVisibilityItems_LookupItemByExternalIDWithinHonoursRestriction
+// crosses the external-ID lookup with every restriction shape and every
+// seeded item, plus a nonexistent external ID and a seeded external ID under
+// the other source. LookupItemByExternalID (the restriction-free call) is
+// the control row. A visible item comes back as seeded; an invisible one,
+// including the NULL- and empty-scope items under every restriction, gives
+// a zero item and ErrNotFound with the nonexistent external ID's exact text.
+func TestVisibilityItems_LookupItemByExternalIDWithinHonoursRestriction(t *testing.T) {
+	fx := seedVisStore(t)
+
+	_, notFound := fx.S.LookupItemByExternalID(fx.Ctx, visSourceA, visNoSuchExternalID)
+	if !errors.Is(notFound, ErrNotFound) {
+		t.Fatalf("LookupItemByExternalID(nonexistent) err = %v, want ErrNotFound", notFound)
+	}
+
+	type lookupFunc func(source, externalID string) (coretype.Item, error)
+	cases := []struct {
+		name    string
+		visible []ConversationKey
+		lookup  lookupFunc
+	}{
+		{"LookupItemByExternalID", nil, func(source, externalID string) (coretype.Item, error) {
+			return fx.S.LookupItemByExternalID(fx.Ctx, source, externalID)
+		}},
+	}
+	for _, rc := range visRestrictionCases() {
+		cases = append(cases, struct {
+			name    string
+			visible []ConversationKey
+			lookup  lookupFunc
+		}{"LookupItemByExternalIDWithin/" + rc.name, rc.visible, func(source, externalID string) (coretype.Item, error) {
+			return fx.S.LookupItemByExternalIDWithin(fx.Ctx, source, externalID, rc.r)
+		}})
+	}
+
+	type target struct {
+		name, source, externalID string
+		id                       int64 // 0: no such item
+	}
+	targets := []target{
+		{"nonexistent external ID", visSourceA, visNoSuchExternalID, 0},
+		{"external ID under the other source", visSourceB, fx.itemVis(t, "a1-old").ExternalID, 0},
+	}
+	for _, it := range fx.Items {
+		targets = append(targets, target{it.ExternalID, string(it.Source), it.ExternalID, it.ID})
+	}
+
+	for _, c := range cases {
+		for _, tg := range targets {
+			t.Run(c.name+"/"+tg.name, func(t *testing.T) {
+				got, err := c.lookup(tg.source, tg.externalID)
+				if tg.id == 0 || !fx.visibleUnder(tg.id, c.visible) {
+					if !errors.Is(err, ErrNotFound) || err.Error() != notFound.Error() {
+						t.Fatalf("err = %v, want ErrNotFound with the nonexistent external ID's text %q", err, notFound)
+					}
+					if got.ID != 0 || got.ExternalID != "" || got.Text != "" {
+						t.Fatalf("item = %+v, want the zero item", got)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("lookup: %v", err)
+				}
+				for _, it := range fx.Items {
+					if it.ID != tg.id {
+						continue
+					}
+					if got.ID != it.ID || got.Source != it.Source || got.ExternalID != it.ExternalID || got.Scope != it.Scope || got.Text != it.Text {
+						t.Fatalf("item = %+v, want seeded %+v", got, it.Item)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestVisibilityItems_AttachProbeSharesWriteTransaction pins that the
+// attach's visibility probe runs inside its write transaction, not before
+// it. A concurrent writer holds the write lock while it moves a1-mid (an
+// untagged A1 item) to conversation A2, and commits only once the attach,
+// restricted to A1, is waiting on the lock: a1-mid is visible in the
+// committed state when the attach starts and invisible once it can write.
+// A probe made before the transaction would read A1 and then write onto an
+// item that is no longer visible; the probe inside it reads A2, refuses
+// with ErrNotFound, and the annotations table is unchanged.
+func TestVisibilityItems_AttachProbeSharesWriteTransaction(t *testing.T) {
+	fx := seedVisStore(t)
+	mid := fx.itemVis(t, "a1-mid")
+	before := annotationRowsVis(t, fx)
+
+	mover, err := fx.S.db.BeginTx(fx.Ctx, nil)
+	if err != nil {
+		t.Fatalf("begin mover: %v", err)
+	}
+	defer func() { _ = mover.Rollback() }()
+	if _, err := mover.ExecContext(fx.Ctx, `UPDATE items SET scope = ? WHERE id = ?`, visScope2, mid.ID); err != nil {
+		t.Fatalf("move a1-mid: %v", err)
+	}
+
+	type attachResult struct {
+		res AttachAnnotationsResult
+		err error
+	}
+	done := make(chan attachResult, 1)
+	go func() {
+		res, err := fx.S.AttachAnnotationsWithin(fx.Ctx, mid.ID,
+			[]string{"vis-toctou"}, []AnnotationEntry{{Key: "vis-toctou", Value: "v"}},
+			RestrictToConversations([]ConversationKey{visConvA1}))
+		done <- attachResult{res, err}
+	}()
+
+	// The mover holds one connection; the attach holds a second while it
+	// waits on the write lock (busy timeout), so it is blocked once two are
+	// in use. Poll, bounded well inside the busy timeout.
+	deadline := time.Now().Add(BusyTimeout / 2)
+	for fx.S.db.Stats().InUse < 2 {
+		select {
+		case r := <-done:
+			t.Fatalf("attach finished (%+v, %v) before the mover committed; it must wait on the write lock", r.res, r.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("attach never took a connection to wait on the write lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := mover.Commit(); err != nil {
+		t.Fatalf("commit mover: %v", err)
+	}
+
+	var r attachResult
+	select {
+	case r = <-done:
+	case <-time.After(2 * BusyTimeout):
+		t.Fatalf("attach did not return after the mover committed")
+	}
+	if !errors.Is(r.err, ErrNotFound) {
+		t.Fatalf("attach err = %v (result %+v), want ErrNotFound: the probe must see the committed move", r.err, r.res)
+	}
+	if after := annotationRowsVis(t, fx); !slices.Equal(after, before) {
+		t.Fatalf("annotations changed by a refused attach:\nbefore %+v\nafter  %+v", before, after)
+	}
 }

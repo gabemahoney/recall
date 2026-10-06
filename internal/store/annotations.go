@@ -76,7 +76,8 @@ type AttachAnnotationsResult struct {
 // (empty/whitespace tag, empty key) is the caller's responsibility —
 // the store trusts its input shape and only enforces FK plus the
 // annotations.kind CHECK. This split keeps the store single-purpose:
-// core.Annotate is the one production surface that ever calls it, and
+// core.Annotate (through AttachAnnotationsWithin) is the one production
+// surface that ever calls it, and
 // the validation lives with the user-facing error messages.
 //
 // Ordering: tags are processed before entries; within each slice,
@@ -85,6 +86,19 @@ type AttachAnnotationsResult struct {
 // behavior match the cross-call behavior — attaching [T,T] once has
 // the same on-disk result as attaching T twice.
 func (s *Store) AttachAnnotations(ctx context.Context, itemID int64, tags []string, entries []AnnotationEntry) (AttachAnnotationsResult, error) {
+	return s.AttachAnnotationsWithin(ctx, itemID, tags, entries, Unrestricted())
+}
+
+// AttachAnnotationsWithin is AttachAnnotations under a conversation
+// restriction (SR-12.4 item 9, the caller annotate). The restriction is
+// applied by the existence probe, inside the write transaction and ahead
+// of every write, so an item outside a restricted set returns ErrNotFound
+// exactly as a nonexistent item does and no row is written. Because the
+// probe shares the transaction with the inserts, the visibility check and
+// the write see one snapshot (the same TOCTOU discipline as the existence
+// check itself). Unrestricted issues the same SQL, and returns the same
+// error texts, as AttachAnnotations always has.
+func (s *Store) AttachAnnotationsWithin(ctx context.Context, itemID int64, tags []string, entries []AnnotationEntry, r ConversationRestriction) (AttachAnnotationsResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AttachAnnotationsResult{}, fmt.Errorf("store.AttachAnnotations: begin: %w", err)
@@ -94,8 +108,16 @@ func (s *Store) AttachAnnotations(ctx context.Context, itemID int64, tags []stri
 	// FK backstop: pre-check the parent row so the caller gets
 	// ErrNotFound rather than a raw driver constraint error. The FK on
 	// annotations.item_id would still reject a bad insert on its own.
+	// Under a restriction the same probe is the visibility check: an
+	// invisible item is indistinguishable from a missing one.
+	probeQ := `SELECT 1 FROM items WHERE id = ?`
+	probeArgs := []any{itemID}
+	if pred, pargs := r.sqlPredicate("source", "scope"); pred != "" {
+		probeQ += " AND " + pred
+		probeArgs = append(probeArgs, pargs...)
+	}
 	var probe int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM items WHERE id = ?`, itemID).Scan(&probe)
+	err = tx.QueryRowContext(ctx, probeQ, probeArgs...).Scan(&probe)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AttachAnnotationsResult{}, ErrNotFound
 	}

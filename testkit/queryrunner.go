@@ -433,7 +433,7 @@ func applySetupAnnotations(ctx context.Context, h *Handle, entry QueryEntry) str
 			Ref:     core.ItemRefByExternal(SourceSlackfake, step.Item),
 			Tags:    append([]string(nil), step.Tags...),
 			Entries: entries,
-		})
+		}, OpenVisibility)
 		if err != nil {
 			return fmt.Sprintf(
 				"setup_annotations[%d] (item=%q): core.Annotate: %v",

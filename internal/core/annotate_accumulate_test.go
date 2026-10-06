@@ -91,7 +91,7 @@ func TestAnnotate_MultiCallerAccumulate(t *testing.T) {
 		Ref:     core.ItemRefByID(target.ID),
 		Tags:    []string{"caller-a-tag"},
 		Entries: []core.AnnotateEntry{{Key: "reviewer", Value: "alice"}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("caller A: %v", err)
 	}
 	// Caller B — different tags and entries.
@@ -99,7 +99,7 @@ func TestAnnotate_MultiCallerAccumulate(t *testing.T) {
 		Ref:     core.ItemRefByID(target.ID),
 		Tags:    []string{"caller-b-tag"},
 		Entries: []core.AnnotateEntry{{Key: "reviewer", Value: "bob"}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("caller B: %v", err)
 	}
 
@@ -148,13 +148,13 @@ func TestAnnotate_SameKeyDifferentValueAccumulates(t *testing.T) {
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByID(target.ID),
 		Entries: []core.AnnotateEntry{{Key: "label", Value: "v1"}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByID(target.ID),
 		Entries: []core.AnnotateEntry{{Key: "label", Value: "v2"}},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestAnnotate_DuplicateTagIsIdempotentNoOp(t *testing.T) {
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(target.ID),
 		Tags: []string{"dup-tag"},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	rowsBefore := readAnnotations2b(t, h.Store.DB(), target.ID)
@@ -218,7 +218,7 @@ func TestAnnotate_DuplicateTagIsIdempotentNoOp(t *testing.T) {
 	res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(target.ID),
 		Tags: []string{"dup-tag"},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestAnnotate_DuplicateEntryIsIdempotentNoOp(t *testing.T) {
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByID(target.ID),
 		Entries: []core.AnnotateEntry{{Key: "owner", Value: "carol"}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	rowsBefore := readAnnotations2b(t, h.Store.DB(), target.ID)
@@ -275,7 +275,7 @@ func TestAnnotate_DuplicateEntryIsIdempotentNoOp(t *testing.T) {
 	res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByID(target.ID),
 		Entries: []core.AnnotateEntry{{Key: "owner", Value: "carol"}},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -312,7 +312,7 @@ func TestAnnotate_EmptyCallRejected(t *testing.T) {
 
 	_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref: core.ItemRefByID(target.ID),
-	})
+	}, testkit.OpenVisibility)
 	if err == nil {
 		t.Fatalf("expected EmptyAnnotateError, got nil")
 	}
@@ -345,7 +345,7 @@ func TestAnnotate_EmptyTagRejected(t *testing.T) {
 			_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 				Ref:  core.ItemRefByID(target.ID),
 				Tags: []string{"good-tag", tc.tag},
-			})
+			}, testkit.OpenVisibility)
 			if err == nil {
 				t.Fatalf("expected error, got nil")
 			}
@@ -387,7 +387,7 @@ func TestAnnotate_EmptyKeyRejected(t *testing.T) {
 			{Key: "good-key", Value: "v"},
 			{Key: "", Value: "also-bad"},
 		},
-	})
+	}, testkit.OpenVisibility)
 	if err == nil {
 		t.Fatalf("expected error, got nil")
 	}
@@ -425,7 +425,7 @@ func TestAnnotate_EmptyValueSucceeds(t *testing.T) {
 		Entries: []core.AnnotateEntry{
 			{Key: "seen", Value: ""},
 		},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Annotate: %v", err)
 	}
@@ -469,27 +469,27 @@ func TestAnnotate_NeverEnqueuesPendingWork(t *testing.T) {
 		Ref:     core.ItemRefByID(target.ID),
 		Tags:    []string{"queue-check-tag"},
 		Entries: []core.AnnotateEntry{{Key: "qc-key", Value: "qc-val"}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("Annotate success sweep: %v", err)
 	}
 	// Duplicate (idempotent no-op).
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(target.ID),
 		Tags: []string{"queue-check-tag"},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("Annotate duplicate sweep: %v", err)
 	}
 	// Validation failure.
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref: core.ItemRefByID(target.ID),
-	}); err == nil {
+	}, testkit.OpenVisibility); err == nil {
 		t.Fatalf("empty-call sweep: expected rejection, got nil")
 	}
 	// Resolution failure.
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(9_999_999),
 		Tags: []string{"queue-check-tag"},
-	}); err == nil {
+	}, testkit.OpenVisibility); err == nil {
 		t.Fatalf("unknown-id sweep: expected rejection, got nil")
 	}
 

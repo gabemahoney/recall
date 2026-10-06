@@ -95,7 +95,8 @@ llama-server sidecars carry the `release` build tag and run only through
   a new one.
 - **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
   test that calls `core.Query`, `core.QueryPage`,
-  `core.QueryPageStateDir` or `serve.ForgetSlackChannel` with the open
+  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`,
+  `core.Status` or `serve.ForgetSlackChannel` with the open
   decision passes `testkit.OpenVisibility`, never its own
   `core.OpenVisibility()`. Visibility tests build restricted and empty
   decisions only through `core.RestrictedVisibility`, with conversation

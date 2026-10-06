@@ -135,7 +135,7 @@ func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, editReachExternalID),
 		Tags:    []string{editReachTag},
 		Entries: []core.AnnotateEntry{{Key: editReachKVK, Value: editReachKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate: %v", err)
 	}
 

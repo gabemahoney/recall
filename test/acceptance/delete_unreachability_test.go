@@ -171,14 +171,14 @@ func TestAcceptance_DeleteUnreachabilityMatrix(t *testing.T) {
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, deleteReachDeletedExternalID),
 		Tags:    []string{deleteReachDeletedTag},
 		Entries: []core.AnnotateEntry{{Key: deleteReachDeletedKVK, Value: deleteReachDeletedKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (deleted): %v", err)
 	}
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, deleteReachSiblingExternalID),
 		Tags:    []string{deleteReachSiblingTag},
 		Entries: []core.AnnotateEntry{{Key: deleteReachSiblingKVK, Value: deleteReachSiblingKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (sibling): %v", err)
 	}
 

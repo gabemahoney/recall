@@ -417,13 +417,13 @@ func TestAnnotate_CascadeOnItemDeleteViaProductionWritePath(t *testing.T) {
 			{Key: annotateKeyIM, Value: annotateValueIM},
 			{Key: annotateKeyIMEmpty, Value: ""},
 		},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate(drop): %v", err)
 	}
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(keep.ID),
 		Tags: []string{annotateTagIM},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate(keep): %v", err)
 	}
 

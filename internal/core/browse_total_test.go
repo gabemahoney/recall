@@ -155,7 +155,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPath(t *testing.T) {
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByID(it.ID),
 			Tags: []string{tag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("Annotate item %d: %v", it.ID, err)
 		}
 		pickedIDs = append(pickedIDs, it.ID)
@@ -443,7 +443,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPathStableAcrossPages(t *testing.T) 
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByID(it.ID),
 			Tags: []string{tag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("Annotate item %d: %v", it.ID, err)
 		}
 		tagged++

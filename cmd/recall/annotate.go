@@ -122,7 +122,12 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
-			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req,
+			// SR-12.1 visibility decision: the CLI annotate's one seam
+			// for it. Until callers are resolved (Epics 12-13 substitute
+			// the caller's decision here) it is the explicit open
+			// decision. Core enforces it, after the access gate.
+			vis := core.OpenVisibility()
+			res, err := core.AnnotateStateDir(cmd.Context(), stateDir, req, vis,
 				core.WithWriteDeployment(deployment),
 				core.WithIngestAvailability(av.Provider),
 			)

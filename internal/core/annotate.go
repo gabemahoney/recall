@@ -7,7 +7,8 @@ package core
 //
 // # Discipline
 //
-//   - Annotate touches the store only, through Store.AttachAnnotations.
+//   - Annotate touches the store only, through
+//     Store.LookupItemByExternalIDWithin and Store.AttachAnnotationsWithin.
 //     It does NOT enqueue pending work, does NOT invoke the embedder,
 //     and does NOT touch canonical items / FTS / vec0 rows. Annotation
 //     changes filterability only — the canonical row, FTS content, and
@@ -182,8 +183,8 @@ func (e *ItemNotFoundByExternalIDError) Unwrap() error { return ErrItemNotFound 
 var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 
 // AnnotateOption tunes one Annotate invocation. Variadic-option shape
-// so pre-E15 callers (test entry points, in-process invocations) keep
-// the two-argument call site while surface bindings (CLI, MCP)
+// so callers that need no gate (test entry points, in-process
+// invocations) pass no options, while surface bindings (CLI, MCP)
 // thread the SR-8 ingest-refusal gate through WithIngestAvailability.
 type AnnotateOption func(*annotateConfig)
 
@@ -225,7 +226,17 @@ func WithIngestAvailability(c IngestChecker) AnnotateOption {
 // ingest entry point returns — most importantly, the byte-identical
 // "upgrade in progress" text the query gate produces when an upgrade is
 // in flight (E15 D4 gate reuse).
-func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...AnnotateOption) (AnnotateResult, error) {
+//
+// vis is the caller's visibility decision (SR-12.1, SR-12.4 item 9),
+// required: the SR-11.3 access gate runs first, then the zero Visibility
+// (no decision) fails closed with *MissingVisibilityError, both before the
+// ingest gate, validation and any store access. Under a restricted
+// decision an item outside the visible set is not found: by either
+// reference form it returns the same typed not-found, with the same text,
+// as a nonexistent item, and nothing is written. The check rides inside
+// the write transaction (Store.AttachAnnotationsWithin's existence probe),
+// and the external-ID resolution is restricted too.
+func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visibility, opts ...AnnotateOption) (AnnotateResult, error) {
 	var cfg annotateConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -234,6 +245,13 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 	// validation, item-reference resolution and any store access. No-op
 	// in open mode.
 	if err := checkAccessGate(cfg.deployment); err != nil {
+		return AnnotateResult{}, err
+	}
+	// SR-12.1 missing-decision check: right after the access gate, before
+	// the ingest gate and any store access. restr is the one conversion of
+	// the decision both store calls below receive.
+	restr, err := vis.StoreRestriction()
+	if err != nil {
 		return AnnotateResult{}, err
 	}
 	// SR-8 ingest-refusal gate (E15 D4). Runs FIRST so a caller hitting
@@ -273,7 +291,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 	// 3) Resolve the item reference. Distinct typed not-found errors
 	//    name which reference form was used; callers can switch on
 	//    either the concrete type or the shared ErrItemNotFound.
-	itemID, err := resolveItemRef(ctx, s, req.Ref)
+	itemID, err := resolveItemRef(ctx, s, req.Ref, restr)
 	if err != nil {
 		return AnnotateResult{}, err
 	}
@@ -284,12 +302,15 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 	//    step 3's resolution and this attach surfaces as the typed
 	//    not-found rather than an FK constraint error. Any
 	//    ErrNotFound out of AttachAnnotations is translated into
-	//    the reference-form-specific typed error below.
+	//    the reference-form-specific typed error below. The probe also
+	//    applies the visibility restriction, so an item the caller cannot
+	//    see is the same not-found as a missing one, and is checked in
+	//    the same transaction as the writes.
 	entries := make([]store.AnnotationEntry, len(req.Entries))
 	for i, e := range req.Entries {
 		entries[i] = store.AnnotationEntry{Key: e.Key, Value: e.Value}
 	}
-	attached, err := s.AttachAnnotations(ctx, itemID, req.Tags, entries)
+	attached, err := s.AttachAnnotationsWithin(ctx, itemID, req.Tags, entries, restr)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return AnnotateResult{}, notFoundForRef(req.Ref, itemID)
@@ -323,9 +344,17 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, opts ...
 // internal/store directly (SR-7.1). The variadic opts thread through
 // verbatim — the CLI passes WithIngestAvailability to inherit the
 // SR-8 gate in a standalone `recall annotate` process.
-func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, opts ...AnnotateOption) (AnnotateResult, error) {
+//
+// vis is the required visibility decision, passed through to Annotate.
+// The access gate and then the missing-decision check both refuse before
+// the store is opened, so a refused call creates no database.
+func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest, vis Visibility, opts ...AnnotateOption) (AnnotateResult, error) {
 	// The access gate refuses before the store is opened.
 	if err := annotateAccessGate(opts); err != nil {
+		return AnnotateResult{}, err
+	}
+	// So does a missing decision.
+	if _, err := vis.StoreRestriction(); err != nil {
 		return AnnotateResult{}, err
 	}
 	s, err := store.Open(stateDir)
@@ -333,7 +362,7 @@ func AnnotateStateDir(ctx context.Context, stateDir string, req AnnotateRequest,
 		return AnnotateResult{}, err
 	}
 	defer func() { _ = s.Close() }()
-	return Annotate(ctx, s, req, opts...)
+	return Annotate(ctx, s, req, vis, opts...)
 }
 
 // notFoundForRef maps a store-level ErrNotFound (raised from inside
@@ -359,7 +388,14 @@ func notFoundForRef(ref ItemRef, resolvedID int64) error {
 // references return ErrInvalidItemRef; a well-formed reference to a
 // missing item returns the reference-form-specific typed not-found
 // error.
-func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef) (int64, error) {
+//
+// restr is the caller's conversation restriction. The external-ID lookup
+// applies it, so an invisible item resolves to the same typed not-found as
+// a nonexistent one. This lookup runs before the write transaction; it is
+// not the enforcement point on its own: the existence probe inside
+// AttachAnnotationsWithin re-applies the restriction in the transaction
+// for both reference forms.
+func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef, restr store.ConversationRestriction) (int64, error) {
 	switch ref.Kind {
 	case ItemRefInternalID:
 		if ref.ID <= 0 {
@@ -380,7 +416,7 @@ func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef) (int64, er
 		if ref.Source == "" || ref.ExternalID == "" {
 			return 0, fmt.Errorf("%w: external_id requires both source and external_id", ErrInvalidItemRef)
 		}
-		it, err := s.LookupItemByExternalID(ctx, ref.Source, ref.ExternalID)
+		it, err := s.LookupItemByExternalIDWithin(ctx, ref.Source, ref.ExternalID, restr)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return 0, &ItemNotFoundByExternalIDError{Source: ref.Source, ExternalID: ref.ExternalID}

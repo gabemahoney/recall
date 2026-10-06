@@ -1,7 +1,8 @@
 # Read-path visibility
 
-Scope: the visibility decision every core message read takes, where it
-is enforced, and the rules it holds on each read path. The decision is
+Scope: the visibility decision every core message read, annotate and
+status takes, where it is enforced, and the rules it holds on each
+path. The decision is
 defined in [`internal/core`](../../internal/core/visibility.go); the
 store-level restriction it converts to is in
 [`internal/store`](../../internal/store/visibility.go). Who the caller
@@ -11,11 +12,6 @@ The deployment modes, the enforcement latch and the access gate's
 refusal order are in
 [ingester.md §1i](ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
 and are not repeated here.
-
-Coverage is being built up per read path. The item legs, the chunk
-legs, the query surfaces and the operator forget path enforce the
-decision today. Annotate and status message counts are listed as
-pending in the [inventory](#9-inventory) and do not enforce it yet.
 
 ---
 
@@ -40,28 +36,37 @@ decision. They are separate inputs to a read.
 
 ## 2. Fail closed
 
-`core.Query`, `core.QueryPage` and `core.QueryPageStateDir` take the
-decision as a required parameter, as does the operator forget path
+`core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
+`core.Annotate` and `core.AnnotateStateDir` take the decision as a
+required parameter, as does the operator forget path
 (`serve.ForgetSlackChannel`). Given no decision, each returns
 `*core.MissingVisibilityError` (which unwraps to
 `core.ErrVisibilityMissing`) and reads no data. Its text is fixed and
 carries no message-derived data and no conversation identifier. It is
 not an access refusal: it does not unwrap to `core.ErrAccessRefused`.
 
+`core.Status` also takes the decision as a required parameter, but
+status always answers, so a missing decision is never an error there.
+Status treats it like a restricted decision and withholds its
+message-derived numbers (§9). It is never read as open.
+
 ## 3. Check order
 
-On every query entry point:
+On every query and annotate entry point:
 
 1. The access gate runs first
    ([ingester.md §1i, The refusal order](ingester.md#the-refusal-order)).
 2. The missing-decision check runs right after it.
-3. Everything else follows: request validation, cursor decode, the
-   availability gate, opening the store and any data read.
+3. Everything else follows. On query: request validation, cursor
+   decode, the availability gate, opening the store and any data read.
+   On annotate: the ingest gate, request validation, reference
+   resolution and the write.
 
-`QueryPageStateDir` runs both checks before it opens the store, so a
-refused call creates no database. An open decision never bypasses the
-access gate; it only decides which rows a read that passed the gate
-may see.
+`QueryPageStateDir` and `AnnotateStateDir` run both checks before they
+open the store, so a refused call creates no database. A refusing
+deployment returns its access refusal whatever decision is passed. An
+open decision never bypasses the access gate; it only decides which
+rows a read that passed the gate may see.
 
 The operator forget path has no access gate. Its decision is checked
 before argument validation and before the store is opened.
@@ -74,12 +79,16 @@ conversion (`Visibility.StoreRestriction`), and passes the
 resulting `store.ConversationRestriction` to every store call on the
 read path.
 
-Surface bindings (the serve query closure behind both MCP transports,
-the CLI query command), the operator forget command and the eval
-`score-probe` tool only choose which decision to pass. They compute no
+Surface bindings only choose which decision to pass: the serve query,
+annotate and status closures behind both MCP transports, the CLI
+`query`, `annotate` and `status` commands, the operator forget command
+and the eval `score-probe` tool. Each has one seam where the decision
+is chosen, alongside any deployment option, and none computes
 visibility. Every one of them passes the explicit open decision today,
-so user-visible behaviour is the same as without the decision. Both
-surfaces reach the same core entry points, as
+so user-visible behaviour is the same as without the decision. The
+stdio MCP transport is a bridge that forwards every tool call to the
+serve process, so it reaches the same serve closures and holds no
+visibility logic. Both surfaces reach the same core entry points, as
 [Surface parity](engineering-best-practices.md#surface-parity)
 requires.
 
@@ -202,14 +211,92 @@ under-deliver when `max_total` is near the result count, and can report
 `more_beyond_budget` false when more remains. That is a budget bug
 unrelated to visibility (b.vwm).
 
-## 8. Cursors
+## 8. Annotate
+
+Annotate is the one caller write, and it reads to find its target, so
+it takes the decision too. Under a restricted or empty decision:
+
+- **Invisible looks nonexistent.** Annotating an item outside the
+  visible set, by internal ID or by (source, external ID), returns the
+  same reference-form-specific typed not-found as a nonexistent item,
+  with byte-identical text. The text echoes only the reference the
+  caller passed.
+- **The check is inside the write transaction.** The restriction is
+  applied by the existence probe that opens the write transaction
+  (`AttachAnnotationsWithin`), ahead of every insert, so the visibility
+  check and the write see one snapshot. The external-ID resolution
+  (`LookupItemByExternalIDWithin`) also applies it, before the
+  transaction; the in-transaction probe re-checks for both reference
+  forms, so it is the enforcement point.
+- **Nothing is written.** A not-found annotate inserts no tag or entry
+  row.
+
+Under the open decision the probe and the lookup add no SQL, and every
+result and error text is unchanged. The unrestricted
+`AttachAnnotations` (test setup only) and `LookupItemByExternalID`
+(workers, propagate, ingest) remain for non-caller paths and read every
+row.
+
+## 9. Status
+
+Status reports state, not messages. Its only message-derived numbers
+are the upgrade re-embed done and total counts.
+
+- **Open** is exactly the provider's status, with the deployment's
+  mode and config problem when a deployment is passed.
+- **Restricted, empty or missing** withholds those counts. The upgrade
+  block keeps `in_progress` and reports done and total as 0, so the key
+  set is unchanged. A query or ingest reason derived from the upgrade
+  collapses to the bare `upgrade in progress`. Other reasons are
+  unchanged.
+- **Under every decision**, the deployment's mode and config problem,
+  the supervisor block and connector health pass through unchanged.
+  None of them is message-derived.
+- **Status always answers.** No decision makes it fail or refuse.
+
+The provider's status is never mutated; the withholding works on a
+copy. Caller-scoped status rows are not covered here. The query
+refusal and annotate ingest-refusal texts still carry the upgrade done
+and total counts under every decision; withholding them there is
+caller-scoped status work and is not covered here (§10).
+
+## 10. Error text
+
+No caller-reachable error on a read path, annotate or the forget path
+carries message-derived data (item text, metadata, author) or the
+source or scope of a conversation the caller cannot see. An error may
+echo caller input (such as the reference in annotate's not-found) only
+where its text is identical for an invisible and a nonexistent item.
+
+Every error constructed or wrapped on the query, chunk, annotate,
+status and forget paths in core, store and serve was audited against
+this rule, and, with the one known exception below, none breaks it:
+
+- the access refusals are fixed config or caller texts;
+- the fail-closed error is fixed text and does not wrap them;
+- validation and cursor errors echo only caller input;
+- not-found texts are built from the caller's reference, never from a
+  row;
+- the chunkify hydration error (§7) carries internal row IDs of a
+  visible chunk only, and is the same for a missing and an invisible
+  constituent;
+- store errors are fixed texts or wrap the operation name and an
+  underlying error, never row data.
+
+The one known exception: the query refusal and annotate
+ingest-refusal texts still carry the upgrade done and total counts
+under every decision. Those counts are message-derived and status
+withholds them (§9); withholding them in these texts is caller-scoped
+status work and is not covered here.
+
+## 11. Cursors
 
 Cursors carry no visibility (SR-12.5). A decision holds no caller
 identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
 with that call, whoever presents the cursor.
 
-## 9. Inventory
+## 12. Inventory
 
 ### Paths that take a decision
 
@@ -223,15 +310,13 @@ with that call, whoever presents the cursor.
 | Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
-| `Annotate` / `AnnotateStateDir` | Takes no decision yet | Pending |
-| `Status` message counts | Takes no decision yet | Pending |
-| MCP query (serve closure, both transports) and CLI `query` | Pass open; core enforces | Enforced in core |
+| `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
+| `Status` upgrade counts | `core.Status` withholds them unless the decision is open | Enforced |
+| MCP query, annotate and status (serve closures, both transports) and CLI `query`, `annotate`, `status` | Pass open; core enforces | Enforced in core |
 | Operator forget (`recall ingest slack forget` → `serve.ForgetSlackChannel` → `ListItemIdentifiersBySourceScopeWithin`) | Enumeration WHERE | Enforced; command passes open |
 | Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
 
-The stdio MCP transport is a bridge that forwards every tool call to
-the serve process, so it reaches the same serve closure and holds no
-query logic.
+The stdio MCP bridge reaches the same serve closures (§4).
 
 ### Paths that deliberately take no decision
 
@@ -253,3 +338,30 @@ they take no decision and read through the unrestricted zero value:
   `ChunksByIDsWithin` and the two restricted snapshot readers);
 - the write-only `query_log` and `invocation_log` tables, which no
   read path returns.
+
+## 13. How it is verified
+
+- **`internal/core/visibility_test.go`** holds the read path ×
+  decision table: every path above under the open, restricted and
+  empty decisions, and the missing decision's fail-closed place in the
+  check order, on the item legs, the chunk legs, annotate and
+  status. It pins visible-only counts, invisible equal to nonexistent
+  (pages, not-found errors and texts), the check order, nothing written
+  on a refused or not-found annotate, the status withholding with open
+  byte-identical, error text free of message data, and KNN past 4096
+  and `max_total` at the max int under restriction.
+  `TestVisibility_CoversEverySR124Path` maps SR-12.4 items 1–12 to
+  their coverage. It fails if a core path (items 1–10) names no table
+  group, if a surface or operator path (items 11–12) names no existing
+  test file, or if a table group serves no item.
+- **`internal/store/visibility_items_test.go`** and
+  **`internal/store/visibility_chunks_test.go`** pin the store
+  restriction on each primitive: the zero value unrestricted, empty
+  never widening, restriction before `LIMIT` and KNN, the constituent
+  filter, the snapshot readers, and the annotate probe and external-ID
+  lookup, including that the probe shares the write transaction.
+- **`internal/serve/forget_visibility_test.go`** pins the operator
+  forget path.
+- The open-mode acceptance tests (`test/acceptance`: cross-surface
+  parity, MCP annotate and status) pin that the surfaces, passing open,
+  are unchanged.

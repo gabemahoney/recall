@@ -2,8 +2,9 @@ package core
 
 // The visibility decision (SR-12.1, SR-12.4, SR-12.5).
 //
-// Every core read entry point (Query, QueryPage, QueryPageStateDir) takes
-// a Visibility as a required parameter. A decision is one of two things:
+// Every core read entry point (Query, QueryPage, QueryPageStateDir), the
+// caller write (Annotate, AnnotateStateDir) and Status take a Visibility
+// as a required parameter. A decision is one of two things:
 //
 //   - open (OpenVisibility): an explicit choice meaning every row is
 //     visible, today's behaviour;
@@ -14,7 +15,9 @@ package core
 // The zero Visibility is "no decision". It is never read as open: an
 // entry point that receives it returns *MissingVisibilityError before any
 // data read. Open mode is itself an explicit decision; there is no
-// implicit see-everything default.
+// implicit see-everything default. Status is the one exception to the
+// error: it always answers (SR-14.1), so it treats a missing decision like
+// a restricted one and withholds its message-derived numbers instead.
 //
 // # Where it is enforced
 //

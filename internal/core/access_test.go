@@ -168,7 +168,7 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 				gate.Close()
 				opts = append(opts, core.WithIngestAvailability(gate))
 			}
-			res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{Ref: ref, Tags: []string{tag}}, opts...)
+			res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{Ref: ref, Tags: []string{tag}}, testkit.OpenVisibility, opts...)
 			return !reflect.DeepEqual(res, core.AnnotateResult{}), err
 		}
 	}
@@ -305,7 +305,7 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 			return err
 		}},
 		{"annotate with nothing to attach and no store", func() error {
-			_, err := core.Annotate(ctx, nil, core.AnnotateRequest{Ref: core.ItemRefByID(-1)}, core.WithWriteDeployment(d))
+			_, err := core.Annotate(ctx, nil, core.AnnotateRequest{Ref: core.ItemRefByID(-1)}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 		{"query page state-dir form", func() error {
@@ -313,7 +313,7 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 			return err
 		}},
 		{"annotate state-dir form", func() error {
-			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, core.WithWriteDeployment(d))
+			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 	}

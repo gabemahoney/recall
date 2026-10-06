@@ -205,12 +205,26 @@ func (s *Store) ListItemIdentifiersBySourceScopeWithin(ctx context.Context, sour
 // (source, external ID) or ErrNotFound. Annotations are not populated —
 // use ListItems with WithAnnotations when the caller needs them.
 func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID string) (coretype.Item, error) {
-	row := s.db.QueryRowContext(ctx, `
+	return s.LookupItemByExternalIDWithin(ctx, source, externalID, Unrestricted())
+}
+
+// LookupItemByExternalIDWithin is LookupItemByExternalID under a
+// conversation restriction (SR-12.4 item 9, annotate's external-ID
+// reference). The restriction is applied in the same statement, so an
+// item outside a restricted set yields exactly what a nonexistent one
+// yields: ErrNotFound. Unrestricted issues the same SQL, and returns the
+// same error texts, as LookupItemByExternalID always has.
+func (s *Store) LookupItemByExternalIDWithin(ctx context.Context, source, externalID string, r ConversationRestriction) (coretype.Item, error) {
+	q := `
 		SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
 		FROM items
-		WHERE source = ? AND external_id = ?`,
-		source, externalID,
-	)
+		WHERE source = ? AND external_id = ?`
+	args := []any{source, externalID}
+	if pred, pargs := r.sqlPredicate("source", "scope"); pred != "" {
+		q += " AND " + pred
+		args = append(args, pargs...)
+	}
+	row := s.db.QueryRowContext(ctx, q, args...)
 	it, err := scanItem(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return coretype.Item{}, ErrNotFound

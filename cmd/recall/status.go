@@ -78,7 +78,12 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
-			status := core.Status(cmd.Context(), av.Provider, core.WithStatusDeployment(deployment))
+			// SR-12.1 visibility decision: the CLI status's one seam for
+			// it. Until callers are resolved (Epics 12-13 substitute the
+			// caller's decision here) it is the explicit open decision,
+			// under which status is unchanged.
+			vis := core.OpenVisibility()
+			status := core.Status(cmd.Context(), av.Provider, vis, core.WithStatusDeployment(deployment))
 			if asJSON {
 				return renderStatusJSON(stdout, status)
 			}

@@ -79,7 +79,7 @@ func loadPreDrainEI(t *testing.T) *testkit.Handle {
 // Every test in this file uses it — no direct-SQL annotation seeding.
 func annotateEI(t *testing.T, h *testkit.Handle, req core.AnnotateRequest) core.AnnotateResult {
 	t.Helper()
-	res, err := core.Annotate(context.Background(), h.Store, req)
+	res, err := core.Annotate(context.Background(), h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Annotate: %v", err)
 	}

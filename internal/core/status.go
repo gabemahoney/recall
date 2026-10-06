@@ -32,6 +32,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/availability"
 )
@@ -55,15 +56,27 @@ type StatusProvider interface {
 // provider. Bindings (MCP recall_status, CLI `recall
 // status`) call this rather than availability.Probes.Status directly
 // so the core stays the single import surface every binding shares
-// (SR-7.2). The core does no work here beyond delegating; the fan-out
-// discipline (concurrency, per-probe timeouts, aggregation) is owned
-// by the availability package.
+// (SR-7.2). The core adds only the deployment state and the
+// visibility withholding described below; the fan-out discipline
+// (concurrency, per-probe timeouts, aggregation) is owned by the
+// availability package.
 //
 // opts add the deployment state (WithStatusDeployment): the mode and
 // any config problem, present only in a connector deployment or under a
 // config error (SR-14.2). Without it, or in open mode, the status is
 // exactly the provider's (SR-14.1).
-func Status(ctx context.Context, prov StatusProvider, opts ...StatusOption) availability.Status {
+//
+// vis is the caller's visibility decision (SR-12.1, SR-12.4 item 10),
+// required. Status always answers (SR-14.1): a missing decision is never
+// an error, and it is never read as open. Under the open decision the
+// status is exactly the provider's status, with the deployment's mode
+// and config problem when a deployment is passed. Under any other
+// decision (restricted, empty or missing) the status carries no
+// message-derived number: the upgrade re-embed done and total counts are
+// withheld (see withholdUpgradeCounts). The mode, config problem,
+// supervisor block and connector health are not message-derived and pass
+// through unchanged under every decision.
+func Status(ctx context.Context, prov StatusProvider, vis Visibility, opts ...StatusOption) availability.Status {
 	var cfg statusConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -85,7 +98,46 @@ func Status(ctx context.Context, prov StatusProvider, opts ...StatusOption) avai
 		st.Mode = cfg.deployment.Mode()
 		st.ConfigProblem = cfg.deployment.StatusConfigProblem()
 	}
+	if !vis.IsOpen() {
+		st = withholdUpgradeCounts(st)
+	}
 	return st
+}
+
+// withholdUpgradeCounts removes the only message-derived numbers status
+// carries, the upgrade re-embed done and total counts, for a caller whose
+// decision is not open (SR-12.4 item 10):
+//
+//   - the upgrade block keeps in_progress and reports done and total as
+//     0, the values the block carries before the upgrade has counted its
+//     work, so the JSON key set is unchanged;
+//   - a path reason derived from the upgrade (availability.FormatUpgradeReason,
+//     "upgrade in progress: re-embedded X of Y") falls back to the bare
+//     availability.ReasonUpgradeInProgress, the reason
+//     FormatUpgradeReason itself renders when no total is known.
+//
+// Every other field is returned as is. st is a value, and the upgrade
+// block is replaced rather than written through, so the provider's
+// status is never mutated.
+func withholdUpgradeCounts(st availability.Status) availability.Status {
+	if st.Upgrade != nil {
+		st.Upgrade = &availability.UpgradeProgress{InProgress: st.Upgrade.InProgress}
+	}
+	st.Query.Reason = withholdUpgradeReason(st.Query.Reason)
+	st.Ingest.Reason = withholdUpgradeReason(st.Ingest.Reason)
+	return st
+}
+
+// withholdUpgradeReason maps an upgrade-derived reason to the bare
+// availability.ReasonUpgradeInProgress and returns any other reason
+// unchanged. Every upgrade reason starts with that prefix
+// (availability.FormatUpgradeReason is their one producer), and anything
+// after it is the progress fragment.
+func withholdUpgradeReason(reason string) string {
+	if strings.HasPrefix(reason, availability.ReasonUpgradeInProgress) {
+		return availability.ReasonUpgradeInProgress
+	}
+	return reason
 }
 
 // StatusOption tunes one Status call.

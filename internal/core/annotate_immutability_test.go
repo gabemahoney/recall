@@ -264,7 +264,7 @@ func TestAnnotate_CanonicalRowFTSVecUnchanged(t *testing.T) {
 			{Key: annotateKeyIM, Value: annotateValueIM},
 			{Key: annotateKeyIMEmpty, Value: ""},
 		},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Annotate: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestAnnotate_ImmutabilityHoldsAcrossMultipleAttaches(t *testing.T) {
 		{Ref: core.ItemRefByID(target.ID), Tags: []string{annotateTagIM}},
 	}
 	for i, req := range calls {
-		if _, err := core.Annotate(ctx, h.Store, req); err != nil {
+		if _, err := core.Annotate(ctx, h.Store, req, testkit.OpenVisibility); err != nil {
 			t.Fatalf("core.Annotate[%d]: %v", i, err)
 		}
 	}

@@ -197,14 +197,14 @@ func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, windowEditExternalID),
 		Tags:    []string{windowEditTag},
 		Entries: []core.AnnotateEntry{{Key: windowEditKVK, Value: windowEditKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (edit target): %v", err)
 	}
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, windowDeleteExternalID),
 		Tags:    []string{windowDelTag},
 		Entries: []core.AnnotateEntry{{Key: windowDelKVK, Value: windowDelKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (delete target): %v", err)
 	}
 

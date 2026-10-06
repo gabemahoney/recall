@@ -44,13 +44,53 @@ package core_test
 //     has its own fixture (TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK),
 //     and a store whose visible chunk has an invisible constituent its own
 //     test (TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent).
-//   - The annotate and status rows come from the Task that enforces them
-//     there.
+//   - t2.4oh.9c.cx, annotate and status. TestVisibility_AnnotateTable:
+//     Annotate and AnnotateStateDir, by internal and by external ID, on a
+//     visible item, an item invisible by scope, one invisible by source
+//     and a nonexistent item, under every decision, with and without a
+//     refusing deployment. An item the decision does not admit gives the
+//     same typed not-found, with the same full text, as the same
+//     reference into an empty store, and writes nothing; an admitted item
+//     is annotated exactly as under open; absent fails closed; a refusing
+//     deployment refuses every decision; and the check order (access
+//     gate, missing decision, then the ingest gate, validation and the
+//     store). TestVisibility_StatusTable: an upgrade in progress under
+//     every decision, with no deployment, a connector deployment and a
+//     config error: open is exactly today's status; any other decision
+//     withholds the done and total counts from the upgrade block and the
+//     path reasons and changes nothing else. Caller-scoped status rows are
+//     Epic 14's.
+//
+// Coverage of SR-12.4 (visCoverageV, checked by
+// TestVisibility_CoversEverySR124Path), path by path:
+//
+//  1. QueryPage, QueryPageStateDir and browse total_matching: the
+//     read-path table's item legs, counts, cursors and check order.
+//  2. Query (browse): the item legs and the check order.
+//  3. The lexical item leg: the item legs and the invisible filter rows.
+//  4. The semantic item leg, KNN paging past 4096 and unembedded
+//     candidates: the item legs, the KNN and max-int rows, and
+//     TestVisibility_RestrictedSemanticPagesPastVec0MaxK.
+//  5. Hybrid: the item legs, the KNN and max-int rows.
+//  6. chunkify: the chunk legs and
+//     TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent.
+//  7. The chunk lexical leg: the chunk legs, the outrank and capped-fetch
+//     rows.
+//  8. The chunk semantic leg: the chunk legs, the outrank rows and
+//     TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK.
+//  9. Annotate: the annotate table.
+//  10. Status: the status table.
+//  11. The surfaces (MCP handlers, the serve closures, the stdio bridge,
+//     the CLI commands) are not rows here: each passes the explicit open
+//     decision to core, so open-mode parity pins them
+//     (test/acceptance/cross_surface_*, mcp_annotate_test.go and the
+//     status_* acceptance tests).
+//  12. The operator forget path: internal/serve/forget_visibility_test.go.
 //
 // runVisRowsV checks on EVERY row, including rows later Tasks add, that
 // no returned error text contains message text or an identifier of a
-// conversation invisible under the row's decision. No row repeats that
-// check.
+// conversation invisible under the row's decision, apart from what the
+// row's own request supplied (visRowV.echoes). No row repeats that check.
 //
 // Not here: store-level restriction semantics
 // (internal/store/visibility_items_test.go), the operator forget path
@@ -66,8 +106,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"hash/fnv"
 	"math"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -386,16 +430,20 @@ func decisionsV() []visDecisionV {
 // visRowV is one row. run performs the read, makes the row's own
 // assertions and returns the error the read returned (nil if none);
 // decision is what the read ran under, which tells the runner what is
-// invisible.
+// invisible. echoes are strings the row's own request carries that an
+// error may echo back (an annotate reference's source and external ID):
+// the caller supplied them, so echoing them reveals nothing.
 type visRowV struct {
 	name     string
 	decision visDecisionV
 	run      func(t *testing.T) error
+	echoes   []string
 }
 
 // runVisRowsV runs every row as a subtest, then checks the returned
-// error's text against the fixture: no message text, and no identifier of
-// a conversation invisible under the row's decision.
+// error's text, less the row's echoes, against the fixture: no message
+// text, and no identifier of a conversation invisible under the row's
+// decision.
 func runVisRowsV(t *testing.T, fx *visFixtureV, rows []visRowV) {
 	t.Helper()
 	for _, r := range rows {
@@ -404,12 +452,35 @@ func runVisRowsV(t *testing.T, fx *visFixtureV, rows []visRowV) {
 			if err == nil {
 				return
 			}
+			text := err.Error()
+			for _, e := range r.echoes {
+				if e != "" {
+					text = strings.ReplaceAll(text, e, "")
+				}
+			}
 			for _, needle := range fx.leakNeedlesV(r.decision) {
-				if strings.Contains(err.Error(), needle) {
+				if strings.Contains(text, needle) {
 					t.Errorf("error text %q contains %q, message text or an invisible conversation's identifier", err.Error(), needle)
 				}
 			}
 		})
+	}
+}
+
+// visGroupV is a named row group of a table test over fixture type F. Each
+// table's groups are a package-level list, so the coverage check
+// (TestVisibility_CoversEverySR124Path) can see every group by name.
+type visGroupV[F any] struct {
+	name string
+	rows func(F) []visRowV
+}
+
+// runVisGroupsV runs each group as a subtest of its rows over fx, with
+// base as the runner's fixture.
+func runVisGroupsV[F any](t *testing.T, fx F, base *visFixtureV, groups []visGroupV[F]) {
+	t.Helper()
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) { runVisRowsV(t, base, g.rows(fx)) })
 	}
 }
 
@@ -573,23 +644,20 @@ func assertMissingV(t *testing.T, err error) {
 // The table
 // ---------------------------------------------------------------------------
 
+// readPathGroupsV are TestVisibility_ReadPathTable's row groups.
+var readPathGroupsV = []visGroupV[*visFixtureV]{
+	{"item legs", itemLegRowsV},
+	{"visible-only counts", countRowsV},
+	{"invisible filter matches nonexistent", invisibleFilterRowsV},
+	{"KNN past 4096 under restriction", knnPastLimitRowsV},
+	{"max_total at max int under restriction", maxIntRowsV},
+	{"cursors", cursorRowsV},
+	{"check order", checkOrderRowsV},
+}
+
 func TestVisibility_ReadPathTable(t *testing.T) {
 	fx := loadVisFixtureV(t)
-	groups := []struct {
-		name string
-		rows func(*visFixtureV) []visRowV
-	}{
-		{"item legs", itemLegRowsV},
-		{"visible-only counts", countRowsV},
-		{"invisible filter matches nonexistent", invisibleFilterRowsV},
-		{"KNN past 4096 under restriction", knnPastLimitRowsV},
-		{"max_total at max int under restriction", maxIntRowsV},
-		{"cursors", cursorRowsV},
-		{"check order", checkOrderRowsV},
-	}
-	for _, g := range groups {
-		t.Run(g.name, func(t *testing.T) { runVisRowsV(t, fx, g.rows(fx)) })
-	}
+	runVisGroupsV(t, fx, fx, readPathGroupsV)
 }
 
 // itemLegRowsV: entry point x mode x decision, with no deployment and
@@ -1622,23 +1690,20 @@ func (fx *visChunkFixtureV) visibleKeysV(t *testing.T, leg visChunkLegV, d visDe
 // Chunk legs: the table
 // ---------------------------------------------------------------------------
 
+// chunkLegGroupsV are TestVisibility_ChunkLegTable's row groups.
+var chunkLegGroupsV = []visGroupV[*visChunkFixtureV]{
+	{"chunk legs", chunkLegRowsV},
+	{"invisible chunk outranks the visible one", chunkOutrankRowsV},
+	{"capped chunk FTS fetch under restriction", chunkCappedFetchRowsV},
+	{"visible-only counts", chunkCountRowsV},
+	{"invisible filter matches nonexistent", chunkInvisibleFilterRowsV},
+	{"max_total at max int under restriction", chunkMaxIntRowsV},
+	{"cursors", chunkCursorRowsV},
+}
+
 func TestVisibility_ChunkLegTable(t *testing.T) {
 	fx := loadVisChunkFixtureV(t)
-	groups := []struct {
-		name string
-		rows func(*visChunkFixtureV) []visRowV
-	}{
-		{"chunk legs", chunkLegRowsV},
-		{"invisible chunk outranks the visible one", chunkOutrankRowsV},
-		{"capped chunk FTS fetch under restriction", chunkCappedFetchRowsV},
-		{"visible-only counts", chunkCountRowsV},
-		{"invisible filter matches nonexistent", chunkInvisibleFilterRowsV},
-		{"max_total at max int under restriction", chunkMaxIntRowsV},
-		{"cursors", chunkCursorRowsV},
-	}
-	for _, g := range groups {
-		t.Run(g.name, func(t *testing.T) { runVisRowsV(t, fx.visFixtureV, g.rows(fx)) })
-	}
+	runVisGroupsV(t, fx, fx.visFixtureV, chunkLegGroupsV)
 }
 
 // chunkLegRowsV: entry point x leg x decision. Absent fails closed and
@@ -2285,4 +2350,851 @@ func TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent(t *testing.T) {
 		}
 	}
 	runVisRowsV(t, fx, rows)
+}
+
+// ---------------------------------------------------------------------------
+// Annotate (t2.4oh.9c.cx): fixture
+// ---------------------------------------------------------------------------
+
+const (
+	// visAnnotSeedTagV and visAnnotKeyV=visAnnotSeedValueV are on every
+	// existing target before any row runs, so a row that annotates
+	// reports one new and one existing input of each kind.
+	visAnnotSeedTagV   = "visibility-annotate-seeded"
+	visAnnotKeyV       = "visibility-annotate-key"
+	visAnnotSeedValueV = "seeded"
+
+	// visAnnotMissingExtV is an external ID no store holds.
+	visAnnotMissingExtV = "vis-annot-nonexistent"
+)
+
+// visAnnotTargetV is an item an annotate row names.
+type visAnnotTargetV struct {
+	name       string
+	id         int64
+	key        core.ConversationKey
+	externalID string
+	exists     bool
+}
+
+// visAnnotFormsV are the two reference forms.
+var visAnnotFormsV = []string{"by internal ID", "by external ID"}
+
+// ref is the reference to tg in form.
+func (tg visAnnotTargetV) ref(form string) core.ItemRef {
+	if form == "by internal ID" {
+		return core.ItemRefByID(tg.id)
+	}
+	return core.ItemRefByExternal(tg.key.Source, tg.externalID)
+}
+
+// visAnnotFixtureV is the annotate rows' fixture: a store the rows write
+// to, the items they name, and an empty twin store in which every
+// reference is to a nonexistent item.
+type visAnnotFixtureV struct {
+	*visFixtureV
+	targets []visAnnotTargetV
+	twin    *testkit.Handle
+	seq     int // numbers each row's own tag and value
+}
+
+// loadVisAnnotFixtureV loads the corpus channels ChannelSearchQualityAlpha
+// (the visible conversation) and ChannelSearchQualityBeta, plus one item
+// under otherSourceV in the visible channel's scope, and seeds the seed
+// tag and entry on the targets: an item of the visible conversation, one
+// apart from it only by scope, one only by source, and a nonexistent
+// item. Annotate reads no vector, so nothing is embedded.
+func loadVisAnnotFixtureV(t *testing.T) *visAnnotFixtureV {
+	t.Helper()
+	ctx := context.Background()
+	h := testkit.Load(t, testkit.Options{Channels: []string{testkit.ChannelSearchQualityAlpha, testkit.ChannelSearchQualityBeta}})
+	other, err := h.Store.InsertItem(ctx, coretype.Item{
+		Source:     otherSourceV,
+		ExternalID: "vis-annot-other-1",
+		Scope:      visibleConvV.Scope,
+		Timestamp:  time.Date(2027, 5, 1, 12, 0, 0, 0, time.UTC),
+		Author:     "visibility-table-author",
+		SourceRef:  "visibility-annotate-ref-other-1",
+		Text:       "visibility annotate item under another source",
+	})
+	if err != nil {
+		t.Fatalf("InsertItem: %v", err)
+	}
+	fx := &visAnnotFixtureV{visFixtureV: newVisFixtureV(t, h), twin: testkit.OpenEmptyStore(t)}
+	pick := func(key core.ConversationKey) coretype.Item {
+		t.Helper()
+		for _, it := range fx.items {
+			if keyOfV(it) == key {
+				return it
+			}
+		}
+		t.Fatalf("premise: no item in %v", key)
+		return coretype.Item{}
+	}
+	var maxID int64
+	for _, it := range fx.items {
+		maxID = max(maxID, it.ID)
+	}
+	vis := pick(visibleConvV)
+	scope := pick(core.ConversationKey{Source: testkit.SourceSlackfake, Scope: testkit.ChannelSearchQualityBeta})
+	fx.targets = []visAnnotTargetV{
+		{"visible item", vis.ID, keyOfV(vis), vis.ExternalID, true},
+		{"item invisible by scope", scope.ID, keyOfV(scope), scope.ExternalID, true},
+		{"item invisible by source", other.ID, keyOfV(other), other.ExternalID, true},
+		{"nonexistent item", maxID + 1000, core.ConversationKey{Source: testkit.SourceSlackfake}, visAnnotMissingExtV, false},
+	}
+	for i, tg := range fx.targets {
+		if admits := visibleDecisionV.admits(tg.key); admits != (i == 0) {
+			t.Fatalf("premise: %s is visible under %q: %v", tg.name, visibleDecisionV.name, admits)
+		}
+		if !tg.exists {
+			if _, err := h.Store.LookupItemByExternalID(ctx, tg.key.Source, tg.externalID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("premise: %s resolves by external ID (%v)", tg.name, err)
+			}
+			continue
+		}
+		if _, err := h.Store.AttachAnnotations(ctx, tg.id, []string{visAnnotSeedTagV}, []store.AnnotationEntry{{Key: visAnnotKeyV, Value: visAnnotSeedValueV}}); err != nil {
+			t.Fatalf("seed %s: %v", tg.name, err)
+		}
+	}
+	return fx
+}
+
+// visAnnotEntryV is one annotate entry point, run against h.
+type visAnnotEntryV struct {
+	name string
+	run  func(h *testkit.Handle, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error)
+}
+
+// annotEntriesV is the annotate entry-point axis.
+func annotEntriesV() []visAnnotEntryV {
+	ctx := context.Background()
+	return []visAnnotEntryV{
+		{"Annotate", func(h *testkit.Handle, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+			return core.Annotate(ctx, h.Store, req, vis, opts...)
+		}},
+		{"AnnotateStateDir", func(h *testkit.Handle, req core.AnnotateRequest, vis core.Visibility, opts ...core.AnnotateOption) (core.AnnotateResult, error) {
+			return core.AnnotateStateDir(ctx, h.StateDir, req, vis, opts...)
+		}},
+	}
+}
+
+// nextRequestV is a request for ref carrying a tag and an entry of the
+// row's own, then the seed tag and entry, and the pair filters that
+// select an item carrying the row's own tag and entry.
+func (fx *visAnnotFixtureV) nextRequestV(ref core.ItemRef) (core.AnnotateRequest, []core.KV) {
+	fx.seq++
+	tag := fmt.Sprintf("visibility-annotate-tag-%d", fx.seq)
+	value := fmt.Sprintf("visibility-annotate-value-%d", fx.seq)
+	req := core.AnnotateRequest{
+		Ref:     ref,
+		Tags:    []string{tag, visAnnotSeedTagV},
+		Entries: []core.AnnotateEntry{{Key: visAnnotKeyV, Value: value}, {Key: visAnnotKeyV, Value: visAnnotSeedValueV}},
+	}
+	return req, []core.KV{{Key: tag}, {Key: visAnnotKeyV, Value: value, ValueSet: true}}
+}
+
+// annotationRowsV is every annotations row, in id order.
+func annotationRowsV(t *testing.T, s *store.Store) []string {
+	t.Helper()
+	rows, err := s.DB().QueryContext(context.Background(),
+		`SELECT id, item_id, kind, key, COALESCE(value, '<null>'), attached_at FROM annotations ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read annotations: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var id, item, at int64
+		var kind, key, value string
+		if err := rows.Scan(&id, &item, &kind, &key, &value, &at); err != nil {
+			t.Fatalf("scan annotation: %v", err)
+		}
+		out = append(out, fmt.Sprintf("%d|%d|%s|%s|%s|%d", id, item, kind, key, value, at))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read annotations: %v", err)
+	}
+	return out
+}
+
+// pairHitsV is, for each pair, what an open browse filtered to it
+// delivers: the item IDs carrying the annotation.
+func (fx *visAnnotFixtureV) pairHitsV(t *testing.T, pairs []core.KV) string {
+	t.Helper()
+	out := make([][]int64, len(pairs))
+	for i, p := range pairs {
+		f, err := core.NewFilter(core.FilterSpec{Pairs: []core.KV{p}})
+		if err != nil {
+			t.Fatalf("NewFilter: %v", err)
+		}
+		envs, err := core.Query(context.Background(), fx.h.Store, core.QueryRequest{Filter: f, K: core.MaxK, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility)
+		if err != nil {
+			t.Fatalf("pair browse: %v", err)
+		}
+		out[i] = slices.Sorted(slices.Values(visReadV{envs: envs}.ids(t)))
+	}
+	return fmt.Sprint(out)
+}
+
+// assertNotFoundLikeV checks err is the typed not-found want, the same
+// reference's error from a store without the item: same type, same
+// fields and the same full text.
+func assertNotFoundLikeV(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(want, core.ErrItemNotFound) {
+		t.Fatalf("premise: the empty store's error %T (%v) is not a not-found", want, want)
+	}
+	if err == nil {
+		t.Fatalf("err = nil, want %T (%v)", want, want)
+	}
+	if !errors.Is(err, core.ErrItemNotFound) || !reflect.DeepEqual(err, want) {
+		t.Errorf("err = %T %+v, want the nonexistent item's %T %+v", err, err, want, want)
+	}
+	if err.Error() != want.Error() {
+		t.Errorf("error text %q differs from the nonexistent item's %q", err.Error(), want.Error())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Annotate: the table
+// ---------------------------------------------------------------------------
+
+// annotateGroupsV are TestVisibility_AnnotateTable's row groups.
+var annotateGroupsV = []visGroupV[*visAnnotFixtureV]{
+	{"annotate", annotateRowsV},
+	{"check order", annotateCheckOrderRowsV},
+}
+
+func TestVisibility_AnnotateTable(t *testing.T) {
+	fx := loadVisAnnotFixtureV(t)
+	runVisGroupsV(t, fx, fx.visFixtureV, annotateGroupsV)
+}
+
+// annotateRowsV: entry point x reference form x target x decision, with
+// no deployment and with a refusing one. A refusing deployment refuses
+// every decision, absent included; otherwise absent fails closed. A
+// target the decision does not admit (and a nonexistent one under every
+// decision) gives the error the same request gives against the empty
+// twin store, a nonexistent item's, both under the row's decision and
+// under open: the decision changes no not-found text. None of these
+// returns a result,
+// writes an annotations row or changes what an open pair browse
+// delivers. An admitted target is annotated: one new and one existing tag
+// and entry, the same result under the restricted decision as under
+// open, two rows written and the open pair browse delivering the item.
+func annotateRowsV(fx *visAnnotFixtureV) []visRowV {
+	refusing := core.WithWriteDeployment(core.Deployment{Kind: core.DeploymentConnector})
+	var rows []visRowV
+	for _, e := range annotEntriesV() {
+		for _, form := range visAnnotFormsV {
+			for _, tg := range fx.targets {
+				for _, d := range decisionsV() {
+					for _, refused := range []bool{false, true} {
+						name := e.name + "/" + form + "/" + tg.name + "/" + d.name
+						if refused {
+							name += "/refusing deployment"
+						}
+						ref := tg.ref(form)
+						rows = append(rows, visRowV{name: name, decision: d, echoes: []string{ref.Source, ref.ExternalID}, run: func(t *testing.T) error {
+							req, pairs := fx.nextRequestV(ref)
+							annBefore, hitsBefore := annotationRowsV(t, fx.h.Store), fx.pairHitsV(t, pairs)
+							if hitsBefore != fmt.Sprint([][]int64{nil, nil}) {
+								t.Fatalf("premise: the row's own annotation is already on %s", hitsBefore)
+							}
+							var opts []core.AnnotateOption
+							if refused {
+								opts = append(opts, refusing)
+							}
+							res, err := e.run(fx.h, req, d.vis, opts...)
+							annAfter, hitsAfter := annotationRowsV(t, fx.h.Store), fx.pairHitsV(t, pairs)
+
+							if !refused && !d.absent() && tg.exists && d.admits(tg.key) {
+								if err != nil {
+									t.Fatalf("annotate: %v", err)
+								}
+								want := core.AnnotateResult{
+									ItemID:          tg.id,
+									NewTags:         req.Tags[:1],
+									ExistingTags:    req.Tags[1:],
+									NewEntries:      req.Entries[:1],
+									ExistingEntries: req.Entries[1:],
+								}
+								if !reflect.DeepEqual(res, want) {
+									t.Errorf("result %+v, want %+v", res, want)
+								}
+								if len(annAfter) != len(annBefore)+2 || !slices.Equal(annAfter[:len(annBefore)], annBefore) {
+									t.Errorf("annotations went from %d to %d row(s); want the earlier rows kept and two added", len(annBefore), len(annAfter))
+								}
+								if w := fmt.Sprint([][]int64{{tg.id}, {tg.id}}); hitsAfter != w {
+									t.Errorf("open pair browse delivers %s after the annotate, want %s", hitsAfter, w)
+								}
+								return nil
+							}
+
+							switch {
+							case refused:
+								assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, nil)
+							case d.absent():
+								assertMissingV(t, err)
+							default:
+								// The nonexistent item's error, under this
+								// decision and under open alike.
+								for _, v := range []core.Visibility{d.vis, testkit.OpenVisibility} {
+									_, want := e.run(fx.twin, req, v)
+									assertNotFoundLikeV(t, err, want)
+								}
+							}
+							if !reflect.DeepEqual(res, core.AnnotateResult{}) {
+								t.Errorf("a failed annotate returned %+v", res)
+							}
+							if !slices.Equal(annAfter, annBefore) {
+								t.Errorf("a failed annotate changed the annotations table: %d -> %d row(s)", len(annBefore), len(annAfter))
+							}
+							if hitsAfter != hitsBefore {
+								t.Errorf("a failed annotate changed the open pair browse: %s -> %s", hitsBefore, hitsAfter)
+							}
+							return err
+						}})
+					}
+				}
+			}
+		}
+	}
+	return rows
+}
+
+// annotateCheckOrderRowsV: the missing-decision check runs after the
+// access gate (the annotate rows pin a refusing deployment over every
+// decision) and before the ingest gate, request validation, reference
+// resolution and opening the store. AnnotateStateDir refused by either
+// creates no database. A decision is not a way past the ingest gate.
+func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
+	ctx := context.Background()
+	vis := fx.targets[0]
+	closedGate := func() core.AnnotateOption {
+		g := &testkit.FakeIngestGate{}
+		g.Close()
+		return core.WithIngestAvailability(g)
+	}
+	unchanged := func(t *testing.T, before []string) {
+		t.Helper()
+		if after := annotationRowsV(t, fx.h.Store); !slices.Equal(after, before) {
+			t.Errorf("a refused annotate changed the annotations table: %d -> %d row(s)", len(before), len(after))
+		}
+	}
+	d := absentDecisionV
+	var rows []visRowV
+	for _, e := range annotEntriesV() {
+		rows = append(rows,
+			visRowV{name: "absent before the ingest gate/" + e.name, decision: d, run: func(t *testing.T) error {
+				req, _ := fx.nextRequestV(vis.ref("by internal ID"))
+				before := annotationRowsV(t, fx.h.Store)
+				_, err := e.run(fx.h, req, d.vis, closedGate())
+				assertMissingV(t, err)
+				if errors.Is(err, core.ErrIngestRefused) {
+					t.Error("the missing-decision error reads as an ingest refusal")
+				}
+				unchanged(t, before)
+				return err
+			}},
+			visRowV{name: "absent before request validation/" + e.name, decision: d, run: func(t *testing.T) error {
+				_, err := e.run(fx.h, core.AnnotateRequest{Ref: core.ItemRefByID(0)}, d.vis)
+				assertMissingV(t, err)
+				return err
+			}},
+		)
+		for _, dd := range decisionsV() {
+			if dd.absent() {
+				continue
+			}
+			rows = append(rows, visRowV{name: "closed ingest gate refuses under " + dd.name + "/" + e.name, decision: dd, run: func(t *testing.T) error {
+				req, _ := fx.nextRequestV(vis.ref("by internal ID"))
+				before := annotationRowsV(t, fx.h.Store)
+				_, err := e.run(fx.h, req, dd.vis, closedGate())
+				var refusal *core.IngestRefusalError
+				if !errors.As(err, &refusal) || refusal.Reason != testkit.FakeIngestGateReason {
+					t.Errorf("err = %T (%v), want the ingest refusal", err, err)
+				}
+				unchanged(t, before)
+				return err
+			}})
+		}
+	}
+	rows = append(rows, visRowV{name: "absent before the store/Annotate with no store", decision: d, run: func(t *testing.T) error {
+		req, _ := fx.nextRequestV(vis.ref("by external ID"))
+		_, err := core.Annotate(ctx, nil, req, d.vis)
+		assertMissingV(t, err)
+		return err
+	}})
+	refusing := core.WithWriteDeployment(core.Deployment{Kind: core.DeploymentConnector})
+	for _, dd := range decisionsV() {
+		for _, refused := range []bool{false, true} {
+			if !refused && !dd.absent() {
+				continue
+			}
+			name := "AnnotateStateDir creates no database/" + dd.name
+			if refused {
+				name += "/refusing deployment"
+			}
+			rows = append(rows, visRowV{name: name, decision: dd, run: func(t *testing.T) error {
+				dir := t.TempDir()
+				req, _ := fx.nextRequestV(vis.ref("by internal ID"))
+				var opts []core.AnnotateOption
+				if refused {
+					opts = append(opts, refusing)
+				}
+				_, err := core.AnnotateStateDir(ctx, dir, req, dd.vis, opts...)
+				if refused {
+					assertAccessRefusalA(t, err, core.RefusalCallerIdentityMissing, nil)
+				} else {
+					assertMissingV(t, err)
+				}
+				if dbExistsD(t, dir) {
+					t.Error("a refused AnnotateStateDir created a database")
+				}
+				return err
+			}})
+		}
+	}
+	return rows
+}
+
+// ---------------------------------------------------------------------------
+// Status (t2.4oh.9c.cx)
+// ---------------------------------------------------------------------------
+
+const (
+	// visUpgradeDoneV and visUpgradeTotalV are the provider's upgrade
+	// counts: numbers no other field of its status carries.
+	visUpgradeDoneV  = 7341
+	visUpgradeTotalV = 98213
+)
+
+// visStatusProviderV is a core.StatusProvider reporting st, with the
+// path gates refusing while their path is not operational.
+type visStatusProviderV struct{ st availability.Status }
+
+func (p *visStatusProviderV) QueryRefusalReason(context.Context) (string, bool) {
+	return p.st.Query.Reason, p.st.Query.State != availability.StateOperational
+}
+
+func (p *visStatusProviderV) IngestRefusalReason(context.Context) (string, bool) {
+	return p.st.Ingest.Reason, p.st.Ingest.State != availability.StateOperational
+}
+
+func (p *visStatusProviderV) Status(context.Context) availability.Status { return p.st }
+
+// visStatusBlocksV is a status's supervisor and connector blocks, both
+// filled in.
+func visStatusBlocksV(st availability.Status) availability.Status {
+	at := time.Date(2027, 6, 1, 8, 30, 0, 0, time.UTC)
+	st.Supervisor = &availability.SupervisorStatus{
+		Heartbeat:       availability.SupervisorRunning,
+		LastHeartbeatAt: &at,
+		Children:        []availability.SupervisorChild{{Name: "serve", State: "running"}},
+	}
+	st.Connectors = []availability.ConnectorStatus{{Name: testkit.ConnectorsInstanceWork, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: &at}}
+	return st
+}
+
+// visUpgradeStatusV is an upgrade in progress with its counts, both paths
+// refusing with the counted upgrade reason.
+func visUpgradeStatusV() availability.Status {
+	up := availability.UpgradeProgress{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV}
+	reason := availability.FormatUpgradeReason(up)
+	return visStatusBlocksV(availability.Status{
+		Query:   availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: reason},
+		Upgrade: &up,
+	})
+}
+
+// visStatusDeploymentV is one deployment a status row passes, or none.
+type visStatusDeploymentV struct {
+	name string
+	dep  *core.Deployment
+}
+
+// opts is the deployment as Status options.
+func (d visStatusDeploymentV) opts() []core.StatusOption {
+	if d.dep == nil {
+		return nil
+	}
+	return []core.StatusOption{core.WithStatusDeployment(*d.dep)}
+}
+
+// today is what Status returned for prov's st before it took a decision:
+// st, with the deployment's mode and config problem when one is passed.
+func (d visStatusDeploymentV) today(st availability.Status) availability.Status {
+	if d.dep != nil {
+		st.Mode, st.ConfigProblem = d.dep.Mode(), d.dep.StatusConfigProblem()
+	}
+	return st
+}
+
+// visStatusFixtureV is the status rows' fixture: the deployments.
+type visStatusFixtureV struct {
+	deployments []visStatusDeploymentV
+}
+
+// loadVisStatusFixtureV builds the deployment axis: none, a connector
+// deployment (mode enforced) and a config error resolved from an invalid
+// connectors.yaml (mode undetermined, with a config problem).
+func loadVisStatusFixtureV(t *testing.T) *visStatusFixtureV {
+	t.Helper()
+	dir := t.TempDir()
+	testkit.ConnectorsInvalidUnknownKey().Write(t, dir)
+	cfgErr := resolveCLID(t, dir)
+	if cfgErr.Kind != core.DeploymentConfigError || cfgErr.StatusConfigProblem() == nil {
+		t.Fatalf("premise: the invalid file resolved to %q with problem %v", cfgErr.Kind, cfgErr.StatusConfigProblem())
+	}
+	connector := core.Deployment{Kind: core.DeploymentConnector}
+	return &visStatusFixtureV{deployments: []visStatusDeploymentV{
+		{"no deployment", nil},
+		{"connector deployment", &connector},
+		{"config error", &cfgErr},
+	}}
+}
+
+// statusJSONV is st as the surfaces encode it.
+func statusJSONV(t *testing.T, st availability.Status) string {
+	t.Helper()
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal status: %v", err)
+	}
+	return string(b)
+}
+
+// jsonKeysV is every key path of the JSON object js, sorted.
+func jsonKeysV(t *testing.T, js string) []string {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(js), &v); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var out []string
+	var walk func(prefix string, v any)
+	walk = func(prefix string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, c := range x {
+				out = append(out, prefix+k)
+				walk(prefix+k+".", c)
+			}
+		case []any:
+			for _, c := range x {
+				walk(prefix+"[].", c)
+			}
+		}
+	}
+	walk("", v)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// statusGroupsV are TestVisibility_StatusTable's row groups.
+var statusGroupsV = []visGroupV[*visStatusFixtureV]{
+	{"upgrade in progress", statusUpgradeRowsV},
+	{"upgrade reason without an upgrade block", statusReasonOnlyRowsV},
+	{"non-upgrade reasons", statusOtherReasonRowsV},
+	{"nil provider", statusNilProviderRowsV},
+}
+
+// TestVisibility_StatusTable: status always answers, and under any
+// decision but open carries no upgrade count. Its rows never error; the
+// runner's fixture is empty.
+func TestVisibility_StatusTable(t *testing.T) {
+	fx := loadVisStatusFixtureV(t)
+	runVisGroupsV(t, fx, &visFixtureV{}, statusGroupsV)
+}
+
+// statusUpgradeRowsV: deployment x decision during an upgrade. Open is
+// byte-identical to today's status. Restricted, nonexistent, empty and
+// absent equal it except that the upgrade block reports done and total 0
+// and both path reasons are the bare "upgrade in progress": the same key
+// set, no count anywhere, and the same mode, config problem, supervisor
+// block and connector health. The provider's status is never mutated.
+func statusUpgradeRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, dep := range fx.deployments {
+		for _, d := range decisionsV() {
+			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
+				prov := &visStatusProviderV{st: visUpgradeStatusV()}
+				snapshot := statusJSONV(t, prov.st)
+				today := dep.today(prov.st)
+				todayJSON := statusJSONV(t, today)
+				for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
+					if !strings.Contains(todayJSON, fmt.Sprint(n)) {
+						t.Fatalf("premise: today's status %s does not carry %d", todayJSON, n)
+					}
+				}
+
+				got := statusJSONV(t, core.Status(context.Background(), prov, d.vis, dep.opts()...))
+				if d.vis.IsOpen() {
+					if got != todayJSON {
+						t.Errorf("open status differs from today's\n got: %s\nwant: %s", got, todayJSON)
+					}
+				} else {
+					want := today
+					want.Upgrade = &availability.UpgradeProgress{InProgress: true}
+					want.Query.Reason = availability.ReasonUpgradeInProgress
+					want.Ingest.Reason = availability.ReasonUpgradeInProgress
+					if w := statusJSONV(t, want); got != w {
+						t.Errorf("status under %q\n got: %s\nwant: %s", d.name, got, w)
+					}
+					for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
+						if strings.Contains(got, fmt.Sprint(n)) {
+							t.Errorf("status under %q carries the upgrade count %d: %s", d.name, n, got)
+						}
+					}
+					if g, w := jsonKeysV(t, got), jsonKeysV(t, todayJSON); !slices.Equal(g, w) {
+						t.Errorf("key set under %q is %v, want open's %v", d.name, g, w)
+					}
+				}
+				if after := statusJSONV(t, prov.st); after != snapshot {
+					t.Errorf("Status mutated the provider's status\nbefore: %s\n after: %s", snapshot, after)
+				}
+				return nil
+			}})
+		}
+	}
+	return rows
+}
+
+// statusReasonOnlyRowsV: a path reason carrying upgrade counts with no
+// upgrade block is still collapsed to the bare reason under any decision
+// but open; a non-upgrade reason on the other path is unchanged.
+func statusReasonOnlyRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, d := range decisionsV() {
+		rows = append(rows, visRowV{name: d.name, decision: d, run: func(t *testing.T) error {
+			counted := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV})
+			prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: counted},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+			})}
+			want := prov.st
+			if !d.vis.IsOpen() {
+				want.Query.Reason = availability.ReasonUpgradeInProgress
+			}
+			if g, w := statusJSONV(t, core.Status(context.Background(), prov, d.vis)), statusJSONV(t, want); g != w {
+				t.Errorf("status under %q\n got: %s\nwant: %s", d.name, g, w)
+			}
+			return nil
+		}})
+	}
+	return rows
+}
+
+// statusOtherReasonRowsV: with no upgrade, status is the same under every
+// decision, every reason unchanged.
+func statusOtherReasonRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, dep := range fx.deployments {
+		for _, d := range decisionsV() {
+			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
+				prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
+					Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+					Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, 500*time.Millisecond)},
+				})}
+				if g, w := statusJSONV(t, core.Status(context.Background(), prov, d.vis, dep.opts()...)), statusJSONV(t, dep.today(prov.st)); g != w {
+					t.Errorf("status under %q\n got: %s\nwant: %s", d.name, g, w)
+				}
+				return nil
+			}})
+		}
+	}
+	return rows
+}
+
+// statusNilProviderRowsV: with no provider, status answers the same under
+// every decision as under open: both paths down with the database reason.
+func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, dep := range fx.deployments {
+		for _, d := range decisionsV() {
+			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
+				ctx := context.Background()
+				open := core.Status(ctx, nil, testkit.OpenVisibility, dep.opts()...)
+				if open.Query.Reason != availability.ReasonDatabaseUnavailable || open.Ingest.Reason != availability.ReasonDatabaseUnavailable {
+					t.Fatalf("premise: the open nil-provider status is %+v", open)
+				}
+				if g, w := statusJSONV(t, core.Status(ctx, nil, d.vis, dep.opts()...)), statusJSONV(t, open); g != w {
+					t.Errorf("nil-provider status under %q\n got: %s\nwant: %s", d.name, g, w)
+				}
+				return nil
+			}})
+		}
+	}
+	return rows
+}
+
+// ---------------------------------------------------------------------------
+// Coverage of SR-12.4
+// ---------------------------------------------------------------------------
+
+// visCoverageV is SR-12.4's path inventory, items 1 to 12, each with
+// where its rows live: in this file as "Test" or "Test/group" (a group of
+// that test's package-level list), and elsewhere as repo-relative path
+// globs. Items 1 to 10 are core paths and each has at least one named
+// group here; items 11 and 12 live elsewhere.
+var visCoverageV = []struct {
+	item      int
+	path      string
+	rows      []string
+	elsewhere []string
+}{
+	{1, "core.QueryPage and QueryPageStateDir; browse total_matching through browseNoPairsTotal and store.CountItems", []string{
+		"TestVisibility_ReadPathTable/item legs",
+		"TestVisibility_ReadPathTable/visible-only counts",
+		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
+		"TestVisibility_ReadPathTable/max_total at max int under restriction",
+		"TestVisibility_ReadPathTable/cursors",
+		"TestVisibility_ReadPathTable/check order",
+	}, []string{"internal/store/visibility_items_test.go"}},
+	{2, "core.Query -> browseQueryWithTotal -> store.ListItems", []string{
+		"TestVisibility_ReadPathTable/item legs",
+		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
+		"TestVisibility_ReadPathTable/check order",
+	}, nil},
+	{3, "queryLexicalImpl -> lexicalSearchImpl", []string{
+		"TestVisibility_ReadPathTable/item legs",
+		"TestVisibility_ReadPathTable/visible-only counts",
+		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
+		"TestVisibility_ReadPathTable/cursors",
+	}, nil},
+	{4, "querySemanticWithVec -> filteredItems -> ListItems -> SemanticSearch -> KNNSearch, with b.e4t paging past vec0MaxK and b.xtx unembedded candidates", []string{
+		"TestVisibility_ReadPathTable/item legs",
+		"TestVisibility_ReadPathTable/KNN past 4096 under restriction",
+		"TestVisibility_ReadPathTable/max_total at max int under restriction",
+		"TestVisibility_RestrictedSemanticPagesPastVec0MaxK",
+	}, nil},
+	{5, "queryHybrid", []string{
+		"TestVisibility_ReadPathTable/item legs",
+		"TestVisibility_ReadPathTable/KNN past 4096 under restriction",
+		"TestVisibility_ReadPathTable/max_total at max int under restriction",
+	}, nil},
+	{6, "chunkifyEnvelopes -> ReadChunkifySnapshot", []string{
+		"TestVisibility_ChunkLegTable/chunk legs",
+		"TestVisibility_ChunkLegTable/visible-only counts",
+		"TestVisibility_ChunkLegTable/cursors",
+		"TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent",
+	}, []string{"internal/store/visibility_chunks_test.go"}},
+	{7, "appendChunkLexicalHits -> LexicalSearchChunks, with chunkConstituentFilter / store.ConstituentFilter -> ChunksByIDs / ReadDirectChunkSnapshot", []string{
+		"TestVisibility_ChunkLegTable/chunk legs",
+		"TestVisibility_ChunkLegTable/invisible chunk outranks the visible one",
+		"TestVisibility_ChunkLegTable/capped chunk FTS fetch under restriction",
+		"TestVisibility_ChunkLegTable/invisible filter matches nonexistent",
+		"TestVisibility_ChunkLegTable/max_total at max int under restriction",
+	}, nil},
+	{8, "appendChunkSemanticHits -> ListChunkIDs, with ConstituentFilter -> SemanticSearchChunks", []string{
+		"TestVisibility_ChunkLegTable/chunk legs",
+		"TestVisibility_ChunkLegTable/invisible chunk outranks the visible one",
+		"TestVisibility_ChunkLegTable/max_total at max int under restriction",
+		"TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK",
+	}, nil},
+	{9, "Annotate / AnnotateStateDir -> resolveItemRef -> LookupItemByExternalID, and the existence probe inside AttachAnnotations", []string{
+		"TestVisibility_AnnotateTable/annotate",
+		"TestVisibility_AnnotateTable/check order",
+	}, []string{"internal/store/visibility_items_test.go"}},
+	{10, "core.Status and the upgrade progress (caller-scoped connector and conversation rows are Epic 14's)", []string{
+		"TestVisibility_StatusTable/upgrade in progress",
+		"TestVisibility_StatusTable/upgrade reason without an upgrade block",
+		"TestVisibility_StatusTable/non-upgrade reasons",
+		"TestVisibility_StatusTable/nil provider",
+	}, nil},
+	{11, "the surfaces: MCP handlers, the serve closures, the stdio bridge and the CLI commands, each passing the explicit open decision; open-mode parity pins them", nil, []string{
+		"test/acceptance/cross_surface_*_test.go",
+		"test/acceptance/mcp_annotate_test.go",
+		"test/acceptance/status_*_test.go",
+	}},
+	{12, "operator commands: recall ingest forget -> serve.ForgetSlackChannel", nil, []string{
+		"internal/serve/forget_visibility_test.go",
+	}},
+}
+
+// groupNamesV is the name of every group in gs.
+func groupNamesV[F any](gs []visGroupV[F]) []string {
+	out := make([]string, 0, len(gs))
+	for _, g := range gs {
+		out = append(out, g.name)
+	}
+	return out
+}
+
+// TestVisibility_CoversEverySR124Path: visCoverageV lists SR-12.4 items 1
+// to 12 in order; every core path (1 to 10) names at least one row group
+// here; every name it gives resolves to a test in this file and, for a
+// group, to a group of that test; every row group serves some path; and
+// every path elsewhere names files that exist.
+func TestVisibility_CoversEverySR124Path(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "visibility_test.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse visibility_test.go: %v", err)
+	}
+	tests := map[string]bool{}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") {
+			tests[fn.Name.Name] = true
+		}
+	}
+	groups := map[string][]string{
+		"TestVisibility_ReadPathTable": groupNamesV(readPathGroupsV),
+		"TestVisibility_ChunkLegTable": groupNamesV(chunkLegGroupsV),
+		"TestVisibility_AnnotateTable": groupNamesV(annotateGroupsV),
+		"TestVisibility_StatusTable":   groupNamesV(statusGroupsV),
+	}
+	for test := range groups {
+		if !tests[test] {
+			t.Errorf("group table %s is not a test in visibility_test.go", test)
+		}
+	}
+
+	if len(visCoverageV) != 12 {
+		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 12", len(visCoverageV))
+	}
+	used := map[string]bool{}
+	for i, c := range visCoverageV {
+		if c.item != i+1 {
+			t.Errorf("entry %d is item %d, want %d", i, c.item, i+1)
+		}
+		var grouped bool
+		for _, r := range c.rows {
+			test, group, hasGroup := strings.Cut(r, "/")
+			if !tests[test] {
+				t.Errorf("item %d names %q: %s is not a test in visibility_test.go", c.item, r, test)
+				continue
+			}
+			if !hasGroup {
+				continue
+			}
+			if !slices.Contains(groups[test], group) {
+				t.Errorf("item %d names %q: %s has no group %q", c.item, r, test, group)
+				continue
+			}
+			grouped = true
+			used[r] = true
+		}
+		if c.item <= 10 && !grouped {
+			t.Errorf("core path %d (%s) has no named row group", c.item, c.path)
+		}
+		if c.item > 10 && len(c.elsewhere) == 0 {
+			t.Errorf("path %d (%s) says nowhere where its rows live", c.item, c.path)
+		}
+		for _, g := range c.elsewhere {
+			matches, err := filepath.Glob(filepath.Join("..", "..", g))
+			if err != nil || len(matches) == 0 {
+				t.Errorf("item %d names %s, which matches no file (%v)", c.item, g, err)
+			}
+		}
+	}
+	for test, gs := range groups {
+		for _, g := range gs {
+			if !used[test+"/"+g] {
+				t.Errorf("group %s/%s serves no SR-12.4 path in visCoverageV", test, g)
+			}
+		}
+	}
 }

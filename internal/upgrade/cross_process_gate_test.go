@@ -193,7 +193,7 @@ func assertQueryRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov
 // assertAnnotateRefusedWithUpgradeReason drives core.Annotate.
 func assertAnnotateRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov availability.Probes, wantReason string) {
 	t.Helper()
-	res, err := core.Annotate(ctx, nil, dummyAnnotateReq(), core.WithIngestAvailability(prov))
+	res, err := core.Annotate(ctx, nil, dummyAnnotateReq(), testkit.OpenVisibility, core.WithIngestAvailability(prov))
 	if res.ItemID != 0 || len(res.NewTags) != 0 || len(res.NewEntries) != 0 {
 		t.Fatalf("annotate: expected zero-value result on refusal, got %+v", res)
 	}
@@ -447,7 +447,7 @@ func assertQueryRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov a
 
 func assertAnnotateRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov availability.Probes) {
 	t.Helper()
-	_, err := core.Annotate(ctx, nil, dummyAnnotateReq(), core.WithIngestAvailability(prov))
+	_, err := core.Annotate(ctx, nil, dummyAnnotateReq(), testkit.OpenVisibility, core.WithIngestAvailability(prov))
 	var refusal *core.IngestRefusalError
 	if !errors.As(err, &refusal) {
 		t.Fatalf("annotate (churn): expected *core.IngestRefusalError, got %T (%v)", err, err)
