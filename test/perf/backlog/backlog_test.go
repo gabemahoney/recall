@@ -19,24 +19,45 @@ package backlog_test
 //     non-directory or production target (the default state directory,
 //     RECALL_STATE_DIR, serve.state_dir from the supervisor config, and
 //     an unloadable supervisor config), with every production path
-//     pinned to a test-owned directory.
+//     pinned to a test-owned directory;
+//   - the connector shape's membership (Epic 13 T5, SR-20): the same
+//     seed gives the same memberships, Digest and MembershipDigest and a
+//     different seed different ones; MembershipDigest covers the
+//     membership alone; the caller is a member of exactly
+//     CallerConversations conversations; the 50,000 / 50 / 10 defaults
+//     (asserted on the plan, never generated); placeholder-shaped
+//     instance, poster, conversation and caller IDs; QueryTexts and
+//     SyntheticVector determinism; the refused connector parameters and
+//     edits;
+//   - the connector shape's Write, at a small size: the written corpus
+//     is query-ready (nothing pending), every conversation's snapshot is
+//     complete and successful at ObservedAt, and the caller resolves as
+//     accepted through the caller gate on a resolved deployment and sees
+//     exactly its conversations' messages.
 //
 // Does not cover the drain itself (test/acceptance's drain-tooling
-// smoke test) or membership (Epic 13).
+// smoke test) or the overhead measurement over the connector corpus
+// (the release-tagged test/acceptance/visibility_overhead_perf_test.go).
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/test/perf/backlog"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -632,5 +653,499 @@ func assertAbsent(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("%s exists after a refusal (stat err %v); nothing may be created", path, err)
+	}
+}
+
+// ---------------------------------------------------------------------
+// The connector shape (Epic 13 T5, SR-20): membership, the caller and
+// the query-ready Write. Small plans only; the defaults are asserted on
+// the plan, never generated.
+// ---------------------------------------------------------------------
+
+// placeholderInstance is the connector instance every connector plan
+// uses by default (REQ-0: the placeholder instance name).
+const placeholderInstance = "work"
+
+// smallConnector is a small connector plan: 8 conversations of 6
+// messages, the caller a member of 3.
+var smallConnector = backlog.Params{
+	Shape: backlog.ShapeConnector, Seed: 21, Messages: 48, Conversations: 8,
+	CallerConversations: 3, AuthorPool: 12, AuthorsPerConversation: 3,
+}
+
+// connectorMessages collects every generated message of a connector
+// plan, in order, keyed by nothing: the conversation ID rides on the
+// message.
+func connectorMessages(t *testing.T, pl *backlog.Plan) []backlog.ConnectorMessage {
+	t.Helper()
+	var out []backlog.ConnectorMessage
+	if err := pl.EachConnectorMessage(func(_ *backlog.Conversation, m backlog.ConnectorMessage) error {
+		out = append(out, m)
+		return nil
+	}); err != nil {
+		t.Fatalf("EachConnectorMessage: %v", err)
+	}
+	return out
+}
+
+// isCallerNative reports whether id is the caller's placeholder native
+// ID: the author prefix numbered 0, zero-padded.
+func isCallerNative(id string) bool {
+	rest, ok := strings.CutPrefix(id, placeholderUserPrefix)
+	return ok && rest != "" && strings.Trim(rest, "0") == ""
+}
+
+func TestConnector_DefaultsAre50000Over50WithCallerIn10(t *testing.T) {
+	t.Parallel()
+	if backlog.DefaultCallerConversations != 10 || backlog.DefaultInstance != placeholderInstance {
+		t.Fatalf("connector defaults: caller in %d conversations of instance %q; want 10 of %q",
+			backlog.DefaultCallerConversations, backlog.DefaultInstance, placeholderInstance)
+	}
+	// Only the plan is built: no message is drawn, nothing is written.
+	pl := plan(t, backlog.Params{Shape: backlog.ShapeConnector})
+	if len(pl.Conversations) != 50 || pl.MessageCount() != 50_000 {
+		t.Fatalf("zero connector Params plan: %d conversations, %d messages; want 50, 50000", len(pl.Conversations), pl.MessageCount())
+	}
+	if got := pl.CallerConversationIDs(); len(got) != 10 {
+		t.Fatalf("zero connector Params plan: the caller is a member of %d conversations %v; want 10", len(got), got)
+	}
+	if pl.Connector == nil || pl.Connector.Instance != placeholderInstance {
+		t.Fatalf("zero connector Params plan: connector %+v; want instance %q", pl.Connector, placeholderInstance)
+	}
+	if want := placeholderInstance + ":" + placeholderUserPrefix + "000"; pl.CallerPosterID() != want {
+		t.Fatalf("zero connector Params plan: caller %q; want %q", pl.CallerPosterID(), want)
+	}
+	if got, want := len(pl.Connector.Posters), backlog.DefaultAuthorPool+1; got != want {
+		t.Fatalf("zero connector Params plan: %d posters; want the author pool plus the caller (%d)", got, want)
+	}
+}
+
+func TestConnector_CallerIsMemberOfExactlyTheConfiguredCount(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		p    backlog.Params
+		want int
+	}{
+		{"one", backlog.Params{Shape: backlog.ShapeConnector, Seed: 3, Messages: 24, Conversations: 6, CallerConversations: 1}, 1},
+		{"three of eight", smallConnector, 3},
+		{"every conversation", backlog.Params{Shape: backlog.ShapeConnector, Seed: 4, Messages: 10, Conversations: 5, CallerConversations: 5}, 5},
+		{"zero means the default of 10", backlog.Params{Shape: backlog.ShapeConnector, Seed: 5, Messages: 24, Conversations: 12}, 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pl := plan(t, tc.p)
+			caller := pl.Connector.Caller
+			ids := pl.CallerConversationIDs()
+			if len(ids) != tc.want || !slices.IsSorted(ids) || len(slices.Compact(slices.Clone(ids))) != len(ids) {
+				t.Fatalf("caller conversations %v; want %d distinct, ascending", ids, tc.want)
+			}
+			for _, c := range pl.Conversations {
+				wantMembers := slices.Clone(c.Authors)
+				if slices.Contains(ids, c.ID) {
+					wantMembers = append(wantMembers, caller)
+				}
+				slices.Sort(wantMembers)
+				if !slices.Equal(c.Members, wantMembers) {
+					t.Fatalf("conversation %s members %v; want its authors plus the caller iff listed (%v)", c.ID, c.Members, wantMembers)
+				}
+			}
+			s := digest(t, pl)
+			if s.CallerConversations != tc.want || s.Shape != backlog.ShapeConnector || s.CallerPosterID != pl.CallerPosterID() {
+				t.Fatalf("summary %+v; want shape %q, caller %s in %d conversations", s, backlog.ShapeConnector, pl.CallerPosterID(), tc.want)
+			}
+			for _, m := range connectorMessages(t, pl) {
+				if m.Message.AuthorID == caller {
+					t.Fatalf("message %s is by the caller; the caller posts nothing", m.ExternalID)
+				}
+			}
+		})
+	}
+}
+
+func TestConnector_SameSeedSameMembershipDifferentSeedDifferent(t *testing.T) {
+	t.Parallel()
+	a, b := plan(t, smallConnector), plan(t, smallConnector)
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("two plans of %+v differ", smallConnector)
+	}
+	if ma, mb := connectorMessages(t, a), connectorMessages(t, b); !reflect.DeepEqual(ma, mb) {
+		t.Fatalf("two generations of %+v differ", smallConnector)
+	}
+	sa, sb := digest(t, a), digest(t, b)
+	if sa != sb {
+		t.Fatalf("summaries differ: %+v vs %+v", sa, sb)
+	}
+	for _, d := range []string{sa.Digest, sa.MembershipDigest} {
+		if !strings.HasPrefix(d, "sha256:") || len(d) != len("sha256:")+64 {
+			t.Fatalf("digest %q is not sha256:<64 hex>", d)
+		}
+	}
+	if sa.Digest == sa.MembershipDigest {
+		t.Fatalf("Digest and MembershipDigest are both %s; MembershipDigest hashes the membership alone", sa.Digest)
+	}
+
+	other := smallConnector
+	other.Seed++
+	so := digest(t, plan(t, other))
+	if so.MembershipDigest == sa.MembershipDigest || so.Digest == sa.Digest {
+		t.Fatalf("seeds %d and %d: membership digests %s / %s, digests %s / %s; want both to differ",
+			smallConnector.Seed, other.Seed, sa.MembershipDigest, so.MembershipDigest, sa.Digest, so.Digest)
+	}
+	if so.Messages != sa.Messages || so.Conversations != sa.Conversations || so.CallerConversations != sa.CallerConversations {
+		t.Fatalf("seeds %d and %d give different counts: %+v vs %+v", smallConnector.Seed, other.Seed, sa, so)
+	}
+}
+
+func TestConnector_MembershipDigestCoversMembershipAlone(t *testing.T) {
+	t.Parallel()
+	base := digest(t, plan(t, smallConnector))
+	cases := []struct {
+		name string
+		edit func(t *testing.T, pl *backlog.Plan)
+		// membershipChanges: MembershipDigest must change (else stay).
+		membershipChanges   bool
+		callerConversations int
+	}{
+		{"the caller leaves a conversation", func(t *testing.T, pl *backlog.Plan) {
+			id := pl.CallerConversationIDs()[0]
+			for i := range pl.Conversations {
+				if c := &pl.Conversations[i]; c.ID == id {
+					c.Members = slices.DeleteFunc(c.Members, func(m string) bool { return m == pl.Connector.Caller })
+				}
+			}
+		}, true, smallConnector.CallerConversations - 1},
+		{"another poster joins a conversation", func(t *testing.T, pl *backlog.Plan) {
+			c := &pl.Conversations[0]
+			for _, p := range pl.Connector.Posters {
+				if p.ID != pl.Connector.Caller && !slices.Contains(c.Members, p.ID) {
+					c.Members = append(c.Members, p.ID)
+					slices.Sort(c.Members)
+					return
+				}
+			}
+			t.Fatal("premise: every poster is already a member of the first conversation")
+		}, true, smallConnector.CallerConversations},
+		{"a conversation is renamed", func(t *testing.T, pl *backlog.Plan) {
+			pl.Conversations[0].Name += "-renamed"
+		}, false, smallConnector.CallerConversations},
+		{"a conversation attribute is set", func(t *testing.T, pl *backlog.Plan) {
+			pl.Conversations[0].Attrs["example"] = "set"
+		}, false, smallConnector.CallerConversations},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pl := plan(t, smallConnector)
+			tc.edit(t, pl)
+			got := digest(t, pl)
+			if got.Digest == base.Digest {
+				t.Fatalf("the edit left Digest at %s", base.Digest)
+			}
+			if changed := got.MembershipDigest != base.MembershipDigest; changed != tc.membershipChanges {
+				t.Fatalf("MembershipDigest changed = %t; want %t", changed, tc.membershipChanges)
+			}
+			if got.CallerConversations != tc.callerConversations {
+				t.Fatalf("caller conversations %d; want %d", got.CallerConversations, tc.callerConversations)
+			}
+		})
+	}
+}
+
+func TestConnector_PlaceholderShapedIDs(t *testing.T) {
+	t.Parallel()
+	pl := plan(t, smallConnector)
+	cp := pl.Connector
+	if cp.Instance != placeholderInstance {
+		t.Fatalf("instance %q; want the placeholder %q", cp.Instance, placeholderInstance)
+	}
+	if !isCallerNative(cp.Caller) {
+		t.Fatalf("caller %q is not the placeholder %s numbered 0", cp.Caller, placeholderUserPrefix)
+	}
+	if want, err := ident.PosterID(placeholderInstance, cp.Caller); err != nil || pl.CallerPosterID() != want {
+		t.Fatalf("CallerPosterID %q; want %q (%v)", pl.CallerPosterID(), want, err)
+	}
+	names := map[string]string{}
+	for _, p := range cp.Posters {
+		if !strings.HasPrefix(p.ID, placeholderUserPrefix) || !p.IsBot || p.Name == "" {
+			t.Fatalf("poster %+v; want a placeholder %s... bot with a name", p, placeholderUserPrefix)
+		}
+		names[p.ID] = p.Name
+	}
+	if cp.Posters[0].ID != cp.Caller {
+		t.Fatalf("first poster %q; want the caller %q first", cp.Posters[0].ID, cp.Caller)
+	}
+	for _, c := range pl.Conversations {
+		if !strings.HasPrefix(c.ID, placeholderChannelPrefix) {
+			t.Fatalf("conversation %q is not a placeholder (%s...)", c.ID, placeholderChannelPrefix)
+		}
+	}
+	seen := map[string]bool{}
+	for _, m := range connectorMessages(t, pl) {
+		want, err := ident.ExternalID(m.Message.ConversationID, m.Message.ID)
+		if err != nil || m.ExternalID != want || seen[m.ExternalID] {
+			t.Fatalf("message external ID %q; want a unique %q (%v)", m.ExternalID, want, err)
+		}
+		seen[m.ExternalID] = true
+		if m.Message.Kind != ingest.MessageNew || m.Message.AuthorName != names[m.Message.AuthorID] {
+			t.Fatalf("message %s: kind %q, author name %q; want a new message named for its poster (%q)",
+				m.ExternalID, m.Message.Kind, m.Message.AuthorName, names[m.Message.AuthorID])
+		}
+	}
+}
+
+func TestConnector_RefusesUnusableParamsAndEdits(t *testing.T) {
+	t.Parallel()
+	params := []struct {
+		name string
+		p    backlog.Params
+		want string
+	}{
+		{"caller in more conversations than exist", backlog.Params{Shape: backlog.ShapeConnector, Messages: 4, Conversations: 2, CallerConversations: 3}, "must not exceed Conversations"},
+		{"negative caller conversations", backlog.Params{Shape: backlog.ShapeConnector, Messages: 4, Conversations: 2, CallerConversations: -1}, "CallerConversations"},
+		{"invalid instance name", backlog.Params{Shape: backlog.ShapeConnector, Messages: 4, Conversations: 2, Instance: "Not Valid"}, "Instance"},
+		{"instance on the legacy shape", backlog.Params{Messages: 4, Conversations: 2, Instance: placeholderInstance}, "ShapeConnector only"},
+		{"caller conversations on the legacy shape", backlog.Params{Messages: 4, Conversations: 2, CallerConversations: 1}, "ShapeConnector only"},
+		{"unknown shape", backlog.Params{Messages: 4, Conversations: 2, Shape: "elsewhere"}, "unknown Shape"},
+	}
+	for _, tc := range params {
+		t.Run("refuses "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if pl, err := backlog.NewPlan(tc.p); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewPlan(%+v) = %v, %v; want an error naming %q", tc.p, pl, err, tc.want)
+			}
+		})
+	}
+
+	edits := []struct {
+		name string
+		edit func(pl *backlog.Plan)
+	}{
+		{"a member who is no reported poster", func(pl *backlog.Plan) {
+			pl.Conversations[0].Members = append(pl.Conversations[0].Members, placeholderUserPrefix+"99999")
+		}},
+		{"members out of order", func(pl *backlog.Plan) { slices.Reverse(pl.Conversations[0].Members) }},
+		{"an author who is no reported poster", func(pl *backlog.Plan) {
+			pl.Conversations[0].Authors[0] = placeholderUserPrefix + "99999"
+		}},
+		{"a caller who is no reported poster", func(pl *backlog.Plan) { pl.Connector.Caller = placeholderUserPrefix + "99999" }},
+		{"a poster reported twice", func(pl *backlog.Plan) {
+			pl.Connector.Posters = append(pl.Connector.Posters, pl.Connector.Posters[1])
+		}},
+	}
+	for _, tc := range edits {
+		t.Run("refuses an edit with "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			pl := plan(t, smallConnector)
+			tc.edit(pl)
+			if _, err := pl.Digest(); err == nil {
+				t.Fatal("Digest succeeded; want a refusal")
+			}
+			target := filepath.Join(t.TempDir(), "never-created")
+			if _, err := pl.Write(context.Background(), target, backlog.WriteOptions{EmbeddingModelID: testModelID}); err == nil {
+				t.Fatal("Write succeeded; want a refusal")
+			}
+			assertAbsent(t, target)
+		})
+	}
+
+	t.Run("refuses members on a legacy plan", func(t *testing.T) {
+		t.Parallel()
+		pl := plan(t, backlog.Params{Seed: 1, Messages: 4, Conversations: 2})
+		pl.Conversations[0].Members = []string{pl.Conversations[0].Authors[0]}
+		if _, err := pl.Digest(); err == nil || !strings.Contains(err.Error(), "connector shape only") {
+			t.Fatalf("Digest = %v; want a refusal naming the connector shape", err)
+		}
+	})
+
+	t.Run("each walk refuses the other shape", func(t *testing.T) {
+		t.Parallel()
+		legacy := plan(t, backlog.Params{Seed: 1, Messages: 4, Conversations: 2})
+		conn := plan(t, smallConnector)
+		noop := func(*backlog.Conversation, backlog.ConnectorMessage) error { return nil }
+		if err := legacy.EachConnectorMessage(noop); err == nil {
+			t.Error("EachConnectorMessage over a legacy plan succeeded")
+		}
+		if err := conn.Each(func(*backlog.Conversation, ingest.Event) error { return nil }); err == nil {
+			t.Error("Each over a connector plan succeeded")
+		}
+		if _, err := legacy.QueryTexts(1); err == nil {
+			t.Error("QueryTexts over a legacy plan succeeded")
+		}
+		if legacy.CallerConversationIDs() != nil || legacy.CallerPosterID() != "" {
+			t.Errorf("legacy plan reports a caller: %v, %q", legacy.CallerConversationIDs(), legacy.CallerPosterID())
+		}
+		if _, err := conn.QueryTexts(0); err == nil {
+			t.Error("QueryTexts(0) succeeded")
+		}
+	})
+}
+
+func TestConnector_QueryTextsComeFromTheCallersConversations(t *testing.T) {
+	t.Parallel()
+	pl := plan(t, smallConnector)
+	const n = 6
+	texts, err := pl.QueryTexts(n)
+	if err != nil {
+		t.Fatalf("QueryTexts(%d): %v", n, err)
+	}
+	again, err := pl.QueryTexts(n)
+	if err != nil || !slices.Equal(texts, again) {
+		t.Fatalf("QueryTexts is not deterministic: %v then %v (%v)", texts, again, err)
+	}
+	if len(texts) != n || len(slices.Compact(slices.Sorted(slices.Values(texts)))) != n {
+		t.Fatalf("QueryTexts(%d) = %v; want %d distinct texts", n, texts, n)
+	}
+	member := pl.CallerConversationIDs()
+	var callerText []string
+	for _, m := range connectorMessages(t, pl) {
+		if slices.Contains(member, m.Message.ConversationID) {
+			callerText = append(callerText, " "+m.Message.Text+" ")
+		}
+	}
+	for _, q := range texts {
+		if w := len(strings.Fields(q)); w < 1 || w > 2 {
+			t.Fatalf("query text %q has %d words; want 1 or 2", q, w)
+		}
+		if !slices.ContainsFunc(callerText, func(s string) bool { return strings.Contains(s, " "+q+" ") }) {
+			t.Fatalf("query text %q is in no message of the caller's conversations %v", q, member)
+		}
+	}
+}
+
+func TestSyntheticVector_DeterministicUnitVectors(t *testing.T) {
+	t.Parallel()
+	v := backlog.SyntheticVector(7, "item", "vector-key-1")
+	if len(v) != store.EmbeddingDim {
+		t.Fatalf("length %d; want the store's %d", len(v), store.EmbeddingDim)
+	}
+	var norm float64
+	for _, x := range v {
+		norm += float64(x) * float64(x)
+	}
+	if math.Abs(norm-1) > 1e-4 {
+		t.Fatalf("squared norm %f; want a unit vector", norm)
+	}
+	if !slices.Equal(v, backlog.SyntheticVector(7, "item", "vector-key-1")) {
+		t.Fatal("the same seed, kind and key gave different vectors")
+	}
+	for _, other := range [][]float32{
+		backlog.SyntheticVector(8, "item", "vector-key-1"),
+		backlog.SyntheticVector(7, "chunk", "vector-key-1"),
+		backlog.SyntheticVector(7, "item", "vector-key-2"),
+	} {
+		if slices.Equal(v, other) {
+			t.Fatal("a different seed, kind or key gave the same vector")
+		}
+	}
+}
+
+// TestConnectorWrite_QueryReadyAndCallerAccepted writes a small
+// connector corpus and checks it the way the SR-20 measurement relies
+// on it: nothing pending, every snapshot complete and successful at
+// ObservedAt, and the caller accepted by the caller gate of the
+// deployment resolved from the written config, seeing exactly its
+// conversations' messages through a restricted browse chain.
+func TestConnectorWrite_QueryReadyAndCallerAccepted(t *testing.T) {
+	testkit.PinProductionPaths(t)
+	ctx := context.Background()
+	pl := plan(t, smallConnector)
+	want := digest(t, pl)
+	observedAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
+
+	target := filepath.Join(t.TempDir(), "visibility-corpus")
+	got, err := pl.Write(ctx, target, backlog.WriteOptions{EmbeddingModelID: testModelID, ObservedAt: observedAt.Add(400 * time.Millisecond)})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got.Digest != want.Digest || got.MembershipDigest != want.MembershipDigest || got.Messages != want.Messages ||
+		got.Conversations != want.Conversations || got.CallerPosterID != want.CallerPosterID ||
+		got.CallerConversations != want.CallerConversations || got.Posters != want.Posters || got.Instance != want.Instance {
+		t.Fatalf("Write summary %+v; want the plan's %+v", got, want)
+	}
+	if got.PendingEmbed != 0 || got.PendingChunk != 0 || got.PendingSummary != 0 || got.Chunks == 0 {
+		t.Fatalf("pending embed %d, chunk %d, summary %d, chunks %d; want nothing pending and some chunks",
+			got.PendingEmbed, got.PendingChunk, got.PendingSummary, got.Chunks)
+	}
+	if !got.ObservedAt.Equal(observedAt) || got.StateDir != target {
+		t.Fatalf("ObservedAt %s, StateDir %q; want %s (whole seconds) and %q", got.ObservedAt, got.StateDir, observedAt, target)
+	}
+	if body, err := os.ReadFile(config.VisibilityConfigPath(target)); err != nil || len(body) != 0 {
+		t.Fatalf("visibility.yaml = %q, %v; want an empty file (every default)", body, err)
+	}
+
+	s, err := store.Open(target)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if n, err := s.CountItems(ctx, store.ListFilter{}); err != nil || n != int64(want.Messages) {
+		t.Fatalf("items = %d, %v; want %d", n, err, want.Messages)
+	}
+	for _, c := range pl.Conversations {
+		ref, err := ident.ConversationRef(placeholderInstance, c.ID)
+		if err != nil {
+			t.Fatalf("ConversationRef(%s): %v", c.ID, err)
+		}
+		snap, err := s.GetMembershipSnapshot(ctx, ref)
+		if err != nil || !snap.Complete || !snap.LastAttemptOK || !snap.LastSuccessfulAt.Equal(observedAt) {
+			t.Fatalf("snapshot of %s = %+v, %v; want complete and successful at %s", ref, snap, err, observedAt)
+		}
+	}
+
+	cfg, err := core.LoadDeploymentConfig(ctx, target)
+	if err != nil {
+		t.Fatalf("LoadDeploymentConfig: %v", err)
+	}
+	d, err := core.ResolveDeployment(ctx, s, cfg)
+	if err != nil {
+		t.Fatalf("ResolveDeployment: %v", err)
+	}
+	if d.Kind != core.DeploymentConnector || d.EnforcementDisabled() || d.VisibilityConfigMissing {
+		t.Fatalf("deployment kind %s, mode %s; want an enforced connector deployment", d.Kind, d.Mode())
+	}
+	d.Clock = testkit.NewTestClock(observedAt.Add(time.Minute))
+	caller := core.DeclareCaller(got.CallerPosterID)
+	vis, err := d.CallerVisibilityStateDir(ctx, target, caller)
+	if err != nil || !vis.IsRestricted() {
+		t.Fatalf("caller gate = restricted %t, %v; want the caller accepted with a restricted decision", vis.IsRestricted(), err)
+	}
+
+	member := pl.CallerConversationIDs()
+	wantCount := 0
+	for _, c := range pl.Conversations {
+		if slices.Contains(member, c.ID) {
+			wantCount += c.Messages
+		}
+	}
+	req := core.PageRequest{Mode: coretype.RetrievalModeBrowse, K: 5, KHasValue: true, MaxTotal: 10 * want.Messages, Caller: caller}
+	seen := map[string]bool{}
+	delivered := 0
+	for pages := 0; ; pages++ {
+		if pages > want.Messages {
+			t.Fatal("the browse chain did not end")
+		}
+		p, err := core.QueryPage(ctx, s, req, core.GatedVisibility(d), core.WithQueryLogging(false))
+		if err != nil {
+			t.Fatalf("browse page %d: %v", pages+1, err)
+		}
+		if p.TotalMatching == nil || *p.TotalMatching != int64(wantCount) {
+			t.Fatalf("browse page %d total_matching %v; want %d", pages+1, p.TotalMatching, wantCount)
+		}
+		for _, e := range p.Results {
+			if e.Source != placeholderInstance || !slices.Contains(member, e.Scope) {
+				t.Fatalf("the caller saw an item of (%s, %s), outside its conversations %v", e.Source, e.Scope, member)
+			}
+			seen[e.Scope] = true
+		}
+		delivered += len(p.Results)
+		if !p.HasMore {
+			break
+		}
+		req = core.PageRequest{Cursor: *p.NextCursor, Caller: caller}
+	}
+	if delivered != wantCount || len(seen) != len(member) {
+		t.Fatalf("the caller saw %d items in %d conversations; want %d in %d", delivered, len(seen), wantCount, len(member))
 	}
 }

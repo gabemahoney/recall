@@ -37,10 +37,23 @@
 //   - authors: Conversation.Authors is the pool its messages are
 //     attributed to;
 //   - per-conversation attributes: Conversation.Attrs is free-form and
-//     empty by default. It is folded into the digest, so a caller that
-//     records membership there gets a digest that covers it.
+//     empty by default. It is folded into the digest, so a caller's
+//     attributes are covered by it;
+//   - membership: Conversation.Members is the conversation's complete
+//     membership snapshot (ShapeConnector only, below), also folded
+//     into the digest.
 //
-// Membership itself is not implemented here.
+// # Connector shape (Epic 13, SR-20 visibility overhead)
+//
+// Params.Shape selects what is generated. The zero value, ShapeLegacy,
+// is the drain backlog described above. ShapeConnector generates the
+// visibility-overhead corpus instead: connector items of one instance,
+// bot posters, a complete fresh membership snapshot per conversation and
+// one designated caller who is a member of exactly
+// Params.CallerConversations conversations. It is written through the
+// connector core (core.ConnectorInstance), and every item and chunk gets
+// a deterministic synthetic vector through the store, so the corpus is
+// query-ready with no embed or chunk drain. See connector.go.
 package backlog
 
 import (
@@ -111,11 +124,32 @@ type Params struct {
 	// AuthorPool is the number of distinct users the conversations draw
 	// their authors from. Zero means DefaultAuthorPool.
 	AuthorPool int
+
+	// Shape selects the generated shape. The zero value is ShapeLegacy.
+	Shape Shape
+
+	// Instance is the connector instance every item belongs to
+	// (ShapeConnector only). Empty means DefaultInstance.
+	Instance string
+
+	// CallerConversations is how many conversations the designated
+	// caller is a member of (ShapeConnector only). Zero means
+	// DefaultCallerConversations. It must not exceed Conversations.
+	CallerConversations int
 }
 
 // withDefaults returns p with zero fields replaced by the defaults, or
 // an error for a negative or inconsistent value.
 func (p Params) withDefaults() (Params, error) {
+	switch p.Shape {
+	case ShapeLegacy:
+		if p.Instance != "" || p.CallerConversations != 0 {
+			return p, errors.New("backlog: Instance and CallerConversations apply to ShapeConnector only")
+		}
+	case ShapeConnector:
+	default:
+		return p, fmt.Errorf("backlog: unknown Shape %q", p.Shape)
+	}
 	if p.Messages == 0 {
 		p.Messages = DefaultMessages
 	}
@@ -144,6 +178,9 @@ func (p Params) withDefaults() (Params, error) {
 	if p.AuthorsPerConversation > p.AuthorPool {
 		p.AuthorsPerConversation = p.AuthorPool
 	}
+	if p.Shape == ShapeConnector {
+		return p.connectorDefaults()
+	}
 	return p, nil
 }
 
@@ -166,6 +203,11 @@ type Conversation struct {
 	// Attrs holds per-conversation attributes for extensions. Empty by
 	// default; folded into the digest in key order.
 	Attrs map[string]string
+	// Members is the conversation's complete membership snapshot, as
+	// native poster IDs in ascending order (ShapeConnector only; nil in
+	// the legacy shape, which refuses a non-empty list). Folded into
+	// the digest.
+	Members []string
 }
 
 // Plan is a generated backlog before it is written. NewPlan builds it
@@ -175,6 +217,9 @@ type Plan struct {
 	Seed uint64
 	// Conversations is the conversation set, in write order.
 	Conversations []Conversation
+	// Connector is the connector shape's plan-wide data: the instance,
+	// the posters and the designated caller. Nil for the legacy shape.
+	Connector *ConnectorPlan
 }
 
 // NewPlan builds the deterministic plan for p.
@@ -205,6 +250,9 @@ func NewPlan(p Params) (*Plan, error) {
 			Messages: n,
 			Attrs:    map[string]string{},
 		}
+	}
+	if p.Shape == ShapeConnector {
+		planConnector(plan, p, pool)
 	}
 	return plan, nil
 }
@@ -242,40 +290,72 @@ func (pl *Plan) MessageCount() int {
 // Each calls fn once per generated message, conversation by
 // conversation in plan order and oldest first within a conversation.
 // ev is the ingest.Event the production Slack mapping produced; it is
-// always a new-item event. No I/O.
+// always a new-item event. No I/O. Legacy shape only: a connector plan
+// is walked with EachConnectorMessage.
 func (pl *Plan) Each(fn func(c *Conversation, ev ingest.Event) error) error {
+	if pl.Connector != nil {
+		return errors.New("backlog: Each walks the legacy shape; use EachConnectorMessage for a connector plan")
+	}
 	if err := pl.validate(); err != nil {
 		return err
 	}
 	for ci := range pl.Conversations {
 		c := &pl.Conversations[ci]
 		ch := slack.Channel{ID: c.ID, Name: c.Name, Kind: c.Kind}
-		r := newRNG(pl.Seed, uint64(c.Index)+1)
-		t := baseTime
-		prev := ""
-		for i := 0; i < c.Messages; i++ {
-			t = t.Add(nextGap(r))
-			author := c.Authors[r.intn(len(c.Authors))]
-			if prev != "" && r.percent() < 30 {
-				author = prev // same-author runs, as in real chat
-			}
-			prev = author
+		if err := pl.drawMessages(c, func(d drawnMessage) error {
 			msg := slack.Message{
 				Type: "message",
-				User: author,
-				Text: messageText(r),
-				Ts:   fmt.Sprintf("%d.%06d", t.Unix(), r.intn(1_000_000)),
+				User: d.Author,
+				Text: d.Text,
+				Ts:   d.Ts,
 			}
 			ev, ok, err := slack.MapNewMessage(ch, msg)
 			if err != nil {
-				return fmt.Errorf("backlog: map message %d of %s: %w", i, c.ID, err)
+				return fmt.Errorf("backlog: map message %d of %s: %w", d.Index, c.ID, err)
 			}
 			if !ok || ev.NewItem == nil {
-				return fmt.Errorf("backlog: the Slack mapping skipped message %d of %s", i, c.ID)
+				return fmt.Errorf("backlog: the Slack mapping skipped message %d of %s", d.Index, c.ID)
 			}
-			if err := fn(c, ev); err != nil {
-				return err
-			}
+			return fn(c, ev)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drawnMessage is one message's random draws, shared by both shapes.
+type drawnMessage struct {
+	// Index is the message's position in its conversation, from 0.
+	Index int
+	// Time is the message's timestamp; Ts is the Slack-style "<unix
+	// seconds>.<6 digits>" rendering of it, unique in the conversation.
+	Time time.Time
+	Ts   string
+	// Author is a member of the conversation's author pool.
+	Author string
+	// Text is the generated message body.
+	Text string
+}
+
+// drawMessages draws c's messages, oldest first, from the
+// conversation's own random stream and calls fn for each. The draw
+// order is fixed: it is what every legacy digest was pinned on.
+func (pl *Plan) drawMessages(c *Conversation, fn func(drawnMessage) error) error {
+	r := newRNG(pl.Seed, uint64(c.Index)+1)
+	t := baseTime
+	prev := ""
+	for i := 0; i < c.Messages; i++ {
+		t = t.Add(nextGap(r))
+		author := c.Authors[r.intn(len(c.Authors))]
+		if prev != "" && r.percent() < 30 {
+			author = prev // same-author runs, as in real chat
+		}
+		prev = author
+		text := messageText(r)
+		ts := fmt.Sprintf("%d.%06d", t.Unix(), r.intn(1_000_000))
+		if err := fn(drawnMessage{Index: i, Time: t, Ts: ts, Author: author, Text: text}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -283,6 +363,19 @@ func (pl *Plan) Each(fn func(c *Conversation, ev ingest.Event) error) error {
 
 // validate rejects a plan an extension edited into an unusable shape.
 func (pl *Plan) validate() error {
+	if pl.Connector != nil {
+		return pl.validateConnector()
+	}
+	for _, c := range pl.Conversations {
+		if len(c.Members) > 0 {
+			return fmt.Errorf("backlog: conversation %s has members; membership applies to the connector shape only", c.ID)
+		}
+	}
+	return pl.validateConversations()
+}
+
+// validateConversations is the shape-independent part of validate.
+func (pl *Plan) validateConversations() error {
 	seenIdx := map[int]bool{}
 	seenID := map[string]bool{}
 	for _, c := range pl.Conversations {
@@ -367,10 +460,43 @@ type Summary struct {
 	// StateDir is the absolute state directory Write wrote into. Empty
 	// for Digest.
 	StateDir string
+
+	// The connector shape's fields; zero for the legacy shape.
+	//
+	// Shape is the plan's shape.
+	Shape Shape
+	// Instance is the connector instance (the items' source).
+	Instance string
+	// Posters is the number of posters the plan reports.
+	Posters int
+	// CallerPosterID is the designated caller's poster ID
+	// ("<instance>:<native ID>"), the value a caller declares.
+	CallerPosterID string
+	// CallerConversations is the number of conversations the caller is
+	// a member of; Plan.CallerConversationIDs lists them. (Summary stays
+	// comparable with ==, so it holds no slice.)
+	CallerConversations int
+	// MembershipDigest is "sha256:<hex>" over the membership alone:
+	// the caller, then every conversation's ID and complete member set
+	// in plan order. Digest covers it too.
+	MembershipDigest string
+	// Chunks is the number of chunks Write wrote (zero for Digest).
+	Chunks int
+	// ObservedAt is the connector clock's time for every poster,
+	// membership and message observation Write recorded: the time each
+	// membership snapshot was taken (zero for Digest).
+	ObservedAt time.Time
+	// PendingSummary counts pending or in-progress summary rows after
+	// Write: zero, like PendingEmbed and PendingChunk, for a connector
+	// plan.
+	PendingSummary int
 }
 
 // Digest computes the plan's Summary without writing anything.
 func (pl *Plan) Digest() (Summary, error) {
+	if pl.Connector != nil {
+		return pl.connectorDigest()
+	}
 	d := newDigester(pl)
 	if err := pl.Each(func(c *Conversation, ev ingest.Event) error {
 		d.add(c, ev)
@@ -388,12 +514,25 @@ type WriteOptions struct {
 	// embedder serving the drain reports (for the live run, the
 	// supervisor's embedder.model_id). Required.
 	EmbeddingModelID string
+
+	// EmbeddingDim is the dimension the embedding model produces
+	// (ShapeConnector: the synthesized vectors' length). Zero means
+	// store.EmbeddingDim; any other value than store.EmbeddingDim is
+	// refused, since the store holds only vectors of that length.
+	EmbeddingDim int
+
+	// ObservedAt is the connector clock's fixed time for every poster,
+	// membership and message observation (ShapeConnector only). Zero
+	// means DefaultObservedAt. Membership is fresh at a time t when
+	// t - ObservedAt is at most membership_max_age.
+	ObservedAt time.Time
 }
 
 // Write writes the plan into stateDir: model_config.yaml naming
 // opts.EmbeddingModelID, then every message through core's ingest sink,
 // which enqueues one embed row and one chunk row per message. Nothing
-// is drained.
+// is drained. A connector plan is written query-ready instead, with
+// nothing left pending (see connector.go).
 //
 // stateDir must not be, contain or lie inside a production state
 // directory (see LookupProduction). It must be absent (its parent must
@@ -404,8 +543,17 @@ func (pl *Plan) Write(ctx context.Context, stateDir string, opts WriteOptions) (
 	if modelID == "" || strings.ContainsAny(modelID, "\n\r") {
 		return Summary{}, fmt.Errorf("backlog: EmbeddingModelID must be a non-empty single line, got %q", opts.EmbeddingModelID)
 	}
+	if opts.EmbeddingDim != 0 && opts.EmbeddingDim != store.EmbeddingDim {
+		return Summary{}, fmt.Errorf("backlog: EmbeddingDim %d is not the store's vector length %d", opts.EmbeddingDim, store.EmbeddingDim)
+	}
 	if err := pl.validate(); err != nil {
 		return Summary{}, err
+	}
+	if pl.Connector != nil {
+		return pl.writeConnector(ctx, stateDir, modelID, opts)
+	}
+	if !opts.ObservedAt.IsZero() {
+		return Summary{}, errors.New("backlog: ObservedAt applies to the connector shape only")
 	}
 	dir, err := prepareTarget(stateDir)
 	if err != nil {

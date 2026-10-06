@@ -1706,3 +1706,361 @@ func TestSchema009_Constraints(t *testing.T) {
 		{"latch row delete is not blocked", `DELETE FROM enforcement_latch`, nil, ""},
 	})
 }
+
+// ---------------------------------------------------------------------
+// Migration 010 (the conversation recency index and the per-conversation
+// item counts) — SR-20, SR-12.4, SR-2.1.
+//
+// The index, the table, its columns and the three triggers on a fresh
+// database; the schema-enforced primary key, CHECK and NOT NULLs 010's
+// header lists; the counts kept equal to the items per (source, scope)
+// through inserts, deletes (a forgotten conversation leaves no row), a
+// rolled-back write, and updates that move items between scopes and
+// sources or to and from no scope; the fill on a forward migration from
+// a 237ea59 (version 6), a pre-latch (version 8) and a latch-era
+// (version 9) database with items; and a re-run of the migration over
+// its own objects (user_version set back, as core's pre-latch fixture
+// does) changing nothing. What reads the counts and the index (the
+// restricted browse page and total) is visibility_items_test.go.
+// ---------------------------------------------------------------------
+
+// The objects 010 adds.
+const (
+	cs010Index = "items_by_conversation_recency"
+	cs010Table = "item_conversation_counts"
+)
+
+var cs010Triggers = []string{
+	"items_conversation_count_insert",
+	"items_conversation_count_delete",
+	"items_conversation_count_update",
+}
+
+// cs010Counts reads item_conversation_counts as "source/scope" -> n.
+func cs010Counts(t *testing.T, db *sql.DB) map[string]int64 {
+	t.Helper()
+	out := map[string]int64{}
+	for _, r := range csDumpRows(t, db, `SELECT source, scope, n FROM item_conversation_counts`) {
+		out[r[0].(string)+"/"+r[1].(string)] = r[2].(int64)
+	}
+	return out
+}
+
+// cs010ItemCounts is the independent count: the items per (source,
+// scope) with a non-NULL scope, as "source/scope" -> n.
+func cs010ItemCounts(t *testing.T, db *sql.DB) map[string]int64 {
+	t.Helper()
+	out := map[string]int64{}
+	for _, r := range csDumpRows(t, db, `SELECT source, scope, COUNT(*) FROM items WHERE scope IS NOT NULL GROUP BY source, scope`) {
+		out[r[0].(string)+"/"+r[1].(string)] = r[2].(int64)
+	}
+	return out
+}
+
+// cs010AssertCounts fails unless the counts table equals the items'
+// per-conversation counts, and, when want is non-nil, equals want.
+func cs010AssertCounts(t *testing.T, db *sql.DB, want map[string]int64) {
+	t.Helper()
+	got, items := cs010Counts(t, db), cs010ItemCounts(t, db)
+	if !reflect.DeepEqual(got, items) {
+		t.Fatalf("%s %v; the items per (source, scope) are %v", cs010Table, got, items)
+	}
+	if want != nil && !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s %v; want %v", cs010Table, got, want)
+	}
+}
+
+// TestSchema010_FreshMigrate covers 010 on a fresh database: the index on
+// items in browse order within a conversation, the counts table with
+// exactly its columns and no row, the three triggers on items, and the
+// latest user_version.
+func TestSchema010_FreshMigrate(t *testing.T) {
+	db := openStoreB(t).DB()
+	if !tableExists(t, db, cs010Table) {
+		t.Fatalf("expected table %q", cs010Table)
+	}
+	if got, want := columnNames(t, db, cs010Table), []string{"n", "scope", "source"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns %v, want %v", cs010Table, got, want)
+	}
+	if n := roCount(t, db, cs010Table); n != 0 {
+		t.Errorf("%s holds %d rows on a fresh database, want 0", cs010Table, n)
+	}
+
+	var on string
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?`, cs010Index).Scan(&on); err != nil || on != "items" {
+		t.Fatalf("index %s: on %q, %v; want an index on items", cs010Index, on, err)
+	}
+	// Key columns in order, with their sort direction.
+	var keys []string
+	for _, r := range csDumpRows(t, db, `SELECT name, "desc" FROM pragma_index_xinfo('`+cs010Index+`') WHERE key = 1 ORDER BY seqno`) {
+		dir := "ASC"
+		if r[1].(int64) == 1 {
+			dir = "DESC"
+		}
+		keys = append(keys, r[0].(string)+" "+dir)
+	}
+	if want := []string{"source ASC", "scope ASC", "timestamp DESC", "id DESC"}; !reflect.DeepEqual(keys, want) {
+		t.Errorf("index %s keys %v, want %v (the browse order within a conversation)", cs010Index, keys, want)
+	}
+
+	for _, name := range cs010Triggers {
+		var tbl string
+		if err := db.QueryRowContext(context.Background(),
+			`SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = ?`, name).Scan(&tbl); err != nil || tbl != "items" {
+			t.Errorf("trigger %s: on %q, %v; want a trigger on items", name, tbl, err)
+		}
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema010_Constraints covers the primary key, the n > 0 CHECK and
+// the NOT NULLs 010's header lists as schema-enforced.
+func TestSchema010_Constraints(t *testing.T) {
+	s := openStoreB(t)
+	if _, err := s.InsertItem(context.Background(), makeItemB("ext-010-constraints", "one")); err != nil {
+		t.Fatalf("InsertItem: %v", err)
+	}
+	insert := `INSERT INTO item_conversation_counts (source, scope, n) VALUES (?, ?, ?)`
+	csRunCases(t, s.DB(), []csCase{
+		{"second row for a conversation", insert, []any{"unit-test", "chan-a", 1},
+			"UNIQUE constraint failed: item_conversation_counts.source, item_conversation_counts.scope"},
+		{"row for another conversation", insert, []any{"unit-test", "chan-b", 1}, ""},
+		{"zero count", insert, []any{"unit-test", "chan-b", 0}, "CHECK constraint failed"},
+		{"negative count", insert, []any{"unit-test", "chan-b", -1}, "CHECK constraint failed"},
+		{"count decremented to zero", `UPDATE item_conversation_counts SET n = n - 1`, nil, "CHECK constraint failed"},
+		{"no source", insert, []any{nil, "chan-b", 1}, "NOT NULL constraint failed: item_conversation_counts.source"},
+		{"no scope", insert, []any{"unit-test", nil, 1}, "NOT NULL constraint failed: item_conversation_counts.scope"},
+		{"no count", insert, []any{"unit-test", "chan-b", nil}, "NOT NULL constraint failed: item_conversation_counts.n"},
+	})
+}
+
+// TestSchema010_CountsFollowItemWrites drives items through every write
+// the triggers cover and checks, after each step, that the counts equal
+// the items per (source, scope) and the expected counts. Inserts use
+// InsertItem and deletes PropagateDelete (the store's only item delete);
+// no store API moves an item, so moves are raw UPDATEs.
+func TestSchema010_CountsFollowItemWrites(t *testing.T) {
+	s := openStoreB(t)
+	db := s.DB()
+	ctx := context.Background()
+	const (
+		srcA, srcB = "src-010-a", "src-010-b"
+		c1, c2, c3 = "conv-010-1", "conv-010-2", "conv-010-3"
+	)
+	ids := map[string]int64{}
+	insert := func(t *testing.T, name, source, scope string) {
+		t.Helper()
+		it := makeItemB("ext-010-"+name, name)
+		it.Source, it.Scope = source, scope
+		got, err := s.InsertItem(ctx, it)
+		if err != nil {
+			t.Fatalf("InsertItem(%s): %v", name, err)
+		}
+		ids[name] = got.ID
+	}
+	del := func(t *testing.T, name string) {
+		t.Helper()
+		if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: ids[name]}); err != nil {
+			t.Fatalf("PropagateDelete(%s): %v", name, err)
+		}
+	}
+	key := func(source, scope string) string { return source + "/" + scope }
+
+	steps := []struct {
+		name string
+		do   func(t *testing.T)
+		want map[string]int64
+	}{
+		{"inserts, one with no scope", func(t *testing.T) {
+			for _, r := range [][3]string{
+				{"a1-x", srcA, c1}, {"a1-y", srcA, c1}, {"a1-z", srcA, c1},
+				{"a2-x", srcA, c2}, {"a2-y", srcA, c2},
+				{"b1-x", srcB, c1}, {"b1-y", srcB, c1},
+				{"a-none", srcA, ""},
+			} {
+				insert(t, r[0], r[1], r[2])
+			}
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 2, key(srcB, c1): 2}},
+		{"a delete decrements", func(t *testing.T) { del(t, "a1-x") },
+			map[string]int64{key(srcA, c1): 2, key(srcA, c2): 2, key(srcB, c1): 2}},
+		{"a rolled-back insert leaves the counts alone", func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO items (source, external_id, scope, timestamp, text) VALUES (?, 'ext-010-rolled', ?, 1, 'x')`, srcA, c3); err != nil {
+				t.Fatalf("insert in tx: %v", err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatalf("rollback: %v", err)
+			}
+		}, map[string]int64{key(srcA, c1): 2, key(srcA, c2): 2, key(srcB, c1): 2}},
+		{"a move to a new scope", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET scope = ? WHERE id = ?`, c3, ids["a2-x"])
+		}, map[string]int64{key(srcA, c1): 2, key(srcA, c2): 1, key(srcA, c3): 1, key(srcB, c1): 2}},
+		{"a move to another source, same scope", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET source = ? WHERE id = ?`, srcA, ids["b1-x"])
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 1, key(srcA, c3): 1, key(srcB, c1): 1}},
+		{"a move of source and scope at once empties a conversation", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET source = ?, scope = ? WHERE id = ?`, srcB, c1, ids["a2-y"])
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c3): 1, key(srcB, c1): 2}},
+		{"a move to no scope", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET scope = NULL WHERE id = ?`, ids["a2-x"])
+		}, map[string]int64{key(srcA, c1): 3, key(srcB, c1): 2}},
+		{"a move from no scope", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET scope = ? WHERE id = ?`, c2, ids["a-none"])
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 1, key(srcB, c1): 2}},
+		{"updates that keep source and scope change nothing", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET text = 'edited', scope = scope, source = source WHERE id = ?`, ids["a1-y"])
+			csExec(t, db, `UPDATE items SET timestamp = timestamp + 60`)
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 1, key(srcB, c1): 2}},
+		{"one statement moving several items", func(t *testing.T) {
+			csExec(t, db, `UPDATE items SET scope = ? WHERE source = ? AND scope = ?`, c3, srcB, c1)
+		}, map[string]int64{key(srcA, c1): 3, key(srcA, c2): 1, key(srcB, c3): 2}},
+		{"forgetting a conversation leaves no row", func(t *testing.T) {
+			idents, err := s.ListItemIdentifiersBySourceScopeWithin(ctx, srcA, c1, Unrestricted())
+			if err != nil || len(idents) != 3 {
+				t.Fatalf("enumerate (%s, %s): %d items, %v; want 3", srcA, c1, len(idents), err)
+			}
+			for _, id := range idents {
+				if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: id.ID}); err != nil {
+					t.Fatalf("PropagateDelete(%d): %v", id.ID, err)
+				}
+			}
+		}, map[string]int64{key(srcA, c2): 1, key(srcB, c3): 2}},
+		{"deleting every item empties the table", func(t *testing.T) {
+			for _, r := range csDumpRows(t, db, `SELECT id FROM items`) {
+				if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: r[0].(int64)}); err != nil {
+					t.Fatalf("PropagateDelete(%d): %v", r[0], err)
+				}
+			}
+		}, map[string]int64{}},
+	}
+	for _, step := range steps {
+		step.do(t)
+		t.Run(step.name, func(t *testing.T) { cs010AssertCounts(t, db, step.want) })
+	}
+}
+
+// cs010SeedItems writes items over several conversations through raw
+// SQL (the typed APIs may assume a later schema): two sources sharing a
+// scope, a scope under one source only, an item with no scope, one with
+// an empty-string scope and a deleted item.
+func cs010SeedItems(t *testing.T, db *sql.DB) {
+	t.Helper()
+	rows := []struct{ source, scope string }{
+		{"src-010-a", "conv-010-1"}, {"src-010-a", "conv-010-1"}, {"src-010-a", "conv-010-1"},
+		{"src-010-a", "conv-010-2"},
+		{"src-010-b", "conv-010-1"}, {"src-010-b", "conv-010-1"},
+		{"src-010-a", ""},
+	}
+	for i, r := range rows {
+		var scope any = r.scope
+		if r.scope == "" {
+			scope = nil
+		}
+		csExec(t, db, `INSERT INTO items (source, external_id, scope, timestamp, text) VALUES (?, ?, ?, ?, 'seeded')`,
+			r.source, fmt.Sprintf("ext-010-seed-%d", i), scope, int64(1_700_000_000+i))
+	}
+	csExec(t, db, `INSERT INTO items (source, external_id, scope, timestamp, text) VALUES ('src-010-b', 'ext-010-seed-blank', '', 1700000100, 'blank')`)
+	csExec(t, db, `DELETE FROM items WHERE external_id = 'ext-010-seed-0'`)
+}
+
+// TestSchema010_ForwardMigrationFillsCounts covers the fill: a database
+// at version 6 (237ea59), 8 (pre-latch) or 9 (latch, before 010) with
+// items opens through Open with the counts equal to its items per
+// (source, scope), and the triggers keep them equal afterwards.
+func TestSchema010_ForwardMigrationFillsCounts(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+		seed    func(t *testing.T, db *sql.DB)
+	}{
+		{"237ea59 database (version 6)", 6, csSeedVersion6},
+		{"pre-latch database (version 8)", csPreLatchVersion, csSeedPreLatch},
+		{"latch-era database (version 9)", latchSchemaVersion, csSeedPreLatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			pre := rawOpenMigratedTo(t, dir, tc.version)
+			if tableExists(t, pre, cs010Table) {
+				t.Fatalf("precondition: version %d already has %s", tc.version, cs010Table)
+			}
+			tc.seed(t, pre)
+			cs010SeedItems(t, pre)
+			want := cs010ItemCounts(t, pre)
+			if len(want) < 4 {
+				t.Fatalf("precondition: seeded only %d conversations: %v", len(want), want)
+			}
+			if err := pre.Close(); err != nil {
+				t.Fatalf("close version-%d db: %v", tc.version, err)
+			}
+
+			s := openStoreBAt(t, dir)
+			defer s.Close()
+			cs010AssertCounts(t, s.DB(), want)
+
+			it := makeItemB("ext-010-after-migration", "after")
+			it.Source, it.Scope = "src-010-a", "conv-010-2"
+			if _, err := s.InsertItem(context.Background(), it); err != nil {
+				t.Fatalf("InsertItem: %v", err)
+			}
+			want["src-010-a/conv-010-2"]++
+			cs010AssertCounts(t, s.DB(), want)
+		})
+	}
+}
+
+// TestSchema010_RerunIsIdempotent covers a re-run of 010 over its own
+// objects: a database whose user_version was set back below 10 (as
+// core's pre-latch fixture does: 009's table dropped and user_version 8)
+// reopens with the same counts, rows and 010 objects (same SQL, not
+// rebuilt), and the triggers still count each write once.
+func TestSchema010_RerunIsIdempotent(t *testing.T) {
+	cases := []struct {
+		name   string
+		rewind []string
+	}{
+		{"user_version set back to 9", []string{`PRAGMA user_version = 9`}},
+		{"pre-latch rewind (009's table dropped, user_version 8)", []string{`DROP TABLE enforcement_latch`, `PRAGMA user_version = 8`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			s1 := openStoreBAt(t, dir)
+			for i, scope := range []string{"chan-a", "chan-a", "chan-b", ""} {
+				it := makeItemB(fmt.Sprintf("ext-010-rerun-%d", i), "rerun")
+				it.Scope = scope
+				if _, err := s1.InsertItem(ctx, it); err != nil {
+					t.Fatalf("InsertItem: %v", err)
+				}
+			}
+			for _, stmt := range tc.rewind {
+				csExec(t, s1.DB(), stmt)
+			}
+			before := csTakeSnapshot(t, s1.DB(), []string{"items", cs010Table})
+			if err := s1.Close(); err != nil {
+				t.Fatalf("Close s1: %v", err)
+			}
+
+			s2 := openStoreBAt(t, dir)
+			defer s2.Close()
+			if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+				t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+			}
+			after := csTakeSnapshot(t, s2.DB(), []string{"items", cs010Table})
+			csAssertPreserved(t, before, after)
+			cs010AssertCounts(t, s2.DB(), map[string]int64{"unit-test/chan-a": 2, "unit-test/chan-b": 1})
+
+			if _, err := s2.InsertItem(ctx, makeItemB("ext-010-rerun-after", "after")); err != nil {
+				t.Fatalf("InsertItem: %v", err)
+			}
+			cs010AssertCounts(t, s2.DB(), map[string]int64{"unit-test/chan-a": 3, "unit-test/chan-b": 1})
+		})
+	}
+}
