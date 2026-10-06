@@ -71,13 +71,12 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 // one directory. Same discipline as EnsureRecallBinary.
 //
 // The stable dir is shared across every worktree and parallel `go test`
-// process (all bots run as user `horde`). The old plain os.WriteFile
-// truncated the shared JSON in place, so a parallel reader could observe an
-// empty or partial file inside the truncate-write window. Two guards, same
-// as EnsureRecallBinary: EnsureStableArtifact holds LOCK_SH for the life of
-// this process (blocking any concurrent rebuilder's LOCK_EX until we exit),
-// and WriteFileAtomic writes to a temp name + os.Rename so a reader sees
-// either the old or the new file, never a truncated one.
+// process, so each process writes its own copy into its own instance there
+// (EnsureProcessArtifact): no other process ever rewrites the file this
+// process's serve children load, and writing it never waits on another
+// process. Every spawned recall reaches this through sanitisedServeEnv, so a
+// shared copy guarded by a process-lifetime lock made each test package wait
+// out every other package that had spawned one (b.514).
 var (
 	sharedFakeConceptTableOnce sync.Once
 	sharedFakeConceptTablePath string
@@ -114,13 +113,18 @@ func EnsureFakeConceptTablePath() (string, error) {
 			sharedFakeConceptTableErr = err
 			return
 		}
-		sharedFakeConceptTablePath = filepath.Join(dir, FakeConceptTableFilename)
-		sharedFakeConceptTableErr = EnsureStableArtifact(dir, func(string) error {
-			if err := WriteFileAtomic(sharedFakeConceptTablePath, blob, 0o600); err != nil {
-				return fmt.Errorf("write %q: %w", sharedFakeConceptTablePath, err)
+		inst, err := EnsureProcessArtifact(dir, func(inst string) error {
+			path := filepath.Join(inst, FakeConceptTableFilename)
+			if err := os.WriteFile(path, blob, 0o600); err != nil {
+				return fmt.Errorf("write %q: %w", path, err)
 			}
 			return nil
 		})
+		if err != nil {
+			sharedFakeConceptTableErr = err
+			return
+		}
+		sharedFakeConceptTablePath = filepath.Join(inst, FakeConceptTableFilename)
 	})
 	if sharedFakeConceptTableErr != nil {
 		return "", sharedFakeConceptTableErr

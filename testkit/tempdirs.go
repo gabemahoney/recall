@@ -18,39 +18,39 @@ package testkit
 // # The fix: one reused, self-limiting location
 //
 // StableBuildDir returns a DETERMINISTIC directory under os.UserCacheDir()
-// (falling back to os.TempDir()), rebuilt in place across every test
-// invocation. 621 random dirs collapse to one stable dir per named
-// artifact. There is nothing to leak because there is nothing random to
-// leave behind — a subsequent run reuses the same path.
+// (falling back to os.TempDir()), reused by every test invocation. 621
+// random dirs collapse to one stable dir per named artifact, and nothing
+// random is left under $TMPDIR — a subsequent run reuses the same path.
 //
-// # The hazard the reuse introduces, and how the lock is held
+// # One instance per process, never one shared copy (b.514)
 //
-// os.UserCacheDir() is per-USER, not per-worktree or per-process. All seven
-// bots on this VM run as user `horde`, and a single bot fans out many
-// parallel `go test` processes. They all resolve the SAME stable path.
-// A plain build-time-only lock (LOCK_EX for the duration of build(), then
-// released) protects concurrent *builders* but NOT *consumers*: process A
-// builds under the lock, releases it, and starts reading the shared SQLite
-// state / binary / JSON file; process B then acquires LOCK_EX and clears or
-// rewrites that same path out from under A. That is corruption, not flake.
+// os.UserCacheDir() is per-USER, not per-worktree or per-process: every
+// worktree and every parallel `go test` process resolves the SAME stable
+// dir. The first design kept ONE copy of each artifact there and guarded its
+// readers with a lock: a process took LOCK_EX to (re)build the copy, then
+// held LOCK_SH for the rest of its life so nobody could rewrite the copy
+// while it still read or exec'd it. That made a process's first use of an
+// artifact wait out the WHOLE LIFETIME of every other process holding it.
+// testkit's few seconds of real work ended only when the ~8-minute
+// acceptance binary exited, and under load both hit go test's 10m timeout
+// (b.514). It also coupled worktrees whose source differs (each needs its
+// own recall binary at the same moment, which one shared path cannot hold),
+// and two processes taking two artifacts in opposite orders could deadlock.
 //
-// EnsureStableArtifact closes that window. A rebuilder takes LOCK_EX for the
-// build, then DOWNGRADES to LOCK_SH and keeps the fd open for the life of
-// the process. Every consumer process therefore holds a shared lock on the
-// artifact's lock file for as long as it might touch the artifact, and a
-// would-be rebuilder's LOCK_EX blocks until all shared holders have exited.
-// The winner of the LOCK_EX build actually rebuilds (or, via a
-// skip-if-fresh check inside build(), reuses); every process that then
-// holds LOCK_SH is guaranteed the artifact cannot be cleared or truncated
-// while it reads. Callers wire this through sync.Once, so the fd is acquired
-// exactly once per process and lives until the process exits (never
-// explicitly closed — process teardown releases it, which is the intended
-// lifetime).
+// EnsureProcessArtifact therefore gives each process its OWN instance of
+// the artifact: <stable dir>/proc-<random>/, owned through LOCK_EX on the
+// sibling lock file <stable dir>/proc-<random>.lock, held for the life of
+// the process. No process ever writes into another's instance, so nobody
+// waits on anybody. Each call also reaps the instances of processes that
+// have exited (a lock it can take without blocking has no live owner), so
+// the dir holds one instance per live process plus whatever processes that
+// exited since the last call left behind: still self-limiting.
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -107,7 +107,8 @@ func resolveCacheBase() string {
 // scratch directory named `name` under the testkit stable root, creating
 // it if absent. Unlike os.MkdirTemp it does NOT mint a fresh random dir per
 // call: every process in every `go test` invocation resolves the SAME path,
-// so nothing accumulates. Callers rebuild their artifact in place.
+// so nothing accumulates. Callers build their artifact into a per-process
+// instance inside it via EnsureProcessArtifact.
 //
 // The base directory is resolved EAGERLY at package init (stableCacheBase),
 // not on this call, so a test that has swapped $HOME / $XDG_CACHE_HOME before
@@ -126,70 +127,150 @@ func StableBuildDir(name string) (string, error) {
 	return dir, nil
 }
 
-// heldSharedLocks retains the process-lifetime shared-lock fds so the
-// garbage collector cannot finalize (and thereby close, releasing the flock)
-// a lock file that a consumer is still relying on. Appended to under
-// heldSharedLocksMu; never removed — the locks are meant to live until the
-// process exits.
-var (
-	heldSharedLocks   []*os.File
-	heldSharedLocksMu sync.Mutex
+// Instance names under a stable dir: <dir>/proc-<random>/ guarded by
+// <dir>/proc-<random>.lock. The reaper only ever looks at lock files of
+// this shape, so anything else in the dir (e.g. the single shared copy an
+// older checkout of this repo still builds there) is never touched.
+const (
+	instancePrefix  = "proc-"
+	instanceLockExt = ".lock"
 )
 
-// EnsureStableArtifact builds (or refreshes in place) the artifact under
-// `dir` while holding an exclusive cross-process lock, then downgrades to a
-// shared lock that is held for the LIFE OF THE PROCESS. It is the safe
-// replacement for BuildIntoStableDir: it protects not only concurrent
-// builders but concurrent CONSUMERS of the shared artifact.
+// claimInstanceAttempts bounds claimInstance's retry loop. A retry happens
+// only when a reaper removed a just-created lock file before it was locked,
+// so a second attempt essentially always succeeds.
+const claimInstanceAttempts = 10
+
+// heldInstanceLocks retains the process-lifetime instance-lock fds so the
+// garbage collector cannot finalize (and thereby close, releasing the flock)
+// a lock that keeps reapers off an instance this process still uses.
+// Appended to under heldInstanceLocksMu; never removed — the locks are meant
+// to live until the process exits.
+var (
+	heldInstanceLocks   []*os.File
+	heldInstanceLocksMu sync.Mutex
+)
+
+// EnsureProcessArtifact creates a fresh directory private to this process
+// inside the stable dir `dir` (from StableBuildDir), runs build on it, and
+// returns its path. Read the artifact only through the returned path.
 //
 // Contract:
-//   - The lock file is a sibling of dir (dir+".lock"), never a child, so a
-//     build() that clears dir's contents cannot remove the lock out from
-//     under the holder.
-//   - LOCK_EX is taken first. Under it, build(dir) runs exactly once for the
-//     winning process; a build() that can cheaply detect an already-fresh
-//     artifact (e.g. `go build`'s up-to-date check, or a mtime/skip guard)
-//     may no-op. Losing processes block here until the winner finishes, then
-//     run their own build() against the now-fresh dir — which should no-op.
-//   - After build() returns, the lock is DOWNGRADED in place to LOCK_SH
-//     (flock on the same fd; the downgrade is atomic on Linux) and the fd is
-//     retained process-wide. The shared lock is NOT released on return; it
-//     releases only when the process exits. This is what stops another
-//     process from acquiring LOCK_EX and clearing/rewriting the artifact
-//     while this process is still reading it.
+//   - It never waits for another process. The only lock it ever blocks on is
+//     its own new instance lock, which a reaper holds at most for the moment
+//     it takes to remove one dead instance.
+//   - The instance stays this process's for the process's whole life: its
+//     lock is held with LOCK_EX until the process exits (never released
+//     explicitly), and a reaper removes only instances whose lock it can
+//     take without blocking. So no other process removes or rewrites the
+//     artifact while this one reads or execs it, and build may write in
+//     place (no temp-and-rename needed).
+//   - Every call first reaps the instances of exited processes in dir.
+//   - If build fails, its instance and lock file are removed and the error
+//     is returned.
 //
-// Callers invoke this once per process behind a sync.Once, so exactly one
-// long-lived shared lock is held per stable artifact per process.
-func EnsureStableArtifact(dir string, build func(dir string) error) error {
-	lockPath := dir + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+// Callers invoke it once per process behind a sync.Once.
+func EnsureProcessArtifact(dir string, build func(inst string) error) (string, error) {
+	lock, inst, err := claimInstance(dir)
 	if err != nil {
-		return fmt.Errorf("open build lock %q: %w", lockPath, err)
+		return "", err
 	}
-	// From here on the fd's lifetime is the process lifetime on success. On
-	// any error path before we register it, close it so we don't leak the fd.
-	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); err != nil {
-		_ = lockFile.Close()
-		return fmt.Errorf("acquire exclusive build lock %q: %w", lockPath, err)
+	reapDeadInstances(dir)
+	if err := build(inst); err != nil {
+		_ = os.RemoveAll(inst)
+		_ = os.Remove(lock.Name())
+		_ = lock.Close()
+		return "", err
 	}
-	if err := build(dir); err != nil {
-		// Release the exclusive lock and drop the fd; nothing to retain.
-		_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
-		_ = lockFile.Close()
-		return err
+	heldInstanceLocksMu.Lock()
+	heldInstanceLocks = append(heldInstanceLocks, lock)
+	heldInstanceLocksMu.Unlock()
+	return inst, nil
+}
+
+// claimInstance creates and locks a new instance lock file in dir, then
+// creates the empty instance dir it guards. Returns the locked file and the
+// instance dir.
+//
+// Between creating the lock file and locking it, a reaper can take the
+// still-unlocked file for a dead instance's and remove it; the lock this
+// process then gets is on an unlinked inode and protects nothing. The
+// still-linked check catches that and starts over with a new name.
+func claimInstance(dir string) (*os.File, string, error) {
+	for range claimInstanceAttempts {
+		lock, err := os.CreateTemp(dir, instancePrefix+"*"+instanceLockExt)
+		if err != nil {
+			return nil, "", fmt.Errorf("create instance lock in %q: %w", dir, err)
+		}
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+			_ = lock.Close()
+			return nil, "", fmt.Errorf("lock %q: %w", lock.Name(), err)
+		}
+		if !stillLinked(lock) {
+			_ = lock.Close()
+			continue
+		}
+		// The name is ours alone now. A dir of that name can only be debris
+		// whose lock file someone deleted by hand; clear it so build starts
+		// empty.
+		inst := strings.TrimSuffix(lock.Name(), instanceLockExt)
+		_ = os.RemoveAll(inst)
+		if err := os.Mkdir(inst, 0o755); err != nil {
+			_ = os.Remove(lock.Name())
+			_ = lock.Close()
+			return nil, "", fmt.Errorf("create instance dir %q: %w", inst, err)
+		}
+		return lock, inst, nil
 	}
-	// Downgrade EX -> SH atomically and retain the fd for the process
-	// lifetime so consumers of the freshly built artifact are protected from
-	// a concurrent rebuilder's LOCK_EX (which would block until we exit).
-	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_SH); err != nil {
-		_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
-		_ = lockFile.Close()
-		return fmt.Errorf("downgrade to shared build lock %q: %w", lockPath, err)
+	return nil, "", fmt.Errorf("claim an instance in %q: the new lock file was removed before it could be locked, %d times", dir, claimInstanceAttempts)
+}
+
+// reapDeadInstances removes every instance in dir whose owner has exited.
+// Best effort: an instance it fails to remove is left for a later call.
+func reapDeadInstances(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
 	}
-	heldSharedLocksMu.Lock()
-	heldSharedLocks = append(heldSharedLocks, lockFile)
-	heldSharedLocksMu.Unlock()
-	return nil
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, instancePrefix) && strings.HasSuffix(name, instanceLockExt) {
+			reapIfDead(filepath.Join(dir, name))
+		}
+	}
+}
+
+// reapIfDead removes the instance guarded by lockPath if no process holds
+// that lock. Its owner is then gone (flock locks die with the process), so
+// nothing can still be using the instance through testkit. The instance dir
+// goes first and the lock file last, both under the lock, so a partial
+// removal leaves the lock file for a later reaper to finish.
+func reapIfDead(lockPath string) {
+	lock, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		return // already reaped
+	}
+	defer lock.Close()
+	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
+		return // live owner, or another reaper on it right now
+	}
+	if !stillLinked(lock) {
+		return // another reaper finished it first
+	}
+	if os.RemoveAll(strings.TrimSuffix(lockPath, instanceLockExt)) == nil {
+		_ = os.Remove(lockPath)
+	}
+}
+
+// stillLinked reports whether f is still the file at its path, i.e. no
+// reaper has removed it since it was opened.
+func stillLinked(f *os.File) bool {
+	held, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := os.Stat(f.Name())
+	return err == nil && os.SameFile(held, named)
 }
 
 // WriteFileAtomic writes data to path via a temp file in the same directory

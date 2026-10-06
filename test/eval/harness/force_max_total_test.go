@@ -141,20 +141,12 @@ func compileFakeRecall() (string, error) {
 // under the final name. Such a file fails the check and is rebuilt over,
 // rather than being reused (and failing to exec) forever.
 //
-// It deliberately does NOT use testkit.EnsureStableArtifact. That helper
-// always takes LOCK_EX before build() and then holds LOCK_SH for the life of
-// the process, which is right for a MUTABLE artifact (isolation-shared's
-// populated recall.db) but wrong here: (a) every harness test process on the
-// host, from any bot or worktree and including -short runs, would block on
-// LOCK_EX until every other process still holding LOCK_SH on the same dir
-// has exited, serializing harness runs across bots; and (b) the process
-// would hold LOCK_SH on one stable lock while requesting LOCK_EX on another
-// (fake-recall and isolation-shared), so two concurrent runs acquiring them
-// in opposite orders (e.g. -shuffle=on) can deadlock until the go test
-// timeout (b.xnf). A content-addressed binary needs no cross-process lock at
-// all, so this takes none.
+// It deliberately does NOT use testkit.EnsureProcessArtifact, which builds a
+// private copy per process. A binary that is a pure function of constant
+// source can be content-addressed and shared by every process on the host
+// with no lock at all, so this builds it once per source revision.
 //
-// Instead, concurrent builders never share a file: each writes the source
+// Concurrent builders never share a file: each writes the source
 // and builds into its own os.MkdirTemp scratch dir inside dir, then
 // os.Rename's the binary onto the final name. The build uses -trimpath
 // because without it the random ".build-*" scratch path of the source is

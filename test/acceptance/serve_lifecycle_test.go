@@ -278,6 +278,9 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 	cmd.Cancel = func() error {
 		return cmd.Process.Signal(syscall.SIGTERM)
 	}
+	// Die with the test process: a go test timeout exits without running
+	// any cleanup, which would otherwise orphan this serve (b.514).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start recall serve: %v", err)
 	}
