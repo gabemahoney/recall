@@ -200,6 +200,18 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `testkit.AdminOnly*` populations (`testkit.AllAdminOnlyPopulations`),
   whose stored items are in `Handle.AdminOnly` and whose tokens are
   `testkit.AdminOnlyTokens`.
+- **A new message read path or annotate form joins the visibility
+  matrix (SR-18.6).** The hermetic end-to-end matrix is
+  `test/acceptance/visibility_matrix_test.go`. A change that adds a
+  message read path (a mode, a leg, a count, a cursor form) or an
+  annotate reference form adds its rows there, on both surfaces, for
+  every caller state of the caller roster (`testkit.CallerRoster` and
+  `testkit.CallerRosterNotRecognized`, with expectations from
+  `VisibleTokens` and `Refusal`). Rows run on the testkit matrix
+  harness (`testkit/visibility_matrix_harness.go`):
+  `testkit.StartVisibilityMatrix` with `testkit.MatrixRosterGroups`
+  for one deployment per roster group, and the deployment's `Query`,
+  `QueryPages`, `Annotate`, `Posters` and `Status` runners.
 - **Secrets are generated at run time and never shown (SR-15.1,
   SR-15.2).** Every admin secret a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong

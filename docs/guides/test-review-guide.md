@@ -29,6 +29,13 @@ meaningful. Coverage comes from cases, not test count.
       `core.RestrictedVisibility`, from testkit constants or the test's
       own seeded fixture; the zero `core.Visibility{}` appears only in
       missing-decision tests.
+- [ ] **New read paths join the visibility matrix (SR-18.6).** A change
+      that adds a message read path or an annotate reference form adds
+      its rows to `test/acceptance/visibility_matrix_test.go`, on both
+      surfaces, for every caller state of the caller roster, through
+      the testkit matrix harness
+      (`testkit/visibility_matrix_harness.go`) and its runners; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Secrets generated, never shown (SR-15.1, SR-15.2).** Every
       secret comes from a testkit generator at run time (no constant or
       literal), is never printed or put in a failure message, reaches

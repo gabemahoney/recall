@@ -896,6 +896,30 @@ they take no decision and read through the unrestricted zero value:
   read and its read-only twin: each snapshot state, the age boundary,
   partial reports, no caching across an applied change, and a missing
   or pre-connector database read as empty and left untouched.
+- **`test/acceptance/visibility_matrix_test.go`** is the hermetic
+  visibility matrix (SR-18.6): a JSONL-only connector deployment with
+  no network, served by the real `recall serve` and read through the
+  real CLI and MCP, built by the testkit matrix harness
+  (`testkit/visibility_matrix_harness.go`). Its paths are browse,
+  lexical (chunk leg and item leg), semantic, hybrid (both chunk legs),
+  pagination and cursor replay, browse `total_matching`, `has_more` and
+  `more_beyond_budget`, annotate by internal and by external ID, and the
+  error texts, each on both surfaces. Its assertion families: every
+  caller state of the caller roster reaches exactly its visible set on
+  every path (§2b), and the counts count only that set; invisible
+  annotate targets look nonexistent and nothing is written (§8);
+  refused callers get the fixed text on both surfaces, with no
+  `request_id` or declared value, and a wrong admin secret is
+  byte-identical to an unknown poster ID (§10); a replayed cursor
+  returns only the presenter's visible results (§11), and a cursor
+  issued by one operation is rejected by every other; a join, leave, rename or gone bot takes effect
+  on the next query (§2b); a missing `visibility.yaml` refuses
+  non-admin message reads while admin, poster reads and status keep
+  working, an invalid config stops serve from starting (§2a), and the
+  refused `query_log` rows follow the query-log switch; a JSONL record
+  with `:` in an ID reaches no caller; and no declared value or secret
+  reaches `query_log`, `invocation_log` or the serve log. Status rows
+  and membership reads are not in the matrix yet.
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the

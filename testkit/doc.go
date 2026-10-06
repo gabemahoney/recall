@@ -233,6 +233,31 @@
 // Their literals are registered in the SR-10.1 deny-set as
 // AllAdminOnlyLiterals.
 //
+// # The visibility matrix harness
+//
+// visibility_matrix_harness.go is the harness of the hermetic
+// visibility matrix (SR-18.6, test/acceptance/visibility_matrix_test.go):
+// a JSONL-only connector deployment with no network, served by the real
+// `recall serve` and read through the real CLI and MCP; its file comment
+// details setup and waits. StartVisibilityMatrix returns a
+// MatrixDeployment configured by MatrixOptions (Visibility, Membership
+// fresh or stale, QueryLog, NoStart). MatrixRosterGroups partitions
+// caller roster entries into MatrixRosterGroup values, one deployment
+// each, started from the group's Options. A MatrixDeployment declares callers
+// (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,
+// MCP (Query, QueryCLI, QueryMCP, QueryPages, Annotate with
+// AnnotateByID or AnnotateByExternalID, Posters, Status, each result a
+// MatrixOutcome or the runner's own), maps pages to roster tokens
+// (Tokens), and changes the deployment between reads with bounded
+// status polling: AppendScript, AppendColonRecord,
+// AppendMalformedRecord, RepairSource, RemoveSource, RestoreSource,
+// WaitNextCycle and WaitConnectorState; Stop, Start, Restart,
+// StartWithoutWait and StartExpectingRefusal (a MatrixServeRefusal);
+// SetVisibility and SetConnectors. The prefix of the admin caller's
+// variable is registered in the SR-10.1 deny-set as
+// AllVisibilityMatrixLiterals. Epic 14 extends the harness with status
+// rows and membership reads; they are not in the matrix yet.
+//
 // # The install fixture
 //
 // install_fixture.go runs the repo's real `make install` hermetically
