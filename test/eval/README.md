@@ -1,11 +1,17 @@
-# recall retrieval eval
+# recall evals
 
-A repeatable end-to-end evaluation of recall's retrieval quality: a
-realistic Slack-shaped corpus, a hand-labeled natural-language query
-set, and a harness that hands the whole batch of questions to a single
-repo-local planner skill (`.claude/skills/eval-planner/`), which
-designates one `recall query` invocation per question; the harness then
-executes each invocation and grades the results.
+This directory holds two evals: the retrieval eval, which the sections
+from "What the corpus is" through "Score-probe tool" describe, and the
+name-matching eval, described in
+[The name-matching eval](#the-name-matching-eval). "Tests" covers both.
+
+The retrieval eval is a repeatable end-to-end evaluation of recall's
+retrieval quality: a realistic Slack-shaped corpus, a hand-labeled
+natural-language query set, and a harness that hands the whole batch of
+questions to a single repo-local planner skill
+(`.claude/skills/eval-planner/`), which designates one `recall query`
+invocation per question; the harness then executes each invocation and
+grades the results.
 
 The planner is the eval-planner skill and nothing else — there is no
 backend selection, availability probe, or fallback, and nothing reads
@@ -513,6 +519,254 @@ Use this tool when tuning score-normalization constants or after changing the
 TEI model to verify that the precision gates (econnrefused=A, ts2345=B) hold
 against the real-embedder signal.
 
+## The name-matching eval
+
+Measures poster name lookup: how well the name matcher
+([docs/architecture/name-matching.md](../../docs/architecture/name-matching.md))
+finds the one poster a misspelled, nicknamed or partial name refers to.
+It runs over a committed labeled set. The phonetic+fuzzy arm runs
+offline; the opt-in embedding arm needs the live embedding sidecar.
+
+The set lives in `test/eval/names/`:
+
+| file | contents |
+|------|----------|
+| `posters.yaml` | posters, each with a placeholder ID and its names; every name part records its source |
+| `queries.yaml` | labeled queries, each with a category, exactly one label (the correct poster's ID) and a source |
+| `provenance.yaml` | the provenance record: sources, licences, retrieval dates, selection rules, category definitions, the overlap rule, rejected sources, and the recorded per-category counts and shortfall |
+| `names.go` | the loader (package `names`), which embeds the three files and validates them |
+
+### Categories and targets
+
+Every query is in one of four categories, in this fixed order:
+
+- **sound-alike** — a different registered given-name spelling with an
+  identical recorded pronunciation ("Jonn" for "John"). An abbreviation
+  the pronouncing dictionary reads as the full name counts ("Wm" for
+  "William").
+- **transposition** — a registered given-name spelling equal to the
+  poster's given name with one pair of adjacent letters swapped.
+- **nickname** — a listed nickname for the given name that is not a
+  leading part of it ("Bob" for "Robert", "Liz" for "Elizabeth").
+- **partial-name** — a listed nickname that is a leading part (proper
+  prefix) of the given name.
+
+The PRD examples ("mycc" for "Mike" as a sound-alike, "Bob" for
+"Robert" and "Liz" for "Elizabeth" as nicknames) are in their
+categories because the PRD places them there, not by these rules. The
+record holds the exact definitions and the overlap rule that places a
+query fitting two categories. The targets are at least 100
+queries overall and at least 15 per category. The actual counts and any
+shortfall are in the `counts` section of
+[`names/provenance.yaml`](names/provenance.yaml); a shortfall is
+recorded, never filled.
+
+### Real-world data only
+
+Every entry comes from a permissively licensed public source recorded
+in the provenance record (URL, licence, licence URL, retrieval date,
+selection method, attribution): US given names from the CC0 `babynames`
+package of US Social Security Administration data, 2010 US Census
+surnames (public domain), the carltonnorthern/nicknames list
+(Apache-2.0) and the CMU Pronouncing Dictionary (BSD-2-Clause). The
+licence policy accepts public domain, CC0, MIT, BSD, Apache-2.0, CC BY
+and OGL v3 with attribution recorded, and excludes share-alike,
+non-commercial and research-only terms; sources considered and refused
+are listed in the record with the reason.
+
+Nothing is synthesized to fill a gap, and no entry is generated or
+chosen by the matcher's edit, phonetic or n-gram operations: every
+entry the recorded selection rules yield is kept. The last rule is a
+deterministic cap: per category, targets are visited in common-name
+rank order, each target with an eligible candidate contributes one
+query (the candidate with the most SSA births), and a category stops
+after 30 targets. The PRD examples sit outside the cap. The `cap` rule
+in [`names/provenance.yaml`](names/provenance.yaml) records, per
+category, the uncapped eligible entries and the targets that have one.
+
+The only entries not taken from a public source are the three PRD
+examples and the given names of the "Mike" and "Mick" posters, which
+carry the `prd-examples` source; a query with that source is marked as
+a PRD example.
+
+### Labeling rules
+
+- Each query has exactly one correct poster, and no query equals (after
+  the matcher's normalization) a name or name token of any other
+  poster.
+- Distractor posters, which no query labels, are present: for example
+  "Mick", a sound-alike of "Mike".
+- Names are ordinary given names and surnames; poster IDs are
+  placeholders on the instance `work`.
+
+### What the loader checks
+
+Loading the set reports every violation at once, each naming the file
+and entry. It rejects:
+
+- a query with zero or several labels, or a label naming no poster;
+- an ambiguous label: a query that equals, after normalization, a whole
+  name or name token of a poster other than its label;
+- a query or name part with no source, a source absent from the record,
+  or a source whose `feeds` list does not cover the entry's category
+  (or poster names);
+- a provenance source missing a title, URL, licence, licence URL,
+  retrieval date, `feeds` or selection method, or with a licence outside
+  the policy;
+- an unknown category;
+- recorded targets, counts or shortfall that disagree with the data;
+- a structurally invalid set (unknown field, missing or duplicate ID,
+  empty text, malformed poster ID, duplicate query text).
+
+It reports the per-category counts and shortfall against the targets;
+a shortfall is reported, never rejected.
+
+### Extending the set
+
+1. Add a real entry: a poster to `names/posters.yaml` or a query to
+   `names/queries.yaml`, taken from a recorded source by the recorded
+   selection rules, with its source ID set. A new source gets a full
+   entry in the record's `sources` list and must be within the licence
+   policy; a changed rule is updated in `selection_rules`.
+2. Update the `counts` section of the record to match the data.
+3. `go test ./test/eval/names/` — the loader tests and the committed-set
+   integrity tests (listed under "Tests") catch a malformed addition.
+
+### Running the eval
+
+From the repository root:
+
+    go run ./test/eval/cmd/name-eval
+
+This runs the phonetic+fuzzy arm over the committed set and prints the
+results JSON to stdout. It is offline: it needs no sidecar and no state
+directory, and dials nothing. It reads the recall commit and the
+working-tree state with git, so it must run inside the repository; run
+outside one, it exits with an error.
+
+Flags:
+
+| flag | effect |
+|------|--------|
+| `-embedding` | also runs the embedding arm, then the adoption-bar verdict |
+| `-tei-endpoint URL` | the embedder for `-embedding`; without `-embedding` it is an error. If unset, `RECALL_TEI_ENDPOINT` is used, else `http://127.0.0.1:8080`. The endpoint must be loopback |
+| `-out PATH` | also writes the results to `PATH`, which must not exist |
+| `-per-query` | adds each query's candidate lists to the results |
+
+Positional arguments are rejected. Any error prints `name-eval: <message>`
+on stderr and exits 1.
+
+The command is outside every `go test` tier: `go test ./...`,
+`make release-validate` and `make eval-live` never make an eval run
+with it. Its `main_test.go` checks the command's wiring in-process,
+never against a real embedder (see "Tests"). Only the
+embedding arm needs the live GPU embedding sidecar. With `-embedding`
+the command first probes the embedder, and records the model it reports.
+If the probe fails, the command stops before either arm runs. The
+embedder is used as a client only: names and queries are embedded in
+memory in sequential batches, and no recall state, store or embeddings
+table is opened.
+
+**Output.** The results JSON always goes to stdout. With `-out` the same
+bytes go to the file as well, written last. The path is checked before
+any arm runs: an existing file, or a missing directory, is refused. The
+command never overwrites a file, and when anything fails it leaves no
+file. Without `-out` it writes nothing. It never creates a temp
+directory.
+
+### The arms
+
+- **Phonetic+fuzzy** — the shipping matcher's in-memory ranking entry
+  point (`namematch.Rank`, the one core lookup uses) in fuzzy mode, over
+  the set's posters. Every name is current and equally recent. Each
+  query keeps the matcher's complete, unpaged list in its order.
+- **Embedding, default variant** — the phonetic+fuzzy list first,
+  unchanged, then the embedding-only neighbours appended: posters not
+  already in that list whose similarity is at or above the threshold,
+  by similarity descending, poster ID breaking ties. A poster's
+  similarity to a query is the cosine of the query's vector with its
+  best-matching name's vector. Texts are embedded raw, with no
+  instruction or prompt prefix on either side — every poster name in
+  its full display form and every query as written — the way recall's
+  own embedder client sends its queries and chunks.
+
+**The threshold is fixed without labels.** Its only inputs are the
+query–poster similarities and the length of each query's phonetic+fuzzy
+list. The candidate thresholds are the distinct observed similarity
+values. At a threshold, a query's neighbours are all posters at or above
+it, counted before de-duplication: posters already in the phonetic+fuzzy
+list count. The threshold chosen is the one whose neighbour total over
+all queries equals the phonetic+fuzzy candidate total. When no candidate
+matches exactly, it is the highest one whose total is at least the
+phonetic+fuzzy total. The comparison is on integer totals, so equal
+averages per query are compared exactly. The results record the
+threshold, whether it matched exactly (`exact`) or not
+(`highest-at-least`), the method in words, and the target and achieved
+totals and per-query means. If no observed value qualifies, the arm
+fails and no results are written.
+
+### Metrics
+
+Each arm reports one row per category, in the fixed category order, and
+an overall row over all queries. The overall row is computed from the
+totals, not as a mean of the category rates.
+
+- **top-5 hit rate** — the share of queries whose labeled poster is
+  among the first 5 candidates.
+- **wrong-person rate** — the mean, over queries, of the number of
+  candidates that are not the labeled poster, wherever they rank. Every
+  candidate counts, before or after the correct poster.
+- **mean candidates per query** — the arm's candidate count divided by
+  the queries.
+
+Each row also carries the integer totals behind the rates (`queries`,
+`top5_hits`, `wrong_person_candidates`, `candidates`). A category with
+no queries reports `queries: 0` and `null` for every rate.
+
+Runs are deterministic: the same set and code (and, for the embedding
+arm, the same vectors) give identical results everywhere except the
+`run` object. To compare two runs, drop `run`, for example with
+`jq 'del(.run)'`.
+
+**Adoption bar** (SR-10.4). When both arms run, the verdict applies the
+bar to the overall rows. The bar is met only if the embedding arm
+raises the overall top-5 hit rate by at least 5 percentage points over
+phonetic+fuzzy and does not raise the overall wrong-person rate. The
+decision is made on the integer totals: the top-5 part holds when
+100 × (hits gained) ≥ 5 × (queries), and the wrong-person part holds
+when the wrong-person total is not higher. The reported deltas are for
+reading only.
+
+### The results JSON
+
+Top-level fields, in order:
+
+| field | contents |
+|-------|----------|
+| `schema` | the results schema version |
+| `run` | `commit`, `dirty` (tracked files modified) and `started_at`; the only part that differs between identical runs |
+| `set` | `content_hash` of the three set files, and `counts`: the loader's per-category and overall counts, targets and shortfall |
+| `phonetic_fuzzy` | `categories` and `overall` metric rows |
+| `embedding` | `null` unless `-embedding`; otherwise `variant`, `embedder` (`model_id`, `dim`), the `threshold` record, and `categories` and `overall` metric rows |
+| `verdict` | `null` unless both arms ran; otherwise the bar `rule`, `top5_delta_points`, `wrong_person_rate_delta`, `top5_met`, `wrong_person_met` and `met` |
+| `per_query` | only with `-per-query`: per query its `id`, `category`, `text`, `label`, the `phonetic_fuzzy` list, and `embedding_appended` (what the embedding arm appended; `null` when that arm did not run) |
+
+Each candidate is `poster_id`, `name` (the name it was found by), `score`
+and `kind` (the matcher's match kind, or `embedding` for an appended
+neighbour).
+
+**Retention.** Only evidence runs, the adoption-deciding runs cited in
+a ticket, are committed, written with `-out` under `test/eval/results/`.
+JSON in that directory is git-ignored by default (`results/.gitignore`),
+so other runs written there stay local. What is kept and what is
+deleted follows the
+[Eval-output retention rule](../../docs/architecture/engineering-best-practices.md#eval-output-retention-rule).
+
+**Evidence.** The single embedding-arm run is committed as
+[`results/b.4oh-name-eval.json`](results/b.4oh-name-eval.json). Its
+numbers and the adoption decision are recorded in
+[name-matching.md §10](../../docs/architecture/name-matching.md#10-embedding-arm-decision).
+
 ## Tests
 
     go vet ./test/eval/...
@@ -582,6 +836,66 @@ state-dir isolation, not storylines):
   live T18 invocation and pins its F grade (the matched-constituents
   limitation described under "The `current_decision` kind"). Skipped
   under `-short`.
+
+Name-matching eval set coverage (package `test/eval/names`):
+
+- `loader_test.go` — `TestLoaderRejectsInvalidSets`,
+  `TestLoaderAcceptsNearMisses` and `TestLoaderCountsAndShortfall`:
+  every loader rejection class, each naming its file and entry, near
+  misses that must load, and the per-category counts and shortfall, all
+  on synthetic sets built by `synthset_test.go`.
+- `integrity_test.go` — `TestIntegrity*`: the committed set loads with
+  all four categories in order; exactly the three PRD examples are
+  marked, in their categories; the "Mick" distractor exists and no query
+  labels it; no label is ambiguous; poster names hold nothing ID-shaped
+  and poster IDs are placeholders. `TestIntegrityCapRule` requires the
+  record's `cap` rule to carry its `uncapped` rows and checks each
+  category's count of corpus-sourced (non-PRD) queries equals its
+  targets with an entry, capped at 30. `go test -v -run TestIntegrity
+  ./test/eval/names/` logs the counts and shortfall; it never asserts a
+  target is met.
+- `metrics_test.go` — `TestEvaluate*`, `TestBarVerdict*`,
+  `TestResultsJSONShape` and `TestBuildResultsAborts`: the metric rules
+  (top-5 cut, wrong-person counting wherever the candidate ranks, the
+  overall row from totals, `null` rates for an empty category) and their
+  rejections, the bar verdict at its boundaries, and the results JSON
+  shape, on synthetic sets with stub arms.
+- `embedding_test.go` — `TestCalibrateThreshold*`,
+  `TestComposeEmbeddingLists*` and `TestRunEmbeddingArm*`: the threshold
+  rule (exact and highest-at-least matches, observed values only) and
+  its rejections, the default variant's list composition, and the whole
+  arm with fake embedders: neighbours counted before de-duplication,
+  the threshold independent of the labels, zero vectors, and aborting
+  with no result on an embedder failure or a bad vector.
+- `phonetic_offline_test.go` — `TestPhoneticFuzzyArmOfflineOnCommittedSet`:
+  the untagged offline run of the phonetic+fuzzy arm on the committed
+  set. It needs no sidecar: the embedder endpoint points at an address
+  nothing can listen on. It writes only under its temp dir. It asserts
+  every category row and the overall row carry the loader's counts and
+  both rates, the embedding arm and verdict are `null`, two runs are
+  identical outside `run` (per-query lists included), and the file
+  listing of `results/` is unchanged.
+  `TestPhoneticFuzzyArmOfflineZeroEntryCategory` drops one category's
+  queries from the loaded set in memory and checks the real arm reports
+  that category with a query count of zero and `null` rates, while the
+  other categories and the overall row stay numeric.
+- `synthset_test.go` also provides the stub-arm helper the metrics and
+  embedding tests use.
+- `cmd/name-eval/main_test.go` — `TestRun_*`: the command's wiring. The
+  default run is phonetic+fuzzy only, on stdout, with no embedder
+  request and no files written. It also covers `-per-query`; `-out`
+  writing the same bytes as stdout; refusal of an existing file, a
+  missing directory, positional arguments, bad flags, a non-loopback
+  endpoint and `-tei-endpoint` without `-embedding`; `-h`; failure outside a repository; an embedding run
+  against `testkit.StartFakeTEIServer`; an unreachable endpoint
+  failing before either arm; and an embedder that passes the probe but
+  then answers HTTP 500, failing the run in the embedding arm with
+  nothing on stdout and no results file
+  (`TestRun_EmbeddingFailsAfterProbe`). Each case checks that `$TMPDIR` stays
+  empty.
+- `testkit/name_eval_constants.go` holds the names these tests compare
+  against, registered in the no-corpus-literals deny-set in
+  `testkit/lint_test.go`, so no test types a real name.
 
 ### Live smoke (`make eval-live`)
 

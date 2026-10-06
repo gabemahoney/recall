@@ -212,6 +212,16 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllNameLookupIDLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: the name-eval family (name_eval_constants.go). The PRD
+	// example target names Epic 16's list lacks, and the committed
+	// set's native-ID prefix in both cases, which covers every poster
+	// ID by substring. Query fragments are constants but not listed.
+	for _, s := range AllNameEvalNameLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range AllNameEvalIDLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

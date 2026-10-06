@@ -1,0 +1,518 @@
+# Posters of the name-eval labeled set (SR-10.1). See provenance.yaml for
+# the sources and the rules that chose every name; README.md in
+# test/eval documents the set. Poster IDs are placeholders on the
+# placeholder instance "work". A poster no query labels is a distractor.
+# Each name is its parts joined by one space; every part names its source.
+posters:
+  - id: work:U0EXAMPLEV001
+    names:
+      - parts:
+          - {text: Alexander, source: ssa-babynames}
+          - {text: Smith, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV002
+    names:
+      - parts:
+          - {text: Amanda, source: ssa-babynames}
+          - {text: Johnson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV003
+    names:
+      - parts:
+          - {text: Amy, source: ssa-babynames}
+          - {text: Williams, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV004
+    names:
+      - parts:
+          - {text: Andrew, source: ssa-babynames}
+          - {text: Brown, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV005
+    names:
+      - parts:
+          - {text: Angela, source: ssa-babynames}
+          - {text: Jones, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV006
+    names:
+      - parts:
+          - {text: Anna, source: ssa-babynames}
+          - {text: Garcia, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV007
+    names:
+      - parts:
+          - {text: Anthony, source: ssa-babynames}
+          - {text: Miller, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV008
+    names:
+      - parts:
+          - {text: Ashley, source: ssa-babynames}
+          - {text: Davis, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV009
+    names:
+      - parts:
+          - {text: Barbara, source: ssa-babynames}
+          - {text: Rodriguez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV010
+    names:
+      - parts:
+          - {text: Benjamin, source: ssa-babynames}
+          - {text: Martinez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV011
+    names:
+      - parts:
+          - {text: Betty, source: ssa-babynames}
+          - {text: Hernandez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV012
+    names:
+      - parts:
+          - {text: Brandon, source: ssa-babynames}
+          - {text: Lopez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV013
+    names:
+      - parts:
+          - {text: Brenda, source: ssa-babynames}
+          - {text: Gonzalez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV014
+    names:
+      - parts:
+          - {text: Brian, source: ssa-babynames}
+          - {text: Wilson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV015
+    names:
+      - parts:
+          - {text: Carol, source: ssa-babynames}
+          - {text: Anderson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV016
+    names:
+      - parts:
+          - {text: Catherine, source: ssa-babynames}
+          - {text: Taylor, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV017
+    names:
+      - parts:
+          - {text: Charles, source: ssa-babynames}
+          - {text: Moore, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV018
+    names:
+      - parts:
+          - {text: Christine, source: ssa-babynames}
+          - {text: Jackson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV019
+    names:
+      - parts:
+          - {text: Christopher, source: ssa-babynames}
+          - {text: Martin, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV020
+    names:
+      - parts:
+          - {text: Cynthia, source: ssa-babynames}
+          - {text: Lee, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV021
+    names:
+      - parts:
+          - {text: Daniel, source: ssa-babynames}
+          - {text: Perez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV022
+    names:
+      - parts:
+          - {text: David, source: ssa-babynames}
+          - {text: Thompson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV023
+    names:
+      - parts:
+          - {text: Deborah, source: ssa-babynames}
+          - {text: White, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV024
+    names:
+      - parts:
+          - {text: Dennis, source: ssa-babynames}
+          - {text: Harris, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV025
+    names:
+      - parts:
+          - {text: Donald, source: ssa-babynames}
+          - {text: Sanchez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV026
+    names:
+      - parts:
+          - {text: Donna, source: ssa-babynames}
+          - {text: Clark, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV027
+    names:
+      - parts:
+          - {text: Dorothy, source: ssa-babynames}
+          - {text: Ramirez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV028
+    names:
+      - parts:
+          - {text: Edward, source: ssa-babynames}
+          - {text: Lewis, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV029
+    names:
+      - parts:
+          - {text: Elizabeth, source: ssa-babynames}
+          - {text: Robinson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV030
+    names:
+      - parts:
+          - {text: Emily, source: ssa-babynames}
+          - {text: Walker, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV031
+    names:
+      - parts:
+          - {text: Emma, source: ssa-babynames}
+          - {text: Young, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV032
+    names:
+      - parts:
+          - {text: Eric, source: ssa-babynames}
+          - {text: Allen, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV033
+    names:
+      - parts:
+          - {text: Frances, source: ssa-babynames}
+          - {text: King, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV034
+    names:
+      - parts:
+          - {text: Frank, source: ssa-babynames}
+          - {text: Wright, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV035
+    names:
+      - parts:
+          - {text: Gary, source: ssa-babynames}
+          - {text: Torres, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV036
+    names:
+      - parts:
+          - {text: George, source: ssa-babynames}
+          - {text: Nguyen, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV037
+    names:
+      - parts:
+          - {text: Gregory, source: ssa-babynames}
+          - {text: Hill, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV038
+    names:
+      - parts:
+          - {text: Helen, source: ssa-babynames}
+          - {text: Flores, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV039
+    names:
+      - parts:
+          - {text: Henry, source: ssa-babynames}
+          - {text: Green, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV040
+    names:
+      - parts:
+          - {text: Jack, source: ssa-babynames}
+          - {text: Adams, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV041
+    names:
+      - parts:
+          - {text: Jacob, source: ssa-babynames}
+          - {text: Nelson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV042
+    names:
+      - parts:
+          - {text: James, source: ssa-babynames}
+          - {text: Baker, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV043
+    names:
+      - parts:
+          - {text: Jason, source: ssa-babynames}
+          - {text: Hall, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV044
+    names:
+      - parts:
+          - {text: Jeffrey, source: ssa-babynames}
+          - {text: Rivera, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV045
+    names:
+      - parts:
+          - {text: Jennifer, source: ssa-babynames}
+          - {text: Campbell, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV046
+    names:
+      - parts:
+          - {text: Jerry, source: ssa-babynames}
+          - {text: Mitchell, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV047
+    names:
+      - parts:
+          - {text: Jessica, source: ssa-babynames}
+          - {text: Carter, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV048
+    names:
+      - parts:
+          - {text: John, source: ssa-babynames}
+          - {text: Roberts, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV049
+    names:
+      - parts:
+          - {text: Jonathan, source: ssa-babynames}
+          - {text: Gomez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV050
+    names:
+      - parts:
+          - {text: Joseph, source: ssa-babynames}
+          - {text: Phillips, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV051
+    names:
+      - parts:
+          - {text: Joshua, source: ssa-babynames}
+          - {text: Evans, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV052
+    names:
+      - parts:
+          - {text: Justin, source: ssa-babynames}
+          - {text: Turner, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV053
+    names:
+      - parts:
+          - {text: Karen, source: ssa-babynames}
+          - {text: Diaz, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV054
+    names:
+      - parts:
+          - {text: Katherine, source: ssa-babynames}
+          - {text: Parker, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV055
+    names:
+      - parts:
+          - {text: Kathleen, source: ssa-babynames}
+          - {text: Cruz, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV056
+    names:
+      - parts:
+          - {text: Kenneth, source: ssa-babynames}
+          - {text: Edwards, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV057
+    names:
+      - parts:
+          - {text: Kevin, source: ssa-babynames}
+          - {text: Collins, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV058
+    names:
+      - parts:
+          - {text: Kimberly, source: ssa-babynames}
+          - {text: Reyes, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV059
+    names:
+      - parts:
+          - {text: Larry, source: ssa-babynames}
+          - {text: Stewart, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV060
+    names:
+      - parts:
+          - {text: Laura, source: ssa-babynames}
+          - {text: Morris, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV061
+    names:
+      - parts:
+          - {text: Linda, source: ssa-babynames}
+          - {text: Morales, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV062
+    names:
+      - parts:
+          - {text: Lisa, source: ssa-babynames}
+          - {text: Murphy, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV063
+    names:
+      - parts:
+          - {text: Margaret, source: ssa-babynames}
+          - {text: Cook, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV064
+    names:
+      - parts:
+          - {text: Mark, source: ssa-babynames}
+          - {text: Rogers, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV065
+    names:
+      - parts:
+          - {text: Mary, source: ssa-babynames}
+          - {text: Gutierrez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV066
+    names:
+      - parts:
+          - {text: Matthew, source: ssa-babynames}
+          - {text: Ortiz, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV067
+    names:
+      - parts:
+          - {text: Melissa, source: ssa-babynames}
+          - {text: Morgan, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV068
+    names:
+      - parts:
+          - {text: Michael, source: ssa-babynames}
+          - {text: Cooper, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV069
+    names:
+      - parts:
+          - {text: Michelle, source: ssa-babynames}
+          - {text: Peterson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV070
+    note: sound-alike distractor named by the SRD
+    names:
+      - parts:
+          - {text: Mick, source: prd-examples}
+          - {text: Bailey, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV071
+    note: target of the PRD example query
+    names:
+      - parts:
+          - {text: Mike, source: prd-examples}
+          - {text: Reed, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV072
+    names:
+      - parts:
+          - {text: Nancy, source: ssa-babynames}
+          - {text: Kelly, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV073
+    names:
+      - parts:
+          - {text: Nicholas, source: ssa-babynames}
+          - {text: Howard, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV074
+    names:
+      - parts:
+          - {text: Nicole, source: ssa-babynames}
+          - {text: Ramos, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV075
+    names:
+      - parts:
+          - {text: Pamela, source: ssa-babynames}
+          - {text: Cox, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV076
+    names:
+      - parts:
+          - {text: Patricia, source: ssa-babynames}
+          - {text: Ward, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV077
+    names:
+      - parts:
+          - {text: Patrick, source: ssa-babynames}
+          - {text: Richardson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV078
+    names:
+      - parts:
+          - {text: Paul, source: ssa-babynames}
+          - {text: Watson, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV079
+    names:
+      - parts:
+          - {text: Raymond, source: ssa-babynames}
+          - {text: Brooks, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV080
+    names:
+      - parts:
+          - {text: Rebecca, source: ssa-babynames}
+          - {text: Chavez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV081
+    names:
+      - parts:
+          - {text: Richard, source: ssa-babynames}
+          - {text: Wood, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV082
+    names:
+      - parts:
+          - {text: Robert, source: ssa-babynames}
+          - {text: Bennett, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV083
+    names:
+      - parts:
+          - {text: Ronald, source: ssa-babynames}
+          - {text: Gray, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV084
+    names:
+      - parts:
+          - {text: Ruth, source: ssa-babynames}
+          - {text: Mendoza, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV085
+    names:
+      - parts:
+          - {text: Ryan, source: ssa-babynames}
+          - {text: Ruiz, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV086
+    names:
+      - parts:
+          - {text: Samuel, source: ssa-babynames}
+          - {text: Hughes, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV087
+    names:
+      - parts:
+          - {text: Sandra, source: ssa-babynames}
+          - {text: Price, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV088
+    names:
+      - parts:
+          - {text: Sarah, source: ssa-babynames}
+          - {text: Alvarez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV089
+    names:
+      - parts:
+          - {text: Scott, source: ssa-babynames}
+          - {text: Castillo, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV090
+    names:
+      - parts:
+          - {text: Sharon, source: ssa-babynames}
+          - {text: Sanders, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV091
+    names:
+      - parts:
+          - {text: Shirley, source: ssa-babynames}
+          - {text: Patel, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV092
+    names:
+      - parts:
+          - {text: Stephanie, source: ssa-babynames}
+          - {text: Myers, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV093
+    names:
+      - parts:
+          - {text: Stephen, source: ssa-babynames}
+          - {text: Long, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV094
+    names:
+      - parts:
+          - {text: Steven, source: ssa-babynames}
+          - {text: Ross, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV095
+    names:
+      - parts:
+          - {text: Susan, source: ssa-babynames}
+          - {text: Foster, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV096
+    names:
+      - parts:
+          - {text: Thomas, source: ssa-babynames}
+          - {text: Jimenez, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV097
+    names:
+      - parts:
+          - {text: Timothy, source: ssa-babynames}
+          - {text: Powell, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV098
+    names:
+      - parts:
+          - {text: Tyler, source: ssa-babynames}
+          - {text: Jenkins, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV099
+    names:
+      - parts:
+          - {text: Virginia, source: ssa-babynames}
+          - {text: Perry, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV100
+    names:
+      - parts:
+          - {text: Walter, source: ssa-babynames}
+          - {text: Russell, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV101
+    names:
+      - parts:
+          - {text: William, source: ssa-babynames}
+          - {text: Sullivan, source: census-2010-surnames}
+  - id: work:U0EXAMPLEV102
+    names:
+      - parts:
+          - {text: Willie, source: ssa-babynames}
+          - {text: Coleman, source: census-2010-surnames}
