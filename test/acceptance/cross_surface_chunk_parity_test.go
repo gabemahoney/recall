@@ -109,6 +109,7 @@ const chunkParityEpsilon = 1e-9
 // One chunk-drained serve subprocess, five query cases covering the b.dog
 // acceptance criteria: chunk hit, cursor continuation, dedup.
 func TestCrossSurfaceChunkParity(t *testing.T) {
+	t.Parallel()
 	h := startChunkParityHarness(t)
 	ctx := context.Background()
 

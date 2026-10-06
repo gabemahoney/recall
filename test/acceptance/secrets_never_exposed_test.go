@@ -910,6 +910,7 @@ func startNeverExposedServe(t *testing.T, env []string, stateDir string, fixture
 // run-time values and the sweep, so each deployment's sweep looks for
 // every value of the test, as before.
 func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
+	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	ctx, cancel := context.WithTimeout(context.Background(), neverExposedTimeout)
 	// Cleanups run after the parallel subtests; a deferred cancel would
@@ -1057,6 +1058,7 @@ type neverExposedSupervisor struct {
 // comment. Every process is a testkit hook binary or a supervisorfake
 // fake in test-owned directories.
 func TestSecretsNeverExposed_Supervisor(t *testing.T) {
+	t.Parallel()
 	v := newNeverExposedValues(t)
 	operatorVar := v.callerVar + "=" + v.admin.Reveal()
 

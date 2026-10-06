@@ -103,6 +103,7 @@ func browseQueryArgv() []string {
 // fail for the reader too), so the row-count reader is not usable here; instead
 // we assert the funnel added no bytes to the file it never successfully opened.
 func TestInvocationLogCLI_StoreOpenFailureWritesZeroRows(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 	dbPath := config.DBPath(stateDir)
 
@@ -141,6 +142,9 @@ func TestInvocationLogCLI_StoreOpenFailureWritesZeroRows(t *testing.T) {
 // status_embedder_down_test.go's closed-backend approach but on the one-shot
 // CLI path. The query is well-formed, so no rejection class is stamped and the
 // funnel's SR-2.2 default-deny leaves the invocation_log empty.
+//
+// Serial: the embedder endpoint is a closed port that must stay closed; a
+// parallel test could bind it.
 func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 	ctx := context.Background()
 	stateDir := prepareStateDir(t)
@@ -194,6 +198,7 @@ func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 // the path does not exist after the run is the strongest available witness —
 // there is no store to open, so a row is structurally impossible.
 func TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows(t *testing.T) {
+	t.Parallel()
 	// parent is a FILE; a child path under it can never be MkdirAll'd.
 	parent := filepath.Join(t.TempDir(), "state-parent-is-a-file")
 	if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
@@ -258,6 +263,7 @@ func TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows(t *testing.T) {
 //     proves the byte-identity is not vacuous — logging really is ON and would
 //     have written had the cap been healthy.
 func TestInvocationLogCLI_MalformedCapVsUnset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	// A cli_parse rejection shape borrowed from the sibling table: an unknown
 	// flag on the query subcommand.
@@ -307,6 +313,7 @@ func TestInvocationLogCLI_MalformedCapVsUnset(t *testing.T) {
 // one row. The banana run overrides that via extraEnv (appended AFTER the
 // helper's =on, so last-wins makes banana take effect).
 func TestInvocationLogCLI_MalformedQueryLogVsEnabled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	argv := []string{"query", "--nope"}
 

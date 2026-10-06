@@ -63,6 +63,7 @@ const retentionToolNamePrefix = "recall_absent_tool_"
 // config.InvocationLogCapEnvVar on the subprocess; the test edits no code
 // constant to change the bound.
 func TestInvocationLogRetention_CapEnforcedOverWire(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServeEnv(t, []string{
 		config.QueryLogEnvVar + "=" + config.QueryLogOn,
 		config.InvocationLogCapEnvVar + "=" + strconv.Itoa(retentionCap),

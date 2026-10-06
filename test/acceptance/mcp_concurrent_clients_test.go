@@ -73,6 +73,7 @@ const concurrentCallTimeout = 10 * time.Second
 // scope's item population — proving no cross-session leakage through the
 // shared SDK server (SR-4.3 / SR-8.3).
 func TestMCPConcurrentClients_IndependentResults(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	// Per-session binding: a distinct scope and its expected item-ID set.

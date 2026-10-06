@@ -74,6 +74,7 @@ type adminSecretStatusCase struct {
 // messages and the absence of the secret; the present scenario then
 // chmods its file to 0644.
 func TestStatusAdminSecret_EachStateOnBothSurfaces(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), adminSecretStatusTimeout)
 	defer cancel()

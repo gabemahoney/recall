@@ -97,6 +97,7 @@ const (
 // drives the SR-4.2 refusal contract end-to-end against a
 // pause-before-flip-held upgrade.
 func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta

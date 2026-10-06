@@ -132,6 +132,7 @@ const (
 // TestAcceptance_PropagationWindowSnapshotIsolation — SR-1.7 / SR-2.3
 // / SR-9 gate. See file header for the invariant under test.
 func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
+	t.Parallel()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
 		t.Fatalf("NewFakeConceptTable: %v", err)

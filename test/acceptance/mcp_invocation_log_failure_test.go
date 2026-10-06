@@ -251,6 +251,7 @@ func assertServerServes(t *testing.T, label string, mt *mcpTest) {
 // launches (two residents instead of four) since both proofs drive the identical
 // broken-vs-off snapshot comparison.
 func TestInvocationLogForcedWriteFailureAndLoggingOff(t *testing.T) {
+	t.Parallel()
 	brokenMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
 	offMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOff})
 

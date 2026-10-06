@@ -108,6 +108,9 @@ const midSessionCallTimeout = 20 * time.Second
 // We own the exec.Cmd and its Wait directly (no SDK), so the non-zero exit
 // is unambiguously the bridge's own — see the file docstring's attribution
 // note.
+//
+// Serial: a parallel test could bind the picked port before the bridge dials
+// it.
 func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
 	bin, err := testkit.EnsureRecallBinary()
 	if err != nil {
@@ -179,6 +182,7 @@ func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
 //
 // Outcomes only: no retry-count or backoff assertions.
 func TestMCPStdioFailure_MidSessionUpstreamLoss(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir})
 	if err != nil {

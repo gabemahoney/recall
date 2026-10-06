@@ -67,6 +67,7 @@ const chunkerDownDurableEnqueueN = 5
 // parity across surfaces, per-mode query success, durable enqueue on
 // the pending-work queue, and drain-plus-status-transition on restore.
 func TestStatus_ChunkerDown_Row(t *testing.T) {
+	t.Parallel()
 	llama := testkit.StartFakeLlamaServer(t)
 	llama.SetHealthy(false)
 

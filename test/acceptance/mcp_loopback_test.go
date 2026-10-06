@@ -95,6 +95,9 @@ const nonLoopbackDialTimeout = 500 * time.Millisecond
 
 // TestMCPLoopback_Behavioral pins the runtime half of the guarantee:
 // serve holds 127.0.0.1:<mcp-port> and only 127.0.0.1:<mcp-port>.
+//
+// Serial: it dials and binds serve's port on every host address, and its
+// fallback reads the host-wide /proc/net/tcp tables.
 func TestMCPLoopback_Behavioral(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -168,6 +171,7 @@ func TestMCPLoopback_Behavioral(t *testing.T) {
 // cmd/recall bind-flag ban (rehomed here from the deleted REST loopback
 // suite — see the file docstring).
 func TestMCPLoopback_Structural(t *testing.T) {
+	t.Parallel()
 	mcpSources := readGoNonTestSources(t, "../../internal/mcp")
 
 	tcpListenRe := regexp.MustCompile(`\bnet\.Listen\s*\(\s*"tcp"`)

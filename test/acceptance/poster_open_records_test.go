@@ -395,6 +395,7 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 // state directory; a fixture's rows share its directory, so they run in
 // order.
 func TestPosterOpenRecords(t *testing.T) {
+	t.Parallel()
 	logOn := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	// Cleanups run after the parallel subtests; a deferred cancel would
@@ -501,6 +502,7 @@ func TestPosterOpenRecords(t *testing.T) {
 // requires byte-identical poster reads there, where a message query is
 // refused.
 func TestPosterOpenRecords_OpenMode(t *testing.T) {
+	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	defer cancel()

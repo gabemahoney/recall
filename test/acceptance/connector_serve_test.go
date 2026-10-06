@@ -94,6 +94,7 @@ func connectorServeEnv(t *testing.T) []string {
 // file first at the default cycle interval (health, items, ingest path,
 // parity), then at 1s (an append, a missing source).
 func TestConnectorServe_RunsEveryEnabledInstance(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
 	defer cancel()

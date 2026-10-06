@@ -251,6 +251,7 @@ func assertOneCLIRowRaw(t *testing.T, stateDir, wantRaw string, res recallCLIRes
 // verbatim raw_input, and stderr-derived error_text. Each run also exits
 // non-zero with non-empty stderr — a parse rejection is never silent.
 func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		argv []string
@@ -312,6 +313,7 @@ func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 // CLI-row shape. The --cursor/--source token values name nothing in the corpus
 // fixture, so the SR-10.1 no-literals lint does not apply.
 func TestInvocationLogCLI_ConflictWritesValidationRow(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 	argv := []string{"query", "--cursor", "not-a-real-cursor", "--source", "somewhere"}
 	res := runRecallCLI(t, stateDir, argv)
@@ -329,6 +331,7 @@ func TestInvocationLogCLI_ConflictWritesValidationRow(t *testing.T) {
 // proves the write site fires ONLY on a classified rejection, never on a clean
 // run.
 func TestInvocationLogCLI_SuccessWritesZeroRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stateDir := prepareStateDir(t)
 
@@ -404,6 +407,7 @@ func newCallerDecl(t *testing.T, unsendable bool) callerDecl {
 // against its own fresh state dir, with the named variable set in the
 // child env.
 func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
+	t.Parallel()
 	const cursorToken = "not-a-real-cursor"
 	cases := []struct {
 		name       string

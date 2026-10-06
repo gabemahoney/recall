@@ -63,6 +63,7 @@ const upgradeRefusalWaitTimeout = 20 * time.Second
 // "model_config.yaml is missing" and the absolute path, upgrade_state
 // row remains absent.
 func TestUpgrade_ConfigRefusal_MissingFile(t *testing.T) {
+	t.Parallel()
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithMissingConfig(t, dir)
 
@@ -81,6 +82,7 @@ func TestUpgrade_ConfigRefusal_MissingFile(t *testing.T) {
 // but the YAML body is garbage. Expected: non-zero exit, output
 // contains "unparsable".
 func TestUpgrade_ConfigRefusal_Unparsable(t *testing.T) {
+	t.Parallel()
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithUnparsableConfig(t, dir)
 
@@ -100,6 +102,7 @@ func TestUpgrade_ConfigRefusal_Unparsable(t *testing.T) {
 // contains "is not servable" plus BOTH model IDs so an operator can
 // see the mismatch at a glance.
 func TestUpgrade_ConfigRefusal_Unservable(t *testing.T) {
+	t.Parallel()
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithConfigModel(t, dir, testkit.UpgradeFakeModelIDAlpha)
 
@@ -127,6 +130,7 @@ func TestUpgrade_ConfigRefusal_Unservable(t *testing.T) {
 // row — a dimension-changing model requires a vec0 rebuild and must
 // refuse BEFORE any upgrade state is written.
 func TestUpgrade_ConfigRefusal_DimensionMismatch(t *testing.T) {
+	t.Parallel()
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithConfigModel(t, dir, testkit.UpgradeFakeModelIDAlpha)
 
@@ -181,9 +185,8 @@ func prepareUpgradeStateDir(t *testing.T) string {
 // up the caller's overrides on top of a clean baseline.
 //
 // The env is resolved before the wait deadline starts: the first
-// serveEnv call in a process takes the fake concept table's
-// cross-process build lock, which waits out every other test process
-// holding it shared. That wait is setup, not serve's exit time.
+// serveEnv call in a process builds the fake concept table, and that
+// build is setup, not serve's exit time.
 func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (int, []byte) {
 	t.Helper()
 	bin, err := testkit.EnsureRecallBinary()

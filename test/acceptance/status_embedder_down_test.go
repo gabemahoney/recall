@@ -38,6 +38,7 @@ const embedderDownQueryText = "hello"
 // TestStatus_EmbedderDown_Row exercises the whole SR-8 row in one file:
 // status parity and per-mode refusal on every surface (CLI, MCP).
 func TestStatus_EmbedderDown_Row(t *testing.T) {
+	t.Parallel()
 	// Fake TEI: SetHealthy(false) makes /info return 503, so
 	// tei.Client.Probe (wired through availability.ProbeEmbedder) reports
 	// down with ReasonEmbedderDown across every surface.

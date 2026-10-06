@@ -320,6 +320,7 @@ func callTool(t *testing.T, session *sdk.ClientSession, name string, args map[st
 // recall_annotate return identical decoded results across the HTTP and
 // stdio transports against one healthy resident process.
 func TestMCPStdio_HealthyParity(t *testing.T) {
+	t.Parallel()
 	http, bridge := startParityHarness(t)
 
 	t.Run("recall_query", func(t *testing.T) {
@@ -385,6 +386,7 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 // this distinction is the point: the bridge must preserve each tool's
 // own down-state contract, not flatten them.
 func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
+	t.Parallel()
 	http, bridge := startBackendDownParityHarness(t)
 
 	// recall_query is a REFUSING tool that ALSO mints a per-fresh-query
@@ -718,6 +720,7 @@ type declarationForwardingCase struct {
 // or empty, no request carries the header. The tools/list each bridge
 // served is then compared across the cases.
 func TestMCPStdio_DeclarationForwarding(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir})
 	if err != nil {
@@ -915,6 +918,7 @@ const redirectDeadline = 30 * time.Second
 //
 // In both, the redirect target receives no request.
 func TestMCPStdio_DeclarationNotRedirected(t *testing.T) {
+	t.Parallel()
 	t.Run("at the handshake", func(t *testing.T) {
 		secret := testkit.NewAdminSecret(t)
 		decl := declareNamedVar(secret.Reveal())
@@ -1037,6 +1041,7 @@ const bridgeRefusalMarker = "U0EXAMPLE09"
 // value, and no request reaching the target port. A value with interior
 // whitespace and non-ASCII bytes is accepted (the forwarding test).
 func TestMCPStdio_UnrepresentableDeclarationRefused(t *testing.T) {
+	t.Parallel()
 	bin, err := testkit.EnsureRecallBinary()
 	if err != nil {
 		t.Fatalf("testkit.EnsureRecallBinary: %v", err)
@@ -1118,6 +1123,7 @@ const noDeclarationAnnotateTag = "bridge-no-declaration"
 // from an open directory (mintOpenModeCursor); cursors are not bound to
 // a directory, and the gate refuses before a cursor is decoded.
 func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), noDeclarationTimeout)
 	defer cancel()

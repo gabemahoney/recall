@@ -178,6 +178,9 @@ func assertCleanEdge(t *testing.T, label string, outcome dialOutcome) {
 // the raw-TCP level and the full SDK-Connect level — fails cleanly
 // within the hard deadline. Never a hang, never a partial session,
 // never a spurious success against an unbound port.
+//
+// Serial: a parallel test could bind the picked port before the dials that
+// must fail.
 func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
 	// Pick a free port but do NOT start serve: the port is unbound, so
 	// every dial below targets a listener that does not yet exist.
@@ -219,6 +222,9 @@ func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
 // both a fresh SDK Connect and a raw TCP dial fail cleanly within the
 // hard deadline. The successful baseline call between "up" and "down"
 // proves the after-shutdown failures are lifecycle-driven.
+//
+// Serial: a parallel test could bind the freed port before the
+// not-accepting check.
 func TestMCPHTTPLifecycle_AfterShutdown(t *testing.T) {
 	mt := startMCPServe(t)
 

@@ -102,6 +102,7 @@ const unknownToolName = "recall_does_not_exist"
 // forward-without-unwrap bridge would leak the `calling "tools/call": `
 // prefix into the stdio-side Message and diverge from the HTTP side.
 func TestMCPStdioTransparency_UnknownToolErrorIdentity(t *testing.T) {
+	t.Parallel()
 	http, bridge := startParityHarness(t)
 
 	httpWire := unknownToolWireError(t, "HTTP", http)
@@ -160,6 +161,7 @@ func dataEqual(a, b json.RawMessage) bool {
 // full query/status/annotate decoded parity remains mcp_stdio_test.go's
 // job.
 func TestMCPStdioTransparency_RegisteredToolRoundTrip(t *testing.T) {
+	t.Parallel()
 	http, bridge := startParityHarness(t)
 
 	httpStatus := decodeStatus(t, callTool(t, http, toolStatus, map[string]any{}))
@@ -177,6 +179,7 @@ const bridgePosterListK = testkit.PosterPagingMidChainK
 // tool list and two poster calls are byte-identical across the resident's
 // Streamable HTTP transport and the stdio bridge.
 func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
+	t.Parallel()
 	http, bridge := startPosterBridgeHarness(t)
 
 	t.Run("tools/list through the bridge equals the resident's", func(t *testing.T) {
@@ -252,6 +255,7 @@ const bridgePosterLookupK = 1
 // bridge's tools/list holds the tool is asserted by
 // TestMCPStdioTransparency_PosterToolsMirrored.
 func TestMCPStdioTransparency_PosterLookupMirrored(t *testing.T) {
+	t.Parallel()
 	http, bridge := startNameLookupBridgeHarness(t)
 
 	t.Run("successful lookup is forwarded byte-identically", func(t *testing.T) {

@@ -162,6 +162,7 @@ func buildTailAcceptSink(t *testing.T, s *store.Store, probes *availability.Prob
 // reconnect + gap-repair pass runs post-completion, missed events
 // then land in the store, and ingest health returns to operational.
 func TestUpgradeOfflineWindow_TailDisconnectsAndGapRepairRecovers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s, err := store.Open(dir)
 	if err != nil {

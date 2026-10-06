@@ -242,6 +242,26 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
   A `go test` timeout exits without running `t.Cleanup`, so without it the
   child keeps running after the test binary is gone.
+- **Acceptance tests run in parallel.** Every untagged top-level test in
+  `test/acceptance/` calls `t.Parallel()` first. Each test runs its own
+  serve, CLI children and state directory, so tests overlap safely. A test
+  stays serial only for one of these reasons, stated in its doc comment:
+  - it calls `t.Setenv`, which panics in a parallel test;
+  - a port it picked or freed must stay unbound or refuse connections, and
+    a parallel test could bind it;
+  - it has a tight timing window (a latency bound, catching a snapshot
+    inside a batch, a fixed number of scheduler yields) that parallel load
+    can miss;
+  - it closes an in-process listener and then dials it: a parallel test's
+    forked child can hold the listener's descriptor until it execs, so the
+    dial connects.
+
+  The package's `TestMain` caps the default `-parallel` at 8
+  (`capDefaultParallel`, `test/acceptance/parallel_cap_test.go`). Go's
+  default is `GOMAXPROCS`, which follows the host's CPU count rather than
+  the CPU quota the tests run under, and an uncapped run overloads the
+  machine until CLI runs hit their own deadlines. An explicit `-parallel`
+  flag is used as given.
 
 ## Running
 

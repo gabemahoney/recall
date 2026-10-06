@@ -54,6 +54,7 @@ import (
 // must leave the directory exactly as prepared, which the next row
 // relies on.
 func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()
@@ -154,6 +155,7 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 // with "caller identity missing"), the CLI sees the config error at
 // once, and the next serve start refuses.
 func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()

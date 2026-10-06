@@ -133,6 +133,7 @@ func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 // loopback serve process has no Slack tail — ProbeTail reports
 // tail-unavailable), but the state MUST match on both surfaces.
 func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
+	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
 	// Fake tier is the sanitised-env default (testkit.sanitisedServeEnv
 	// primes RECALL_EMBEDDER=fake + a valid concept table path so the
@@ -178,6 +179,9 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 // the query path is down with ReasonEmbedderDown, and every surface
 // reports the SAME reason string (the SR-8 identity property applied
 // to cross-surface status rendering).
+//
+// Serial: the TEI endpoint is a closed port that must stay closed for the
+// whole test; a parallel test could bind it.
 func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 	// Force the default TEI tier by explicitly clearing
 	// RECALL_EMBEDDER (later-wins overrides the sanitised env's fake
@@ -231,6 +235,7 @@ func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 // the block cut out, every output is still the healthy golden byte for
 // byte.
 func TestStatus_CrossSurfaceEquivalence_SupervisorBlock(t *testing.T) {
+	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
 	h := startStatusHarness(t, []string{
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
@@ -330,6 +335,7 @@ func assertStatusGoldens(t *testing.T, scenario string, outs statusOutputs, with
 // the acceptance's per-surface iteration above; pinning the map keys
 // here catches such drift with a clear diagnostic.
 func TestStatus_CrossSurface_RunnerSurfaceKeysStable(t *testing.T) {
+	t.Parallel()
 	want := map[string]string{
 		"cli": testkit.StatusSurfaceCLI,
 		"mcp": testkit.StatusSurfaceMCP,

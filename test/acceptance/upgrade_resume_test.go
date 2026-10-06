@@ -82,6 +82,7 @@ const (
 // resume contract via a PauseAfter(1) interrupt at the batch
 // boundary.
 func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta

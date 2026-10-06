@@ -54,6 +54,7 @@ func loadAnnotationHandle(t *testing.T) *testkit.Handle {
 // under testkit/testdata/queries/annotation/ as its own t.Run subtest
 // so a single failure names the exact entry and its file:line origin.
 func TestAcceptance_AllAnnotationQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := loadAnnotationHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	if len(entries) == 0 {
@@ -78,6 +79,7 @@ func TestAcceptance_AllAnnotationQueriesPass(t *testing.T) {
 // silently degrade into "browse pair-filter smoke test", masking a
 // regression that dropped the setup-write dimension entirely.
 func TestAcceptance_AnnotationCoverage_SetupStepPresent(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	for _, e := range entries {
@@ -94,6 +96,7 @@ func TestAcceptance_AnnotationCoverage_SetupStepPresent(t *testing.T) {
 // Paired with the runner's ordering=empty semantics — empty in →
 // empty out is a real pass, not a skip.
 func TestAcceptance_AnnotationCoverage_ExpectedEmpty(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	for _, e := range entries {
@@ -110,6 +113,7 @@ func TestAcceptance_AnnotationCoverage_ExpectedEmpty(t *testing.T) {
 // form). A drop of this entry would leave the empty-value branch
 // unexercised by the release gate.
 func TestAcceptance_AnnotationCoverage_EmptyValueKeyExists(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	for _, e := range entries {
@@ -129,6 +133,7 @@ func TestAcceptance_AnnotationCoverage_EmptyValueKeyExists(t *testing.T) {
 // runner-behavior regression is caught with a diagnostic that names
 // the empty-case contract by name.
 func TestAcceptance_AnnotationExpectedEmptyIsRealPass(t *testing.T) {
+	t.Parallel()
 	h := loadAnnotationHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	ctx := context.Background()
@@ -160,6 +165,7 @@ func TestAcceptance_AnnotationExpectedEmptyIsRealPass(t *testing.T) {
 // metadata AND setup-annotated post-hoc rows. Without such an entry
 // the runner's shared pair-evaluation path is not covered end-to-end.
 func TestAcceptance_AnnotationKeyParityBranchExercised(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "annotation")
 	for _, e := range entries {

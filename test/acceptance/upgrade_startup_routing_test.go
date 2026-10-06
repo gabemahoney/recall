@@ -64,6 +64,7 @@ const upgradeRoutingStatusPollTimeout = 10 * time.Second
 // ID matches the DB's active model ID, so DecideStartup selects
 // KindNormalStartup and serve reaches Operational on both paths.
 func TestUpgrade_StartupRouting_Match(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const modelID = testkit.UpgradeFakeModelIDAlpha
 
@@ -139,6 +140,7 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 // exercises the one-shot `recall status --json` binding for the
 // aggregator-precedence assertion.
 func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const configModelID = testkit.UpgradeFakeModelIDAlpha
 	const activeModelID = testkit.UpgradeFakeModelIDBeta
@@ -233,6 +235,7 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 // recorded active model) is initialized from the config's model ID
 // and serve reaches Operational — NOT an upgrade.
 func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const modelID = testkit.UpgradeFakeModelIDAlpha
 
@@ -298,6 +301,7 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 // drives the re-embed pass, the FAIL_AFTER_PROBE arm below will
 // surface to the process's exit path and this test will run untouched.
 func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	const configModelID = testkit.UpgradeFakeModelIDAlpha
 	const activeModelID = testkit.UpgradeFakeModelIDBeta

@@ -326,6 +326,7 @@ func queryReturnsAny(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text
 // failure in one stage names the phase (ingest / edit / delete)
 // directly in the -run selector.
 func TestAcceptance_SlackIngestQueryable(t *testing.T) {
+	t.Parallel()
 	s := setupSlackIngestHarness(t)
 
 	extID := slackExternalID(testkit.SlackIngestChannelID, testkit.SlackIngestNewTs)

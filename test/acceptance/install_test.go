@@ -74,6 +74,7 @@ const installDirtyWarning = "untracked files present"
 // a binary stamped with main's commit, marked modified only for untracked
 // files, with the dirty warning printed exactly when it is so marked.
 func TestInstallProceedingStates(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		state        testkit.InstallState
 		wantModified bool
@@ -119,6 +120,7 @@ func TestInstallProceedingStates(t *testing.T) {
 // HOME/.config/recall, and nothing else under HOME (the default state
 // directory included) is created.
 func TestInstallDefaultLocation(t *testing.T) {
+	t.Parallel()
 	fx := testkit.NewInstallFixture(t)
 	before := fx.SnapshotUntouched(t)
 	overrides := []string{fx.AutostartDir, fx.ConfigHome}
@@ -167,6 +169,7 @@ func TestInstallDefaultLocation(t *testing.T) {
 // behind a hard link, the old process still alive, and a second install
 // (reinstall) doing the same again.
 func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
+	t.Parallel()
 	fx := testkit.NewInstallFixture(t)
 	oldContent := fx.PlaceOldBinary(t, fx.BinDir)
 	target := fx.InstallPath()
@@ -234,6 +237,7 @@ func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
 // and the config home differs only by the empty recall/ directory install
 // creates (step 2, before the build) for an absent supervisor.yaml.
 func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
+	t.Parallel()
 	fx := testkit.NewInstallFixture(t, testkit.InstallMainFailsToBuild)
 	fx.PlaceOldBinary(t, fx.BinDir)
 	binBefore := testkit.SnapshotDir(t, fx.BinDir)

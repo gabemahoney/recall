@@ -242,6 +242,7 @@ func assertPerSurfaceRequestIDs(t *testing.T, pages map[string]*core.Page) {
 // case; a divergence points at a production bug in one of the two
 // bindings.
 func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
+	t.Parallel()
 	h := startEquivalenceHarness(t)
 	seedEquivFilterTag(t, h)
 	ctx := context.Background()
@@ -381,6 +382,7 @@ func clonePageForPerturbation(p *core.Page) *core.Page {
 // negative. Fixtures on disk are untouched — we only mutate an
 // in-memory copy.
 func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
+	t.Parallel()
 	h := startEquivalenceHarness(t)
 	ctx := context.Background()
 	kFive := 5
@@ -461,6 +463,7 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 // sensitive to request_id SHAPE regressions yet blind to by-design id
 // VALUE divergence.
 func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
+	t.Parallel()
 	h := startEquivalenceHarness(t)
 	ctx := context.Background()
 	kFive := 5
@@ -558,6 +561,7 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 // transport dial is credentials-free by construction (SR-7.1); a
 // successful call over it proves no auth policy gates the surface.
 func TestCrossSurfaceEquivalence_NoCredentialsSurface(t *testing.T) {
+	t.Parallel()
 	h := startEquivalenceHarness(t)
 	ctx := context.Background()
 	kFive := 5

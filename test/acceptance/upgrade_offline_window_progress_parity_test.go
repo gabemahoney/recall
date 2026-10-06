@@ -87,6 +87,9 @@ const (
 // TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces pins
 // the SR-4.2 cross-surface parity contract at two instants during a
 // SlowEmbed-paced upgrade.
+//
+// Serial: each CLI-then-MCP read must not straddle a 2s batch commit and T2
+// must land before the upgrade ends; parallel load slows the reads.
 func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta

@@ -28,6 +28,7 @@ import (
 // as a t.Run subtest, so a single failure names the exact entry and
 // its file:line origin without masking the rest.
 func TestAcceptance_AllLexicalQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "lexical")
 	if len(entries) == 0 {
@@ -53,6 +54,7 @@ func TestAcceptance_AllLexicalQueriesPass(t *testing.T) {
 // consolidation that dropped every filtered entry would trip here
 // rather than silently reducing coverage.
 func TestAcceptance_LexicalCoverage_PositiveFilter(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "lexical")
 	for _, e := range entries {
@@ -69,6 +71,7 @@ func TestAcceptance_LexicalCoverage_PositiveFilter(t *testing.T) {
 // today (negative-filter + token-absent) — this guard makes the
 // invariant explicit so a removal is caught.
 func TestAcceptance_LexicalCoverage_ExpectedEmpty(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "lexical")
 	for _, e := range entries {

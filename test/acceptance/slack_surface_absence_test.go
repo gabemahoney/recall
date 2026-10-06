@@ -101,6 +101,7 @@ var bannedCLISubstrings = []string{
 // negative than tree-walking alone because it exercises the resolver
 // path an operator would type.
 func TestSlackSurfaceAbsence_CLI(t *testing.T) {
+	t.Parallel()
 	bin := requireRecallBin(t)
 	// Every child runs hermetically: `recall backfill --help` is an unknown
 	// command, rejected before cobra parses any --state-dir, so its cli_parse
@@ -255,6 +256,7 @@ func parseAvailableCommands(help string) []string {
 // substring runs as a subtest so all violations surface in one
 // failing run.
 func TestSlackSurfaceAbsence_MCP(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -305,6 +307,7 @@ func TestSlackSurfaceAbsence_MCP(t *testing.T) {
 // empty manifest / empty command tree, so a substring list that is
 // non-empty but checked against a non-responding surface still fails.
 func TestSlackSurfaceAbsence_GuardNonTriviality(t *testing.T) {
+	t.Parallel()
 	if len(bannedSurfaceSubstrings) == 0 {
 		t.Fatal("bannedSurfaceSubstrings is empty — MCP checks would trivially pass")
 	}
