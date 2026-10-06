@@ -39,9 +39,24 @@ package acceptance
 //     results; nudge a score beyond epsilon; and, on copies carrying the
 //     poster-filter fixture's matched_posters (SR-9.1), drop an entry,
 //     reorder entries, change a current_name, null a current_name, and
-//     absent vs an empty list) and assert CheckEquivalence REPORTS the
-//     divergence, naming both surfaces. Proves the checker's sensitivity
-//     without touching real fixtures on disk.
+//     absent vs an empty list; and, on copies carrying envelope posters
+//     (SR-9.2) built from the poster-filter fixture's constants, drop or
+//     reorder an entry, change a poster_id, change, drop or reorder a
+//     names_at_ingest name, null names_at_ingest, change or null a
+//     current_name and absent vs present lists) and assert
+//     CheckEquivalence REPORTS the divergence, naming both surfaces.
+//     Proves the checker's sensitivity without touching real fixtures on
+//     disk.
+//
+//   * ConnectorPosters — a connector deployment (Epic 10's connector
+//     serve env) loaded with the testkit poster-filter fixture
+//     (testkit.PreparePosterFilterState), enforced visibility: admin and
+//     both declared bot callers run every mode WITHOUT the poster filter
+//     on both surfaces, and the pages must be equivalent, envelope posters
+//     included. The multi-author thread chunk is on every ranked page of
+//     a caller who can see it, with its posters in first-appearance
+//     order. What each entry holds is internal/core's to test; the JSON
+//     shape is cmd/recall's.
 //
 //   * request_id sensitivity — extend the perturbation pattern to the
 //     request_id SHAPE dimension: a missing or malformed id is REPORTED
@@ -58,6 +73,7 @@ package acceptance
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -399,9 +415,11 @@ func cloneMatchedPosters(ms []core.MatchedPoster) []core.MatchedPoster {
 }
 
 // TestCrossSurfaceEquivalence_InjectedDivergenceDetected proves the
-// checker's sensitivity: two forms of perturbation (swap two results;
-// nudge a score beyond epsilon) applied to a COPY of the baseline page
-// must be reported by CheckEquivalence. Ensures a real ranking
+// checker's sensitivity: perturbations (swap two results; nudge a score
+// beyond epsilon; the matched_posters and envelope posters forms of
+// assertMatchedPostersDivergenceDetected and
+// assertHitPostersDivergenceDetected) applied to a COPY of the baseline
+// page must be reported by CheckEquivalence. Ensures a real ranking
 // divergence in production could not slip past the checker as a false
 // negative. Fixtures on disk are untouched — we only mutate an
 // in-memory copy.
@@ -467,6 +485,7 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 	}
 
 	assertMatchedPostersDivergenceDetected(t, base)
+	assertHitPostersDivergenceDetected(t, base)
 }
 
 // assertMatchedPostersDivergenceDetected perturbs the matched_posters
@@ -534,6 +553,215 @@ func assertMatchedPostersDivergenceDetected(t *testing.T, base *core.Page) {
 				}
 			}
 		})
+	}
+}
+
+// cloneHitPosters deep-copies an envelope's posters (names and name
+// pointers included), keeping a nil list or nil names_at_ingest nil, so
+// a perturbation never reaches the original.
+func cloneHitPosters(ps []coretype.HitPoster) []coretype.HitPoster {
+	if ps == nil {
+		return nil
+	}
+	out := make([]coretype.HitPoster, len(ps))
+	for i, p := range ps {
+		out[i] = coretype.HitPoster{PosterID: p.PosterID}
+		if p.NamesAtIngest != nil {
+			out[i].NamesAtIngest = append([]string{}, p.NamesAtIngest...)
+		}
+		if p.CurrentName != nil {
+			v := *p.CurrentName
+			out[i].CurrentName = &v
+		}
+	}
+	return out
+}
+
+// assertHitPostersDivergenceDetected perturbs the posters (SR-9.2) of
+// rank 1 of copies of base and requires CheckEquivalence to report each
+// perturbation as a rank 1 posters mismatch naming both surfaces. The
+// baseline list is built from the poster-filter fixture's constants and
+// covers every field form: two names, an empty names_at_ingest, a
+// current name and a null one. A pair of identical copies must pass.
+func assertHitPostersDivergenceDetected(t *testing.T, base *core.Page) {
+	t.Helper()
+	withPosters := func(ps []coretype.HitPoster) *core.Page {
+		p := clonePageForPerturbation(base)
+		p.Results[1].Posters = cloneHitPosters(ps)
+		return p
+	}
+	hostCurrent := testkit.PosterFilterThreadHostNewName
+	lateCurrent := testkit.PosterFilterLateName
+	want := []coretype.HitPoster{
+		{
+			PosterID:      testkit.PosterFilterThreadHostID,
+			NamesAtIngest: []string{testkit.PosterFilterThreadHostName, testkit.PosterFilterThreadHostAltName},
+			CurrentName:   &hostCurrent,
+		},
+		{PosterID: testkit.PosterFilterLateNameID, NamesAtIngest: []string{}, CurrentName: &lateCurrent},
+		{PosterID: testkit.PosterFilterAuthorOnlyID, NamesAtIngest: []string{testkit.PosterFilterAuthorOnlyName}},
+	}
+	if err := testkit.CheckEquivalence(map[string]*core.Page{"aaa_base": withPosters(want), "bbb_same": withPosters(want)}, equivEpsilon); err != nil {
+		t.Errorf("identical posters reported as diverging: %v", err)
+	}
+	changed := "changed"
+	perturbations := []struct {
+		name    string
+		base    []coretype.HitPoster
+		perturb func([]coretype.HitPoster) []coretype.HitPoster
+	}{
+		{"dropped entry", want, func(ps []coretype.HitPoster) []coretype.HitPoster { return ps[:len(ps)-1] }},
+		{"swapped entries", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0], ps[1] = ps[1], ps[0]
+			return ps
+		}},
+		{"changed poster_id", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[2].PosterID = testkit.PosterFilterUnknownID
+			return ps
+		}},
+		{"changed names_at_ingest name", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0].NamesAtIngest[1] = testkit.PosterFilterThreadHostCaseName
+			return ps
+		}},
+		{"dropped names_at_ingest name", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0].NamesAtIngest = ps[0].NamesAtIngest[:1]
+			return ps
+		}},
+		{"reordered names_at_ingest", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0].NamesAtIngest[0], ps[0].NamesAtIngest[1] = ps[0].NamesAtIngest[1], ps[0].NamesAtIngest[0]
+			return ps
+		}},
+		{"names_at_ingest added to an empty list", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[1].NamesAtIngest = []string{lateCurrent}
+			return ps
+		}},
+		{"null vs empty names_at_ingest", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[1].NamesAtIngest = nil
+			return ps
+		}},
+		{"changed current_name", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0].CurrentName = &changed
+			return ps
+		}},
+		{"null vs value current_name", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[0].CurrentName = nil
+			return ps
+		}},
+		{"value vs null current_name", want, func(ps []coretype.HitPoster) []coretype.HitPoster {
+			ps[2].CurrentName = &changed
+			return ps
+		}},
+		{"present vs absent", want, func([]coretype.HitPoster) []coretype.HitPoster { return nil }},
+		{"absent vs present", nil, func([]coretype.HitPoster) []coretype.HitPoster { return cloneHitPosters(want) }},
+		{"absent vs empty list", nil, func([]coretype.HitPoster) []coretype.HitPoster { return []coretype.HitPoster{} }},
+	}
+	for _, p := range perturbations {
+		t.Run("posters "+p.name, func(t *testing.T) {
+			pages := map[string]*core.Page{
+				"aaa_base":      withPosters(p.base),
+				"bbb_perturbed": withPosters(p.perturb(cloneHitPosters(p.base))),
+			}
+			err := testkit.CheckEquivalence(pages, equivEpsilon)
+			if err == nil {
+				t.Fatalf("CheckEquivalence accepted a %s; expected a posters mismatch report", p.name)
+			}
+			for _, needle := range []string{"rank 1 posters mismatch", "aaa_base", "bbb_perturbed"} {
+				if !strings.Contains(err.Error(), needle) {
+					t.Errorf("%s: err=%v; want it to contain %q", p.name, err, needle)
+				}
+			}
+		})
+	}
+}
+
+// TestCrossSurfaceEquivalence_ConnectorPosters runs every mode without
+// the poster filter on a poster-filter connector deployment, for admin
+// and both declared bot callers, and requires the CLI and MCP pages to
+// be equivalent, envelope posters included (see the file comment).
+// Premises keep the parity non-trivial: every page carries posters, and
+// a ranked page of a caller who can see the thread holds its chunk
+// envelope with every thread author, in first-appearance order.
+func TestCrossSurfaceEquivalence_ConnectorPosters(t *testing.T) {
+	t.Parallel()
+	d := startPosterFilterDeployment(t)
+	ctx, cancel := context.WithTimeout(context.Background(), posterFilterTimeout)
+	defer cancel()
+
+	thread := testkit.PosterFilterThread()
+	threadIDs := d.st.ItemIDs(t, thread)
+	var threadAuthors []string
+	for _, m := range thread {
+		if !slices.Contains(threadAuthors, m.Author) {
+			threadAuthors = append(threadAuthors, m.Author)
+		}
+		if m.Conversation != thread[0].Conversation {
+			t.Fatalf("premise: thread message %s is outside the thread's conversation", m.ID)
+		}
+	}
+	if len(threadAuthors) < 2 {
+		t.Fatalf("premise: the thread has %d authors, want a multi-author chunk", len(threadAuthors))
+	}
+	members := map[string][]string{
+		testkit.PosterFilterConvOne: testkit.PosterFilterConvOneMembers,
+		testkit.PosterFilterConvTwo: testkit.PosterFilterConvTwoMembers,
+	}[thread[0].Conversation]
+
+	callers := []struct {
+		name       string
+		caller     testkit.SurfaceCaller
+		seesThread bool
+	}{
+		{"admin", d.admin, true},
+		{"caller one", testkit.CallerLiteral(testkit.PosterFilterCallerOneID), slices.Contains(members, testkit.PosterFilterCallerOneNative)},
+		{"caller two", testkit.CallerLiteral(testkit.PosterFilterCallerTwoID), slices.Contains(members, testkit.PosterFilterCallerTwoNative)},
+	}
+	k := core.MaxK
+	for _, c := range callers {
+		for _, mode := range testkit.MatrixModes {
+			t.Run(c.name+"/"+string(mode), func(t *testing.T) {
+				req := testkit.SurfaceRequest{Mode: string(mode), K: &k, Caller: c.caller}
+				if mode != coretype.RetrievalModeBrowse {
+					req.Text = testkit.PosterFilterTokenAll
+				}
+				cli, mcp := runBothPF(t, ctx, d, req)
+				if err := testkit.CheckEquivalence(map[string]*core.Page{"cli": cli, "mcp": mcp}, equivEpsilon); err != nil {
+					t.Errorf("%v", err)
+				}
+				withPosters := 0
+				var chunk *coretype.Envelope
+				for i, env := range cli.Results {
+					if env.Posters != nil {
+						withPosters++
+					}
+					if slices.ContainsFunc(env.Constituents, func(con coretype.Constituent) bool { return con.ItemID == threadIDs[0] }) {
+						chunk = &cli.Results[i]
+					}
+				}
+				if withPosters == 0 {
+					t.Fatalf("premise: no envelope of %d carries posters", len(cli.Results))
+				}
+				if mode == coretype.RetrievalModeBrowse || !c.seesThread {
+					return
+				}
+				if chunk == nil {
+					t.Fatalf("premise: no envelope holds the thread root")
+				}
+				var got []int64
+				for _, con := range chunk.Constituents {
+					got = append(got, con.ItemID)
+				}
+				if !slices.Equal(got, threadIDs) {
+					t.Fatalf("premise: the thread root's envelope holds %v, want the thread chunk %v", got, threadIDs)
+				}
+				var gotAuthors []string
+				for _, p := range chunk.Posters {
+					gotAuthors = append(gotAuthors, p.PosterID)
+				}
+				if !slices.Equal(gotAuthors, threadAuthors) {
+					t.Errorf("thread chunk posters %v, want %v (first-appearance order)", gotAuthors, threadAuthors)
+				}
+			})
+		}
 	}
 }
 

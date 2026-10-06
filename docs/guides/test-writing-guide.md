@@ -129,9 +129,14 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `PreparePosterFilterState` and put the value on
   `SurfaceRequest.Poster` (nil means the filter is unused; a non-nil
   empty value reaches each surface's validation), and
-  `CheckEquivalence` compares `matched_posters`. The fixture is
-  read-only for consumers: a new case is added there, with its
-  hand-derived outcome. Its literals are in the deny-set through
+  `CheckEquivalence` compares `matched_posters` and each envelope's
+  `posters` (an absent field differs from an empty list, a null
+  `names_at_ingest` from `[]`, and a null `current_name` from a
+  value). A demo transcript shows the command a user would type with
+  `testkit.CLIQueryCommandLine`, rendered from the runners' own argv
+  (a caller declared through a variable shows only its name). The
+  fixture is read-only for consumers: a new case is added there, with
+  its hand-derived outcome. Its literals are in the deny-set through
   `AllPosterFilterIDLiterals` and `AllPosterFilterTextLiterals`.
 - **No inline YAML, JSON or JSONL in test files.** Scope: config files
   and JSONL connector sources. Build JSONL records as

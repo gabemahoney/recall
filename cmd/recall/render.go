@@ -95,6 +95,12 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	// Posters on hits (SR-9.2), right under the rows they describe. The
+	// block prints only when at least one result carries posters; without
+	// any the table is byte-identical to before.
+	if err := renderHitPosters(w, page.Results); err != nil {
+		return err
+	}
 	// Browse truncation magnitude (b.b81). On a browse response the core
 	// attaches total_matching — the full count of filter matches, of
 	// which this page shows only the newest len(results). Surface it as
@@ -159,6 +165,49 @@ func renderMatchedPosters(w io.Writer, matched []core.MatchedPoster) error {
 		parts[i] = fmt.Sprintf("%s (matched %s, current %s)", m.PosterID, how, current)
 	}
 	_, err := fmt.Fprintf(w, "\n--- matched posters: %s\n", strings.Join(parts, ", "))
+	return err
+}
+
+// renderHitPosters writes the posters-on-hits block (SR-9.2) in the query
+// table's "--- " trailer convention, leaving the table and its AUTHOR
+// column untouched. One line per result that carries posters, in result
+// order, keyed by the row's ITEM cell; each poster shows its ID, the
+// distinct names recorded at ingest on that result ("-" when none) and
+// its current name ("-" when unknown). Results without posters get no
+// line, and with none at all nothing prints. The JSON path (posters) is
+// the machine contract.
+//
+//	--- posters by item:
+//	  12@ref: work:U0EXAMPLE01 (at ingest "Old Name"; current "New Name")
+//	  40: work:U0EXAMPLE02 (at ingest "A", "B"; current -), work:U0EXAMPLE03 (at ingest -; current "C")
+func renderHitPosters(w io.Writer, results []coretype.Envelope) error {
+	var lines []string
+	for _, e := range results {
+		if len(e.Posters) == 0 {
+			continue
+		}
+		parts := make([]string, len(e.Posters))
+		for i, p := range e.Posters {
+			atIngest := "-"
+			if len(p.NamesAtIngest) > 0 {
+				names := make([]string, len(p.NamesAtIngest))
+				for j, n := range p.NamesAtIngest {
+					names[j] = strconv.Quote(oneLine(n))
+				}
+				atIngest = strings.Join(names, ", ")
+			}
+			current := "-"
+			if p.CurrentName != nil {
+				current = strconv.Quote(oneLine(*p.CurrentName))
+			}
+			parts[i] = fmt.Sprintf("%s (at ingest %s; current %s)", p.PosterID, atIngest, current)
+		}
+		lines = append(lines, "  "+formatItemRef(e)+": "+strings.Join(parts, ", "))
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	_, err := fmt.Fprintf(w, "\n--- posters by item:\n%s\n", strings.Join(lines, "\n"))
 	return err
 }
 

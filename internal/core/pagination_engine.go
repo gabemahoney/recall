@@ -73,6 +73,10 @@ import (
 // query. Every page of the chain filters by that list and carries it as
 // matched_posters; a continuation never re-resolves. No match is an
 // empty, final page with `[]` matched_posters and no error.
+//
+// The page's envelopes carry their SR-9.2 posters (hit_posters.go),
+// attached once to the sliced page, never to the widened retrieval list,
+// under this call's decision.
 func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// Monotonic entry instant for the SR-1.1 latency_ms measurement,
 	// captured BEFORE validation so a fresh-gate refusal's latency also
@@ -382,26 +386,29 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// MaxInt items is physically impossible, so the budget can never be the
 	// binding stop and moreBeyondBudget can never be owed.
 	widened := append([]QueryOption(nil), opts...)
-	// The gate ran above: Query runs under its outcome (vis) and does
-	// not run it again.
+	// The gate ran above: queryEnvelopes runs under its outcome (vis) and
+	// does not run it again.
 	widened = append(widened, withRetrievalLimit(retrievalLimit), withoutAccessGate())
 	// Arm the SR-5.3 decay stage from the normalized-query blob so
 	// resumed pages decay against the same half-life the fresh query
 	// captured. refTime is the frozen page-1 instant round-tripped via
 	// the cursor. HalfLifeDays == 0 is the disabled sentinel; the option
-	// still flows through and the stage no-ops inside Query.
+	// still flows through and the stage no-ops inside runQueryPipeline.
 	widened = append(widened, withRecencyDecay(norm.HalfLifeDays, refTime))
-	// Arm the b.b81 single-fetch: on a pairs-bearing browse, Query counts
-	// total_matching from the SAME rows it pages, writing the count here
-	// rather than issuing a second heavy fetch. No-op for ranked modes
-	// and the no-pairs browse path.
+	// Arm the b.b81 single-fetch: on a pairs-bearing browse, the pipeline
+	// counts total_matching from the SAME rows it pages, writing the count
+	// here rather than issuing a second heavy fetch. No-op for ranked
+	// modes and the no-pairs browse path.
 	if mode == coretype.RetrievalModeBrowse {
 		widened = append(widened, withBrowseTotalSink(&pairsTotal))
 	}
 
-	all, err := Query(ctx, s, qreq, vis, widened...)
+	// queryEnvelopes is Query without the SR-9.2 posters: they are
+	// attached below to the sliced page only, never to the widened list.
+	all, _, err := queryEnvelopes(ctx, s, qreq, vis, widened...)
 	if err != nil {
-		// Stamp the SR-2.3 request-id onto a refusal surfacing from Query.
+		// Stamp the SR-2.3 request-id onto a refusal surfacing from
+		// queryEnvelopes.
 		// checkAvailabilityGate builds *QueryRefusalError with no request-id
 		// awareness, so QueryPage sets it here to the chain's id (freshly
 		// minted on a fresh query; the decoded cursor id — possibly empty —
@@ -414,7 +421,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 			// result rows, result_count=0, has_more=0, latency entry-to-
 			// refusal). Continuation refusals write NOTHING — the refusal
 			// write is fresh-only (SR-3.3) — and a disabled logger writes
-			// nothing. Non-refusal Query errors and all validation failures
+			// nothing. Non-refusal query errors and all validation failures
 			// fall outside this errors.As branch, so they write nothing;
 			// the propagated error is untouched regardless.
 			if logEnabled && req.Cursor == "" {
@@ -451,6 +458,12 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		moreCandidates = true
 	} else {
 		pageEnvs = append(pageEnvs, remaining...)
+	}
+
+	// SR-9.2 posters on hits: attached once, to the delivered page only,
+	// after visibility filtering and slicing, under this call's decision.
+	if err := attachHitPosters(ctx, s, pageEnvs, restr); err != nil {
+		return nil, err
 	}
 
 	newDelivered := delivered + len(pageEnvs)

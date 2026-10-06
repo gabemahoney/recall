@@ -884,6 +884,7 @@ either: every page filters by it under the presenter's decision.
 | Semantic (`filteredItems` → `ListItems` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
 | Hybrid (`queryHybrid`) | Both legs, as above | Enforced |
 | Poster filter (`--poster` / `poster`): the resolved set as `ListFilter.Authors` on every leg above and in `ConstituentFilter` | The same WHERE, statement and candidate population as each leg, ANDed with the restriction | Enforced |
+| Posters on hits (`attachHitPosters` → `store.ItemAuthorsAtIngest`, then `store.PosterCurrentNames`) | The constituents' authors and names at ingest in one statement under the caller's restriction; current names from the open poster records | Enforced |
 | Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
@@ -895,6 +896,21 @@ either: every page filters by it under the presenter's decision.
 | Eval `score-probe` (`core.Query`) | Passes open | Enforced in core |
 
 The stdio MCP bridge reaches the same serve closures (§4).
+
+Posters on hits run once per query entry point (`Query` and
+`QueryPage`, on the returned page only), after every leg above has
+produced the finished envelopes. An envelope's `names_at_ingest` come
+only from its delivered constituents: `store.ItemAuthorsAtIngest` reads
+each constituent's author and its name at ingest under the caller's
+restriction, so an item the caller cannot see contributes nothing.
+`current_name` comes from the open poster records through
+`store.PosterCurrentNames`, which reads poster records, never messages;
+it reveals nothing beyond the poster reads below. No other
+message-derived data is read. An envelope with no poster author
+carries no `posters` field. Open mode has no poster records (only
+connector ingest creates them, and a configured connector sets the
+latch), so open-mode output is byte-identical (SR-17); so are
+legacy-only envelopes in a connector deployment.
 
 ### Paths that deliberately take no decision
 
@@ -1026,6 +1042,18 @@ they take no decision and read through the unrestricted zero value:
   under enforced visibility on both surfaces: callers with different
   visible sets each reach only their visible messages of the selected
   poster, with byte-identical `matched_posters`.
+- **Posters on hits** are pinned by
+  `internal/core/hit_posters_visibility_test.go`:
+  `TestHitPosters_RestrictedCallerSeesOnlyVisiblePosters` runs the gated
+  decision over an enforced deployment and pins that a restricted
+  caller's `posters` never list an author or a name at ingest from a
+  conversation it cannot see. `internal/store/hit_posters_test.go` pins
+  the two store reads: the restriction on `ItemAuthorsAtIngest` (a
+  restricted or missing ID is omitted, and a restriction naming no
+  conversation admits nothing), the name at ingest read from the
+  ingest record rather than the current name, duplicate IDs, inputs
+  beyond the bind limit, known, unknown and nameless posters in
+  `PosterCurrentNames`, and no query on empty input.
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the
