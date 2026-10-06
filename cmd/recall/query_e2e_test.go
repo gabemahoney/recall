@@ -515,3 +515,74 @@ func TestQuery_IntentPersistsToQueryLog_B(t *testing.T) {
 		})
 	}
 }
+
+// TestQuery_PosterTableShowsMatchedPostersTrailer_B pins the human-table
+// side of SR-9.1: with --poster the table prints one "--- matched
+// posters:" line after the browse total-matching trailer and before the
+// pagination trailer. Each matched poster shows how the value matched it
+// (the accrued name, or ID) and its current name, "-" when it has none; a
+// value matching nobody prints "none". Without --poster the line is
+// absent (covered by the existing byte-identity tests).
+func TestQuery_PosterTableShowsMatchedPostersTrailer_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	authorOnly := testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{
+			name:  "ID match with no current name",
+			value: authorOnly,
+			want:  "--- matched posters: " + authorOnly + " (matched ID, current -)",
+		},
+		{
+			name:  "name match with a current name",
+			value: testkit.JSONLHumanAltName,
+			want: "--- matched posters: " + human + " (matched " + strconv.Quote(testkit.JSONLHumanAltName) +
+				", current " + strconv.Quote(testkit.JSONLHumanName) + ")",
+		},
+		{
+			name:  "no match",
+			value: testkit.CallerUnknownPosterID,
+			want:  "--- matched posters: none",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, stderr := run(t, "--state-dir", stateDir, "query", "--poster", tc.value)
+			if code != 0 {
+				t.Fatalf("--poster table run: exit %d, stderr %q", code, stderr)
+			}
+			lines := strings.Split(out, "\n")
+			at, total, trailer := -1, -1, -1
+			for i, line := range lines {
+				switch {
+				case strings.HasPrefix(line, "--- matched posters:"):
+					if at >= 0 {
+						t.Fatalf("matched-posters line printed twice; output:\n%s", out)
+					}
+					at = i
+					if line != tc.want {
+						t.Fatalf("matched-posters line = %q, want %q", line, tc.want)
+					}
+				case strings.HasPrefix(line, "--- showing newest"):
+					total = i
+				case strings.Contains(line, noMoreMarkerBT):
+					trailer = i
+				}
+			}
+			if at < 0 {
+				t.Fatalf("--poster table must print the matched-posters line; output:\n%s", out)
+			}
+			if total < 0 || total > at {
+				t.Fatalf("matched-posters line must follow the browse total trailer; output:\n%s", out)
+			}
+			if trailer < 0 || trailer < at {
+				t.Fatalf("matched-posters line must precede the pagination trailer; output:\n%s", out)
+			}
+		})
+	}
+}

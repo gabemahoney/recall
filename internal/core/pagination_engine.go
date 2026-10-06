@@ -66,6 +66,13 @@ import (
 // Cursors carry no visibility: a resumed page is evaluated under the
 // decision passed with that call (SR-12.5), and the internal Query call
 // carries the same decision.
+//
+// A poster filter (SR-9.1) is resolved once, on the fresh query, after
+// validation and before Query (ResolvePosterFilter, poster records only),
+// and the full matched-poster list is frozen in the cursor's normalized
+// query. Every page of the chain filters by that list and carries it as
+// matched_posters; a continuation never re-resolves. No match is an
+// empty, final page with `[]` matched_posters and no error.
 func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibility, opts ...QueryOption) (*Page, error) {
 	// Monotonic entry instant for the SR-1.1 latency_ms measurement,
 	// captured BEFORE validation so a fresh-gate refusal's latency also
@@ -187,17 +194,35 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 			MaxTotal:     maxTotal,
 			HalfLifeDays: req.HalfLifeDays,
 		}
+		// SR-9.1 poster filter: resolved ONCE, here on the fresh query,
+		// from poster records only (no caller or visibility input), and
+		// frozen in the normalized query so every page of the chain filters
+		// by, and reports, the same set; a continuation never re-resolves.
+		// No match freezes nothing: the page is empty and final.
+		if req.Filter.posterActive() {
+			matched, rerr := ResolvePosterFilter(ctx, s, *req.Filter.poster)
+			if rerr != nil {
+				return nil, rerr
+			}
+			norm.MatchedPosters = matched
+		}
 	}
 
-	// stampRequestID applies the SR-2.1 request-id to a page under the
-	// absent-not-empty rule (Page.RequestID contract): nil when the chain
-	// has no id (pre-feature-cursor continuation), a pointer to the id
-	// otherwise. Applied to EVERY returned Page — including the cursorless
+	// stampChain applies the chain-wide fields to a page. The SR-2.1
+	// request-id follows the absent-not-empty rule (Page.RequestID
+	// contract): nil when the chain has no id (pre-feature-cursor
+	// continuation), a pointer to the id otherwise. The SR-9.1
+	// matched_posters is the frozen list, non-nil whenever the chain's
+	// filter uses a poster value (so no match is `[]`) and nil otherwise
+	// (absent). Applied to EVERY returned Page — including the cursorless
 	// quota-exhausted early return.
-	stampRequestID := func(page *Page) *Page {
+	stampChain := func(page *Page) *Page {
 		if requestID != "" {
 			id := requestID
 			page.RequestID = &id
+		}
+		if norm.Filter.Poster != nil {
+			page.MatchedPosters = append(make([]MatchedPoster, 0, len(norm.MatchedPosters)), norm.MatchedPosters...)
 		}
 		return page
 	}
@@ -218,6 +243,11 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	if err != nil {
 		return nil, fmt.Errorf("core.QueryPage: rebuild filter: %w", err)
 	}
+	// Attach the poster filter's frozen set (no-op when unused), so Query
+	// and every leg read the chain's set and never resolve again. An empty
+	// set makes the filter TrivialEmpty: every leg returns nothing, the
+	// browse total is 0, and the page is final with no cursor.
+	filter = filter.withMatchedPosters(norm.MatchedPosters)
 
 	qreq := QueryRequest{
 		Filter: filter,
@@ -304,7 +334,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		if logEnabled && requestID != "" {
 			swallowAppendQueryResults(ctx, s, logDiag, requestID, nil, int64(delivered), false)
 		}
-		return attachBrowseTotal(stampRequestID(&Page{Results: make([]coretype.Envelope, 0), HasMore: false}))
+		return attachBrowseTotal(stampChain(&Page{Results: make([]coretype.Envelope, 0), HasMore: false}))
 	}
 	pageSize := k
 	if quota < pageSize {
@@ -443,7 +473,7 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// only be true on a terminal, cursorless page.
 	moreBeyondBudget := moreCandidates && newDelivered >= maxTotal
 
-	page := stampRequestID(&Page{Results: pageEnvs, HasMore: hasMore, MoreBeyondBudget: moreBeyondBudget})
+	page := stampChain(&Page{Results: pageEnvs, HasMore: hasMore, MoreBeyondBudget: moreBeyondBudget})
 
 	// Browse-only total_matching (b.b81). Browse silently truncates to
 	// newest-k; attaching the full matching count lets any caller SEE the

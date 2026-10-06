@@ -78,6 +78,7 @@ func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, res
 		After:           req.Filter.after,
 		Before:          req.Filter.before,
 		Author:          req.Filter.author,
+		Authors:         req.Filter.storeAuthors(),
 		WithAnnotations: req.Filter.HasPairs(),
 		Conversations:   restr,
 	}

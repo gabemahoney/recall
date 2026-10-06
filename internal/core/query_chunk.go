@@ -72,15 +72,15 @@ package core
 //
 // Source, scope and time are pushed into LexicalSearchChunks and
 // ListChunkIDs as a chunk-level pre-filter (time as span overlap). When
-// --author or a --filter pair is active, both store calls also take a
-// store.ConstituentFilter (chunkConstituentFilter) that keeps only
+// --author, --poster or a --filter pair is active, both store calls also
+// take a store.ConstituentFilter (chunkConstituentFilter) that keeps only
 // chunks with >= 1 constituent passing every active filter, so k is
 // taken over the admissible chunks, as on the item legs, rather than
 // spent on chunks admission then rejects. The chunk KNN leg's top-k is
 // therefore final. The chunk FTS leg can still suppress an admissible
-// chunk whose passing constituents do not token-match, so with --author
-// or a --filter pair (chunkAdmissionFiltered) it fetches its ranked list
-// uncapped and admits k at a time until k slots fill
+// chunk whose passing constituents do not token-match, so with --author,
+// --poster or a --filter pair (chunkAdmissionFiltered) it fetches its
+// ranked list uncapped and admits k at a time until k slots fill
 // (appendChunkLexicalHits).
 //
 // # Visibility (SR-12.4 items 6-8)
@@ -154,8 +154,8 @@ import (
 //
 // k is the leg's depth: it fills at most k slots, walking the FTS ranking
 // in order, where a slot is one hit that is admitted (a new envelope) or
-// already represented in envs (deduplicated). Without --author or a
-// --filter pair, admission cannot suppress a hit beyond what it does
+// already represented in envs (deduplicated). Without --author, --poster
+// or a --filter pair, admission cannot suppress a hit beyond what it does
 // unfiltered, so the store's LIMIT k is that cap and every returned hit is
 // considered. With one, the store keeps only chunks with a passing
 // constituent (cf), but the token-precision intersection can still
@@ -361,7 +361,7 @@ func appendChunkLexicalWindow(
 // no filter dimension active every constituent passes.
 //
 // cf is the constituent restriction from chunkConstituentFilter (nil when
-// neither --author nor a --filter pair is active and the decision is
+// none of --author, --poster or a --filter pair is active and the decision is
 // open). It narrows the KNN candidate set, so the top-k is taken over
 // admissible chunks only.
 //
@@ -564,13 +564,14 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 
 // chunkAdmissionFiltered reports whether f has a dimension that SR-5.2
 // chunk admission evaluates per constituent beyond what the chunk-level
-// pre-filter already decides: --author or a --filter pair. Source and
+// pre-filter already decides: --author, --poster (SR-9.1) or a --filter
+// pair. Source and
 // scope cannot fail a constituent (WriteChunk keeps a chunk's constituents
 // in its source and scope), and time alone keeps the chunk-level span
 // overlap (file header, "Depth caveat"). The visibility decision is not a
 // dimension here: it never changes which constituents admission passes.
 func chunkAdmissionFiltered(f Filter) bool {
-	return f.author != "" || f.HasPairs()
+	return f.author != "" || f.posterActive() || f.HasPairs()
 }
 
 // chunkConstituentFilter builds the SR-5.2 filter-first restriction both
@@ -578,11 +579,12 @@ func chunkAdmissionFiltered(f Filter) bool {
 // constituent passing every active filter on its own are candidates (file
 // header, "Filter-first retrieval"). Under the open decision it returns
 // nil — no restriction, so the store issues its unrestricted SQL — unless
-// --author or a --filter pair is active; source and scope cannot fail a
+// --author, --poster or a --filter pair is active; source and scope cannot fail a
 // constituent, and time alone keeps the chunk-level span overlap.
 //
-// First-class dimensions (source, scope, after, before, author) are
-// evaluated per constituent in SQL. Pair predicates are evaluated only in
+// First-class dimensions (source, scope, after, before, author) and the
+// poster filter's resolved set (as the store's author set) are evaluated
+// per constituent in SQL. Pair predicates are evaluated only in
 // Go (SR-1.6), so with pairs the restriction also carries the IDs of the
 // items passing every filter. passingIDs is that population when the item
 // semantic leg already resolved it (semantic and hybrid modes); when nil it
@@ -615,6 +617,7 @@ func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, restr
 		After:         f.after,
 		Before:        f.before,
 		Author:        f.author,
+		Authors:       f.storeAuthors(),
 		Conversations: restr,
 	}}
 	if !f.HasPairs() {

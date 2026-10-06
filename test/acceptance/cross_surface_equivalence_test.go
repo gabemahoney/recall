@@ -36,9 +36,12 @@ package acceptance
 //     ids (PM ruling).
 //
 //   * InjectedDivergence — perturb a copy of one surface's page (swap two
-//     results; nudge a score beyond epsilon) and assert CheckEquivalence
-//     REPORTS the divergence. Proves the checker's sensitivity without
-//     touching real fixtures on disk.
+//     results; nudge a score beyond epsilon; and, on copies carrying the
+//     poster-filter fixture's matched_posters (SR-9.1), drop an entry,
+//     reorder entries, change a current_name, null a current_name, and
+//     absent vs an empty list) and assert CheckEquivalence REPORTS the
+//     divergence, naming both surfaces. Proves the checker's sensitivity
+//     without touching real fixtures on disk.
 //
 //   * request_id sensitivity — extend the perturbation pattern to the
 //     request_id SHAPE dimension: a missing or malformed id is REPORTED
@@ -371,6 +374,27 @@ func clonePageForPerturbation(p *core.Page) *core.Page {
 		id := *p.RequestID
 		out.RequestID = &id
 	}
+	if p.MatchedPosters != nil {
+		out.MatchedPosters = cloneMatchedPosters(p.MatchedPosters)
+	}
+	return out
+}
+
+// cloneMatchedPosters deep-copies a matched_posters list (its name
+// pointers included), so a perturbation never reaches the original.
+func cloneMatchedPosters(ms []core.MatchedPoster) []core.MatchedPoster {
+	out := make([]core.MatchedPoster, len(ms))
+	for i, m := range ms {
+		out[i] = core.MatchedPoster{PosterID: m.PosterID}
+		if m.MatchedName != nil {
+			v := *m.MatchedName
+			out[i].MatchedName = &v
+		}
+		if m.CurrentName != nil {
+			v := *m.CurrentName
+			out[i].CurrentName = &v
+		}
+	}
 	return out
 }
 
@@ -440,6 +464,76 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 	}
 	if err := testkit.CheckEquivalence(pagesSelf, equivEpsilon); err != nil {
 		t.Errorf("base vs base unexpectedly diverged: %v", err)
+	}
+
+	assertMatchedPostersDivergenceDetected(t, base)
+}
+
+// assertMatchedPostersDivergenceDetected perturbs the matched_posters
+// (SR-9.1) of copies of base and requires CheckEquivalence to report
+// each perturbation as a matched_posters mismatch naming both surfaces.
+// The baseline copy carries the poster-filter fixture's shared-name
+// resolution (two entries, both names present on each); a pair of
+// identical copies must still pass.
+func assertMatchedPostersDivergenceDetected(t *testing.T, base *core.Page) {
+	t.Helper()
+	withMatched := func(ms []core.MatchedPoster) *core.Page {
+		p := clonePageForPerturbation(base)
+		p.MatchedPosters = nil
+		if ms != nil {
+			p.MatchedPosters = cloneMatchedPosters(ms)
+		}
+		return p
+	}
+	want := testkit.PosterFilterCaseShared.Matched
+	if len(want) < 2 {
+		t.Fatalf("premise: the shared-name resolution has %d entries, want at least 2", len(want))
+	}
+	if err := testkit.CheckEquivalence(map[string]*core.Page{"aaa_base": withMatched(want), "bbb_same": withMatched(want)}, equivEpsilon); err != nil {
+		t.Errorf("identical matched_posters reported as diverging: %v", err)
+	}
+	changedName := "changed"
+	perturbations := []struct {
+		name    string
+		base    []core.MatchedPoster
+		perturb func([]core.MatchedPoster) []core.MatchedPoster
+	}{
+		{"dropped entry", want, func(ms []core.MatchedPoster) []core.MatchedPoster { return ms[:len(ms)-1] }},
+		{"reordered entries", want, func(ms []core.MatchedPoster) []core.MatchedPoster {
+			ms[0], ms[1] = ms[1], ms[0]
+			return ms
+		}},
+		{"changed current_name", want, func(ms []core.MatchedPoster) []core.MatchedPoster {
+			ms[0].CurrentName = &changedName
+			return ms
+		}},
+		{"null current_name", want, func(ms []core.MatchedPoster) []core.MatchedPoster {
+			ms[0].CurrentName = nil
+			return ms
+		}},
+		{"null matched_name", want, func(ms []core.MatchedPoster) []core.MatchedPoster {
+			ms[1].MatchedName = nil
+			return ms
+		}},
+		{"absent vs empty list", []core.MatchedPoster{}, func([]core.MatchedPoster) []core.MatchedPoster { return nil }},
+		{"empty list vs entries", []core.MatchedPoster{}, func([]core.MatchedPoster) []core.MatchedPoster { return cloneMatchedPosters(want) }},
+	}
+	for _, p := range perturbations {
+		t.Run("matched_posters "+p.name, func(t *testing.T) {
+			pages := map[string]*core.Page{
+				"aaa_base":      withMatched(p.base),
+				"bbb_perturbed": withMatched(p.perturb(cloneMatchedPosters(p.base))),
+			}
+			err := testkit.CheckEquivalence(pages, equivEpsilon)
+			if err == nil {
+				t.Fatalf("CheckEquivalence accepted a %s; expected a matched_posters mismatch report", p.name)
+			}
+			for _, needle := range []string{"matched_posters mismatch", "aaa_base", "bbb_perturbed"} {
+				if !strings.Contains(err.Error(), needle) {
+					t.Errorf("%s: err=%v; want it to contain %q", p.name, err, needle)
+				}
+			}
+		})
 	}
 }
 

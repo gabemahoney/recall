@@ -622,11 +622,11 @@ within SQLite's bind-parameter limit and the planner can use the
 
 ### Restricted browse (migration 010)
 
-Without an `--author` filter, a restricted browse page and its
-`total_matching` cost the same whatever the size of the visible
+Without an `--author` or `--poster` filter, a restricted browse page
+and its `total_matching` cost the same whatever the size of the visible
 conversations, so an enforced browse does not slow down as the corpus
-grows. Author is not in the index, so with `--author` the page may
-read a whole visible conversation and the total is the items
+grows. Author is not in the index, so with `--author` or `--poster` the
+page may read a whole visible conversation and the total is the items
 `COUNT(*)` (below). Migration 010
 ([`010_conversation_recency.sql`](../../internal/store/migrations/010_conversation_recency.sql))
 adds what they read:
@@ -666,13 +666,13 @@ The restricted plan:
   stops reading a conversation once its next entry can no longer enter
   the page: at most k entries per visible conversation, and k rows.
 - **The total.** A restricted `total_matching` with no `--after`,
-  `--before` or `--author` filter is the sum of the visible
+  `--before`, `--author` or `--poster` filter is the sum of the visible
   conversations' rows in `item_conversation_counts`: one row per
   visible conversation, not one index entry per visible item. The table
   has the items' source and scope columns, so the same filter
   construction (source, scope and the restriction) applies to it
-  unchanged. A restricted count with a time or author filter is the
-  items `COUNT(*)`. With pair predicates the page fetch is unbounded
+  unchanged. A restricted count with a time, author or poster filter
+  is the items `COUNT(*)`. With pair predicates the page fetch is unbounded
   and the total is counted from its rows, so neither applies.
 - **Same results.** The plan returns the same rows in the same order,
   and the same total, as the single statement over items with the
@@ -756,17 +756,19 @@ semantic):
   invisible chunk never takes a rank, a `LIMIT` slot or one of the
   leg's `k` slots, so the item-leg counting rules (§6) hold across both
   chunk legs. A restricted decision alone does not switch the lexical
-  leg from its capped fetch to its uncapped walk; only `--author` or a
-  `--filter` pair does.
+  leg from its capped fetch to its uncapped walk; only `--author`,
+  `--poster` or a `--filter` pair does.
 - **Per-constituent admission.** Under a restricted decision the
   constituent filter (`store.ConstituentFilter`) is always built and
   carries the restriction, checked per constituent and ANDed with the
-  author, source, scope, time and `ItemIDs` predicates. Under the open
-  decision it is built only for `--author` or a `--filter` pair, and
-  adds no SQL otherwise.
+  author, poster set, source, scope, time and `ItemIDs` predicates.
+  Under the open decision it is built only for `--author`, `--poster` or
+  a `--filter` pair, and adds no SQL otherwise.
 - **An empty ID set never means "no filter".** A present but empty
   `ConstituentFilter.ItemIDs` admits no chunk; the store returns
   nothing without querying. Only a nil `ItemIDs` means no ID predicate.
+  The poster set (`ListFilter.Authors`) follows the same rule: present
+  but empty matches nothing, and only nil means no poster predicate.
 - **An empty restriction never widens.** A restricted-empty decision
   yields no chunk candidates on either leg; the semantic leg returns
   before any vector read.
@@ -865,6 +867,11 @@ identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
 with that call, whoever presents the cursor.
 
+A poster-filtered chain freezes its resolved poster set in the cursor
+(the normalized query's matched posters). That set comes from the open
+poster records, not from any decision, so it carries no visibility
+either: every page filters by it under the presenter's decision.
+
 ## 12. Inventory
 
 ### Paths that take a decision
@@ -876,6 +883,7 @@ with that call, whoever presents the cursor.
 | Lexical (`queryLexicalImpl` → `LexicalSearch` / `LexicalSearchAny`) | Same statement as the full-text match | Enforced |
 | Semantic (`filteredItems` → `ListItems` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
 | Hybrid (`queryHybrid`) | Both legs, as above | Enforced |
+| Poster filter (`--poster` / `poster`): the resolved set as `ListFilter.Authors` on every leg above and in `ConstituentFilter` | The same WHERE, statement and candidate population as each leg, ANDed with the restriction | Enforced |
 | Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
@@ -912,6 +920,15 @@ they take no decision and read through the unrestricted zero value:
   `ChunksByIDsWithin` and the two restricted snapshot readers);
 - the write-only `query_log` and `invocation_log` tables, which no
   read path returns;
+- poster-filter resolution (`ResolvePosterFilter` → `store.GetPoster`,
+  then `store.LookupNamesExact`), which runs after the caller gate on a
+  fresh query only and reads poster records, never messages. Its result,
+  a page's `matched_posters`, depends only on the poster records, so
+  every caller state gets the same list, and a poster can be listed
+  even when the caller sees none of its messages; that reveals nothing
+  beyond the open poster records. The messages the set selects are
+  restricted by the caller's decision like any filter (the poster-filter
+  row above);
 - the poster reads (`PosterList` / `PosterListStateDir`, `PosterGet` /
   `PosterGetStateDir` and `PosterLookup` / `PosterLookupStateDir`, behind
   `recall poster list|get|lookup` and `recall_poster_list|get|lookup`),
@@ -1004,6 +1021,11 @@ they take no decision and read through the unrestricted zero value:
   before the next case; and no declared value or secret reaches
   `query_log`, `invocation_log` or the serve log. Status rows and
   membership reads are not in the matrix yet.
+- **`test/acceptance/poster_filter_test.go`**:
+  `TestPosterFilterSurfaces`' visibility subtest pins the poster filter
+  under enforced visibility on both surfaces: callers with different
+  visible sets each reach only their visible messages of the selected
+  poster, with byte-identical `matched_posters`.
 - **`internal/core/open_visibility_sites_test.go`** holds
   `TestOpenVisibility_ProductionSites`, a source audit of the module
   that pins every production reference to `core.OpenVisibility`: the

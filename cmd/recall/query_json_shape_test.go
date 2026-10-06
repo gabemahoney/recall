@@ -440,3 +440,168 @@ func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string
 			label, wantSorted, gotKeys, missing, extra)
 	}
 }
+
+// # matched_posters shape (t3.4oh.j7.2d.14, SR-9.1 / SR-17)
+//
+// `recall query --poster <value> --json` carries a top-level
+// matched_posters list: each entry has exactly poster_id, matched_name and
+// current_name, with the nullable two serialized as JSON null (present,
+// never omitted); a value that matches nobody serializes the list as `[]`,
+// never null; without --poster the key is absent from the raw bytes. The
+// state directory is a connector deployment over Epic 9's JSONL main
+// fixture (testkit constants name its posters), with visibility disabled
+// so the query is served without a caller declaration.
+
+// matchedPosterEntryKeysB is the exact key set of one matched_posters
+// entry.
+var matchedPosterEntryKeysB = []string{"poster_id", "matched_name", "current_name"}
+
+// loadPosterStateB prepares a connector deployment over the JSONL main
+// fixture that `recall query` serves, and returns its state directory.
+func loadPosterStateB(t *testing.T) string {
+	t.Helper()
+	isolateConnectorCLI(t)
+	st := testkit.PrepareConnectorInstanceData(t)
+	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+	testkit.VisibilityDisabled().Write(t, st.StateDir)
+	return st.StateDir
+}
+
+// runQueryJSONB runs `recall --state-dir <dir> query <args...> --json`,
+// requiring exit 0, and returns stdout.
+func runQueryJSONB(t *testing.T, stateDir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"--state-dir", stateDir, "query"}, args...)
+	code, stdout, stderr := run(t, append(full, "--json")...)
+	if code != 0 {
+		t.Fatalf("recall %v: exit %d, stderr %q", full, code, stderr)
+	}
+	return stdout
+}
+
+// matchedPostersB returns the page's matched_posters as a JSON array,
+// failing when the key is absent or not an array (null included).
+func matchedPostersB(t *testing.T, stdout string) []any {
+	t.Helper()
+	page := unmarshalPageDocB(t, stdout)
+	raw, ok := page["matched_posters"]
+	if !ok {
+		t.Fatalf("--poster JSON must carry matched_posters; page=%s", stdout)
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("matched_posters must be a JSON array, got %v (%T); page=%s", raw, raw, stdout)
+	}
+	return list
+}
+
+// TestJSONShape_MatchedPostersEntryKeys_B pins the matched_posters entry
+// shape: exactly poster_id, matched_name and current_name. A poster-ID
+// match of a poster with no current name carries both nullable keys as
+// JSON null (present, not omitted); a name match carries both as strings.
+func TestJSONShape_MatchedPostersEntryKeys_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	authorOnly := testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name        string
+		value       string
+		wantID      string
+		wantMatched *string // nil: JSON null
+		wantCurrent *string // nil: JSON null
+	}{
+		{name: "ID match, no current name: nulls present", value: authorOnly, wantID: authorOnly},
+		{name: "name match with a current name", value: testkit.JSONLHumanAltName, wantID: human,
+			wantMatched: str(testkit.JSONLHumanAltName), wantCurrent: str(testkit.JSONLHumanName)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout := runQueryJSONB(t, stateDir, "--poster", tc.value)
+			list := matchedPostersB(t, stdout)
+			if len(list) != 1 {
+				t.Fatalf("matched_posters has %d entries, want 1: %s", len(list), stdout)
+			}
+			entry, ok := list[0].(map[string]any)
+			if !ok {
+				t.Fatalf("matched_posters[0] must be a JSON object, got %T", list[0])
+			}
+			assertKeySetB(t, "matched_posters[0]", entry, matchedPosterEntryKeysB)
+
+			if got, ok := entry["poster_id"].(string); !ok || got != tc.wantID {
+				t.Errorf("poster_id = %v (%T), want %q", entry["poster_id"], entry["poster_id"], tc.wantID)
+			}
+			assertNullableStringB(t, "matched_name", entry["matched_name"], tc.wantMatched)
+			assertNullableStringB(t, "current_name", entry["current_name"], tc.wantCurrent)
+		})
+	}
+}
+
+// assertNullableStringB asserts a decoded JSON value is null (want nil)
+// or the string *want. The key's presence is the key-set check's job.
+func assertNullableStringB(t *testing.T, key string, got any, want *string) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Errorf("%s = %v (%T), want JSON null", key, got, got)
+		}
+		return
+	}
+	if s, ok := got.(string); !ok || s != *want {
+		t.Errorf("%s = %v (%T), want %q", key, got, got, *want)
+	}
+}
+
+// TestJSONShape_MatchedPostersEmptyOnNoMatch_B pins that a --poster value
+// matching no poster yields an empty page whose matched_posters is the
+// empty list `[]` — never null, never absent.
+func TestJSONShape_MatchedPostersEmptyOnNoMatch_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	stdout := runQueryJSONB(t, stateDir, "--poster", testkit.CallerUnknownPosterID)
+	if list := matchedPostersB(t, stdout); len(list) != 0 {
+		t.Fatalf("no-match matched_posters has %d entries, want 0: %s", len(list), stdout)
+	}
+	if envs := unmarshalQueryPage(t, stdout); len(envs) != 0 {
+		t.Fatalf("no-match page has %d results, want 0: %s", len(envs), stdout)
+	}
+	// The raw member, not just its decoded value: `[]` byte for byte.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	if got := strings.Join(strings.Fields(string(raw["matched_posters"])), ""); got != "[]" {
+		t.Fatalf("no-match matched_posters serialized as %q, want []: %q", raw["matched_posters"], stdout)
+	}
+	if strings.Contains(stdout, "null") {
+		t.Fatalf("no-match JSON must not contain null: %q", stdout)
+	}
+}
+
+// TestJSONShape_MatchedPostersAbsentWhenUnused_B pins SR-17: without
+// --poster the raw JSON bytes carry no matched_posters key, in a legacy
+// deployment and in a connector deployment whose store holds posters.
+func TestJSONShape_MatchedPostersAbsentWhenUnused_B(t *testing.T) {
+	cases := []struct {
+		name  string
+		state func(t *testing.T) string
+	}{
+		{name: "legacy corpus", state: func(t *testing.T) string {
+			isolate(t)
+			return testkit.Load(t).StateDir
+		}},
+		{name: "connector deployment with posters", state: loadPosterStateB},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout := runQueryJSONB(t, tc.state(t), "--k", "1")
+			if envs := unmarshalQueryPage(t, stdout); len(envs) != 1 {
+				t.Fatalf("unfiltered browse: got %d results, want 1: %s", len(envs), stdout)
+			}
+			if strings.Contains(stdout, "matched_posters") {
+				t.Fatalf("JSON without --poster must not contain matched_posters: %q", stdout)
+			}
+		})
+	}
+}

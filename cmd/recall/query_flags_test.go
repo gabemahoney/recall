@@ -519,10 +519,52 @@ func TestQueryFlags_IntentWithCursorRejected_B(t *testing.T) {
 	// --intent is the only fresh-query flag passed, so no other flag name
 	// may be listed as an offender.
 	for _, other := range []string{"--mode", "--source", "--scope", "--after",
-		"--before", "--author", "--filter", "--k", "--max-total", "--half-life-days"} {
+		"--before", "--author", "--poster", "--filter", "--k", "--max-total", "--half-life-days"} {
 		if strings.Contains(stderr, other) {
 			t.Fatalf("only --intent was passed, but stderr also names %s: %q", other, stderr)
 		}
+	}
+}
+
+// TestQueryFlags_PosterWithCursorRejected_B pins that --poster (the SR-9.1
+// poster filter, whose resolved set is frozen in the cursor) is a
+// fresh-query flag on cursorConflictFlags. Alone beside --cursor it exits
+// non-zero and the offender list is exactly --poster; beside other
+// fresh-query flags given in reverse argv order, the offenders are named
+// in canonical cursorConflictFlags order (--author, --poster, --filter).
+// The exclusivity check runs before any DB access or poster resolution, so
+// a bogus cursor and an unopened state dir suffice.
+func TestQueryFlags_PosterWithCursorRejected_B(t *testing.T) {
+	cases := []struct {
+		name      string
+		fresh     []string
+		offenders string
+	}{
+		{name: "poster_alone", fresh: []string{"--poster", testkit.ContractPosterID}, offenders: "--poster"},
+		// An empty --poster is still a changed fresh-query flag: exclusivity
+		// runs before the empty-value check, so it is named as an offender.
+		{name: "poster_empty", fresh: []string{"--poster="}, offenders: "--poster"},
+		{
+			name:      "poster_between_author_and_filter_in_reverse_argv_order",
+			fresh:     []string{"--filter", "k=v", "--poster", testkit.ContractPosterID, "--author", testkit.ContractPosterIDOther},
+			offenders: "--author, --poster, --filter",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			args := append([]string{"--state-dir", stateDir, "query", "--cursor", "some-opaque-token"}, tc.fresh...)
+			code, _, stderr := runFlagsB(t, args...)
+			if code == 0 {
+				t.Fatalf("--poster with --cursor must exit non-zero")
+			}
+			want := "recall: --cursor is exclusive with fresh-query parameters; remove: " + tc.offenders + "\n"
+			if stderr != want {
+				t.Fatalf("stderr %q; want %q", stderr, want)
+			}
+		})
 	}
 }
 

@@ -109,6 +109,13 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			args: map[string]any{"text": 123, "intent": "q"},
 		},
 		{
+			// Wrong type on the SR-9.1 poster filter: poster is declared
+			// string, sent as a number. Generic jsonschema violation.
+			name: "query/wrong-type-poster",
+			tool: queryToolName,
+			args: map[string]any{"poster": 1, "intent": "q"},
+		},
+		{
 			// Enum violation: a mode outside the retrieval-mode enum. This is
 			// the RESHAPED raise site — error_text carries the CLI-parity
 			// wording (asserted verbatim in the reshape-wording test below).

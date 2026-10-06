@@ -324,6 +324,19 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	if err := checkAvailabilityGate(ctx, cfg); err != nil {
 		return nil, err
 	}
+	// SR-9.1 poster filter: a single-shot caller hands in the filter as
+	// NewFilter built it, unresolved, so it is resolved here, once, from
+	// poster records only (poster_filter.go; no visibility input). QueryPage
+	// attaches the set itself (resolved on the fresh query, frozen in the
+	// cursor), so its call arrives resolved and this is skipped. Every leg
+	// below reads the attached set; an empty one is TrivialEmpty.
+	if req.Filter.posterUnresolved() {
+		matched, perr := ResolvePosterFilter(ctx, s, *req.Filter.poster)
+		if perr != nil {
+			return nil, perr
+		}
+		req.Filter = req.Filter.withMatchedPosters(matched)
+	}
 	mode, err := req.resolveMode()
 	if err != nil {
 		return nil, err
@@ -426,9 +439,9 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	}
 
 	// SR-5.2 filter-first restriction shared by both chunk legs: nil
-	// unless --author or a --filter pair is active or the decision is
-	// restricted (see chunkConstituentFilter and the query_chunk.go file
-	// header).
+	// unless --author, --poster or a --filter pair is active or the
+	// decision is restricted (see chunkConstituentFilter and the
+	// query_chunk.go file header).
 	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, restr, passingIDs)
 	if cerr != nil {
 		return nil, cerr
@@ -623,6 +636,7 @@ func browseListFilter(f Filter, restr store.ConversationRestriction) store.ListF
 		After:           f.after,
 		Before:          f.before,
 		Author:          f.author,
+		Authors:         f.storeAuthors(),
 		WithAnnotations: f.HasPairs(),
 		Conversations:   restr,
 	}

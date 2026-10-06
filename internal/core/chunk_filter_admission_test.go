@@ -8,8 +8,8 @@ package core_test
 // pre-filter:
 //
 //   - a chunk envelope is emitted iff >= 1 constituent passes ALL active
-//     filters (--author, every --filter pair, --after/--before) on that
-//     SAME constituent;
+//     filters (--author, --poster, every --filter pair, --after/--before)
+//     on that SAME constituent;
 //   - MatchedConstituents is exactly the passing constituents in
 //     constituent order (on the FTS leg, further narrowed to the
 //     token-matching ones);
@@ -19,8 +19,9 @@ package core_test
 // Two further tests, on their own fixture of whole chunks (seedFF), pin
 // the legs' depth:
 //
-//   - TestChunkFilterFirst_KIsTakenOverAdmissibleChunks: with --author or
-//     a --filter pair active, k is taken over the admissible chunks, not
+//   - TestChunkFilterFirst_KIsTakenOverAdmissibleChunks: with --author,
+//     --poster or a --filter pair active, k is taken over the admissible
+//     chunks, not
 //     spent on higher-ranked chunks admission then rejects, and the chunk
 //     FTS leg's window walk carries admitted hits and remaining slots
 //     across windows.
@@ -30,6 +31,17 @@ package core_test
 // Everything is driven through core.Query against bare t.TempDir()
 // stores of hand-written chunks. The admission matrix uses one chunk
 // {A, B, C} plus two singletons. No fixture uses the testkit corpus.
+//
+// # The poster dimension (SR-9.1)
+//
+// Every item's author is a poster ID, and each store also holds poster
+// records written through the store API (accrued names only), so a
+// --poster value resolves to a poster set: by poster ID, by a name one
+// poster holds, or by a name several posters share. Admission applies
+// the resolved set per constituent like --author: a poster filter
+// evaluated per chunk would admit every constituent of a chunk that holds
+// any selected poster, and would admit a chunk whose selected poster and
+// other passing filter sit on different constituents.
 // The file deliberately does not cover the item->chunk fold path
 // (chunkifyEnvelopes) on its own; the acceptance suite
 // (queries_chunking_behavioral_test.go) owns that.
@@ -109,18 +121,54 @@ type itemSpecCA struct {
 	inChunk bool
 }
 
+// Fixture authors are poster IDs, so --author and --poster select the
+// same items. Each is named for the constituent it posts: poster A
+// posts A and E, posters B, C and D post B, C and D.
+const (
+	posterACA = "work:U0CAADMA"
+	posterBCA = "work:U0CAADMB"
+	posterCCA = "work:U0CAADMC"
+	posterDCA = "work:U0CAADMD"
+)
+
+// Accrued poster names. A name in several posters' lists is shared: a
+// --poster value equal to it selects every one of them.
+const (
+	nameAOnlyCA    = "Osprey CA"
+	nameBOnlyCA    = "Heron CA"
+	nameDOnlyCA    = "Plover CA"
+	nameABSharedCA = "Gull CA"
+	nameACSharedCA = "Tern CA"
+)
+
+// posterNamesCA lists each poster's accrued names. Poster C is selected
+// by poster ID in the matrix; its one name exists so the A+C shared-name row
+// resolves to two posters.
+var posterNamesCA = []struct {
+	id    string
+	names []string
+}{
+	{posterACA, []string{nameAOnlyCA, nameABSharedCA, nameACSharedCA}},
+	{posterBCA, []string{nameBOnlyCA, nameABSharedCA}},
+	{posterCCA, []string{nameACSharedCA}},
+	{posterDCA, []string{nameDOnlyCA}},
+}
+
 // fixtureCA is the chunk {A, B, C} (A and B carry the query tokens "site"
 // and "movies"; C carries neither) plus anchors D and E.
 var fixtureCA = []itemSpecCA{
-	{name: "A", author: "alice", offset: 0, text: "site deadline friday", inChunk: true},
-	{name: "B", author: "bob", offset: 3 * time.Minute, text: "movies to watch",
+	{name: "A", author: posterACA, offset: 0, text: "site deadline friday", inChunk: true},
+	{name: "B", author: posterBCA, offset: 3 * time.Minute, text: "movies to watch",
 		pairs: []store.AnnotationEntry{{Key: "urgent", Value: "high"}}, inChunk: true},
-	{name: "C", author: "carol", offset: 6 * time.Minute, text: "lunch order at noon",
+	{name: "C", author: posterCCA, offset: 6 * time.Minute, text: "lunch order at noon",
 		pairs: []store.AnnotationEntry{{Key: "team", Value: "ops"}}, inChunk: true},
-	{name: "D", author: "dave", offset: 90 * time.Second, text: "printer jammed again"},
-	{name: "E", author: "alice", offset: 10 * time.Minute, text: "budget review notes",
+	{name: "D", author: posterDCA, offset: 90 * time.Second, text: "printer jammed again"},
+	{name: "E", author: posterACA, offset: 10 * time.Minute, text: "budget review notes",
 		pairs: []store.AnnotationEntry{{Key: "urgent", Value: "low"}, {Key: "team", Value: "ops"}}},
 }
+
+// strPtrCA returns a pointer to a copy of v (FilterSpec.Poster).
+func strPtrCA(v string) *string { return &v }
 
 // unitEmbedderCA returns the same unit vector for every text. The chunk
 // is written with that vector, so the chunk KNN leg always ranks it; the
@@ -163,8 +211,8 @@ func (c *countingEmbedderCA) EmbedOne(ctx context.Context, text string) ([]float
 }
 
 // seedCA opens a fresh store and writes fixtureCA, attaching each item's
-// pairs on the requested side. Returns the store and an item-ID -> letter
-// map for readable assertions.
+// pairs on the requested side, plus the poster records of posterNamesCA.
+// Returns the store and an item-ID -> letter map for readable assertions.
 func seedCA(t *testing.T, pairSide string) (*store.Store, map[int64]string) {
 	t.Helper()
 	ctx := context.Background()
@@ -234,6 +282,13 @@ func seedCA(t *testing.T, pairSide string) (*store.Store, map[int64]string) {
 	}); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
+	for _, p := range posterNamesCA {
+		for _, n := range p.names {
+			if err := s.RecordNameObservation(ctx, p.id, n, t0CA); err != nil {
+				t.Fatalf("RecordNameObservation %s %q: %v", p.id, n, err)
+			}
+		}
+	}
 	return s, names
 }
 
@@ -252,11 +307,17 @@ func lettersCA(cs []coretype.Constituent, names map[int64]string) string {
 
 // TestChunkAdmission_DirectLegsHonorAuthorAndFilter pins SR-5.2 chunk
 // admission on both direct chunk legs in lexical, semantic and hybrid
-// modes, for --author, --filter (bare key and key=value, annotation-
-// and metadata-backed), their combinations, and per-constituent time
-// bounds. Each want column is the chunk envelope's MatchedConstituents
-// as fixture letters in constituent order; "" means the chunk envelope
-// must be suppressed.
+// modes, for --author, --poster (by poster ID, by one poster's name and by
+// a name two posters share), --filter (bare key and key=value,
+// annotation- and metadata-backed), their combinations, and
+// per-constituent time bounds. Each want column is the chunk envelope's
+// MatchedConstituents as fixture letters in constituent order; "" means
+// the chunk envelope must be suppressed.
+//
+// Every poster row selects at least one poster, so no row hits the
+// no-match short-circuit and every leg runs. Each row expecting
+// suppression keeps an anchor admitted: D for poster D, E (poster A,
+// urgent=low, after B) for the poster A rows.
 func TestChunkAdmission_DirectLegsHonorAuthorAndFilter(t *testing.T) {
 	urgent := core.KV{Key: "urgent"}
 	teamOps := core.KV{Key: "team", Value: "ops", ValueSet: true}
@@ -271,21 +332,35 @@ func TestChunkAdmission_DirectLegsHonorAuthorAndFilter(t *testing.T) {
 		lexical, semantic, hybrid string
 	}{
 		{"no filter admits every constituent", core.FilterSpec{}, "AB", "ABC", "AB"},
-		{"author on a token-matching constituent", core.FilterSpec{Author: "bob"}, "B", "B", "B"},
-		{"author on the first constituent", core.FilterSpec{Author: "alice"}, "A", "A", "A"},
-		{"author on the non-token-matching constituent", core.FilterSpec{Author: "carol"}, "", "C", "C"},
-		{"author on no constituent", core.FilterSpec{Author: "dave"}, "", "", ""},
+		{"author on a token-matching constituent", core.FilterSpec{Author: posterBCA}, "B", "B", "B"},
+		{"author on the first constituent", core.FilterSpec{Author: posterACA}, "A", "A", "A"},
+		{"author on the non-token-matching constituent", core.FilterSpec{Author: posterCCA}, "", "C", "C"},
+		{"author on no constituent", core.FilterSpec{Author: posterDCA}, "", "", ""},
 		{"bare key on a token-matching constituent", core.FilterSpec{Pairs: []core.KV{urgent}}, "B", "B", "B"},
 		{"key=value on the non-token-matching constituent", core.FilterSpec{Pairs: []core.KV{teamOps}}, "", "C", "C"},
 		{"key=value no constituent carries", core.FilterSpec{Pairs: []core.KV{urgentLow}}, "", "", ""},
-		{"author and pair on the same constituent", core.FilterSpec{Author: "bob", Pairs: []core.KV{urgent}}, "B", "B", "B"},
-		{"author and pair on different constituents", core.FilterSpec{Author: "alice", Pairs: []core.KV{urgent}}, "", "", ""},
+		{"author and pair on the same constituent", core.FilterSpec{Author: posterBCA, Pairs: []core.KV{urgent}}, "B", "B", "B"},
+		{"author and pair on different constituents", core.FilterSpec{Author: posterACA, Pairs: []core.KV{urgent}}, "", "", ""},
 		{"two pairs on different constituents", core.FilterSpec{Pairs: []core.KV{urgent, teamOps}}, "", "", ""},
 		{"after excludes the first constituent", core.FilterSpec{After: bTS}, "B", "BC", "B"},
 		{"after is compared at second granularity like the item legs", core.FilterSpec{After: bTS.Add(500 * time.Millisecond)}, "B", "BC", "B"},
 		{"before excludes the last constituent", core.FilterSpec{Before: bTS}, "AB", "AB", "AB"},
 		{"window overlaps the chunk span but holds no constituent", core.FilterSpec{After: aTS.Add(time.Minute), Before: aTS.Add(2 * time.Minute)}, "", "", ""},
 		{"after later than before inside the chunk span", core.FilterSpec{After: cTS, Before: aTS}, "", "", ""},
+
+		// --poster (SR-9.1). Non-selected constituents stay as context
+		// (the Constituents check below), and MatchedConstituents is only
+		// the selected posters' constituents.
+		{"poster name on a token-matching constituent", core.FilterSpec{Poster: strPtrCA(nameBOnlyCA)}, "B", "B", "B"},
+		{"poster ID on the non-token-matching constituent", core.FilterSpec{Poster: strPtrCA(posterCCA)}, "", "C", "C"},
+		{"poster selected on no constituent", core.FilterSpec{Poster: strPtrCA(nameDOnlyCA)}, "", "", ""},
+		{"shared poster name selecting two adjacent constituents", core.FilterSpec{Poster: strPtrCA(nameABSharedCA)}, "AB", "AB", "AB"},
+		{"shared poster name selecting a token-matching and a non-token-matching constituent", core.FilterSpec{Poster: strPtrCA(nameACSharedCA)}, "A", "AC", "A"},
+		{"poster and pair on the same constituent", core.FilterSpec{Poster: strPtrCA(nameBOnlyCA), Pairs: []core.KV{urgent}}, "B", "B", "B"},
+		{"poster and pair on different constituents", core.FilterSpec{Poster: strPtrCA(nameAOnlyCA), Pairs: []core.KV{urgent}}, "", "", ""},
+		{"poster and author on the same constituent", core.FilterSpec{Poster: strPtrCA(nameABSharedCA), Author: posterBCA}, "B", "B", "B"},
+		{"shared poster name and after narrow to one constituent", core.FilterSpec{Poster: strPtrCA(nameABSharedCA), After: bTS}, "B", "B", "B"},
+		{"poster and after on different constituents", core.FilterSpec{Poster: strPtrCA(nameAOnlyCA), After: bTS}, "", "", ""},
 	}
 
 	type scenario struct {
@@ -362,11 +437,20 @@ func TestChunkAdmission_DirectLegsHonorAuthorAndFilter(t *testing.T) {
 }
 
 // msgFF is one constituent message of a chunkFF. urgent attaches the
-// "urgent=high" annotation.
+// "urgent=high" annotation. author is a short poster role label (pa, pb,
+// pc, pd; pb is the selected target poster throughout); the item's author
+// is posterIDFF(author), a poster whose one accrued name is
+// posterNameFF(author).
 type msgFF struct {
 	author, text string
 	urgent       bool
 }
+
+// posterIDFF is the poster ID of the seedFF author labelled a.
+func posterIDFF(a string) string { return "work:U0FF" + strings.ToUpper(a) }
+
+// posterNameFF is the one accrued name of the seedFF author labelled a.
+func posterNameFF(a string) string { return "FF poster " + a }
 
 // chunkFF is one hand-written chunk: constituents in order, plus its
 // chunk vector.
@@ -383,11 +467,11 @@ func tiltedVecFF() []float32 {
 	return v
 }
 
-// targetFF is the admissible chunk: bob's message carries the token
+// targetFF is the admissible chunk: pb's message carries the token
 // "movies" (so it token-matches on the FTS leg) and the urgent pair;
-// dave's does neither and is non-passing context. Its vector is tilted,
+// pd's does neither and is non-passing context. Its vector is tilted,
 // so it ranks below every unitVecCA chunk on the KNN leg.
-var targetFF = chunkFF{msgs: []msgFF{{"bob", "movies", true}, {"dave", "lunch soon", false}}, vec: tiltedVecFF()}
+var targetFF = chunkFF{msgs: []msgFF{{"pb", "movies", true}, {"pd", "lunch soon", false}}, vec: tiltedVecFF()}
 
 // groupFF is n copies of one chunk, labelled <label>1 .. <label>n.
 type groupFF struct {
@@ -399,8 +483,8 @@ type groupFF struct {
 // seedFF opens a fresh store and writes every group's chunks in argument
 // order, each chunk an hour after the last, so earlier groups hold lower
 // chunk IDs and lose any FTS score tie (LexicalSearchChunks breaks ties
-// by chunk ID DESC). It returns the store and an item ID -> "<chunk
-// label>/<author>" map.
+// by chunk ID DESC), and records each author's poster name. It returns
+// the store and an item ID -> "<chunk label>/<author label>" map.
 func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 	t.Helper()
 	ctx := context.Background()
@@ -435,7 +519,7 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 				ExternalID: fmt.Sprintf("ff-%s-%d", ch.label, mi),
 				Scope:      scopeCA,
 				Timestamp:  start.Add(time.Duration(mi) * time.Minute),
-				Author:     m.author,
+				Author:     posterIDFF(m.author),
 				SourceRef:  fmt.Sprintf("https://example.test/ff-%s-%d", ch.label, mi),
 				Text:       m.text,
 			})
@@ -446,6 +530,9 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 				if _, err := s.AttachAnnotations(ctx, it.ID, nil, []store.AnnotationEntry{{Key: "urgent", Value: "high"}}); err != nil {
 					t.Fatalf("AttachAnnotations %s/%s: %v", ch.label, m.author, err)
 				}
+			}
+			if err := s.RecordNameObservation(ctx, posterIDFF(m.author), posterNameFF(m.author), t0CA); err != nil {
+				t.Fatalf("RecordNameObservation %s/%s: %v", ch.label, m.author, err)
 			}
 			labels[it.ID] = ch.label + "/" + m.author
 			ids = append(ids, it.ID)
@@ -468,7 +555,7 @@ func seedFF(t *testing.T, groups ...groupFF) (*store.Store, map[int64]string) {
 }
 
 // renderFF renders a chunk envelope as "<chunk label>[<matched authors>]",
-// e.g. "T1[bob]".
+// e.g. "T1[pb]".
 func renderFF(e coretype.Envelope, labels map[int64]string) string {
 	chunk, _, _ := strings.Cut(labels[e.Constituents[0].ItemID], "/")
 	var authors []string
@@ -514,7 +601,8 @@ func queryFF(t *testing.T, s *store.Store, labels map[int64]string, f core.Filte
 
 // TestChunkFilterFirst_KIsTakenOverAdmissibleChunks pins filter-first
 // retrieval on both direct chunk legs (query_chunk.go, "Filter-first
-// retrieval"): with --author or a --filter pair active, a leg's k is
+// retrieval"): with --author, --poster (pb by name) or a --filter pair
+// active, a leg's k is
 // spent on chunks that admit, so an admissible chunk ranked below k
 // inadmissible ones in the UNFILTERED ranking is still returned, and a
 // leg never returns more than k chunks.
@@ -522,12 +610,12 @@ func queryFF(t *testing.T, s *store.Store, labels map[int64]string, f core.Filte
 // Every row runs with k=2 against six lead chunks that outrank the weak
 // target(s) T on the leg under test:
 //
-//   - "noise" leads are alice/carol only, token-heavy, and carry the
+//   - "noise" leads are pa/pc only, token-heavy, and carry the
 //     query vector itself, so they fill the unfiltered top-k of the FTS
 //     and KNN legs. None admits, so a leg that ranks first and filters
 //     after returns nothing (or, unfiltered, returns noise).
-//   - "walk" leads each carry bob, so they pass the store's constituent
-//     pre-filter, but bob's "ok sure" matches no query token: the FTS
+//   - "walk" leads each carry pb, so they pass the store's constituent
+//     pre-filter, but pb's "ok sure" matches no query token: the FTS
 //     leg's token intersection suppresses every one. The FTS leg must
 //     walk past all six to reach a weak target. The KNN leg would rightly
 //     admit them (every constituent is a hit), so walk rows are lexical
@@ -553,20 +641,20 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 	const k = 2
 	e0 := unitVecCA()
 	noise := chunkFF{msgs: []msgFF{
-		{"alice", "movies tonight movies tonight", false},
-		{"carol", "tonight movies tonight", false},
+		{"pa", "movies tonight movies tonight", false},
+		{"pc", "tonight movies tonight", false},
 	}, vec: e0}
 	walk := chunkFF{msgs: []msgFF{
-		{"alice", "movies movies tonight movies", false},
-		{"bob", "ok sure", true},
+		{"pa", "movies movies tonight movies", false},
+		{"pb", "ok sure", true},
 	}, vec: e0}
 	// strong is admissible for both filters and is the densest FTS match,
 	// yet neither message holds both query tokens, so the lexical item leg
 	// (AND) never folds it in. Its tilted vector keeps it out of the walk
 	// leads' KNN top-k.
 	strong := chunkFF{msgs: []msgFF{
-		{"bob", "movies movies movies", true},
-		{"dave", "tonight tonight tonight", false},
+		{"pb", "movies movies movies", true},
+		{"pd", "tonight tonight tonight", false},
 	}, vec: tiltedVecFF()}
 
 	lexical := modeFF{"lexical (chunk FTS leg)", coretype.RetrievalModeLexical, "movies tonight"}
@@ -587,8 +675,11 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 		name string
 		spec core.FilterSpec
 	}{
-		{"author", core.FilterSpec{Author: "bob"}},
+		{"author", core.FilterSpec{Author: posterIDFF("pb")}},
 		{"pair", core.FilterSpec{Pairs: []core.KV{{Key: "urgent"}}}},
+		// pb by name: the resolved poster set narrows both legs' store
+		// pre-filter, so k is taken over admissible chunks for --poster too.
+		{"poster", core.FilterSpec{Poster: strPtrCA(posterNameFF("pb"))}},
 	}
 
 	for _, fx := range fixtures {
@@ -623,9 +714,9 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 				// Filtered: S1 first (it outscores every weak target), then
 				// distinct weak targets up to k.
 				wantWeak := min(targets, k-fx.strong)
-				want := fmt.Sprintf("%d distinct weak target(s) T*[bob]", wantWeak)
+				want := fmt.Sprintf("%d distinct weak target(s) T*[pb]", wantWeak)
 				if fx.strong > 0 {
-					want = "S1[bob], then " + want
+					want = "S1[pb], then " + want
 				}
 				for _, fl := range filters {
 					f, err := core.NewFilter(fl.spec)
@@ -638,11 +729,11 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 							// the leads carry the query vector itself.
 							got := queryFF(t, s, labels, f, k, semantic)
 							if len(got) != k {
-								t.Fatalf("chunk envelopes = %v, want %d leads each [bob] (the leads must pass the constituent pre-filter)", got, k)
+								t.Fatalf("chunk envelopes = %v, want %d leads each [pb] (the leads must pass the constituent pre-filter)", got, k)
 							}
 							for _, g := range got {
-								if !strings.HasPrefix(g, "L") || !strings.HasSuffix(g, "[bob]") {
-									t.Fatalf("chunk envelopes = %v, want %d leads each [bob] (the leads must pass the constituent pre-filter)", got, k)
+								if !strings.HasPrefix(g, "L") || !strings.HasSuffix(g, "[pb]") {
+									t.Fatalf("chunk envelopes = %v, want %d leads each [pb] (the leads must pass the constituent pre-filter)", got, k)
 								}
 							}
 						})
@@ -655,9 +746,9 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 							}
 							seen := make(map[string]bool, len(got))
 							for i, g := range got {
-								ok := g == "S1[bob]"
+								ok := g == "S1[pb]"
 								if i >= fx.strong {
-									ok = strings.HasPrefix(g, "T") && strings.HasSuffix(g, "[bob]") && !seen[g]
+									ok = strings.HasPrefix(g, "T") && strings.HasSuffix(g, "[pb]") && !seen[g]
 								}
 								if !ok {
 									t.Fatalf("chunk envelopes = %v, want %s (MatchedConstituents is the passing constituent)", got, want)
@@ -678,18 +769,18 @@ func TestChunkFilterFirst_KIsTakenOverAdmissibleChunks(t *testing.T) {
 // chunkifyEnvelopes, spends one of the k slots just as an admitted hit
 // does, so the walk does not reach past it.
 //
-// X1 outranks T1 on the FTS leg, and bob's own X1 message holds every
+// X1 outranks T1 on the FTS leg, and pb's own X1 message holds every
 // query token, so the lexical item leg (AND) hits it and X1 is folded in
 // before the chunk FTS leg runs. T1 is admissible and token-matching, so
 // the leg admits it whenever it reaches it: at k=2 it does, and at k=1
 // X1's duplicate hit takes the only slot.
 func TestChunkFTSLeg_DuplicateHitSpendsASlot(t *testing.T) {
 	x := chunkFF{msgs: []msgFF{
-		{"bob", "movies tonight", false},
-		{"carol", "tonight movies tonight movies", false},
+		{"pb", "movies tonight", false},
+		{"pc", "tonight movies tonight movies", false},
 	}, vec: unitVecCA()}
 	s, labels := seedFF(t, groupFF{"T", targetFF, 1}, groupFF{"X", x, 1})
-	f, err := core.NewFilter(core.FilterSpec{Author: "bob"})
+	f, err := core.NewFilter(core.FilterSpec{Author: posterIDFF("pb")})
 	if err != nil {
 		t.Fatalf("NewFilter: %v", err)
 	}
@@ -699,8 +790,8 @@ func TestChunkFTSLeg_DuplicateHitSpendsASlot(t *testing.T) {
 		k    int
 		want []string // sorted
 	}{
-		{1, []string{"X1[bob]"}},
-		{2, []string{"T1[bob]", "X1[bob]"}},
+		{1, []string{"X1[pb]"}},
+		{2, []string{"T1[pb]", "X1[pb]"}},
 	} {
 		t.Run(fmt.Sprintf("k=%d", tc.k), func(t *testing.T) {
 			got := queryFF(t, s, labels, f, tc.k, lexical)

@@ -9,6 +9,11 @@ package core
 //
 //   - First-class dimensions (source, scope, after, before, author)
 //     push down to the store's filtered listing.
+//   - The poster filter (SR-9.1) is a raw value in FilterSpec.Poster;
+//     the Filter carries the poster set it resolved to (poster_filter.go),
+//     pushed down as the store's author-set restriction and checked per
+//     item by admitsItem. An active filter whose set is empty matches
+//     nothing (TrivialEmpty); it never means "no poster restriction".
 //   - Key predicates take two shapes, discriminated by KV.ValueSet
 //     (C1 decision, /tmp/tag-filter-consult.md; SR-5.2):
 //     an equality pair (ValueSet=true) matches when EITHER the item's
@@ -36,6 +41,8 @@ package core
 //     (the CLI's --after / --before parse RFC3339 so the offending flag
 //     can be named); NewFilter accepts already-parsed time.Time.
 //   - An empty pair key is rejected at construction.
+//   - A poster value that is empty after normalization is rejected at
+//     construction (ValidatePosterFilter); any other value is accepted.
 //   - After > Before is NOT an error — the deliberate documented choice
 //     is "valid filter, trivially empty result" (least-committal;
 //     lets callers safely combine ranges without special-casing).
@@ -62,6 +69,11 @@ type KV struct {
 // FilterSpec is the raw input the CLI (and any other binding) feeds
 // into NewFilter. Timestamps are already parsed to time.Time so the
 // binding can name the offending flag in its error message.
+//
+// FilterSpec is also the cursor's frozen filter and the query_log
+// filters_json value, so every field added after the first release is
+// additive and omitted when unused: with no poster filter the encoding
+// is byte-identical to one made before Poster existed (SR-17).
 type FilterSpec struct {
 	Source string
 	Scope  string
@@ -69,6 +81,11 @@ type FilterSpec struct {
 	After  time.Time
 	Before time.Time
 	Pairs  []KV
+	// Poster is the raw poster filter value (SR-9.1): nil when the filter
+	// is unused, so a present but empty value ("") is distinct and reaches
+	// validation. The resolved poster set is not part of the spec; it is
+	// frozen beside it in the cursor (NormalizedQuery.MatchedPosters).
+	Poster *string `json:",omitempty"`
 }
 
 // Filter is a validated filter. Its zero value matches nothing useful;
@@ -79,6 +96,21 @@ type Filter struct {
 	source, scope, author string
 	after, before         time.Time
 	pairs                 []KV
+
+	// poster is the raw poster filter value; nil when the filter is
+	// unused. When non-nil, the filter is active and posterResolved says
+	// whether matchedPosters / posterIDs hold its resolved set yet: a
+	// Filter from NewFilter is unresolved, and QueryPage (fresh: by
+	// ResolvePosterFilter; continuation: from the cursor) or Query (for a
+	// single-shot caller) attaches the set with withMatchedPosters before
+	// any message read.
+	poster         *string
+	posterResolved bool
+	matchedPosters []MatchedPoster
+	// posterIDs is the resolved set as a membership index for admitsItem
+	// and, in poster-ID order (posterIDList), the store's author set.
+	posterIDs    map[string]struct{}
+	posterIDList []string
 
 	// trivialEmpty is set when After > Before. Query short-circuits to
 	// an empty result without opening any transaction.
@@ -103,6 +135,14 @@ func NewFilter(spec FilterSpec) (Filter, error) {
 		f.pairs = append(f.pairs, p)
 	}
 
+	if spec.Poster != nil {
+		if err := ValidatePosterFilter(*spec.Poster); err != nil {
+			return Filter{}, err
+		}
+		v := *spec.Poster
+		f.poster = &v
+	}
+
 	if !spec.After.IsZero() && !spec.Before.IsZero() && spec.After.After(spec.Before) {
 		// Documented choice: valid filter with a trivially-empty result.
 		// Callers relying on "compose two range narrows" get intuitive
@@ -114,15 +154,62 @@ func NewFilter(spec FilterSpec) (Filter, error) {
 	return f, nil
 }
 
-// TrivialEmpty reports whether this filter's construction implied an
-// empty result set without querying (After > Before).
-func (f Filter) TrivialEmpty() bool { return f.trivialEmpty }
+// TrivialEmpty reports whether this filter implies an empty result set
+// without querying: After > Before, or an active poster filter whose
+// resolved poster set is empty (SR-9.1 no match). Every mode and leg
+// short-circuits on it.
+func (f Filter) TrivialEmpty() bool {
+	return f.trivialEmpty || (f.poster != nil && f.posterResolved && len(f.posterIDList) == 0)
+}
+
+// posterActive reports whether the poster filter is in use.
+func (f Filter) posterActive() bool { return f.poster != nil }
+
+// posterUnresolved reports whether the poster filter is in use but its
+// poster set has not been attached yet.
+func (f Filter) posterUnresolved() bool { return f.poster != nil && !f.posterResolved }
+
+// withMatchedPosters returns f with its poster filter's resolved set
+// attached. It is a no-op when the poster filter is unused. matched is
+// copied; a nil matched is the empty set, which admits nothing.
+func (f Filter) withMatchedPosters(matched []MatchedPoster) Filter {
+	if f.poster == nil {
+		return f
+	}
+	f.posterResolved = true
+	f.matchedPosters = append(make([]MatchedPoster, 0, len(matched)), matched...)
+	f.posterIDs = make(map[string]struct{}, len(matched))
+	f.posterIDList = make([]string, 0, len(matched))
+	for _, m := range matched {
+		if _, dup := f.posterIDs[m.PosterID]; dup {
+			continue
+		}
+		f.posterIDs[m.PosterID] = struct{}{}
+		f.posterIDList = append(f.posterIDList, m.PosterID)
+	}
+	return f
+}
+
+// storeAuthors is the store.ListFilter.Authors value of f: nil when the
+// poster filter is unused (no SQL), otherwise the resolved poster IDs as
+// a non-nil slice, empty when nothing matched (admits nothing). Callers
+// reach it only after the set is attached (Query resolves an unresolved
+// filter first); an unresolved active filter yields the empty set, so it
+// can never widen to "no restriction".
+func (f Filter) storeAuthors() []string {
+	if f.poster == nil {
+		return nil
+	}
+	return append(make([]string, 0, len(f.posterIDList)), f.posterIDList...)
+}
 
 // Spec reconstructs the FilterSpec this Filter was built from. Used by
 // the pagination codec (E5) so a cursor's normalized-query blob can
 // round-trip through JSON without depending on Filter's unexported
-// fields. The reconstruction is lossless: NewFilter(f.Spec()) yields a
-// Filter equivalent to f.
+// fields. The reconstruction is lossless for the spec: NewFilter(f.Spec())
+// yields a Filter equivalent to f, except that a poster filter's resolved
+// set is not part of the spec (it travels beside it, frozen in
+// NormalizedQuery.MatchedPosters) and must be attached again.
 func (f Filter) Spec() FilterSpec {
 	pairs := make([]KV, 0, len(f.pairs))
 	pairs = append(pairs, f.pairs...)
@@ -133,7 +220,17 @@ func (f Filter) Spec() FilterSpec {
 		After:  f.after,
 		Before: f.before,
 		Pairs:  pairs,
+		Poster: copyStringPtr(f.poster),
 	}
+}
+
+// copyStringPtr returns a pointer to a copy of *p, or nil for nil.
+func copyStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // HasPairs reports whether the filter carries any key/value predicates.
@@ -173,7 +270,8 @@ func (f Filter) matchesItem(it coretype.Item) bool {
 
 // admitsItem reports whether ONE item passes EVERY active filter
 // dimension at once: the first-class predicates (source, scope, after,
-// before, author) AND every pair predicate. It exists for the direct
+// before, author), the poster filter's resolved set AND every pair
+// predicate. It exists for the direct
 // chunk retrieval legs (query_chunk.go), whose hits are chunks, not
 // pre-filtered items: their store calls narrow the candidate chunks,
 // but only this per-constituent check decides WHICH constituents of a
@@ -184,7 +282,10 @@ func (f Filter) matchesItem(it coretype.Item) bool {
 // source/scope/author (an absent optional field never equals a
 // non-empty filter value, as SQL NULL never does) and inclusive time
 // bounds compared at Unix-second granularity, the resolution the store
-// persists and binds. The pair predicates go through matchesItem, so
+// persists and binds. The poster filter admits an item whose author is in
+// the resolved set, as the store's author-set IN does (an item with no
+// author never matches; an empty or unresolved set admits nothing). The
+// pair predicates go through matchesItem, so
 // SR-1.6's single pair-evaluation site is preserved; the caller must
 // supply items with Annotations populated whenever HasPairs() is true.
 func (f Filter) admitsItem(it coretype.Item) bool {
@@ -202,6 +303,11 @@ func (f Filter) admitsItem(it coretype.Item) bool {
 	}
 	if f.author != "" && it.Author != f.author {
 		return false
+	}
+	if f.poster != nil {
+		if _, ok := f.posterIDs[it.Author]; !ok || it.Author == "" {
+			return false
+		}
 	}
 	return f.matchesItem(it)
 }

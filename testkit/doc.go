@@ -290,6 +290,25 @@
 // PosterPerfSeed with PosterPerfFullSizes is the SR-20 size, 10,000
 // posters with 50,000 names; nothing of that size is committed.
 //
+// # The poster-filter fixture
+//
+// poster_filter_fixture.go is the shared fixture of the query poster
+// filter and of posters on hits (SR-9.1, SR-9.2): a bot renamed
+// A->B->A posting in two conversations, two bot callers each a member of
+// one of them, a shared name, a name equal to another poster's ID, a
+// gone and an author-only poster, messages with no name at ingest, a
+// multi-author thread that chunks into one envelope, and a mid-chain
+// rename script. LoadPosterFilter loads it in process (Handle.JSONL
+// drives PosterFilterApplyScript); PreparePosterFilterState prepares a
+// served connector deployment with fresh membership. Expected outcomes
+// are PosterFilterMessages (with each name at ingest),
+// PosterFilterMessagesBy, PosterFilterThread and the PosterFilterCase
+// values (PosterFilterCases, PosterFilterSharedNameAfterMidChain). Its
+// literals are registered in the SR-10.1 deny-set as
+// AllPosterFilterIDLiterals and AllPosterFilterTextLiterals. Parity runs
+// put the filter on SurfaceRequest.Poster; CheckEquivalence compares
+// matched_posters.
+//
 // # Parallel isolation
 //
 // Load calls testing.TB.TempDir() for the SQLite state directory (and,
