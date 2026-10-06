@@ -51,6 +51,13 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **No meta-tests.** Doesn't test fixtures/helpers — real tests
       validate them. (Exception: `testkit` harness code complex enough to
       have its own bugs keeps its own `_test.go` coverage.)
+- [ ] **Acceptance tests run in parallel.** Every untagged top-level test
+      in `test/acceptance/` calls `t.Parallel()` first, or its doc
+      comment states which serial reason applies (`t.Setenv`, a port that
+      must stay unbound, a tight timing window, a closed in-process
+      listener it then dials); see
+      [test-writing-guide.md](test-writing-guide.md). The `TestMain` cap
+      on the default `-parallel` stays in place.
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
 - [ ] **Stale tests updated, not appended around.** When behavior changes,

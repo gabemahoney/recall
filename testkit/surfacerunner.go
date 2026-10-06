@@ -344,10 +344,13 @@ func EnsureRecallBinary() (string, error) {
 }
 
 // PickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port. Racy in principle (the port
-// might be re-taken between close and re-bind) but stable enough for a
-// serial subprocess suite; if the port is stolen the subprocess fails
-// startup and the caller observes it via readiness timeout.
+// the listener, and returns the port. Racy in principle: another
+// parallel test or process might take the port between close and
+// re-bind. The window is small, so this holds up under the parallel
+// acceptance suite; if the port is stolen the subprocess fails startup
+// and the caller observes it via readiness timeout. Tests that need the
+// port to stay unbound (e.g. asserting nothing accepts on it) stay
+// serial, so no parallel test can bind it meanwhile.
 func PickFreePort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
