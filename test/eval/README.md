@@ -524,7 +524,8 @@ against the real-embedder signal.
 Measures poster name lookup: how well the name matcher
 ([docs/architecture/name-matching.md](../../docs/architecture/name-matching.md))
 finds the one poster a misspelled, nicknamed or partial name refers to.
-It runs offline over a committed labeled set.
+It runs over a committed labeled set. The phonetic+fuzzy arm runs
+offline; the opt-in embedding arm needs the live embedding sidecar.
 
 The set lives in `test/eval/names/`:
 
@@ -631,6 +632,136 @@ a shortfall is reported, never rejected.
 3. `go test ./test/eval/names/` — the loader tests and the committed-set
    integrity tests (listed under "Tests") catch a malformed addition.
 
+### Running the eval
+
+From the repository root:
+
+    go run ./test/eval/cmd/name-eval
+
+This runs the phonetic+fuzzy arm over the committed set and prints the
+results JSON to stdout. It is offline: it needs no sidecar and no state
+directory, and dials nothing. It reads the recall commit and the
+working-tree state with git, so it must run inside the repository; run
+outside one, it exits with an error.
+
+Flags:
+
+| flag | effect |
+|------|--------|
+| `-embedding` | also runs the embedding arm, then the adoption-bar verdict |
+| `-tei-endpoint URL` | the embedder for `-embedding`; without `-embedding` it is an error. If unset, `RECALL_TEI_ENDPOINT` is used, else `http://127.0.0.1:8080`. The endpoint must be loopback |
+| `-out PATH` | also writes the results to `PATH`, which must not exist |
+| `-per-query` | adds each query's candidate lists to the results |
+
+Positional arguments are rejected. Any error prints `name-eval: <message>`
+on stderr and exits 1.
+
+The command is outside every `go test` tier: `go test ./...`,
+`make release-validate` and `make eval-live` never make an eval run
+with it. Its `main_test.go` checks the command's wiring in-process,
+never against a real embedder (see "Tests"). Only the
+embedding arm needs the live GPU embedding sidecar. With `-embedding`
+the command first probes the embedder, and records the model it reports.
+If the probe fails, the command stops before either arm runs. The
+embedder is used as a client only: names and queries are embedded in
+memory in sequential batches, and no recall state, store or embeddings
+table is opened.
+
+**Output.** The results JSON always goes to stdout. With `-out` the same
+bytes go to the file as well, written last. The path is checked before
+any arm runs: an existing file, or a missing directory, is refused. The
+command never overwrites a file, and when anything fails it leaves no
+file. Without `-out` it writes nothing. It never creates a temp
+directory.
+
+### The arms
+
+- **Phonetic+fuzzy** — the shipping matcher's in-memory ranking entry
+  point (`namematch.Rank`, the one core lookup uses) in fuzzy mode, over
+  the set's posters. Every name is current and equally recent. Each
+  query keeps the matcher's complete, unpaged list in its order.
+- **Embedding, default variant** — the phonetic+fuzzy list first,
+  unchanged, then the embedding-only neighbours appended: posters not
+  already in that list whose similarity is at or above the threshold,
+  by similarity descending, poster ID breaking ties. A poster's
+  similarity to a query is the cosine of the query's vector with its
+  best-matching name's vector. Texts are embedded raw, with no
+  instruction or prompt prefix on either side — every poster name in
+  its full display form and every query as written — the way recall's
+  own embedder client sends its queries and chunks.
+
+**The threshold is fixed without labels.** Its only inputs are the
+query–poster similarities and the length of each query's phonetic+fuzzy
+list. The candidate thresholds are the distinct observed similarity
+values. At a threshold, a query's neighbours are all posters at or above
+it, counted before de-duplication: posters already in the phonetic+fuzzy
+list count. The threshold chosen is the one whose neighbour total over
+all queries equals the phonetic+fuzzy candidate total. When no candidate
+matches exactly, it is the highest one whose total is at least the
+phonetic+fuzzy total. The comparison is on integer totals, so equal
+averages per query are compared exactly. The results record the
+threshold, whether it matched exactly (`exact`) or not
+(`highest-at-least`), the method in words, and the target and achieved
+totals and per-query means. If no observed value qualifies, the arm
+fails and no results are written.
+
+### Metrics
+
+Each arm reports one row per category, in the fixed category order, and
+an overall row over all queries. The overall row is computed from the
+totals, not as a mean of the category rates.
+
+- **top-5 hit rate** — the share of queries whose labeled poster is
+  among the first 5 candidates.
+- **wrong-person rate** — the mean, over queries, of the number of
+  candidates that are not the labeled poster, wherever they rank. Every
+  candidate counts, before or after the correct poster.
+- **mean candidates per query** — the arm's candidate count divided by
+  the queries.
+
+Each row also carries the integer totals behind the rates (`queries`,
+`top5_hits`, `wrong_person_candidates`, `candidates`). A category with
+no queries reports `queries: 0` and `null` for every rate.
+
+Runs are deterministic: the same set and code (and, for the embedding
+arm, the same vectors) give identical results everywhere except the
+`run` object. To compare two runs, drop `run`, for example with
+`jq 'del(.run)'`.
+
+**Adoption bar** (SR-10.4). When both arms run, the verdict applies the
+bar to the overall rows. The bar is met only if the embedding arm
+raises the overall top-5 hit rate by at least 5 percentage points over
+phonetic+fuzzy and does not raise the overall wrong-person rate. The
+decision is made on the integer totals: the top-5 part holds when
+100 × (hits gained) ≥ 5 × (queries), and the wrong-person part holds
+when the wrong-person total is not higher. The reported deltas are for
+reading only.
+
+### The results JSON
+
+Top-level fields, in order:
+
+| field | contents |
+|-------|----------|
+| `schema` | the results schema version |
+| `run` | `commit`, `dirty` (tracked files modified) and `started_at`; the only part that differs between identical runs |
+| `set` | `content_hash` of the three set files, and `counts`: the loader's per-category and overall counts, targets and shortfall |
+| `phonetic_fuzzy` | `categories` and `overall` metric rows |
+| `embedding` | `null` unless `-embedding`; otherwise `variant`, `embedder` (`model_id`, `dim`), the `threshold` record, and `categories` and `overall` metric rows |
+| `verdict` | `null` unless both arms ran; otherwise the bar `rule`, `top5_delta_points`, `wrong_person_rate_delta`, `top5_met`, `wrong_person_met` and `met` |
+| `per_query` | only with `-per-query`: per query its `id`, `category`, `text`, `label`, the `phonetic_fuzzy` list, and `embedding_appended` (what the embedding arm appended; `null` when that arm did not run) |
+
+Each candidate is `poster_id`, `name` (the name it was found by), `score`
+and `kind` (the matcher's match kind, or `embedding` for an appended
+neighbour).
+
+**Retention.** Only evidence runs, the adoption-deciding runs cited in
+a ticket, are committed, written with `-out` under `test/eval/results/`.
+JSON in that directory is git-ignored by default (`results/.gitignore`),
+so other runs written there stay local. What is kept and what is
+deleted follows the
+[Eval-output retention rule](../../docs/architecture/engineering-best-practices.md#eval-output-retention-rule).
+
 ## Tests
 
     go vet ./test/eval/...
@@ -718,6 +849,45 @@ Name-matching eval set coverage (package `test/eval/names`):
   targets with an entry, capped at 30. `go test -v -run TestIntegrity
   ./test/eval/names/` logs the counts and shortfall; it never asserts a
   target is met.
+- `metrics_test.go` — `TestEvaluate*`, `TestBarVerdict*`,
+  `TestResultsJSONShape` and `TestBuildResultsAborts`: the metric rules
+  (top-5 cut, wrong-person counting wherever the candidate ranks, the
+  overall row from totals, `null` rates for an empty category) and their
+  rejections, the bar verdict at its boundaries, and the results JSON
+  shape, on synthetic sets with stub arms.
+- `embedding_test.go` — `TestCalibrateThreshold*`,
+  `TestComposeEmbeddingLists*` and `TestRunEmbeddingArm*`: the threshold
+  rule (exact and highest-at-least matches, observed values only) and
+  its rejections, the default variant's list composition, and the whole
+  arm with fake embedders: neighbours counted before de-duplication,
+  the threshold independent of the labels, zero vectors, and aborting
+  with no result on an embedder failure or a bad vector.
+- `phonetic_offline_test.go` — `TestPhoneticFuzzyArmOfflineOnCommittedSet`:
+  the untagged offline run of the phonetic+fuzzy arm on the committed
+  set. It needs no sidecar: the embedder endpoint points at an address
+  nothing can listen on. It writes only under its temp dir. It asserts
+  every category row and the overall row carry the loader's counts and
+  both rates, the embedding arm and verdict are `null`, two runs are
+  identical outside `run` (per-query lists included), and the file
+  listing of `results/` is unchanged.
+  `TestPhoneticFuzzyArmOfflineZeroEntryCategory` drops one category's
+  queries from the loaded set in memory and checks the real arm reports
+  that category with a query count of zero and `null` rates, while the
+  other categories and the overall row stay numeric.
+- `synthset_test.go` also provides the stub-arm helper the metrics and
+  embedding tests use.
+- `cmd/name-eval/main_test.go` — `TestRun_*`: the command's wiring. The
+  default run is phonetic+fuzzy only, on stdout, with no embedder
+  request and no files written. It also covers `-per-query`; `-out`
+  writing the same bytes as stdout; refusal of an existing file, a
+  missing directory, positional arguments, bad flags, a non-loopback
+  endpoint and `-tei-endpoint` without `-embedding`; `-h`; failure outside a repository; an embedding run
+  against `testkit.StartFakeTEIServer`; an unreachable endpoint
+  failing before either arm; and an embedder that passes the probe but
+  then answers HTTP 500, failing the run in the embedding arm with
+  nothing on stdout and no results file
+  (`TestRun_EmbeddingFailsAfterProbe`). Each case checks that `$TMPDIR` stays
+  empty.
 - `testkit/name_eval_constants.go` holds the names these tests compare
   against, registered in the no-corpus-literals deny-set in
   `testkit/lint_test.go`, so no test types a real name.

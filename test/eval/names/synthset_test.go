@@ -25,8 +25,13 @@ package names
 // The record has one selection rule and no uncapped rows; addUncapped
 // adds a cap rule whose uncapped rows match the data.
 //
-// Used by the loader tests (loader_test.go) and extended by the
-// eval metric and command tests.
+// The stub arm (stubCandidates, stubArm) stands in for an arm's output:
+// each query gets a fixed, ordered candidate list of placeholder posters
+// named by index, independent of the matcher.
+//
+// Used by the loader tests (loader_test.go), the metric and results
+// tests (metrics_test.go) and the embedding-arm tests
+// (embedding_test.go).
 
 import (
 	"fmt"
@@ -242,4 +247,47 @@ func (s *synthSet) writeDir(t *testing.T) string {
 func (s *synthSet) load(t *testing.T) (*Set, error) {
 	t.Helper()
 	return Load(s.mapFS(t))
+}
+
+// mustLoad loads the set from memory and fails the test if Load rejects
+// it.
+func (s *synthSet) mustLoad(t *testing.T) *Set {
+	t.Helper()
+	set, err := s.load(t)
+	if err != nil {
+		t.Fatalf("Load rejected the synthetic set: %v", err)
+	}
+	return set
+}
+
+// synthStubKind is the Kind of every stub-arm candidate.
+const synthStubKind = "stub"
+
+// stubCandidates returns one placeholder candidate per poster index, in
+// the given order: poster ID synthPosterID(k), the poster's name, Kind
+// synthStubKind and a score that falls with the rank, so every field of
+// a candidate is distinct per position. An index need not be a poster of
+// any set (the metrics only compare IDs with labels).
+func stubCandidates(posters ...int) []Candidate {
+	out := make([]Candidate, len(posters))
+	for rank, k := range posters {
+		out[rank] = Candidate{
+			PosterID: synthPosterID(k),
+			Name:     synthGiven(k) + " " + synthFamily(k),
+			Score:    float64(100-rank) / 100,
+			Kind:     synthStubKind,
+		}
+	}
+	return out
+}
+
+// stubArm returns a stand-in arm's lists for the set: query i (the index
+// into s.Queries, so query i labels poster i) gets
+// stubCandidates(ranked[i]...); every other query gets an empty list.
+func (s *synthSet) stubArm(ranked map[int][]int) CandidateLists {
+	out := make(CandidateLists, len(s.Queries))
+	for i, q := range s.Queries {
+		out[q.ID] = stubCandidates(ranked[i]...)
+	}
+	return out
 }

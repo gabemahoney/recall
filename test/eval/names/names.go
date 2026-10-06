@@ -1,6 +1,10 @@
 // Package names loads the name-eval labeled set (SR-10.1, SR-18.4): the
 // posters, the labeled queries and the provenance record committed in
-// this directory.
+// this directory. It also holds the eval over the set: the two arms
+// (phonetic.go: the shipping matcher; embedding.go: the default
+// embedding variant and its label-free threshold), the SR-10.2 metrics
+// and SR-10.4 bar (metrics.go) and the results document (results.go).
+// The eval command, test/eval/cmd/name-eval, runs them.
 //
 // The set has four categories in a fixed order (Categories): sound-alikes,
 // transpositions, nicknames and partial names. Every query has exactly one
@@ -16,9 +20,9 @@
 // Summary, never rejected.
 //
 // The loader only reads and checks the set. It uses nothing from the
-// matcher; the one normalization it applies is namenorm.Lookup, to check
-// that no query equals a name, or a name token, of a poster other than
-// its label.
+// matcher (only the phonetic+fuzzy arm calls it); the one normalization
+// it applies is namenorm.Lookup, to check that no query equals a name,
+// or a name token, of a poster other than its label.
 package names
 
 import (
