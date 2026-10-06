@@ -17,6 +17,10 @@ package store
 //     not matched, and an item with a NULL or empty scope never matches;
 //   - the restriction narrows the population before ORDER BY and LIMIT,
 //     and CountItems agrees with ListItems under it;
+//   - the restricted browse page and total (migration 010's recency
+//     index and per-conversation counts) equal an independent oracle for
+//     every restriction shape x first-class filter x limit, before and
+//     after deletes and moves between conversations;
 //   - KNNSearch with a nil or empty candidate set and no Unconstrained
 //     intent returns no hits for both kinds, even with no active model,
 //     and Unconstrained alongside candidates is an error;
@@ -1203,4 +1207,222 @@ func TestVisibilityItems_AttachProbeSharesWriteTransaction(t *testing.T) {
 	if after := annotationRowsVis(t, fx); !slices.Equal(after, before) {
 		t.Fatalf("annotations changed by a refused attach:\nbefore %+v\nafter  %+v", before, after)
 	}
+}
+
+// visOrderItem is one item of the order fixture as the oracle models it.
+type visOrderItem struct {
+	ID     int64
+	Source string
+	Scope  string // "" is NULL: no conversation
+	TS     int64  // unix seconds, as stored
+	Author string
+}
+
+// The order fixture's third scope exists under visSourceA only, so a key
+// naming it under visSourceB matches nothing.
+const visScope3 = "vis-conv-3"
+
+// visOrderAuthors are the order fixture's authors.
+var visOrderAuthors = []string{"vis-author-x", "vis-author-y", "vis-author-z"}
+
+// visOrderBase is the order fixture's earliest timestamp.
+var visOrderBase = time.Unix(1_700_000_000, 0).UTC()
+
+// seedVisOrderStore opens a fresh store with 120 items over five
+// conversations (A1, A2, A3, B1, B2) plus NULL-scope items, in one
+// transaction. Timestamps take only 13 distinct minutes and are scrambled
+// against insertion (ID) order, so the browse order's timestamp ties are
+// broken by ID throughout and neither ID nor insertion order passes for
+// it. It returns the store and the oracle's model of every item.
+func seedVisOrderStore(t *testing.T) (*Store, []visOrderItem) {
+	t.Helper()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	keys := []ConversationKey{
+		visConvA1, visConvA2, {Source: visSourceA, Scope: visScope3},
+		visConvB1, {Source: visSourceB, Scope: visScope2},
+		{Source: visSourceA}, // NULL scope
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	model := make([]visOrderItem, 0, 120)
+	for i := range 120 {
+		k := keys[(i*7)%len(keys)]
+		ts := visOrderBase.Add(time.Duration((i*37)%13) * time.Minute)
+		it, err := s.insertItemTx(ctx, tx, coretype.Item{
+			Source:     k.Source,
+			ExternalID: "vis-order-" + strconv.Itoa(i),
+			Scope:      k.Scope,
+			Timestamp:  ts,
+			Author:     visOrderAuthors[(i*5)%len(visOrderAuthors)],
+			Text:       visTerm + " order " + strconv.Itoa(i),
+		})
+		if err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+		model = append(model, visOrderItem{ID: it.ID, Source: k.Source, Scope: k.Scope, TS: ts.Unix(), Author: it.Author})
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	return s, model
+}
+
+// visOrderOracle filters model by f's first-class predicates and, when
+// visible is non-nil, by conversation, independently of the store's SQL,
+// and returns the IDs in browse order (timestamp DESC, ID DESC), cut to
+// f.Limit when it is positive.
+func visOrderOracle(model []visOrderItem, f ListFilter, visible []ConversationKey) []int64 {
+	var keep []visOrderItem
+	for _, it := range model {
+		switch {
+		case f.Source != "" && it.Source != f.Source,
+			f.Scope != "" && it.Scope != f.Scope,
+			!f.After.IsZero() && it.TS < f.After.Unix(),
+			!f.Before.IsZero() && it.TS > f.Before.Unix(),
+			f.Author != "" && it.Author != f.Author,
+			visible != nil && (it.Scope == "" || !slices.Contains(visible, ConversationKey{Source: it.Source, Scope: it.Scope})):
+			continue
+		}
+		keep = append(keep, it)
+	}
+	slices.SortFunc(keep, func(a, b visOrderItem) int {
+		if a.TS != b.TS {
+			return int(b.TS - a.TS)
+		}
+		return int(b.ID - a.ID)
+	})
+	ids := make([]int64, 0, len(keep))
+	for _, it := range keep {
+		ids = append(ids, it.ID)
+	}
+	if f.Limit > 0 && len(ids) > f.Limit {
+		ids = ids[:f.Limit]
+	}
+	return ids
+}
+
+// TestVisibilityItems_RestrictedBrowseMatchesFilteredOpenOrder pins the
+// restricted browse page and total (migration 010's index and counts)
+// to an independent oracle: for every restriction shape (the
+// unrestricted control, empty, all, partial, duplicated keys, and keys of
+// another source or of no conversation), every first-class filter
+// (including the time and author filters, whose restricted count falls
+// back from the per-conversation counts to the items count) and every
+// limit, ListItems returns exactly the oracle's rows in browse order and
+// CountItems its unlimited total. A browse cursor resumes inside a page
+// fetched with a deeper limit (core's pagination engine), so the limits
+// cover the cursor pages: each limit's page must be the head of the
+// order. The matrix runs again after deletes (a forgotten conversation
+// among them) and moves between conversations, so the counts the total
+// reads are checked after the writes that change them.
+func TestVisibilityItems_RestrictedBrowseMatchesFilteredOpenOrder(t *testing.T) {
+	s, model := seedVisOrderStore(t)
+	ctx := context.Background()
+	convA3 := ConversationKey{Source: visSourceA, Scope: visScope3}
+	convB2 := ConversationKey{Source: visSourceB, Scope: visScope2}
+	every := []ConversationKey{visConvA1, visConvA2, convA3, visConvB1, convB2}
+
+	restrictions := []struct {
+		name    string
+		r       ConversationRestriction
+		visible []ConversationKey // nil: unrestricted
+	}{
+		{"unrestricted", Unrestricted(), nil},
+		{"empty", RestrictToConversations(nil), []ConversationKey{}},
+		{"every conversation", RestrictToConversations(every), every},
+		{"partial", RestrictToConversations([]ConversationKey{visConvA1, convB2}), []ConversationKey{visConvA1, convB2}},
+		{"duplicated keys", RestrictToConversations([]ConversationKey{visConvA1, convB2, visConvA1, convB2, visConvA1}), []ConversationKey{visConvA1, convB2}},
+		{"keys of another source and of no conversation", RestrictToConversations([]ConversationKey{
+			{Source: visSourceB, Scope: visScope3}, {Source: "vis-src-none", Scope: visScope1}, visConvGhost,
+			{Source: visSourceA, Scope: ""}, visConvA2,
+		}), []ConversationKey{visConvA2}},
+	}
+	at := func(min int) time.Time { return visOrderBase.Add(time.Duration(min) * time.Minute) }
+	filters := []struct {
+		name string
+		f    ListFilter
+	}{
+		{"no filter", ListFilter{}},
+		{"source", ListFilter{Source: visSourceA}},
+		{"scope", ListFilter{Scope: visScope1}},
+		{"source and scope", ListFilter{Source: visSourceB, Scope: visScope2}},
+		{"after", ListFilter{After: at(6)}},
+		{"before", ListFilter{Before: at(4)}},
+		{"window", ListFilter{After: at(3), Before: at(9)}},
+		{"author", ListFilter{Author: visOrderAuthors[1]}},
+		{"scope and after", ListFilter{Scope: visScope2, After: at(5)}},
+		{"author and source", ListFilter{Author: visOrderAuthors[2], Source: visSourceA}},
+	}
+	limits := []int{0, 1, 2, 3, 7, 16, 40, 119, 120, 1000}
+
+	runMatrix := func(t *testing.T, model []visOrderItem) {
+		t.Helper()
+		for _, rc := range restrictions {
+			for _, fc := range filters {
+				t.Run(rc.name+"/"+fc.name, func(t *testing.T) {
+					f := fc.f
+					f.Conversations = rc.r
+					all := visOrderOracle(model, f, rc.visible)
+					n, err := s.CountItems(ctx, f)
+					if err != nil {
+						t.Fatalf("CountItems: %v", err)
+					}
+					if n != int64(len(all)) {
+						t.Errorf("CountItems = %d, want %d", n, len(all))
+					}
+					for _, limit := range limits {
+						f.Limit = limit
+						items, err := s.ListItems(ctx, f)
+						if err != nil {
+							t.Fatalf("ListItems(limit %d): %v", limit, err)
+						}
+						if got, want := itemIDsVis(items), visOrderOracle(model, f, rc.visible); !slices.Equal(got, want) {
+							t.Errorf("ListItems(limit %d) = %v, want %v", limit, got, want)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("seeded", func(t *testing.T) { runMatrix(t, model) })
+
+	// Forget A1, delete two more items, and move one item from A2 to B2
+	// and another from B1 to no conversation.
+	var forgotten []int64
+	for _, it := range model {
+		if it.Source == visConvA1.Source && it.Scope == visConvA1.Scope {
+			forgotten = append(forgotten, it.ID)
+		}
+	}
+	forgotten = append(forgotten, model[1].ID, model[2].ID)
+	for _, id := range forgotten {
+		if err := s.PropagateDelete(ctx, DeletePropagation{ItemID: id}); err != nil {
+			t.Fatalf("PropagateDelete(%d): %v", id, err)
+		}
+	}
+	model = slices.DeleteFunc(model, func(it visOrderItem) bool { return slices.Contains(forgotten, it.ID) })
+	moves := []struct {
+		from, to ConversationKey
+	}{{visConvA2, convB2}, {visConvB1, ConversationKey{Source: visSourceB}}}
+	for _, mv := range moves {
+		i := slices.IndexFunc(model, func(it visOrderItem) bool { return it.Source == mv.from.Source && it.Scope == mv.from.Scope })
+		var scope any = mv.to.Scope
+		if mv.to.Scope == "" {
+			scope = nil
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE items SET source = ?, scope = ? WHERE id = ?`, mv.to.Source, scope, model[i].ID); err != nil {
+			t.Fatalf("move item %d: %v", model[i].ID, err)
+		}
+		model[i].Source, model[i].Scope = mv.to.Source, mv.to.Scope
+	}
+	t.Run("after deletes and moves", func(t *testing.T) { runMatrix(t, model) })
 }

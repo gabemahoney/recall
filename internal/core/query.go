@@ -630,9 +630,10 @@ func browseListFilter(f Filter, restr store.ConversationRestriction) store.ListF
 
 // browseNoPairsTotal computes the browse total_matching magnitude (b.b81)
 // for a filter WITHOUT pair predicates: an indexed SELECT COUNT(*)
-// (CountItems) served straight from the items_by_scope_time /
-// items_by_time indexes — no rows materialized. This is the ONLY total
-// path that touches the store separately from the page fetch; the pairs
+// (CountItems) served straight from the items indexes, or under a
+// restriction from the per-conversation counts (migration 010) — no rows
+// materialized. This is the ONLY total path that touches the store
+// separately from the page fetch; the pairs
 // path derives its total inline from the single browseQueryWithTotal
 // fetch (no second heavy round-trip), so it never reaches here.
 //

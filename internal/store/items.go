@@ -388,16 +388,32 @@ func itemPredicates(f ListFilter, prefix string) ([]string, []any) {
 // ListItems returns matching items newest-first. Returns an empty slice
 // (not an error) when nothing matches — the browse query treats "no
 // results" as a normal outcome.
+//
+// A restricted page (f.Conversations restricted and f.Limit > 0) picks
+// its IDs first, in a subquery with the same WHERE, ORDER BY and LIMIT,
+// then reads only those rows in the same order: the same rows, in the
+// same order, as the single statement. The subquery is answered from
+// items_by_conversation_recency (migration 010) alone, reading at most
+// f.Limit entries per visible conversation, so the page costs the same
+// whatever the size of the visible population. Unrestricted and
+// unlimited reads issue the single statement unchanged.
 func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, error) {
 	where, args := whereClause(f)
 
 	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
 	      FROM items`
-	q += where
-	q += " ORDER BY timestamp DESC, id DESC"
-	if f.Limit > 0 {
-		q += " LIMIT ?"
+	switch {
+	case f.Conversations.IsRestricted() && f.Limit > 0:
+		q += " WHERE id IN (SELECT id FROM items" + where + " ORDER BY timestamp DESC, id DESC LIMIT ?)"
+		q += " ORDER BY timestamp DESC, id DESC"
 		args = append(args, f.Limit)
+	default:
+		q += where
+		q += " ORDER BY timestamp DESC, id DESC"
+		if f.Limit > 0 {
+			q += " LIMIT ?"
+			args = append(args, f.Limit)
+		}
 	}
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -429,14 +445,25 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 // CountItems returns the number of items matching the first-class
 // predicates in f. It applies the SAME WHERE clause as ListItems
 // (source/scope/after/before/author) but issues a SELECT COUNT(*) with
-// no ORDER BY and no LIMIT, so it is served entirely by the existing
-// items_by_scope_time / items_by_time indexes.
+// no ORDER BY and no LIMIT, so it is served entirely by the items
+// indexes (or, restricted, by item_conversation_counts; see below).
 //
 // It intentionally ignores f.Limit and f.WithAnnotations — a total is a
 // property of the matching population, not of any one page, and pair
 // predicates are evaluated in Go (not SQL), so the annotation-bearing
 // pair-filtered count is computed by the caller from the browse page
 // fetch's rows, not here (see core.browseQueryWithTotal).
+//
+// A restricted count with no time or author predicate is answered from
+// item_conversation_counts (migration 010), one row per visible
+// conversation, instead of one index entry per visible item. The table
+// carries the same source and scope columns as items, so the same
+// whereClause construction (source, scope and the restriction) applies
+// to it unchanged, and its triggers keep each row equal to the items
+// count of its (source, scope) in the same transaction as every write.
+// Items with no scope are in no row and match no restriction, so the
+// sum equals the COUNT(*) over items. Every other count, and every
+// unrestricted one, issues the items COUNT(*) unchanged.
 //
 // Snapshot caveat: CountItems and the paired ListItems call are two
 // separate statements. A concurrent insert landing between them can skew
@@ -447,6 +474,9 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 func (s *Store) CountItems(ctx context.Context, f ListFilter) (int64, error) {
 	where, args := whereClause(f)
 	q := "SELECT COUNT(*) FROM items" + where
+	if f.Conversations.IsRestricted() && f.After.IsZero() && f.Before.IsZero() && f.Author == "" {
+		q = "SELECT COALESCE(SUM(n), 0) FROM item_conversation_counts" + where
+	}
 
 	var n int64
 	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
