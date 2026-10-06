@@ -89,15 +89,11 @@ type isolationShared struct {
 // Unlike the pure build-a-binary helpers, this dir holds POPULATED SQLite
 // state: BuildState opens a store and ingests the corpus, which is not
 // idempotent against a pre-existing recall.db (it would double-ingest and
-// corrupt attribution). So the build closure clears the reused dir's own
-// children before repopulating — a clean slate every run, still one stable
-// dir. EnsureStableArtifact serialises the clear+rebuild behind a per-dir
-// LOCK_EX and then DOWNGRADES to a shared lock that it holds for the LIFE OF
-// THE PROCESS. That shared lock covers not just the build but the read-only
-// query phase that follows: no other `go test` process can take LOCK_EX to
-// clear or rebuild this dir while this process is still querying the state,
-// so the populated recall.db cannot be pulled out from under an in-flight
-// TestIsolation* subtest.
+// corrupt attribution). testkit.EnsureProcessArtifact hands this process a
+// fresh, empty instance of the stable dir that no other `go test` process
+// touches while this one lives, so the populated recall.db cannot be
+// pulled out from under an in-flight TestIsolation* subtest, and building
+// it never waits on another process (b.514).
 var (
 	isolationSharedOnce   sync.Once
 	isolationSharedResult *isolationShared
@@ -129,23 +125,14 @@ func buildIsolationShared(ctx context.Context) (*isolationShared, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stable shared root: %w", err)
 	}
-	binDir := filepath.Join(root, "bin")
-	stateDir := filepath.Join(root, "eval-state")
-	wrapperDir := filepath.Join(root, "wrapper")
 
 	var (
 		bin   string
 		state *State
 	)
-	if err := testkit.EnsureStableArtifact(root, func(root string) error {
-		// Rebuild in place: clear only the children WE created under our
-		// own stable dir (never the temp root, never anything we didn't
-		// make), so BuildState always ingests into a fresh recall.db.
-		for _, sub := range []string{binDir, stateDir, wrapperDir} {
-			if err := os.RemoveAll(sub); err != nil {
-				return fmt.Errorf("clear %q: %w", sub, err)
-			}
-		}
+	inst, err := testkit.EnsureProcessArtifact(root, func(inst string) error {
+		binDir := filepath.Join(inst, "bin")
+		stateDir := filepath.Join(inst, "eval-state")
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
 			return err
 		}
@@ -157,11 +144,9 @@ func buildIsolationShared(ctx context.Context) (*isolationShared, error) {
 			return err
 		}
 		state, err = BuildState(ctx, recs, conceptsPath, stateDir)
-		if err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	// Sanity-check BuildState produced the store file at the canonical
@@ -174,7 +159,7 @@ func buildIsolationShared(ctx context.Context) (*isolationShared, error) {
 		BinPath:      bin,
 		EvalStateDir: state.StateDir,
 		ConceptsPath: conceptsPath,
-		Dir:          wrapperDir,
+		Dir:          filepath.Join(inst, "wrapper"),
 	})
 	if err != nil {
 		return nil, err

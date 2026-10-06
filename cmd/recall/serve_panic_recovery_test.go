@@ -46,9 +46,7 @@ package main
 // one per subtest. Each child's TMPDIR and HOME point into its subtest's
 // t.TempDir(), so a crashed child's state dir is still removed. The child
 // never calls isolate(): the parent calls it once on the top-level test and
-// the child inherits the fake-embedder env. A child calling
-// testkit.EnsureFakeConceptTablePath would block forever on the
-// stable-artifact LOCK_EX while its parent holds LOCK_SH.
+// the child inherits the fake-embedder env.
 //
 // # Out of scope
 //

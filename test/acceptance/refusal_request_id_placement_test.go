@@ -117,6 +117,7 @@ const (
 // embedder-down refusal on both surfaces and pins the SR-2.3 id
 // placement contract, then the empty-id omission case.
 func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
+	t.Parallel()
 	tei := testkit.StartFakeTEIServer(t)
 	// Down from the start: startup routes to embedder-down (the model
 	// check never runs against a 503 /info), and every query — fresh or
@@ -626,6 +627,7 @@ func assertCLICallerRefusal(t *testing.T, out testkit.CLIOutcome, wantReason str
 // surface, and a refused continuation (of a cursor that carries an id)
 // writes none and shows no id.
 func TestRefusalRequestID_CallerRefusals_ConnectorDeployment(t *testing.T) {
+	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)
 	h := startConnectorPlacementServe(t, env)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
@@ -690,6 +692,7 @@ func TestRefusalRequestID_CallerRefusals_ConnectorDeployment(t *testing.T) {
 // log off on serve, an MCP caller refusal of a fresh query writes no
 // row. (The CLI's off case is cmd/recall's query-log switch test.)
 func TestRefusalRequestID_CallerRefusals_LoggingOffServe(t *testing.T) {
+	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOff)
 	h := startConnectorPlacementServe(t, env)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorPlacementTimeout)
@@ -718,6 +721,7 @@ func TestRefusalRequestID_CallerRefusals_LoggingOffServe(t *testing.T) {
 // query passes the caller check and gets the availability refusal with
 // the placement TestRefusalRequestID_Placement_AllSurfaces pins.
 func TestRefusalRequestID_CallerCheckBeforeAvailability(t *testing.T) {
+	t.Parallel()
 	tei := testkit.StartFakeTEIServer(t)
 	tei.SetHealthy(false)
 	env := append(connectorServeEnv(t),
@@ -775,6 +779,7 @@ func TestRefusalRequestID_CallerCheckBeforeAvailability(t *testing.T) {
 // log on, over a database that exists, and shows no request_id line.
 // CLI only: serve refuses to start under a config error.
 func TestRefusalRequestID_ConfigErrorRefusalWritesNoRow(t *testing.T) {
+	t.Parallel()
 	st := testkit.PrepareConnectorInstanceData(t)
 	invalid := testkit.ConnectorsInvalidUnknownKey()
 	invalid.Write(t, st.StateDir)

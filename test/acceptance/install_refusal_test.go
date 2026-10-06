@@ -39,6 +39,7 @@ import (
 
 // TestInstallRefusals: every checkout state the gate must reject.
 func TestInstallRefusals(t *testing.T) {
+	t.Parallel()
 	const (
 		offMain = "is not main"
 		noMain  = "main does not resolve"
@@ -107,6 +108,7 @@ func TestInstallRefusals(t *testing.T) {
 // the temp file would land in the checkout as an untracked file, so the
 // build would be stamped modified.
 func TestInstallRefusesBadInstallDir(t *testing.T) {
+	t.Parallel()
 	const (
 		insideCheckout = "install directory is inside the checkout"
 		notAbsolute    = "install directory is not an absolute path"
@@ -174,6 +176,7 @@ func TestInstallRefusesBadInstallDir(t *testing.T) {
 // with a missing deploy asset, so the gate reads the path, resolves it
 // and checks it against the checkout before refusing.
 func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
+	t.Parallel()
 	const unquotable = "install directory cannot be quoted in the autostart entry's Exec line (it holds a newline, \", `, $, \\ or %): "
 	missingAsset := "deploy asset missing from the checkout: deploy/" + testkit.InstallMissingDeployAsset
 	// badBinDir returns an install directory named name beside fx's.

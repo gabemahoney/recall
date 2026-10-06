@@ -113,10 +113,11 @@ func requireRecallBin(t *testing.T) string {
 }
 
 // pickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port. Racy in principle (the port
-// might be re-taken between close and re-bind) but stable enough for
-// a serial subprocess suite; the recovery path if the port is stolen
-// is a startup-failure log line, which the test does surface.
+// the listener, and returns the port. Racy in principle (another
+// parallel test or process might take the port between close and
+// re-bind); a stolen port shows up as a startup-failure log line,
+// which the test does surface. Tests that assert a port is NOT
+// accepting stay serial, so no parallel test can bind it meanwhile.
 func pickFreePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -278,6 +279,9 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 	cmd.Cancel = func() error {
 		return cmd.Process.Signal(syscall.SIGTERM)
 	}
+	// Die with the test process: a go test timeout exits without running
+	// any cleanup, which would otherwise orphan this serve (b.514).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start recall serve: %v", err)
 	}
@@ -388,6 +392,9 @@ func exitCode(err error) int {
 // bounded readiness wait, then graceful termination via ctx cancel
 // (which our startServe wires to SIGTERM). This is the smoke test —
 // if it fails, none of the other scenarios are meaningful.
+//
+// Serial: a parallel test could bind the freed port before the
+// not-accepting check.
 func TestServeLifecycle_Startup(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -418,6 +425,9 @@ func TestServeLifecycle_Startup(t *testing.T) {
 
 // TestServeLifecycle_GracefulSIGTERM pins scenario 2: first SIGTERM
 // yields exit 0 and no listener leak on either surface.
+//
+// Serial: a parallel test could bind the freed port before the
+// not-accepting check.
 func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -466,6 +476,9 @@ func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 // absent or unparseable values fall back to DefaultShutdownGrace so
 // a mis-set operator environment cannot silently compress the
 // production drain budget.
+//
+// Serial: a parallel test could bind the freed port before the
+// not-accepting check.
 func TestServeLifecycle_ForcedExit(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
@@ -523,6 +536,9 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 // property under test is that the subprocess exits non-zero and
 // leaves no serve-owned listener behind — the same never-wedge
 // guarantee, re-pointed to the MCP surface.
+//
+// Serial: a parallel test could bind the freed port before the
+// not-accepting check.
 func TestServeLifecycle_StartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 	mcpPort := pickFreePort(t)
@@ -609,6 +625,7 @@ func TestServeLifecycle_StartupFailure(t *testing.T) {
 // so the helper stays local to this file rather than growing a
 // cross-platform testkit dependency.
 func TestServeLifecycle_NoRESTSurface(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 
 	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)

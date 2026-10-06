@@ -53,6 +53,8 @@ const (
 	drainSmokeConversations = 4
 )
 
+// TestDrainTooling_SmokeSameSeedSameCountsAndCleanTeardown is serial:
+// it pins HOME and XDG_* with t.Setenv, which a parallel test may not.
 func TestDrainTooling_SmokeSameSeedSameCountsAndCleanTeardown(t *testing.T) {
 	// Build recall before HOME moves: `go build` derives its module and
 	// build caches from HOME, and a temp HOME would make it re-download

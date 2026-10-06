@@ -99,6 +99,7 @@ var (
 // acceptance: forget one channel end-to-end, leave a control channel
 // intact, and confirm the HWM re-add pin.
 func TestAcceptance_ForgetChannel_EndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Build a harness with fake embedder + fake chunker + full drain
@@ -322,6 +323,7 @@ func TestAcceptance_ForgetChannel_EndToEnd(t *testing.T) {
 // for the distinctive substring so a wording tweak that keeps the
 // pin explicit still passes.
 func TestAcceptance_ForgetChannel_UnknownChannel(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t) // fresh testkit-loaded state dir
 	bin := requireRecallBin(t)
 

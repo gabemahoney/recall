@@ -307,14 +307,10 @@ var (
 // single reused location is self-limiting at one directory.
 //
 // os.UserCacheDir() is shared across every worktree and parallel `go test`
-// process (all bots run as user `horde`), so the rebuild must not corrupt a
-// binary another process is currently exec'ing. Two guards: (1) the build
-// runs under EnsureStableArtifact, which holds LOCK_EX for the build then
-// keeps LOCK_SH for the life of THIS process — a concurrent rebuilder's
-// LOCK_EX blocks until every reader exits; and (2) `go build` writes to a
-// temp path and we atomically os.Rename it into place, so a reader either
-// sees the old inode or the new one, never a half-written binary. `go
-// build`'s own up-to-date check makes the common case a no-op.
+// process, and different worktrees need different binaries at the same
+// time. So each process builds its own binary into its own instance of the
+// stable dir (EnsureProcessArtifact): no other process rebuilds a binary
+// this one execs, and building never waits on another process (b.514).
 func EnsureRecallBinary() (string, error) {
 	surfaceBinOnce.Do(func() {
 		dir, err := StableBuildDir("surface-bin")
@@ -322,31 +318,24 @@ func EnsureRecallBinary() (string, error) {
 			surfaceBinErr = err
 			return
 		}
-		surfaceBinPath = filepath.Join(dir, "recall")
 		root, err := moduleRootFromRuntime()
 		if err != nil {
 			surfaceBinErr = fmt.Errorf("locate module root: %w", err)
 			return
 		}
-		surfaceBinErr = EnsureStableArtifact(dir, func(dir string) error {
-			// Build to a temp path in the same dir, then atomically rename
-			// into surfaceBinPath so a concurrent reader (another test
-			// process exec'ing the shared binary) never observes a partially
-			// written file. `go build`'s up-to-date check keeps this cheap.
-			tmpBin := filepath.Join(dir, ".recall.build-tmp")
-			cmd := exec.Command("go", "build", "-o", tmpBin, "./cmd/recall")
+		inst, err := EnsureProcessArtifact(dir, func(inst string) error {
+			cmd := exec.Command("go", "build", "-o", filepath.Join(inst, "recall"), "./cmd/recall")
 			cmd.Dir = root
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				_ = os.Remove(tmpBin)
+			if out, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("go build ./cmd/recall: %v\n%s", err, out)
-			}
-			if err := os.Rename(tmpBin, surfaceBinPath); err != nil {
-				_ = os.Remove(tmpBin)
-				return fmt.Errorf("rename recall binary into place: %w", err)
 			}
 			return nil
 		})
+		if err != nil {
+			surfaceBinErr = err
+			return
+		}
+		surfaceBinPath = filepath.Join(inst, "recall")
 	})
 	if surfaceBinErr != nil {
 		return "", surfaceBinErr
@@ -355,10 +344,13 @@ func EnsureRecallBinary() (string, error) {
 }
 
 // PickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port. Racy in principle (the port
-// might be re-taken between close and re-bind) but stable enough for a
-// serial subprocess suite; if the port is stolen the subprocess fails
-// startup and the caller observes it via readiness timeout.
+// the listener, and returns the port. Racy in principle: another
+// parallel test or process might take the port between close and
+// re-bind. The window is small, so this holds up under the parallel
+// acceptance suite; if the port is stolen the subprocess fails startup
+// and the caller observes it via readiness timeout. Tests that need the
+// port to stay unbound (e.g. asserting nothing accepts on it) stay
+// serial, so no parallel test can bind it meanwhile.
 func PickFreePort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -446,6 +438,10 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	cmd.Env = append(sanitisedServeEnv(), env...)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+	// Die with the test process. A go test timeout panics and exits without
+	// running t.Cleanup, which would otherwise leave this serve running
+	// under init (b.514).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start recall serve: %w", err)
 	}

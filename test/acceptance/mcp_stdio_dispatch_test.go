@@ -98,6 +98,7 @@ func startLoggingOnBridgeLeg(t *testing.T) (httpSession, bridgeSession *sdk.Clie
 // proof — a bridge-local rejection would swallow the call and leave the
 // resident's log empty.
 func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
+	t.Parallel()
 	_, bridge, stateDir := startLoggingOnBridgeLeg(t)
 	ctx := context.Background()
 
@@ -175,6 +176,7 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 // one unknown-tool call, so each resident's log holds exactly one
 // mcp_dispatch row, asserted explicitly below rather than left implicit.
 func TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn(t *testing.T) {
+	t.Parallel()
 	httpSession, _, httpStateDir := startLoggingOnBridgeLeg(t)
 	_, bridgeSession, bridgeStateDir := startLoggingOnBridgeLeg(t)
 	ctx := context.Background()
@@ -232,6 +234,7 @@ func TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn(t *testing.T) {
 // transport-level JSON-RPC error, so this uses the fatal-on-transport-error
 // callTool and compares the decoded error text across transports.
 func TestMCPStdioDispatch_SchemaViolationRowInResidentLog(t *testing.T) {
+	t.Parallel()
 	httpSession, _, _ := startLoggingOnBridgeLeg(t)
 	_, bridgeSession, bridgeStateDir := startLoggingOnBridgeLeg(t)
 	ctx := context.Background()

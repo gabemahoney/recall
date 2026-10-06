@@ -83,6 +83,9 @@ const (
 // TestUpgrade_DurableProgress_MonotonicWithSlowEmbed drives the
 // SR-4.2 durable-progress contract end-to-end against a slowed fake
 // embedder.
+//
+// Serial: the poll must see a snapshot inside a 1s batch window while a
+// blocking CLI status capture runs; parallel load can make it miss it.
 func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta

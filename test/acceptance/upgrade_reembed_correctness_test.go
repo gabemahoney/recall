@@ -73,6 +73,7 @@ const reembedStatusPollTimeout = 10 * time.Second
 // full A→B upgrade lifecycle and asserts the correctness invariants
 // from the t3.o7w.zn.r4.gc spec.
 func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta

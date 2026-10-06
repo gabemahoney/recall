@@ -63,6 +63,7 @@ func startBulkMaxTotalHarness(t *testing.T) (*testkit.ServeHarness, []int64) {
 // and MCP resuming its own cursors. The alternating chain covers a fresh
 // CLI query and each surface resuming the other's cursor.
 func TestCrossSurfaceMaxTotal_HugeValueDeliversWholePopulation(t *testing.T) {
+	t.Parallel()
 	h, want := startBulkMaxTotalHarness(t)
 	ctx := context.Background()
 

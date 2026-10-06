@@ -155,6 +155,11 @@ func assertUnixDialFails(t *testing.T, label, path string) {
 // an MCP tool call, leave the stale inode attribute-untouched during
 // the run AND after graceful shutdown, and never accept a unix dial to
 // it.
+//
+// Serial on purpose: the pre-start dial runs right after this process
+// closes the listener, and a parallel test's fork can still hold the
+// closed listener's descriptor until its child execs, so the dial
+// would connect.
 func TestMCPStaleSocket_UnixInode(t *testing.T) {
 	stateDir := prepareStateDir(t)
 	stalePath := filepath.Join(stateDir, legacySocketFileName)
@@ -174,6 +179,7 @@ func TestMCPStaleSocket_UnixInode(t *testing.T) {
 // binary that naively assumed the path is either absent or a bindable
 // socket could trip here; the new binary must ignore it just the same.
 func TestMCPStaleSocket_PlainFile(t *testing.T) {
+	t.Parallel()
 	stateDir := prepareStateDir(t)
 	stalePath := filepath.Join(stateDir, legacySocketFileName)
 

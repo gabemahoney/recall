@@ -216,15 +216,42 @@ sidecar ports, where a developer's real sidecars may be listening (see the
 - **Temp dirs must not leak.** Every `os.MkdirTemp` needs an owner that removes
   it (`t.Cleanup`, a package `TestMain` after `m.Run()`, or `defer`); for
   `sync.Once`-style build artifacts, use the testkit stable-build-dir helpers
-  (`testkit.StableBuildDir` / `testkit.EnsureStableArtifact`, or the lock-free
-  content-addressed variant for artifacts built purely from constant in-repo
-  source) instead of a fresh random dir per run. Note the stable dir's cache
-  base is fixed at `testkit` package init, so a test that swaps
-  `$HOME`/`$XDG_CACHE_HOME` does not redirect it. The environment fact behind this (no `$TMPDIR` reaper),
-  the mechanism details, and the rest of the rules (eval-output retention,
-  `/tmp` scratch hygiene, and the pre-flight disk check before long suites)
-  live in
+  (`testkit.StableBuildDir` / `testkit.EnsureProcessArtifact`, which gives
+  each process its own instance and never waits on another process, or the
+  lock-free content-addressed variant for artifacts built purely from
+  constant in-repo source) instead of a fresh random dir per run. Never share
+  one artifact copy across processes behind a lock held for the process's
+  lifetime. Note the stable dir's cache base is fixed at `testkit` package
+  init, so a test that swaps `$HOME`/`$XDG_CACHE_HOME` does not redirect it.
+  The environment fact behind this (no `$TMPDIR` reaper), the mechanism
+  details, and the rest of the rules (eval-output retention, `/tmp` scratch
+  hygiene, and the pre-flight disk check before long suites) live in
   [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
+- **A spawned long-lived process dies with the test process.** A helper
+  that starts a `recall serve` or another process meant to outlive one call
+  sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
+  A `go test` timeout exits without running `t.Cleanup`, so without it the
+  child keeps running after the test binary is gone.
+- **Acceptance tests run in parallel.** Every untagged top-level test in
+  `test/acceptance/` calls `t.Parallel()` first. Each test runs its own
+  serve, CLI children and state directory, so tests overlap safely. A test
+  stays serial only for one of these reasons, stated in its doc comment:
+  - it calls `t.Setenv`, which panics in a parallel test;
+  - a port it picked or freed must stay unbound or refuse connections, and
+    a parallel test could bind it;
+  - it has a tight timing window (a latency bound, catching a snapshot
+    inside a batch, a fixed number of scheduler yields) that parallel load
+    can miss;
+  - it closes an in-process listener and then dials it: a parallel test's
+    forked child can hold the listener's descriptor until it execs, so the
+    dial connects.
+
+  The package's `TestMain` caps the default `-parallel` at 8
+  (`capDefaultParallel`, `test/acceptance/parallel_cap_test.go`). Go's
+  default is `GOMAXPROCS`, which follows the host's CPU count rather than
+  the CPU quota the tests run under, and an uncapped run overloads the
+  machine until CLI runs hit their own deadlines. An explicit `-parallel`
+  flag is used as given.
 
 ## Running
 

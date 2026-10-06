@@ -29,6 +29,7 @@ import (
 // full-drained fake embedder handle; lexical entries share the same
 // handle without cost.
 func TestAcceptance_AllRecencyQueriesPass(t *testing.T) {
+	t.Parallel()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
 		t.Fatalf("testkit.NewFakeConceptTable: %v", err)

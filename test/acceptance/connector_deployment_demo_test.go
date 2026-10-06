@@ -41,6 +41,7 @@ const demoQueryText = "hello"
 
 // TestConnectorDeploymentDemo runs the sprint-demo flow, steps 1 to 5.
 func TestConnectorDeploymentDemo(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
 	defer cancel()

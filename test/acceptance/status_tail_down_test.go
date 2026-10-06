@@ -48,6 +48,9 @@ const tailDownQueryText = "hello"
 // TestStatus_TailDown_TwoStepRecovery exercises the SR-8 tail row plus
 // the two-step recovery transition, observed via both surfaces
 // (MCP + direct statusFn) at each phase.
+//
+// Serial: its healthy phases rest on in-process probes with
+// DefaultProbeTimeout, which parallel load in this process can exceed.
 func TestStatus_TailDown_TwoStepRecovery(t *testing.T) {
 	h := startInProcessStatusHarness(t)
 

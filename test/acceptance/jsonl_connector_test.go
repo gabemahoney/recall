@@ -209,6 +209,7 @@ func jsonlBoolEq(a, b *bool) bool {
 // with nothing appended is a fresh, complete snapshot that stores no
 // item.
 func TestJSONL_FixtureInventory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, j := jsonlLoad(t, testkit.JSONLOptions{})
 	ci := j.Instance()
@@ -304,6 +305,7 @@ func TestJSONL_FixtureInventory(t *testing.T) {
 // TestJSONL_AppendScriptsLeaveTheDeclaredEndState: each append script,
 // read by the next cycle, leaves the end state its constants declare.
 func TestJSONL_AppendScriptsLeaveTheDeclaredEndState(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		script testkit.JSONLScript
 		check  func(t *testing.T, j *testkit.JSONLHarness)
@@ -355,6 +357,7 @@ func TestJSONL_AppendScriptsLeaveTheDeclaredEndState(t *testing.T) {
 // stored position included), applies a record appended meanwhile, and
 // emits no message again.
 func TestJSONL_RestartRebuildsMembershipWithNoNewItems(t *testing.T) {
+	t.Parallel()
 	h, j := jsonlLoad(t, testkit.JSONLOptions{})
 	before := jsonlItemIDs(t, h, j)
 
@@ -396,6 +399,7 @@ func TestJSONL_RestartRebuildsMembershipWithNoNewItems(t *testing.T) {
 // shrinking, is read again from the start; re-delivered messages are
 // absorbed, new ones stored once, and membership follows the new file.
 func TestJSONL_ShrinkOrReplacementIsReReadWithoutDuplicates(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		to      testkit.JSONLFixtureName
@@ -474,6 +478,7 @@ func jsonlWantMalformedLineState(t *testing.T, h *testkit.Handle, j *testkit.JSO
 // once the file is fixed (rewritten in place, or replaced) the next
 // cycle stores the rest exactly once.
 func TestJSONL_MalformedLineStopsIngestThenResumesWhenFixed(t *testing.T) {
+	t.Parallel()
 	for _, replace := range []bool{false, true} {
 		name := "fixed in place"
 		if replace {
@@ -518,6 +523,7 @@ func TestJSONL_MalformedLineStopsIngestThenResumesWhenFixed(t *testing.T) {
 // snapshot and cycle times stay where they were. Fixing the line in
 // place resumes ingest on the next cycle, storing the rest once.
 func TestJSONL_MalformedLineAppendedAfterASuccessKeepsTheLastSuccess(t *testing.T) {
+	t.Parallel()
 	h, j := jsonlLoad(t, testkit.JSONLOptions{})
 	t0 := j.Clock.Now()
 	before := jsonlItemIDs(t, h, j)
@@ -576,6 +582,7 @@ func TestJSONL_MalformedLineAppendedAfterASuccessKeepsTheLastSuccess(t *testing.
 // malformed_source with the line. Once the file is fixed, the next
 // cycle syncs channel two normally.
 func TestJSONL_FailedReReadKeepsTheConversationItDidNotReach(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, j := jsonlLoad(t, testkit.JSONLOptions{Fixture: testkit.JSONLFixtureMalformedLineFixed})
 	t0 := j.Clock.Now()
@@ -635,6 +642,7 @@ func TestJSONL_FailedReReadKeepsTheConversationItDidNotReach(t *testing.T) {
 // conversation leaves that conversation stored but not included, with
 // its items and member rows kept.
 func TestJSONL_RewriteThatOmitsAConversationExcludesItAndKeepsItsData(t *testing.T) {
+	t.Parallel()
 	h, j := jsonlLoad(t, testkit.JSONLOptions{})
 	before := jsonlItemIDs(t, h, j)
 	j.RewriteFixture(t, testkit.JSONLFixtureShrinkAfter)
@@ -680,6 +688,7 @@ func TestJSONL_RewriteThatOmitsAConversationExcludesItAndKeepsItsData(t *testing
 // stored (the ':' message fixture keeps the conversation
 // and the valid message before it).
 func TestJSONL_RefusalsStoreNothingFromTheRefusedLineOn(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		fixture testkit.JSONLFixtureName
 		line    int
@@ -724,6 +733,7 @@ func TestJSONL_RefusalsStoreNothingFromTheRefusedLineOn(t *testing.T) {
 // back the next cycle succeeds with nothing duplicated. A file missing
 // from the first cycle stores nothing.
 func TestJSONL_MissingFileIsSourceUnavailable(t *testing.T) {
+	t.Parallel()
 	t.Run("removed after a successful read", func(t *testing.T) {
 		h, j := jsonlLoad(t, testkit.JSONLOptions{})
 		t0 := j.Clock.Now()

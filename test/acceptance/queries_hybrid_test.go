@@ -61,6 +61,7 @@ func loadHybridHandle(t *testing.T) *testkit.Handle {
 // asserted in TestAcceptance_HybridBothLegsAndNegatives below since
 // the runner's expected.set grammar cannot express must-NOT-contain.
 func TestAcceptance_AllHybridQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := loadHybridHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "hybrid")
 	if len(entries) == 0 {
@@ -120,6 +121,7 @@ func hybridQueryIDSet(
 // proving the fusion drew ≥1 item from each leg that the other leg
 // could not have surfaced on its own.
 func TestAcceptance_HybridBothLegsAndNegatives(t *testing.T) {
+	t.Parallel()
 	h := loadHybridHandle(t)
 	ctx := context.Background()
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -198,6 +200,7 @@ func TestAcceptance_HybridBothLegsAndNegatives(t *testing.T) {
 // exactly one constituent (the singleton contract) and timestamps are
 // monotonically non-increasing.
 func TestAcceptance_HybridEmptyTextIsBrowse(t *testing.T) {
+	t.Parallel()
 	h := loadHybridHandle(t)
 	ctx := context.Background()
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -259,6 +262,7 @@ func TestAcceptance_HybridEmptyTextIsBrowse(t *testing.T) {
 // change pure lexical from AND to OR without a red diagnostic pointing
 // at exactly this pin.
 func TestAcceptance_HybridPureLexicalMultiTokenIsAND(t *testing.T) {
+	t.Parallel()
 	h := loadHybridHandle(t)
 	ctx := context.Background()
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -280,6 +284,7 @@ func TestAcceptance_HybridPureLexicalMultiTokenIsAND(t *testing.T) {
 // must therefore be excluded from the fused output — proving the
 // filter composed with hybrid dispatch rather than being ignored.
 func TestAcceptance_HybridPreFusionScopeFilter(t *testing.T) {
+	t.Parallel()
 	h := loadHybridHandle(t)
 	ctx := context.Background()
 	f, err := core.NewFilter(core.FilterSpec{Scope: testkit.ChannelEngInfraEmberwatch})

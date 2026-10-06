@@ -86,6 +86,7 @@ const (
 // TestUpgrade_AtomicFlip_NoObservableMixedState drives the SR-4.2
 // atomic-flip contract via the engine's pre-flip pause seam.
 func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta

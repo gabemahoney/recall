@@ -30,6 +30,7 @@ import (
 // override entries need >100 candidates) and runs every contract
 // entry.
 func TestAcceptance_AllContractQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t, testkit.Options{
 		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
 	})

@@ -49,6 +49,7 @@ import (
 // browse over a scope with a known corpus population returns a
 // non-empty page whose envelopes carry the expected wire shape.
 func TestMCPQuery_ValidBrowseReturnsResults(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	res := callRecallQuery(t, mt, map[string]any{
@@ -93,6 +94,7 @@ func TestMCPQuery_ValidBrowseReturnsResults(t *testing.T) {
 // following valid call still succeeds (proving no handler-side
 // panic wedged the session).
 func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	cases := []struct {
@@ -175,6 +177,7 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 // witnesses the raise. (The value is symbolic: it tracks core.MaxK, not a
 // literal 1000, so it stays correct if the cap moves again.)
 func TestMCPQuery_KAtNewCapAccepted(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	res := callRecallQuery(t, mt, map[string]any{
@@ -201,6 +204,7 @@ func TestMCPQuery_KAtNewCapAccepted(t *testing.T) {
 // nil NextCursor pointer, matched by a JSON payload that does not
 // carry the `"cursor"` key.
 func TestMCPQuery_CursorRoundTrip(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	baseArgs := map[string]any{
@@ -325,6 +329,7 @@ const (
 // is the witness that the closure never ran. The subprocess must also
 // stay live — a following defaulted call still succeeds.
 func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 	ctx := context.Background()
 
@@ -397,6 +402,7 @@ func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) 
 // does not strip/insert intent — the test controls both cursor and
 // intent explicitly.
 func TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	res := callRecallQueryRaw(t, mt, map[string]any{
@@ -430,6 +436,7 @@ func TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender(t *testing
 // a value distinct from DefaultMCPIntent also proves the caller's
 // explicit intent wins over the harness default.
 func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 	ctx := context.Background()
 

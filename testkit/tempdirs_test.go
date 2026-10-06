@@ -1,7 +1,8 @@
 package testkit
 
-// Unit tests for the b.r1z leak fix: StableBuildDir / EnsureStableArtifact /
-// WriteFileAtomic.
+// Unit tests for the b.r1z leak fix (StableBuildDir / EnsureProcessArtifact /
+// WriteFileAtomic) and the b.514 lock-coupling fix (EnsureProcessArtifact
+// never waits on, and never evicts, another holder's instance).
 //
 // The load-bearing regression property is "a build helper adds NOTHING new
 // under os.TempDir()". The old helpers minted a fresh
@@ -41,10 +42,12 @@ package testkit
 // would move the base out from under it. Keep all three serial.
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -98,10 +101,11 @@ func TestStableBuildDir_NoNewTempDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StableBuildDir: %v", err)
 	}
-	if err := EnsureStableArtifact(dir, func(d string) error {
+	inst, err := EnsureProcessArtifact(dir, func(d string) error {
 		return os.WriteFile(filepath.Join(d, "artifact"), []byte("x"), 0o600)
-	}); err != nil {
-		t.Fatalf("EnsureStableArtifact: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("EnsureProcessArtifact: %v", err)
 	}
 
 	after := recallTempNames(t)
@@ -122,36 +126,173 @@ func TestStableBuildDir_NoNewTempDir(t *testing.T) {
 		t.Fatalf("stable dir = %q, want under pinned cache %q", dir, wantRoot)
 	}
 
-	// The artifact must actually exist — otherwise the no-new-temp result
-	// would be vacuously true (the build never ran).
-	if _, err := os.Stat(filepath.Join(dir, "artifact")); err != nil {
-		t.Fatalf("artifact not written into stable dir: %v", err)
+	// The artifact must actually exist, in an instance directly inside the
+	// stable dir — otherwise the no-new-temp result would be vacuously true
+	// (the build never ran).
+	if filepath.Dir(inst) != dir {
+		t.Fatalf("instance %q is not inside the stable dir %q", inst, dir)
 	}
+	if _, err := os.Stat(filepath.Join(inst, "artifact")); err != nil {
+		t.Fatalf("artifact not written into the instance: %v", err)
+	}
+}
 
-	// EnsureStableArtifact retains a process-lifetime LOCK_SH on dir+".lock".
-	// A FRESH open of the lock file (a distinct open-file-description) trying
-	// LOCK_EX|LOCK_NB must fail with EWOULDBLOCK — that is the proof the
-	// shared lock is still held and a would-be rebuilder is blocked.
-	//
-	// Semantics confirmed empirically: flock locks are per-open-file-
-	// description. Re-flocking the RETAINED fd would succeed (same
-	// description already holds the lock), so the assertion MUST use a fresh
-	// os.Open of the same path; that fresh description contends with the held
-	// LOCK_SH and a LOCK_EX request on it returns EWOULDBLOCK. (A LOCK_SH
-	// request on the fresh fd would instead succeed, since shared locks are
-	// mutually compatible — so we deliberately probe with LOCK_EX.)
-	probe, err := os.OpenFile(dir+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+// processArtifactWait bounds one EnsureProcessArtifact call in these tests.
+// The call itself is a few file operations; the pre-b.514 shared-copy design
+// waited out another holder's whole life, which in these tests is forever
+// (the holder is this test process).
+const processArtifactWait = 10 * time.Second
+
+// ensureWithin calls EnsureProcessArtifact(dir) with a build that writes
+// content to <instance>/artifact, and fails the test if the call errors or
+// has not returned within processArtifactWait. Returns the instance.
+func ensureWithin(t *testing.T, dir, content string) string {
+	t.Helper()
+	type result struct {
+		inst string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inst, err := EnsureProcessArtifact(dir, func(d string) error {
+			return os.WriteFile(filepath.Join(d, "artifact"), []byte(content), 0o600)
+		})
+		done <- result{inst, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("EnsureProcessArtifact: %v", r.err)
+		}
+		return r.inst
+	case <-time.After(processArtifactWait):
+		t.Fatalf("EnsureProcessArtifact(%q) has not returned after %s: it is waiting on another holder of the artifact (b.514)", dir, processArtifactWait)
+		return ""
+	}
+}
+
+// requireHeld fails unless inst's lock is still held, the property that keeps
+// reapers off a live instance. The probe opens the lock file afresh: flock
+// locks belong to an open file description, so a fresh one contends with the
+// holder exactly as another process would, and LOCK_EX|LOCK_NB on it must
+// get EWOULDBLOCK.
+func requireHeld(t *testing.T, inst string) {
+	t.Helper()
+	probe, err := os.Open(inst + instanceLockExt)
 	if err != nil {
-		t.Fatalf("open lock file for probe: %v", err)
+		t.Fatalf("open instance lock: %v", err)
 	}
 	defer probe.Close()
-	err = unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if err == nil {
-		_ = unix.Flock(int(probe.Fd()), unix.LOCK_UN)
-		t.Fatalf("LOCK_EX|LOCK_NB on a fresh fd succeeded; the process-lifetime shared lock was NOT retained (a rebuilder could clear the artifact out from under a consumer)")
+	if err := unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+		t.Fatalf("LOCK_EX|LOCK_NB probe on %s's lock: got %v, want EWOULDBLOCK (the instance must stay locked for the life of the process)", inst, err)
 	}
-	if err != unix.EWOULDBLOCK {
-		t.Fatalf("LOCK_EX|LOCK_NB failed with %v, want EWOULDBLOCK (shared lock held)", err)
+}
+
+// TestEnsureProcessArtifact_SecondHolderNeitherWaitsNorEvicts is the b.514
+// fails-before/passes-after test. The old EnsureStableArtifact kept one
+// shared copy per stable dir: the first caller kept LOCK_SH on it for the
+// rest of its life, so a second caller's LOCK_EX waited until the first
+// exited. In the suite, testkit waited out the whole acceptance run; here
+// the second call never returns. Now each caller gets its own instance at
+// once, and neither build touches the other's artifact.
+func TestEnsureProcessArtifact_SecondHolderNeitherWaitsNorEvicts(t *testing.T) {
+	dir := t.TempDir()
+	first := ensureWithin(t, dir, "first")
+	second := ensureWithin(t, dir, "second")
+
+	if first == second {
+		t.Fatalf("both callers got instance %q; each must get its own", first)
+	}
+	for inst, want := range map[string]string{first: "first", second: "second"} {
+		if filepath.Dir(inst) != dir {
+			t.Fatalf("instance %q is not inside the stable dir %q", inst, dir)
+		}
+		got, err := os.ReadFile(filepath.Join(inst, "artifact"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s/artifact = %q (err %v), want %q: one holder's build must never touch another's artifact", inst, got, err, want)
+		}
+		requireHeld(t, inst)
+	}
+}
+
+// TestEnsureProcessArtifact_ReapsOnlyDeadInstances pins the reaping that
+// keeps the stable dir self-limiting. A call removes the instance of a
+// process that has exited (nobody holds its lock), and leaves alone an
+// instance whose lock is held and any file that is not an instance, such as
+// the shared copy an older checkout of this repo still builds in the same
+// dir.
+func TestEnsureProcessArtifact_ReapsOnlyDeadInstances(t *testing.T) {
+	dir := t.TempDir()
+	plant := func(name string) string {
+		t.Helper()
+		inst := filepath.Join(dir, name)
+		if err := os.Mkdir(inst, 0o755); err != nil {
+			t.Fatalf("plant %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(inst, "artifact"), []byte(name), 0o600); err != nil {
+			t.Fatalf("plant %s artifact: %v", name, err)
+		}
+		if err := os.WriteFile(inst+instanceLockExt, nil, 0o600); err != nil {
+			t.Fatalf("plant %s lock: %v", name, err)
+		}
+		return inst
+	}
+	dead := plant(instancePrefix + "dead")
+	live := plant(instancePrefix + "live")
+	// Stand-in for another live process: hold live's lock through an open
+	// file description of our own.
+	holder, err := os.Open(live + instanceLockExt)
+	if err != nil {
+		t.Fatalf("open live lock: %v", err)
+	}
+	defer holder.Close()
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatalf("lock live instance: %v", err)
+	}
+	legacy := filepath.Join(dir, "recall")
+	if err := os.WriteFile(legacy, []byte("legacy"), 0o755); err != nil {
+		t.Fatalf("plant legacy copy: %v", err)
+	}
+
+	ensureWithin(t, dir, "mine")
+
+	for _, gone := range []string{dead, dead + instanceLockExt} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("%s survived (stat err %v); a dead process's instance must be reaped", gone, err)
+		}
+	}
+	for _, kept := range []string{filepath.Join(live, "artifact"), live + instanceLockExt, legacy} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("%s is gone (%v); only instances whose owner has exited may be reaped", kept, err)
+		}
+	}
+}
+
+// TestEnsureProcessArtifact_FailedBuildLeavesNothing pins the error path: the
+// build's error comes back and its instance, partial output and lock file are
+// all removed.
+func TestEnsureProcessArtifact_FailedBuildLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	boom := errors.New("build failed")
+	_, err := EnsureProcessArtifact(dir, func(d string) error {
+		if err := os.WriteFile(filepath.Join(d, "partial"), []byte("x"), 0o600); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("EnsureProcessArtifact error = %v, want the build's error %v", err, boom)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read stable dir: %v", err)
+	}
+	if len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("failed build left %v in the stable dir, want nothing", names)
 	}
 }
 

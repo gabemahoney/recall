@@ -128,6 +128,7 @@ func findTopicRecallEntry(t *testing.T, h *testkit.Handle) testkit.QueryEntry {
 // same layer as SR-1.3's browse-singleton contract in
 // TestAcceptance_Browse_SingletonsOverChunkedCorpus.
 func TestAcceptance_TopicRecall_ChunkEnvelopeCarriesSummary(t *testing.T) {
+	t.Parallel()
 	h := loadTopicRecallHandle(t)
 	entry := findTopicRecallEntry(t, h)
 
@@ -180,6 +181,7 @@ func TestAcceptance_TopicRecall_ChunkEnvelopeCarriesSummary(t *testing.T) {
 // engine are decoupled across the pending-work seam; nothing on the
 // hot path re-derives a summary.
 func TestAcceptance_TopicRecall_NoLLMAtQueryTime(t *testing.T) {
+	t.Parallel()
 	h := loadTopicRecallHandle(t)
 	entry := findTopicRecallEntry(t, h)
 	ctx := context.Background()

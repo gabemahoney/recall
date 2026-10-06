@@ -166,6 +166,9 @@ func (t *gapAcceptTail) TailConnected() bool { return t.connected.Load() }
 // directly in the -run selector.
 // -----------------------------------------------------------------------
 
+// TestAcceptance_SlackGapRepair is serial: it waits for the repair with
+// a fixed number of scheduler yields, which parallel load can use up
+// before the repair finishes.
 func TestAcceptance_SlackGapRepair(t *testing.T) {
 	// -----------------------------------------------------------------
 	// Harness — real Store / Sink / Embedder / worker fleet.
