@@ -41,7 +41,8 @@ import (
 
 // newAnnotateCmd registers the `annotate` subcommand.
 //
-// The global --state-dir flag is inherited from the root command.
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
 func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		source     string
@@ -89,6 +90,10 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Ref:     ref,
 				Tags:    append([]string(nil), rawTags...),
 				Entries: entries,
+				// The caller's declaration (--principal / --principal-env),
+				// resolved once before RunE; core's access gate is its only
+				// reader.
+				Caller: flags.callerDeclaration(),
 			}
 
 			// SR-13 deployment, resolved on EVERY invocation (SR-3.2),

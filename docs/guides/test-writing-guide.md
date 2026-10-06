@@ -43,6 +43,33 @@ llama-server sidecars carry the `release` build tag and run only through
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **Caller declarations go through the runners.** In capability, parity
+  and refusal tests, never hand-build a `--principal` flag, a child
+  environment or the MCP principal header. The exception is a test whose
+  subject is the declaration mechanism itself: the flag surface
+  (`cmd/recall/principal_flags_test.go`), argv redaction
+  (`TestInvocationLogCLI_PrincipalValuesRedacted`), or the bridge's own
+  forwarding (the `bridgeDeclaration` seam in
+  `test/acceptance/mcp_stdio_test.go`); those build the carrier by hand
+  because the carrier is what they assert. Declare the caller as a `testkit.SurfaceCaller` (`CallerLiteral`,
+  `CallerEnv`, `CallerEnvUnset`, `CallerEnvWithoutFlag`; the zero value
+  declares nothing) on `SurfaceRequest.Caller` or `RefusalOp.Caller`,
+  or pass it to the status siblings (`RunCLIStatusCaller`,
+  `RunCLIStatusOutputCaller`, `RunMCPStatusCaller`,
+  `RunMCPStatusTextCaller`, `StatusCaller`). Tests that inspect a full
+  outcome, accepted or refused, use the raw-outcome runners
+  (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
+  `RunMCPAnnotateResult`); a session whose header changes between
+  calls uses `DialMCPHTTPCaller` and `MCPCallerSession.SetCaller`. The
+  mapping per surface and the redaction contract (runner errors show
+  `CallerRedactionMarker`; raw outcomes are unredacted) are in the
+  `testkit/surfacecaller.go` file comment.
+- **Secrets only through the named variable.** An admin secret is
+  generated at run time (`crypto/rand`), never a constant, never
+  printed, and declared only with `CallerEnv` (the `--principal-env`
+  form), never `CallerLiteral`, so it never reaches argv.
+  `CallerLiteral` is for non-secret values such as placeholder poster
+  IDs and run-time wrong secrets.
 
 ## Repo-specific contracts
 

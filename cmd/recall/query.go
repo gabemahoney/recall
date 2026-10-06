@@ -90,7 +90,8 @@ var cursorConflictFlags = []string{
 //	                  never an error; trimmed to NULL by the core
 //	--json            emit JSON instead of the human table
 //
-// The global --state-dir flag is inherited from the root command.
+// The global --state-dir, --principal and --principal-env flags are
+// inherited from the root command.
 func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		source       string
@@ -281,6 +282,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// core's job (binding purity: parse/pass, no logic). Empty
 				// or whitespace-only is absent, never an error.
 				Intent: intent,
+				// The caller's declaration (--principal / --principal-env),
+				// resolved once before RunE; core's access gate is its only
+				// reader. It is not a query parameter, so it is allowed
+				// with --cursor and never on cursorConflictFlags.
+				Caller: flags.callerDeclaration(),
 			}
 
 			// SR-13 deployment, resolved on EVERY invocation (SR-3.2):

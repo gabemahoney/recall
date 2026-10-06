@@ -67,12 +67,31 @@ package main
 // the attached client observes session-closed, then exit non-zero. No
 // reconnection loop is layered on top of the SDK's.
 //
+// # Caller declaration (SR-11.1, SR-11.5)
+//
+// The global --principal / --principal-env declaration is resolved once,
+// before the bridge starts, and sent as the mcp.PrincipalHeader on every
+// upstream HTTP request the session makes (initialize, tools/list, every
+// tools/call, the standalone stream and the closing DELETE), through a
+// header-setting http.RoundTripper on the transport's client. The client
+// has no client-wide timeout, exactly like the SDK default it replaces, so
+// the long-lived session is never severed. The model drives the bridge
+// over stdio and cannot see or change the header: only Name and Arguments
+// cross upstream, and no tool takes an identity argument.
+//
+// With no declaration the transport is the SDK default and no request
+// carries the header; startup and tool mirroring are unchanged. A value
+// that cannot be sent as a header value (principalHeaderValueOK) is
+// refused before anything is dialled or written to stdout, with the fixed
+// mcp.UnrepresentablePrincipalText. The value never appears in stderr,
+// error texts or mirrored results.
+//
 // # Dependency charter (SR-2.5)
 //
 // Bridge code lives under cmd/recall only. Imports are limited to the
-// go-sdk client/stdio transport API, internal/mcp (loopback constant),
-// cobra, and the standard library. All diagnostics go to stderr —
-// stdout belongs exclusively to the stdio MCP transport.
+// go-sdk client/stdio transport API, internal/mcp (loopback and header
+// constants), cobra, and the standard library. All diagnostics go to
+// stderr — stdout belongs exclusively to the stdio MCP transport.
 
 import (
 	"context"
@@ -80,7 +99,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -102,7 +123,8 @@ import (
 // from the root command; this bridge does not open the state
 // directory itself (the resident process owns it), but the flag stays
 // available so a shared invocation contract holds across surfaces
-// (SR-2.1).
+// (SR-2.1). The global --principal / --principal-env declaration is
+// forwarded upstream as a header (see the file comment).
 //
 // The stdout writer in the constructor's uniform (flags, stdout,
 // stderr) signature is intentionally unused here: the stdio MCP
@@ -125,7 +147,7 @@ func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMCPStdio(cmd.Context(), mcpPort, stderr)
+			return runMCPStdio(cmd.Context(), mcpPort, flags.declared, stderr)
 		},
 	}
 
@@ -158,13 +180,24 @@ func loopbackMCPEndpoint(port int) string {
 // sdk.StdioTransport, which binds os.Stdin/os.Stdout directly, and
 // stdout belongs exclusively to that transport (SR-2.5). Diagnostics
 // go to the injected stderr.
-func runMCPStdio(ctx context.Context, mcpPort int, stderr io.Writer) error {
+//
+// principal is the resolved caller declaration ("" = none), sent as the
+// mcp.PrincipalHeader on every upstream request.
+func runMCPStdio(ctx context.Context, mcpPort int, principal string, stderr io.Writer) error {
+	// Refuse an unsendable declaration before dialling anything or
+	// touching stdout. Pre-core input validation, so stamped
+	// cli_validation (errPrincipalNotSendable); the fixed text never
+	// echoes the value.
+	if principal != "" && !principalHeaderValueOK(principal) {
+		return errPrincipalNotSendable
+	}
+
 	endpoint := loopbackMCPEndpoint(mcpPort)
 
 	// Attach to the resident process. StreamableClientTransport with
 	// MaxRetries left unset selects the SDK's default bounded retry
 	// budget (SR-2.4); no negative disable, no custom loop.
-	upstream, err := connectUpstream(ctx, endpoint)
+	upstream, err := connectUpstream(ctx, endpoint, principal)
 	if err != nil {
 		return fmt.Errorf("cannot reach the recall MCP surface at %s: %w\n"+
 			"start a resident process with `recall serve` and pass the same --mcp-port to both commands",
@@ -243,12 +276,22 @@ const DefaultUpstreamConnectTimeout = 10 * time.Second
 
 // connectUpstream opens a client session against the resident MCP
 // surface. The initialize handshake happens inside Connect, so a
-// returned nil error means the surface is live and negotiated.
-func connectUpstream(ctx context.Context, endpoint string) (*sdk.ClientSession, error) {
+// returned nil error means the surface is live and negotiated. A
+// non-empty principal is sent as the mcp.PrincipalHeader on every
+// request of the session.
+func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.ClientSession, error) {
 	client := sdk.NewClient(&sdk.Implementation{Name: "recall-mcp-stdio", Version: "1"}, nil)
 	// MaxRetries deliberately left at its zero value so the SDK applies
 	// its default bounded budget (SR-2.4). Do not set it.
 	transport := &sdk.StreamableClientTransport{Endpoint: endpoint}
+	if principal != "" {
+		// Every session request goes through this client. No Timeout:
+		// like the SDK's default client, it must not sever the
+		// long-lived session.
+		transport.HTTPClient = &http.Client{
+			Transport: principalRoundTripper{base: http.DefaultTransport, value: principal},
+		}
+	}
 	// Bound only the handshake: the deadline lives on this derived ctx,
 	// which the SDK stops consulting once the session is established.
 	connectCtx, cancel := context.WithTimeout(ctx, DefaultUpstreamConnectTimeout)
@@ -376,6 +419,35 @@ func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
 			Arguments: req.Params.Arguments,
 		})
 	}
+}
+
+// principalRoundTripper sets the mcp.PrincipalHeader on every request it
+// carries. It clones the request first, as http.RoundTripper requires, so
+// the caller's request is never modified. value is never printed.
+type principalRoundTripper struct {
+	base  http.RoundTripper
+	value string
+}
+
+// RoundTrip sends a clone of req carrying the header.
+func (t principalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(mcp.PrincipalHeader, t.value)
+	return t.base.RoundTrip(out)
+}
+
+// principalHeaderValueOK reports whether v arrives unchanged as an HTTP
+// header value: no control character other than a horizontal tab (so no
+// CR, LF or NUL), and no leading or trailing space or tab, which HTTP
+// strips from field values.
+func principalHeaderValueOK(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if b := v[i]; (b < ' ' && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	trim := func(r rune) bool { return r == ' ' || r == '\t' }
+	return strings.TrimLeftFunc(v, trim) == v && strings.TrimRightFunc(v, trim) == v
 }
 
 // errOrClosed normalizes a nil Wait error into an explicit

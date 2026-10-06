@@ -213,6 +213,9 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		K:    0,
 		Text: norm.Text,
 		Mode: norm.Mode,
+		// The declaration rides beside the query, never inside norm: it
+		// comes from this call's request, fresh or continued.
+		Caller: req.Caller,
 	}
 	// Resolve the effective mode once so we can pick the right
 	// retrieval depth AND so slicing uses the same ordering the

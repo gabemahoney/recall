@@ -28,6 +28,14 @@ Concretely:
   for destructive-operation safety) must be documented with rationale in
   [docs/reference/surfaces.md](../reference/surfaces.md), not left implicit.
 
+This generalizes the SR-7.1 principle documented in
+[docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
+core implementation — every operation executes through one core package, and
+the bindings only parse args and render results. The MCP surface's stdio and
+HTTP transports are not secondary access paths; both expose every registered
+tool (the canonical `toolNames` collection in `internal/mcp`) through that
+same core package.
+
 ### Recorded deviation: query `intent` requiredness
 
 The `intent` query parameter is present on both surfaces with identical
@@ -47,13 +55,49 @@ per-surface requiredness, the cursor-exclusivity behavior, and the MCP
 breaking-change callout are documented in
 [docs/reference/surfaces.md](../reference/surfaces.md#recall_query).
 
-This generalizes the SR-7.1 principle documented in
-[docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
-core implementation — every operation executes through one core package, and
-the bindings only parse args and render results. The MCP surface's stdio and
-HTTP transports are not secondary access paths; both expose every registered
-tool (the canonical `toolNames` collection in `internal/mcp`) through that
-same core package.
+### Recorded deviation: caller declaration
+
+A caller declares its poster ID (a placeholder such as `work:U0EXAMPLE01`)
+with the same meaning on both surfaces — a claim read only by core's access
+gate — but the **carrier deliberately differs**. On the CLI it is a pair of
+mutually exclusive global flags, `--principal <id>` and `--principal-env
+<VAR>`. On MCP it is a transport-level request header
+(`mcp.PrincipalHeader`), set by the `recall mcp-stdio` bridge from those same
+flags or by a direct Streamable HTTP client. It is **never a tool argument or
+a tool-schema property**.
+
+Rationale: the model driving an MCP session must never see or set its own
+identity. Whoever launches the bridge or owns the HTTP client declares the
+caller; the tool calls the model composes cannot carry, change or read it.
+
+Invariants an engineer must preserve:
+
+- Identity is read **per request**, only from the header carried by that
+  request, and is never cached on the session or the server.
+- An absent or empty header, or an unset or empty named variable (or an
+  empty `--principal` value), means **no declaration**.
+- There is **no built-in variable name** and no implicit caller from the
+  environment: `--principal-env` reads only the variable the caller names.
+- The flags are environment, not query parameters: they never join a
+  cursor-exclusivity offender list.
+- `recall serve` and `recall supervise` (the group and every subcommand)
+  reject both flags.
+- `invocation_log` redacts every `--principal` value, in both the
+  `--principal=<v>` and `--principal <v>` forms, and keeps `--principal-env`
+  variable names as given.
+- Serve never logs or records a request header.
+- The declaration travels only as `core.CallerDeclaration`, which never
+  renders its value. Wherever `fmt` can call its methods (`%v`, `%+v`,
+  `%#v`, `%s`, `%q` and the rest) it prints the placeholder
+  `core.CallerPlaceholder` (`[redacted]`); JSON and text marshalling always give the
+  placeholder; a reflective print of an unexported field holding one
+  shows only an address, because the claim sits behind a pointer. Keep
+  the claim behind that pointer. It is never part of a cursor or a
+  `query_log` input. A secret declaration is supplied only through the
+  named-variable form, never on argv.
+
+The caller-facing statement of the flags, the header and their semantics is
+in [docs/reference/surfaces.md](../reference/surfaces.md).
 
 ### Guidance parity: query-shape advice lives in FOUR places
 

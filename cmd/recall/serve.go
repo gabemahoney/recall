@@ -135,7 +135,8 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 //	              for interface stability; wired into a structured
 //	              logger in a later task.
 //
-// The global --state-dir flag is inherited from the root command.
+// The global --state-dir flag is inherited from the root command. The
+// global --principal and --principal-env flags are refused.
 func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
 		mcpPort  int
@@ -152,6 +153,11 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// Serve acts for no caller: it reads each caller's declaration
+		// per request from the MCP header, so --principal and
+		// --principal-env are refused before anything starts
+		// (principal.go).
+		Annotations: map[string]string{rejectsCallerFlagsAnnotation: ""},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_ = logLevel // accepted for interface stability; wired in a later task.
 

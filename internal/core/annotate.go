@@ -80,10 +80,15 @@ type AnnotateEntry struct {
 // AND zero entries together is a validation error — a no-op annotate
 // is almost certainly a caller mistake and the error names the
 // requirement explicitly.
+//
+// Caller is the caller's declaration (SR-11.1; see caller.go), an input
+// to the access gate only; it is never written anywhere. The zero value
+// is no declaration.
 type AnnotateRequest struct {
 	Ref     ItemRef
 	Tags    []string
 	Entries []AnnotateEntry
+	Caller  CallerDeclaration
 }
 
 // AnnotateResult summarises what landed. NewTags/NewEntries carry the

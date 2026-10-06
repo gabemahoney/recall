@@ -33,13 +33,51 @@ package acceptance
 // The bridge's own failure/exit posture (unreachable target, upstream
 // loss, exit-status attribution) lives in mcp_stdio_failure_test.go,
 // which reuses the spawn seam (spawnBridge / bridgeSession) below.
+//
+// # Caller declaration through the bridge (SR-11.1, SR-11.5)
+//
+// The bridge's own half of the caller declaration is also pinned here,
+// through spawnBridgeDeclaring (the declaring variant of the spawn seam:
+// `--principal <id>` or `--principal-env <VAR>`) and a test-owned
+// loopback recording proxy (recordingProxy) placed between the bridge and
+// the resident serve:
+//
+//   - forwarding: for the literal and the named-variable forms, every
+//     upstream request the bridge makes (initialize, tools/list, each
+//     tools/call, its standalone stream and its closing request) carries
+//     mcp.PrincipalHeader with exactly the declared value; with no
+//     declaration, or a named variable that is unset or empty, no request
+//     carries the header at all;
+//   - tools/list through the bridge is identical with and without a
+//     declaration, and no tool has an identity input;
+//   - a declared value that cannot be an HTTP header value is refused at
+//     start with mcp.UnrepresentablePrincipalText, the value is not
+//     echoed, stdout stays empty and nothing is dialled;
+//   - a bridge with no declaration in a connector deployment (Epic 10's
+//     connector fixture, Epic 11's poster-paging state) starts normally:
+//     recall_query (fresh and cursor) and recall_annotate give
+//     core.RefusalCallerIdentityMissing, and the poster tools and
+//     recall_status succeed.
+//
+// Not covered here: the CLI flag surface (cmd/recall), serve's
+// per-request header read and the gate's use of the declaration (later
+// Tasks), and the invocation-log row of the start refusal
+// (invocation_log_cli_rows_test.go).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +87,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -114,6 +153,92 @@ type bridgeSession struct {
 // its own lifecycle — see mcp_stdio_failure_test.go.
 func spawnBridge(t *testing.T, stateDir string, mcpPort int) *bridgeSession {
 	t.Helper()
+	return spawnBridgeDeclaring(t, stateDir, mcpPort, bridgeDeclaration{})
+}
+
+// bridgeDeclaration is how a spawned bridge declares its caller. The
+// zero value declares nothing and leaves the bridge's environment
+// inherited unchanged, which is spawnBridge's behaviour.
+type bridgeDeclaration struct {
+	// Args are the declaration flags, appended after the subcommand's
+	// own flags.
+	Args []string
+	// Env holds KEY=VALUE entries added to the bridge's environment.
+	Env []string
+	// Unset names variables removed from the bridge's environment.
+	Unset []string
+}
+
+// Caller declaration flag literals: the global flags of cmd/recall's
+// principal.go, the surface contract the bridge is configured with.
+const (
+	bridgePrincipalFlag    = "--principal"
+	bridgePrincipalEnvFlag = "--principal-env"
+)
+
+// bridgeCallerVar is the variable the named-variable form names. recall
+// has no built-in variable name; any name works, and this one is the
+// test's own, removed from the inherited environment unless a case sets
+// it.
+const bridgeCallerVar = "ACCEPTANCE_BRIDGE_CALLER"
+
+// declareLiteral declares value with `--principal <value>`.
+func declareLiteral(value string) bridgeDeclaration {
+	return bridgeDeclaration{Args: []string{bridgePrincipalFlag, value}}
+}
+
+// declareNamedVar declares through `--principal-env bridgeCallerVar`,
+// with the variable set to value (an empty value is set but empty).
+func declareNamedVar(value string) bridgeDeclaration {
+	return bridgeDeclaration{
+		Args:  []string{bridgePrincipalEnvFlag, bridgeCallerVar},
+		Env:   []string{bridgeCallerVar + "=" + value},
+		Unset: []string{bridgeCallerVar},
+	}
+}
+
+// declareNamedVarUnset names bridgeCallerVar with
+// `--principal-env` while the variable is absent from the environment.
+func declareNamedVarUnset() bridgeDeclaration {
+	return bridgeDeclaration{
+		Args:  []string{bridgePrincipalEnvFlag, bridgeCallerVar},
+		Unset: []string{bridgeCallerVar},
+	}
+}
+
+// command returns the bridge's argv after the binary path:
+// `--state-dir <dir> mcp-stdio --mcp-port <port> [declaration flags]`.
+func (d bridgeDeclaration) command(stateDir string, mcpPort int) []string {
+	args := []string{
+		bridgeStateDirFlag, stateDir,
+		bridgeSubcommand,
+		bridgeMCPPortFlag, strconv.Itoa(mcpPort),
+	}
+	return append(args, d.Args...)
+}
+
+// env returns the bridge's environment over base: nil (inherit) for a
+// declaration that touches no variable, otherwise base without the Unset
+// names, plus Env.
+func (d bridgeDeclaration) env(base []string) []string {
+	if len(d.Env) == 0 && len(d.Unset) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(base)+len(d.Env))
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.Contains(d.Unset, name) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, d.Env...)
+}
+
+// spawnBridgeDeclaring is spawnBridge with a caller declaration: the
+// same guard, binary, SDK connection and cleanup, with decl's flags on
+// the bridge's argv and its variables in the bridge's environment.
+func spawnBridgeDeclaring(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration) *bridgeSession {
+	t.Helper()
 
 	// PM guard: never let an ephemeral 0 cross the process boundary.
 	if mcpPort <= 0 {
@@ -128,11 +253,8 @@ func spawnBridge(t *testing.T, stateDir string, mcpPort int) *bridgeSession {
 	// The bridge inherits the global --state-dir flag but does not open
 	// the store itself (the resident process owns it); passing it keeps
 	// the invocation contract identical across surfaces (SR-2.1).
-	cmd := exec.Command(bin,
-		bridgeStateDirFlag, stateDir,
-		bridgeSubcommand,
-		bridgeMCPPortFlag, strconv.Itoa(mcpPort),
-	)
+	cmd := exec.Command(bin, decl.command(stateDir, mcpPort)...)
+	cmd.Env = decl.env(os.Environ())
 
 	transport := &sdk.CommandTransport{Command: cmd}
 	client := sdk.NewClient(&sdk.Implementation{
@@ -478,4 +600,447 @@ func decodeStatus(t *testing.T, res *sdk.CallToolResult) availability.Status {
 		t.Fatalf("decode status JSON: %v\n--- payload ---\n%s", err, body)
 	}
 	return s
+}
+
+// Declared caller values used by the forwarding cases: fixture poster
+// IDs. The named-variable value adds an interior space, a tab and a
+// non-ASCII byte sequence, all of which an HTTP header value may hold,
+// so an exact match proves the bridge sends the value unchanged.
+const (
+	bridgeLiteralCaller  = testkit.PosterPagingWorkMultiID
+	bridgeNamedVarCaller = testkit.PosterPagingWorkBotID + " (bot)\tqu\u00e9"
+)
+
+// upstreamRequest is one request the recording proxy saw: its method and
+// every value of mcp.PrincipalHeader it carried (nil when absent).
+type upstreamRequest struct {
+	Method    string
+	Principal []string
+}
+
+// recordingProxy is a loopback HTTP server between a bridge and the
+// resident serve. It records every request it receives and, when it has
+// a target, forwards the request unchanged (flushing each response write
+// at once, so the standalone event stream flows); with no target it
+// answers every request with 502.
+type recordingProxy struct {
+	srv  *httptest.Server
+	mu   sync.Mutex
+	seen []upstreamRequest
+}
+
+// startRecordingProxy starts a recording proxy on 127.0.0.1 forwarding
+// to target (a base URL), or recording only when target is "". Its
+// shutdown is registered in t.Cleanup before any bridge is spawned
+// through it, so each bridge's own cleanup runs first.
+func startRecordingProxy(t *testing.T, target string) *recordingProxy {
+	t.Helper()
+	p := &recordingProxy{}
+	var forward http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	if target != "" {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatalf("recording proxy target %q: %v", target, err)
+		}
+		rp := httputil.NewSingleHostReverseProxy(u)
+		rp.FlushInterval = -1
+		forward = rp
+	}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values(mcp.PrincipalHeader)
+		p.mu.Lock()
+		p.seen = append(p.seen, upstreamRequest{Method: r.Method, Principal: slices.Clone(values)})
+		p.mu.Unlock()
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		p.srv.CloseClientConnections()
+		p.srv.Close()
+	})
+	return p
+}
+
+// port returns the proxy's loopback port, the bridge's --mcp-port.
+func (p *recordingProxy) port(t *testing.T) int {
+	t.Helper()
+	u, err := url.Parse(p.srv.URL)
+	if err != nil {
+		t.Fatalf("recording proxy URL %q: %v", p.srv.URL, err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("recording proxy port %q: %v", u.Port(), err)
+	}
+	return port
+}
+
+// requests returns a copy of every request recorded so far.
+func (p *recordingProxy) requests() []upstreamRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.seen)
+}
+
+// declarationForwardingCase is one way a bridge is started for the
+// forwarding test, and the header value every upstream request must
+// carry ("" = no request carries the header).
+type declarationForwardingCase struct {
+	name string
+	decl bridgeDeclaration
+	want string
+}
+
+// TestMCPStdio_DeclarationForwarding pins SR-11.1 for the bridge: each
+// bridge attaches to one open-mode resident through its own recording
+// proxy and drives initialize, tools/list and several tool calls, then
+// closes. Every recorded request carries mcp.PrincipalHeader equal to the
+// declared value, once; with no declaration, or a named variable unset
+// or empty, no request carries the header. The tools/list each bridge
+// served is then compared across the cases.
+func TestMCPStdio_DeclarationForwarding(t *testing.T) {
+	stateDir := prepareStateDir(t)
+	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+	if harness.MCPPort <= 0 {
+		t.Fatalf("harness MCPPort = %d; expected a resolved non-zero port before spawning bridges", harness.MCPPort)
+	}
+
+	cases := []declarationForwardingCase{
+		{name: "no declaration", decl: bridgeDeclaration{}, want: ""},
+		{name: "literal --principal", decl: declareLiteral(bridgeLiteralCaller), want: bridgeLiteralCaller},
+		{name: "named variable set", decl: declareNamedVar(bridgeNamedVarCaller), want: bridgeNamedVarCaller},
+		{name: "named variable unset", decl: declareNamedVarUnset(), want: ""},
+		{name: "named variable empty", decl: declareNamedVar(""), want: ""},
+	}
+	toolLists := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := startRecordingProxy(t, harness.MCPURL)
+			bridge := spawnBridgeDeclaring(t, harness.StateDir, proxy.port(t), tc.decl)
+
+			tools := listTools(t, "stdio bridge", bridge.Session)
+			toolLists[tc.name] = mustMarshal(t, "stdio bridge tools/list", tools)
+			driveForwardingCalls(t, bridge.Session)
+
+			// Close the session so the bridge exits and its closing
+			// upstream request is recorded too.
+			_ = bridge.Session.Close()
+			assertUpstreamPrincipal(t, proxy.requests(), tc.want)
+		})
+	}
+
+	t.Run("tools/list is identical with and without a declaration", func(t *testing.T) {
+		base, ok := toolLists[cases[0].name]
+		if !ok {
+			t.Fatalf("no tools/list recorded for %q", cases[0].name)
+		}
+		for _, tc := range cases[1:] {
+			got, ok := toolLists[tc.name]
+			if !ok {
+				t.Errorf("no tools/list recorded for %q", tc.name)
+				continue
+			}
+			if got != base {
+				t.Errorf("tools/list for %q differs from %q\n--- %s ---\n%s\n--- %s ---\n%s",
+					tc.name, cases[0].name, cases[0].name, base, tc.name, got)
+			}
+		}
+		assertNoIdentityInput(t, base)
+	})
+}
+
+// driveForwardingCalls makes several tool calls through a bridge: status,
+// a lexical query, an empty-payload annotate (a deterministic tool
+// error) and a poster list. Each must come back as a result, never a
+// transport error; the results themselves are other tests' concern.
+func driveForwardingCalls(t *testing.T, session *sdk.ClientSession) {
+	t.Helper()
+	calls := []struct {
+		name string
+		args map[string]any
+	}{
+		{toolStatus, map[string]any{}},
+		{toolQuery, withDefaultMCPIntent(map[string]any{
+			"mode": string(coretype.RetrievalModeLexical),
+			"text": testkit.TokenSolo,
+		})},
+		{toolAnnotate, map[string]any{
+			"source":      testkit.SourceSlackfake,
+			"external_id": testkit.ItemInfraOncallBoot,
+		}},
+		{toolPosterList, map[string]any{}},
+	}
+	for _, c := range calls {
+		if res := callTool(t, session, c.name, c.args); res == nil {
+			t.Fatalf("%s through the bridge returned no result", c.name)
+		}
+	}
+}
+
+// assertUpstreamPrincipal fails unless reqs holds at least one POST and
+// the closing DELETE, and every request carries mcp.PrincipalHeader
+// exactly once with value want, or, when want is "", carries no such
+// header at all. A failure names the method and the header count, never
+// the value.
+func assertUpstreamPrincipal(t *testing.T, reqs []upstreamRequest, want string) {
+	t.Helper()
+	methods := make([]string, len(reqs))
+	for i, r := range reqs {
+		methods[i] = r.Method
+	}
+	t.Logf("upstream requests recorded: %v", methods)
+	for _, m := range []string{http.MethodPost, http.MethodDelete} {
+		if !slices.Contains(methods, m) {
+			t.Errorf("no upstream %s recorded (methods %v); the proxy did not see the whole session", m, methods)
+		}
+	}
+	for i, r := range reqs {
+		switch {
+		case want == "" && len(r.Principal) != 0:
+			t.Errorf("request %d (%s) carries %s (%d value(s)); want none with no declaration",
+				i, r.Method, mcp.PrincipalHeader, len(r.Principal))
+		case want != "" && (len(r.Principal) != 1 || r.Principal[0] != want):
+			t.Errorf("request %d (%s) carries %s with %d value(s) (first equals the declared value: %v); want exactly the declared value once",
+				i, r.Method, mcp.PrincipalHeader, len(r.Principal), len(r.Principal) > 0 && r.Principal[0] == want)
+		}
+	}
+}
+
+// identityInputMarkers are spellings that would mark a tool input as a
+// caller identity. No tool may take one: the declaration is the bridge's
+// header, which the model can neither see nor set.
+var identityInputMarkers = []string{"principal", "caller", "identity"}
+
+// assertNoIdentityInput fails if any tool in a tools/list (as JSON) has
+// an input property whose name holds an identity marker, or if the list
+// mentions mcp.PrincipalHeader anywhere.
+func assertNoIdentityInput(t *testing.T, toolsJSON string) {
+	t.Helper()
+	if strings.Contains(strings.ToLower(toolsJSON), strings.ToLower(mcp.PrincipalHeader)) {
+		t.Errorf("tools/list mentions %s:\n%s", mcp.PrincipalHeader, toolsJSON)
+	}
+	var tools []struct {
+		Name        string `json:"name"`
+		InputSchema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"inputSchema"`
+	}
+	if err := json.Unmarshal([]byte(toolsJSON), &tools); err != nil {
+		t.Fatalf("decode tools/list: %v\n%s", err, toolsJSON)
+	}
+	if len(tools) == 0 {
+		t.Fatalf("tools/list is empty; want the recall tool set")
+	}
+	for _, tool := range tools {
+		if len(tool.InputSchema.Properties) == 0 && tool.Name != toolStatus {
+			t.Errorf("tool %q has no input properties; the identity check would be vacuous", tool.Name)
+		}
+		for prop := range tool.InputSchema.Properties {
+			for _, marker := range identityInputMarkers {
+				if strings.Contains(strings.ToLower(prop), marker) {
+					t.Errorf("tool %q has input %q, which looks like a caller identity", tool.Name, prop)
+				}
+			}
+		}
+	}
+}
+
+// bridgeRefusalDeadline caps a refused bridge start. The refusal happens
+// before any dial, so this is a hang detector.
+const bridgeRefusalDeadline = 30 * time.Second
+
+// bridgeRefusalMarker is the distinctive part of every refused value, so
+// an echo of the value in the bridge's output is detectable.
+const bridgeRefusalMarker = "U0EXAMPLE09"
+
+// TestMCPStdio_UnrepresentableDeclarationRefused pins the bridge's start
+// refusal of a declared value that cannot be an HTTP header value, in
+// both forms: exit 1, stderr exactly the "recall: " prefix plus
+// mcp.UnrepresentablePrincipalText, nothing on stdout, no echo of the
+// value, and no request reaching the target port. A value with interior
+// whitespace and non-ASCII bytes is accepted (the forwarding test).
+func TestMCPStdio_UnrepresentableDeclarationRefused(t *testing.T) {
+	bin, err := testkit.EnsureRecallBinary()
+	if err != nil {
+		t.Fatalf("testkit.EnsureRecallBinary: %v", err)
+	}
+	const id = "work:" + bridgeRefusalMarker
+	values := []struct {
+		name  string
+		value string
+	}{
+		{"line feed", id + "\nX-Injected: 1"},
+		{"carriage return", id + "\r"},
+		{"escape byte", id + "\x1b[0m"},
+		{"delete byte", id + "\x7f"},
+		{"leading space", " " + id},
+		{"trailing tab", id + "\t"},
+	}
+	for _, v := range values {
+		for _, form := range []struct {
+			name string
+			decl bridgeDeclaration
+		}{
+			{"literal", declareLiteral(v.value)},
+			{"named variable", declareNamedVar(v.value)},
+		} {
+			t.Run(v.name+"/"+form.name, func(t *testing.T) {
+				proxy := startRecordingProxy(t, "")
+				var stdout, stderr bytes.Buffer
+				cmd := exec.Command(bin, form.decl.command(t.TempDir(), proxy.port(t))...)
+				cmd.Env = form.decl.env(hermeticCLIEnv(t))
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Start(); err != nil {
+					t.Fatalf("start recall %s: %v", bridgeSubcommand, err)
+				}
+				waitErr := ownedWait(t, cmd, bridgeRefusalDeadline)
+
+				if code := bridgeExitCode(waitErr); code != 1 {
+					t.Errorf("exit code = %d; want 1", code)
+				}
+				if out := stdout.String(); out != "" {
+					t.Errorf("stdout = %q; want empty (it is the MCP transport)", out)
+				}
+				if want := testkit.CLIRefusalPrefix + mcp.UnrepresentablePrincipalText + "\n"; stderr.String() != want {
+					t.Errorf("stderr = %q; want %q", stderr.String(), want)
+				}
+				if strings.Contains(stderr.String(), bridgeRefusalMarker) {
+					t.Errorf("stderr echoes the declared value: %q", stderr.String())
+				}
+				if reqs := proxy.requests(); len(reqs) != 0 {
+					t.Errorf("refused bridge sent %d request(s) to its target; want none", len(reqs))
+				}
+			})
+		}
+	}
+}
+
+// noDeclarationTimeout bounds the connector-deployment bridge test.
+const noDeclarationTimeout = 3 * time.Minute
+
+// noDeclarationCursorK is the browse page size that mints the open-mode
+// cursor: smaller than the browsed channel's item count, so the page has
+// a cursor.
+const noDeclarationCursorK = 1
+
+// noDeclarationAnnotateTag is the tag of the refused annotate, so the
+// call would be a real mutation if the gate let it through.
+const noDeclarationAnnotateTag = "bridge-no-declaration"
+
+// TestMCPStdio_NoDeclarationConnectorDeployment pins SR-11.5 for the
+// bridge: in a connector deployment (the poster-paging state served
+// with both fixture instances, connectorServeEnv's fake sidecars) a
+// bridge with no declaration starts normally. recall_query, fresh and
+// continuing a real cursor, and recall_annotate return
+// core.RefusalCallerIdentityMissing as a tool error; recall_poster_list,
+// recall_poster_get and recall_status succeed.
+//
+// The poster-paging directory holds instance data from the start, so it
+// is never open and cannot mint a query cursor itself. The cursor comes
+// from an open directory (mintOpenModeCursor); cursors are not bound to
+// a directory, and the gate refuses before a cursor is decoded.
+func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
+	env := connectorServeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), noDeclarationTimeout)
+	defer cancel()
+
+	openCursor := mintOpenModeCursor(t, ctx, env)
+	st := testkit.PreparePosterPagingState(t)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+	assertLatch(t, ctx, st.StateDir, true, "after serve started with configured instances")
+	bridge := spawnBridge(t, srv.StateDir, srv.MCPPort)
+
+	refused := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"recall_query fresh", toolQuery, withDefaultMCPIntent(map[string]any{
+			"mode":   string(coretype.RetrievalModeBrowse),
+			"source": testkit.PosterPagingInstanceWork,
+			"scope":  testkit.PosterPagingWorkChannel,
+		})},
+		{"recall_query cursor", toolQuery, map[string]any{"cursor": openCursor}},
+		{"recall_annotate", toolAnnotate, map[string]any{
+			"source":      testkit.PosterPagingInstanceWork,
+			"external_id": testkit.PosterPagingMsgWorkBot,
+			"tags":        []string{noDeclarationAnnotateTag},
+		}},
+	}
+	for _, c := range refused {
+		t.Run(c.name+" is refused", func(t *testing.T) {
+			res := callTool(t, bridge.Session, c.tool, c.args)
+			if !res.IsError {
+				t.Fatalf("%s returned success; want the %q tool error. text=%q", c.tool, core.RefusalCallerIdentityMissing, textOf(res))
+			}
+			if got := textOf(res); got != core.RefusalCallerIdentityMissing {
+				t.Errorf("%s error text = %q; want %q", c.tool, got, core.RefusalCallerIdentityMissing)
+			}
+		})
+	}
+
+	t.Run("recall_poster_list succeeds", func(t *testing.T) {
+		res := callPosterTool(t, "stdio bridge", bridge.Session, toolPosterList, map[string]any{})
+		if res.IsError {
+			t.Fatalf("%s returned IsError=true: %s", toolPosterList, textOf(res))
+		}
+		var page core.PosterPage
+		if err := json.Unmarshal([]byte(textOf(res)), &page); err != nil {
+			t.Fatalf("decode %s page: %v\n--- payload ---\n%s", toolPosterList, err, textOf(res))
+		}
+		if len(page.Results) == 0 {
+			t.Errorf("%s page is empty; want the fixture's posters", toolPosterList)
+		}
+	})
+
+	t.Run("recall_poster_get succeeds", func(t *testing.T) {
+		args := map[string]any{string(core.PosterParamPosterID): testkit.PosterPagingWorkBotID}
+		res := callPosterTool(t, "stdio bridge", bridge.Session, toolPosterGet, args)
+		if res.IsError {
+			t.Fatalf("%s returned IsError=true: %s", toolPosterGet, textOf(res))
+		}
+		if !strings.Contains(textOf(res), testkit.PosterPagingWorkBotID) {
+			t.Errorf("%s result does not name %q: %s", toolPosterGet, testkit.PosterPagingWorkBotID, textOf(res))
+		}
+	})
+
+	t.Run("recall_status succeeds", func(t *testing.T) {
+		_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+	})
+}
+
+// mintOpenModeCursor runs one CLI browse of a testkit corpus channel in
+// a fresh legacy-only (open) directory and returns the page's cursor.
+func mintOpenModeCursor(t *testing.T, ctx context.Context, env []string) string {
+	t.Helper()
+	h := testkit.Load(t)
+	if err := h.Close(); err != nil {
+		t.Fatalf("testkit.Handle.Close: %v", err)
+	}
+	open, err := testkit.NewCLIOnlyHarness(h.StateDir, env)
+	if err != nil {
+		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
+	}
+	k := noDeclarationCursorK
+	page, err := testkit.RunCLI(ctx, open, testkit.SurfaceRequest{
+		Mode:   string(coretype.RetrievalModeBrowse),
+		Source: testkit.SourceSlackfake,
+		Scope:  testkit.ChannelSecTriageRing,
+		K:      &k,
+	})
+	if err != nil {
+		t.Fatalf("open-mode browse query: %v", err)
+	}
+	if page.NextCursor == nil || *page.NextCursor == "" {
+		t.Fatalf("open-mode browse page has no cursor (has_more=%v); want one to continue", page.HasMore)
+	}
+	return *page.NextCursor
 }

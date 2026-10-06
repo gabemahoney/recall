@@ -28,6 +28,9 @@ package main
 // loader's one-line refusal to stderr (no "recall:" prefix, no usage),
 // start nothing, create no state directory and exit 1. The refusal is
 // not stamped with a rejection class, so it opens no store.
+//
+// --principal and --principal-env are refused by the group and every
+// subcommand with one fixed cli_validation error (principal.go).
 
 import (
 	"errors"
@@ -65,6 +68,10 @@ func newSuperviseCmd(stdout, stderr io.Writer) *cobra.Command {
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// The supervisor acts for no caller: the group and every
+		// subcommand refuse --principal and --principal-env before doing
+		// anything (principal.go).
+		Annotations: map[string]string{rejectsCallerFlagsAnnotation: ""},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},

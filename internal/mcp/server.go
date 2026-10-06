@@ -45,6 +45,16 @@ package mcp
 // at the boundary means an agent sees "cursor is exclusive with
 // mode, k" rather than a generic decode complaint from the codec.
 //
+// # Caller declaration
+//
+// recall_query and recall_annotate read the caller's declaration from the
+// PrincipalHeader of the HTTP request carrying each call (callerFrom) and
+// pass it to core on the request; core's access gate is its only reader.
+// No tool schema has an identity argument, the status and poster tools
+// read no declaration, and no path in this package (handlers, the
+// rejection recorder, the dispatch middleware, panic recovery) logs or
+// records a request header.
+//
 // # No panic path
 //
 // Validation errors return a CallToolResult with IsError=true and a
@@ -769,6 +779,21 @@ func recorderFrom(rec []RejectionRecorderFunc) RejectionRecorderFunc {
 	return rec[0]
 }
 
+// callerFrom reads the caller's declaration from the PrincipalHeader of
+// the HTTP request that carried this one tools/call (SR-11.1). It is read
+// on every call and never cached: the SDK attaches each POST's own
+// headers to the requests that POST carries, so two sessions, or two
+// calls on one session, each get their own declaration. A request with no
+// HTTP context (the in-process session) carries none, and an absent or
+// empty header is no declaration. The value goes straight into the core
+// declaration type, which never renders it, and nothing here logs it.
+func callerFrom(req *sdk.CallToolRequest) core.CallerDeclaration {
+	if req == nil || req.Extra == nil || req.Extra.Header == nil {
+		return core.CallerDeclaration{}
+	}
+	return core.DeclareCaller(req.Extra.Header.Get(PrincipalHeader))
+}
+
 // handleQuery decodes recall_query arguments, mirrors the CLI's
 // surface validation, and calls the injected QueryFunc. Errors from
 // argument parsing or validation surface as tool errors (IsError=
@@ -926,6 +951,7 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		MaxTotal:     maxTotal,
 		Cursor:       args.Cursor,
 		HalfLifeDays: halfLifeDays,
+		Caller:       callerFrom(req),
 	})
 	if qerr != nil {
 		// SR-2.3 query-refusal: the reason text stays byte-identical and
@@ -991,6 +1017,7 @@ func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFu
 		Ref:     ref,
 		Tags:    append([]string(nil), args.Tags...),
 		Entries: entries,
+		Caller:  callerFrom(req),
 	})
 	if aerr != nil {
 		// SR-11.3 access refusal: the bare fixed text, as in

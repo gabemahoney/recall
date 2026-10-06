@@ -16,6 +16,19 @@ package testkit
 // caller can diff structurally rather than by wire form. CheckEquivalence
 // consumes the map of surface-name → *core.Page and reports divergence.
 //
+// # Caller declaration
+//
+// SurfaceRequest.Caller (a SurfaceCaller, see surfacecaller.go) is the
+// request's caller declaration; the zero value declares nothing and
+// leaves argv, the child env and the MCP session exactly as before.
+// buildCLIArgs maps it onto `--principal` / `--principal-env`, RunCLI
+// sets a named variable in the CLI child's environment only, and RunMCP
+// sends it as the mcp.PrincipalHeader through DialMCPHTTPCaller; mcpArgs
+// never carries it. Every error text RunCLI and RunMCP return has the
+// declared value replaced by CallerRedactionMarker. The raw-outcome
+// runners and the session whose header changes between calls live in
+// surfacecaller.go.
+//
 // # Assertions and control flow
 //
 // Nothing in this file asserts via testing.TB.Fatalf on wire behaviour:
@@ -143,6 +156,12 @@ type SurfaceRequest struct {
 	// every fresh-query field above — surface validation on both
 	// bindings enforces the exclusion.
 	Cursor string
+
+	// Caller is the caller declaration (see SurfaceCaller): a global
+	// flag on the CLI, the mcp.PrincipalHeader on MCP, never a tool
+	// argument. It is environment rather than a query field, so it is
+	// sent with a Cursor as well. The zero value declares nothing.
+	Caller SurfaceCaller
 }
 
 // SurfaceFilter is one filters[] entry. Value is a *string so absent
@@ -469,22 +488,26 @@ func (h *ServeHarness) Close() error {
 // RunCLI automatically, so semantic and hybrid queries route through
 // the same fake/real backend both surfaces do. One source of truth for
 // the wire env: whatever the caller handed StartServe.
+//
+// req.Caller adds its flag (buildCLIArgs) and, for a named variable,
+// sets that variable in this child's environment only. A refusal is an
+// error whose text quotes stderr with the declared value redacted; use
+// RunCLIQueryOutcome for the raw exit code and output.
 func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunCLI: nil harness")
 	}
 	args := buildCLIArgs(h.StateDir, req)
-	cmd := exec.CommandContext(ctx, h.BinPath, args...)
-	cmd.Env = append(sanitisedServeEnv(), h.Env...)
+	cmd := cliCommand(ctx, h, args, req.Caller)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String())
+		return nil, req.Caller.redactErr(fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String()))
 	}
 	var page core.Page
 	if err := json.Unmarshal(stdout.Bytes(), &page); err != nil {
-		return nil, fmt.Errorf("decode CLI JSON: %w\n--- stdout ---\n%s", err, stdout.String())
+		return nil, req.Caller.redactErr(fmt.Errorf("decode CLI JSON: %w\n--- stdout ---\n%s", err, stdout.String()))
 	}
 	return &page, nil
 }
@@ -493,8 +516,10 @@ func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 // surface. Order matches cmd/recall/query.go so a reader can cross-
 // check the two. Only cursor-set requests skip the fresh-query flags
 // (surface validation on the CLI would reject them alongside --cursor).
+// The caller declaration's global flag (if any) follows --state-dir,
+// with or without a cursor.
 func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
-	args := []string{"--state-dir", stateDir, "query", "--json"}
+	args := withCallerArgs([]string{"--state-dir", stateDir, "query", "--json"}, req.Caller)
 	if req.Cursor != "" {
 		args = append(args, "--cursor", req.Cursor)
 		// Text and other fresh-query fields are forbidden with cursor;
@@ -576,34 +601,24 @@ func strconvFloat(f float64) string {
 // never receives the default — mcpArgs already drops every fresh-query
 // field, including intent, when Cursor is present. RunCLI does NOT
 // default, mirroring the CLI surface where intent stays optional.
+//
+// req.Caller is sent as the mcp.PrincipalHeader on every request of the
+// session (DialMCPHTTPCaller); with no declaration the session is
+// DialMCPHTTP's. A tool error is an error whose text has the declared
+// value redacted; use RunMCPQueryResult for the raw tool result.
 func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Page, error) {
 	if h == nil {
 		return nil, errors.New("testkit.RunMCP: nil harness")
 	}
-	session, err := DialMCPHTTP(ctx, h.MCPURL)
+	// mcpQueryArgs applies the fresh-query default intent: a cursorless
+	// request lacking an explicit Intent gets DefaultMCPIntent so the
+	// handler's required-on-fresh gate passes.
+	res, err := runMCPToolResult(ctx, h, MCPQueryToolName, mcpQueryArgs(req), req.Caller)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = session.Close() }()
-
-	// Apply the fresh-query default intent before building mcpArgs. Fresh
-	// = empty Cursor; a cursorless request lacking an explicit Intent gets
-	// DefaultMCPIntent so the handler's required-on-fresh gate passes.
-	if req.Cursor == "" && req.Intent == "" {
-		req.Intent = DefaultMCPIntent
-	}
-	args := mcpArgs(req)
-	callCtx, cancel := context.WithTimeout(ctx, httpDefaultTimeout)
-	defer cancel()
-	res, err := session.CallTool(callCtx, &sdk.CallToolParams{
-		Name:      MCPQueryToolName,
-		Arguments: args,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("recall_query CallTool: %w", err)
-	}
 	if res.IsError {
-		return nil, fmt.Errorf("recall_query tool error: %s", mcpTextOf(res))
+		return nil, req.Caller.redactErr(fmt.Errorf("recall_query tool error: %s", mcpTextOf(res)))
 	}
 	body := mcpTextOf(res)
 	if body == "" {
@@ -611,13 +626,14 @@ func RunMCP(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	}
 	var page core.Page
 	if err := json.Unmarshal([]byte(body), &page); err != nil {
-		return nil, fmt.Errorf("decode MCP TextContent: %w\n--- body ---\n%s", err, body)
+		return nil, req.Caller.redactErr(fmt.Errorf("decode MCP TextContent: %w\n--- body ---\n%s", err, body))
 	}
 	return &page, nil
 }
 
 // mcpArgs mirrors internal/mcp.queryArgs field-by-field. Same absent-
-// vs-explicit discipline as buildCLIArgs.
+// vs-explicit discipline as buildCLIArgs. req.Caller is never an
+// argument: it travels only as the header.
 func mcpArgs(req SurfaceRequest) map[string]any {
 	out := map[string]any{}
 	if req.Cursor != "" {
@@ -678,10 +694,19 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 // default. Returns the live *sdk.ClientSession; the caller closes it
 // (session.Close tears the HTTP session down — there is no raw
 // net.Conn to manage over HTTP). This is the single canonical
-// MCP-dial helper.
+// MCP-dial helper; it sends no caller declaration. DialMCPHTTPCaller
+// (surfacecaller.go) is the same dial with the mcp.PrincipalHeader on
+// every request.
 func DialMCPHTTP(ctx context.Context, baseURL string) (*sdk.ClientSession, error) {
+	return dialMCP(ctx, baseURL, nil)
+}
+
+// dialMCP is DialMCPHTTP with the transport's HTTP client; nil keeps the
+// SDK default client.
+func dialMCP(ctx context.Context, baseURL string, httpClient *http.Client) (*sdk.ClientSession, error) {
 	transport := &sdk.StreamableClientTransport{
-		Endpoint: baseURL,
+		Endpoint:   baseURL,
+		HTTPClient: httpClient,
 	}
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    "recall-testkit-surface",

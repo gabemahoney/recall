@@ -71,6 +71,22 @@ import (
 // design-review event, not a routine edit.
 const LoopbackHost = "127.0.0.1"
 
+// PrincipalHeader is the HTTP request header that carries the caller's
+// declaration on the Streamable HTTP transport (SR-11.1). It is the one
+// spelling shared by serve (which reads it), the stdio bridge (which sets
+// it on every upstream request) and testkit. Serve reads it per request in
+// the recall_query and recall_annotate handlers and never caches it; an
+// absent or empty header is no declaration. No tool takes an identity
+// argument, so the model can neither see nor set it. Serve never logs
+// request headers.
+const PrincipalHeader = "X-Recall-Principal"
+
+// UnrepresentablePrincipalText is the fixed refusal `recall mcp-stdio`
+// gives at start when the declared caller cannot be sent as a
+// PrincipalHeader value. It never echoes the value.
+const UnrepresentablePrincipalText = "mcp-stdio: the declared caller cannot be sent in the " + PrincipalHeader +
+	" header: it must not contain control characters or begin or end with whitespace; nothing was started"
+
 // DefaultReadHeaderTimeout bounds the header-read phase of an
 // incoming request. An http.Server that never times out a slow
 // client is a resource leak waiting for its first probe; a small

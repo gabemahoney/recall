@@ -55,11 +55,16 @@ const (
 // mode strings are a validation error. E4 lands hybrid: text + hybrid
 // runs both retrieval legs against the shared filtered population and
 // fuses via reciprocal-rank fusion in the core (fuseRRF).
+//
+// Caller is the caller's declaration (caller.go). QueryPage copies its
+// PageRequest.Caller here so the access gate inside Query sees the same
+// declaration; the zero value is no declaration.
 type QueryRequest struct {
 	Filter Filter
 	K      int
 	Text   string
 	Mode   coretype.RetrievalMode
+	Caller CallerDeclaration
 }
 
 // ErrUnknownMode is the sentinel returned when Mode is a value not in

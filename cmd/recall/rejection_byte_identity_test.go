@@ -32,6 +32,8 @@ import (
 // appended to stderr after the "recall: <err>" line ONLY for unknown-command
 // rejections (usageAugmentPrefix). Pinned verbatim so a change to the command
 // tree, flag set, or usage template is caught as a byte-identity regression.
+// The global --principal / --principal-env flags (SR-11.1) are the extended
+// --help SR-17 allows.
 const rootUsageBlock = "Usage:\n" +
 	"  recall [command]\n" +
 	"\n" +
@@ -48,7 +50,9 @@ const rootUsageBlock = "Usage:\n" +
 	"  supervise   Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
 	"\n" +
 	"Flags:\n" +
-	"      --state-dir string   path to the recall state directory (overrides RECALL_STATE_DIR)\n" +
+	"      --principal string       declare the caller's poster ID (<instance>:<native-id>); exclusive with --principal-env\n" +
+	"      --principal-env string   declare the caller by naming an environment variable that holds its poster ID; exclusive with --principal\n" +
+	"      --state-dir string       path to the recall state directory (overrides RECALL_STATE_DIR)\n" +
 	"\n" +
 	"Use \"recall [command] --help\" for more information about a command.\n"
 
