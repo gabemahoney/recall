@@ -3,10 +3,10 @@ package core
 // Stateless cursor codec (SR-5.4). The cursor is the ONLY piece of
 // pagination state — no server session, no shared file, no in-process
 // cache. A cursor produced by one process decodes byte-identically in
-// another. Two design pins:
+// another. Three design pins:
 //
 //   - Version byte first. The wire layout is exactly:
-//         [ 1 byte version | JSON-encoded CursorPayload ]
+//         [ 1 byte version | JSON-encoded payload object ]
 //     then URL-safe unpadded base64. The version byte is bumped ONLY
 //     for wire-INCOMPATIBLE payload changes — a rename, a type change,
 //     a removed field, a semantics change on an existing field, or any
@@ -17,12 +17,31 @@ package core
 //     is the reference case — added under v1, disabled sentinel is 0,
 //     omitempty keeps pre-E6 tokens byte-identical). Fields do NOT get
 //     reserved placeholders (PM decision).
+//   - Operation-bound (SR-8.8). The payload object's top-level "Op" key
+//     names the operation that issued the cursor (CursorOp). It is an
+//     additive v1 extension: ABSENT means the query operation, and the
+//     query encoder never writes it, so every query token minted before
+//     the key existed decodes exactly as before and every query token
+//     minted now is byte-identical to one minted then. Every other
+//     operation writes its own non-empty tag first in its payload. Each
+//     operation has ONE decode entry point (DecodeCursor for query,
+//     DecodePosterListCursor for the poster list); it reads the tag
+//     before anything else and rejects a token whose tag is not its
+//     own — another operation's, a future one's, or (for every
+//     non-query operation) an absent one — as a CursorErrMalformed
+//     *CursorError wrapping ErrCursorOperation, with the same re-issue
+//     guidance as every other decode failure and no per-operation
+//     wording. A new cursor-bearing operation adds a CursorOp constant,
+//     its payload type and one decode entry point over decodeCursorAs;
+//     no existing caller changes. No payload carries visibility, caller
+//     identity or any other per-caller data (SR-12.5).
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
-//     byte, version mismatch, unparseable payload — returns a
-//     *CursorError with a human-readable message telling the caller to
-//     re-issue the query from page 1. Callers detect the class via
-//     errors.As so the CLI can exit non-zero with a legible message.
+//     byte, version mismatch, unparseable payload, wrong operation,
+//     invalid poster-list contents — returns a *CursorError with a
+//     human-readable message telling the caller to re-issue the query
+//     from page 1. Callers detect the class via errors.As so the CLI
+//     can exit non-zero with a legible message.
 //
 // # Choice of JSON over gob
 //
@@ -95,9 +114,32 @@ var ErrCursor = errors.New("core: cursor decode error")
 // cursor error regardless of Kind.
 func (e *CursorError) Is(target error) bool { return target == ErrCursor }
 
-// EncodeCursor serializes a CursorPayload into the wire format:
+// CursorOp is the operation tag in a cursor payload (SR-8.8): the
+// operation that issued the cursor and the only one that accepts it.
+// On the wire it is the payload object's top-level "Op" key.
+type CursorOp string
+
+const (
+	// CursorOpQuery tags query cursors. It is the empty tag: query
+	// payloads never carry the "Op" key, so absent means query.
+	CursorOpQuery CursorOp = ""
+	// CursorOpPosterList tags poster-list cursors (SR-8.4).
+	CursorOpPosterList CursorOp = "poster_list"
+)
+
+// ErrCursorOperation is wrapped (as CursorError.Err) by the decode
+// error for a token issued by a different operation than the decoding
+// one. The error's Kind is CursorErrMalformed and its text carries the
+// shared re-issue guidance; this sentinel only lets a caller or test
+// tell the binding failure from the other malformed shapes.
+var ErrCursorOperation = errors.New("core: cursor issued by a different operation")
+
+// EncodeCursor serializes a query CursorPayload into the wire format:
 //
 //	base64url-nopad( [ cursorVersionV1 ] ++ json(payload) )
+//
+// The payload carries no "Op" key (absent means query), so the token is
+// byte-identical to one minted before operation tags existed.
 //
 // Returns the token string; a nil pointer is a programmer error and
 // returns an error rather than encoding "null" — the caller should
@@ -107,9 +149,98 @@ func EncodeCursor(p *CursorPayload) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("core.EncodeCursor: nil payload")
 	}
-	body, err := json.Marshal(p)
+	tok, err := encodeCursorBody(p)
 	if err != nil {
-		return "", fmt.Errorf("core.EncodeCursor: marshal payload: %w", err)
+		return "", fmt.Errorf("core.EncodeCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeCursor is the query operation's decode entry point and the
+// inverse of EncodeCursor. Every failure mode returns a *CursorError
+// whose Error() string tells the caller to re-issue from page 1; none
+// panic. A token issued by any other operation (a non-empty "Op") is
+// rejected as CursorErrMalformed wrapping ErrCursorOperation.
+func DecodeCursor(token string) (*CursorPayload, error) {
+	var p CursorPayload
+	if err := decodeCursorAs(token, CursorOpQuery, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// PosterListCursor is the poster-list cursor payload (SR-8.4, SR-8.8):
+// the frozen fresh parameters of the chain plus its position. A
+// continuation takes every value from here; no fresh parameter is
+// accepted alongside it. It carries no reference time, request ID,
+// caller or visibility data (SR-8.1, SR-12.5).
+type PosterListCursor struct {
+	// Bot is the bot filter: nil means none, otherwise the required
+	// flag value.
+	Bot *bool
+	// Source is the instance-name filter; empty means none (an
+	// explicitly empty source is rejected before page 1).
+	Source string
+	// IncludeGone keeps gone posters.
+	IncludeGone bool
+	// K and MaxTotal are the resolved page size and chain budget.
+	K        int
+	MaxTotal int
+	// Delivered is the number of posters delivered by every previous
+	// page of the chain.
+	Delivered int
+	// After is the last delivered poster ID; the next page starts
+	// strictly after it in bytewise order.
+	After string
+}
+
+// posterListCursorWire is the poster-list payload as written: the
+// operation tag first, then the payload's fields.
+type posterListCursorWire struct {
+	Op CursorOp
+	PosterListCursor
+}
+
+// EncodePosterListCursor serializes a poster-list payload, tagged
+// CursorOpPosterList, into the shared wire format.
+func EncodePosterListCursor(p *PosterListCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodePosterListCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(posterListCursorWire{Op: CursorOpPosterList, PosterListCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodePosterListCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodePosterListCursor is the poster-list operation's decode entry
+// point. Besides the shared failure modes, it rejects a token issued by
+// any other operation — a discriminator-less query token included — as
+// CursorErrMalformed wrapping ErrCursorOperation, and a payload whose
+// values no poster-list page could have issued (k outside 1..MaxK, a
+// non-positive budget, a delivered count outside 0..budget-1, an empty
+// position) as CursorErrMalformed.
+func DecodePosterListCursor(token string) (*PosterListCursor, error) {
+	var w posterListCursorWire
+	if err := decodeCursorAs(token, CursorOpPosterList, &w); err != nil {
+		return nil, err
+	}
+	p := w.PosterListCursor
+	if p.K < 1 || p.K > MaxK || p.MaxTotal < 1 || p.Delivered < 0 || p.Delivered >= p.MaxTotal || p.After == "" {
+		return nil, &CursorError{
+			Kind: CursorErrMalformed,
+			Msg:  "cursor: invalid payload" + reIssueSuffix,
+		}
+	}
+	return &p, nil
+}
+
+// encodeCursorBody marshals v and frames it as a v1 token.
+func encodeCursorBody(v any) (string, error) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return "", fmt.Errorf("marshal payload: %w", err)
 	}
 	buf := make([]byte, 0, 1+len(body))
 	buf = append(buf, cursorVersionV1)
@@ -117,33 +248,40 @@ func EncodeCursor(p *CursorPayload) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// DecodeCursor is the inverse of EncodeCursor. Every failure mode
-// returns a *CursorError whose Error() string tells the caller to
-// re-issue from page 1; none panic.
-func DecodeCursor(token string) (*CursorPayload, error) {
+// cursorOpHeader reads only the operation tag of a payload.
+type cursorOpHeader struct {
+	Op CursorOp
+}
+
+// decodeCursorAs unframes token, checks that its operation tag is want
+// and unmarshals the payload into dst. It is the one decode path every
+// operation's entry point shares; the tag is checked before the payload
+// is unmarshalled, so another operation's payload is never misread as
+// this one's (JSON decoding ignores unknown keys).
+func decodeCursorAs(token string, want CursorOp, dst any) error {
 	if token == "" {
-		return nil, &CursorError{
+		return &CursorError{
 			Kind: CursorErrEmpty,
 			Msg:  "cursor: empty" + reIssueSuffix,
 		}
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
-		return nil, &CursorError{
+		return &CursorError{
 			Kind: CursorErrMalformed,
 			Msg:  "cursor: malformed base64" + reIssueSuffix,
 			Err:  err,
 		}
 	}
 	if len(raw) < 1 {
-		return nil, &CursorError{
+		return &CursorError{
 			Kind: CursorErrMalformed,
 			Msg:  "cursor: missing version byte" + reIssueSuffix,
 		}
 	}
 	ver := raw[0]
 	if ver != cursorVersionV1 {
-		return nil, &CursorError{
+		return &CursorError{
 			Kind:       CursorErrVersion,
 			GotVersion: ver,
 			Msg: fmt.Sprintf(
@@ -153,18 +291,32 @@ func DecodeCursor(token string) (*CursorPayload, error) {
 	}
 	body := raw[1:]
 	if len(body) == 0 {
-		return nil, &CursorError{
+		return &CursorError{
 			Kind: CursorErrMalformed,
 			Msg:  "cursor: empty payload" + reIssueSuffix,
 		}
 	}
-	var p CursorPayload
-	if err := json.Unmarshal(body, &p); err != nil {
-		return nil, &CursorError{
+	var hdr cursorOpHeader
+	if err := json.Unmarshal(body, &hdr); err != nil {
+		return &CursorError{
 			Kind: CursorErrMalformed,
 			Msg:  "cursor: unparseable payload" + reIssueSuffix,
 			Err:  err,
 		}
 	}
-	return &p, nil
+	if hdr.Op != want {
+		return &CursorError{
+			Kind: CursorErrMalformed,
+			Msg:  "cursor: issued by a different operation" + reIssueSuffix,
+			Err:  ErrCursorOperation,
+		}
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return &CursorError{
+			Kind: CursorErrMalformed,
+			Msg:  "cursor: unparseable payload" + reIssueSuffix,
+			Err:  err,
+		}
+	}
+	return nil
 }

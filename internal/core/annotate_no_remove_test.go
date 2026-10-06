@@ -114,6 +114,11 @@ var allowedAnnotateExports = map[string]bool{
 	"ItemNotFoundByIDError":         true,
 	"ItemNotFoundByExternalIDError": true,
 	"ErrInvalidItemRef":             true,
+
+	// Not annotate: a read-only poster name-history value type
+	// (PosterRecord.Names, SR-8.2). It matches only the "Entry"
+	// substring and carries no remove / mutate operation.
+	"PosterNameEntry": true,
 }
 
 // TestAnnotate_NoRemoveExports enforces the exported-API allow-list.
