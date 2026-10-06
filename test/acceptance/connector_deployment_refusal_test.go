@@ -59,6 +59,7 @@ const (
 // started on a connector deployment, plus status, the latch set by
 // serve, and the legacy-only open baseline the directory starts from.
 func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()
@@ -158,6 +159,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 // holds no instance data, so this is no config error, and CLI reads and
 // annotate are still refused with "caller identity missing".
 func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), deploymentRefusalTimeout)
 	defer cancel()

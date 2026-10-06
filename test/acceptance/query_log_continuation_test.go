@@ -56,6 +56,7 @@ const continuationKPageSize = 4
 //	  contiguously 1..7 with item_ids matching both pages' delivered
 //	  envelopes; and page 2's echoed request_id equals page 1's.
 func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 

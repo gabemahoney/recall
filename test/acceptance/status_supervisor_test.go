@@ -150,6 +150,7 @@ func sameDevice(got *availability.SupervisorChildDevice, want *supervise.Selecte
 // heartbeat far past its staleness reads not running on CLI and MCP
 // status alike, with the recorded children, while serve is up.
 func TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces(t *testing.T) {
+	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
 	h := startStatusHarness(t, []string{config.LLMEndpointEnvVar + "=" + llmSrv.URL})
 	now := time.Now().UTC().Truncate(time.Second)
@@ -197,6 +198,7 @@ func TestStatusSupervisor_StaleHeartbeatNotRunningOnBothSurfaces(t *testing.T) {
 // the block in both --json and table form, and exits 0 (the testkit
 // runners return an error on any other exit).
 func TestStatusSupervisor_ServeDownCLIStillShowsBlock(t *testing.T) {
+	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
 	h := startStatusHarness(t, []string{config.LLMEndpointEnvVar + "=" + llmSrv.URL})
 	if err := h.Close(); err != nil {
@@ -271,6 +273,7 @@ func freeLoopbackPort(t *testing.T) int {
 // difference). The degraded cases also name the missing sidecars on
 // each surface directly, in start order.
 func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
+	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
 	h := startStatusHarness(t, []string{config.LLMEndpointEnvVar + "=" + llmSrv.URL})
 	now := time.Now().UTC().Truncate(time.Second)

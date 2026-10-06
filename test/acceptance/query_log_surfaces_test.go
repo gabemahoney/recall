@@ -83,6 +83,7 @@ type surfaceLegCase struct {
 // exactly one query_log row, located by the echoed request_id, carrying the
 // correct core surface constant and matching query_results rows.
 func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 

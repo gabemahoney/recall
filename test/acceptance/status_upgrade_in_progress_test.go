@@ -55,6 +55,7 @@ const (
 // status + progress on all surfaces, per-mode refusal, and the
 // no-stale-caching property after a mid-test re-seed.
 func TestStatus_UpgradeInProgress_Row(t *testing.T) {
+	t.Parallel()
 	h := prepareUpgradeSeededHarness(t, upgradeSeedDone1, upgradeSeedTotal1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

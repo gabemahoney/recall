@@ -52,6 +52,7 @@ func loadSemanticHandle(t *testing.T) *testkit.Handle {
 // single failure names the exact entry and its file:line origin
 // without masking the rest.
 func TestAcceptance_AllSemanticQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := loadSemanticHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "semantic")
 	if len(entries) == 0 {
@@ -77,6 +78,7 @@ func TestAcceptance_AllSemanticQueriesPass(t *testing.T) {
 // later consolidation that dropped every filtered entry would trip
 // here rather than silently reducing coverage.
 func TestAcceptance_SemanticCoverage_PositiveFilter(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t) // filter-shape audit needs no embedder
 	entries := testkit.LoadQueriesInCategory(t, h, "semantic")
 	for _, e := range entries {
@@ -93,6 +95,7 @@ func TestAcceptance_SemanticCoverage_PositiveFilter(t *testing.T) {
 // empty out), not a vacuous skip; this guard makes the invariant
 // explicit so a removal is caught.
 func TestAcceptance_SemanticCoverage_ExpectedEmpty(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "semantic")
 	for _, e := range entries {
@@ -111,6 +114,7 @@ func TestAcceptance_SemanticCoverage_ExpectedEmpty(t *testing.T) {
 // TestAcceptance_AllSemanticQueriesPass will fail on that entry — and
 // this guard makes sure such an entry is actually present to be run.
 func TestAcceptance_SemanticCoverage_DefaultMode(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "semantic")
 	for _, e := range entries {
@@ -130,6 +134,7 @@ func TestAcceptance_SemanticCoverage_DefaultMode(t *testing.T) {
 // regression (e.g. flipping to "no envelopes = fail") is caught with
 // a diagnostic that names the empty-case contract by name.
 func TestAcceptance_SemanticExpectedEmptyIsRealPass(t *testing.T) {
+	t.Parallel()
 	h := loadSemanticHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "semantic")
 	ctx := context.Background()

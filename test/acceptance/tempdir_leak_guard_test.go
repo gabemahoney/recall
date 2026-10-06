@@ -91,8 +91,12 @@ func snapshotRecallTempDirs() (map[string]struct{}, error) {
 
 // TestMain wraps the acceptance suite with the b.r1z leak guard. It
 // snapshots recall-* entries in os.TempDir() before and after the run and
-// reports (via a non-zero exit) any that the run newly created.
+// reports (via a non-zero exit) any that the run newly created. Parallel
+// tests finish inside m.Run, so the after-snapshot sees their output too.
+// It also caps the default test parallelism (capDefaultParallel,
+// parallel_cap_test.go).
 func TestMain(m *testing.M) {
+	capDefaultParallel()
 	before, beforeErr := snapshotRecallTempDirs()
 
 	code := m.Run()

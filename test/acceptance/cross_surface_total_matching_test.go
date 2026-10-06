@@ -27,6 +27,7 @@ import (
 // total_matching is present-and-equal across CLI/MCP, and absent across
 // both in a ranked mode.
 func TestCrossSurfaceTotalMatching_BrowseAndRankedParity(t *testing.T) {
+	t.Parallel()
 	h := startEquivalenceHarness(t)
 	ctx := context.Background()
 	all := []string{"cli", "mcp"}

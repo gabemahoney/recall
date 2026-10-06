@@ -71,6 +71,9 @@ var dbDownResponsivenessBound = 2 * availability.DefaultProbeTimeout
 // TestStatus_SqliteDownAndHangResponsiveness exercises the whole file
 // against one shared in-process harness. Each subtest resets fault
 // knobs so a later subtest sees a clean state.
+//
+// Serial: it bounds status latency in this process to 2x DefaultProbeTimeout,
+// which parallel load can exceed.
 func TestStatus_SqliteDownAndHangResponsiveness(t *testing.T) {
 	h := startInProcessStatusHarness(t)
 

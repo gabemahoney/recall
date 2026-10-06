@@ -62,6 +62,7 @@ func loadChunkingHandle(t *testing.T) *testkit.Handle {
 // TestAcceptance_AllChunkingQueriesPass drives every entry under
 // testkit/testdata/queries/chunking/ through the shared runner.
 func TestAcceptance_AllChunkingQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "chunking")
 	if len(entries) == 0 {

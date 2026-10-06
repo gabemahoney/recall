@@ -100,6 +100,7 @@ const (
 
 // TestAcceptance_DeleteUnreachabilityMatrix — SR-2.3 gate.
 func TestAcceptance_DeleteUnreachabilityMatrix(t *testing.T) {
+	t.Parallel()
 	// Full corpus so the cost_surprise cluster exists alongside our
 	// two fresh items — the concept-cluster proof depends on having
 	// peer items to bound top-K around.

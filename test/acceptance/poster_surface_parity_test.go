@@ -161,6 +161,7 @@ func posterHelpFlags(help string) []string {
 }
 
 func TestPosterSurfaceParity(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	defer cancel()
@@ -518,6 +519,7 @@ func assertLookupKeys(t *testing.T, surface string, output []byte) {
 // fixture's only exact match held by two posters. Each AC case logs the
 // JSON of both surfaces.
 func TestPosterSurfaceParity_Lookup(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	defer cancel()

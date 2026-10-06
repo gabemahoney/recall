@@ -322,6 +322,7 @@ func assertAdminQuery(t *testing.T, ctx context.Context, h *testkit.ServeHarness
 // declaring nothing is refused with "caller identity missing" on both
 // surfaces, with the admin secret present and enabled.
 func TestCallerRefusal_AC1_NothingDeclaredIsIdentityMissing(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -350,6 +351,7 @@ func TestCallerRefusal_AC1_NothingDeclaredIsIdentityMissing(t *testing.T) {
 // declared secret of a deployment whose admin is disabled because the
 // secret is insecure or the file is rejected.
 func TestCallerRefusal_AC2_DeclaredCallerNotRecognized(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -420,6 +422,7 @@ func TestCallerRefusal_AC2_DeclaredCallerNotRecognized(t *testing.T) {
 // kind and both annotate forms on both surfaces, where an undeclared
 // caller is refused; and a config error refuses admin too.
 func TestCallerRefusal_AC3_AdminViaNamedVariableReadsEverything(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -575,6 +578,7 @@ func hasRefusalTag(t *testing.T, ctx context.Context, stateDir string, it corety
 // byte-identical CLI outcomes and identical MCP results, for a query and
 // an annotate, with no request_id anywhere.
 func TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -640,6 +644,7 @@ func TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller(t *testing.T) {
 // and concurrent sessions with different headers never see each
 // other's outcome.
 func TestCallerRefusal_MCPHeaderReadPerRequest(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -772,6 +777,7 @@ func openModePageShape(t *testing.T, what, text string) string {
 // secrets file present, every declaration, the admin secret's included,
 // gets the undeclared caller's pages on both surfaces.
 func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
@@ -876,6 +882,7 @@ func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
 // surface: --k 0 on the CLI (cli_validation) and an out-of-enum mode
 // over MCP (mcp_schema).
 func TestCallerRefusal_WritesNoInvocationLogRows(t *testing.T) {
+	t.Parallel()
 	env := callerRefusalEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()

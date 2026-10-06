@@ -83,6 +83,7 @@ const (
 
 // TestAcceptance_EditReachabilityMatrix — SR-2.3 / SR-1.6 gate.
 func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
+	t.Parallel()
 	// Full corpus so the cost_surprise / cred_rotation clusters exist
 	// alongside our fresh item — the concept-cluster proof depends on
 	// having peer items to out-rank the fresh item post-edit.

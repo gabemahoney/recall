@@ -197,6 +197,7 @@ func expectedRawInput(t *testing.T, args map[string]any) string {
 // standing up a second per-case logging-on server elsewhere) reuses wireText and
 // spends only one extra serve launch total.
 func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// One shared logging-off control answers every shape for the responses-
@@ -278,6 +279,7 @@ func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
 // additionally asserts its query_log refusal row still appears — proving the
 // query_log capture is untouched while the invocation_log stays empty.
 func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("embedder_down_refusal_writes_query_log_not_invocation_log", func(t *testing.T) {

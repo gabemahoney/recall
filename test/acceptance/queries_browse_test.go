@@ -16,6 +16,7 @@ import (
 // TestAcceptance_AllBrowseQueriesPass loads the default corpus and
 // runs every browse-category entry.
 func TestAcceptance_AllBrowseQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "browse")
 	if len(entries) == 0 {

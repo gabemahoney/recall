@@ -140,6 +140,7 @@ type offSwitchLeg struct {
 //     pages apart from row absence (testkit.CheckEquivalence over
 //     {baseline, off}).
 func TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation(t *testing.T) {
+	t.Parallel()
 	offH := startOffSwitchHarness(t)
 	baseH := startBaselineOnHarness(t)
 	ctx := context.Background()
@@ -283,6 +284,9 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 // waitWithTimeout) rather than testkit.StartServe, because the process aborts
 // before binding either surface, so a readiness wait would merely time out and
 // obscure the exit-code/output assertions.
+//
+// Serial: a parallel test could bind the picked port before the
+// not-accepting check.
 func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 

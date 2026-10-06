@@ -121,6 +121,7 @@ func assertEnvelopesEqual(t *testing.T, baseline, armed []coretype.Envelope, sce
 // mask a score-mutation bug, so the time-range no-op is deliberately
 // pinned on a ranked mode.
 func TestAcceptance_Recency_TimeRangeNoOp(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 
 	// The corpus timestamp range constants bracket every ingested item,
@@ -169,6 +170,7 @@ func TestAcceptance_Recency_TimeRangeNoOp(t *testing.T) {
 // alongside score-untouched (score=0 for browse envelopes, byte-
 // identical across the two runs).
 func TestAcceptance_Recency_BrowseNoOp(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 
 	baseline := runQueryPage(t, h, core.FilterSpec{},

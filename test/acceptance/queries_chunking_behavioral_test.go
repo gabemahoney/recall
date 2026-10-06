@@ -81,6 +81,7 @@ func findChunkEnvelope(tb testing.TB, envs []coretype.Envelope) coretype.Envelop
 //     the pending row completes without an UpdateChunkTopicSummary
 //     write, so the field stays empty from the chunk row's default).
 func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
@@ -178,6 +179,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 // `after` past C1/C2 timestamps so only C3+C4 (and downstream
 // singletons) pass the filter.
 func TestAcceptance_ChunkEnvelope_TimeRangeAdmission(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
@@ -220,6 +222,7 @@ func TestAcceptance_ChunkEnvelope_TimeRangeAdmission(t *testing.T) {
 // the time-range test: with no time filter, every constituent passes,
 // so MatchedConstituents == Constituents in constituent order.
 func TestAcceptance_ChunkEnvelope_MatchedExactness_AllPass(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
@@ -244,6 +247,7 @@ func TestAcceptance_ChunkEnvelope_MatchedExactness_AllPass(t *testing.T) {
 // singleton). Assertion: the UNION of pages carries no constituent of
 // the chunk as a co-present singleton.
 func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
@@ -274,6 +278,7 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
 // chunkifyEnvelopes uses the SMALLEST constituent ID for the chunk's
 // tiebreak, the chunk trails S1/S2 (whose IDs are strictly greater).
 func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()
@@ -319,6 +324,7 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T
 // browse deliberately does not fold. Multi-page walk (k=3, 6 items)
 // so the invariant holds across page boundaries too.
 func TestAcceptance_Browse_SingletonsOverChunkedCorpus(t *testing.T) {
+	t.Parallel()
 	h := loadChunkingHandle(t)
 	extByID := testkit.ExternalIDsByInternalID(h)
 	ctx := context.Background()

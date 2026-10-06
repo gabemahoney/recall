@@ -120,6 +120,7 @@ func jtThreadKey(t *testing.T, j *testkit.JSONLHarness, conv, msg string) (any, 
 // thread is exactly one chunk and neither neighbour is absorbed into
 // it.
 func TestJSONLThreads_FixtureThreadGroupsByThreadKey(t *testing.T) {
+	t.Parallel()
 	h, j := jtLoad(t)
 	conv, root, reply := testkit.JSONLChannelTwo, testkit.JSONLMsgThreadRoot, testkit.JSONLMsgThreadReply
 	before := testkit.JSONLMessage(conv, testkit.JSONLScratchMessageID(1), testkit.JSONLBotTwo, 6, testkit.JSONLTextFailure)
@@ -152,6 +153,7 @@ func TestJSONLThreads_FixtureThreadGroupsByThreadKey(t *testing.T) {
 // TestJSONLThreads_LateRootRegroupsWithItsReply is Epic 9 AC 6's late
 // root: the chunk composition changes, not just the queued work.
 func TestJSONLThreads_LateRootRegroupsWithItsReply(t *testing.T) {
+	t.Parallel()
 	h, j := jtLoad(t)
 	j.DrainQueues(t)
 	conv, root, reply := testkit.JSONLChannelOne, testkit.JSONLMsgLateRoot, testkit.JSONLMsgLateRootReply
@@ -195,6 +197,7 @@ func TestJSONLThreads_LateRootRegroupsWithItsReply(t *testing.T) {
 // together first; then the root is appended. The chunk composition
 // changes, not just the queued work.
 func TestJSONLThreads_RootAfterItsChunkedRepliesJoinsTheirChunk(t *testing.T) {
+	t.Parallel()
 	h, j := jtLoad(t)
 	j.DrainQueues(t)
 	conv := testkit.JSONLChannelTwo
@@ -243,6 +246,7 @@ func TestJSONLThreads_RootAfterItsChunkedRepliesJoinsTheirChunk(t *testing.T) {
 // reply after a second reply arrives and is drained. The second reply
 // is keyed with the root's ID but stays outside that chunk.
 func TestJSONLThreads_WrittenThreadChunkIsNotReopenedByALaterReply(t *testing.T) {
+	t.Parallel()
 	h, j := jtLoad(t)
 	j.DrainQueues(t)
 	conv, root := testkit.JSONLChannelTwo, testkit.JSONLMsgThreadRoot
@@ -331,6 +335,7 @@ func jtExpectedMeta(t *testing.T, j *testkit.JSONLHarness) map[string]map[string
 // value the fixture holds selects exactly the items holding it, and the
 // bare key exactly the items holding any value.
 func TestJSONLMetadata_FilterOnEachNeutralKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h, j := jtLoad(t)
 	j.DrainQueues(t)

@@ -87,6 +87,7 @@ func decodeAnnotate(t *testing.T, res *sdk.CallToolResult) core.AnnotateResult {
 // the SAME session finds the item through both the bare-key predicate
 // (SR-1.6 marker form) and the {key, value} pair predicate.
 func TestMCPAnnotate_TagAndEntryFilterableViaQuery(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	// Names of the new annotations. Kept distinct from every fixture
@@ -146,6 +147,7 @@ func TestMCPAnnotate_TagAndEntryFilterableViaQuery(t *testing.T) {
 // source + external_id to discover the internal ID; then re-annotate
 // the same item via item_id and query on the second tag.
 func TestMCPAnnotate_ItemIDReferenceForm(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	const (
@@ -190,6 +192,7 @@ func TestMCPAnnotate_ItemIDReferenceForm(t *testing.T) {
 // SAME session succeeds and proves the transport (and the server's
 // per-session Run loop) did not panic or drop the session.
 func TestMCPAnnotate_InvalidArgumentsSurfaceAsToolErrors(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServe(t)
 
 	cases := []struct {

@@ -123,6 +123,7 @@ func unknownToolWire(t *testing.T, label string, mt *mcpTest) *jsonrpc.Error {
 // error_text equal to the exact wire error message the client received (the
 // unwrapped jsonrpc.Error.Message).
 func TestInvocationLogDispatch_UnknownToolRecordsOneRow(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
 	ctx := context.Background()
 
@@ -173,6 +174,7 @@ func TestInvocationLogDispatch_UnknownToolRecordsOneRow(t *testing.T) {
 // never installed — its zero-row result is the production off posture, not a
 // test-only assembly.
 func TestInvocationLogDispatch_ErrorObjectUnchangedWithLoggingOff(t *testing.T) {
+	t.Parallel()
 	onMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
 	offMT := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOff})
 	ctx := context.Background()

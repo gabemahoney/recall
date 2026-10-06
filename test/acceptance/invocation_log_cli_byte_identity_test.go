@@ -136,6 +136,7 @@ func assertZeroInvocationRows(t *testing.T, label, stateDir string) {
 // rows. The capture side channel is genuinely invisible — flipping it on or off
 // changes nothing an operator can see.
 func TestInvocationLogCLI_ObservablyIdenticalOnVsOff(t *testing.T) {
+	t.Parallel()
 	for _, tc := range cliRejectionCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,6 +181,7 @@ func TestInvocationLogCLI_ObservablyIdenticalOnVsOff(t *testing.T) {
 // suffices: the invisibility property is the gateway's, not a per-shape
 // property, and the on-vs-off test already sweeps every shape.
 func TestInvocationLogCLI_ObservablyIdenticalBrokenWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Pick the user-facing shape (invalid --k value) as the representative

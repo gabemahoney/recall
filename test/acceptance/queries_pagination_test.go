@@ -24,6 +24,7 @@ import (
 //   - union of both pages == expected item-ID set (no omission, no
 //     extra).
 func TestAcceptance_AllPaginationQueriesPass(t *testing.T) {
+	t.Parallel()
 	h := testkit.Load(t)
 	entries := testkit.LoadQueriesInCategory(t, h, "pagination")
 	if len(entries) == 0 {

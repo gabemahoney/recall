@@ -87,6 +87,7 @@ const cursorKPageSize = 4
 // comparison is against a known-good same-surface baseline, ruling out
 // a shared codec bug affecting both surfaces symmetrically.
 func TestCrossSurfaceCursor_CLItoMCP(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
@@ -170,6 +171,7 @@ func TestCrossSurfaceCursor_CLItoMCP(t *testing.T) {
 // one surface can decode) would fail one direction while passing the
 // other.
 func TestCrossSurfaceCursor_MCPtoCLI(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
@@ -268,6 +270,7 @@ const cursorCarriedKPageSize = 2
 // the core codec (NO raw-token byte comparison, per this file's
 // discipline) and assert its RequestID matches page 1's minted id.
 func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
@@ -368,6 +371,7 @@ func requestIDKeyPresent(t *testing.T, body []byte) (present bool) {
 // directly. A pre-feature chain has no id, so distinctness assertions do
 // not apply; every resumed page of the chain shares the same (absent) id.
 func TestCrossSurfaceCursor_PreFeatureNullAttribution(t *testing.T) {
+	t.Parallel()
 	h := startCursorHarness(t)
 	ctx := context.Background()
 
@@ -520,6 +524,7 @@ type cursorBindingSurface struct {
 // fixture and the poster-lookup cursor by a serve of the name-lookup
 // fixture's twin set, so every cursor is a real surface-issued token.
 func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	defer cancel()
@@ -647,6 +652,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 // page on both surfaces: the cursor holds no reference to the process
 // that issued it.
 func TestCrossSurfaceCursor_LookupSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	env := connectorServeEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
 	defer cancel()

@@ -54,6 +54,7 @@ const invocationLogCapBogusValue = "not-an-int"
 // holds cumulatively across the table, so a per-case fresh server would only
 // slow the suite without strengthening the proof.
 func TestInvocationLogPreDispatch_NoRowsAndServerKeepsServing(t *testing.T) {
+	t.Parallel()
 	mt := startMCPServeEnv(t, []string{config.QueryLogEnvVar + "=" + config.QueryLogOn})
 	ctx := context.Background()
 
@@ -195,6 +196,9 @@ func assertServerStillServes(ctx context.Context, t *testing.T, mt *mcpTest, whe
 // exit-code/output assertions. The cap resolution is UNCONDITIONAL — serve
 // resolves it beside ResolveQueryLogging before OpenRuntime regardless of the
 // query-log posture — so no RECALL_QUERY_LOG value is set here.
+//
+// Serial: a parallel test could bind the picked port before the
+// not-accepting check.
 func TestInvocationLogCap_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
