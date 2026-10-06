@@ -23,12 +23,16 @@ doc gives the rules those values sit in, not the values themselves.
 - Poster records are public. Lookup applies no visibility filter.
 - There are **no name embeddings** and **no nickname table**. A
   nickname that shares no spelling or sound with the name is not
-  found. Either would be adopted only if it clears the SR-10 eval bar
-  in the offline name eval.
+  found. Either would be adopted only if it clears the SR-10.4
+  adoption bar in the
+  [name-matching eval](../../test/eval/README.md#the-name-matching-eval),
+  whose embedding arm runs against the live embedding sidecar. The
+  embedding arm does not clear it, so names are not embedded
+  ([§10](#10-embedding-arm-decision)).
 - The matcher is one pure, deterministic leaf over in-memory data. It
   reads no database and holds no state between calls. The core
-  lookup, exact-mode poster resolution and the offline name eval all
-  call it; none of them copies it. It is in
+  lookup, exact-mode poster resolution and the name eval's
+  phonetic+fuzzy arm all call it; none of them copies it. It is in
   `audit.DefaultBindingForbidden`, so the CLI and MCP bindings reach it
   only through core.
 - The store reads that feed lookup run detached from the request's
@@ -215,12 +219,15 @@ several posters sharing a name come back as a ranked list here too.
 ## 8. Tuning rule
 
 The scoring table and the threshold change only together with a
-recorded name-eval run: the offline name eval is run before and after
-the change, and both runs' metrics are recorded with the change. The
+recorded name-eval run: the
+[name-matching eval](../../test/eval/README.md#the-name-matching-eval)'s
+phonetic+fuzzy arm, which runs offline, is run before and after the
+change, and both runs' metrics are recorded with the change. The
 table-driven matrix next to the matcher changes in the same change.
 A value changed without both is a regression, whatever it fixes.
-The eval's labeled set and its rules are described in
-[test/eval/README.md](../../test/eval/README.md#the-name-matching-eval).
+The eval's labeled set, command and metrics are described there. The
+embedding arm's run leaves the table and threshold unchanged
+([§10](#10-embedding-arm-decision)).
 
 ## 9. Dependencies
 
@@ -235,3 +242,82 @@ The eval's labeled set and its rules are described in
 - Should a `go.sum` line ever match the host-neutrality check by
   chance, the fix is another module version, never an exclusion from
   the check.
+
+## 10. Embedding-arm decision
+
+Embeddings are **not adopted** for name matching. The embedding arm of
+the [name-matching eval](../../test/eval/README.md#the-name-matching-eval)
+is run once, in the default variant, against the live embedding
+sidecar, and does not meet the SR-10.4 adoption bar. The evidence is
+[`test/eval/results/b.4oh-name-eval.json`](../../test/eval/results/b.4oh-name-eval.json),
+written from a clean tree (`run.dirty` is `false`); every number below
+is copied from it.
+
+### The set
+
+The committed labeled set in [`test/eval/names/`](../../test/eval/names/),
+with its provenance record
+[`provenance.yaml`](../../test/eval/names/provenance.yaml). There is no
+shortfall.
+
+| category | queries | target | shortfall |
+|----------|--------:|-------:|----------:|
+| sound-alike | 31 | 15 | 0 |
+| transposition | 30 | 15 | 0 |
+| nickname | 32 | 15 | 0 |
+| partial-name | 30 | 15 | 0 |
+| overall | 123 | 100 | 0 |
+
+### The embedder and the threshold
+
+- **Embedder:** model `Qwen/Qwen3-Embedding-0.6B`, dimension 1024 (from
+  the results). The sidecar's `/info` reports `model_dtype` `float32`,
+  TEI `version` `1.9.4` and `model_sha` `null`; the results do not hold
+  these three, so they are recorded here by hand.
+- **Threshold:** `0.8308549784854009`, match `exact`. It is fixed
+  without labels, before any metric, from the 12546 distinct observed
+  query–poster similarities: the highest one whose neighbour total over
+  the 123 queries, counted before de-duplication, is at least the
+  phonetic+fuzzy candidate total. Target total 196 (mean
+  1.5934959349593496 per query); achieved total 196 (the same mean).
+  Texts are embedded raw, with no instruction prefix on either side.
+
+### Metrics
+
+Rates are rounded to four decimal places, halves up; the integer
+totals behind them are exact. Each rate cell is the rate, then its
+integer total over the category's queries.
+
+| category | PF top-5 | EMB top-5 | PF wrong-person | EMB wrong-person | PF candidates | EMB candidates |
+|----------|---------|-----------|-----------------|------------------|---------------|----------------|
+| sound-alike | 0.9677 (30/31) | 0.9677 (30/31) | 0.6774 (21/31) | 4.6452 (144/31) | 51 | 174 |
+| transposition | 1 (30/30) | 1 (30/30) | 0.6667 (20/30) | 2.2333 (67/30) | 50 | 97 |
+| nickname | 0.1875 (6/32) | 0.1875 (6/32) | 0.9063 (29/32) | 1.2813 (41/32) | 35 | 47 |
+| partial-name | 1 (30/30) | 1 (30/30) | 1 (30/30) | 1 (30/30) | 60 | 60 |
+| **overall** | **0.7805 (96/123)** | **0.7805 (96/123)** | **0.8130 (100/123)** | **2.2927 (282/123)** | 196 | 378 |
+
+PF is the phonetic+fuzzy arm; EMB is the embedding arm. A wrong-person
+total is the count of wrong-poster candidates.
+
+### The bar and the verdict
+
+- **Bar (SR-10.4, kept strict):** the embedding arm must raise the
+  overall top-5 hit rate by at least 5 points and must not raise the
+  overall wrong-person rate.
+- **Verdict:** `top5_delta_points` 0, `wrong_person_rate_delta`
+  1.4796747967479675, `top5_met` false, `wrong_person_met` false:
+  **not met**.
+- **Reason:** the appended neighbours introduce wrong persons — all of
+  them here — which the strict bar rejects. The per-query lists in the
+  evidence show 182 appended neighbours, none the correct poster, on 18
+  of the 123 queries. This does not mean embeddings never help name
+  matching; it means this variant, at a threshold matched to
+  phonetic+fuzzy's candidate volume, adds no correct poster to this set
+  and many wrong ones.
+
+### Consequence
+
+Nothing is built. Names have no rows or schema in the embeddings
+table, no poster operation calls the embedder, and the matcher has no
+nickname table (§1). No follow-up is filed, since the bar is not met.
+The scoring table and threshold are unchanged (§8).

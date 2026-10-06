@@ -762,6 +762,11 @@ so other runs written there stay local. What is kept and what is
 deleted follows the
 [Eval-output retention rule](../../docs/architecture/engineering-best-practices.md#eval-output-retention-rule).
 
+**Evidence.** The single embedding-arm run is committed as
+[`results/b.4oh-name-eval.json`](results/b.4oh-name-eval.json). Its
+numbers and the adoption decision are recorded in
+[name-matching.md §10](../../docs/architecture/name-matching.md#10-embedding-arm-decision).
+
 ## Tests
 
     go vet ./test/eval/...

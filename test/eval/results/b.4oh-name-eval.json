@@ -1,0 +1,3554 @@
+{
+  "schema": 1,
+  "run": {
+    "commit": "5e7c495467bfb03e1e1c79f56ec440f86262bcb3",
+    "dirty": false,
+    "started_at": "2026-10-06T12:34:14Z"
+  },
+  "set": {
+    "content_hash": "sha256:50c5bebfee8eb3d2b8f6b411ae498fae0cfa96921128615509e8d01fd7608aee",
+    "counts": {
+      "categories": [
+        {
+          "category": "sound-alike",
+          "count": 31,
+          "target": 15,
+          "shortfall": 0
+        },
+        {
+          "category": "transposition",
+          "count": 30,
+          "target": 15,
+          "shortfall": 0
+        },
+        {
+          "category": "nickname",
+          "count": 32,
+          "target": 15,
+          "shortfall": 0
+        },
+        {
+          "category": "partial-name",
+          "count": 30,
+          "target": 15,
+          "shortfall": 0
+        }
+      ],
+      "overall": 123,
+      "overall_target": 100,
+      "overall_shortfall": 0
+    }
+  },
+  "phonetic_fuzzy": {
+    "categories": [
+      {
+        "category": "sound-alike",
+        "queries": 31,
+        "top5_hit_rate": 0.967741935483871,
+        "wrong_person_rate": 0.6774193548387096,
+        "mean_candidates_per_query": 1.6451612903225807,
+        "top5_hits": 30,
+        "wrong_person_candidates": 21,
+        "candidates": 51
+      },
+      {
+        "category": "transposition",
+        "queries": 30,
+        "top5_hit_rate": 1,
+        "wrong_person_rate": 0.6666666666666666,
+        "mean_candidates_per_query": 1.6666666666666667,
+        "top5_hits": 30,
+        "wrong_person_candidates": 20,
+        "candidates": 50
+      },
+      {
+        "category": "nickname",
+        "queries": 32,
+        "top5_hit_rate": 0.1875,
+        "wrong_person_rate": 0.90625,
+        "mean_candidates_per_query": 1.09375,
+        "top5_hits": 6,
+        "wrong_person_candidates": 29,
+        "candidates": 35
+      },
+      {
+        "category": "partial-name",
+        "queries": 30,
+        "top5_hit_rate": 1,
+        "wrong_person_rate": 1,
+        "mean_candidates_per_query": 2,
+        "top5_hits": 30,
+        "wrong_person_candidates": 30,
+        "candidates": 60
+      }
+    ],
+    "overall": {
+      "queries": 123,
+      "top5_hit_rate": 0.7804878048780488,
+      "wrong_person_rate": 0.8130081300813008,
+      "mean_candidates_per_query": 1.5934959349593496,
+      "top5_hits": 96,
+      "wrong_person_candidates": 100,
+      "candidates": 196
+    }
+  },
+  "embedding": {
+    "variant": "default: the phonetic+fuzzy list unchanged, then the embedding-only neighbours (posters not in that list) at or above the threshold, by similarity descending, poster ID breaking ties (PRD Q17)",
+    "embedder": {
+      "model_id": "Qwen/Qwen3-Embedding-0.6B",
+      "dim": 1024
+    },
+    "threshold": {
+      "threshold": 0.8308549784854009,
+      "match": "exact",
+      "method": "label-free, fixed before any metric from the query-poster similarities and the phonetic+fuzzy candidate counts only. A poster's similarity to a query is the cosine of the query's vector with its best name's vector (0 when either vector has zero norm). Candidate thresholds: the 12546 distinct observed similarities. Neighbours: the posters at or above the threshold, counted before de-duplication (posters already in the phonetic+fuzzy list count). Chosen: the highest candidate whose neighbour total over 123 queries (196) is at least the phonetic+fuzzy total (196), compared on integer totals: an exact match. Embedding: raw text, with no instruction or prompt prefix on either side, sent the way recall's own embedder client (tei.Client, which name-eval uses) sends its queries and chunks; every poster name in its full display form (its parts joined by one space) and every query as written, neither case-folded, through the same Embed call, in sequential batches of at most 32 texts.",
+      "queries": 123,
+      "candidate_thresholds": 12546,
+      "target_total": 196,
+      "target_mean_per_query": 1.5934959349593496,
+      "achieved_total": 196,
+      "achieved_mean_per_query": 1.5934959349593496
+    },
+    "categories": [
+      {
+        "category": "sound-alike",
+        "queries": 31,
+        "top5_hit_rate": 0.967741935483871,
+        "wrong_person_rate": 4.645161290322581,
+        "mean_candidates_per_query": 5.612903225806452,
+        "top5_hits": 30,
+        "wrong_person_candidates": 144,
+        "candidates": 174
+      },
+      {
+        "category": "transposition",
+        "queries": 30,
+        "top5_hit_rate": 1,
+        "wrong_person_rate": 2.2333333333333334,
+        "mean_candidates_per_query": 3.2333333333333334,
+        "top5_hits": 30,
+        "wrong_person_candidates": 67,
+        "candidates": 97
+      },
+      {
+        "category": "nickname",
+        "queries": 32,
+        "top5_hit_rate": 0.1875,
+        "wrong_person_rate": 1.28125,
+        "mean_candidates_per_query": 1.46875,
+        "top5_hits": 6,
+        "wrong_person_candidates": 41,
+        "candidates": 47
+      },
+      {
+        "category": "partial-name",
+        "queries": 30,
+        "top5_hit_rate": 1,
+        "wrong_person_rate": 1,
+        "mean_candidates_per_query": 2,
+        "top5_hits": 30,
+        "wrong_person_candidates": 30,
+        "candidates": 60
+      }
+    ],
+    "overall": {
+      "queries": 123,
+      "top5_hit_rate": 0.7804878048780488,
+      "wrong_person_rate": 2.292682926829268,
+      "mean_candidates_per_query": 3.073170731707317,
+      "top5_hits": 96,
+      "wrong_person_candidates": 282,
+      "candidates": 378
+    }
+  },
+  "verdict": {
+    "rule": "met only if the embedding arm raises the overall top-5 hit rate by at least 5 percentage points over phonetic+fuzzy and does not raise the overall wrong-person rate (SR-10.4); decided on integer totals over the same queries",
+    "top5_delta_points": 0,
+    "wrong_person_rate_delta": 1.4796747967479675,
+    "top5_met": false,
+    "wrong_person_met": false,
+    "met": false
+  },
+  "per_query": [
+    {
+      "id": "sa-001",
+      "category": "sound-alike",
+      "text": "Jonn",
+      "label": "work:U0EXAMPLEV048",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-002",
+      "category": "sound-alike",
+      "text": "Merry",
+      "label": "work:U0EXAMPLEV065",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV046",
+          "name": "Jerry Mitchell",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV099",
+          "name": "Virginia Perry",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV065",
+          "name": "Mary Gutierrez",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-003",
+      "category": "sound-alike",
+      "text": "Wm",
+      "label": "work:U0EXAMPLEV101",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-004",
+      "category": "sound-alike",
+      "text": "Josef",
+      "label": "work:U0EXAMPLEV050",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV050",
+          "name": "Joseph Phillips",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-005",
+      "category": "sound-alike",
+      "text": "Richerd",
+      "label": "work:U0EXAMPLEV081",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-006",
+      "category": "sound-alike",
+      "text": "Charls",
+      "label": "work:U0EXAMPLEV017",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-007",
+      "category": "sound-alike",
+      "text": "Kristopher",
+      "label": "work:U0EXAMPLEV019",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV019",
+          "name": "Christopher Martin",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV018",
+          "name": "Christine Jackson",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8800721468541147,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.8748617734124939,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.8730171216053209,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.8714634917035786,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.8711111267900179,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8665461898784795,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV052",
+          "name": "Justin Turner",
+          "score": 0.8655315169054454,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV001",
+          "name": "Alexander Smith",
+          "score": 0.8636750374079294,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV089",
+          "name": "Scott Castillo",
+          "score": 0.8610500257535586,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.8600606618030016,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.8586084280804047,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV094",
+          "name": "Steven Ross",
+          "score": 0.8582572390168269,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8581865193114975,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV059",
+          "name": "Larry Stewart",
+          "score": 0.8569138289693456,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.8558206822024252,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.8549531807468327,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.8548075397221393,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV042",
+          "name": "James Baker",
+          "score": 0.8547195160915866,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.8546299315702824,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.8523941159197969,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.8512100659927461,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV098",
+          "name": "Tyler Jenkins",
+          "score": 0.8510774419762193,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV035",
+          "name": "Gary Torres",
+          "score": 0.8493009298691553,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV078",
+          "name": "Paul Watson",
+          "score": 0.849091937466957,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.8474073679342985,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV032",
+          "name": "Eric Allen",
+          "score": 0.846816410853325,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.8442647546846223,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV046",
+          "name": "Jerry Mitchell",
+          "score": 0.8431080368008304,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.8427548898174166,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.8421805720827333,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV093",
+          "name": "Stephen Long",
+          "score": 0.8419800095972032,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV068",
+          "name": "Michael Cooper",
+          "score": 0.8408677900736404,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV082",
+          "name": "Robert Bennett",
+          "score": 0.840703161362068,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV101",
+          "name": "William Sullivan",
+          "score": 0.8394916762111135,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV050",
+          "name": "Joseph Phillips",
+          "score": 0.8355118166712828,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV034",
+          "name": "Frank Wright",
+          "score": 0.834835381254353,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV073",
+          "name": "Nicholas Howard",
+          "score": 0.8345418715633253,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV008",
+          "name": "Ashley Davis",
+          "score": 0.8320890599656682,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-008",
+      "category": "sound-alike",
+      "text": "Elisabeth",
+      "label": "work:U0EXAMPLEV029",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV029",
+          "name": "Elizabeth Robinson",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV016",
+          "name": "Catherine Taylor",
+          "score": 0.8607916874864628,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV033",
+          "name": "Frances King",
+          "score": 0.8566090015711051,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV054",
+          "name": "Katherine Parker",
+          "score": 0.8448654183880006,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV099",
+          "name": "Virginia Perry",
+          "score": 0.8432284948602632,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV075",
+          "name": "Pamela Cox",
+          "score": 0.8394663926730837,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV031",
+          "name": "Emma Young",
+          "score": 0.8316303088213527,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV076",
+          "name": "Patricia Ward",
+          "score": 0.8310438651701759,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-009",
+      "category": "sound-alike",
+      "text": "Mathew",
+      "label": "work:U0EXAMPLEV066",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.8492094564826441,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.8458142179210391,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.8450599086582452,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV078",
+          "name": "Paul Watson",
+          "score": 0.842584751766132,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.8424137754532339,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8423622583133882,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8409721922246038,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8381646794619771,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV052",
+          "name": "Justin Turner",
+          "score": 0.8369729470010473,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.834969941048479,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.8334502499964292,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-010",
+      "category": "sound-alike",
+      "text": "Lynda",
+      "label": "work:U0EXAMPLEV061",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV061",
+          "name": "Linda Morales",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV020",
+          "name": "Cynthia Lee",
+          "score": 0.8515101610834117,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV072",
+          "name": "Nancy Kelly",
+          "score": 0.8421407467165093,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV015",
+          "name": "Carol Anderson",
+          "score": 0.8415450758891975,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV087",
+          "name": "Sandra Price",
+          "score": 0.8393817277192861,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV092",
+          "name": "Stephanie Myers",
+          "score": 0.83350282579171,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-011",
+      "category": "sound-alike",
+      "text": "Barbra",
+      "label": "work:U0EXAMPLEV009",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV009",
+          "name": "Barbara Rodriguez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-012",
+      "category": "sound-alike",
+      "text": "Pol",
+      "label": "work:U0EXAMPLEV078",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV078",
+          "name": "Paul Watson",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-013",
+      "category": "sound-alike",
+      "text": "Marc",
+      "label": "work:U0EXAMPLEV064",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV064",
+          "name": "Mark Rogers",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV065",
+          "name": "Mary Gutierrez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-014",
+      "category": "sound-alike",
+      "text": "Eduard",
+      "label": "work:U0EXAMPLEV028",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV028",
+          "name": "Edward Lewis",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-015",
+      "category": "sound-alike",
+      "text": "Andreu",
+      "label": "work:U0EXAMPLEV004",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV015",
+          "name": "Carol Anderson",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV096",
+          "name": "Thomas Jimenez",
+          "score": 0.8528695859087414,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.8494668636504145,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV044",
+          "name": "Jeffrey Rivera",
+          "score": 0.8493061433388812,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.8482711428303855,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.8468578080708676,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.8340302951475168,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-016",
+      "category": "sound-alike",
+      "text": "Bryan",
+      "label": "work:U0EXAMPLEV014",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV014",
+          "name": "Brian Wilson",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV052",
+          "name": "Justin Turner",
+          "score": 0.8869063527823129,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.8818590001925946,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.8758717398500507,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.8733564268575341,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.873168060749708,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV025",
+          "name": "Donald Sanchez",
+          "score": 0.8654132817342349,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV098",
+          "name": "Tyler Jenkins",
+          "score": 0.8645915370944132,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.861507253889888,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8599443997964604,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV035",
+          "name": "Gary Torres",
+          "score": 0.8587501763659297,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV042",
+          "name": "James Baker",
+          "score": 0.8584155888858268,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV046",
+          "name": "Jerry Mitchell",
+          "score": 0.8581968051575801,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8572518185323064,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.8563106907334167,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.855099942695689,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.8543725381734982,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.8526275874012317,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV032",
+          "name": "Eric Allen",
+          "score": 0.8523383898176372,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV001",
+          "name": "Alexander Smith",
+          "score": 0.8519087745127816,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.8516871709398207,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.8515441529104584,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.8512617704944898,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV044",
+          "name": "Jeffrey Rivera",
+          "score": 0.8495262826153981,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV043",
+          "name": "Jason Hall",
+          "score": 0.8495194921411706,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.84933510423654,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.8456490898652604,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV089",
+          "name": "Scott Castillo",
+          "score": 0.8446122082343234,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV094",
+          "name": "Steven Ross",
+          "score": 0.8383827676597493,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV021",
+          "name": "Daniel Perez",
+          "score": 0.8370921944475324,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.836549634529219,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8362212681758279,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV082",
+          "name": "Robert Bennett",
+          "score": 0.834792422665439,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV102",
+          "name": "Willie Coleman",
+          "score": 0.8336599335334637,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.8325402132201966,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV096",
+          "name": "Thomas Jimenez",
+          "score": 0.8321240955412115,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV059",
+          "name": "Larry Stewart",
+          "score": 0.8321192422320922,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-017",
+      "category": "sound-alike",
+      "text": "Dorthy",
+      "label": "work:U0EXAMPLEV027",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV027",
+          "name": "Dorothy Ramirez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-018",
+      "category": "sound-alike",
+      "text": "Sara",
+      "label": "work:U0EXAMPLEV088",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV088",
+          "name": "Sarah Alvarez",
+          "score": 0.94,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV087",
+          "name": "Sandra Price",
+          "score": 0.8652134276768396,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV090",
+          "name": "Sharon Sanders",
+          "score": 0.8565719676519469,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV030",
+          "name": "Emily Walker",
+          "score": 0.8493778591845966,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV054",
+          "name": "Katherine Parker",
+          "score": 0.8485801218785878,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV027",
+          "name": "Dorothy Ramirez",
+          "score": 0.8475251555156961,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV015",
+          "name": "Carol Anderson",
+          "score": 0.8442317681845557,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV095",
+          "name": "Susan Foster",
+          "score": 0.8434215456539643,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV075",
+          "name": "Pamela Cox",
+          "score": 0.842994747746771,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV047",
+          "name": "Jessica Carter",
+          "score": 0.8402231580938758,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV060",
+          "name": "Laura Morris",
+          "score": 0.8380869918080284,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV005",
+          "name": "Angela Jones",
+          "score": 0.8373211350513513,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV076",
+          "name": "Patricia Ward",
+          "score": 0.8364651094463912,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV092",
+          "name": "Stephanie Myers",
+          "score": 0.8350254208038734,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.8343296530486654,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV013",
+          "name": "Brenda Gonzalez",
+          "score": 0.8332048128156179,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV038",
+          "name": "Helen Flores",
+          "score": 0.8321731759136745,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-019",
+      "category": "sound-alike",
+      "text": "Hellen",
+      "label": "work:U0EXAMPLEV038",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV038",
+          "name": "Helen Flores",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-020",
+      "category": "sound-alike",
+      "text": "Bette",
+      "label": "work:U0EXAMPLEV011",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV011",
+          "name": "Betty Hernandez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-021",
+      "category": "sound-alike",
+      "text": "Karon",
+      "label": "work:U0EXAMPLEV053",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV053",
+          "name": "Karen Diaz",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV039",
+          "name": "Henry Green",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-022",
+      "category": "sound-alike",
+      "text": "Geoffrey",
+      "label": "work:U0EXAMPLEV044",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV044",
+          "name": "Jeffrey Rivera",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-023",
+      "category": "sound-alike",
+      "text": "Lesa",
+      "label": "work:U0EXAMPLEV062",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV062",
+          "name": "Lisa Murphy",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV028",
+          "name": "Edward Lewis",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV038",
+          "name": "Helen Flores",
+          "score": 0.834194711827854,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV020",
+          "name": "Cynthia Lee",
+          "score": 0.8309460861117954,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-024",
+      "category": "sound-alike",
+      "text": "Ryen",
+      "label": "work:U0EXAMPLEV085",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-025",
+      "category": "sound-alike",
+      "text": "Franck",
+      "label": "work:U0EXAMPLEV034",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV034",
+          "name": "Frank Wright",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV033",
+          "name": "Frances King",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-026",
+      "category": "sound-alike",
+      "text": "Garry",
+      "label": "work:U0EXAMPLEV035",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV035",
+          "name": "Gary Torres",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV059",
+          "name": "Larry Stewart",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.8354565891966373,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-027",
+      "category": "sound-alike",
+      "text": "Nicolas",
+      "label": "work:U0EXAMPLEV073",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV073",
+          "name": "Nicholas Howard",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV074",
+          "name": "Nicole Ramos",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8319533815327564,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "sa-028",
+      "category": "sound-alike",
+      "text": "Ana",
+      "label": "work:U0EXAMPLEV006",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-029",
+      "category": "sound-alike",
+      "text": "Erik",
+      "label": "work:U0EXAMPLEV032",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV032",
+          "name": "Eric Allen",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-030",
+      "category": "sound-alike",
+      "text": "Kimberley",
+      "label": "work:U0EXAMPLEV058",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV058",
+          "name": "Kimberly Reyes",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "sa-031",
+      "category": "sound-alike",
+      "text": "mycc",
+      "label": "work:U0EXAMPLEV071",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-001",
+      "category": "transposition",
+      "text": "Jamse",
+      "label": "work:U0EXAMPLEV042",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV042",
+          "name": "James Baker",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-002",
+      "category": "transposition",
+      "text": "Jhon",
+      "label": "work:U0EXAMPLEV048",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8437481949794567,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-003",
+      "category": "transposition",
+      "text": "Robret",
+      "label": "work:U0EXAMPLEV082",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV082",
+          "name": "Robert Bennett",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-004",
+      "category": "transposition",
+      "text": "Micheal",
+      "label": "work:U0EXAMPLEV068",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV068",
+          "name": "Michael Cooper",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV046",
+          "name": "Jerry Mitchell",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV069",
+          "name": "Michelle Peterson",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.8858333877037,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.854586965792578,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.8478436455837965,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.8440990792001531,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.8439747831879586,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8418544298727599,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV052",
+          "name": "Justin Turner",
+          "score": 0.8414491252631263,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.8407718694180671,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV098",
+          "name": "Tyler Jenkins",
+          "score": 0.8402110964943049,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.8395862860528982,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV001",
+          "name": "Alexander Smith",
+          "score": 0.839023090917761,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.83694564997453,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV042",
+          "name": "James Baker",
+          "score": 0.8367729125218731,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.8341272307970845,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8316086220001585,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.8315929198847248,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.8313958994184318,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.8308549784854009,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-005",
+      "category": "transposition",
+      "text": "Amry",
+      "label": "work:U0EXAMPLEV065",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV003",
+          "name": "Amy Williams",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV065",
+          "name": "Mary Gutierrez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-006",
+      "category": "transposition",
+      "text": "Willaim",
+      "label": "work:U0EXAMPLEV101",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV101",
+          "name": "William Sullivan",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV003",
+          "name": "Amy Williams",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV102",
+          "name": "Willie Coleman",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-007",
+      "category": "transposition",
+      "text": "Daivd",
+      "label": "work:U0EXAMPLEV022",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-008",
+      "category": "transposition",
+      "text": "Joesph",
+      "label": "work:U0EXAMPLEV050",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV050",
+          "name": "Joseph Phillips",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-009",
+      "category": "transposition",
+      "text": "Ricahrd",
+      "label": "work:U0EXAMPLEV081",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-010",
+      "category": "transposition",
+      "text": "Charels",
+      "label": "work:U0EXAMPLEV017",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-011",
+      "category": "transposition",
+      "text": "Thoams",
+      "label": "work:U0EXAMPLEV096",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV096",
+          "name": "Thomas Jimenez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-012",
+      "category": "transposition",
+      "text": "Chirstopher",
+      "label": "work:U0EXAMPLEV019",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV019",
+          "name": "Christopher Martin",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8425383045530737,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV050",
+          "name": "Joseph Phillips",
+          "score": 0.8377531702534508,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.8356125584255506,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.8344379716801612,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8311059871411481,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-013",
+      "category": "transposition",
+      "text": "Daneil",
+      "label": "work:U0EXAMPLEV021",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV021",
+          "name": "Daniel Perez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV041",
+          "name": "Jacob Nelson",
+          "score": 0.8677628254379023,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8652408686575017,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.8597684064076434,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.8463790083804119,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.8405721120427184,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.8394026944196344,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV042",
+          "name": "James Baker",
+          "score": 0.8387186426632423,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.8373274121775371,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.8372735315478147,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.8370532985521352,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.8363951288311001,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV059",
+          "name": "Larry Stewart",
+          "score": 0.8347417354429179,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.8331430959213881,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV001",
+          "name": "Alexander Smith",
+          "score": 0.8317859405774709,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV101",
+          "name": "William Sullivan",
+          "score": 0.8315190451456818,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.8309138419784796,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-014",
+      "category": "transposition",
+      "text": "Elizabeht",
+      "label": "work:U0EXAMPLEV029",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV029",
+          "name": "Elizabeth Robinson",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV099",
+          "name": "Virginia Perry",
+          "score": 0.8837076848351911,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV033",
+          "name": "Frances King",
+          "score": 0.8473282732018851,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV016",
+          "name": "Catherine Taylor",
+          "score": 0.8465073577168196,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV054",
+          "name": "Katherine Parker",
+          "score": 0.8418212602234898,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-015",
+      "category": "transposition",
+      "text": "Particia",
+      "label": "work:U0EXAMPLEV076",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV076",
+          "name": "Patricia Ward",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-016",
+      "category": "transposition",
+      "text": "Geroge",
+      "label": "work:U0EXAMPLEV036",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV036",
+          "name": "George Nguyen",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.836880120182712,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.8334804737928094,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.832189437317393,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "tr-017",
+      "category": "transposition",
+      "text": "Jennfier",
+      "label": "work:U0EXAMPLEV045",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV045",
+          "name": "Jennifer Campbell",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-018",
+      "category": "transposition",
+      "text": "Antohny",
+      "label": "work:U0EXAMPLEV007",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV049",
+          "name": "Jonathan Gomez",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-019",
+      "category": "transposition",
+      "text": "Barabra",
+      "label": "work:U0EXAMPLEV009",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV009",
+          "name": "Barbara Rodriguez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-020",
+      "category": "transposition",
+      "text": "Doanld",
+      "label": "work:U0EXAMPLEV025",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV025",
+          "name": "Donald Sanchez",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-021",
+      "category": "transposition",
+      "text": "Pual",
+      "label": "work:U0EXAMPLEV078",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV078",
+          "name": "Paul Watson",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-022",
+      "category": "transposition",
+      "text": "Deward",
+      "label": "work:U0EXAMPLEV028",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV028",
+          "name": "Edward Lewis",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV073",
+          "name": "Nicholas Howard",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV027",
+          "name": "Dorothy Ramirez",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-023",
+      "category": "transposition",
+      "text": "Anderw",
+      "label": "work:U0EXAMPLEV004",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV090",
+          "name": "Sharon Sanders",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV015",
+          "name": "Carol Anderson",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-024",
+      "category": "transposition",
+      "text": "Kenenth",
+      "label": "work:U0EXAMPLEV056",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-025",
+      "category": "transposition",
+      "text": "Maragret",
+      "label": "work:U0EXAMPLEV063",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV063",
+          "name": "Margaret Cook",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV064",
+          "name": "Mark Rogers",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-026",
+      "category": "transposition",
+      "text": "Josuha",
+      "label": "work:U0EXAMPLEV051",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-027",
+      "category": "transposition",
+      "text": "Keivn",
+      "label": "work:U0EXAMPLEV057",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-028",
+      "category": "transposition",
+      "text": "Brain",
+      "label": "work:U0EXAMPLEV014",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV014",
+          "name": "Brian Wilson",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV004",
+          "name": "Andrew Brown",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-029",
+      "category": "transposition",
+      "text": "Dorohty",
+      "label": "work:U0EXAMPLEV027",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV027",
+          "name": "Dorothy Ramirez",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "tr-030",
+      "category": "transposition",
+      "text": "Roanld",
+      "label": "work:U0EXAMPLEV083",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.7,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV025",
+          "name": "Donald Sanchez",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-001",
+      "category": "nickname",
+      "text": "jimmy",
+      "label": "work:U0EXAMPLEV042",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV003",
+          "name": "Amy Williams",
+          "score": 0.55,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV031",
+          "name": "Emma Young",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-002",
+      "category": "nickname",
+      "text": "johnny",
+      "label": "work:U0EXAMPLEV048",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-003",
+      "category": "nickname",
+      "text": "bobby",
+      "label": "work:U0EXAMPLEV082",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-004",
+      "category": "nickname",
+      "text": "micah",
+      "label": "work:U0EXAMPLEV068",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-005",
+      "category": "nickname",
+      "text": "marie",
+      "label": "work:U0EXAMPLEV065",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV017",
+          "name": "Charles Moore",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV065",
+          "name": "Mary Gutierrez",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-006",
+      "category": "nickname",
+      "text": "bell",
+      "label": "work:U0EXAMPLEV101",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV045",
+          "name": "Jennifer Campbell",
+          "score": 0.8117647058823529,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV078",
+          "name": "Paul Watson",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-007",
+      "category": "nickname",
+      "text": "dave",
+      "label": "work:U0EXAMPLEV022",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-008",
+      "category": "nickname",
+      "text": "jody",
+      "label": "work:U0EXAMPLEV050",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV023",
+          "name": "Deborah White",
+          "score": 0.55,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-009",
+      "category": "nickname",
+      "text": "dick",
+      "label": "work:U0EXAMPLEV081",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV070",
+          "name": "Mick Bailey",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-010",
+      "category": "nickname",
+      "text": "carl",
+      "label": "work:U0EXAMPLEV017",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV015",
+          "name": "Carol Anderson",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-011",
+      "category": "nickname",
+      "text": "tommy",
+      "label": "work:U0EXAMPLEV096",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-012",
+      "category": "nickname",
+      "text": "danny",
+      "label": "work:U0EXAMPLEV021",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV026",
+          "name": "Donna Clark",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-013",
+      "category": "nickname",
+      "text": "bessie",
+      "label": "work:U0EXAMPLEV029",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-014",
+      "category": "nickname",
+      "text": "mattie",
+      "label": "work:U0EXAMPLEV066",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV019",
+          "name": "Christopher Martin",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.65,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-015",
+      "category": "nickname",
+      "text": "patty",
+      "label": "work:U0EXAMPLEV076",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV011",
+          "name": "Betty Hernandez",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-016",
+      "category": "nickname",
+      "text": "georgie",
+      "label": "work:U0EXAMPLEV036",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV036",
+          "name": "George Nguyen",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-017",
+      "category": "nickname",
+      "text": "jenny",
+      "label": "work:U0EXAMPLEV045",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-018",
+      "category": "nickname",
+      "text": "lindy",
+      "label": "work:U0EXAMPLEV061",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV061",
+          "name": "Linda Morales",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-019",
+      "category": "nickname",
+      "text": "tony",
+      "label": "work:U0EXAMPLEV007",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV026",
+          "name": "Donna Clark",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-020",
+      "category": "nickname",
+      "text": "bobbie",
+      "label": "work:U0EXAMPLEV009",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-021",
+      "category": "nickname",
+      "text": "donnie",
+      "label": "work:U0EXAMPLEV025",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV024",
+          "name": "Dennis Harris",
+          "score": 0.65,
+          "kind": "typo"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV026",
+          "name": "Donna Clark",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-022",
+      "category": "nickname",
+      "text": "eddie",
+      "label": "work:U0EXAMPLEV028",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV023",
+          "name": "Deborah White",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.8473813442106067,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "nn-023",
+      "category": "nickname",
+      "text": "randy",
+      "label": "work:U0EXAMPLEV004",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-024",
+      "category": "nickname",
+      "text": "kenny",
+      "label": "work:U0EXAMPLEV056",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-025",
+      "category": "nickname",
+      "text": "peggy",
+      "label": "work:U0EXAMPLEV063",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-026",
+      "category": "nickname",
+      "text": "bryant",
+      "label": "work:U0EXAMPLEV014",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV013",
+          "name": "Brenda Gonzalez",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-027",
+      "category": "nickname",
+      "text": "hannah",
+      "label": "work:U0EXAMPLEV095",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-028",
+      "category": "nickname",
+      "text": "dora",
+      "label": "work:U0EXAMPLEV027",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-029",
+      "category": "nickname",
+      "text": "ronnie",
+      "label": "work:U0EXAMPLEV083",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-030",
+      "category": "nickname",
+      "text": "sally",
+      "label": "work:U0EXAMPLEV088",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-031",
+      "category": "nickname",
+      "text": "Bob",
+      "label": "work:U0EXAMPLEV082",
+      "phonetic_fuzzy": [],
+      "embedding_appended": []
+    },
+    {
+      "id": "nn-032",
+      "category": "nickname",
+      "text": "Liz",
+      "label": "work:U0EXAMPLEV029",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV029",
+          "name": "Elizabeth Robinson",
+          "score": 0.8083333333333333,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV028",
+          "name": "Edward Lewis",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV062",
+          "name": "Lisa Murphy",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": [
+        {
+          "poster_id": "work:U0EXAMPLEV053",
+          "name": "Karen Diaz",
+          "score": 0.8587871122537718,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV020",
+          "name": "Cynthia Lee",
+          "score": 0.84724090847046,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV030",
+          "name": "Emily Walker",
+          "score": 0.8439776192279042,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV060",
+          "name": "Laura Morris",
+          "score": 0.8422425951073648,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV027",
+          "name": "Dorothy Ramirez",
+          "score": 0.838335642318249,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV076",
+          "name": "Patricia Ward",
+          "score": 0.8366608052119254,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV092",
+          "name": "Stephanie Myers",
+          "score": 0.8358824579462274,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV075",
+          "name": "Pamela Cox",
+          "score": 0.8356829764054283,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV013",
+          "name": "Brenda Gonzalez",
+          "score": 0.835370237791573,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV005",
+          "name": "Angela Jones",
+          "score": 0.8321456491470487,
+          "kind": "embedding"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV061",
+          "name": "Linda Morales",
+          "score": 0.831395214621858,
+          "kind": "embedding"
+        }
+      ]
+    },
+    {
+      "id": "pn-001",
+      "category": "partial-name",
+      "text": "rob",
+      "label": "work:U0EXAMPLEV082",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV082",
+          "name": "Robert Bennett",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV029",
+          "name": "Elizabeth Robinson",
+          "score": 0.91875,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-002",
+      "category": "partial-name",
+      "text": "will",
+      "label": "work:U0EXAMPLEV101",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV102",
+          "name": "Willie Coleman",
+          "score": 0.9333333333333333,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV101",
+          "name": "William Sullivan",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV003",
+          "name": "Amy Williams",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.7,
+          "kind": "typo"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-003",
+      "category": "partial-name",
+      "text": "rich",
+      "label": "work:U0EXAMPLEV081",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV077",
+          "name": "Patrick Richardson",
+          "score": 0.92,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-004",
+      "category": "partial-name",
+      "text": "thom",
+      "label": "work:U0EXAMPLEV096",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV096",
+          "name": "Thomas Jimenez",
+          "score": 0.9333333333333333,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV022",
+          "name": "David Thompson",
+          "score": 0.925,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-005",
+      "category": "partial-name",
+      "text": "dan",
+      "label": "work:U0EXAMPLEV021",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV021",
+          "name": "Daniel Perez",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV026",
+          "name": "Donna Clark",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-006",
+      "category": "partial-name",
+      "text": "eliza",
+      "label": "work:U0EXAMPLEV029",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV029",
+          "name": "Elizabeth Robinson",
+          "score": 0.9277777777777778,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-007",
+      "category": "partial-name",
+      "text": "matt",
+      "label": "work:U0EXAMPLEV066",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV066",
+          "name": "Matthew Ortiz",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-008",
+      "category": "partial-name",
+      "text": "jenni",
+      "label": "work:U0EXAMPLEV045",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV045",
+          "name": "Jennifer Campbell",
+          "score": 0.93125,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV048",
+          "name": "John Roberts",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV006",
+          "name": "Anna Garcia",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-009",
+      "category": "partial-name",
+      "text": "ant",
+      "label": "work:U0EXAMPLEV007",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV007",
+          "name": "Anthony Miller",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-010",
+      "category": "partial-name",
+      "text": "don",
+      "label": "work:U0EXAMPLEV025",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV026",
+          "name": "Donna Clark",
+          "score": 0.93,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV025",
+          "name": "Donald Sanchez",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV012",
+          "name": "Brandon Lopez",
+          "score": 0.8115384615384615,
+          "kind": "substring"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-011",
+      "category": "partial-name",
+      "text": "ed",
+      "label": "work:U0EXAMPLEV028",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV028",
+          "name": "Edward Lewis",
+          "score": 0.9166666666666666,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.9142857142857143,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV071",
+          "name": "Mike Reed",
+          "score": 0.8111111111111111,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV023",
+          "name": "Deborah White",
+          "score": 0.6,
+          "kind": "phonetic"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV081",
+          "name": "Richard Wood",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-012",
+      "category": "partial-name",
+      "text": "ken",
+      "label": "work:U0EXAMPLEV056",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV056",
+          "name": "Kenneth Edwards",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-013",
+      "category": "partial-name",
+      "text": "josh",
+      "label": "work:U0EXAMPLEV051",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.9333333333333333,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-014",
+      "category": "partial-name",
+      "text": "kev",
+      "label": "work:U0EXAMPLEV057",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV057",
+          "name": "Kevin Collins",
+          "score": 0.93,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-015",
+      "category": "partial-name",
+      "text": "ron",
+      "label": "work:U0EXAMPLEV083",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV090",
+          "name": "Sharon Sanders",
+          "score": 0.8107142857142857,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.6,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-016",
+      "category": "partial-name",
+      "text": "tim",
+      "label": "work:U0EXAMPLEV097",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV097",
+          "name": "Timothy Powell",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-017",
+      "category": "partial-name",
+      "text": "jess",
+      "label": "work:U0EXAMPLEV047",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV047",
+          "name": "Jessica Carter",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-018",
+      "category": "partial-name",
+      "text": "jeff",
+      "label": "work:U0EXAMPLEV044",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV044",
+          "name": "Jeffrey Rivera",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-019",
+      "category": "partial-name",
+      "text": "ry",
+      "label": "work:U0EXAMPLEV085",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV085",
+          "name": "Ryan Ruiz",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV035",
+          "name": "Gary Torres",
+          "score": 0.8090909090909091,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV039",
+          "name": "Henry Green",
+          "score": 0.8090909090909091,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.8083333333333333,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV059",
+          "name": "Larry Stewart",
+          "score": 0.8076923076923077,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV046",
+          "name": "Jerry Mitchell",
+          "score": 0.8071428571428572,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV065",
+          "name": "Mary Gutierrez",
+          "score": 0.8071428571428572,
+          "kind": "substring"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV099",
+          "name": "Virginia Perry",
+          "score": 0.8071428571428572,
+          "kind": "substring"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-020",
+      "category": "partial-name",
+      "text": "nic",
+      "label": "work:U0EXAMPLEV073",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV074",
+          "name": "Nicole Ramos",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV073",
+          "name": "Nicholas Howard",
+          "score": 0.91875,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-021",
+      "category": "partial-name",
+      "text": "ash",
+      "label": "work:U0EXAMPLEV008",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV008",
+          "name": "Ashley Davis",
+          "score": 0.925,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV051",
+          "name": "Joshua Evans",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-022",
+      "category": "partial-name",
+      "text": "kim",
+      "label": "work:U0EXAMPLEV058",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV058",
+          "name": "Kimberly Reyes",
+          "score": 0.91875,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-023",
+      "category": "partial-name",
+      "text": "ray",
+      "label": "work:U0EXAMPLEV079",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV079",
+          "name": "Raymond Brooks",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV083",
+          "name": "Ronald Gray",
+          "score": 0.8136363636363636,
+          "kind": "substring"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-024",
+      "category": "partial-name",
+      "text": "sam",
+      "label": "work:U0EXAMPLEV086",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV086",
+          "name": "Samuel Hughes",
+          "score": 0.925,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-025",
+      "category": "partial-name",
+      "text": "deb",
+      "label": "work:U0EXAMPLEV023",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV023",
+          "name": "Deborah White",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-026",
+      "category": "partial-name",
+      "text": "ben",
+      "label": "work:U0EXAMPLEV010",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV082",
+          "name": "Robert Bennett",
+          "score": 0.9214285714285714,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV010",
+          "name": "Benjamin Martinez",
+          "score": 0.91875,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-027",
+      "category": "partial-name",
+      "text": "sha",
+      "label": "work:U0EXAMPLEV090",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV090",
+          "name": "Sharon Sanders",
+          "score": 0.925,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-028",
+      "category": "partial-name",
+      "text": "greg",
+      "label": "work:U0EXAMPLEV037",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV037",
+          "name": "Gregory Hill",
+          "score": 0.9285714285714286,
+          "kind": "prefix"
+        },
+        {
+          "poster_id": "work:U0EXAMPLEV036",
+          "name": "George Nguyen",
+          "score": 0.55,
+          "kind": "phonetic"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-029",
+      "category": "partial-name",
+      "text": "shirl",
+      "label": "work:U0EXAMPLEV091",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV091",
+          "name": "Shirley Patel",
+          "score": 0.9357142857142857,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    },
+    {
+      "id": "pn-030",
+      "category": "partial-name",
+      "text": "angel",
+      "label": "work:U0EXAMPLEV005",
+      "phonetic_fuzzy": [
+        {
+          "poster_id": "work:U0EXAMPLEV005",
+          "name": "Angela Jones",
+          "score": 0.9416666666666667,
+          "kind": "prefix"
+        }
+      ],
+      "embedding_appended": []
+    }
+  ]
+}
