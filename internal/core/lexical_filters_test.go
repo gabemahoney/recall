@@ -42,7 +42,7 @@ func runLexicalFilterF(t *testing.T, h *testkit.Handle, spec core.FilterSpec, te
 		K:      k,
 		Text:   text,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Query(lexical, %q): %v", text, err)
 	}
@@ -407,7 +407,7 @@ func TestLexicalFilters_NegativeFilterEmptyNilError(t *testing.T) {
 		Filter: f,
 		Text:   testkit.TokenBeacon,
 		Mode:   coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}

@@ -150,7 +150,7 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 			if down {
 				opts = append(opts, core.WithAvailability(&stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}))
 			}
-			p, err := core.QueryPage(ctx, h.Store, req, opts...)
+			p, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, opts...)
 			return p != nil, err
 		}
 	}
@@ -168,7 +168,7 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 				gate.Close()
 				opts = append(opts, core.WithIngestAvailability(gate))
 			}
-			res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{Ref: ref, Tags: []string{tag}}, opts...)
+			res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{Ref: ref, Tags: []string{tag}}, testkit.OpenVisibility, opts...)
 			return !reflect.DeepEqual(res, core.AnnotateResult{}), err
 		}
 	}
@@ -217,7 +217,7 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 	states := accessStatesA(t)
 
 	// A continuation token issued while the directory was open.
-	first, err := core.QueryPage(ctx, h.Store, browseCaptureRequest(t, 1, 100))
+	first, err := core.QueryPage(ctx, h.Store, browseCaptureRequest(t, 1, 100), testkit.OpenVisibility)
 	if err != nil || first.NextCursor == nil {
 		t.Fatalf("issue an open-mode cursor: page %+v, err %v", first, err)
 	}
@@ -293,31 +293,27 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 		run  func() error
 	}{
 		{"query page with an invalid page size", func() error {
-			_, err := core.QueryPage(ctx, nil, core.PageRequest{K: -1, KHasValue: true}, core.WithDeployment(d))
+			_, err := core.QueryPage(ctx, nil, core.PageRequest{K: -1, KHasValue: true}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
 		{"query page with a malformed cursor", func() error {
-			_, err := core.QueryPage(ctx, nil, core.PageRequest{Cursor: "not-a-cursor"}, core.WithDeployment(d))
+			_, err := core.QueryPage(ctx, nil, core.PageRequest{Cursor: "not-a-cursor"}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
 		{"bare query with no store", func() error {
-			_, err := core.Query(ctx, nil, core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, core.WithDeployment(d))
+			_, err := core.Query(ctx, nil, core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
 		{"annotate with nothing to attach and no store", func() error {
-			_, err := core.Annotate(ctx, nil, core.AnnotateRequest{Ref: core.ItemRefByID(-1)}, core.WithWriteDeployment(d))
+			_, err := core.Annotate(ctx, nil, core.AnnotateRequest{Ref: core.ItemRefByID(-1)}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 		{"query page state-dir form", func() error {
-			_, err := core.QueryPageStateDir(ctx, emptyDir, core.PageRequest{Mode: coretype.RetrievalModeBrowse}, core.WithDeployment(d))
-			return err
-		}},
-		{"query state-dir form", func() error {
-			_, err := core.QueryStateDir(ctx, emptyDir, core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}, core.WithDeployment(d))
+			_, err := core.QueryPageStateDir(ctx, emptyDir, core.PageRequest{Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
 		{"annotate state-dir form", func() error {
-			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, core.WithWriteDeployment(d))
+			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 	}

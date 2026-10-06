@@ -33,7 +33,7 @@ import (
 // loadFakeDrainedForCLI loads the corpus with the fake embedder and
 // drains the embed queue to completion so the SQLite embeddings table
 // is populated before the CLI opens the store. The CLI opens its own
-// *store.Store via QueryStateDir — it does NOT reuse the testkit
+// *store.Store via QueryPageStateDir — it does NOT reuse the testkit
 // Handle's Store — so the vectors must live in the on-disk DB for the
 // semantic KNN to return matches. Every semantic CLI e2e case shares
 // this posture; a change (e.g. partial drain) is a one-line edit here.

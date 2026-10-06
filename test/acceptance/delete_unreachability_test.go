@@ -171,14 +171,14 @@ func TestAcceptance_DeleteUnreachabilityMatrix(t *testing.T) {
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, deleteReachDeletedExternalID),
 		Tags:    []string{deleteReachDeletedTag},
 		Entries: []core.AnnotateEntry{{Key: deleteReachDeletedKVK, Value: deleteReachDeletedKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (deleted): %v", err)
 	}
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, deleteReachSiblingExternalID),
 		Tags:    []string{deleteReachSiblingTag},
 		Entries: []core.AnnotateEntry{{Key: deleteReachSiblingKVK, Value: deleteReachSiblingKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (sibling): %v", err)
 	}
 
@@ -339,7 +339,7 @@ func TestAcceptance_DeleteUnreachabilityMatrix(t *testing.T) {
 		spec := spec
 		t.Run("deleted_absent/browse/"+name, func(t *testing.T) {
 			req := makeDeleteQueryReq(t, spec, "", coretype.RetrievalModeBrowse, 50)
-			envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+			envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 			if err != nil {
 				t.Fatalf("core.Query browse+%s: %v", name, err)
 			}
@@ -460,7 +460,7 @@ func makeDeleteQueryReq(t *testing.T, spec core.FilterSpec, text string, mode co
 // item ID directly.
 func itemIDInResults(t *testing.T, h *testkit.Handle, req core.QueryRequest, wantItemID int64) bool {
 	t.Helper()
-	envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+	envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}

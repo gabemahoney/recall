@@ -105,7 +105,7 @@ func TestAnnotate_ByInternalIDAttachesTagsAndEntries(t *testing.T) {
 		Ref:     core.ItemRefByID(target.ID),
 		Tags:    []string{"urgent"},
 		Entries: []core.AnnotateEntry{{Key: "owner", Value: "alice"}},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Annotate: %v", err)
 	}
@@ -189,14 +189,14 @@ func TestAnnotate_BothReferenceFormsLandOnSameSet(t *testing.T) {
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(target.ID),
 		Tags: []string{"by-id-tag"},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("Annotate by ID: %v", err)
 	}
 	// Second call: (source, external ID) form on the same item.
 	res, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:  core.ItemRefByExternal(target.Source, target.ExternalID),
 		Tags: []string{"by-ext-tag"},
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Annotate by external: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestAnnotate_BothKindsInOneCallAtomic(t *testing.T) {
 			{Key: "assignee", Value: "bob"},
 			{Key: "component", Value: "auth"},
 		},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("Annotate: %v", err)
 	}
 
@@ -270,7 +270,7 @@ func TestAnnotate_NotFoundTaxonomy(t *testing.T) {
 		_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByID(9_999_999),
 			Tags: []string{"nope"},
-		})
+		}, testkit.OpenVisibility)
 		if err == nil {
 			t.Fatalf("Annotate: expected error, got nil")
 		}
@@ -290,7 +290,7 @@ func TestAnnotate_NotFoundTaxonomy(t *testing.T) {
 		_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByExternal(testkit.SourceSlackfake, "no-such-external-id-xyz"),
 			Tags: []string{"nope"},
-		})
+		}, testkit.OpenVisibility)
 		if err == nil {
 			t.Fatalf("Annotate: expected error, got nil")
 		}
@@ -318,7 +318,7 @@ func TestAnnotate_NotFoundTaxonomy(t *testing.T) {
 		_, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByExternal("bogus-source-2b", real.ExternalID),
 			Tags: []string{"nope"},
-		})
+		}, testkit.OpenVisibility)
 		if err == nil {
 			t.Fatalf("Annotate: expected error, got nil")
 		}

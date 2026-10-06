@@ -726,7 +726,13 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		// start. Core runs it before everything else, the availability
 		// gate included; open mode is a no-op.
 		opts = append(opts, core.WithDeployment(rt.Deployment))
-		return core.QueryPage(ctx, rt.Store, req, opts...)
+		// SR-12.1 visibility decision: this is the MCP surface's one seam
+		// for it. Until callers are resolved (Epics 12-13 substitute the
+		// caller's decision here) every query passes the explicit open
+		// decision. The binding only chooses the decision; core enforces
+		// it, and the access gate above still runs first.
+		vis := core.OpenVisibility()
+		return core.QueryPage(ctx, rt.Store, req, vis, opts...)
 	}
 }
 
@@ -749,7 +755,12 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
-		return core.Annotate(ctx, rt.Store, req, opts...)
+		// SR-12.1 visibility decision: the MCP annotate's one seam for
+		// it. Until callers are resolved (Epics 12-13 substitute the
+		// caller's decision here) it is the explicit open decision. Core
+		// enforces it, after the access gate above.
+		vis := core.OpenVisibility()
+		return core.Annotate(ctx, rt.Store, req, vis, opts...)
 	}
 }
 
@@ -782,7 +793,12 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 // mode (absent in open mode), never a state resolved later.
 func buildStatusClosure(prov core.StatusProvider, dep core.Deployment) func(ctx context.Context) availability.Status {
 	return func(ctx context.Context) availability.Status {
-		return core.Status(ctx, prov, core.WithStatusDeployment(dep))
+		// SR-12.1 visibility decision: the MCP status's one seam for it.
+		// Until callers are resolved (Epics 12-13 substitute the caller's
+		// decision here) it is the explicit open decision, under which
+		// status is unchanged.
+		vis := core.OpenVisibility()
+		return core.Status(ctx, prov, vis, core.WithStatusDeployment(dep))
 	}
 }
 

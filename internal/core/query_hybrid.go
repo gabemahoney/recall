@@ -61,7 +61,11 @@ import (
 // issued (trivial-empty filter, empty candidates). The returned []int64
 // is the semantic leg's filtered candidate population, passed through
 // unchanged for the direct chunk legs (see querySemanticWithVec).
-func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, []float32, []int64, error) {
+//
+// restr (the converted visibility decision) is passed to both legs, so
+// both rank the same visible population and fusion never sees an
+// invisible item.
+func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, []float32, []int64, error) {
 	// Precondition: hybrid's semantic leg needs an embedder. Surface
 	// the SAME sentinel a bare semantic query would (ErrEmbedderNot-
 	// Configured) so unit tests that omit the option get a legible
@@ -124,7 +128,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// (SR-9 single-embed invariant). We capture the returned vector so
 	// the caller (Query) can pass it to appendChunkSemanticHits for the
 	// hybrid chunk KNN leg — no second EmbedOne is needed.
-	semHits, queryVec, candIDs, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
+	semHits, queryVec, candIDs, err := querySemanticWithVec(ctx, s, emb, req, restr, retrievalLimit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("core.queryHybrid: semantic leg: %w", err)
 	}
@@ -138,7 +142,7 @@ func queryHybrid(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 	// preserved for pure lexical mode, which continues to dispatch
 	// through queryLexical unchanged. Decision recorded on
 	// t2.o7w.id.ot.
-	lexHits, err := queryLexicalAny(ctx, s, req, retrievalLimit)
+	lexHits, err := queryLexicalAny(ctx, s, req, restr, retrievalLimit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("core.queryHybrid: lexical leg: %w", err)
 	}

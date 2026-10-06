@@ -47,7 +47,7 @@ import (
 // second call shape.
 func runQueryM(t *testing.T, h *testkit.Handle, req core.QueryRequest, opts ...core.QueryOption) ([]coretype.Envelope, error) {
 	t.Helper()
-	return core.Query(context.Background(), h.Store, req, opts...)
+	return core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, opts...)
 }
 
 // pendingRowM mirrors one pending_work row for before/after diffing.

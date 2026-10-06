@@ -37,6 +37,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 const (
@@ -148,7 +149,7 @@ func TestSemantic_SupersededCandidateDoesNotHideEmbeddedOnes(t *testing.T) {
 				for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
 					envs, err := core.Query(context.Background(), s, core.QueryRequest{
 						Filter: f, K: 10, Text: queryUP, Mode: mode,
-					}, core.WithEmbedder(unitEmbedderCA{}))
+					}, testkit.OpenVisibility, core.WithEmbedder(unitEmbedderCA{}))
 					if err != nil {
 						t.Fatalf("%s: core.Query: %v", mode, err)
 					}
@@ -211,7 +212,7 @@ func TestQueryPage_MaxTotalPastVec0KLimit(t *testing.T) {
 						}()
 						page, err := core.QueryPage(context.Background(), s, core.PageRequest{
 							Filter: f, Text: queryUP, Mode: mode, MaxTotal: tc.maxTotal,
-						}, core.WithEmbedder(unitEmbedderCA{}))
+						}, testkit.OpenVisibility, core.WithEmbedder(unitEmbedderCA{}))
 						if err != nil {
 							t.Fatalf("QueryPage(max_total=%d): %v", tc.maxTotal, err)
 						}

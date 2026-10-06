@@ -78,9 +78,24 @@ package core
 // taken over the admissible chunks, as on the item legs, rather than
 // spent on chunks admission then rejects. The chunk KNN leg's top-k is
 // therefore final. The chunk FTS leg can still suppress an admissible
-// chunk whose passing constituents do not token-match, so with a
-// restriction it fetches its ranked list uncapped and admits k at a
-// time until k slots fill (appendChunkLexicalHits).
+// chunk whose passing constituents do not token-match, so with --author
+// or a --filter pair (chunkAdmissionFiltered) it fetches its ranked list
+// uncapped and admits k at a time until k slots fill
+// (appendChunkLexicalHits).
+//
+// # Visibility (SR-12.4 items 6-8)
+//
+// A chunk is visible if and only if its conversation is. Both legs push
+// the converted visibility decision into the same store calls as the
+// filters above: on the chunk's own (source, scope) in
+// LexicalSearchChunks and ListChunkIDs, before ranking, LIMIT and the KNN
+// top-k, so an invisible chunk never takes a slot or counts toward k; per
+// constituent through the ConstituentFilter (chunkConstituentFilter), which
+// a restricted decision always produces; and in every hydration read
+// (ChunksByIDsWithin, ReadDirectChunkSnapshot), so no chunk text, topic
+// summary or constituent from an invisible conversation is returned even
+// for an invisible ID. Under the open decision none of these adds SQL, so
+// open-mode chunk results are unchanged.
 //
 // Depth caveat: --after / --before alone add no restriction (the
 // chunk-level span overlap only), so a hit left with no admitted
@@ -139,14 +154,22 @@ import (
 //
 // k is the leg's depth: it fills at most k slots, walking the FTS ranking
 // in order, where a slot is one hit that is admitted (a new envelope) or
-// already represented in envs (deduplicated). Without a constituent
-// restriction (cf == nil) the store's LIMIT k is that cap, so every
-// returned hit is considered. With one (--author or a --filter pair), the
-// store keeps only chunks with a passing constituent, but the token-
-// precision intersection can still suppress a hit, so the ranked list is
-// fetched uncapped and hydrated k hits at a time until k slots fill or the
-// list runs out. That mirrors queryLexicalImpl's cap-after-filtering, and
-// hydration stops as soon as k slots fill.
+// already represented in envs (deduplicated). Without --author or a
+// --filter pair, admission cannot suppress a hit beyond what it does
+// unfiltered, so the store's LIMIT k is that cap and every returned hit is
+// considered. With one, the store keeps only chunks with a passing
+// constituent (cf), but the token-precision intersection can still
+// suppress a hit, so the ranked list is fetched uncapped and hydrated k
+// hits at a time until k slots fill or the list runs out. That mirrors
+// queryLexicalImpl's cap-after-filtering, and hydration stops as soon as k
+// slots fill.
+//
+// restr, the converted visibility decision (SR-12.4 item 7), restricts
+// the FTS candidate chunks on their own (source, scope) in the same
+// statement as MATCH, so an invisible chunk never takes a rank, a LIMIT
+// slot or a leg slot; every hydration read takes it too, so no chunk row,
+// constituent or topic summary from an invisible conversation is
+// returned. cf, when non-nil, carries it per constituent as well.
 func appendChunkLexicalHits(
 	ctx context.Context,
 	s *store.Store,
@@ -156,6 +179,7 @@ func appendChunkLexicalHits(
 	k int,
 	anyToken bool,
 	cf *store.ConstituentFilter,
+	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, error) {
 	// Trivial-empty short-circuit mirrors the item legs: an After>Before
 	// filter admits no constituent, so skip the FTS scan entirely.
@@ -164,14 +188,15 @@ func appendChunkLexicalHits(
 	}
 
 	lf := store.ListFilter{
-		Source: req.Filter.source,
-		Scope:  req.Filter.scope,
-		After:  req.Filter.after,
-		Before: req.Filter.before,
+		Source:        req.Filter.source,
+		Scope:         req.Filter.scope,
+		After:         req.Filter.after,
+		Before:        req.Filter.before,
+		Conversations: restr,
 	}
 
 	limit := k
-	if cf != nil {
+	if chunkAdmissionFiltered(req.Filter) {
 		limit = 0
 	}
 	ftsHits, err := s.LexicalSearchChunks(ctx, req.Text, lf, cf, limit, anyToken)
@@ -194,7 +219,7 @@ func appendChunkLexicalHits(
 	slots := k
 	for start := 0; start < len(ftsHits) && slots > 0; start += k {
 		window := ftsHits[start:min(start+k, len(ftsHits))]
-		newEnvs, slots, err = appendChunkLexicalWindow(ctx, s, req, mode, window, existingChunkMinIDs, queryTokens, newEnvs, slots)
+		newEnvs, slots, err = appendChunkLexicalWindow(ctx, s, req, mode, window, existingChunkMinIDs, queryTokens, newEnvs, slots, restr)
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +235,8 @@ func appendChunkLexicalHits(
 // hits and appends each admitted hit's envelope to newEnvs, spending one of
 // the remaining slots per hit that is admitted or already represented in
 // existingChunkMinIDs, in rank order, and stopping when none remain. It
-// returns the extended newEnvs and the slots left.
+// returns the extended newEnvs and the slots left. restr restricts every
+// chunk and item read (see appendChunkLexicalHits).
 func appendChunkLexicalWindow(
 	ctx context.Context,
 	s *store.Store,
@@ -221,6 +247,7 @@ func appendChunkLexicalWindow(
 	queryTokens []string,
 	newEnvs []coretype.Envelope,
 	slots int,
+	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, int, error) {
 	windowIDs := make([]int64, 0, len(window))
 	for _, h := range window {
@@ -230,8 +257,9 @@ func appendChunkLexicalWindow(
 	// Preliminary chunk-row fetch (constituent IDs only, no item reads):
 	// used solely to compute newChunkIDs for dedup against existing
 	// envelopes. Constituent membership is write-once after chunk
-	// creation, so reading it outside the snapshot is safe here.
-	allChunks, err := s.ChunksByIDs(ctx, windowIDs)
+	// creation, so reading it outside the snapshot is safe here. Read
+	// under restr like every other chunk read on the query path.
+	allChunks, err := s.ChunksByIDsWithin(ctx, windowIDs, restr)
 	if err != nil {
 		return nil, 0, fmt.Errorf("core.appendChunkLexicalHits: hydrate chunk rows: %w", err)
 	}
@@ -261,7 +289,7 @@ func appendChunkLexicalWindow(
 		items  map[int64]coretype.Item
 	)
 	if len(newChunkIDs) > 0 {
-		chunks, items, err = s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs())
+		chunks, items, err = s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs(), restr)
 		if err != nil {
 			return nil, 0, fmt.Errorf("core.appendChunkLexicalHits: snapshot read: %w", err)
 		}
@@ -333,8 +361,16 @@ func appendChunkLexicalWindow(
 // no filter dimension active every constituent passes.
 //
 // cf is the constituent restriction from chunkConstituentFilter (nil when
-// neither --author nor a --filter pair is active). It narrows the KNN
-// candidate set, so the top-k is taken over admissible chunks only.
+// neither --author nor a --filter pair is active and the decision is
+// open). It narrows the KNN candidate set, so the top-k is taken over
+// admissible chunks only.
+//
+// restr, the converted visibility decision (SR-12.4 item 8), restricts the
+// KNN candidate chunks (ListChunkIDs) on their own (source, scope) before
+// the top-k, so the KNN depth counts visible chunks only and pages past
+// the vector index's per-statement limit within them; every hydration
+// read takes it too. A restricted-empty decision yields no candidates, so
+// the leg returns before any vector read.
 func appendChunkSemanticHits(
 	ctx context.Context,
 	s *store.Store,
@@ -344,6 +380,7 @@ func appendChunkSemanticHits(
 	envs []coretype.Envelope,
 	k int,
 	cf *store.ConstituentFilter,
+	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, error) {
 	// Resolve the KNN candidate chunk IDs before ranking, as querySemantic
 	// resolves its candidate items: chunk-level source, scope and time-span
@@ -352,10 +389,11 @@ func appendChunkSemanticHits(
 	// passing constituent and admission below suppresses none; with
 	// --after / --before alone it can (file header, "Depth caveat").
 	lf := store.ListFilter{
-		Source: req.Filter.source,
-		Scope:  req.Filter.scope,
-		After:  req.Filter.after,
-		Before: req.Filter.before,
+		Source:        req.Filter.source,
+		Scope:         req.Filter.scope,
+		After:         req.Filter.after,
+		Before:        req.Filter.before,
+		Conversations: restr,
 	}
 	candidateChunkIDs, err := s.ListChunkIDs(ctx, lf, cf)
 	if err != nil {
@@ -384,8 +422,9 @@ func appendChunkSemanticHits(
 
 	// Preliminary chunk-row fetch (constituent IDs only, no item reads):
 	// used solely to compute newChunkIDs for dedup. Constituent
-	// membership is write-once after chunk creation.
-	allChunks, err := s.ChunksByIDs(ctx, allChunkIDs)
+	// membership is write-once after chunk creation. Read under restr like
+	// every other chunk read on the query path.
+	allChunks, err := s.ChunksByIDsWithin(ctx, allChunkIDs, restr)
 	if err != nil {
 		return nil, fmt.Errorf("core.appendChunkSemanticHits: hydrate chunk rows: %w", err)
 	}
@@ -413,7 +452,7 @@ func appendChunkSemanticHits(
 	// buildChunkEnvelope). Items for filtered-out duplicate chunks are
 	// not fetched (over-hydration fix). Annotations are hydrated in the
 	// same snapshot only when pair predicates need them for admission.
-	chunks, items, err := s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs())
+	chunks, items, err := s.ReadDirectChunkSnapshot(ctx, newChunkIDs, req.Filter.HasPairs(), restr)
 	if err != nil {
 		return nil, fmt.Errorf("core.appendChunkSemanticHits: snapshot read: %w", err)
 	}
@@ -523,13 +562,24 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 	return matched
 }
 
+// chunkAdmissionFiltered reports whether f has a dimension that SR-5.2
+// chunk admission evaluates per constituent beyond what the chunk-level
+// pre-filter already decides: --author or a --filter pair. Source and
+// scope cannot fail a constituent (WriteChunk keeps a chunk's constituents
+// in its source and scope), and time alone keeps the chunk-level span
+// overlap (file header, "Depth caveat"). The visibility decision is not a
+// dimension here: it never changes which constituents admission passes.
+func chunkAdmissionFiltered(f Filter) bool {
+	return f.author != "" || f.HasPairs()
+}
+
 // chunkConstituentFilter builds the SR-5.2 filter-first restriction both
 // direct chunk legs push into their store call: only chunks with >= 1
 // constituent passing every active filter on its own are candidates (file
-// header, "Filter-first retrieval"). It returns nil — no restriction, so
-// the store issues its unrestricted SQL — unless --author or a --filter
-// pair is active; source and scope cannot fail a constituent, and time
-// alone keeps the chunk-level span overlap.
+// header, "Filter-first retrieval"). Under the open decision it returns
+// nil — no restriction, so the store issues its unrestricted SQL — unless
+// --author or a --filter pair is active; source and scope cannot fail a
+// constituent, and time alone keeps the chunk-level span overlap.
 //
 // First-class dimensions (source, scope, after, before, author) are
 // evaluated per constituent in SQL. Pair predicates are evaluated only in
@@ -537,22 +587,43 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 // items passing every filter. passingIDs is that population when the item
 // semantic leg already resolved it (semantic and hybrid modes); when nil it
 // is resolved here through the same filteredItems path.
-func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, passingIDs []int64) (*store.ConstituentFilter, error) {
-	if f.TrivialEmpty() || (f.author == "" && !f.HasPairs()) {
+//
+// restr, the converted visibility decision (SR-12.4 item 7), rides on the
+// filter's Items as the per-constituent conversation restriction, so it
+// intersects with every other constituent predicate and with ItemIDs.
+// Under a restricted decision a filter is returned even with no --author
+// or pair active: it then carries the conversation restriction alone (no
+// time predicate, so the time-only span-overlap behaviour is the same as
+// under open). The legs also restrict the chunk rows themselves on their
+// own (source, scope); the per-constituent check is the same decision
+// applied to the constituents. With pairs, ItemIDs is never nil: an empty
+// passing population (for example under a restricted-empty decision)
+// yields a present, empty set, which admits no chunk, never "no filter".
+func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, restr store.ConversationRestriction, passingIDs []int64) (*store.ConstituentFilter, error) {
+	if f.TrivialEmpty() {
 		return nil, nil
 	}
+	if !chunkAdmissionFiltered(f) {
+		if !restr.IsRestricted() {
+			return nil, nil
+		}
+		return &store.ConstituentFilter{Items: store.ListFilter{Conversations: restr}}, nil
+	}
 	cf := &store.ConstituentFilter{Items: store.ListFilter{
-		Source: f.source,
-		Scope:  f.scope,
-		After:  f.after,
-		Before: f.before,
-		Author: f.author,
+		Source:        f.source,
+		Scope:         f.scope,
+		After:         f.after,
+		Before:        f.before,
+		Author:        f.author,
+		Conversations: restr,
 	}}
 	if !f.HasPairs() {
 		return cf, nil
 	}
 	if passingIDs == nil {
-		items, err := filteredItems(ctx, s, f)
+		// filteredItems takes restr, so the resolved population is the
+		// visible one, as passingIDs from the item semantic leg already is.
+		items, err := filteredItems(ctx, s, f, restr)
 		if err != nil {
 			return nil, fmt.Errorf("core.chunkConstituentFilter: list items: %w", err)
 		}
@@ -560,6 +631,12 @@ func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, passi
 		for _, it := range items {
 			passingIDs = append(passingIDs, it.ID)
 		}
+	}
+	if len(passingIDs) == 0 {
+		// Present but empty: admits no chunk (store.ConstituentFilter,
+		// "Empty ID set"). Normalised explicitly so a nil from any future
+		// producer can never widen to "no ID predicate".
+		passingIDs = []int64{}
 	}
 	cf.ItemIDs = passingIDs
 	return cf, nil

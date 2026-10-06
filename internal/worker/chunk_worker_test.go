@@ -588,7 +588,7 @@ func TestChunkWorker_QueryPathNonInvolvement_BrowseAndText(t *testing.T) {
 	if _, err := core.Query(h.ctx, h.store, core.QueryRequest{
 		Filter: filter,
 		K:      core.DefaultK,
-	}, core.WithEmbedder(h.emb)); err != nil {
+	}, testkit.OpenVisibility, core.WithEmbedder(h.emb)); err != nil {
 		t.Fatalf("browse Query: %v", err)
 	}
 
@@ -601,7 +601,7 @@ func TestChunkWorker_QueryPathNonInvolvement_BrowseAndText(t *testing.T) {
 		K:      core.DefaultK,
 		Text:   "fixture",
 		Mode:   coretype.RetrievalModeLexical,
-	}, core.WithEmbedder(h.emb)); err != nil {
+	}, testkit.OpenVisibility, core.WithEmbedder(h.emb)); err != nil {
 		t.Fatalf("lexical Query: %v", err)
 	}
 

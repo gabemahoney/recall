@@ -218,7 +218,7 @@ func tailDownAssertAllModesSucceed(t *testing.T, ctx context.Context, h *inProce
 		if _, err := core.QueryPage(ctx, h.handle.Store, core.PageRequest{
 			Text: m.text,
 			Mode: m.name,
-		},
+		}, testkit.OpenVisibility,
 			core.WithEmbedder(h.handle.Embedder),
 			core.WithAvailability(h.probes),
 		); err != nil {

@@ -197,14 +197,14 @@ func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, windowEditExternalID),
 		Tags:    []string{windowEditTag},
 		Entries: []core.AnnotateEntry{{Key: windowEditKVK, Value: windowEditKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (edit target): %v", err)
 	}
 	if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 		Ref:     core.ItemRefByExternal(testkit.SourceSlackfake, windowDeleteExternalID),
 		Tags:    []string{windowDelTag},
 		Entries: []core.AnnotateEntry{{Key: windowDelKVK, Value: windowDelKVV}},
-	}); err != nil {
+	}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("core.Annotate (delete target): %v", err)
 	}
 
@@ -303,7 +303,7 @@ func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
 				if windowCtx.Err() != nil {
 					return
 				}
-				envs, err := core.Query(windowCtx, h.Store, plan.request(t),
+				envs, err := core.Query(windowCtx, h.Store, plan.request(t), testkit.OpenVisibility,
 					core.WithEmbedder(h.Embedder))
 				if err != nil {
 					// Ignore ctx-cancellation surface once the test
@@ -651,7 +651,7 @@ func makeWindowQuery(t *testing.T, spec core.FilterSpec, text string, mode coret
 // fatal on error. Used by the Step 6 uniformity assertions.
 func runWindowQuery(t *testing.T, h *testkit.Handle, req core.QueryRequest) []coretype.Envelope {
 	t.Helper()
-	envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+	envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}

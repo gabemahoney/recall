@@ -113,7 +113,7 @@ func walkChainMBB(t *testing.T, h *testkit.Handle, req core.PageRequest, opts ..
 	var delivered []coretype.Envelope
 	pages := 0
 	for {
-		page, err := core.QueryPage(ctx, h.Store, req, opts...)
+		page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, opts...)
 		if err != nil {
 			t.Fatalf("QueryPage page %d: %v", pages+1, err)
 		}
@@ -260,7 +260,7 @@ func TestQueryPage_MoreBeyondBudget_JSONPresentOnNonTerminalPage(t *testing.T) {
 	h := loadBulkMBB(t)
 	req := bulkBudgetReq(t, coretype.RetrievalModeBrowse, 10, 40)
 
-	page, err := core.QueryPage(context.Background(), h.Store, req)
+	page, err := core.QueryPage(context.Background(), h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestQueryPage_HugeMaxTotal_DeliversWholePopulation(t *testing.T) {
 				req := bulkBudgetReq(t, mode, tc.k, tc.maxTotal)
 				var delivered []coretype.Envelope
 				if tc.cursorMaxTotal != 0 {
-					page1, err := core.QueryPage(context.Background(), h.Store, req, withEmb)
+					page1, err := core.QueryPage(context.Background(), h.Store, req, testkit.OpenVisibility, withEmb)
 					if err != nil {
 						t.Fatalf("QueryPage page 1: %v", err)
 					}

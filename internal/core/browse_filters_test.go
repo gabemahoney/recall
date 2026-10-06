@@ -366,7 +366,7 @@ func TestBrowseFilters_NoMatchReturnsEmptyNilError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFilter: %v", err)
 	}
-	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f})
+	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}
@@ -389,7 +389,7 @@ func TestBrowseFilters_UnknownPairKeyReturnsEmptyNilError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFilter: %v", err)
 	}
-	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f})
+	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}
@@ -416,7 +416,7 @@ func TestBrowseFilters_AfterGreaterThanBeforeTriviallyEmpty(t *testing.T) {
 	if !f.TrivialEmpty() {
 		t.Errorf("After>Before: TrivialEmpty() = false, want true")
 	}
-	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f})
+	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}

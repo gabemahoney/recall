@@ -214,7 +214,7 @@ func TestAcceptance_TopicRecall_NoLLMAtQueryTime(t *testing.T) {
 		Text:      entry.Text,
 		Mode:      entry.Mode,
 	}
-	freshPage, err := core.QueryPage(ctx, freshStore, req)
+	freshPage, err := core.QueryPage(ctx, freshStore, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.QueryPage(fresh store, no LLM): %v", err)
 	}
@@ -253,7 +253,7 @@ func TestAcceptance_TopicRecall_NoLLMAtQueryTime(t *testing.T) {
 	// h.LLMClient we CAN observe) and confirm the Recorded() log did
 	// not grow. If any query-path branch called Complete on our fake,
 	// this delta would surface the call site immediately.
-	primaryPage, err := core.QueryPage(ctx, h.Store, req)
+	primaryPage, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.QueryPage(primary handle): %v", err)
 	}

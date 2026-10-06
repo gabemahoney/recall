@@ -87,7 +87,7 @@ func TestForgetSlackChannel_KeepsPostersNamesMembershipsAndConnectorItems(t *tes
 		t.Fatalf("close store before forget: %v", err)
 	}
 
-	deleted, err := serve.ForgetSlackChannel(ctx, rig.Handle.StateDir, conv, io.Discard)
+	deleted, err := serve.ForgetSlackChannel(ctx, rig.Handle.StateDir, conv, testkit.OpenVisibility, io.Discard)
 	if err != nil || deleted != 1 {
 		t.Fatalf("ForgetSlackChannel = %d, %v; want 1 legacy item deleted", deleted, err)
 	}

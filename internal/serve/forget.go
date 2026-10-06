@@ -57,6 +57,7 @@ import (
 	"io"
 	"path/filepath"
 
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/ingest/slack/backfill"
 	"github.com/gabemahoney/recall/internal/store"
@@ -91,7 +92,20 @@ var ErrForgetNoItems = errors.New("serve.ForgetSlackChannel: no items for channe
 //
 // This function never prompts; the ticket pins "no interactive
 // confirmation" (operator-maintenance posture per SRD).
-func ForgetSlackChannel(ctx context.Context, stateDir, channelID string, logSink io.Writer) (int, error) {
+//
+// vis is the required visibility decision (SR-12.4 item 12). A missing
+// decision (the zero core.Visibility) fails closed with
+// *core.MissingVisibilityError before anything else, so the store is not
+// opened, nothing is deleted and the HWM is untouched. A restricted
+// decision restricts the enumeration in its SQL, so a channel outside the
+// set behaves exactly like a nonexistent channel (ErrForgetNoItems). Open
+// behaves as before. This path has no access gate; adding one is not part
+// of this decision.
+func ForgetSlackChannel(ctx context.Context, stateDir, channelID string, vis core.Visibility, logSink io.Writer) (int, error) {
+	restr, err := vis.StoreRestriction()
+	if err != nil {
+		return 0, err
+	}
 	if stateDir == "" {
 		return 0, errors.New("serve.ForgetSlackChannel: state directory is required")
 	}
@@ -108,7 +122,7 @@ func ForgetSlackChannel(ctx context.Context, stateDir, channelID string, logSink
 	}
 	defer func() { _ = s.Close() }()
 
-	ids, err := s.ListItemIdentifiersBySourceScope(ctx, slack.Source, channelID)
+	ids, err := s.ListItemIdentifiersBySourceScopeWithin(ctx, slack.Source, channelID, restr)
 	if err != nil {
 		return 0, fmt.Errorf("serve.ForgetSlackChannel: list items: %w", err)
 	}

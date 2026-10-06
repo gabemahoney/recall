@@ -30,7 +30,7 @@ func runBrowseKa(t *testing.T, h *testkit.Handle, spec core.FilterSpec, k int) [
 	if err != nil {
 		t.Fatalf("NewFilter: %v", err)
 	}
-	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f, K: k})
+	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f, K: k}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}

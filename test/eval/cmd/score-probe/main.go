@@ -280,7 +280,8 @@ func run() error {
 			Filter: filter,
 		}
 
-		envs, queryErr := core.Query(ctx, s2, req, core.WithEmbedder(emb))
+		// SR-12.4: eval tools pass the explicit open visibility decision.
+		envs, queryErr := core.Query(ctx, s2, req, core.OpenVisibility(), core.WithEmbedder(emb))
 		s2.Close()
 
 		if queryErr != nil {

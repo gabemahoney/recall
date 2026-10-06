@@ -50,7 +50,7 @@ func browsePageBT(t *testing.T, h *testkit.Handle, filter core.Filter, k int) *c
 		KHasValue: k > 0,
 		MaxTotal:  core.MaxK * 100,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage browse: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPath(t *testing.T) {
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByID(it.ID),
 			Tags: []string{tag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("Annotate item %d: %v", it.ID, err)
 		}
 		pickedIDs = append(pickedIDs, it.ID)
@@ -204,7 +204,7 @@ func TestQueryPage_RankedModesOmitTotalMatching(t *testing.T) {
 		MaxTotal:  core.MaxK * 100,
 		Text:      testkit.TokenBeacon,
 		Mode:      coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage lexical: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestQueryPage_BrowseTotalMatching_StableAcrossPages(t *testing.T) {
 		KHasValue: true,
 		MaxTotal:  core.MaxK * 100,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestQueryPage_BrowseTotalMatching_StableAcrossPages(t *testing.T) {
 			page1.TotalMatching, page1.HasMore, page1.NextCursor)
 	}
 
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor})
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 2: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestQueryPage_BrowseTotalMatching_IndependentOfMaxTotal(t *testing.T) {
 		KHasValue: true,
 		MaxTotal:  maxTotal,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage browse: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestQueryPage_BrowseTotalMatching_QuotaExhaustedEmptyPageCarriesTotal(t *te
 		t.Fatalf("EncodeCursor: %v", err)
 	}
 
-	page, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: token})
+	page, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: token}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage(over-cap browse cursor): %v", err)
 	}
@@ -443,7 +443,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPathStableAcrossPages(t *testing.T) 
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByID(it.ID),
 			Tags: []string{tag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("Annotate item %d: %v", it.ID, err)
 		}
 		tagged++
@@ -467,7 +467,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPathStableAcrossPages(t *testing.T) 
 		KHasValue: true,
 		MaxTotal:  core.MaxK * 100,
 		Mode:      coretype.RetrievalModeBrowse,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -480,7 +480,7 @@ func TestQueryPage_BrowseTotalMatching_PairsPathStableAcrossPages(t *testing.T) 
 			*page1.TotalMatching, tagged)
 	}
 
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor})
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 2: %v", err)
 	}

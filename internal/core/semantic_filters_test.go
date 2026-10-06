@@ -48,7 +48,7 @@ func runSemanticFilterSF(t *testing.T, h *testkit.Handle, spec core.FilterSpec, 
 	}
 	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{
 		Filter: f, K: k, Text: text, Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query(semantic, %q): %v", text, err)
 	}
@@ -471,7 +471,7 @@ func TestSemanticFilters_NegativeFilterEmptyNilError(t *testing.T) {
 		Filter: f,
 		Text:   testkit.ConceptQueryCostSurprise,
 		Mode:   coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("Query: unexpected error %v", err)
 	}

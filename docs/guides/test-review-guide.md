@@ -21,6 +21,14 @@ meaningful. Coverage comes from cases, not test count.
       copy-pasted setup; new reusable setup was promoted into `testkit/`.
 - [ ] **No corpus literals (SR-10.1).** Scope: the testkit acceptance
       corpus. Corpus references go through testkit named constants.
+- [ ] **Core reads pass `testkit.OpenVisibility` (SR-18.2).** In-process
+      calls to `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`
+      or `serve.ForgetSlackChannel` with the open decision pass
+      `testkit.OpenVisibility`, not an ad hoc `core.OpenVisibility()`.
+      Restricted and empty decisions are built only through
+      `core.RestrictedVisibility`, from testkit constants or the test's
+      own seeded fixture; the zero `core.Visibility{}` appears only in
+      missing-decision tests.
 - [ ] **Expected corpus IDs derived, not pinned (SR-13).** Scope:
       eval-corpus fixtures under `test/eval/`, where the named-constant
       rule of SR-10.1 does not apply. Expected result item IDs are resolved

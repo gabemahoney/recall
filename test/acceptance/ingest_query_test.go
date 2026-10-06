@@ -284,7 +284,7 @@ func queryReturns(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text st
 		t.Fatalf("core.NewFilter(%+v): %v", spec, err)
 	}
 	req := core.QueryRequest{Filter: f, K: k, Text: text, Mode: mode}
-	envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+	envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}
@@ -310,7 +310,7 @@ func queryReturnsAny(t *testing.T, h *testkit.Handle, spec core.FilterSpec, text
 		t.Fatalf("core.NewFilter(%+v): %v", spec, err)
 	}
 	req := core.QueryRequest{Filter: f, K: k, Text: text, Mode: mode}
-	envs, err := core.Query(context.Background(), h.Store, req, core.WithEmbedder(h.Embedder))
+	envs, err := core.Query(context.Background(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("core.Query: %v", err)
 	}
@@ -614,7 +614,7 @@ func TestAcceptance_SlackIngestQueryable(t *testing.T) {
 					t.Fatalf("core.NewFilter: %v", err)
 				}
 				envs, err := core.Query(context.Background(), s.h.Store,
-					core.QueryRequest{Filter: f, K: 50, Mode: coretype.RetrievalModeBrowse},
+					core.QueryRequest{Filter: f, K: 50, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility,
 					core.WithEmbedder(s.h.Embedder))
 				if err != nil {
 					t.Fatalf("core.Query: %v", err)

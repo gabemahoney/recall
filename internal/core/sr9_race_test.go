@@ -98,7 +98,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	envs, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise,
 		Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("pre-drain semantic: unexpected error: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	}
 	browseEnvs, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: browseFilter, K: core.MaxK,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("post-ingest browse: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	lexEnvs, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: browseFilter, K: core.MaxK,
 		Text: testkit.TokenBeacon, Mode: coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("post-ingest lexical: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	semEnvs, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise,
 		Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("post-ingest semantic (pre-drain): unexpected error: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	semEnvsPost, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: f, Text: testkit.ConceptQueryCostSurprise,
 		Mode: coretype.RetrievalModeSemantic,
-	}, core.WithEmbedder(h.Embedder))
+	}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 	if err != nil {
 		t.Fatalf("post-drain semantic: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	// (no visibility flap either direction).
 	browseEnvsPost, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: browseFilter, K: core.MaxK,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("post-drain browse: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	lexEnvsPost, err := core.Query(ctx, h.Store, core.QueryRequest{
 		Filter: browseFilter, K: core.MaxK,
 		Text: testkit.TokenBeacon, Mode: coretype.RetrievalModeLexical,
-	})
+	}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("post-drain lexical: %v", err)
 	}
@@ -240,7 +240,7 @@ func TestSR9_PendingItemDoesNotHideEmbeddedItems(t *testing.T) {
 		t.Helper()
 		envs, err := core.Query(ctx, h.Store, core.QueryRequest{
 			Filter: f, K: core.MaxK, Text: testkit.HybridQueryText, Mode: mode,
-		}, core.WithEmbedder(h.Embedder))
+		}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
 		if err != nil {
 			t.Fatalf("%s query: %v", mode, err)
 		}

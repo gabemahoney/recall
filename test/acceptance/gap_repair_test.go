@@ -603,7 +603,7 @@ func TestAcceptance_SlackGapRepair(t *testing.T) {
 					t.Fatalf("core.NewFilter: %v", err)
 				}
 				envs, err := core.Query(ctx, h.Store,
-					core.QueryRequest{Filter: f, K: 50, Mode: coretype.RetrievalModeBrowse},
+					core.QueryRequest{Filter: f, K: 50, Mode: coretype.RetrievalModeBrowse}, testkit.OpenVisibility,
 					core.WithEmbedder(h.Embedder))
 				if err != nil {
 					t.Fatalf("core.Query: %v", err)

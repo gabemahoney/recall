@@ -73,8 +73,8 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 //
 // Internally delegates to querySemanticWithVec to share the query
 // vector with the chunk semantic leg when called from queryHybrid.
-func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
-	envs, _, _, err := querySemanticWithVec(ctx, s, emb, req, retrievalLimit)
+func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, error) {
+	envs, _, _, err := querySemanticWithVec(ctx, s, emb, req, restr, retrievalLimit)
 	return envs, err
 }
 
@@ -93,7 +93,14 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 //     of re-scanning. Non-nil once resolved, even when empty; nil only
 //     when the function returned before resolving it (trivial-empty
 //     filter, or an error).
-func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, retrievalLimit int) (envs []coretype.Envelope, vec []float32, candIDs []int64, err error) {
+//
+// restr (the converted visibility decision) restricts the candidate
+// population in filteredItems' ListItems SQL, so the KNN candidate set is
+// exactly the visible filtered population: KNN pages past vec0MaxK within
+// visible candidates (b.e4t), unembedded visible candidates are dropped
+// inside KNNSearch without blanking the rest (b.xtx), and an empty visible
+// population short-circuits below without an embed or a vec0 read.
+func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) (envs []coretype.Envelope, vec []float32, candIDs []int64, err error) {
 	if emb == nil {
 		return nil, nil, nil, ErrEmbedderNotConfigured
 	}
@@ -115,7 +122,7 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 	}
 
 	// Filter-first: resolve the candidate population (filteredItems).
-	items, err := filteredItems(ctx, s, req.Filter)
+	items, err := filteredItems(ctx, s, req.Filter, restr)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("core.querySemantic: list items: %w", err)
 	}
@@ -181,8 +188,10 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 // evaluation site" is preserved (filter.matchesItem is the only pair
 // evaluator called anywhere). Returned items carry Annotations when f
 // has pairs. Errors are ListItems errors, returned unwrapped for the
-// caller to name its own operation.
-func filteredItems(ctx context.Context, s *store.Store, f Filter) ([]coretype.Item, error) {
+// caller to name its own operation. restr (the converted visibility
+// decision) is applied in the ListItems SQL, so only visible items are
+// returned.
+func filteredItems(ctx context.Context, s *store.Store, f Filter, restr store.ConversationRestriction) ([]coretype.Item, error) {
 	lf := store.ListFilter{
 		Source:          f.source,
 		Scope:           f.scope,
@@ -190,6 +199,7 @@ func filteredItems(ctx context.Context, s *store.Store, f Filter) ([]coretype.It
 		Before:          f.before,
 		Author:          f.author,
 		WithAnnotations: f.HasPairs(),
+		Conversations:   restr,
 	}
 	items, err := s.ListItems(ctx, lf)
 	if err != nil {

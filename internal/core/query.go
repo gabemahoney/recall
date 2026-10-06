@@ -201,7 +201,7 @@ func (c queryConfig) queryLoggingEnabled() bool { return !c.loggingDisabled }
 //
 // This is the "constructor option" seam the E3 unit tier uses to
 // inject the deterministic fake embedder; the CLI wires the TEI client
-// through the same option in QueryStateDir.
+// through the same option in QueryPageStateDir.
 func WithEmbedder(e Embedder) QueryOption {
 	return func(c *queryConfig) { c.embedder = e }
 }
@@ -284,7 +284,14 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 // querySemantic. Hybrid dispatches to queryHybrid which runs BOTH
 // legs against the shared filtered population and RRF-fuses their
 // ranked outputs (SR-5.1 hybrid; fusion is core-internal per SR-7.1).
-func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
+//
+// vis is the required visibility decision (visibility.go). The zero
+// Visibility fails closed with *MissingVisibilityError after the access
+// gate and before anything else; any other decision restricts the
+// candidate population of every item leg and every chunk leg (the
+// chunkify fold and both direct chunk legs) in store query construction,
+// before ranking and k.
+func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility, opts ...QueryOption) ([]coretype.Envelope, error) {
 	var cfg queryConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -292,6 +299,13 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	// SR-11.3 access gate (steps 1 and 4): before the availability gate,
 	// mode resolution and any store read. No-op in open mode.
 	if err := checkAccessGate(cfg.deployment); err != nil {
+		return nil, err
+	}
+	// SR-12.1 missing-decision check: right after the access gate, before
+	// the availability gate and any read. restr is the one conversion of
+	// the decision every store call below receives.
+	restr, err := vis.StoreRestriction()
+	if err != nil {
 		return nil, err
 	}
 	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
@@ -336,7 +350,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// the b.b81 total_matching from the SAME fetch (pairs path) so a
 		// pairs-bearing browse page fetches at most once.
 		wantTotal := cfg.browseTotalSink != nil
-		envs, total, berr := browseQueryWithTotal(ctx, s, req, cfg.retrievalLimit, wantTotal)
+		envs, total, berr := browseQueryWithTotal(ctx, s, req, restr, cfg.retrievalLimit, wantTotal)
 		if berr != nil {
 			return nil, berr
 		}
@@ -345,16 +359,16 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		}
 		return envs, nil
 	case coretype.RetrievalModeLexical:
-		envs, derr = queryLexicalImpl(ctx, s, req, false, cfg.retrievalLimit)
+		envs, derr = queryLexicalImpl(ctx, s, req, restr, false, cfg.retrievalLimit)
 	case coretype.RetrievalModeSemantic:
 		// Use querySemanticWithVec to capture the query vector for the
 		// chunk semantic leg below (single EmbedOne per semantic query).
-		envs, queryVec, passingIDs, derr = querySemanticWithVec(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, queryVec, passingIDs, derr = querySemanticWithVec(ctx, s, cfg.embedder, req, restr, cfg.retrievalLimit)
 	case coretype.RetrievalModeHybrid:
 		// queryHybrid now returns the query vector produced by its semantic
 		// leg so the chunk semantic leg below can reuse it without a second
 		// EmbedOne call (SR-9 single-embed invariant).
-		envs, queryVec, passingIDs, derr = queryHybrid(ctx, s, cfg.embedder, req, cfg.retrievalLimit)
+		envs, queryVec, passingIDs, derr = queryHybrid(ctx, s, cfg.embedder, req, restr, cfg.retrievalLimit)
 	default:
 		// resolveMode already validated the enum; this is unreachable.
 		return nil, &UnknownModeError{Mode: mode}
@@ -377,7 +391,12 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	// Doing this re-sort HERE — inside Query, upstream of decay — keeps
 	// the decay stage's SR-5.4 mirror-the-pipeline-order property intact
 	// for cursor keyset compares.
-	envs, cerr := chunkifyEnvelopes(ctx, s, envs, mode)
+	//
+	// restr reaches every chunk-leg call site below (chunkifyEnvelopes,
+	// chunkConstituentFilter, appendChunkLexicalHits,
+	// appendChunkSemanticHits), each of which applies it in store query
+	// construction (SR-12.4 items 6-8), as the item legs above do.
+	envs, cerr := chunkifyEnvelopes(ctx, s, envs, mode, restr)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -399,9 +418,10 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 	}
 
 	// SR-5.2 filter-first restriction shared by both chunk legs: nil
-	// unless --author or a --filter pair is active (see
-	// chunkConstituentFilter and the query_chunk.go file header).
-	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, passingIDs)
+	// unless --author or a --filter pair is active or the decision is
+	// restricted (see chunkConstituentFilter and the query_chunk.go file
+	// header).
+	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, restr, passingIDs)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -414,7 +434,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// containing "ECONNREFUSED" surfaces for "deploy failure" via the
 		// token "deploy" alone). Per-constituent precision is protected by
 		// lexicalMatchedConstituents, not by AND-ing the chunk FTS match.
-		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf)
+		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf, restr)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -422,21 +442,21 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 		// KNN chunk leg using the vector already produced above (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
-			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf)
+			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf, restr)
 			if cerr != nil {
 				return nil, cerr
 			}
 		}
 	case coretype.RetrievalModeHybrid:
 		// Chunk FTS leg with OR semantics (mirrors hybrid's item lexical leg).
-		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf)
+		envs, cerr = appendChunkLexicalHits(ctx, s, req, mode, envs, chunkK, true, cf, restr)
 		if cerr != nil {
 			return nil, cerr
 		}
 		// Chunk KNN leg using the vector returned from queryHybrid (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
-			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf)
+			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf, restr)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -484,8 +504,8 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, opts ...QueryO
 // the underlying fetch is wide enough to serve the current page + a
 // "has-more" probe; single-shot callers pass 0 so behavior is
 // byte-identical to E1.
-func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int) ([]coretype.Envelope, error) {
-	envelopes, _, err := browseQueryWithTotal(ctx, s, req, retrievalLimit, false)
+func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, error) {
+	envelopes, _, err := browseQueryWithTotal(ctx, s, req, restr, retrievalLimit, false)
 	return envelopes, err
 }
 
@@ -508,7 +528,11 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, retrieva
 //
 // SR-1.6: matchesItem remains the ONLY pair evaluator on both the page
 // and the total — no SQL translation of pair predicates is introduced.
-func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest, retrievalLimit int, withTotal bool) ([]coretype.Envelope, *int64, error) {
+//
+// restr (the converted visibility decision) is applied in the ListItems
+// SQL, so the page, its LIMIT and the inline pairs-path total all range
+// over visible items only.
+func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int, withTotal bool) ([]coretype.Envelope, *int64, error) {
 	k, err := validateK(req.K)
 	if err != nil {
 		return nil, nil, err
@@ -537,7 +561,7 @@ func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest,
 	// evaluated in Go and might reject rows), so we read all matches
 	// and cap after filtering.
 	hasPairs := req.Filter.HasPairs()
-	lf := browseListFilter(req.Filter)
+	lf := browseListFilter(req.Filter, restr)
 	if !hasPairs {
 		lf.Limit = k
 	}
@@ -581,8 +605,10 @@ func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest,
 // (browseQueryWithTotal's pairs path / browseNoPairsTotal's COUNT(*))
 // set it themselves. Extracted so the browse page fetch and the browse
 // total-count share ONE WHERE-clause construction (no drift between the
-// counted population and the listed population).
-func browseListFilter(f Filter) store.ListFilter {
+// counted population and the listed population). restr, the converted
+// visibility decision, rides on the same ListFilter, so the page and the
+// total are restricted by one construction too.
+func browseListFilter(f Filter, restr store.ConversationRestriction) store.ListFilter {
 	return store.ListFilter{
 		Source:          f.source,
 		Scope:           f.scope,
@@ -590,6 +616,7 @@ func browseListFilter(f Filter) store.ListFilter {
 		Before:          f.before,
 		Author:          f.author,
 		WithAnnotations: f.HasPairs(),
+		Conversations:   restr,
 	}
 }
 
@@ -602,34 +629,17 @@ func browseListFilter(f Filter) store.ListFilter {
 // fetch (no second heavy round-trip), so it never reaches here.
 //
 // A TrivialEmpty filter (After>Before) carries no items by construction,
-// so the total is 0 without touching the store.
-func browseNoPairsTotal(ctx context.Context, s *store.Store, f Filter) (int64, error) {
+// so the total is 0 without touching the store. restr restricts the count
+// to visible items (the same ListFilter construction as the page).
+func browseNoPairsTotal(ctx context.Context, s *store.Store, f Filter, restr store.ConversationRestriction) (int64, error) {
 	if f.TrivialEmpty() {
 		return 0, nil
 	}
-	n, err := s.CountItems(ctx, browseListFilter(f))
+	n, err := s.CountItems(ctx, browseListFilter(f, restr))
 	if err != nil {
 		return 0, fmt.Errorf("core.Query: count items: %w", err)
 	}
 	return n, nil
-}
-
-// QueryStateDir opens the store for stateDir, runs Query, and closes.
-// This is the seam CLI binding uses so cmd/recall imports core rather
-// than store (SR-7.1: cmd/ has zero store imports; grep-audited).
-// Options forward verbatim to Query so the CLI can inject the TEI
-// embedder without QueryStateDir knowing anything about backends.
-func QueryStateDir(ctx context.Context, stateDir string, req QueryRequest, opts ...QueryOption) ([]coretype.Envelope, error) {
-	// The access gate refuses before the store is opened.
-	if err := queryAccessGate(opts); err != nil {
-		return nil, err
-	}
-	s, err := store.Open(stateDir)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = s.Close() }()
-	return Query(ctx, s, req, opts...)
 }
 
 // validateK applies the k default + upper bound. Returned errors carry

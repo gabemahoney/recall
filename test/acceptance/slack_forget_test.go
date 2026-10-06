@@ -161,7 +161,7 @@ func TestAcceptance_ForgetChannel_EndToEnd(t *testing.T) {
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByExternal(slack.Source, extID),
 			Tags: []string{forgetAAnnotationTag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("core.Annotate(A/%s): %v", extID, err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestAcceptance_ForgetChannel_EndToEnd(t *testing.T) {
 		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
 			Ref:  core.ItemRefByExternal(slack.Source, extID),
 			Tags: []string{forgetBAnnotationTag},
-		}); err != nil {
+		}, testkit.OpenVisibility); err != nil {
 			t.Fatalf("core.Annotate(B/%s): %v", extID, err)
 		}
 	}

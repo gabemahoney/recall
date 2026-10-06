@@ -656,6 +656,16 @@ var AllOptionalItemExternalIDs = func() []string {
 // an empty envelope slice.
 const SourceUnknown = "no-such-source-slackfake"
 
+// NonexistentConversation is a conversation scope that exists in no
+// fixture: no corpus or optional-corpus channel, no All* slice, no
+// connector constant (connectors_constants.go) and no JSONL fixture
+// (testdata/jsonl/). Paired with any source it names a conversation no
+// store built from testkit fixtures holds. The visibility tests use it
+// to build a decision restricted to a nonexistent conversation, and to
+// compare a page for an invisible conversation with the page for a
+// nonexistent one (SR-12.4). Placeholder form (REQ-0).
+const NonexistentConversation = "C0EXAMPLE90"
+
 // AuthorUnknown is the author string used by the SR-10.4 author-negative
 // filter entry. No corpus item is authored by it.
 const AuthorUnknown = "no.such.author"

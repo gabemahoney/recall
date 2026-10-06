@@ -87,7 +87,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 
 	req := standupPageReq(t, core.FilterSpec{},
 		testkit.TokenChunkable, coretype.RetrievalModeLexical, 10)
-	page, err := core.QueryPage(ctx, h.Store, req)
+	page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestAcceptance_ChunkEnvelope_TimeRangeAdmission(t *testing.T) {
 	afterCut := c2TS.Add(1 * time.Second)
 	req := standupPageReq(t, core.FilterSpec{After: afterCut},
 		testkit.TokenChunkable, coretype.RetrievalModeLexical, 10)
-	page, err := core.QueryPage(ctx, h.Store, req)
+	page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -226,7 +226,7 @@ func TestAcceptance_ChunkEnvelope_MatchedExactness_AllPass(t *testing.T) {
 
 	req := standupPageReq(t, core.FilterSpec{},
 		testkit.TokenChunkable, coretype.RetrievalModeLexical, 10)
-	page, err := core.QueryPage(ctx, h.Store, req)
+	page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("QueryPage: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
 
 	req := standupPageReq(t, core.FilterSpec{},
 		testkit.TokenChunkPeak, coretype.RetrievalModeLexical, 1)
-	pages := testkit.WalkAllPages(ctx, t, h, req, 8)
+	pages := testkit.WalkAllPages(ctx, t, h, req, testkit.OpenVisibility, 8)
 	if len(pages) < 2 {
 		t.Fatalf("chunk-first: expected multi-page walk, got %d page(s)", len(pages))
 	}
@@ -283,7 +283,7 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T
 	// under lexical tiebreak, trails both singletons.
 	req := standupPageReq(t, core.FilterSpec{},
 		testkit.TokenChunkable, coretype.RetrievalModeLexical, 2)
-	pages := testkit.WalkAllPages(ctx, t, h, req, 8)
+	pages := testkit.WalkAllPages(ctx, t, h, req, testkit.OpenVisibility, 8)
 	if len(pages) < 2 {
 		t.Fatalf("constituent-first: expected multi-page walk, got %d page(s)", len(pages))
 	}
@@ -324,7 +324,7 @@ func TestAcceptance_Browse_SingletonsOverChunkedCorpus(t *testing.T) {
 	ctx := context.Background()
 
 	req := standupPageReq(t, core.FilterSpec{}, "", coretype.RetrievalModeBrowse, 3)
-	pages := testkit.WalkAllPages(ctx, t, h, req, 8)
+	pages := testkit.WalkAllPages(ctx, t, h, req, testkit.OpenVisibility, 8)
 	if len(pages) < 2 {
 		t.Fatalf("browse: expected >=2 pages for k=3 over a 6-item scope, got %d", len(pages))
 	}

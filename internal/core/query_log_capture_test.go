@@ -150,7 +150,7 @@ func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
 
 	const k, maxTotal = 4, 100
 	req := browseCaptureRequest(t, k, maxTotal)
-	page, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceCLI))
+	page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithSurface(core.SurfaceCLI))
 	if err != nil {
 		t.Fatalf("fresh QueryPage: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestQueryLogCapture_RefusalRow(t *testing.T) {
 
 	gate := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
 	req := browseCaptureRequest(t, 3, 100)
-	_, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceMCP), core.WithAvailability(gate))
+	_, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithSurface(core.SurfaceMCP), core.WithAvailability(gate))
 	// Error still propagates as a refusal (write isolation never eats it).
 	refusal := asRefusal(t, err)
 	if refusal.Reason != availability.ReasonEmbedderDown {
@@ -305,7 +305,7 @@ func TestQueryLogCapture_ContinuationAppend(t *testing.T) {
 
 	const k = 3
 	req := browseCaptureRequest(t, k, len(h.Items)+50)
-	page1, err := core.QueryPage(ctx, h.Store, req)
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestQueryLogCapture_ContinuationAppend(t *testing.T) {
 	page1Count := len(page1.Results)
 
 	// Continuation.
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor})
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 2: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestQueryLogCapture_ReplayDoesNotInflate(t *testing.T) {
 
 	const k = 3
 	req := browseCaptureRequest(t, k, len(h.Items)+50)
-	page1, err := core.QueryPage(ctx, h.Store, req)
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestQueryLogCapture_ReplayDoesNotInflate(t *testing.T) {
 	cursor := *page1.NextCursor
 
 	// Serve the continuation once, snapshot counters + row count.
-	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}); err != nil {
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("continuation (first serve): %v", err)
 	}
 	afterFirst := readQueryLog(t, h.Store)
@@ -409,7 +409,7 @@ func TestQueryLogCapture_ReplayDoesNotInflate(t *testing.T) {
 	rowsAfterFirst := readQueryResults(t, h.Store, afterFirst[0].ID)
 
 	// Replay the IDENTICAL cursor.
-	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}); err != nil {
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: cursor}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("continuation (replay): %v", err)
 	}
 	afterReplay := readQueryLog(t, h.Store)
@@ -448,7 +448,7 @@ func TestQueryLogCapture_RefusedContinuation_WritesNothing(t *testing.T) {
 	// Fresh page under an UP gate so a real cursor is emitted.
 	gate := &stubAvailability{refuse: false}
 	req := browseCaptureRequest(t, 3, len(h.Items)+50)
-	page1, err := core.QueryPage(ctx, h.Store, req, core.WithAvailability(gate))
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithAvailability(gate))
 	if err != nil {
 		t.Fatalf("fresh page under operational gate: %v", err)
 	}
@@ -464,7 +464,7 @@ func TestQueryLogCapture_RefusedContinuation_WritesNothing(t *testing.T) {
 	// Flip the gate DOWN and continue: the continuation refuses.
 	gate.reason = availability.ReasonDatabaseUnavailable
 	gate.refuse = true
-	_, err = core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+	_, err = core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility,
 		core.WithAvailability(gate))
 	_ = asRefusal(t, err) // error still propagates as a refusal.
 
@@ -514,7 +514,7 @@ func TestQueryLogCapture_ValidationFailure_WritesNothing(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := core.QueryPage(ctx, h.Store, tc.req); err == nil {
+			if _, err := core.QueryPage(ctx, h.Store, tc.req, testkit.OpenVisibility); err == nil {
 				t.Fatalf("want a validation/decode error, got nil")
 			}
 			logs := readQueryLog(t, h.Store)
@@ -558,7 +558,7 @@ func TestQueryLogCapture_PreFeatureCursor_SilentSkip(t *testing.T) {
 		t.Fatalf("encode pre-feature cursor: %v", err)
 	}
 
-	page, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: preFeature})
+	page, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: preFeature}, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("pre-feature continuation: unexpected err %v", err)
 	}
@@ -586,7 +586,7 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 	// Healthy baseline on its own store: a normal fresh page.
 	hHealthy := testkit.Load(t)
 	reqHealthy := browseCaptureRequest(t, 4, 100)
-	healthy, err := core.QueryPage(ctx, hHealthy.Store, reqHealthy)
+	healthy, err := core.QueryPage(ctx, hHealthy.Store, reqHealthy, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("healthy fresh page: %v", err)
 	}
@@ -601,7 +601,7 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 
 	var diag bytes.Buffer
 	reqBroken := browseCaptureRequest(t, 4, 100)
-	broken, err := core.QueryPage(ctx, hBroken.Store, reqBroken,
+	broken, err := core.QueryPage(ctx, hBroken.Store, reqBroken, testkit.OpenVisibility,
 		core.WithQueryLogDiagnostics(&diag))
 	// SR-3.4: the write failure is swallowed — no error reaches the caller.
 	if err != nil {
@@ -663,7 +663,7 @@ func TestQueryLogCapture_LoggingOff_FreshWritesNothing(t *testing.T) {
 
 	const k, maxTotal = 4, 100
 	req := browseCaptureRequest(t, k, maxTotal)
-	page, err := core.QueryPage(ctx, h.Store, req,
+	page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility,
 		core.WithSurface(core.SurfaceCLI), core.WithQueryLogging(false))
 	if err != nil {
 		t.Fatalf("logging-off fresh QueryPage: %v", err)
@@ -718,7 +718,7 @@ func TestQueryLogCapture_LoggingOff_ContinuationWritesNothing(t *testing.T) {
 
 	const k = 3
 	req := browseCaptureRequest(t, k, len(h.Items)+50)
-	page1, err := core.QueryPage(ctx, h.Store, req, core.WithQueryLogging(false))
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithQueryLogging(false))
 	if err != nil {
 		t.Fatalf("logging-off page 1: %v", err)
 	}
@@ -736,7 +736,7 @@ func TestQueryLogCapture_LoggingOff_ContinuationWritesNothing(t *testing.T) {
 	}
 
 	// Continue the chain, still with logging off.
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility,
 		core.WithQueryLogging(false))
 	if err != nil {
 		t.Fatalf("logging-off page 2: %v", err)
@@ -784,7 +784,7 @@ func TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing(t *testing.T) {
 	const k = 3
 	req := browseCaptureRequest(t, k, len(h.Items)+50)
 	// Fresh page with logging ON (default) — writes exactly one row.
-	page1, err := core.QueryPage(ctx, h.Store, req)
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("logging-on page 1: %v", err)
 	}
@@ -804,7 +804,7 @@ func TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing(t *testing.T) {
 	beforeResults := readQueryResults(t, h.Store, before[0].ID)
 
 	// Continue with logging OFF: the append is suppressed.
-	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility,
 		core.WithQueryLogging(false))
 	if err != nil {
 		t.Fatalf("logging-off continuation: %v", err)
@@ -881,7 +881,7 @@ func TestQueryLogCapture_Intent_PersistsAndNormalizes(t *testing.T) {
 
 			req := browseCaptureRequest(t, 4, 100)
 			req.Intent = tc.intent
-			if _, err := core.QueryPage(ctx, h.Store, req, core.WithSurface(core.SurfaceCLI)); err != nil {
+			if _, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithSurface(core.SurfaceCLI)); err != nil {
 				t.Fatalf("fresh QueryPage with intent %q: %v", tc.intent, err)
 			}
 
@@ -918,7 +918,7 @@ func TestQueryLogCapture_Intent_RefusedFreshRowPersists(t *testing.T) {
 	gate := &stubAvailability{reason: availability.ReasonEmbedderDown, refuse: true}
 	req := browseCaptureRequest(t, 3, 100)
 	req.Intent = intentPadded
-	_, err := core.QueryPage(ctx, h.Store, req,
+	_, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility,
 		core.WithSurface(core.SurfaceMCP), core.WithAvailability(gate))
 	_ = asRefusal(t, err) // the refusal still propagates unchanged.
 
@@ -955,7 +955,7 @@ func TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone(t *tes
 	const k = 3
 	req := browseCaptureRequest(t, k, len(h.Items)+50)
 	req.Intent = intentPadded
-	page1, err := core.QueryPage(ctx, h.Store, req)
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -990,7 +990,7 @@ func TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone(t *tes
 
 	// Continuation carries NO intent field (cursor-only request); it must
 	// neither re-write nor clear the originating row's intent.
-	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}); err != nil {
+	if _, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility); err != nil {
 		t.Fatalf("page 2: %v", err)
 	}
 
@@ -1016,7 +1016,7 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 
 	// Run WITHOUT intent on one store.
 	hPlain := testkit.Load(t)
-	plain, err := core.QueryPage(ctx, hPlain.Store, browseCaptureRequest(t, k, maxTotal))
+	plain, err := core.QueryPage(ctx, hPlain.Store, browseCaptureRequest(t, k, maxTotal), testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("plain page (no intent): %v", err)
 	}
@@ -1025,7 +1025,7 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 	hIntent := testkit.Load(t)
 	reqIntent := browseCaptureRequest(t, k, maxTotal)
 	reqIntent.Intent = intentPadded
-	withIntent, err := core.QueryPage(ctx, hIntent.Store, reqIntent)
+	withIntent, err := core.QueryPage(ctx, hIntent.Store, reqIntent, testkit.OpenVisibility)
 	if err != nil {
 		t.Fatalf("page with intent: %v", err)
 	}

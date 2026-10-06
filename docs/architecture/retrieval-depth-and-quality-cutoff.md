@@ -130,9 +130,11 @@ size, since a set cannot yield more hits than it has candidates. A k still
 above 4096 runs as a sequence of statements of at most 4096 rows each. Each
 later statement drops the candidates already returned from the IN-set.
 Together they return the exact top-k in distance order, with no repeats, for
-any `--max-total`. A KNN with no candidate set cannot be paged, so a k above
-4096 there is an error rather than a truncated top-k. Both query legs, item
-and chunk, always pass a candidate set. The store constant `vec0MaxK` must
+any `--max-total`. An empty or nil candidate set returns no hits and reads
+nothing. Only the explicit `KNNQuery.Unconstrained` intent (used by store
+tests; no query path sets it) ranks with no IN-set. It cannot be paged, so a
+k above 4096 there is an error rather than a truncated top-k. Both query
+legs, item and chunk, always pass a candidate set. The store constant `vec0MaxK` must
 track the pinned sqlite-vec version. **[source]** store/embeddings.go
 KNNSearch (b.e4t).
 
