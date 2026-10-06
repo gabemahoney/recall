@@ -78,10 +78,10 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	// SR-11.3 caller gate (access.go). First of all: before
 	// validation, cursor decode, the availability gate, any embedder
 	// access and any other store read or write, so a refusal carries
-	// nothing. A fresh query's caller refusal writes its one refused
-	// query_log row while logging is on (logAccessRefusal); a
+	// nothing. A fresh query's refusal at step 3, 4 or 5 writes its one
+	// refused query_log row while logging is on (logAccessRefusal); a
 	// continuation or a config-error refusal writes nothing. No-op in
-	// open mode.
+	// open and disabled mode.
 	if err := queryAccessGate(req.Caller, opts); err != nil {
 		var refusal *AccessRefusalError
 		if errors.As(err, &refusal) && accessRefusalLogged(req, refusal, opts) {

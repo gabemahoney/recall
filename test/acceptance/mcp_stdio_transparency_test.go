@@ -309,7 +309,7 @@ func TestMCPStdioTransparency_PosterLookupMirrored(t *testing.T) {
 func startNameLookupBridgeHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
 	t.Helper()
 	st := testkit.PrepareNameLookupState(t, testkit.NameLookupMainSet)
-	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: connectorServeEnv(t), Connectors: &st.Connectors})
+	harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: connectorServeEnv(t), Connectors: &st.Connectors, Visibility: ptr(testkit.VisibilityEmpty())})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}

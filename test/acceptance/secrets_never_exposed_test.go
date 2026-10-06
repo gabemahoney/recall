@@ -894,6 +894,7 @@ func startNeverExposedServe(t *testing.T, env []string, stateDir string, fixture
 		StateDir:   stateDir,
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 		Secrets:    &fixture,
 	})
 	if err != nil {

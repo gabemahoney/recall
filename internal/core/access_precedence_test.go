@@ -1,27 +1,35 @@
 package core_test
 
-// Scope: the caller gate's precedence (access.go; SR-11.3 steps 1, 2, 4
-// and 5, SR-11.2) at the unit level, on deployments resolved from real
-// state directories with their admin secret loaded from a test-owned
-// secrets file (Deployment.LoadAdminSecret).
+// Scope: the caller gate's precedence (access.go; SR-11.3 steps 1 to 5,
+// SR-11.2, SR-13.1) at the unit level, on deployments resolved from
+// real state directories with their admin secret loaded from a
+// test-owned secrets file (Deployment.LoadAdminSecret).
 //
-//   - TestCallerGate_PrecedenceTable: deployment (open, connector, config
-//     error) x admin-secret state (present; absent, rejected and
-//     insecure, each declaring the value the file holds or would hold)
-//     x declaration (the admin secret, near misses of it, nothing, the
-//     empty string, a placeholder poster ID, the literal word `admin`,
-//     malformed IDs). Each row pins the outcome: proceed (open mode, or
-//     admin), the config error (kind core.AccessRefusalConfig), "caller
+//   - TestCallerGate_PrecedenceTable: deployment (open; enforced with
+//     visibility.yaml present; enforced with it missing; disabled; a
+//     config error from connectors.yaml, with visibility.yaml missing
+//     too over the latch, from visibility.yaml saying enforce: false,
+//     and from an invalid pair) x admin-secret state (present; absent,
+//     rejected and insecure, each declaring the value the file holds or
+//     would hold) x declaration (the admin secret, near misses of it,
+//     another strong secret, nothing, the empty string, a placeholder
+//     poster ID, the literal word `admin`, malformed IDs). Each row pins
+//     the outcome: proceed (open or disabled mode, or admin), the
+//     config error (kind core.AccessRefusalConfig), "visibility config
+//     missing" (kind core.AccessRefusalVisibilityConfigMissing), "caller
 //     identity missing" or "caller not recognized" (kind
 //     core.AccessRefusalCaller). A refusal is exactly its text and kind,
-//     so a wrong secret and an unknown ID give the same value.
+//     so a wrong secret and an unknown ID give the same value. Step 3
+//     comes after admin and before steps 4 and 5; in disabled mode only
+//     step 1 applies.
 //   - TestCallerGate_EveryEntryPointPassesTheDeclaration: Query,
 //     QueryPage, QueryPageStateDir, Annotate and AnnotateStateDir hand
-//     the request's declaration to the gate: admin proceeds, a wrong
-//     secret is not recognized.
+//     the request's declaration and deployment to the gate: admin
+//     proceeds, a wrong secret is not recognized, and without
+//     visibility.yaml a wrong secret is refused at step 3.
 //
-// Epic 13 extends the precedence table with step 3 (a connector
-// deployment without visibility.yaml) and with accepted callers.
+// Epic 13's later work extends the precedence table with accepted
+// callers.
 //
 // Every secret is generated at run time by the testkit generators and
 // handed to the gate only through core.DeclareCaller; subtest names and
@@ -55,6 +63,7 @@ const (
 	configErrorP
 	identityMissingP
 	notRecognizedP
+	visibilityMissingP
 )
 
 // declareP builds a row's declaration from the admin value the row's
@@ -129,36 +138,70 @@ type precedenceStateP struct {
 	d   core.Deployment
 }
 
-// precedenceStatesP resolves one state directory per deployment kind of
-// the table: open (an empty connectors.yaml), a connector deployment and
-// a config error.
-func precedenceStatesP(t *testing.T) map[core.DeploymentKind]precedenceStateP {
-	t.Helper()
-	open := t.TempDir()
-	testkit.ConnectorsEmpty().Write(t, open)
-	connector := t.TempDir()
-	testkit.ConnectorsSingle(jsonlSourcePathD(t)).Write(t, connector)
-	invalid := t.TempDir()
-	testkit.ConnectorsInvalidUnknownKey().Write(t, invalid)
+// Deployment states of the precedence table.
+const (
+	stOpenP              = "open"
+	stConnectorP         = "connector"
+	stMissingP           = "connector, visibility.yaml missing"
+	stDisabledP          = "disabled"
+	stConfigErrorP       = "config error"
+	stMissingConfigErrP  = "config error over the latch, visibility.yaml missing"
+	stVisibilityInvalidP = "config error, enforce: false in an invalid visibility.yaml"
+	stPairInvalidP       = "config error, invalid pair"
+)
 
-	states := map[core.DeploymentKind]precedenceStateP{}
-	for kind, dir := range map[core.DeploymentKind]string{
-		core.DeploymentOpen:        open,
-		core.DeploymentConnector:   connector,
-		core.DeploymentConfigError: invalid,
+// precedenceStatesP resolves one state directory per deployment state
+// of the table and checks each resolved as its name says.
+func precedenceStatesP(t *testing.T) map[string]precedenceStateP {
+	t.Helper()
+	write := func(conn testkit.ConnectorsFixture, vis testkit.VisibilityFixture) string {
+		dir := t.TempDir()
+		conn.Write(t, dir)
+		vis.Write(t, dir)
+		return dir
+	}
+	instance := testkit.ConnectorsSingle(jsonlSourcePathD(t))
+
+	// A latched state directory whose connectors.yaml is then invalid,
+	// with no visibility.yaml: were connectors.yaml valid, step 3 would
+	// apply.
+	latchedInvalid := migratedStateDirD(t)
+	setLatchD(t, latchedInvalid)
+	testkit.ConnectorsInvalidUnknownKey().Write(t, latchedInvalid)
+
+	pair := t.TempDir()
+	testkit.ConfigPairCycleOverMaxAge().Write(t, pair)
+
+	type premise struct {
+		dir      string
+		kind     core.DeploymentKind
+		missing  bool
+		disabled bool
+	}
+	states := map[string]precedenceStateP{}
+	for name, want := range map[string]premise{
+		stOpenP:              {dir: write(testkit.ConnectorsEmpty(), testkit.VisibilityEmpty()), kind: core.DeploymentOpen},
+		stConnectorP:         {dir: write(instance, testkit.VisibilityEmpty()), kind: core.DeploymentConnector},
+		stMissingP:           {dir: write(instance, testkit.VisibilityAbsent()), kind: core.DeploymentConnector, missing: true},
+		stDisabledP:          {dir: write(instance, testkit.VisibilityDisabled()), kind: core.DeploymentConnector, disabled: true},
+		stConfigErrorP:       {dir: write(testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityAbsent()), kind: core.DeploymentConfigError},
+		stMissingConfigErrP:  {dir: latchedInvalid, kind: core.DeploymentConfigError},
+		stVisibilityInvalidP: {dir: write(instance, testkit.VisibilityInvalidDisabled()), kind: core.DeploymentConfigError},
+		stPairInvalidP:       {dir: pair, kind: core.DeploymentConfigError},
 	} {
-		d := resolveCLID(t, dir)
-		if d.Kind != kind {
-			t.Fatalf("premise: state resolved to %q, want %q", d.Kind, kind)
+		d := resolveCLID(t, want.dir)
+		if d.Kind != want.kind || d.VisibilityConfigMissing != want.missing || d.EnforcementDisabled() != want.disabled {
+			t.Fatalf("premise: state %q resolved to {%q, missing %v, disabled %v}, want {%q, %v, %v}",
+				name, d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled(), want.kind, want.missing, want.disabled)
 		}
-		states[kind] = precedenceStateP{dir: dir, d: d}
+		states[name] = precedenceStateP{dir: want.dir, d: d}
 	}
 	return states
 }
 
-// TestCallerGate_PrecedenceTable: SR-11.3 steps 1, 2, 4 and 5 and open
-// mode, row by row. Rows run in sequence: each points the process at its
-// own secrets file.
+// TestCallerGate_PrecedenceTable: SR-11.3 steps 1 to 5 and open and
+// disabled modes, row by row. Rows run in sequence: each points the
+// process at its own secrets file.
 func TestCallerGate_PrecedenceTable(t *testing.T) {
 	states := precedenceStatesP(t)
 
@@ -171,26 +214,35 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 
 	type rowP struct {
 		name    string
-		kind    core.DeploymentKind
+		state   string
 		secrets testkit.SecretsFixture
-		// state is the admin-secret state the deployment must load.
-		state   config.AdminSecretState
+		// admin is the admin-secret state the deployment must load.
+		admin   config.AdminSecretState
 		declare declareP
 		want    gateOutcomeP
 	}
 	present := testkit.SecretsFixture{}
 	var rows []rowP
 
-	// Step 1: a config error refuses every caller, admin included.
-	for _, decl := range []struct {
-		name    string
-		declare declareP
-	}{
-		{"admin declared", declareSecretP},
-		{"nothing declared", declareNothingP},
-		{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID)},
-	} {
-		rows = append(rows, rowP{"config error/" + decl.name, core.DeploymentConfigError, present, config.AdminSecretPresent, decl.declare, configErrorP})
+	wrongSecret := declareNearMissP(func(t *testing.T, s testkit.TestSecret) string {
+		return testkit.NewWrongSecret(t, s).Reveal()
+	})
+
+	// Step 1: a config error refuses every caller, admin included,
+	// whichever file or pair it is in, and before step 3 or disabled
+	// mode could apply.
+	for _, st := range []string{stConfigErrorP, stMissingConfigErrP, stVisibilityInvalidP, stPairInvalidP} {
+		for _, decl := range []struct {
+			name    string
+			declare declareP
+		}{
+			{"admin declared", declareSecretP},
+			{"nothing declared", declareNothingP},
+			{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID)},
+			{"another strong secret", wrongSecret},
+		} {
+			rows = append(rows, rowP{st + "/" + decl.name, st, present, config.AdminSecretPresent, decl.declare, configErrorP})
+		}
 	}
 
 	// Steps 2, 4 and 5 with admin enabled.
@@ -206,9 +258,7 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		{"prefix", declareNearMissP(prefixP), notRecognizedP},
 		{"one extra character", declareNearMissP(extraCharP), notRecognizedP},
 		{"different case", declareNearMissP(swappedCaseP), notRecognizedP},
-		{"another strong secret", declareNearMissP(func(t *testing.T, s testkit.TestSecret) string {
-			return testkit.NewWrongSecret(t, s).Reveal()
-		}), notRecognizedP},
+		{"another strong secret", wrongSecret, notRecognizedP},
 		{"nothing declared", declareNothingP, identityMissingP},
 		{"empty string declared", declareLiteralP(""), identityMissingP},
 		{"placeholder poster ID", declareLiteralP(testkit.ContractPosterID), notRecognizedP},
@@ -217,7 +267,24 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		{"malformed ID, no instance", declareLiteralP(malformedIDs[1]), notRecognizedP},
 	}
 	for _, c := range connector {
-		rows = append(rows, rowP{"connector/admin present/" + c.name, core.DeploymentConnector, present, config.AdminSecretPresent, c.declare, c.want})
+		rows = append(rows, rowP{"connector/admin present/" + c.name, stConnectorP, present, config.AdminSecretPresent, c.declare, c.want})
+	}
+
+	// Step 3: without visibility.yaml, admin proceeds (step 2 comes
+	// first) and every other declaration, and none, is refused with
+	// "visibility config missing" before steps 4 and 5.
+	for _, c := range connector {
+		want := visibilityMissingP
+		if c.want == proceedsP {
+			want = proceedsP
+		}
+		rows = append(rows, rowP{stMissingP + "/admin present/" + c.name, stMissingP, present, config.AdminSecretPresent, c.declare, want})
+	}
+
+	// Disabled mode: only step 1 applies, so every declaration, and
+	// none, proceeds.
+	for _, c := range connector {
+		rows = append(rows, rowP{stDisabledP + "/admin present/" + c.name, stDisabledP, present, config.AdminSecretPresent, c.declare, proceedsP})
 	}
 
 	// Admin disabled: the configured value is just another declaration.
@@ -242,7 +309,11 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		}{"insecure, " + kind.String(), testkit.SecretsFixture{AdminSecret: testkit.NewWeakSecret(t, kind)}, config.AdminSecretInsecure})
 	}
 	for _, c := range disabled {
-		rows = append(rows, rowP{"connector/admin " + c.name + "/declaration equals the configured value", core.DeploymentConnector, c.secrets, c.state, declareSecretP, notRecognizedP})
+		rows = append(rows,
+			rowP{"connector/admin " + c.name + "/declaration equals the configured value", stConnectorP, c.secrets, c.state, declareSecretP, notRecognizedP},
+			rowP{stMissingP + "/admin " + c.name + "/declaration equals the configured value", stMissingP, c.secrets, c.state, declareSecretP, visibilityMissingP},
+			rowP{stDisabledP + "/admin " + c.name + "/declaration equals the configured value", stDisabledP, c.secrets, c.state, declareSecretP, proceedsP},
+		)
 	}
 
 	// Open mode: every declaration, and none, proceeds.
@@ -259,17 +330,20 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		{"literal admin", declareLiteralP("admin")},
 		{"malformed ID", declareLiteralP(malformedIDs[0])},
 	} {
-		rows = append(rows, rowP{"open/" + decl.name, core.DeploymentOpen, present, config.AdminSecretAbsent, decl.declare, proceedsP})
+		rows = append(rows, rowP{"open/" + decl.name, stOpenP, present, config.AdminSecretAbsent, decl.declare, proceedsP})
 	}
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			st := states[row.kind]
+			st, ok := states[row.state]
+			if !ok {
+				t.Fatalf("no state %q", row.state)
+			}
 			w := testkit.WriteSecretsFile(t, row.secrets)
 			w.Setenv(t)
 			d := st.d.LoadAdminSecret(st.dir)
-			if got := d.AdminSecret.State(); got != row.state {
-				t.Fatalf("premise: admin secret state %q, want %q", got, row.state)
+			if got := d.AdminSecret.State(); got != row.admin {
+				t.Fatalf("premise: admin secret state %q, want %q", got, row.admin)
 			}
 
 			err := d.CheckMessageAccess(row.declare(t, w.AdminSecret))
@@ -287,6 +361,8 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 				want = &core.AccessRefusalError{Text: core.RefusalCallerIdentityMissing, Kind: core.AccessRefusalCaller}
 			case notRecognizedP:
 				want = &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller}
+			case visibilityMissingP:
+				want = &core.AccessRefusalError{Text: core.RefusalVisibilityConfigMissing, Kind: core.AccessRefusalVisibilityConfigMissing}
 			}
 			var got *core.AccessRefusalError
 			if !errors.As(err, &got) {
@@ -303,10 +379,13 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 }
 
 // TestCallerGate_EveryEntryPointPassesTheDeclaration: every core entry
-// point gives the gate the request's own declaration. With admin enabled
-// the admin secret proceeds and another strong value is not recognized;
-// an entry point that dropped the declaration would refuse admin with
-// "caller identity missing".
+// point gives the gate the request's own declaration and the
+// deployment as given. With admin enabled the admin secret proceeds and
+// another strong value is not recognized; an entry point that dropped
+// the declaration would refuse admin with "caller identity missing".
+// Without visibility.yaml admin still proceeds and the other value is
+// refused at step 3; an entry point that dropped the condition would
+// answer "caller not recognized".
 func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	ctx := context.Background()
 	h := testkit.Load(t)
@@ -315,7 +394,9 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	if !enabled.Enabled() {
 		t.Fatalf("premise: a generated admin secret classifies %q, want present", enabled.State())
 	}
-	d := core.Deployment{Kind: core.DeploymentConnector, AdminSecret: enabled}
+	enforced := core.Deployment{Kind: core.DeploymentConnector, AdminSecret: enabled}
+	missing := enforced
+	missing.VisibilityConfigMissing = true
 	target := h.Item(testkit.ItemInfraOncallBoot)
 
 	browse := func(caller core.CallerDeclaration) core.PageRequest {
@@ -328,38 +409,50 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	}
 	entries := []struct {
 		name string
-		run  func(caller core.CallerDeclaration, tag string) error
+		run  func(d core.Deployment, caller core.CallerDeclaration, tag string) error
 	}{
-		{"Query", func(caller core.CallerDeclaration, _ string) error {
+		{"Query", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.Query(ctx, h.Store, core.QueryRequest{K: accessRefusalKA, Mode: coretype.RetrievalModeBrowse, Caller: caller}, testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"QueryPage", func(caller core.CallerDeclaration, _ string) error {
+		{"QueryPage", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.QueryPage(ctx, h.Store, browse(caller), testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"QueryPageStateDir", func(caller core.CallerDeclaration, _ string) error {
+		{"QueryPageStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
 			_, err := core.QueryPageStateDir(ctx, h.StateDir, browse(caller), testkit.OpenVisibility, core.WithDeployment(d))
 			return err
 		}},
-		{"Annotate", func(caller core.CallerDeclaration, tag string) error {
+		{"Annotate", func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
 			_, err := core.Annotate(ctx, h.Store, annotate(caller, tag), testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
-		{"AnnotateStateDir", func(caller core.CallerDeclaration, tag string) error {
+		{"AnnotateStateDir", func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
 			_, err := core.AnnotateStateDir(ctx, h.StateDir, annotate(caller, tag), testkit.OpenVisibility, core.WithWriteDeployment(d))
 			return err
 		}},
 	}
-	for _, e := range entries {
-		t.Run(e.name+"/admin proceeds", func(t *testing.T) {
-			if err := e.run(core.DeclareCaller(admin.Reveal()), "caller-gate-admin-"+strings.ToLower(e.name)); err != nil {
-				t.Fatalf("admin call: %v, want it to proceed", err)
-			}
-		})
-		t.Run(e.name+"/another strong secret is not recognized", func(t *testing.T) {
-			err := e.run(core.DeclareCaller(testkit.NewWrongSecret(t, admin).Reveal()), "caller-gate-wrong-"+strings.ToLower(e.name))
-			assertAccessRefusalA(t, err, core.RefusalCallerNotRecognized, core.AccessRefusalCaller, nil)
-		})
+	deployments := []struct {
+		name      string
+		d         core.Deployment
+		wrongText string
+		wrongKind core.AccessRefusalKind
+	}{
+		{"enforced", enforced, core.RefusalCallerNotRecognized, core.AccessRefusalCaller},
+		{"visibility config missing", missing, core.RefusalVisibilityConfigMissing, core.AccessRefusalVisibilityConfigMissing},
+	}
+	for _, dep := range deployments {
+		for _, e := range entries {
+			tag := strings.ToLower(e.name + "-" + strings.ReplaceAll(dep.name, " ", "-"))
+			t.Run(dep.name+"/"+e.name+"/admin proceeds", func(t *testing.T) {
+				if err := e.run(dep.d, core.DeclareCaller(admin.Reveal()), "caller-gate-admin-"+tag); err != nil {
+					t.Fatalf("admin call: %v, want it to proceed", err)
+				}
+			})
+			t.Run(dep.name+"/"+e.name+"/another strong secret is refused", func(t *testing.T) {
+				err := e.run(dep.d, core.DeclareCaller(testkit.NewWrongSecret(t, admin).Reveal()), "caller-gate-wrong-"+tag)
+				assertAccessRefusalA(t, err, dep.wrongText, dep.wrongKind, nil)
+			})
+		}
 	}
 }

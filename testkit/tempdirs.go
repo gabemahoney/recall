@@ -18,24 +18,23 @@ package testkit
 // # The fix: one reused, self-limiting location
 //
 // StableBuildDir returns a DETERMINISTIC directory under os.UserCacheDir()
-// (falling back to os.TempDir()), reused by every test invocation. 621
-// random dirs collapse to one stable dir per named artifact, and nothing
-// random is left under $TMPDIR — a subsequent run reuses the same path.
+// (falling back to os.TempDir()), reused by every test invocation: one
+// stable dir per named artifact, nothing random left under $TMPDIR, and a
+// subsequent run reuses the same path.
 //
 // # One instance per process, never one shared copy (b.514)
 //
 // os.UserCacheDir() is per-USER, not per-worktree or per-process: every
 // worktree and every parallel `go test` process resolves the SAME stable
-// dir. The first design kept ONE copy of each artifact there and guarded its
-// readers with a lock: a process took LOCK_EX to (re)build the copy, then
-// held LOCK_SH for the rest of its life so nobody could rewrite the copy
-// while it still read or exec'd it. That made a process's first use of an
-// artifact wait out the WHOLE LIFETIME of every other process holding it.
-// testkit's few seconds of real work ended only when the ~8-minute
-// acceptance binary exited, and under load both hit go test's 10m timeout
-// (b.514). It also coupled worktrees whose source differs (each needs its
-// own recall binary at the same moment, which one shared path cannot hold),
-// and two processes taking two artifacts in opposite orders could deadlock.
+// dir. A single shared copy of an artifact there would need a lock held for
+// each reader's whole lifetime (so nobody rewrites the copy while it is
+// still read or exec'd), which makes a process's first use of the artifact
+// wait out the WHOLE LIFETIME of every other process holding it: testkit's
+// few seconds of real work would end only when the ~8-minute acceptance
+// binary exits, and under load both hit go test's 10m timeout (b.514). One
+// shared path also cannot hold two worktrees' differing recall binaries at
+// the same moment, and two processes taking two artifacts in opposite
+// orders could deadlock.
 //
 // EnsureProcessArtifact therefore gives each process its OWN instance of
 // the artifact: <stable dir>/proc-<random>/, owned through LOCK_EX on the

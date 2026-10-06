@@ -147,6 +147,49 @@
 // a state directory's write lock, as a running serve's writer can, for
 // tests that pin a path which must not wait on it.
 //
+// # The visibility.yaml fixture family
+//
+// visibility_config_fixture.go builds every visibility.yaml state a
+// test needs as a VisibilityFixture, rendered from constants (or from a
+// VisibilitySpec, whose grants and denies entries are VisibilityEntry
+// values built with VisibilityGrant, JSONLPosterID and
+// JSONLConversationRef from the JSONL fixture's constants). Test files
+// hold no inline visibility.yaml; the rule is in the test-writing guide
+// (docs/guides/test-writing-guide.md, "No inline YAML, JSON or JSONL in
+// test files"). The valid variants are VisibilityAbsent (no file),
+// VisibilityEmpty (every default), VisibilityEnforced (enforce true),
+// VisibilityDisabled (enforce false), VisibilityWithMembershipMaxAge (a
+// chosen membership_max_age) and VisibilityPresent (any spec, named).
+// Every invalid variant is available by name: VisibilityInvalidUnreadable,
+// VisibilityInvalidUnparsable, VisibilityInvalidUnknownKey,
+// VisibilityInvalidWrongType, VisibilityInvalidEmptyValue,
+// VisibilityInvalidMalformedGrantPoster,
+// VisibilityInvalidMalformedDenyPoster,
+// VisibilityInvalidMalformedHumanCaller, VisibilityInvalidMalformedRef,
+// VisibilityInvalidMalformedDuration and
+// VisibilityInvalidNonPositiveDuration, all listed by
+// AllVisibilityInvalidFixtures, plus VisibilityInvalidDisabled (an
+// invalid file that still says enforce false), which is not in that
+// list. Each records the Problem and schema Key config reports for it
+// and the Planted values no error or status text may contain
+// (registered in the SR-10.1 deny-set as AllVisibilityFixtureLiterals).
+//
+// The cross-file-invalid pairs are ConfigPairFixture values, each a
+// connectors.yaml and a visibility.yaml valid alone whose cycle_interval
+// is not less than the effective membership_max_age:
+// ConfigPairCycleEqualDefaultMaxAge, ConfigPairCycleOverDefaultMaxAge,
+// ConfigPairDefaultCycleEqualMaxAge, ConfigPairDefaultCycleOverMaxAge,
+// ConfigPairCycleEqualMaxAge and ConfigPairCycleOverMaxAge, all listed
+// by AllConfigPairInvalidFixtures. Each records the status
+// config_problem key set it yields (ProblemKeys).
+//
+// A fixture is written into a state directory with Write or WriteTo
+// (which also replaces or removes the file between serve starts or while
+// serve runs), handed to StartServe as ServeOptions.Visibility (written
+// after ServeOptions.Connectors), or handed to Load as
+// Options.Visibility. A pair is written with its own Write or WriteTo,
+// or passed to StartServe as its Connectors and Visibility.
+//
 // # The poster performance dataset
 //
 // poster_perf_dataset.go is the shared poster performance dataset of
@@ -171,8 +214,8 @@
 //
 // Options selects the fixture family (JSONL), overrides the state
 // directory (StateDir), filters or extends the corpus channels
-// (Channels, IncludeOptionalChannels; corpus path only), and builds the
-// fake embedder, drain and chunker seams (Embedder, Drain, Chunker) on
-// either path. The JSONL path always has an embedder: the deterministic
+// (Channels, IncludeOptionalChannels; corpus path only), writes a
+// visibility.yaml fixture (Visibility) and builds the fake embedder,
+// drain and chunker seams (Embedder, Drain, Chunker) on either path. The JSONL path always has an embedder: the deterministic
 // fake unless Embedder is set.
 package testkit

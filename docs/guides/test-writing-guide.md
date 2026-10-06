@@ -124,7 +124,17 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   two-way drift check fails. Build `connectors.yaml` with the
   `testkit.Connectors*` builders and pass it to serve through
   `ServeOptions.Connectors` (the family is described in the `testkit`
-  package comment). Review enforces this rule; no lint does.
+  package comment). Build `visibility.yaml` with the `testkit.Visibility*`
+  builders (`VisibilityAbsent`, `VisibilityEmpty`, `VisibilityEnforced`,
+  `VisibilityDisabled`, `VisibilityWithMembershipMaxAge`,
+  `VisibilityPresent` with a `testkit.VisibilitySpec`, the
+  `VisibilityInvalid*` variants listed by
+  `testkit.AllVisibilityInvalidFixtures`, and
+  `VisibilityInvalidDisabled`) and the cross-file-invalid
+  `testkit.ConfigPair*` pairs listed by
+  `testkit.AllConfigPairInvalidFixtures`, and pass the file to serve
+  through `ServeOptions.Visibility` or to `testkit.Load` through
+  `Options.Visibility`. Review enforces this rule; no lint does.
 - **Connector logic is tested in-process on the test clock.** A test
   of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,

@@ -24,9 +24,11 @@ package config
 // first found. A problem with no known line comes after every problem
 // with one. An absent required key is placed at its entry's position.
 // Unreadable and unparsable files stop at that kind. The
-// cross-value checks (budget against cycle, cycle against the
-// membership bound) run only when the walk found nothing, and the
-// name-permanence check only on an otherwise valid file. New kinds are
+// cross-value checks (cycle against its minimum, budget against cycle)
+// run only when the walk found nothing, and the name-permanence check
+// only on an otherwise valid file. The bound of cycle_interval by
+// visibility.yaml's membership_max_age is not a connectors.yaml problem:
+// it is the cross-file rule (ConfigPairError). New kinds are
 // appended to the enum (their numeric value is not their rank) and
 // placed in connectorsConfigPrecedence at their rank.
 
@@ -83,9 +85,6 @@ const (
 	// ConnectorsConfigBudgetNotBelowCycle: backfill_budget not less
 	// than the effective cycle_interval.
 	ConnectorsConfigBudgetNotBelowCycle
-	// ConnectorsConfigCycleNotBelowMembershipMaxAge: cycle_interval not
-	// less than DefaultMembershipMaxAge.
-	ConnectorsConfigCycleNotBelowMembershipMaxAge
 	// ConnectorsConfigMissingWithInstanceData: no file while the
 	// database holds instance data (SR-1.1, SR-3.1).
 	ConnectorsConfigMissingWithInstanceData
@@ -101,24 +100,23 @@ type connectorsProblemInfo struct {
 }
 
 var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
-	ConnectorsConfigFileUnreadable:                {"file_unreadable", "file unreadable"},
-	ConnectorsConfigUnparsable:                    {"unparsable", "not parsable as YAML"},
-	ConnectorsConfigUnknownKey:                    {"unknown_key", "unknown key"},
-	ConnectorsConfigWrongType:                     {"wrong_type", "value of the wrong type"},
-	ConnectorsConfigEmptyValue:                    {"empty_value", "empty value"},
-	ConnectorsConfigRequiredKeyMissing:            {"required_key_missing", "required key missing or empty"},
-	ConnectorsConfigUnknownKind:                   {"unknown_kind", "unknown instance kind"},
-	ConnectorsConfigPathNotAbsolute:               {"path_not_absolute", "path not absolute"},
-	ConnectorsConfigMalformedName:                 {"malformed_name", "malformed instance name"},
-	ConnectorsConfigReservedName:                  {"reserved_name", "reserved instance name"},
-	ConnectorsConfigDuplicateName:                 {"duplicate_name", "duplicate instance name"},
-	ConnectorsConfigMalformedDuration:             {"malformed_duration", "malformed duration"},
-	ConnectorsConfigNonPositiveDuration:           {"non_positive_duration", "duration not positive"},
-	ConnectorsConfigCycleBelowMinimum:             {"cycle_below_minimum", "cycle_interval below " + shortDuration(MinConnectorCycleInterval)},
-	ConnectorsConfigBudgetNotBelowCycle:           {"budget_not_below_cycle", "backfill_budget not less than cycle_interval"},
-	ConnectorsConfigCycleNotBelowMembershipMaxAge: {"cycle_not_below_membership_max_age", "cycle_interval not less than the " + shortDuration(DefaultMembershipMaxAge) + " membership_max_age"},
-	ConnectorsConfigMissingWithInstanceData:       {"missing_with_instance_data", "file missing while the database holds instance data"},
-	ConnectorsConfigInstanceOmitted:               {"instance_omitted", "no entry for an instance that holds instance data"},
+	ConnectorsConfigFileUnreadable:          {"file_unreadable", "file unreadable"},
+	ConnectorsConfigUnparsable:              {"unparsable", "not parsable as YAML"},
+	ConnectorsConfigUnknownKey:              {"unknown_key", "unknown key"},
+	ConnectorsConfigWrongType:               {"wrong_type", "value of the wrong type"},
+	ConnectorsConfigEmptyValue:              {"empty_value", "empty value"},
+	ConnectorsConfigRequiredKeyMissing:      {"required_key_missing", "required key missing or empty"},
+	ConnectorsConfigUnknownKind:             {"unknown_kind", "unknown instance kind"},
+	ConnectorsConfigPathNotAbsolute:         {"path_not_absolute", "path not absolute"},
+	ConnectorsConfigMalformedName:           {"malformed_name", "malformed instance name"},
+	ConnectorsConfigReservedName:            {"reserved_name", "reserved instance name"},
+	ConnectorsConfigDuplicateName:           {"duplicate_name", "duplicate instance name"},
+	ConnectorsConfigMalformedDuration:       {"malformed_duration", "malformed duration"},
+	ConnectorsConfigNonPositiveDuration:     {"non_positive_duration", "duration not positive"},
+	ConnectorsConfigCycleBelowMinimum:       {"cycle_below_minimum", "cycle_interval below " + shortDuration(MinConnectorCycleInterval)},
+	ConnectorsConfigBudgetNotBelowCycle:     {"budget_not_below_cycle", "backfill_budget not less than cycle_interval"},
+	ConnectorsConfigMissingWithInstanceData: {"missing_with_instance_data", "file missing while the database holds instance data"},
+	ConnectorsConfigInstanceOmitted:         {"instance_omitted", "no entry for an instance that holds instance data"},
 }
 
 // connectorsConfigPrecedence ranks the kinds: when a file has several
@@ -139,7 +137,6 @@ var connectorsConfigPrecedence = []ConnectorsConfigProblem{
 	ConnectorsConfigNonPositiveDuration,
 	ConnectorsConfigCycleBelowMinimum,
 	ConnectorsConfigBudgetNotBelowCycle,
-	ConnectorsConfigCycleNotBelowMembershipMaxAge,
 	ConnectorsConfigMissingWithInstanceData,
 	ConnectorsConfigInstanceOmitted,
 }

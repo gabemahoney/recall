@@ -289,9 +289,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment, resolved on EVERY invocation (SR-3.2):
-			// connectors.yaml and the latch are read now, and a valid
-			// file declaring an instance sets the latch.
+			// SR-13 deployment, resolved on EVERY invocation (SR-3.2,
+			// SR-3.3): connectors.yaml, visibility.yaml and the latch
+			// are read now, and a valid connectors.yaml declaring an
+			// instance sets the latch. A config error (either file or
+			// the pair) refuses below for every caller, admin included.
 			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
 			if err != nil {
 				return err
@@ -303,6 +305,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// a rejected or insecure secret writes its fixed message to
 			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
+			// SR-13.1: in disabled mode every read writes the fixed
+			// warning line to stderr; stdout is unchanged.
+			warnDisabledMode(deployment, stderr, "recall:")
 
 			// The options every core call below shares: the deployment
 			// (the SR-11.3 caller gate), the SR-3.1 surface label, and

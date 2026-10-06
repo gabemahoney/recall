@@ -296,6 +296,7 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
+	testkit.VisibilityEmpty().Write(t, st.StateDir)
 	steps := []struct {
 		name    string
 		fixture testkit.ConnectorsFixture
@@ -341,6 +342,7 @@ func TestStatus_LatchedDeploymentUnderHeldWriteLock(t *testing.T) {
 	isolateConnectorCLI(t)
 	stateDir := t.TempDir()
 	testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl")).Write(t, stateDir)
+	testkit.VisibilityEmpty().Write(t, stateDir)
 	statusJSON(t, stateDir, nil) // the first invocation sets the latch
 	before, err := core.EnforcementLatchStateDir(context.Background(), stateDir)
 	if err != nil || !before.Set {

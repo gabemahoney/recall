@@ -1124,7 +1124,7 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 
 	openCursor := mintOpenModeCursor(t, ctx, env)
 	st := testkit.PreparePosterPagingState(t)
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors})
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: st.StateDir, Env: env, Connectors: &st.Connectors, Visibility: ptr(testkit.VisibilityEmpty())})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}

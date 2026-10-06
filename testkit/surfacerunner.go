@@ -205,6 +205,16 @@ type ServeOptions struct {
 	// untouched.
 	Connectors *ConnectorsFixture
 
+	// Visibility, when non-nil, is the visibility.yaml fixture (see
+	// visibility_config_fixture.go): present (with any options),
+	// absent, or invalid. StartServe writes it into StateDir before
+	// launching serve, right after Connectors, replacing whatever
+	// visibility.yaml is there (an Absent fixture removes it, writing
+	// nothing). Nil leaves the state directory's visibility.yaml
+	// untouched. For a cross-file pair, pass the ConfigPairFixture's
+	// Connectors and Visibility.
+	Visibility *VisibilityFixture
+
 	// Secrets, when non-nil, is the secrets file (secrets.go): its
 	// location (default under a test-owned config home, or an override
 	// path) and its run-time admin secret. StartServe writes it before
@@ -414,6 +424,11 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	ensureFakeModelConfigForStartServe(tb, opts.StateDir, opts.Env)
 	if opts.Connectors != nil {
 		if err := opts.Connectors.WriteTo(opts.StateDir); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Visibility != nil {
+		if err := opts.Visibility.WriteTo(opts.StateDir); err != nil {
 			return nil, err
 		}
 	}

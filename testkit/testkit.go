@@ -199,6 +199,16 @@ type Options struct {
 	// the deterministic fake embedder is used. nil (the default) leaves
 	// the corpus path unchanged.
 	JSONL *JSONLOptions
+
+	// Visibility, when non-nil, is the visibility.yaml fixture (see
+	// visibility_config_fixture.go) Load writes into the state
+	// directory, on the corpus and the JSONL path alike, before it opens
+	// the store, so a prepared state directory can then be served with
+	// StartServe or read by the CLI. An Absent fixture removes any file
+	// there. nil (the default) leaves the state directory's
+	// visibility.yaml untouched. Load itself resolves no deployment, so
+	// the file changes nothing in-process.
+	Visibility *VisibilityFixture
 }
 
 // LLMKind selects which llm.Client implementation the harness wires
@@ -418,6 +428,7 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
+	writeLoadVisibility(tb, stateDir, opt.Visibility)
 	// E15 t3.o7w.zn.3b.fy: `recall serve` refuses on a missing
 	// model_config.yaml. Every test that later runs the resident
 	// process against Load's state dir would need to spell the file
@@ -462,6 +473,18 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		DrainStats: b.stats,
 		LLMClient:  b.llmClient,
 		Resolver:   b.resolver,
+	}
+}
+
+// writeLoadVisibility writes Options.Visibility into stateDir, when one
+// is given, failing tb on an error.
+func writeLoadVisibility(tb testing.TB, stateDir string, f *VisibilityFixture) {
+	tb.Helper()
+	if f == nil {
+		return
+	}
+	if err := f.WriteTo(stateDir); err != nil {
+		tb.Fatalf("testkit.Load: visibility fixture %q: %v", f.Name, err)
 	}
 }
 

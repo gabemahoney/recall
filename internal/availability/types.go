@@ -100,11 +100,14 @@ type UpgradeProgress struct {
 // JSON encoding byte-identical to the pre-supervisor shape (SR-14.1).
 //
 // Mode and ConfigProblem (SR-14.2, SR-3.4) appear only in a connector
-// deployment or under a recall config problem: Mode is "enforced" in a
-// connector deployment and "undetermined" when a config problem leaves
-// the mode undecided, and ConfigProblem describes that problem. Both are
-// omitted in open mode, so open-mode status stays byte-identical
-// (SR-14.1).
+// deployment or under a recall config problem: Mode is "enforced" or
+// "disabled" in a connector deployment and "undetermined" when a config
+// problem leaves the mode undecided, and ConfigProblem describes that
+// problem, or, in a connector deployment without visibility.yaml, the
+// "visibility config missing" condition (the mode then stays enforced).
+// ModeWarnings are the mode's warnings: the disabled-mode warning in
+// disabled mode, and absent otherwise. All three are omitted in open
+// mode, so open-mode status stays byte-identical (SR-14.1).
 //
 // AdminSecret is the admin-secret block (SR-15.1, SR-14.2): the admin
 // secret's state, present in every connector deployment and under a
@@ -122,6 +125,7 @@ type Status struct {
 	Upgrade       *UpgradeProgress   `json:"upgrade,omitempty"`
 	Supervisor    *SupervisorStatus  `json:"supervisor,omitempty"`
 	Mode          DeploymentMode     `json:"mode,omitempty"`
+	ModeWarnings  []string           `json:"mode_warnings,omitempty"`
 	ConfigProblem *ConfigProblem     `json:"config_problem,omitempty"`
 	AdminSecret   *AdminSecretStatus `json:"admin_secret,omitempty"`
 	Connectors    []ConnectorStatus  `json:"connectors,omitempty"`
@@ -210,31 +214,45 @@ const ConnectorStaleAfter = 5 * time.Minute
 // SR-14.2). The zero value (open mode) is never emitted.
 type DeploymentMode string
 
-// Deployment modes on the wire. A later visibility config adds
-// "disabled".
+// Deployment modes on the wire.
 const (
 	// ModeEnforced: a connector deployment (an instance is configured,
-	// or the enforcement latch is set).
+	// or the enforcement latch is set) whose visibility.yaml does not
+	// say enforce: false.
 	ModeEnforced DeploymentMode = "enforced"
 
-	// ModeUndetermined: a recall config file is invalid, or
-	// connectors.yaml is missing while the database holds instance
-	// data, so the mode cannot be decided (SR-3.4).
+	// ModeDisabled: a connector deployment whose valid visibility.yaml
+	// says enforce: false (SR-13.1): everyone sees everything.
+	ModeDisabled DeploymentMode = "disabled"
+
+	// ModeUndetermined: a recall config file is invalid, the
+	// connectors.yaml and visibility.yaml pair breaks the cross-file
+	// rule, or connectors.yaml is missing while the database holds
+	// instance data, so the mode cannot be decided (SR-3.4).
 	ModeUndetermined DeploymentMode = "undetermined"
 )
 
 // String returns the wire spelling of m.
 func (m DeploymentMode) String() string { return string(m) }
 
+// ConfigProblemVisibilityConfigMissing is the config_problem code of
+// the "visibility config missing" condition (SR-3.4): a connector
+// deployment whose visibility.yaml is absent. Unlike every other code it
+// leaves the mode decided (enforced).
+const ConfigProblemVisibilityConfigMissing = "visibility_config_missing"
+
 // ConfigProblem is a recall config problem as status reports it
 // (SR-3.4): the file, the kind of problem and where it is. It never
 // carries a value from the file.
 type ConfigProblem struct {
-	// File is the path of the file with the problem.
+	// File is the path of the file with the problem. For the cross-file
+	// rule it is connectors.yaml, and PairFile is visibility.yaml.
 	File string `json:"file"`
 
 	// Problem is the problem kind's stable code, for example
-	// "unknown_key" (config.ConnectorsConfigProblem.Code).
+	// "unknown_key" (config.ConnectorsConfigProblem.Code,
+	// config.VisibilityConfigProblem.Code, config.ConfigPairProblemCode,
+	// or ConfigProblemVisibilityConfigMissing).
 	Problem string `json:"problem"`
 
 	// Key is the schema key the problem is at, for example
@@ -250,9 +268,21 @@ type ConfigProblem struct {
 	// name comes from the database, not the file. Absent otherwise.
 	Instance string `json:"instance,omitempty"`
 
+	// PairFile, PairKey and PairLine are, for the cross-file rule
+	// (config.ConfigPairProblemCode), the second file of the pair
+	// (visibility.yaml), its key (membership_max_age) and that key's
+	// 1-based line (absent when the key is unset). File, Key and Line
+	// are then connectors.yaml and cycle_interval. Absent for every
+	// other problem.
+	PairFile string `json:"pair_file,omitempty"`
+	PairKey  string `json:"pair_key,omitempty"`
+	PairLine int    `json:"pair_line,omitempty"`
+
 	// Message is the problem's one-line text, the same text serve's
 	// refusal and the CLI and MCP read refusals show
-	// (config.FormatConnectorsConfigError).
+	// (config.FormatConnectorsConfigError, FormatVisibilityConfigError
+	// or FormatConfigPairError, or the "visibility config missing"
+	// refusal text).
 	Message string `json:"message"`
 }
 

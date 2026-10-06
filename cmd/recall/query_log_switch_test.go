@@ -219,6 +219,7 @@ func TestQueryLogSwitch_OffRefusedConnectorQueryWritesZeroRows_B(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
 	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+	testkit.VisibilityEmpty().Write(t, st.StateDir)
 	if got := queryLogRowCount(t, st.StateDir); got != 0 {
 		t.Fatalf("test invariant: the prepared directory holds %d query_log rows, want 0", got)
 	}

@@ -18,8 +18,7 @@ package config_test
 //     default, the default budget following a non-default interval,
 //     explicit settings, a disabled and a multi-instance file, a jsonl
 //     path that does not exist, and the accepted side of every bound
-//     (cycle_interval of exactly 1s, a budget 1ns below the interval, a
-//     cycle_interval 1ns below 15m).
+//     (cycle_interval of exactly 1s, a budget 1ns below the interval).
 //   - Invalid files: every testkit invalid variant, plus missing or
 //     empty name, kind and path, a non-positive value for each global
 //     duration, and the refused side of every bound. Each asserts the
@@ -62,7 +61,6 @@ const (
 	documentedCycleInterval      = 2 * time.Minute
 	documentedMinCycleInterval   = time.Second
 	documentedPosterRefresh      = 30 * time.Minute
-	documentedMembershipMaxAge   = 15 * time.Minute
 
 	// documentedPermanenceGuidance is the stable part of the
 	// name-permanence guidance (SR-1.1).
@@ -244,18 +242,6 @@ func TestConnectorsConfigValid(t *testing.T) {
 			wantCycleBudget: [2]time.Duration{testkit.ConnectorsCycleInterval, testkit.ConnectorsCycleInterval - time.Nanosecond},
 			wantRefresh:     documentedPosterRefresh,
 		},
-		{
-			name: "cycle_interval just below the 15m membership_max_age is accepted",
-			fixture: connectorsSpecFixture("cycle-just-below-membership", testkit.ConnectorsSpec{
-				Instances:     []testkit.ConnectorsInstanceSpec{workEntry(src)},
-				CycleInterval: (documentedMembershipMaxAge - time.Nanosecond).String(),
-			}),
-			wantPresent:     true,
-			wantInstances:   []config.ConnectorInstanceConfig{work},
-			wantEnabled:     []string{testkit.ConnectorsInstanceWork},
-			wantCycleBudget: defaults(documentedMembershipMaxAge - time.Nanosecond),
-			wantRefresh:     documentedPosterRefresh,
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -335,8 +321,6 @@ func connectorsInvalidCases() []testkit.ConnectorsFixture {
 			testkit.ConnectorsSpec{Instances: one(workEntry(src)), CycleInterval: cycle, BackfillBudget: cycle}, src),
 		invalid("budget-equal-to-default-cycle", config.ConnectorsConfigBudgetNotBelowCycle, keyBackfillBudget,
 			testkit.ConnectorsSpec{Instances: one(workEntry(src)), BackfillBudget: documentedCycleInterval.String()}, src),
-		invalid("cycle-equal-to-membership-max-age", config.ConnectorsConfigCycleNotBelowMembershipMaxAge, keyCycleInterval,
-			testkit.ConnectorsSpec{Instances: one(workEntry(src)), CycleInterval: documentedMembershipMaxAge.String()}, src),
 	)
 }
 
@@ -362,7 +346,6 @@ var connectorsLineMarkers = map[string]string{
 	"non-positive-duration":              testkit.ConnectorsPlantNonPositiveDuration,
 	"cycle-below-minimum":                testkit.ConnectorsPlantCycleBelowMinimum,
 	"budget-not-below-cycle":             testkit.ConnectorsPlantBudgetOverCycle,
-	"cycle-not-below-membership-max-age": testkit.ConnectorsPlantCycleOverMembership,
 	"missing-name":                       "- ", // the entry's first line
 	"empty-name":                         keyName + ":",
 	"missing-kind":                       "- ",
@@ -374,7 +357,6 @@ var connectorsLineMarkers = map[string]string{
 	"cycle-just-below-minimum":           keyCycleInterval,
 	"budget-equal-to-cycle":              keyBackfillBudget,
 	"budget-equal-to-default-cycle":      keyBackfillBudget,
-	"cycle-equal-to-membership-max-age":  keyCycleInterval,
 }
 
 // lastLineContaining returns the 1-based number of the last line of

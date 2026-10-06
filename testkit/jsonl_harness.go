@@ -147,6 +147,7 @@ func loadJSONL(tb testing.TB, opt Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
+	writeLoadVisibility(tb, stateDir, opt.Visibility)
 	ensureDefaultFakeModelConfig(tb, stateDir)
 	s, err := store.Open(stateDir)
 	if err != nil {

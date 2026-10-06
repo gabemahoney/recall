@@ -10,7 +10,8 @@ package main
 //
 // The table mode is the operator affordance: one row per path plus an
 // optional upgrade progress line, then, only in a connector deployment
-// or under a config problem, the mode line and any config-problem line,
+// or under a config problem, the mode line, one line per mode warning
+// (disabled mode) and any config-problem line,
 // then, in a connector deployment or under a config problem, the
 // admin-secret line, then,
 // only in a connector deployment with an enabled instance, the
@@ -210,14 +211,20 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 
 // renderDeploymentTable appends the deployment lines (SR-14.2) after
 // the path table and any upgrade line: "mode: <mode>" in a connector
-// deployment or under a config problem, then, under a config problem,
-// "config problem: <message>", the same one-line text the read
-// refusals show, then, in a connector deployment or under a config
-// problem, "admin secret: <state>" (SR-15.1). Open mode writes nothing,
-// so its table is unchanged.
+// deployment or under a config problem, then one "mode warning:
+// <warning>" line per mode warning (disabled mode), then, under a config
+// problem or with visibility.yaml missing, "config problem: <message>",
+// the same one-line text the read refusals show, then, in a connector
+// deployment or under a config problem, "admin secret: <state>"
+// (SR-15.1). Open mode writes nothing, so its table is unchanged.
 func renderDeploymentTable(w io.Writer, s availability.Status) error {
 	if s.Mode != "" {
 		if _, err := fmt.Fprintln(w, "mode: "+s.Mode.String()); err != nil {
+			return err
+		}
+	}
+	for _, warning := range s.ModeWarnings {
+		if _, err := fmt.Fprintln(w, "mode warning: "+warning); err != nil {
 			return err
 		}
 	}

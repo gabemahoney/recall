@@ -96,7 +96,8 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment, resolved on EVERY invocation (SR-3.2),
+			// SR-13 deployment (connectors.yaml, visibility.yaml and the
+			// latch), resolved on EVERY invocation (SR-3.2, SR-3.3),
 			// then the SR-11.3 caller gate before the availability
 			// provider is opened or consulted. A refusal prints exactly
 			// "recall: <text>" (no request_id line) and exits 1,

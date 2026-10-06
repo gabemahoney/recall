@@ -998,8 +998,9 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		// pre-feature cursor) → no line, payload byte-identical to today.
 		// Non-refusal errors keep flowing through reshapeQueryError.
 		//
-		// SR-11.3 access refusal (config error, caller identity
-		// missing, caller not recognized): the bare fixed text — no
+		// SR-11.3 access refusal (config error, visibility config
+		// missing, caller identity missing, caller not recognized):
+		// the bare fixed text — no
 		// tool-name prefix, no request_id line (core logs a refused
 		// fresh query's request id but never returns it), never the
 		// declared value — byte-identical to the CLI's text after its

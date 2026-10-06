@@ -203,17 +203,26 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// SR-3.4 connectors.yaml gate, BEFORE the store is opened or
-			// migrated, before startup routing and before any worker,
-			// tail or listener starts. The load is read-only: the
-			// instance-data probe opens an existing database read-only
-			// and never migrates or creates it. An invalid file, or a
-			// missing one while the database holds instance data,
-			// returns the *config.ConnectorsConfigError itself: main
-			// prints its one formatter line ("recall: connectors config
-			// ... invalid: ...", naming the file and the problem, never
-			// a value from the file) and exits non-zero, and nothing has
-			// been written. Serve reads the file once, here (SR-3.2).
+			// SR-3.4 config gate (connectors.yaml, visibility.yaml and
+			// the cross-file rule between them), BEFORE the store is
+			// opened or migrated, before startup routing and before any
+			// worker, tail or listener starts. The load is read-only:
+			// the instance-data probe opens an existing database
+			// read-only and never migrates or creates it. An invalid
+			// file, an invalid pair, or a missing connectors.yaml while
+			// the database holds instance data returns the typed config
+			// error itself (*config.ConnectorsConfigError,
+			// *config.VisibilityConfigError or *config.ConfigPairError):
+			// main prints its one formatter line ("recall: connectors
+			// config ... invalid: ...", "recall: visibility config ...
+			// invalid: ..." or the pair's line naming both files),
+			// naming the file or files and the problem, never a value
+			// from a file, and exits non-zero, and nothing has been
+			// written. Serve reads both files once, here (SR-3.2,
+			// SR-3.3): the snapshot rides on rt.Deployment for the
+			// process lifetime, and nothing re-reads, stats or watches
+			// either file afterwards, so an edit or a deletion changes
+			// nothing until the next start.
 			deploymentConfig, err := core.LoadDeploymentConfig(cmd.Context(), stateDir)
 			if err != nil {
 				return err
@@ -281,6 +290,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// gate is its one reader, and recall_status reports its
 			// state; its value never renders (config.Secret).
 			rt.Deployment = loadAdminSecret(rt.Deployment, stateDir, stderr, "recall serve:")
+			// SR-13.1: in disabled mode (enforce: false in a connector
+			// deployment) every start writes the fixed warning line to
+			// stderr; recall_status carries it in-band.
+			warnDisabledMode(rt.Deployment, stderr, "recall serve:")
 
 			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
 			// switch as the query log: the recorder is built ONLY when

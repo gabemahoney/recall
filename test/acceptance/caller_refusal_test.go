@@ -156,6 +156,7 @@ func startCallerDeployment(t *testing.T, env []string, secrets testkit.SecretsFi
 		StateDir:   h.StateDir,
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 		Secrets:    &secrets,
 	})
 	if err != nil {
@@ -402,6 +403,7 @@ func TestCallerRefusal_AC2_DeclaredCallerNotRecognized(t *testing.T) {
 				StateDir:   t.TempDir(),
 				Env:        env,
 				Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+				Visibility: ptr(testkit.VisibilityEmpty()),
 				Secrets:    &tc.fixture,
 			})
 			if err != nil {

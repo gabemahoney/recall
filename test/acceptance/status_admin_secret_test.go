@@ -106,6 +106,7 @@ func TestStatusAdminSecret_EachStateOnBothSurfaces(t *testing.T) {
 				StateDir:   t.TempDir(),
 				Env:        env,
 				Connectors: ptr(testkit.ConnectorsSingle(source)),
+				Visibility: ptr(testkit.VisibilityEmpty()),
 				Secrets:    &tc.fixture,
 			})
 			if err != nil {

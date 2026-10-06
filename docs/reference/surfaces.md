@@ -836,7 +836,7 @@ and the JSON excerpt:
 | `non_positive_duration` | `duration not positive` |
 | `cycle_below_minimum` | `cycle_interval below 1s` |
 | `budget_not_below_cycle` | `backfill_budget not less than cycle_interval` |
-| `cycle_not_below_membership_max_age` | `cycle_interval not less than the 15m membership_max_age` |
+| `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule against `visibility.yaml`) |
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
 
@@ -1571,7 +1571,7 @@ A state directory is a connector deployment once a connector instance has
 been configured in `connectors.yaml`, enabled or not. It stays one: removing
 the file or its instances never returns it to open mode (see the
 [operator setup guide](../operator/setup.md#a-connector-deployment-is-permanent);
-the [ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+the [read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
 covers the mark and the refusal order). Without connectors (open mode) nothing
 in this section applies.
 
@@ -1581,7 +1581,7 @@ annotate — `recall annotate` and `recall_annotate` — passes one access gate
 first. The gate takes the caller's [declaration](#caller-declaration) (the
 `--principal` or `--principal-env` flag on the CLI, the `X-Recall-Principal`
 header on MCP). The first step that applies decides (step numbers as in the
-[ingester architecture](../architecture/ingester.md#the-refusal-order)):
+[read-path visibility architecture](../architecture/read-path-visibility.md#the-refusal-order)):
 
 | Step | Condition | Outcome |
 |------|-----------|---------|

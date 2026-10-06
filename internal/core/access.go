@@ -10,15 +10,19 @@ package core
 // write. One implementation serves both surfaces. In order, the first
 // step that applies decides:
 //
-//  1. a recall config file is invalid (or connectors.yaml is missing
-//     over instance data): the config-error refusal, whose text is
-//     config.FormatConnectorsConfigError's, for every caller, admin
-//     included;
+//  1. a recall config file is invalid, the connectors.yaml and
+//     visibility.yaml pair breaks the cross-file rule, or
+//     connectors.yaml is missing over instance data: the config-error
+//     refusal, whose text is the problem's one formatter line
+//     (config.FormatConnectorsConfigError, FormatVisibilityConfigError
+//     or FormatConfigPairError), for every caller, admin included;
 //  2. admin is enabled (the admin secret's state is present) and the
 //     declaration matches the admin secret, compared in constant time
 //     (adminSecretMatches) before any other caller check: the read
 //     proceeds as admin;
-//  3. (later work: a connector deployment without visibility.yaml)
+//  3. the deployment's visibility.yaml is missing
+//     (Deployment.VisibilityConfigMissing): RefusalVisibilityConfigMissing,
+//     for every declaration that is not the admin secret and for none;
 //  4. nothing is declared: RefusalCallerIdentityMissing;
 //  5. any other declaration: RefusalCallerNotRecognized. No caller is
 //     accepted yet (later work adds accepted callers and step 6), so a
@@ -27,12 +31,15 @@ package core
 //
 // In open mode the gate is a no-op: the declaration is ignored, and the
 // secrets file is never read (Deployment.LoadAdminSecret leaves an open
-// deployment unchanged).
+// deployment unchanged). In disabled mode (Deployment.EnforcementDisabled)
+// only step 1 applies, and it cannot hold there: every call proceeds,
+// declared or not, with the explicit open decision (SR-13.1, SR-11.3).
 //
 // # Who proceeds, and what they see
 //
-// Only two kinds of call pass the gate: every call in open mode, and an
-// admin call in a connector deployment. Both see everything, through the
+// Only three kinds of call pass the gate: every call in open mode, every
+// call in disabled mode, and an admin call in an enforced connector
+// deployment. All see everything, through the
 // explicit open visibility decision (OpenVisibility) the surfaces pass;
 // the gate never widens a decision. Accepted callers with a restricted
 // decision are later work.
@@ -62,11 +69,11 @@ package core
 // the text bare: the CLI as `recall: <text>` with exit code 1, MCP as a
 // tool error, with no request_id line on either. A refusal is never an
 // invocation-log rejection (the closed five-class set is unchanged).
-// While the query log is on, a fresh query refused by a caller refusal
-// (steps 4 and 5) writes one refused query_log row carrying a request id
-// and the refusal text as its reason (logAccessRefusal); a refused
-// continuation, any refused query with logging off, and a config-error
-// refusal (step 1; see accessRefusalLogged) write nothing.
+// While the query log is on, a fresh query refused at step 3, 4 or 5
+// writes one refused query_log row carrying a request id and the refusal
+// text as its reason (logAccessRefusal); a refused continuation, any
+// refused query with logging off, and a config-error refusal (step 1;
+// see accessRefusalLogged) write nothing.
 //
 // # How surfaces pass the gate
 //
@@ -101,19 +108,27 @@ const (
 	// RefusalCallerNotRecognized: a declaration that is neither the
 	// admin secret nor an accepted caller (step 5).
 	RefusalCallerNotRecognized = "caller not recognized"
+
+	// RefusalVisibilityConfigMissing: a connector deployment without
+	// visibility.yaml, for every caller but admin (step 3, SR-3.4).
+	RefusalVisibilityConfigMissing = "visibility config missing"
 )
 
-// AccessRefusalKind says which step of the gate refused. Both kinds are
-// access refusals: they render and exit the same way, and neither is an
+// AccessRefusalKind says which step of the gate refused. Every kind is
+// an access refusal: they render and exit the same way, and none is an
 // availability refusal (QueryRefusalError, IngestRefusalError) or an
-// invocation-log rejection class. Only a caller refusal of a fresh query
-// is written to the query log.
+// invocation-log rejection class. Every refusal of a fresh query but a
+// config error's is written to the query log (accessRefusalLogged).
 type AccessRefusalKind string
 
 // Access refusal kinds.
 const (
 	// AccessRefusalConfig: step 1, a config error, for every caller.
 	AccessRefusalConfig AccessRefusalKind = "config_error"
+
+	// AccessRefusalVisibilityConfigMissing: step 3,
+	// RefusalVisibilityConfigMissing.
+	AccessRefusalVisibilityConfigMissing AccessRefusalKind = "visibility_config_missing"
 
 	// AccessRefusalCaller: steps 4 and 5, the caller refusals
 	// (RefusalCallerIdentityMissing, RefusalCallerNotRecognized).
@@ -123,9 +138,8 @@ const (
 // AccessRefusalError is the gate's refusal. Error() is exactly Text, the
 // fixed refusal text the surfaces render.
 type AccessRefusalError struct {
-	// Text is the refusal text: a config problem's
-	// config.FormatConnectorsConfigError text, or one of the fixed
-	// caller-refusal texts.
+	// Text is the refusal text: a config problem's one formatter line,
+	// or one of the fixed refusal texts.
 	Text string
 
 	// Kind is the step that refused.
@@ -155,15 +169,25 @@ func (d Deployment) CheckMessageAccess(caller CallerDeclaration) error {
 		// Step 1, for every caller. A config-error deployment always
 		// carries its problem; the fallback keeps a hand-built value
 		// failing closed.
-		if d.ConfigError != nil {
-			return &AccessRefusalError{Text: d.ConfigError.Error(), Kind: AccessRefusalConfig}
+		if problem := d.configProblem(); problem != nil {
+			return &AccessRefusalError{Text: problem.Error(), Kind: AccessRefusalConfig}
 		}
 		return &AccessRefusalError{Text: RefusalCallerIdentityMissing, Kind: AccessRefusalConfig}
 	case DeploymentConnector:
+		// Disabled mode: only step 1 applies, and a connector
+		// deployment has no config error, so every call proceeds.
+		if d.EnforcementDisabled() {
+			return nil
+		}
 		// Step 2, before any other caller check. Admin is enabled only
 		// in the present state; Secret() is the zero Secret otherwise.
 		if d.AdminSecret.Enabled() && adminSecretMatches(d.AdminSecret.Secret(), caller) {
 			return nil
+		}
+		// Step 3: no visibility.yaml. Access never widens because the
+		// file is gone; admin alone proceeds.
+		if d.VisibilityConfigMissing {
+			return &AccessRefusalError{Text: RefusalVisibilityConfigMissing, Kind: AccessRefusalVisibilityConfigMissing}
 		}
 		return refuseCaller(d, caller)
 	default:
@@ -253,8 +277,8 @@ func annotateAccessGate(caller CallerDeclaration, opts []AnnotateOption) error {
 // against stateDir, for a binding that must refuse before it builds
 // anything else (the CLI checks it before opening its availability
 // provider). It returns nil when the query may proceed, and otherwise
-// the *AccessRefusalError after logging a fresh query's caller refusal
-// (logAccessRefusal). The database is opened only to write that row,
+// the *AccessRefusalError after logging a fresh query's refusal at
+// step 3, 4 or 5 (logAccessRefusal). The database is opened only to write that row,
 // and only when it already exists, so a refusal never creates one.
 // QueryPageStateDir runs it first too, so a binding that calls only
 // QueryPageStateDir gets the same refusal and the same row.
@@ -298,9 +322,12 @@ func databaseExists(stateDir string) bool {
 }
 
 // accessRefusalLogged reports whether refusal of req writes a query_log
-// row: only a caller refusal (AccessRefusalCaller) of a fresh query (no
-// cursor) while the query log is on. A refused continuation writes
-// nothing, as an availability refusal of one does.
+// row: only a step-3 refusal (AccessRefusalVisibilityConfigMissing) or a
+// caller refusal (AccessRefusalCaller) of a fresh query (no cursor)
+// while the query log is on. A refused continuation writes nothing, as
+// an availability refusal of one does. Step 3 happens in a known, valid
+// configuration (the deployment is resolved), so it logs as the caller
+// refusals do (SRD Decision 17).
 //
 // A config-error refusal (step 1) writes nothing, and the database is
 // not opened, created or migrated. Step 1 occurs only on the one-shot
@@ -311,7 +338,10 @@ func databaseExists(stateDir string) bool {
 // caller-refusal bullet. This narrows SRD Decision 17, pending the
 // operator's acknowledgement.
 func accessRefusalLogged(req PageRequest, refusal *AccessRefusalError, opts []QueryOption) bool {
-	if refusal == nil || refusal.Kind != AccessRefusalCaller || req.Cursor != "" {
+	if refusal == nil || req.Cursor != "" {
+		return false
+	}
+	if refusal.Kind != AccessRefusalCaller && refusal.Kind != AccessRefusalVisibilityConfigMissing {
 		return false
 	}
 	var cfg queryConfig
@@ -322,8 +352,8 @@ func accessRefusalLogged(req PageRequest, refusal *AccessRefusalError, opts []Qu
 }
 
 // logAccessRefusal writes the one refused query_log row for a fresh
-// query the caller gate refused (steps 4 and 5), when the query log is
-// on (SR-11.3):
+// query the caller gate refused (steps 3, 4 and 5), when the query log
+// is on (SR-11.3):
 // requestID (freshly minted by the caller), the refusal text as the
 // reason, refused set, no query_results rows, result_count 0, has_more
 // false and the entry-to-refusal latency. The request id is never returned or

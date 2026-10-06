@@ -186,6 +186,13 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllConnectorsFixtureLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: visibility.yaml and cross-file pair fixture planted
+	// values (visibility_config_fixture.go): the stem every planted
+	// string carries and the planted durations; never a JSONL ID or a
+	// default duration.
+	for _, s := range AllVisibilityFixtureLiterals {
+		set[s] = struct{}{}
+	}
 	// SR-18.2: poster-paging fixture IDs, names and conversation tokens
 	// (poster_paging_fixture.go). The distinctive native IDs, the
 	// message-ID and bulk-ID prefixes, the shared name stem and the

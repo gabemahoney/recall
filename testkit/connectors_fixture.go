@@ -16,7 +16,10 @@ package testkit
 //
 // Invalid variants: one builder per file-level problem kind of
 // config.ConnectorsConfigProblem (plus an unknown key inside an entry
-// and a slack-kind entry). Each fixture records the problem kind and
+// and a slack-kind entry). A cycle_interval not below membership_max_age
+// is not a problem of this file alone but of the pair with
+// visibility.yaml: its fixtures are the cross-file pairs
+// (AllConfigPairInvalidFixtures, visibility_config_fixture.go). Each fixture records the problem kind and
 // schema key config reports for it, and the distinctive values planted
 // in it, which no error or status text may contain. The two
 // name-permanence kinds are states, not files: the renamed variant over
@@ -514,15 +517,6 @@ func ConnectorsInvalidBudgetNotBelowCycle() ConnectorsFixture {
 	}, ConnectorsPlantBudgetCycle, ConnectorsPlantBudgetOverCycle, ConnectorsPlantSourcePath)
 }
 
-// ConnectorsInvalidCycleNotBelowMembershipMaxAge has a cycle_interval
-// above the 15m membership bound.
-func ConnectorsInvalidCycleNotBelowMembershipMaxAge() ConnectorsFixture {
-	return connectorsInvalid("cycle-not-below-membership-max-age", config.ConnectorsConfigCycleNotBelowMembershipMaxAge, connectorsKeyCycleInterval, ConnectorsSpec{
-		Instances:     []ConnectorsInstanceSpec{connectorsPlantedEntry(ConnectorsInstanceWork)},
-		CycleInterval: ConnectorsPlantCycleOverMembership,
-	}, ConnectorsPlantCycleOverMembership, ConnectorsPlantSourcePath)
-}
-
 // AllConnectorsInvalidFixtures returns every invalid variant, at least
 // one per file-level problem kind, in precedence order.
 func AllConnectorsInvalidFixtures() []ConnectorsFixture {
@@ -544,7 +538,6 @@ func AllConnectorsInvalidFixtures() []ConnectorsFixture {
 		ConnectorsInvalidNonPositiveDuration(),
 		ConnectorsInvalidCycleBelowMinimum(),
 		ConnectorsInvalidBudgetNotBelowCycle(),
-		ConnectorsInvalidCycleNotBelowMembershipMaxAge(),
 	}
 }
 

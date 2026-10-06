@@ -2,38 +2,56 @@ package core
 
 // The deployment resolver (SR-13, SR-3.4, SR-3.2).
 //
-// One resolver decides what a state directory is: open, a connector
-// deployment, or under a config error (the mode is then undetermined).
-// `recall serve` resolves once, at start (ResolveDeployment, over its
-// store handle); one-shot CLI commands resolve on every invocation
-// (ResolveDeploymentStateDir). Both combine the same three inputs:
+// One evaluation decides what a state directory is: open, a connector
+// deployment (enforced or disabled), or under a config error (the mode
+// is then undetermined). `recall serve` evaluates once, at start
+// (LoadDeploymentConfig, then ResolveDeployment over its store handle),
+// and keeps the result for its lifetime: nothing re-reads the config
+// files afterwards. One-shot CLI commands evaluate on every invocation
+// (ResolveDeploymentStateDir, or ResolveDeploymentStateDirReadOnly where
+// nothing may be written). All three resolvers go through
+// LoadDeploymentConfig and resolvedDeployment, so they always agree.
+// They combine four inputs:
 //
-//   - connectors.yaml, loaded and validated (config.LoadConnectorsConfig);
+//   - connectors.yaml, loaded and validated (config.ReadConnectorsConfig);
 //   - the instance-data set its name-permanence check takes, probed
 //     read-only (store.InstanceDataNames);
+//   - visibility.yaml, loaded and validated (config.ReadVisibilityConfig),
+//     and the cross-file rule between the two files
+//     (config.CheckConfigPair);
 //   - the enforcement latch (store, migration 009).
 //
 // # Outcomes
 //
 //   - Open: no instance configured and the latch unset. Nothing beyond
-//     today's behaviour happens: no output and no write (SR-17).
+//     today's behaviour happens: no output and no write (SR-17). An
+//     absent visibility.yaml is no condition, and enforce: false
+//     changes nothing.
 //   - Connector deployment: an instance is configured (enabled or not)
 //     or the latch is set. A valid file declaring an instance sets the
-//     latch durably, so removing the file later never yields open.
-//   - Config error: connectors.yaml is invalid, or missing while the
-//     database holds instance data. The latch is not touched, and the
-//     outcome is never treated as open.
+//     latch durably, so removing the file later never yields open. Its
+//     mode is disabled when a valid visibility.yaml says enforce: false
+//     and enforced otherwise (SR-13.1). With visibility.yaml absent it
+//     carries the "visibility config missing" condition
+//     (VisibilityConfigMissing): non-admin reads are refused (SR-3.4).
+//   - Config error: connectors.yaml or visibility.yaml is invalid, the
+//     pair breaks the cross-file rule, or connectors.yaml is missing
+//     while the database holds instance data. Exactly one of ConfigError,
+//     VisibilityConfigError and ConfigPairError says which. The latch is
+//     not touched, and the outcome is never treated as open or
+//     disabled.
 //
-// The legacy Slack tail never counts, and no environment variable (the
-// Slack credentials included) is read.
+// visibility.yaml never sets or affects the latch. The legacy Slack tail
+// never counts, and no environment variable (the Slack credentials
+// included) is read.
 //
 // # Extension
 //
-// Later work adds inputs (visibility.yaml) as fields of
-// DeploymentConfig and Deployment and outcomes as DeploymentKind values,
-// so the callers here keep their shape. The admin secret is the one
-// input the resolvers do not read: it comes from the secrets file, which
-// only that file's readers load (LoadAdminSecret).
+// Later work adds inputs as fields of DeploymentConfig and Deployment
+// and outcomes as DeploymentKind values, so the callers here keep their
+// shape. The admin secret is the one input the resolvers do not read: it
+// comes from the secrets file, which only that file's readers load
+// (LoadAdminSecret).
 
 import (
 	"context"
@@ -59,9 +77,10 @@ const (
 	// configured, enabled or not, or the latch is set.
 	DeploymentConnector DeploymentKind = "connector"
 
-	// DeploymentConfigError: a recall config file is invalid, or
-	// connectors.yaml is missing while the database holds instance data
-	// (SR-3.4). The mode is undetermined.
+	// DeploymentConfigError: a recall config file is invalid, the
+	// connectors.yaml and visibility.yaml pair breaks the cross-file
+	// rule, or connectors.yaml is missing while the database holds
+	// instance data (SR-3.4). The mode is undetermined.
 	DeploymentConfigError DeploymentKind = "config_error"
 )
 
@@ -72,6 +91,13 @@ type DeploymentConfig struct {
 	// in. An absent file (with no instance data) is valid: Present
 	// false, no instances.
 	Connectors config.ConnectorsConfig
+
+	// Visibility is the loaded visibility.yaml, every default filled
+	// in: the effective enforce, grants, denies, human_callers and
+	// membership_max_age. An absent file is valid here (Present false);
+	// in a connector deployment its absence is the "visibility config
+	// missing" condition (Deployment.VisibilityConfigMissing).
+	Visibility config.VisibilityConfig
 }
 
 // EnforcementLatch is the enforcement latch's state (SR-13.2).
@@ -93,9 +119,28 @@ type Deployment struct {
 	// DeploymentConfigError.
 	Config DeploymentConfig
 
-	// ConfigError is the config problem under DeploymentConfigError;
-	// nil otherwise.
+	// ConfigError is the connectors.yaml problem under
+	// DeploymentConfigError, when that file is the problem; nil
+	// otherwise. Under DeploymentConfigError exactly one of ConfigError,
+	// VisibilityConfigError and ConfigPairError is set.
 	ConfigError *config.ConnectorsConfigError
+
+	// VisibilityConfigError is the visibility.yaml problem under
+	// DeploymentConfigError, when that file is the problem; nil
+	// otherwise. It is reported only when connectors.yaml is valid.
+	VisibilityConfigError *config.VisibilityConfigError
+
+	// ConfigPairError is the cross-file rule's problem under
+	// DeploymentConfigError, when each file is valid on its own but the
+	// pair is not; nil otherwise.
+	ConfigPairError *config.ConfigPairError
+
+	// VisibilityConfigMissing is the "visibility config missing"
+	// condition (SR-3.4): a connector deployment whose visibility.yaml
+	// is absent. Step 3 of the caller gate refuses every non-admin read
+	// on it, and status reports it. Only the resolvers set it, and only
+	// with Kind DeploymentConnector.
+	VisibilityConfigMissing bool
 
 	// Latch is the enforcement latch after resolution. Under
 	// DeploymentConfigError it is not read and stays zero.
@@ -111,8 +156,36 @@ type Deployment struct {
 	AdminSecret config.AdminSecret
 }
 
-// IsConnectorDeployment reports whether d is a connector deployment.
+// IsConnectorDeployment reports whether d is a connector deployment,
+// enforced or disabled (SR-13.1).
 func (d Deployment) IsConnectorDeployment() bool { return d.Kind == DeploymentConnector }
+
+// EnforcementDisabled reports whether d is a connector deployment in
+// disabled mode: a valid, present visibility.yaml says enforce: false
+// (SR-13.1). Everyone then sees everything, and only the config-error
+// step of the caller gate applies. A deployment with no visibility.yaml
+// loaded (Present false) is never disabled.
+func (d Deployment) EnforcementDisabled() bool {
+	v := d.Config.Visibility
+	return d.Kind == DeploymentConnector && v.Present && !v.Enforce
+}
+
+// configProblem is the config problem under DeploymentConfigError,
+// whichever file or pair it is in, or nil when there is none.
+func (d Deployment) configProblem() error {
+	if d.Kind != DeploymentConfigError {
+		return nil
+	}
+	switch {
+	case d.ConfigError != nil:
+		return d.ConfigError
+	case d.VisibilityConfigError != nil:
+		return d.VisibilityConfigError
+	case d.ConfigPairError != nil:
+		return d.ConfigPairError
+	}
+	return nil
+}
 
 // readsSecretsFile reports whether d is a state in which the secrets
 // file is read and its admin-secret state reported: a connector
@@ -170,12 +243,16 @@ func statusAdminSecretState(s config.AdminSecretState) availability.AdminSecretS
 	}
 }
 
-// Mode is the mode status reports: availability.ModeEnforced in a
-// connector deployment, availability.ModeUndetermined under a config
-// error, and "" (omitted) in open mode.
+// Mode is the mode status reports: availability.ModeEnforced or
+// availability.ModeDisabled in a connector deployment,
+// availability.ModeUndetermined under a config error, and "" (omitted)
+// in open mode.
 func (d Deployment) Mode() availability.DeploymentMode {
 	switch d.Kind {
 	case DeploymentConnector:
+		if d.EnforcementDisabled() {
+			return availability.ModeDisabled
+		}
 		return availability.ModeEnforced
 	case DeploymentConfigError:
 		return availability.ModeUndetermined
@@ -185,32 +262,91 @@ func (d Deployment) Mode() availability.DeploymentMode {
 }
 
 // StatusConfigProblem is the config problem as status reports it, or
-// nil when there is none. It names the file, the problem kind and
-// where, never a value from the file.
+// nil when there is none. It names the file (for the cross-file rule,
+// both files), the problem kind and where, never a value from a file.
+//
+// In a connector deployment without visibility.yaml it is the
+// "visibility config missing" condition (SR-3.4, SR-14.2): the mode
+// stays enforced, and the problem names the missing file, with code
+// availability.ConfigProblemVisibilityConfigMissing and the step-3
+// refusal text as its message.
 func (d Deployment) StatusConfigProblem() *availability.ConfigProblem {
-	e := d.ConfigError
-	if d.Kind != DeploymentConfigError || e == nil {
+	if d.Kind == DeploymentConnector && d.VisibilityConfigMissing {
+		return &availability.ConfigProblem{
+			File:    d.Config.Visibility.File,
+			Problem: availability.ConfigProblemVisibilityConfigMissing,
+			Message: RefusalVisibilityConfigMissing,
+		}
+	}
+	if d.Kind != DeploymentConfigError {
 		return nil
 	}
-	return &availability.ConfigProblem{
-		File:     e.Path,
-		Problem:  e.Problem.Code(),
-		Key:      e.Key,
-		Line:     e.Line,
-		Instance: e.Instance,
-		Message:  config.FormatConnectorsConfigError(e),
+	switch {
+	case d.ConfigError != nil:
+		e := d.ConfigError
+		return &availability.ConfigProblem{
+			File:     e.Path,
+			Problem:  e.Problem.Code(),
+			Key:      e.Key,
+			Line:     e.Line,
+			Instance: e.Instance,
+			Message:  config.FormatConnectorsConfigError(e),
+		}
+	case d.VisibilityConfigError != nil:
+		e := d.VisibilityConfigError
+		return &availability.ConfigProblem{
+			File:    e.Path,
+			Problem: e.Problem.Code(),
+			Key:     e.Key,
+			Line:    e.Line,
+			Message: config.FormatVisibilityConfigError(e),
+		}
+	case d.ConfigPairError != nil:
+		e := d.ConfigPairError
+		return &availability.ConfigProblem{
+			File:     e.ConnectorsPath,
+			Problem:  config.ConfigPairProblemCode,
+			Key:      config.ConfigPairConnectorsKey,
+			Line:     e.ConnectorsLine,
+			PairFile: e.VisibilityPath,
+			PairKey:  config.ConfigPairVisibilityKey,
+			PairLine: e.VisibilityLine,
+			Message:  config.FormatConfigPairError(e),
+		}
 	}
+	return nil
 }
+
+// StatusModeWarnings are the mode's warnings as status reports them
+// (SR-13.1, SR-14.2): the disabled-mode warning in disabled mode, and
+// none otherwise, so open and enforced status are unchanged.
+func (d Deployment) StatusModeWarnings() []string {
+	if d.EnforcementDisabled() {
+		return []string{DisabledModeWarning}
+	}
+	return nil
+}
+
+// DisabledModeWarning is the fixed disabled-mode warning (SR-13.1, PRD
+// Q8): written to stderr at every serve start and on every CLI read in
+// disabled mode, and reported by status. It names no value from any
+// file.
+const DisabledModeWarning = "visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything"
 
 // LoadDeploymentConfig loads and validates the recall config files of
 // stateDir that the deployment depends on: connectors.yaml, with its
-// name-permanence check against the instance-data set probed read-only.
-// It writes nothing: no database is created, opened for writing or
+// name-permanence check against the instance-data set probed read-only,
+// then visibility.yaml, then the cross-file rule between the two. It
+// writes nothing: no database is created, opened for writing or
 // migrated, so serve can refuse an invalid config before anything is
-// written (SR-3.4).
+// written (SR-3.4). It is the one place the files are read for a
+// deployment: serve calls it once, at start, and every CLI resolver on
+// every invocation.
 //
-// A config problem is returned as a *config.ConnectorsConfigError.
-// Any other error is a failure to probe the database.
+// A config problem is returned as a *config.ConnectorsConfigError, a
+// *config.VisibilityConfigError or a *config.ConfigPairError, the first
+// that applies in that order. Any other error
+// is a failure to probe the database.
 func LoadDeploymentConfig(ctx context.Context, stateDir string) (DeploymentConfig, error) {
 	// Parse first: a file that does not parse is a problem whatever the
 	// database holds, and needs no probe.
@@ -225,7 +361,35 @@ func LoadDeploymentConfig(ctx context.Context, stateDir string) (DeploymentConfi
 	if err := config.CheckConnectorNamePermanence(cfg, instanceData); err != nil {
 		return DeploymentConfig{}, err
 	}
-	return DeploymentConfig{Connectors: cfg}, nil
+	vis, err := config.ReadVisibilityConfig(stateDir)
+	if err != nil {
+		return DeploymentConfig{}, err
+	}
+	if err := config.CheckConfigPair(cfg, vis); err != nil {
+		return DeploymentConfig{}, err
+	}
+	return DeploymentConfig{Connectors: cfg, Visibility: vis}, nil
+}
+
+// configErrorDeployment returns the DeploymentConfigError deployment
+// for a config problem from LoadDeploymentConfig, and false for any
+// other error. The state-directory resolvers share it, so each carries
+// the problem in the same field.
+func configErrorDeployment(err error) (Deployment, bool) {
+	var (
+		cerr *config.ConnectorsConfigError
+		verr *config.VisibilityConfigError
+		perr *config.ConfigPairError
+	)
+	switch {
+	case errors.As(err, &cerr):
+		return Deployment{Kind: DeploymentConfigError, ConfigError: cerr}, true
+	case errors.As(err, &verr):
+		return Deployment{Kind: DeploymentConfigError, VisibilityConfigError: verr}, true
+	case errors.As(err, &perr):
+		return Deployment{Kind: DeploymentConfigError, ConfigPairError: perr}, true
+	}
+	return Deployment{}, false
 }
 
 // ResolveDeployment is the store-handle form, for `recall serve`: it
@@ -269,9 +433,8 @@ func ResolveDeployment(ctx context.Context, s *store.Store, cfg DeploymentConfig
 func ResolveDeploymentStateDir(ctx context.Context, stateDir string) (Deployment, error) {
 	cfg, err := LoadDeploymentConfig(ctx, stateDir)
 	if err != nil {
-		var cerr *config.ConnectorsConfigError
-		if errors.As(err, &cerr) {
-			return Deployment{Kind: DeploymentConfigError, ConfigError: cerr}, nil
+		if d, ok := configErrorDeployment(err); ok {
+			return d, nil
 		}
 		return Deployment{}, err
 	}
@@ -302,11 +465,16 @@ func EnforcementLatchStateDir(ctx context.Context, stateDir string) (Enforcement
 	return EnforcementLatch(latch), nil
 }
 
-// resolvedDeployment combines a valid configuration and the latch.
+// resolvedDeployment combines a valid configuration and the latch. A
+// multi-poster source (a configured instance, enabled or not, or the
+// latch) makes a connector deployment; the legacy tail never counts.
+// visibility.yaml decides only what a connector deployment's mode and
+// conditions are, never whether it is one.
 func resolvedDeployment(cfg DeploymentConfig, latch store.EnforcementLatch) Deployment {
-	kind := DeploymentOpen
+	d := Deployment{Kind: DeploymentOpen, Config: cfg, Latch: EnforcementLatch(latch)}
 	if cfg.Connectors.Configured() || latch.Set {
-		kind = DeploymentConnector
+		d.Kind = DeploymentConnector
+		d.VisibilityConfigMissing = !cfg.Visibility.Present
 	}
-	return Deployment{Kind: kind, Config: cfg, Latch: EnforcementLatch(latch)}
+	return d
 }

@@ -1002,7 +1002,7 @@ duration string, such as `90s`, `2m` or `1h30m`:
 
 | Key | Default | Constraint |
 |-----|---------|------------|
-| `cycle_interval` | `2m` | At least `1s`, and less than the 15-minute membership max age (`15m`). Measured from the start of one cycle to the start of the next; a cycle that runs longer than the interval is followed at once by the next. |
+| `cycle_interval` | `2m` | At least `1s`, and less than the effective `membership_max_age` in `visibility.yaml` (`15m` when it is unset; see the [cross-file rule](../architecture/read-path-visibility.md#the-cross-file-rule)). Measured from the start of one cycle to the start of the next; a cycle that runs longer than the interval is followed at once by the next. |
 | `backfill_budget` | Half the effective `cycle_interval` | Positive, and less than `cycle_interval`. |
 | `poster_refresh_period` | `30m` | Positive. |
 
@@ -1090,7 +1090,7 @@ The first time `recall serve`, `recall query`, `recall annotate` or
 `recall status` reads a valid `connectors.yaml` that declares an instance,
 enabled or not, it durably marks the state directory as
 a connector deployment. The mark is never cleared (the
-[ingester architecture](../architecture/ingester.md#1i-deployment-modes-the-latch-and-the-refusal-order)
+[read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
 covers the mark and the refusal order). In a connector deployment:
 
 - every message read (`recall query` in every mode, `recall_query`) and every

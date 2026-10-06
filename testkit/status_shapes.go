@@ -141,14 +141,16 @@ const (
 	SupervisorBackoffFieldNextAttempt = "next_attempt"
 )
 
-// Deployment fields (SR-14.2, SR-3.4). The `mode` and `config_problem`
-// top-level fields are present only in a connector deployment or under
-// a recall config problem, never in open mode (SR-14.1). Their
-// spellings match the json tags on internal/availability.Status and
-// ConfigProblem. Tests outside testkit name these keys and values only
-// through these constants.
+// Deployment fields (SR-14.2, SR-3.4, SR-13.1). The `mode` and
+// `config_problem` top-level fields are present only in a connector
+// deployment or under a recall config problem, never in open mode
+// (SR-14.1); `mode_warnings` only in disabled mode. Their spellings
+// match the json tags on internal/availability.Status and ConfigProblem.
+// Tests outside testkit name these keys and values only through these
+// constants.
 const (
 	StatusFieldMode          = "mode"
+	StatusFieldModeWarnings  = "mode_warnings"
 	StatusFieldConfigProblem = "config_problem"
 
 	ConfigProblemFieldFile     = "file"
@@ -156,14 +158,28 @@ const (
 	ConfigProblemFieldKey      = "key"
 	ConfigProblemFieldLine     = "line"
 	ConfigProblemFieldInstance = "instance"
+	ConfigProblemFieldPairFile = "pair_file"
+	ConfigProblemFieldPairKey  = "pair_key"
+	ConfigProblemFieldPairLine = "pair_line"
 	ConfigProblemFieldMessage  = "message"
 )
 
-// Deployment mode wire values: enforced in a connector deployment,
-// undetermined when a config problem leaves the mode undecided.
+// Deployment mode wire values: enforced or disabled in a connector
+// deployment, undetermined when a config problem leaves the mode
+// undecided.
 const (
 	StatusModeEnforced     = "enforced"
+	StatusModeDisabled     = "disabled"
 	StatusModeUndetermined = "undetermined"
+)
+
+// Config-problem codes with no config.*Problem kind behind them: the
+// cross-file rule (config.ConfigPairProblemCode) and the "visibility
+// config missing" condition (availability.ConfigProblemVisibilityConfigMissing),
+// under which the mode stays enforced.
+const (
+	StatusConfigProblemPair                    = "cycle_not_below_membership_max_age"
+	StatusConfigProblemVisibilityConfigMissing = "visibility_config_missing"
 )
 
 // StatusTopLevelKeysConnectorDeployment is the expected top-level key
@@ -185,6 +201,18 @@ var StatusTopLevelKeysConfigProblem = []string{
 	StatusFieldIngest,
 	StatusFieldMode,
 	StatusFieldConfigProblem,
+}
+
+// StatusTopLevelKeysDisabled is the expected top-level key set in a
+// disabled-mode connector deployment with no upgrade and no supervisor
+// state: the paths, the (disabled) mode and its warnings. A real
+// `recall status` also carries the admin-secret block
+// (StatusTopLevelKeysDisabledAdminSecret).
+var StatusTopLevelKeysDisabled = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldModeWarnings,
 }
 
 // ConfigProblemKeysKeyAndLine is the config_problem key set for a
@@ -216,6 +244,28 @@ var ConfigProblemKeysFileOnly = []string{
 	ConfigProblemFieldMessage,
 }
 
+// ConfigProblemKeysPairLines is the config_problem key set for the
+// cross-file rule: connectors.yaml's file, key and line, then
+// visibility.yaml's as pair_file, pair_key and pair_line. A key left at
+// its default in its file (or in an absent file) has no line, so
+// cycleLine and maxAgeLine say whether line and pair_line are present.
+func ConfigProblemKeysPairLines(cycleLine, maxAgeLine bool) []string {
+	keys := []string{ConfigProblemFieldFile, ConfigProblemFieldProblem, ConfigProblemFieldKey}
+	if cycleLine {
+		keys = append(keys, ConfigProblemFieldLine)
+	}
+	keys = append(keys, ConfigProblemFieldPairFile, ConfigProblemFieldPairKey)
+	if maxAgeLine {
+		keys = append(keys, ConfigProblemFieldPairLine)
+	}
+	return append(keys, ConfigProblemFieldMessage)
+}
+
+// ConfigProblemKeysVisibilityConfigMissing is the config_problem key set
+// for the "visibility config missing" condition: the missing file, the
+// code and the refusal text.
+var ConfigProblemKeysVisibilityConfigMissing = ConfigProblemKeysFileOnly
+
 // ConfigProblemKeysInstance is the config_problem key set for a
 // name-permanence problem (the file missing while the database holds
 // instance data, or an instance omitted): the instance comes from the
@@ -229,11 +279,14 @@ var ConfigProblemKeysInstance = []string{
 
 // Deployment table rendering (`recall status` without --json). After
 // the path table and any upgrade line, and before the supervisor block:
-// one line StatusTableModePrefix + mode, then under a config problem one
-// line StatusTableConfigProblemPrefix + the problem's message. Open mode
-// prints neither.
+// one line StatusTableModePrefix + mode, then one line
+// StatusTableModeWarningPrefix + warning per mode warning (disabled
+// mode), then under a config problem (or with visibility.yaml missing)
+// one line StatusTableConfigProblemPrefix + the problem's message. Open
+// mode prints none of them.
 const (
 	StatusTableModePrefix          = "mode: "
+	StatusTableModeWarningPrefix   = "mode warning: "
 	StatusTableConfigProblemPrefix = "config problem: "
 )
 
@@ -327,6 +380,30 @@ var StatusTopLevelKeysConfigProblemAdminSecret = []string{
 	StatusFieldConfigProblem,
 	StatusFieldAdminSecret,
 }
+
+// StatusTopLevelKeysDisabledAdminSecret is the top-level key set a
+// disabled-mode connector deployment with no enabled instance, no
+// upgrade and no supervisor state emits once its admin secret is loaded:
+// the paths, the (disabled) mode, its warnings and the admin-secret
+// block. An enabled instance adds StatusFieldConnectors.
+// StatusTopLevelKeysDisabled is the same set without the block, for a
+// status built from a deployment whose secret was not loaded.
+var StatusTopLevelKeysDisabledAdminSecret = []string{
+	StatusFieldQuery,
+	StatusFieldIngest,
+	StatusFieldMode,
+	StatusFieldModeWarnings,
+	StatusFieldAdminSecret,
+}
+
+// StatusTopLevelKeysVisibilityConfigMissingAdminSecret is the top-level
+// key set a connector deployment without visibility.yaml, with no
+// enabled instance, no upgrade and no supervisor state emits once its
+// admin secret is loaded: the paths, the (enforced) mode, the
+// visibility_config_missing config problem and the admin-secret block.
+// It is the same set as StatusTopLevelKeysConfigProblemAdminSecret; only
+// the mode differs. An enabled instance adds StatusFieldConnectors.
+var StatusTopLevelKeysVisibilityConfigMissingAdminSecret = StatusTopLevelKeysConfigProblemAdminSecret
 
 // Admin-secret table rendering (`recall status` without --json): one
 // line StatusTableAdminSecretPrefix + state, after the mode line and

@@ -6,14 +6,19 @@ package acceptance
 // Covered here:
 //
 //   - Serve refuses to start on representative config errors over a
-//     database holding instance data: a file-content problem with
-//     planted values (an unknown root key), a renamed instance, and a
-//     missing file. Each exits non-zero with one stderr line naming the
-//     file and the problem kind, echoes no value from the file, never
-//     reaches the MCP listener, and writes nothing: the database bytes
-//     are unchanged, and user_version, the latch and the connector
-//     health rows read the same through the store. A one-shot CLI query
-//     in the same state prints the same line.
+//     database holding instance data: a connectors.yaml content problem
+//     with planted values (an unknown root key), a renamed instance, a
+//     missing connectors.yaml, an invalid visibility.yaml beside a valid
+//     connectors.yaml, and a cross-file-invalid pair (each file valid
+//     alone). Each exits non-zero with one stderr line naming the file
+//     (both files for the pair) and the problem kind, echoes no value
+//     from the files, never reaches the MCP listener, and writes
+//     nothing: the database bytes are unchanged, and user_version, the
+//     latch and the connector health rows read the same through the
+//     store. The latch staying unset is the proof for the last two rows,
+//     whose connectors.yaml declares an instance and so would set it on
+//     a start. A one-shot CLI query in the same state prints the same
+//     line.
 //   - Serve reads connectors.yaml once, at start: an edit to an invalid
 //     file while serve runs leaves its MCP reads refused with "caller
 //     identity missing", while a one-shot CLI query reports the config
@@ -63,18 +68,48 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 	}
 	dbBefore := dbFileBytes(t, st.StateDir)
 
+	// Each row writes its files over the state directory and checks the
+	// refusal output, returning the line without its terminator.
+	type refusalRow struct {
+		name  string
+		write func(t *testing.T)
+		line  func(t *testing.T, who, out string) string
+	}
+	connectorsRow := func(name string, f testkit.ConnectorsFixture, problem config.ConnectorsConfigProblem, planted []string) refusalRow {
+		return refusalRow{
+			name:  name,
+			write: func(t *testing.T) { f.Write(t, st.StateDir) },
+			line: func(t *testing.T, who, out string) string {
+				return assertConfigRefusalLine(t, who, out, st.StateDir, problem, planted)
+			},
+		}
+	}
 	unknownKey := testkit.ConnectorsInvalidUnknownKey()
-	cases := []struct {
-		name    string
-		fixture testkit.ConnectorsFixture
-		problem config.ConnectorsConfigProblem
-		planted []string
-	}{
-		{"unknown key", unknownKey, unknownKey.Problem, unknownKey.Planted},
-		{"renamed instance over instance data", testkit.ConnectorsRenamed(st.JSONLPath),
-			config.ConnectorsConfigInstanceOmitted, []string{testkit.ConnectorsInstanceRenamed, st.JSONLPath}},
-		{"missing file over instance data", testkit.ConnectorsAbsent(),
-			config.ConnectorsConfigMissingWithInstanceData, nil},
+	invalidVis := testkit.VisibilityInvalidUnknownKey()
+	pair := testkit.ConfigPairCycleOverMaxAge()
+	cases := []refusalRow{
+		connectorsRow("unknown key", unknownKey, unknownKey.Problem, unknownKey.Planted),
+		connectorsRow("renamed instance over instance data", testkit.ConnectorsRenamed(st.JSONLPath),
+			config.ConnectorsConfigInstanceOmitted, []string{testkit.ConnectorsInstanceRenamed, st.JSONLPath}),
+		connectorsRow("missing file over instance data", testkit.ConnectorsAbsent(),
+			config.ConnectorsConfigMissingWithInstanceData, nil),
+		{
+			name: "invalid visibility.yaml beside a valid connectors.yaml",
+			write: func(t *testing.T) {
+				testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+				invalidVis.Write(t, st.StateDir)
+			},
+			line: func(t *testing.T, who, out string) string {
+				return assertVisRefusalLine(t, who, out, st.StateDir, invalidVis)
+			},
+		},
+		{
+			name:  "cross-file-invalid pair",
+			write: func(t *testing.T) { pair.Write(t, st.StateDir) },
+			line: func(t *testing.T, who, out string) string {
+				return assertPairRefusalLine(t, who, out, st.StateDir, pair)
+			},
+		},
 	}
 	cli, err := testkit.NewCLIOnlyHarness(st.StateDir, env)
 	if err != nil {
@@ -82,13 +117,13 @@ func TestConnectorConfigRefusal_ServeRefusesToStart(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.fixture.Write(t, st.StateDir)
+			tc.write(t)
 
 			code, out := runServeExpectingExit(t, st.StateDir, env)
 			if code == 0 {
 				t.Fatalf("serve exit code = 0; want non-zero\n--- output ---\n%s", out)
 			}
-			line := assertConfigRefusalLine(t, "serve", string(out), st.StateDir, tc.problem, tc.planted)
+			line := tc.line(t, "serve", string(out))
 
 			res, err := testkit.RunCLIRefusal(ctx, cli, queryOp(testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse)}))
 			if err != nil {
@@ -131,6 +166,7 @@ func TestConnectorConfigRefusal_ServeReadsConfigAtStartOnly(t *testing.T) {
 		StateDir:   h.StateDir,
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 	})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
@@ -193,6 +229,32 @@ func assertConfigRefusalLine(t *testing.T, who, out, stateDir string, problem co
 			t.Errorf("%s output echoes the file's value %q:\n%s", who, p, out)
 		}
 	}
+	return line
+}
+
+// assertPairRefusalLine checks that out is exactly one line,
+// "recall: connectors config "<path>" and visibility config "<path>"
+// invalid together: <rule>...", naming both files of stateDir and both
+// keys, with no planted value of f (the configured durations) or its
+// connectors.yaml source path, and returns the line without its
+// terminator.
+func assertPairRefusalLine(t *testing.T, who, out, stateDir string, f testkit.ConfigPairFixture) string {
+	t.Helper()
+	line, ok := strings.CutSuffix(out, "\n")
+	if !ok || strings.Contains(line, "\n") {
+		t.Errorf("%s output is not exactly one line:\n%s", who, out)
+	}
+	wantPrefix := fmt.Sprintf("%sconnectors config %q and visibility config %q invalid together: %s", testkit.CLIRefusalPrefix,
+		config.ConnectorsConfigPath(stateDir), config.VisibilityConfigPath(stateDir), config.ConfigPairProblemLabel)
+	if !strings.HasPrefix(line, wantPrefix) {
+		t.Errorf("%s output %q does not start with %q", who, line, wantPrefix)
+	}
+	for _, key := range []string{config.ConfigPairConnectorsKey, config.ConfigPairVisibilityKey} {
+		if !strings.Contains(line, "key "+key) {
+			t.Errorf("%s output %q does not name key %q", who, line, key)
+		}
+	}
+	assertNoneOf(t, who+" output", out, append(append([]string(nil), f.Planted...), testkit.ConnectorsPlantSourcePath))
 	return line
 }
 

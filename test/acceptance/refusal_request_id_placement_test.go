@@ -463,6 +463,7 @@ func startConnectorPlacementServe(t *testing.T, env []string) *testkit.ServeHarn
 		StateDir:   t.TempDir(),
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 		Secrets:    &testkit.SecretsFixture{},
 	})
 	if err != nil {

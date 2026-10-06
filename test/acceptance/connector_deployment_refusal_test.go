@@ -98,6 +98,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 		StateDir:   stateDir,
 		Env:        env,
 		Connectors: ptr(testkit.ConnectorsSingle(filepath.Join(t.TempDir(), "source.jsonl"))),
+		Visibility: ptr(testkit.VisibilityEmpty()),
 	})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
@@ -173,6 +174,7 @@ func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
 			tc.fixture(filepath.Join(t.TempDir(), "source.jsonl")).Write(t, stateDir)
+			testkit.VisibilityEmpty().Write(t, stateDir)
 			assertLatch(t, ctx, stateDir, false, "fresh directory")
 
 			cli, err := testkit.NewCLIOnlyHarness(stateDir, env)
