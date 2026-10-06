@@ -27,10 +27,58 @@ referenced from each surface.
 
 ## CLI (`recall`)
 
-The binary is named `recall`. All subcommands except `recall supervise` accept
-a global `--state-dir` flag (or the `RECALL_STATE_DIR` environment variable) to
-specify the state directory; `recall supervise` refuses the flag (see
-[`recall supervise`](#recall-supervise-cli-only)).
+The binary is named `recall`. Three global flags apply to every subcommand,
+with the exceptions noted:
+
+| Flag | Notes |
+|------|-------|
+| `--state-dir <path>` | The state directory (overrides the `RECALL_STATE_DIR` environment variable). `recall supervise` refuses it (see [`recall supervise`](#recall-supervise-cli-only)). |
+| `--principal <id>` | Declares the caller's poster ID, such as `work:U0EXAMPLE01`. See [Caller declaration](#caller-declaration). |
+| `--principal-env <VAR>` | Declares the caller by naming an environment variable that holds its poster ID or the admin secret. See [Caller declaration](#caller-declaration). |
+
+### Caller declaration
+
+A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
+Only `recall query`, `recall annotate` and `recall mcp-stdio` use the
+declaration; every other command that accepts the flags ignores them.
+
+```
+recall query "release status" --principal work:U0EXAMPLE01
+CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_ID
+```
+
+- **One of the two.** Giving both is a `cli_validation` rejection:
+  `recall: --principal and --principal-env are mutually exclusive; declare the caller with one of them`.
+- **Empty is nothing.** An empty `--principal` value, an empty variable name,
+  or a variable that is unset or empty declares nothing.
+- **Never implicit.** recall has no built-in variable name and never takes a
+  caller from the environment on its own: `--principal-env` reads only the
+  variable it names, and `CALLER_ID` above is any name the caller chooses.
+- **Environment, not a query parameter.** The flags are allowed alongside
+  `--cursor` and are never named in a
+  [cursor-exclusivity](#cursor-exclusivity) offender list.
+- **Secrets only by name.** A declaration that is a secret, such as the
+  admin secret, is given only with `--principal-env`, never with
+  `--principal`: the command line is visible to other processes and is
+  recorded in `invocation_log` when the command is rejected. `--principal`
+  values are redacted there; values typed any other way are not (see the
+  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+- **Refused by operator commands.** `recall serve`, `recall supervise` and
+  `recall secrets` (each group and every subcommand) reject both flags as
+  `cli_validation`, before doing anything:
+  `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them`.
+  Their `--help` still lists the flags under Global Flags.
+- **Open mode ignores them.** Without connectors the flags are accepted and
+  have no effect. In a [connector deployment](#connector-deployments) the
+  declaration decides whether a message read or an annotate proceeds (see
+  [Caller refusals](#caller-refusals)).
+
+On MCP the same declaration travels as a request header, never as a tool
+argument (see [MCP tools](#mcp-tools)). This carrier difference is a recorded
+surface exception: the model driving an MCP session must never see or set its
+own identity, so whoever launches the bridge or owns the HTTP client declares
+the caller
+([recorded deviation](../architecture/engineering-best-practices.md#recorded-deviation-caller-declaration)).
 
 Two environment variables affect query behavior across every surface:
 
@@ -40,8 +88,8 @@ Two environment variables affect query behavior across every surface:
 | `RECALL_QUERY_LOG` | `on`, `off` (trimmed, case-insensitive) | `on` (unset or empty = enabled) | `RECALL_QUERY_LOG="<raw>": unknown value (want "on" or "off")` — `recall serve` fails at startup; a one-shot `recall query` fails at invocation. |
 
 `RECALL_QUERY_LOG` gates the query log: every executed query (and every
-fresh-query refusal, apart from the [connector deployment](#connector-deployments)
-refusal) is recorded to the state-dir database, including the query
+fresh-query refusal, apart from a
+[config-problem refusal](#connector-deployments)) is recorded to the state-dir database, including the query
 text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
@@ -117,6 +165,7 @@ resolved then until it stops.
 
 ```
 recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
+                 [--principal <id> | --principal-env <VAR>]
 ```
 
 Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
@@ -130,6 +179,26 @@ every other tool; the bridge carries no tool logic of its own.
 |------|---------|-------|
 | `--mcp-port` | `7318` | Port of the running `recall serve` MCP surface to attach to (same default and loopback bind as the [`recall serve`](#recall-serve) `--mcp-port` row). Must equal the port `recall serve` was given explicitly: there is no ephemeral-port discovery and no port file. |
 | `--state-dir` | See operator setup guide | Global flag (or `RECALL_STATE_DIR`). Selects the shared state directory the resident process serves; the bridge does not open the state directory itself. |
+| `--principal <id>` | None | Global flag. The caller's declaration, sent upstream as the `X-Recall-Principal` header (see below). Exclusive with `--principal-env`. |
+| `--principal-env <VAR>` | None | Global flag. Names the environment variable that holds the declaration. Exclusive with `--principal`. |
+
+**Caller declaration.** The bridge resolves the
+[declaration](#caller-declaration) once, at start, and sends it as the
+`X-Recall-Principal` header on every upstream request of the session. The
+header goes only to the configured loopback endpoint,
+`127.0.0.1:<--mcp-port>`: the bridge never follows a redirect, so the
+declaration (a poster ID or the admin secret) is never carried to another
+host or port. The model driving the bridge over stdio never sees the header and cannot set or
+change it: no tool takes an identity argument. A bridge with no declaration
+starts normally and sends no header: the poster tools and `recall_status`
+work, and `recall_query` and `recall_annotate` return
+`caller identity missing` in a [connector deployment](#connector-deployments).
+A declaration that cannot be sent as a header value is refused at start,
+before anything is dialled, with exit 1 and (as `cli_validation`):
+
+```
+recall: mcp-stdio: the declared caller cannot be sent in the X-Recall-Principal header: it must not contain control characters or begin or end with whitespace; nothing was started
+```
 
 **Fixed matching-port requirement.** `--mcp-port` must equal the explicit
 `--mcp-port` the running `recall serve` was started with. There is no ephemeral
@@ -167,6 +236,24 @@ client launches it on demand:
 The referenced `recall serve` must already be running with a matching explicit
 `--mcp-port`.
 
+To declare a caller, add `--principal-env` and the variable's name to `args`
+and set the variable in the environment the MCP client launches the bridge
+from:
+
+```json
+{
+  "mcpServers": {
+    "recall": {
+      "command": "recall",
+      "args": ["mcp-stdio", "--mcp-port", "7318", "--principal-env", "CALLER_ID"]
+    }
+  }
+}
+```
+
+`--principal` with a placeholder value such as `work:U0EXAMPLE01` works the
+same way for a declaration that is not a secret.
+
 ---
 
 ### `recall query`
@@ -179,7 +266,8 @@ recall query [text] [--mode <mode>] [filter flags] [--half-life-days <n>]
 
 Browse or search items. With no text (and no `--mode`), returns items newest-
 first (browse). With text, defaults to semantic mode. In a
-[connector deployment](#connector-deployments), every query is refused.
+[connector deployment](#connector-deployments), a query is refused unless the
+caller declares the admin secret (see [Caller refusals](#caller-refusals)).
 
 **No text = browse = newest-first truncation at `k`.** Browse returns only the
 newest `--k` matches and does not rank, so on-topic evidence older than the
@@ -403,7 +491,9 @@ per the surface's shape:
   reason text in the same `TextContent` (not a second content block).
 
 On every surface the id is omitted entirely when it is empty, leaving the
-refusal payload byte-identical to the pre-id shape. Refusal reason strings and
+refusal payload byte-identical to the pre-id shape. The
+[caller refusals and config-problem refusals](#caller-refusals) of a connector
+deployment never carry a `request_id` line, on either surface. Refusal reason strings and
 the availability failure matrix are canonical in
 [docs/operator/upgrade-and-availability.md](../operator/upgrade-and-availability.md).
 
@@ -528,7 +618,8 @@ recall annotate [item-id | --source <s> --external-id <e>]
 
 Attach tags and key/value entries to an existing item. At least one `--tag`
 or `--set` is required. In a [connector deployment](#connector-deployments),
-every annotate is refused.
+an annotate is refused unless the caller declares the admin secret (see
+[Caller refusals](#caller-refusals)).
 
 #### Item reference (mutually exclusive forms)
 
@@ -614,9 +705,10 @@ Slack tail is [not configured](../operator/upgrade-and-availability.md#when-the-
 #### Connector deployment status
 
 In a [connector deployment](#connector-deployments), or when `connectors.yaml`
-has a config problem, status adds up to three elements. In open mode none of
+has a config problem, status adds up to four elements. In open mode none of
 them appears and the output is exactly as described above. They carry no
-conversation, poster or member identity, so every caller sees the same.
+conversation, poster or member identity and no secret, so every caller sees
+the same.
 
 - **Mode.** `enforced` in a connector deployment; `undetermined` under a
   config problem. Table: a `mode: <mode>` line after the path rows and any
@@ -624,6 +716,14 @@ conversation, poster or member identity, so every caller sees the same.
 - **Config problem.** Only under a config problem: the file, the kind of
   problem and where it is, never a value from the file. Table: a
   `config problem: <message>` line after the mode line.
+- **Admin secret.** The state of the admin secret in recall's secrets file:
+  `absent`, `rejected`, `insecure` or `present`. Admin is enabled only in
+  `present` (see [Caller refusals](#caller-refusals)). Never the secret, its
+  length or anything derived from it. Present in every connector deployment
+  and, on the CLI, under a config problem. Table: an `admin secret: <state>`
+  line after the mode line and any config problem line. What each state
+  means and how to fix it is in the
+  [operator setup guide](../operator/setup.md#secrets-file-states).
 - **Connector health.** One entry per enabled instance, sorted by name: its
   state, the line of a `malformed_source` state and its last successful
   cycle. Present only in a connector deployment with at least one enabled
@@ -645,6 +745,7 @@ PATH    STATE            REASON
 query   operational      -
 ingest  not_operational  connector instance "work": no successful cycle within 5 minutes (state malformed_source)
 mode: enforced
+admin secret: present
 CONNECTOR  STATE             LINE  LAST_SUCCESSFUL_CYCLE
 work       malformed_source  8     2026-10-05T20:25:01Z
 ```
@@ -661,6 +762,9 @@ The same status in JSON:
     "reason": "connector instance \"work\": no successful cycle within 5 minutes (state malformed_source)"
   },
   "mode": "enforced",
+  "admin_secret": {
+    "state": "present"
+  },
   "connectors": [
     {
       "name": "work",
@@ -678,6 +782,7 @@ the table adds:
 ```
 mode: undetermined
 config problem: connectors config "<state-dir>/connectors.yaml" invalid: reserved instance name (key instances[0].name, line 2)
+admin secret: present
 ```
 
 and the JSON excerpt:
@@ -690,6 +795,9 @@ and the JSON excerpt:
   "key": "instances[0].name",
   "line": 2,
   "message": "connectors config \"<state-dir>/connectors.yaml\" invalid: reserved instance name (key instances[0].name, line 2)"
+},
+"admin_secret": {
+  "state": "present"
 }
 ```
 
@@ -703,6 +811,8 @@ and the JSON excerpt:
 | `config_problem.line` | 1-based line in the file. Absent when none applies or is known. |
 | `config_problem.instance` | Name-permanence problems only: the instance that holds data but has no entry. The name comes from the database, not the file. |
 | `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and annotate refusals show. |
+| `admin_secret` | Present in a connector deployment and under a config problem; absent in open mode. |
+| `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
 | `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. The last key. |
 | `connectors[].name` | The instance name. |
 | `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes. |
@@ -1067,10 +1177,73 @@ Exit behaviour:
 | `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve, embedder, chunker` (`cli_validation`) | 1 |
 | `restart` with no child, or an unknown action | Parse error and usage (`cli_parse`) | 1 |
 | Any action with `--state-dir` | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
+| Any action with `--principal` or `--principal-env` | `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them` (`cli_validation`; see [Caller declaration](#caller-declaration)) | 1 |
 
 The `cli_validation` and `cli_parse` rejections are recorded to
 `invocation_log` like every other CLI rejection; the other refusals record
 nothing.
+
+---
+
+### `recall secrets check-exposure` (CLI-only, operator only)
+
+```
+recall secrets check-exposure [--state-dir <path>]
+```
+
+Counts where the values of recall's secrets file appear, without printing
+any value. It reads the secrets file itself (`RECALL_SECRETS_FILE`, else the
+default location; see the
+[operator setup guide](../operator/setup.md#3c-secrets-file-and-admin)) with
+the same load checks as every other reader, and searches for every non-empty
+value in it, whatever its key:
+
+| Location | What is searched |
+|----------|------------------|
+| `supervisor log`, `serve log`, `embedder log`, `chunker log` | Each writer's `<name>.log` and rotated `<name>.log.<n>` files, in `log_dir` from `supervisor.yaml`, in the running supervisor's log directory and in `logs` inside the state directory |
+| `respawn loop log` | `loop.log` in the supervisor's control directory |
+| `query_log`, `query_results`, `invocation_log` | The tables of the state directory's database, opened read-only |
+| `CLI status, undeclared`, `CLI status, as admin` | `recall status` output, table and JSON, produced in-process |
+| `MCP status, undeclared`, `MCP status, as admin` | `recall_status` called on `127.0.0.1:<serve.mcp_port>`, the second time with the admin secret in the `X-Recall-Principal` header, sent only to that host and port; a redirect is never followed |
+| `respawn loop arguments`, `respawn loop environment`, `supervisor arguments`, `supervisor environment` | The running respawn loop's and supervisor's command line and environment |
+| `serve arguments`, `serve environment`, `embedder arguments`, `embedder environment`, `chunker arguments`, `chunker environment` | Each supervised child's command line and environment |
+
+Each value is matched as written and, where it differs, in its
+JSON-escaped form. The state directory is `--state-dir` when given, else
+`serve.state_dir` from `supervisor.yaml`, else the default. Processes are
+found only through the supervisor's own records, never by name.
+
+**Output.** Exactly one line per location, in the order above, on stdout,
+and nothing else:
+
+```
+<location>: <count>
+<location>: not searched (<reason>)
+```
+
+A location that cannot be found or read is reported `not searched` with a
+fixed reason, never `0`. The "as admin" locations are not searched unless the
+admin secret is `present`. A run that searches writes no file, no database
+row and no `invocation_log` row; SQLite may create the database's empty
+`-wal` and `-shm` files when serve is not running.
+
+| Outcome | Exit |
+|---------|------|
+| Every location searched, every count `0` | 0 |
+| Any count above `0`, or any location `not searched` | 1 (the report says why; nothing more on stderr) |
+| Secrets file missing, failing a load check, or holding no non-empty value | 1, with one stderr line ending `; nothing searched`, such as `recall: secrets file "<path>" does not exist; nothing searched`; no report |
+| State directory cannot be resolved | 1, with one stderr line ending `; nothing searched`; no report |
+| `--principal` or `--principal-env` given | 1, `cli_validation` (see [Caller declaration](#caller-declaration)) |
+
+What to do with a non-zero count is in the
+[operator setup guide](../operator/setup.md#secrets-exposure-check).
+
+**Rationale for CLI-only surface:** the command reads the operator's secrets
+file and, for its admin status check, uses the admin secret, so it must never
+be callable by a model. It is the one documented exception to the secrets
+file's reader list
+([engineering best practices — Secrets](../architecture/engineering-best-practices.md#secrets)).
+`recall secrets` with no subcommand prints the group's help.
 
 ---
 
@@ -1090,6 +1263,21 @@ Both transports carry the same five tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
 both. Five tools: `recall_query`, `recall_annotate`, `recall_status`,
 `recall_poster_list` and `recall_poster_get`.
+
+**Caller declaration.** An MCP caller declares who it is with the
+`X-Recall-Principal` HTTP request header, never with a tool argument: no tool
+schema has an identity parameter. The bridge sets the header from its
+`--principal` or `--principal-env` flag and sends it only to the configured
+loopback endpoint, never across a redirect (see
+[`recall mcp-stdio`](#recall-mcp-stdio)); a client that talks Streamable HTTP
+directly sets the same header itself. `recall serve` reads the header of the
+HTTP request that carries each tool call, per request, and never caches it on
+the session or the server, so two calls on one session can declare different
+callers. An absent or empty header declares nothing. Only `recall_query` and
+`recall_annotate` read it; `recall_status` and the poster tools ignore it. The
+declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
+and the refusals are in [Caller refusals](#caller-refusals). `recall serve`
+never logs or records a request header.
 
 ### `recall_query`
 
@@ -1136,8 +1324,9 @@ chunk vs. singleton discrimination (`timestamp_range`) and
 `author`, `after`, `before`, `filters`) apply to chunk envelopes per message,
 as described in [Filters on chunk envelopes](#filters-on-chunk-envelopes).
 
-In a [connector deployment](#connector-deployments), every `recall_query` call
-is refused.
+In a [connector deployment](#connector-deployments), a `recall_query` call is
+refused unless the caller declares the admin secret (see
+[Caller refusals](#caller-refusals)).
 
 The tool description states the same browse-truncation guidance the CLI `--help`
 carries: no text = browse = newest-first truncation at `k`; add query text to
@@ -1157,8 +1346,9 @@ Attach tags and key/value entries to an item.
 | `tags` | array of string | Bare tags to attach. |
 | `entries` | array of `{key, value}` | Key/value entries. `value` is required (empty string is valid). |
 
-In a [connector deployment](#connector-deployments), every `recall_annotate`
-call is refused.
+In a [connector deployment](#connector-deployments), a `recall_annotate` call
+is refused unless the caller declares the admin secret (see
+[Caller refusals](#caller-refusals)).
 
 ### `recall_status`
 
@@ -1169,7 +1359,9 @@ mode and connector health of
 [Connector deployment status](#connector-deployment-status). `recall
 serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
-same health.
+same health. Its `admin_secret.state` is the state `recall serve` read from
+the secrets file at start, so after a change to the file the two surfaces can
+differ until serve restarts. `recall_status` reads no caller declaration.
 
 ### `recall_poster_list`
 
@@ -1284,17 +1476,43 @@ in this section applies.
 
 In a connector deployment, every message read — `recall query` and
 `recall_query`, in every mode, fresh or continued with a cursor — and every
-annotate — `recall annotate` and `recall_annotate` — is refused, with one of
-two fixed texts:
+annotate — `recall annotate` and `recall_annotate` — passes one access gate
+first. The gate takes the caller's [declaration](#caller-declaration) (the
+`--principal` or `--principal-env` flag on the CLI, the `X-Recall-Principal`
+header on MCP). The first step that applies decides (step numbers as in the
+[ingester architecture](../architecture/ingester.md#the-refusal-order)):
 
-| Condition | Refusal text |
-|-----------|--------------|
-| `connectors.yaml` is invalid, or missing while the database holds instance data | The config-problem text: `connectors config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`. The problems are listed under [Connector deployment status](#connector-deployment-status). |
-| Otherwise | `caller identity missing` |
+| Step | Condition | Outcome |
+|------|-----------|---------|
+| 1 | `connectors.yaml` is invalid, or missing while the database holds instance data | Refused with the config-problem text, for every caller, admin included: `connectors config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`. The problems are listed under [Connector deployment status](#connector-deployment-status). |
+| 2 | The admin secret's state is `present` and the declaration equals the admin secret | Proceeds as admin: the read or annotate runs over everything. |
+| 4 | Nothing is declared | Refused: `caller identity missing` |
+| 5 | Anything else is declared | Refused: `caller not recognized` |
 
-- **Every caller** gets the same refusal: no caller can identify itself.
-  Under a config problem the mode is undetermined and the config-problem text
-  is returned, even in a directory that was never a connector deployment.
+No declared caller other than admin is accepted, so a poster ID such as
+`work:U0EXAMPLE01` is refused at step 5. Under a config problem the mode is
+undetermined and step 1 applies, even in a directory that was never a
+connector deployment.
+
+### Admin
+
+Admin is the operator's caller. It is recognised only by the admin secret, a
+value the operator keeps in recall's secrets file (see the
+[operator setup guide](../operator/setup.md#3c-secrets-file-and-admin)); there
+is no reserved admin ID or name. Admin is enabled only while
+[status](#connector-deployment-status) reports the admin secret `present`.
+The declaration is compared with the secret in constant time. On the CLI the
+admin secret is declared with `--principal-env` only, never `--principal`
+(see [Caller declaration](#caller-declaration)). The CLI compares with the
+secrets file as it reads it at that invocation; MCP compares with what
+`recall serve` read at start.
+
+### Caller refusals
+
+`caller identity missing` (step 4) and `caller not recognized` (step 5) are
+the caller refusals. These rules hold for them and for the step 1
+config-problem refusal, except where a rule says otherwise:
+
 - **One text, two renderings.** MCP returns the text as a tool error (an
   `isError` result), bare, with no tool-name prefix. The CLI prints
   `recall: <text>` on stderr and exits 1. The two are byte-identical apart
@@ -1302,19 +1520,41 @@ two fixed texts:
 
   ```
   recall: caller identity missing
+  recall: caller not recognized
   ```
 
-- **Fixed text only.** A refusal carries no results and no counts, and the
-  config-problem text never carries a value from the file. A refused query
-  writes no query-log row, and a refusal is not an invocation-log rejection.
-- **First.** The refusal comes before cursor decode and before the
-  availability check, so it is returned even when the query path is down.
-- **Status keeps working**: `recall status` and `recall_status` answer as
-  usual and add the mode, any config problem and the connector health
+- **Fixed text only.** A refusal carries no results, no counts and no
+  `request_id` line on either surface (contrast the availability refusals in
+  [Query-refusal request id](#query-refusal-request-id)). It never echoes
+  the declaration, and the config-problem text never carries a value from
+  the file.
+- **A wrong secret is an unknown caller.** A declaration that does not match
+  the admin secret is refused exactly as it would be with admin disabled:
+  the same text, bytes and exit code as any unrecognized declaration. No
+  refusal mentions admin.
+- **First.** The gate runs before cursor decode, before the availability
+  check and before any embedder call, so it refuses even when the query
+  path is down.
+- **The query log.** While the [query log](#cli-recall) is on, a fresh query
+  refused by a caller refusal writes one refused `query_log` row with the
+  refusal text as its reason and no `query_results` rows; the declaration is
+  not stored. A refused continuation, a refused annotate, a config-problem
+  refusal, and any refusal with the query log off write no row.
+- **Not an invocation-log rejection.** A refusal writes no `invocation_log`
+  row; the five rejection classes are unchanged.
+- **Open mode.** Without connectors there is no gate: the flags and the
+  header are accepted and ignored.
+
+Elsewhere in a connector deployment:
+
+- **Status keeps working**: `recall status` and `recall_status` answer every
+  caller as usual and add the mode, any config problem, the admin secret's
+  state and the connector health
   ([Connector deployment status](#connector-deployment-status)).
 - **`recall serve` does not start** under a config problem (see
   [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
-  only ever return `caller identity missing`.
+  never return the config-problem text: they proceed for admin or return a
+  caller refusal.
 - **Poster reads keep working**: `recall poster list|get` and
   `recall_poster_list|get` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
@@ -1331,10 +1571,12 @@ on every surface.
 Poster existence, poster IDs, names, name history and the bot and gone flags
 are not private. Visibility protects only message content and conversation
 membership. The poster operations (`recall poster list`, `recall poster get`,
-`recall_poster_list`, `recall_poster_get`) take no caller identity, so every
-caller gets identical poster results, in open mode and in a
-[connector deployment](#connector-deployments) alike. Anyone who can reach
-recall can enumerate every poster and its name history.
+`recall_poster_list`, `recall_poster_get`) ignore any caller declaration, so
+every caller gets identical poster results, in open mode and in a
+[connector deployment](#connector-deployments) alike: a caller that declares
+nothing, one whose declaration is refused for message reads, and admin all
+read the same records. Anyone who can reach recall can enumerate every poster
+and its name history.
 
 ### Name history limits
 

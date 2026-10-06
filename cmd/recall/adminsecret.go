@@ -9,7 +9,9 @@ package main
 // ingest, mcp-stdio and supervise never read it, and in open mode
 // nothing does (core.Deployment.LoadAdminSecret returns an open
 // deployment unchanged), so open-mode output stays byte-identical
-// (SR-17).
+// (SR-17). The one documented exception is the operator's `recall
+// secrets check-exposure` (secrets.go), which reads the whole file in
+// any deployment to count its values and never prints one.
 //
 // Under a config error query and annotate still read the file before
 // their access gate refuses, so stderr carries the secret's message

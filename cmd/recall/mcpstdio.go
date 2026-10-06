@@ -73,9 +73,13 @@ package main
 // before the bridge starts, and sent as the mcp.PrincipalHeader on every
 // upstream HTTP request the session makes (initialize, tools/list, every
 // tools/call, the standalone stream and the closing DELETE), through a
-// header-setting http.RoundTripper on the transport's client. The client
-// has no client-wide timeout, exactly like the SDK default it replaces, so
-// the long-lived session is never severed. The model drives the bridge
+// header-setting http.RoundTripper on the transport's client
+// (newPrincipalClient). The client has no client-wide timeout, exactly
+// like the SDK default it replaces, so the long-lived session is never
+// severed. The declaration never leaves for another host: the client
+// follows no redirect (a redirect response is returned as is), and the
+// round tripper adds the header only to requests addressed to the
+// configured upstream host:port. The model drives the bridge
 // over stdio and cannot see or change the header: only Name and Arguments
 // cross upstream, and no tool takes an identity argument.
 //
@@ -100,6 +104,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -289,9 +294,11 @@ func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.Clie
 		// Every session request goes through this client. No Timeout:
 		// like the SDK's default client, it must not sever the
 		// long-lived session.
-		transport.HTTPClient = &http.Client{
-			Transport: principalRoundTripper{base: http.DefaultTransport, value: &principal},
+		hc, err := newPrincipalClient(http.DefaultTransport, endpoint, &principal)
+		if err != nil {
+			return nil, err
 		}
+		transport.HTTPClient = hc
 	}
 	// Bound only the handshake: the deadline lives on this derived ctx,
 	// which the SDK stops consulting once the session is established.
@@ -422,9 +429,39 @@ func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
 	}
 }
 
+// newPrincipalClient returns the http.Client that carries a caller
+// declaration to the MCP surface at endpoint. The declaration is the
+// caller's poster ID or possibly the admin secret, so it must reach only
+// that surface:
+//
+//   - the client follows no redirect: CheckRedirect returns
+//     http.ErrUseLastResponse, so a redirect response is handed back as
+//     is and no request is ever sent to its Location;
+//   - as defence in depth, the round tripper adds the header only to
+//     requests whose URL host equals endpoint's host:port.
+//
+// No Timeout is set (see connectUpstream). An endpoint with no host is
+// an error, never a client that sends the header nowhere silently.
+func newPrincipalClient(base http.RoundTripper, endpoint string, principal *string) (*http.Client, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("MCP endpoint %q has no host", endpoint)
+	}
+	return &http.Client{
+		Transport:     principalRoundTripper{base: base, host: u.Host, value: principal},
+		CheckRedirect: refuseRedirect,
+	}, nil
+}
+
+// refuseRedirect is the CheckRedirect of every client that carries a
+// caller declaration: the redirect response is returned unfollowed.
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // principalRoundTripper sets the mcp.PrincipalHeader on every request it
-// carries. It clones the request first, as http.RoundTripper requires, so
-// the caller's request is never modified.
+// carries whose URL host equals host (the configured upstream
+// host:port); a request to any other host, or with host empty, goes out
+// without it. It clones the request first, as http.RoundTripper
+// requires, so the caller's request is never modified.
 //
 // value is never printed (SR-11.4, SR-15.2): every fmt rendering of the
 // round tripper is core.CallerPlaceholder, and the value sits behind a
@@ -434,13 +471,15 @@ func forwardingHandler(upstream *sdk.ClientSession) sdk.ToolHandler {
 // core.CallerDeclaration).
 type principalRoundTripper struct {
 	base  http.RoundTripper
+	host  string
 	value *string
 }
 
-// RoundTrip sends a clone of req carrying the header.
+// RoundTrip sends a clone of req, carrying the header only when req is
+// addressed to t.host.
 func (t principalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	out := req.Clone(req.Context())
-	if t.value != nil {
+	if t.value != nil && t.host != "" && req.URL != nil && req.URL.Host == t.host {
 		out.Header.Set(mcp.PrincipalHeader, *t.value)
 	}
 	return t.base.RoundTrip(out)

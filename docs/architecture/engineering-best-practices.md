@@ -80,12 +80,18 @@ Invariants an engineer must preserve:
   environment: `--principal-env` reads only the variable the caller names.
 - The flags are environment, not query parameters: they never join a
   cursor-exclusivity offender list.
-- `recall serve` and `recall supervise` (the group and every subcommand)
-  reject both flags.
+- `recall serve`, `recall supervise` and `recall secrets` (each group and
+  every subcommand) reject both flags (`rejectsCallerFlagsAnnotation`).
 - `invocation_log` redacts every `--principal` value, in both the
   `--principal=<v>` and `--principal <v>` forms, and keeps `--principal-env`
   variable names as given.
 - Serve never logs or records a request header.
+- Every client that sends the header (the bridge, and check-exposure's
+  admin `recall_status` call) is built by `newPrincipalClient`
+  (`cmd/recall/mcpstdio.go`): it follows no redirect (`refuseRedirect`), and
+  it adds the header only to requests whose host equals the configured
+  endpoint's host:port. The declaration may be the admin secret, so it never
+  leaves that endpoint.
 - The declaration travels only as `core.CallerDeclaration`, which never
   renders its value. Wherever `fmt` can call its methods (`%v`, `%+v`,
   `%#v`, `%s`, `%q` and the rest) it prints the placeholder
@@ -344,7 +350,14 @@ the supervisor passes both to serve and never opens the file
 deployment config error the same three CLI commands still read it
 (serve refuses to start then). In open mode, and before the deployment
 resolves, nothing reads it, so open-mode output is unchanged. No other
-command reads it.
+command reads it, with one documented exception: the operator's
+`recall secrets check-exposure` (CLI-only, never an MCP tool) reads the
+whole file in any deployment, with the same load checks, to count where its
+values appear. It only counts (`config.SecretMatcher`) and never renders a
+value; its one use of a value outside the matcher is the admin secret as the
+`X-Recall-Principal` header of its own loopback `recall_status` call. Code:
+`cmd/recall/secrets.go`, `internal/exposure`; operator steps:
+[setup.md — Secrets-exposure check](../operator/setup.md#secrets-exposure-check).
 
 **Acceptance.** A missing file is not an error. Otherwise the checks
 run in this order and the first failure rejects the whole file:
@@ -375,7 +388,8 @@ characters, and not parseable as a poster ID, so it can never equal a
 declared poster ID.
 
 **Never exposed.** A loaded value renders as `[redacted]` in every
-format; only the caller comparison reads it. A caller supplies it only
+format; only the caller comparison and the exposure check's status call
+read it (`config.Secret.Reveal`). A caller supplies it only
 through a named environment variable (`--principal-env`), never argv.
 
 **Tests** generate every secret at run time and never print one; see

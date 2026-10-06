@@ -21,7 +21,8 @@ package main
 //
 //   - both flags supplied: errCallerFlagsExclusive;
 //   - either flag on a command annotated rejectsCallerFlagsAnnotation
-//     (`recall serve` and the `recall supervise` group):
+//     (`recall serve`, the `recall supervise` group and the `recall
+//     secrets` group):
 //     errCallerFlagsNotAccepted, before the command does anything.
 //
 // Otherwise the declaration is resolved once into rootFlags.declared: the
@@ -54,8 +55,9 @@ const (
 )
 
 // rejectsCallerFlagsAnnotation marks a command (and its subtree) that
-// refuses both caller declaration flags. Set by `recall serve` and the
-// `recall supervise` group, which never act for a caller.
+// refuses both caller declaration flags. Set by `recall serve`, the
+// `recall supervise` group and the `recall secrets` group, which never
+// act for a caller.
 const rejectsCallerFlagsAnnotation = "recall/rejects-caller-flags"
 
 // errCallerFlagsExclusive is the fixed cli_validation text for supplying
@@ -63,8 +65,8 @@ const rejectsCallerFlagsAnnotation = "recall/rejects-caller-flags"
 var errCallerFlagsExclusive = errors.New("--principal and --principal-env are mutually exclusive; declare the caller with one of them")
 
 // errCallerFlagsNotAccepted is the fixed cli_validation text for either
-// flag on `recall serve` or `recall supervise …`.
-var errCallerFlagsNotAccepted = errors.New("--principal and --principal-env declare a caller; recall serve and recall supervise do not accept them")
+// flag on `recall serve`, `recall supervise …` or `recall secrets …`.
+var errCallerFlagsNotAccepted = errors.New("--principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them")
 
 // errPrincipalNotSendable is `recall mcp-stdio`'s start-time refusal of a
 // declaration that cannot be sent as the mcp.PrincipalHeader value,

@@ -45,13 +45,14 @@ const rootUsageBlock = "Usage:\n" +
 	"  mcp-stdio   Bridge a stdio MCP client to a running recall serve MCP surface\n" +
 	"  poster      List and read poster records\n" +
 	"  query       Browse or search items in the recall index\n" +
+	"  secrets     Operator checks on recall's secrets file (CLI-only)\n" +
 	"  serve       Run the recall service as a resident process\n" +
 	"  status      Report the query and ingest path availability\n" +
 	"  supervise   Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
 	"\n" +
 	"Flags:\n" +
 	"      --principal string       declare the caller's poster ID (<instance>:<native-id>); exclusive with --principal-env\n" +
-	"      --principal-env string   declare the caller by naming an environment variable that holds its poster ID; exclusive with --principal\n" +
+	"      --principal-env string   declare the caller by naming an environment variable that holds its poster ID or the admin secret; exclusive with --principal\n" +
 	"      --state-dir string       path to the recall state directory (overrides RECALL_STATE_DIR)\n" +
 	"\n" +
 	"Use \"recall [command] --help\" for more information about a command.\n"

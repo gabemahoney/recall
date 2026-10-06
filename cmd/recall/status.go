@@ -65,33 +65,10 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// SR-13 deployment, resolved on every invocation like any
-			// one-shot command (it may set the latch). Status never
-			// refuses on it (SR-14.1): a config problem is reported,
-			// with the mode undetermined. Open mode adds nothing.
-			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
+			status, err := buildStatus(cmd.Context(), stateDir, false, stderr)
 			if err != nil {
 				return err
 			}
-			// SR-15.1: in a connector deployment or under a config
-			// problem, status reads the admin secret on every invocation
-			// and reports its state; a rejected or insecure secret also
-			// writes its fixed message to stderr. Open mode reads
-			// nothing and adds nothing.
-			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
-
-			av, err := serve.OpenOneshotAvailability(stateDir, stderr, serve.WithOneshotDeployment(deployment))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = av.Close() }()
-
-			// SR-12.1 visibility decision: the CLI status's one seam for
-			// it. Until callers are resolved (Epics 12-13 substitute the
-			// caller's decision here) it is the explicit open decision,
-			// under which status is unchanged.
-			vis := core.OpenVisibility()
-			status := core.Status(cmd.Context(), av.Provider, vis, core.WithStatusDeployment(deployment))
 			if asJSON {
 				return renderStatusJSON(stdout, status)
 			}
@@ -102,6 +79,52 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd.SetContext(context.Background())
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit availability.Status as JSON instead of a table")
 	return cmd
+}
+
+// buildStatus produces the CLI status for stateDir: the one pipeline
+// behind `recall status` and the secrets-exposure check's CLI status.
+// Its stderr lines (the admin secret's fixed message, probe warnings)
+// go to stderr.
+//
+// readOnly is the exposure check's mode, which must write nothing: the
+// deployment is resolved without setting the latch
+// (core.ResolveDeploymentStateDirReadOnly) and the database is opened
+// read-only (serve.WithOneshotReadOnly), so a state directory with no
+// database is an error wrapping core.ErrNoDatabase. The status is the
+// same either way.
+func buildStatus(ctx context.Context, stateDir string, readOnly bool, stderr io.Writer) (availability.Status, error) {
+	// SR-13 deployment, resolved on every invocation like any one-shot
+	// command (outside readOnly it may set the latch). Status never
+	// refuses on it (SR-14.1): a config problem is reported, with the
+	// mode undetermined. Open mode adds nothing.
+	resolve := core.ResolveDeploymentStateDir
+	var opts []serve.OneshotOption
+	if readOnly {
+		resolve = core.ResolveDeploymentStateDirReadOnly
+		opts = append(opts, serve.WithOneshotReadOnly())
+	}
+	deployment, err := resolve(ctx, stateDir)
+	if err != nil {
+		return availability.Status{}, err
+	}
+	// SR-15.1: in a connector deployment or under a config problem,
+	// status reads the admin secret on every invocation and reports its
+	// state; a rejected or insecure secret also writes its fixed message
+	// to stderr. Open mode reads nothing and adds nothing.
+	deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
+
+	av, err := serve.OpenOneshotAvailability(stateDir, stderr, append(opts, serve.WithOneshotDeployment(deployment))...)
+	if err != nil {
+		return availability.Status{}, err
+	}
+	defer func() { _ = av.Close() }()
+
+	// SR-12.1 visibility decision: the CLI status's one seam for it.
+	// Until callers are resolved (Epics 12-13 substitute the caller's
+	// decision here) it is the explicit open decision, under which
+	// status is unchanged.
+	vis := core.OpenVisibility()
+	return core.Status(ctx, av.Provider, vis, core.WithStatusDeployment(deployment)), nil
 }
 
 // renderStatusJSON emits the shared availability.Status struct

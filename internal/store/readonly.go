@@ -71,11 +71,7 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 	// Only per-connection pragmas are set: busy_timeout so a probe
 	// waits out a writer's lock like every other reader, and
 	// query_only as a second guard against any write.
-	q := url.Values{}
-	q.Set("mode", "ro")
-	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
-	q.Add("_pragma", "query_only(1)")
-	db, err := sql.Open(DriverName, "file:"+dbPath+"?"+q.Encode())
+	db, err := sql.Open(DriverName, readOnlyDSN(dbPath))
 	if err != nil {
 		return true, fmt.Errorf("open %q read-only: %w", dbPath, err)
 	}
@@ -86,6 +82,15 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 		return true, fmt.Errorf("%q: %w", dbPath, err)
 	}
 	return true, fn(ctx, db, version)
+}
+
+// readOnlyDSN is the read-only open's data source name for dbPath.
+func readOnlyDSN(dbPath string) string {
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
+	q.Add("_pragma", "query_only(1)")
+	return "file:" + dbPath + "?" + q.Encode()
 }
 
 // InstanceDataNames returns, sorted and without duplicates, the names

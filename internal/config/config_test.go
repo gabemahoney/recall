@@ -205,3 +205,69 @@ func TestDefaultStateDir_HonorsXDG(t *testing.T) {
 		t.Fatalf("DefaultStateDir should not create %q", got)
 	}
 }
+
+// TestStateDirPath_SamePrecedenceTouchesNothing: StateDirPath picks the
+// directory by ResolveStateDir's precedence (flag, RECALL_STATE_DIR,
+// XDG default) and returns it absolute, but creates nothing and probes
+// nothing: a missing directory stays missing and a regular file at the
+// path is returned, not refused.
+func TestStateDirPath_SamePrecedenceTouchesNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		// flag and env are the inputs, and want the expected path, under
+		// the case's own temp root and XDG_DATA_HOME.
+		flag, env func(root string) string
+		want      func(root, xdg string) string
+	}{
+		{
+			name: "flag wins, relative made absolute",
+			flag: func(string) string { return filepath.Join("flag-rel", "state") },
+			env:  func(root string) string { return filepath.Join(root, "env") },
+			want: func(string, string) string { abs, _ := filepath.Abs(filepath.Join("flag-rel", "state")); return abs },
+		},
+		{
+			name: "env wins over the default",
+			flag: func(string) string { return "" },
+			env:  func(root string) string { return filepath.Join(root, "env") },
+			want: func(root, _ string) string { return filepath.Join(root, "env") },
+		},
+		{
+			name: "XDG default",
+			flag: func(string) string { return "" },
+			env:  func(string) string { return "" },
+			want: func(_, xdg string) string { return filepath.Join(xdg, DefaultStateDirName) },
+		},
+		{
+			name: "a regular file is not probed",
+			flag: func(root string) string { return filepath.Join(root, "not-a-dir") },
+			env:  func(string) string { return "" },
+			want: func(root, _ string) string { return filepath.Join(root, "not-a-dir") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearStateEnv(t)
+			root, xdg := t.TempDir(), t.TempDir()
+			notADir := filepath.Join(root, "not-a-dir")
+			if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+				t.Fatalf("seed file: %v", err)
+			}
+			t.Setenv("XDG_DATA_HOME", xdg)
+			t.Setenv(StateDirEnvVar, tc.env(root))
+
+			got, err := StateDirPath(tc.flag(root))
+			if err != nil {
+				t.Fatalf("StateDirPath: %v", err)
+			}
+			if want := tc.want(root, xdg); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			if got == notADir {
+				return
+			}
+			if _, err := os.Lstat(got); !os.IsNotExist(err) {
+				t.Fatalf("StateDirPath touched %q (Lstat err %v), want it left absent", got, err)
+			}
+		})
+	}
+}

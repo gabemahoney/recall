@@ -18,8 +18,9 @@ package main
 //     an undeclared one;
 //   - both flags together: the fixed errCallerFlagsExclusive on every
 //     accepting command, whatever the values;
-//   - `recall serve` and `recall supervise …` refuse either flag with the
-//     fixed errCallerFlagsNotAccepted before doing anything;
+//   - `recall serve`, `recall supervise …` and `recall secrets …` refuse
+//     either flag with the fixed errCallerFlagsNotAccepted before doing
+//     anything;
 //   - `--cursor` exemption on `query` and `poster list`: the flags are
 //     allowed alongside --cursor and never named as offenders.
 //
@@ -358,8 +359,44 @@ func TestPrincipalFlags_SuperviseRefuses(t *testing.T) {
 	}
 }
 
-// refusedFormsPF are the argv fragments serve and supervise refuse:
-// every supplied flag, declaring or not, and both together.
+// TestPrincipalFlags_SecretsRefuses: the bare `secrets` group and
+// `secrets check-exposure` refuse either flag before doing anything. A
+// valid secrets file and an empty state directory are in place, so a
+// check that got past the refusal would print its report on stdout.
+func TestPrincipalFlags_SecretsRefuses(t *testing.T) {
+	commands := map[string][]string{
+		"secrets":                {"secrets"},
+		"secrets check-exposure": {"secrets", "check-exposure"},
+	}
+	want := outcomePF{code: 1, stderr: "recall: " + errCallerFlagsNotAccepted.Error() + "\n"}
+	for cmdName, cmdArgs := range commands {
+		t.Run(cmdName, func(t *testing.T) {
+			isolate(t)
+			w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+			w.Setenv(t)
+			stateDir := t.TempDir()
+			d := newDeclarationPF(t)
+			for formName, form := range refusedFormsPF(d) {
+				for _, before := range []bool{true, false} {
+					args := []string{"--state-dir", stateDir}
+					if before {
+						args = append(append(args, form...), cmdArgs...)
+					} else {
+						args = append(append(args, cmdArgs...), form...)
+					}
+					got := runPF(t, args...)
+					testkit.AssertNoSecrets(t, formName+" output", []byte(got.stdout+got.stderr), w.AdminSecret)
+					if got != want {
+						t.Errorf("%s (before command: %v): got %+v\nwant %+v", formName, before, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// refusedFormsPF are the argv fragments serve, supervise and secrets
+// refuse: every supplied flag, declaring or not, and both together.
 func refusedFormsPF(d declarationPF) map[string][]string {
 	forms := d.declaringForms()
 	for name, f := range d.emptyForms() {

@@ -66,8 +66,9 @@ func classOf(err error) (class core.RejectionClass, ok bool) {
 }
 
 // reportedError marks an error whose operator-facing text the command
-// already wrote to stderr itself (supervise.go's reportLine); the execute
-// seam prints nothing more for it and exits 1. It carries no rejection
+// already wrote itself (supervise.go's reportLine on stderr, or the
+// secrets exposure report on stdout, secrets.go); the execute seam
+// prints nothing more for it and exits 1. It carries no rejection
 // class: like any unstamped error after the run phase is reached, it
 // records nothing (SR-2.2 default-deny).
 type reportedError struct {
@@ -374,7 +375,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.PersistentFlags().StringVar(&flags.principal, principalFlagName, "",
 		"declare the caller's poster ID (<instance>:<native-id>); exclusive with --"+principalEnvFlagName)
 	root.PersistentFlags().StringVar(&flags.principalEnv, principalEnvFlagName, "",
-		"declare the caller by naming an environment variable that holds its poster ID; exclusive with --"+principalFlagName)
+		"declare the caller by naming an environment variable that holds its poster ID or the admin secret; exclusive with --"+principalFlagName)
 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
@@ -384,6 +385,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))
 	root.AddCommand(newMCPStdioCmd(flags, stdout, stderr))
 	root.AddCommand(newSuperviseCmd(stdout, stderr))
+	root.AddCommand(newSecretsCmd(flags, stdout))
 	installCallerFlagValidation(root, flags)
 	return root, marker, flags
 }

@@ -50,6 +50,11 @@ package acceptance
 //     carries the header at all;
 //   - tools/list through the bridge is identical with and without a
 //     declaration, and no tool has an identity input;
+//   - the declaration never leaves for another server: when the upstream
+//     answers 302 to a second loopback server, at the handshake or in the
+//     middle of a session, the bridge follows no redirect and the second
+//     server receives no request (the declared value is a run-time admin
+//     secret, carried by the named-variable form);
 //   - a declared value that cannot be an HTTP header value is refused at
 //     start with mcp.UnrepresentablePrincipalText, the value is not
 //     echoed, stdout stays empty and nothing is dialled;
@@ -77,6 +82,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -820,6 +826,161 @@ func assertUpstreamPrincipal(t *testing.T, reqs []upstreamRequest, want string) 
 				i, r.Method, mcp.PrincipalHeader, len(r.Principal), len(r.Principal) > 0 && r.Principal[0] == want)
 		}
 	}
+}
+
+// redirectingUpstream is a loopback server between a bridge and its
+// upstream. Until redirect is set it forwards every request unchanged to
+// its target (or, with no target, answers 502); once set it answers every
+// request with a 302 to sink, a second loopback server. Each records the
+// mcp.PrincipalHeader values of every request it receives.
+type redirectingUpstream struct {
+	front, sink *recordingProxy
+	redirect    atomic.Bool
+}
+
+// startRedirectingUpstream starts the sink, then the front server
+// forwarding to target ("" for none). Both shut down at test end.
+func startRedirectingUpstream(t *testing.T, target string) *redirectingUpstream {
+	t.Helper()
+	u := &redirectingUpstream{sink: startRecordingProxy(t, "")}
+	location := u.sink.srv.URL + "/mcp"
+	forward := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	if target != "" {
+		tu, err := url.Parse(target)
+		if err != nil {
+			t.Fatalf("redirecting upstream target %q: %v", target, err)
+		}
+		rp := httputil.NewSingleHostReverseProxy(tu)
+		rp.FlushInterval = -1
+		forward = rp
+	}
+	front := &recordingProxy{}
+	front.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		front.mu.Lock()
+		front.seen = append(front.seen, upstreamRequest{Method: r.Method, Principal: slices.Clone(r.Header.Values(mcp.PrincipalHeader))})
+		front.mu.Unlock()
+		if u.redirect.Load() {
+			http.Redirect(w, r, location, http.StatusFound)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		front.srv.CloseClientConnections()
+		front.srv.Close()
+	})
+	u.front = front
+	return u
+}
+
+// assertDeclarationStayed fails unless the front server saw at least one
+// request carrying exactly the declared value and no request carrying
+// anything else, and the sink saw no request at all. Values are never
+// shown.
+func assertDeclarationStayed(t *testing.T, u *redirectingUpstream, want string) {
+	t.Helper()
+	declared := 0
+	for i, r := range u.front.requests() {
+		switch {
+		case len(r.Principal) == 1 && r.Principal[0] == want:
+			declared++
+		default:
+			t.Errorf("upstream request %d (%s) carries %d %s value(s), not the declaration once",
+				i, r.Method, len(r.Principal), mcp.PrincipalHeader)
+		}
+	}
+	if declared == 0 {
+		t.Errorf("no upstream request carried the declaration; the redirect was never reached")
+	}
+	if reqs := u.sink.requests(); len(reqs) != 0 {
+		t.Errorf("the redirect target received %d request(s); want none (the bridge follows no redirect)", len(reqs))
+	}
+}
+
+// redirectDeadline bounds a bridge whose upstream redirects.
+const redirectDeadline = 30 * time.Second
+
+// TestMCPStdio_DeclarationNotRedirected pins that a declaring bridge
+// never carries its declaration to another server. The declared value
+// is a run-time admin secret, set in the named variable only.
+//
+//   - at the handshake: the upstream answers the first request with 302;
+//     the bridge exits non-zero with nothing on stdout and the secret
+//     nowhere in stderr;
+//   - mid-session: the upstream forwards to a resident serve until the
+//     session is up, then answers every request with 302; a tool call and
+//     the session's close go through it.
+//
+// In both, the redirect target receives no request.
+func TestMCPStdio_DeclarationNotRedirected(t *testing.T) {
+	t.Run("at the handshake", func(t *testing.T) {
+		secret := testkit.NewAdminSecret(t)
+		decl := declareNamedVar(secret.Reveal())
+		up := startRedirectingUpstream(t, "")
+		up.redirect.Store(true)
+
+		bin, err := testkit.EnsureRecallBinary()
+		if err != nil {
+			t.Fatalf("testkit.EnsureRecallBinary: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command(bin, decl.command(t.TempDir(), up.front.port(t))...)
+		cmd.Env = decl.env(hermeticCLIEnv(t))
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start recall %s: %v", bridgeSubcommand, err)
+		}
+		waitErr := ownedWait(t, cmd, redirectDeadline)
+
+		if code := bridgeExitCode(waitErr); code == 0 {
+			t.Errorf("exit code 0; want non-zero: the upstream never answered the handshake")
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout holds %d byte(s); want empty (it is the MCP transport)", stdout.Len())
+		}
+		testkit.AssertNoSecrets(t, "bridge stderr", stderr.Bytes(), secret)
+		assertDeclarationStayed(t, up, secret.Reveal())
+	})
+
+	t.Run("mid-session", func(t *testing.T) {
+		harness, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: prepareStateDir(t)})
+		if err != nil {
+			t.Fatalf("testkit.StartServe: %v", err)
+		}
+		secret := testkit.NewAdminSecret(t)
+		up := startRedirectingUpstream(t, harness.MCPURL)
+		var stderr safeBuffer
+		bridge := spawnBridgeCapturingStderr(t, harness.StateDir, up.front.port(t), declareNamedVar(secret.Reveal()), &stderr)
+		if tools := listTools(t, "stdio bridge", bridge.Session); len(tools) == 0 {
+			t.Fatalf("the bridge mirrored no tools before the redirect")
+		}
+
+		before := len(up.front.requests())
+		up.redirect.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
+		res, err := bridge.Session.CallTool(ctx, &sdk.CallToolParams{Name: toolStatus, Arguments: map[string]any{}})
+		cancel()
+		// The call must not succeed through the redirect; whether it comes
+		// back as a tool error or a transport error is the SDK's choice.
+		if err == nil && (res == nil || !res.IsError) {
+			t.Errorf("%s succeeded although every upstream request now answers 302", toolStatus)
+		}
+		closed := make(chan struct{})
+		go func() { _ = bridge.Session.Close(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(redirectDeadline):
+			t.Fatalf("the bridge did not exit within %s of its session closing", redirectDeadline)
+		}
+		if after := len(up.front.requests()); after <= before {
+			t.Errorf("no upstream request after the redirect began (%d before, %d after); the redirect was never exercised", before, after)
+		}
+		testkit.AssertNoSecrets(t, "bridge stderr", []byte(stderr.String()), secret)
+		assertDeclarationStayed(t, up, secret.Reveal())
+	})
 }
 
 // identityInputMarkers are spellings that would mark a tool input as a

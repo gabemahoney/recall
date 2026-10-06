@@ -250,6 +250,13 @@ fields and rendering are in the
   when set and non-empty, so supervised serve and the operator's CLI
   resolve the same file. Both name a path, never a secret, and the
   supervisor never opens the file.
+- The operator's `recall secrets check-exposure` searches the respawn
+  loop's, the supervisor's and each child's argv and environment for the
+  secrets file's values. It finds them only through recall-owned state
+  (the control record, `state.json`, and the supervisor's parent holding
+  `loop.lock`), never by process name or a `/proc` scan, and checks each
+  process's identity before and after the read (`internal/supervise`
+  `procread.go`). It only reads; it never signals a process.
 - The state-directory variable is not on the allowlist; serve receives its
   directory only as an argument.
 - The readiness probe ignores proxy variables and dials loopback only.

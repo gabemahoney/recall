@@ -16,7 +16,11 @@ alike; the companion self-review checklist is
 Untagged `go test ./...` must NEVER dial real backends, require a GPU, or
 touch release state directories. Tests that need the real TEI or
 llama-server sidecars carry the `release` build tag and run only through
-`make release-validate`.
+`make release-validate`. A test that runs `recall status`, or anything that
+builds it, in process sets `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT` to
+closed loopback ports: the availability probes otherwise dial the default
+sidecar ports, where a developer's real sidecars may be listening (see the
+`closedEndpointEnv` helper in `cmd/recall/secrets_test.go`).
 
 ## Core principles
 

@@ -191,6 +191,11 @@ const (
 	posterGetToolName  = "recall_poster_get"
 )
 
+// StatusToolName is statusToolName for callers outside this package: the
+// operator's secrets-exposure check (cmd/recall) calls the status tool
+// over the local MCP port.
+const StatusToolName = statusToolName
+
 // toolNames is the SINGLE canonical collection of registered MCP tool
 // names for this package (SR-4.1) — the SOLE source for BOTH the
 // registration path (newSDKServer iterates it, so a tool cannot be

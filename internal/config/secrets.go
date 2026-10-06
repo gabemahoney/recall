@@ -92,8 +92,10 @@ package config
 //
 // Who reads the file is decided by the callers (cmd/recall): serve at
 // start and the caller-resolving CLI commands, in a connector deployment
-// or under a config error (never in open mode). Nothing in this package
-// reads it on its own.
+// or under a config error (never in open mode), plus the one documented
+// exception, the operator's `recall secrets check-exposure`, which reads
+// it in any deployment and only counts its values (secretsmatch.go).
+// Nothing in this package reads it on its own.
 
 import (
 	"encoding/json"
@@ -208,10 +210,13 @@ func newSecret(value string) Secret {
 func (s Secret) IsSet() bool { return s.v != nil }
 
 // Reveal returns the value ("" for the zero Secret). It exists for the
-// one consumer that must compare it: core's caller gate, which compares
-// a declared caller with the admin secret in constant time. Nothing
-// else calls it, and its result is never logged, stored, rendered or
-// put into an error.
+// two consumers that must use it: core's caller gate, which compares a
+// declared caller with the admin secret in constant time, and the
+// operator's secrets-exposure check (cmd/recall), which sends the admin
+// secret as the caller header of its own status call to the local MCP
+// port. Nothing else calls it, and its result is never logged, stored,
+// rendered, put into an error, or passed to a process's arguments or
+// environment.
 func (s Secret) Reveal() string { return s.value() }
 
 // value is Reveal for this package's own use (classifying the admin
@@ -592,6 +597,12 @@ func LoadAdminSecret(opts SecretsLoadOptions) AdminSecret {
 	if err != nil {
 		return AdminSecret{state: AdminSecretRejected, message: err.Error()}
 	}
+	return f.AdminSecret()
+}
+
+// AdminSecret classifies the loaded file's admin secret
+// (ClassifyAdminSecret); a nil file (none exists) is absent.
+func (f *SecretsFile) AdminSecret() AdminSecret {
 	s, _ := f.Lookup(AdminSecretKey)
 	return ClassifyAdminSecret(s.value())
 }

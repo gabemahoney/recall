@@ -1406,9 +1406,10 @@ latch set by another process, does not change a running serve; it
 takes effect at the next start. Serve's `recall_status` reports the
 state resolved at start, so only the CLI ever reports `undetermined`.
 
-Status shows `mode` (`enforced` or `undetermined`) and
-`config_problem` only in a connector deployment or under a config
-error, and the connector health block (§1j) only in a connector
+Status shows `mode` (`enforced` or `undetermined`), `config_problem`
+and `admin_secret` (the admin secret's state,
+[Secrets](engineering-best-practices.md#secrets)) only in a connector
+deployment or under a config error, and the connector health block (§1j) only in a connector
 deployment with an enabled instance. Open-mode status output is
 unchanged.
 
