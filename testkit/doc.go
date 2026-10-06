@@ -147,6 +147,19 @@
 // a state directory's write lock, as a running serve's writer can, for
 // tests that pin a path which must not wait on it.
 //
+// # The poster performance dataset
+//
+// poster_perf_dataset.go is the shared poster performance dataset of
+// SR-18.4 and SR-20: the seeded generator the release-tagged poster
+// read performance tests (poster list, name lookup) run over.
+// PlanPosterPerfDataset decides, from a seed and PosterPerfSizes, the
+// posters, flags, names, renames and current names, the same for the
+// same seed; GeneratePosterPerfDataset writes the plan through the
+// core poster recorder into a tb.TempDir state directory, and
+// PosterPerfDataset.OpenStore opens a read handle on it.
+// PosterPerfSeed with PosterPerfFullSizes is the SR-20 size, 10,000
+// posters with 50,000 names; nothing of that size is committed.
+//
 // # Parallel isolation
 //
 // Load calls testing.TB.TempDir() for the SQLite state directory (and,
