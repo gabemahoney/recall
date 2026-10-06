@@ -4,12 +4,17 @@ package testkit
 
 // The release-tier visibility-overhead measurement (SR-20, Epic 13 T5).
 //
-// SR-20: in each query mode (browse, lexical, semantic, hybrid) an
-// accepted caller's p95 in enforced mode is at most
-// VisibilityOverheadMaxRatio times the open-mode p95 on the same corpus,
-// which has at least 50,000 messages in at least 50 conversations with
-// the caller a member of 10. MeasureVisibilityOverhead takes those
-// numbers; the release-tagged test asserts on them.
+// SR-20 as amended (Epic 13): in each query mode (browse, lexical,
+// semantic, hybrid) an accepted caller's enforced p95 is at most
+// max(1.2x open p95, open p95 + 1 ms), the open-mode p95 measured on the
+// same corpus, which has at least 50,000 messages in at least 50
+// conversations with the caller a member of 10. VisibilityOverheadMaxRatio
+// and VisibilityOverheadAllowance name the bound and
+// VisibilityOverheadBound applies it. The 1 ms allowance is the
+// amendment: a sub-millisecond open browse cannot absorb the caller
+// gate's and the restricted page's fixed cost within a pure ratio.
+// MeasureVisibilityOverhead takes the numbers; the release-tagged test
+// asserts on them.
 //
 // # Where it is measured
 //
@@ -17,11 +22,12 @@ package testkit
 // serve` opens its state directory: no CLI process, no MCP transport and
 // no HTTP inside the timing. Through serve, open mode is unreachable
 // once the enforcement latch is set, and transport noise would swamp a
-// 20% bound. Both arms run core.QueryPage on that handle with the same
+// bound of 20% or 1 ms. Both arms run core.QueryPage on that handle with the same
 // request and the same options:
 //
-//   - open: the explicit open decision (core.OpenVisibility()), the
-//     decision every caller gets in open mode;
+//   - open: OpenVisibility, the one explicit open decision in-process
+//     suites pass (SR-18.2), the decision every caller gets in open
+//     mode;
 //   - enforced: the accepted caller's full per-request path, exactly as
 //     serve's query closure runs it: the request carries the caller's
 //     declaration (PageRequest.Caller) and the decision is
@@ -107,9 +113,26 @@ import (
 	"github.com/gabemahoney/recall/test/perf/drainrun"
 )
 
-// VisibilityOverheadMaxRatio is SR-20's bound: an accepted caller's
-// enforced p95 is at most this multiple of the open p95, in every mode.
-const VisibilityOverheadMaxRatio = 1.2
+// SR-20 as amended (Epic 13): enforced p95 <= max(1.2x open p95, open
+// p95 + 1 ms), in every mode. VisibilityOverheadMaxRatio is the ratio
+// term and VisibilityOverheadAllowance the absolute term; an enforced
+// p95 within either is within the bound.
+const (
+	VisibilityOverheadMaxRatio  = 1.2
+	VisibilityOverheadAllowance = time.Millisecond
+)
+
+// VisibilityOverheadBoundText names the amended bound in log, summary
+// and failure lines: "max(1.20 x open p95, open p95 + 1ms)".
+var VisibilityOverheadBoundText = fmt.Sprintf("max(%.2f x open p95, open p95 + %s)",
+	VisibilityOverheadMaxRatio, VisibilityOverheadAllowance)
+
+// VisibilityOverheadBound is the largest enforced p95 SR-20 as amended
+// allows for an open p95 of open: max(VisibilityOverheadMaxRatio x
+// open, open + VisibilityOverheadAllowance).
+func VisibilityOverheadBound(open time.Duration) time.Duration {
+	return max(time.Duration(float64(open)*VisibilityOverheadMaxRatio), open+VisibilityOverheadAllowance)
+}
 
 // VisibilityPerfSeed is the seed of the SR-20 visibility-overhead
 // corpus and its query set.
@@ -218,10 +241,19 @@ type VisibilityPerfResult struct {
 	Modes []VisibilityPerfMode
 }
 
-// WithinBound reports whether every mode's ratio is at most bound.
-func (r *VisibilityPerfResult) WithinBound(bound float64) bool {
+// Bound is the largest enforced p95 SR-20 as amended allows in this
+// mode: VisibilityOverheadBound of the open p95.
+func (m VisibilityPerfMode) Bound() time.Duration { return VisibilityOverheadBound(m.Open.P95) }
+
+// WithinBound reports whether this mode's enforced p95 is within SR-20
+// as amended (at most Bound).
+func (m VisibilityPerfMode) WithinBound() bool { return m.Enforced.P95 <= m.Bound() }
+
+// WithinBound reports whether every mode is within SR-20 as amended
+// (VisibilityPerfMode.WithinBound); false when no mode was measured.
+func (r *VisibilityPerfResult) WithinBound() bool {
 	for _, m := range r.Modes {
-		if m.Ratio > bound {
+		if !m.WithinBound() {
 			return false
 		}
 	}
@@ -229,7 +261,8 @@ func (r *VisibilityPerfResult) WithinBound(bound float64) bool {
 }
 
 // Summary renders the result for the ticket: the corpus line, the
-// sampling line and one row per mode.
+// sampling line, one row per mode (with the bound applied and its
+// verdict) and the verdict line of SR-20 as amended.
 func (r *VisibilityPerfResult) Summary() string {
 	var b strings.Builder
 	c := r.Corpus
@@ -239,17 +272,23 @@ func (r *VisibilityPerfResult) Summary() string {
 	fmt.Fprintf(&b, "digest %s, membership %s; built in %s\n", c.Digest, c.MembershipDigest, r.Build.Round(time.Second))
 	fmt.Fprintf(&b, "model %s (dim %d); %d queries x %d rounds per arm after %d warm-up rounds, arms interleaved\n",
 		r.EmbeddingModelID, r.EmbeddingDim, r.Queries, r.Rounds, r.WarmupRounds)
-	fmt.Fprintf(&b, "%-9s %7s %11s %11s %11s %11s %7s\n", "mode", "samples", "open p50", "open p95", "enf p50", "enf p95", "ratio")
+	fmt.Fprintf(&b, "%-9s %7s %11s %11s %11s %11s %7s %11s %7s\n",
+		"mode", "samples", "open p50", "open p95", "enf p50", "enf p95", "ratio", "bound", "verdict")
 	for _, m := range r.Modes {
-		fmt.Fprintf(&b, "%-9s %7d %11s %11s %11s %11s %7.3f\n", m.Mode, m.Samples,
-			roundDur(m.Open.P50), roundDur(m.Open.P95), roundDur(m.Enforced.P50), roundDur(m.Enforced.P95), m.Ratio)
+		fmt.Fprintf(&b, "%-9s %7d %11s %11s %11s %11s %7.3f %11s %7s\n", m.Mode, m.Samples,
+			roundDur(m.Open.P50), roundDur(m.Open.P95), roundDur(m.Enforced.P50), roundDur(m.Enforced.P95), m.Ratio,
+			roundDur(m.Bound()), withinText(m.WithinBound()))
 	}
-	verdict := "within"
-	if !r.WithinBound(VisibilityOverheadMaxRatio) {
-		verdict = "OVER"
-	}
-	fmt.Fprintf(&b, "bound: ratio <= %.2f in every mode: %s", VisibilityOverheadMaxRatio, verdict)
+	fmt.Fprintf(&b, "SR-20 as amended: enforced p95 <= %s in every mode: %s",
+		VisibilityOverheadBoundText, withinText(r.WithinBound()))
 	return b.String()
+}
+
+func withinText(ok bool) string {
+	if ok {
+		return "within"
+	}
+	return "OVER"
 }
 
 func roundDur(d time.Duration) time.Duration { return d.Round(time.Microsecond) }
@@ -378,7 +417,7 @@ func measureVisibilityOverhead(tb testing.TB, opts VisibilityPerfOptions, live c
 		s:        s,
 		instance: sum.Instance,
 		member:   plan.CallerConversationIDs(),
-		open:     core.OpenVisibility(),
+		open:     OpenVisibility,
 		enforced: core.GatedVisibility(d),
 		caller:   caller,
 		opts:     []core.QueryOption{core.WithSurface(core.SurfaceMCP), core.WithEmbedder(emb), core.WithQueryLogging(false)},

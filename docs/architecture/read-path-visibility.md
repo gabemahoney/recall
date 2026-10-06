@@ -616,6 +616,69 @@ bound as a single parameter whatever the set size, so a large set stays
 within SQLite's bind-parameter limit and the planner can use the
 (source, scope) indexes.
 
+### Restricted browse (migration 010)
+
+Without an `--author` filter, a restricted browse page and its
+`total_matching` cost the same whatever the size of the visible
+conversations, so an enforced browse does not slow down as the corpus
+grows. Author is not in the index, so with `--author` the page may
+read a whole visible conversation and the total is the items
+`COUNT(*)` (below). Migration 010
+([`010_conversation_recency.sql`](../../internal/store/migrations/010_conversation_recency.sql))
+adds what they read:
+
+- **`items_by_conversation_recency`**: an index on items
+  `(source, scope, timestamp DESC, id DESC)`, which is browse order
+  within each conversation.
+- **`item_conversation_counts`**: one row per (source, scope) that has
+  at least one item with a non-NULL scope, holding that conversation's
+  item count. Three triggers on items (insert, delete, and a change of
+  source or scope) keep every row equal to the `COUNT(*)` of its
+  conversation's items, in the same transaction as the write. A row
+  whose count reaches zero is deleted, so a forgotten conversation
+  leaves no row. Items with no scope belong to no conversation and are
+  not counted. Only the triggers and the migration's own fill write the
+  table. One rule is the application's: items are never written with
+  `INSERT OR REPLACE`, whose implicit delete fires no trigger. The
+  store inserts with a plain `INSERT` and deletes with `DELETE`.
+
+010 is a forward migration and only adds: one index, one table and
+three triggers. No existing table, index or trigger changes, and every
+existing row keeps its bytes. It fills the counts from the items
+present, so a database at an earlier version migrates with its counts
+exact. Every object is created `IF NOT EXISTS`, so running it again
+changes nothing. `internal/store/schema_test.go` pins the objects,
+their constraints, the counts across every item write, the fill from
+earlier versions and the re-run.
+
+The restricted plan:
+
+- **The page.** A restricted read with a page limit (in core, the
+  browse page without pair predicates) picks its IDs first, in a
+  subquery with the same filter, the same order (`timestamp DESC, id
+  DESC`) and the same limit, then reads only those rows in that order.
+  The subquery is answered from `items_by_conversation_recency` alone.
+  The index is in browse order within each conversation, so SQLite
+  stops reading a conversation once its next entry can no longer enter
+  the page: at most k entries per visible conversation, and k rows.
+- **The total.** A restricted `total_matching` with no `--after`,
+  `--before` or `--author` filter is the sum of the visible
+  conversations' rows in `item_conversation_counts`: one row per
+  visible conversation, not one index entry per visible item. The table
+  has the items' source and scope columns, so the same filter
+  construction (source, scope and the restriction) applies to it
+  unchanged. A restricted count with a time or author filter is the
+  items `COUNT(*)`. With pair predicates the page fetch is unbounded
+  and the total is counted from its rows, so neither applies.
+- **Same results.** The plan returns the same rows in the same order,
+  and the same total, as the single statement over items with the
+  restriction applied; only the access path differs. Unrestricted
+  (open) reads issue that single statement and the items `COUNT(*)`
+  unchanged. `internal/store/visibility_items_test.go` pins the page
+  and the total against an independent oracle for every restriction
+  shape, first-class filter and limit, before and after deletes and
+  moves between conversations.
+
 ## 6. Item-leg rules
 
 These hold on browse, lexical, semantic and hybrid:
@@ -906,3 +969,26 @@ they take no decision and read through the unrestricted zero value:
 - The open-mode acceptance tests (`test/acceptance`: cross-surface
   parity, MCP annotate and status) pin that the surfaces are unchanged
   in open mode.
+- **Overhead target (SR-20 as amended in Epic 13).** In each query
+  mode (browse, lexical, semantic, hybrid), an accepted caller's p95
+  in enforced mode is at most max(1.2 × open p95, open p95 + 1 ms),
+  the open p95 taken on the same corpus: at least 50,000 messages in
+  at least 50 conversations, with the caller a member of 10. The 1 ms
+  term is there because open browse is sub-millisecond: a pure ratio
+  would measure only the fixed cost of the caller gate and the
+  restricted page (§5). It is measured in process at core, over one
+  store handle: the explicit open decision against the accepted
+  caller's full path (the gate, caller resolution, the visible set and
+  the restricted query), with each query text embedded once, live, and
+  shared by both arms. The corpus is the connector shape of the seeded
+  generator (`test/perf/backlog`): connector conversations, bot
+  posters, complete membership snapshots and synthetic vectors at the
+  live model's dimension. `testkit/release_visibility_perf.go` is the
+  one home of the bound (`VisibilityOverheadMaxRatio`,
+  `VisibilityOverheadAllowance`, `VisibilityOverheadBound`) and holds
+  the measurement. Only the release-tagged `TestVisibilityOverheadPerf`
+  (`test/acceptance/visibility_overhead_perf_test.go`) asserts it: it
+  computes each mode's bound from SR-20's literals (1.2 and 1 ms),
+  checks testkit's bound and verdicts against it, and fails on any mode
+  over it. It runs only through `make release-validate`. Results are recorded
+  in the ticket, not in the repository.

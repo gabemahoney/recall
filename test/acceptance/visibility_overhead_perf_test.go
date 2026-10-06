@@ -2,12 +2,19 @@
 
 package acceptance
 
-// Scope: the visibility-overhead target (SR-20, Epic 13 AC 6), release
-// tier. In each query mode (browse, lexical, semantic, hybrid), an
-// accepted caller's p95 in enforced mode is at most
-// testkit.VisibilityOverheadMaxRatio (1.2) times the open-mode p95 on
+// Scope: the visibility-overhead target, SR-20 as amended (Epic 13),
+// Epic 13 AC 6, release tier. In each query mode (browse, lexical, semantic,
+// hybrid), an accepted caller's p95 in enforced mode is at most
+// max(1.2 x open p95, open p95 + 1 ms), the open-mode p95 measured on
 // the same corpus: at least 50,000 messages in at least 50
-// conversations, the caller a member of 10.
+// conversations, the caller a member of 10. The 1 ms allowance is the
+// amendment: a sub-millisecond open browse cannot absorb the caller
+// gate's and the restricted page's fixed cost within a pure ratio.
+// testkit names the bound (VisibilityOverheadMaxRatio,
+// VisibilityOverheadAllowance, VisibilityOverheadBoundText) and applies
+// it (VisibilityPerfMode.Bound and WithinBound,
+// VisibilityPerfResult.WithinBound). The test computes the bound itself
+// from SR-20's literals (1.2 and 1 ms) and checks testkit's against it.
 //
 // The measurement is testkit.MeasureVisibilityOverhead at its defaults:
 // the seeded connector corpus (test/perf/backlog, testkit.VisibilityPerfSeed)
@@ -16,10 +23,15 @@ package acceptance
 // over one store handle, the open arm under the explicit open decision
 // and the enforced arm through the caller gate of the resolved
 // deployment; only the query texts are embedded live, once each, through
-// RECALL_TEI_ENDPOINT. The test logs both p95s and the ratio of every
-// mode, and the whole summary, for the ticket, and fails on any mode
-// over the bound. Every mode is measured and logged before the verdict,
-// so one miss does not hide another mode's numbers.
+// RECALL_TEI_ENDPOINT. The test logs the helper's summary for the
+// ticket (a row per mode with the bound applied and its verdict, and a
+// last line with the amended verdict over every mode), then one line per
+// mode adding the absolute delta. It fails on any mode over the bound,
+// and when a WithinBound verdict (a mode's, or the run's, which the
+// summary prints) disagrees with the enforced p95s against the bound.
+// Every mode is measured before the test asserts, and a mode's failures
+// do not stop the loop, so one miss does not hide another mode's
+// numbers.
 //
 // The corpus directory is created under this test's own t.TempDir()
 // (removed by the testing package, pass or fail); the helper removes it
@@ -41,6 +53,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -54,7 +67,8 @@ const (
 )
 
 // TestVisibilityOverheadPerf measures every mode's enforced and open
-// p95 on the SR-20 corpus and fails when any ratio exceeds the bound.
+// p95 on the SR-20 corpus and fails when any mode's enforced p95
+// exceeds the amended bound.
 func TestVisibilityOverheadPerf(t *testing.T) {
 	parent := t.TempDir()
 	res, err := testkit.MeasureVisibilityOverhead(t, testkit.VisibilityPerfOptions{Parent: parent})
@@ -82,9 +96,28 @@ func TestVisibilityOverheadPerf(t *testing.T) {
 		t.Fatalf("measured %d modes; want every one of %v", len(res.Modes), testkit.VisibilityPerfModes)
 	}
 	wantSamples := res.Queries * res.Rounds
+	var over []string
 	for i, m := range res.Modes {
-		t.Logf("SR-20 %s: open p95 %s, enforced p95 %s, ratio %.3f (bound %.2f, %d samples per arm)",
-			m.Mode, m.Open.P95, m.Enforced.P95, m.Ratio, testkit.VisibilityOverheadMaxRatio, m.Samples)
+		// The bound from SR-20's literals, independent of testkit's.
+		bound := max(time.Duration(float64(m.Open.P95)*1.2), m.Open.P95+time.Millisecond)
+		if m.Bound() != bound {
+			t.Errorf("%s: Bound() is %s; SR-20 as amended gives %s for open p95 %s",
+				m.Mode, visPerfDur(m.Bound()), visPerfDur(bound), visPerfDur(m.Open.P95))
+		}
+		delta := m.Enforced.P95 - m.Open.P95
+		within := m.Enforced.P95 <= bound
+		verdict := "within"
+		if !within {
+			verdict = "OVER"
+			over = append(over, string(m.Mode))
+		}
+		t.Logf("SR-20 %-8s open p95 %s | enforced p95 %s | ratio %.3f | delta %s | bound %s = %s | %s (%d samples per arm)",
+			m.Mode, visPerfDur(m.Open.P95), visPerfDur(m.Enforced.P95), m.Ratio, visPerfDelta(delta),
+			testkit.VisibilityOverheadBoundText, visPerfDur(bound), verdict, m.Samples)
+		if m.WithinBound() != within {
+			t.Errorf("%s: WithinBound() is %t; enforced p95 %s against the bound %s says %t",
+				m.Mode, m.WithinBound(), visPerfDur(m.Enforced.P95), visPerfDur(bound), within)
+		}
 		if m.Mode != testkit.VisibilityPerfModes[i] {
 			t.Errorf("mode %d is %s; want %s", i, m.Mode, testkit.VisibilityPerfModes[i])
 		}
@@ -95,14 +128,26 @@ func TestVisibilityOverheadPerf(t *testing.T) {
 		if m.OpenResults == 0 || m.EnforcedResults == 0 {
 			t.Errorf("%s: %d open and %d enforced results; a timed arm returned nothing", m.Mode, m.OpenResults, m.EnforcedResults)
 		}
-		if m.Ratio > testkit.VisibilityOverheadMaxRatio {
-			t.Errorf("SR-20 %s: enforced p95 %s is %.3f x the open p95 %s; the bound is %.2f",
-				m.Mode, m.Enforced.P95, m.Ratio, m.Open.P95, testkit.VisibilityOverheadMaxRatio)
+		if !within {
+			t.Errorf("SR-20 %s: enforced p95 %s exceeds the bound %s = %s (open p95 %s, ratio %.3f, delta %s)",
+				m.Mode, visPerfDur(m.Enforced.P95), testkit.VisibilityOverheadBoundText, visPerfDur(bound),
+				visPerfDur(m.Open.P95), m.Ratio, visPerfDelta(delta))
 		}
 	}
-	if !t.Failed() && !res.WithinBound(testkit.VisibilityOverheadMaxRatio) {
-		t.Errorf("WithinBound(%.2f) is false although no mode's ratio exceeds it", testkit.VisibilityOverheadMaxRatio)
+	if res.WithinBound() != (len(over) == 0) {
+		t.Errorf("WithinBound() is %t for the run; the modes over the bound are %v", res.WithinBound(), over)
 	}
+}
+
+// visPerfDur renders d rounded to the microsecond.
+func visPerfDur(d time.Duration) string { return d.Round(time.Microsecond).String() }
+
+// visPerfDelta renders d rounded to the microsecond with an explicit sign.
+func visPerfDelta(d time.Duration) string {
+	if d < 0 {
+		return visPerfDur(d)
+	}
+	return "+" + visPerfDur(d)
 }
 
 // assertNoVisibilityPerfLeftovers fails the test when the helper left

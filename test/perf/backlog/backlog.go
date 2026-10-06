@@ -37,13 +37,16 @@
 //   - authors: Conversation.Authors is the pool its messages are
 //     attributed to;
 //   - per-conversation attributes: Conversation.Attrs is free-form and
-//     empty by default. It is folded into the digest, so a caller that
-//     records membership there gets a digest that covers it.
+//     empty by default. It is folded into the digest, so a caller's
+//     attributes are covered by it;
+//   - membership: Conversation.Members is the conversation's complete
+//     membership snapshot (ShapeConnector only, below), also folded
+//     into the digest.
 //
 // # Connector shape (Epic 13, SR-20 visibility overhead)
 //
 // Params.Shape selects what is generated. The zero value, ShapeLegacy,
-// is the drain backlog above, unchanged. ShapeConnector generates the
+// is the drain backlog described above. ShapeConnector generates the
 // visibility-overhead corpus instead: connector items of one instance,
 // bot posters, a complete fresh membership snapshot per conversation and
 // one designated caller who is a member of exactly

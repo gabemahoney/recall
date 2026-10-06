@@ -69,12 +69,6 @@ var openVisibilitySitesOS = map[string]int{
 	// testkit.OpenVisibility: the open decision in-process tests pass
 	// (test infrastructure; never linked into a recall binary).
 	"testkit/visibility.go var OpenVisibility": 1,
-	// The SR-20 visibility-overhead measurement (release tier only): its
-	// open arm, the baseline the accepted caller's enforced path is timed
-	// against, on a test-owned corpus (test infrastructure; never linked
-	// into a recall binary). The audit parses every production file
-	// whatever its build tags, so release-tagged files are scanned too.
-	"testkit/release_visibility_perf.go measureVisibilityOverhead": 1,
 }
 
 // TestOpenVisibility_ProductionSites: the production references of
