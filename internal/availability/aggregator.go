@@ -136,9 +136,10 @@ func AggregateConnectors(s Status, r ConnectorProbeResult) Status {
 }
 
 // connectorStatusOf maps one record to its status entry. The line is
-// shown only for a malformed_source state. The thread windows and the
-// request counts are shown whether or not health is recorded; the
-// request counts are admin-only, which core's status scoping applies.
+// shown only for a malformed_source state. The thread windows, the
+// rescan window and period and the request counts are shown whether or
+// not health is recorded; the request counts are admin-only, which
+// core's status scoping applies.
 // The DM-list warning is shown for a recorded instance with at least one
 // excluded bot, with the count and the poster IDs; the poster IDs are
 // admin-only, which core's status scoping applies too.
@@ -149,6 +150,12 @@ func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	}
 	if rec.ThreadRereadWindow > 0 {
 		cs.ThreadRereadWindow = rec.ThreadRereadWindow.String()
+	}
+	if rec.RescanWindow > 0 {
+		cs.RescanWindow = rec.RescanWindow.String()
+	}
+	if rec.RescanPeriod > 0 {
+		cs.RescanPeriod = rec.RescanPeriod.String()
 	}
 	if rec.RequestCounts != nil && len(*rec.RequestCounts) > 0 {
 		cs.RequestCounts = append([]ConnectorRequestCount(nil), *rec.RequestCounts...)

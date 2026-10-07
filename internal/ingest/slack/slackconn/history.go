@@ -64,6 +64,10 @@ type cursorState struct {
 	HWM string `json:"hwm,omitempty"`
 	// Walk is the walk in progress, or nil.
 	Walk *walkState `json:"walk,omitempty"`
+	// Rescan is the trailing rescan in progress (rescan.go), or nil.
+	// It is set only on a conversation whose backfill is complete, when
+	// a steady-state pass ends.
+	Rescan *rescanState `json:"rescan,omitempty"`
 }
 
 // walkState is one walk in progress.
@@ -139,13 +143,20 @@ type historyAnswer struct {
 // page, or one queued thread's replies (see the package comment). An
 // empty cursor starts the full-history backfill; a cursor whose
 // backfill is complete starts a steady-state pass when no walk is in
-// progress. CaughtUp is reported when a walk ends.
+// progress. CaughtUp is reported when a walk ends, unless a trailing
+// rescan follows it (rescan.go): a steady-state pass that ends while a
+// rescan is due, or while the cursor holds one in progress, hands over
+// to the rescan, whose steps the following Fetch calls of the cycle
+// run, and the rescan's last step reports CaughtUp.
 func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
 	st, err := decodeCursor(cursor)
 	if err != nil {
 		return ingest.FetchResult{}, err
 	}
 	now := c.client.clock.Now()
+	if st.Walk == nil && st.Rescan != nil && c.walkedThisCycle(conversationID) {
+		return c.rescanStep(ctx, conversationID, st)
+	}
 	if st.Walk == nil {
 		if st.Steady && c.threadState() == nil {
 			return ingest.FetchResult{}, &ingest.Error{Class: ingest.ClassInternal, Detail: "thread state is not available"}
@@ -177,9 +188,25 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 			st.HWM = w.NewHWM
 		}
 		res.PruneThreadsBefore = time.UnixMicro(tsMicros(w.TrackSince)).UTC()
+		steadyPass := st.Steady
 		st.Walk = nil
 		st.Steady = true
 		res.CaughtUp = true
+		c.walkEnded(conversationID)
+		switch {
+		case !steadyPass:
+			// The backfill's end: CaughtUp ends the backfill, and the
+			// first rescan follows the first steady-state pass.
+		case !c.rescanEnabled():
+			st.Rescan = nil
+		default:
+			if st.Rescan == nil && c.rescanDue(conversationID, now) {
+				st.Rescan = c.startRescan(now)
+			}
+			if st.Rescan != nil {
+				res.CaughtUp = false
+			}
+		}
 	}
 	if res.Cursor, err = encodeCursor(st); err != nil {
 		return ingest.FetchResult{}, err

@@ -77,6 +77,18 @@ package acceptance
 // the instance. The JSONL-only and open-mode outputs above are unchanged
 // (their goldens and key sets carry none of these fields).
 //
+// Rescan settings (SR-14.3, SR-5.4; Epic 21): in the same two states every
+// caller above, declared non-admin (the bot member, an unknown ID) and
+// undeclared alike, also sees the instance's trailing-rescan window and
+// period, on CLI --json and MCP (equal through CheckStatusEquivalence)
+// and in the CLI table's RESCAN_WINDOW and RESCAN_PERIOD columns: the
+// documented defaults (7 days, 15 minutes) for the rate-limited instance,
+// which leaves both keys out of connectors.yaml, and the configured
+// values (testkit.SlackRescan) for the auth instance. Each field's JSON
+// value is exactly its duration string, so it carries no conversation
+// and no request figure. What the rescan does is the connector's tests'
+// concern.
+//
 // DM-list warning (SR-5.3, SR-14.2, SR-14.3; Epic 20 AC 3): one served
 // deployment of the Slack DM caller roster, whose dm_bots_only leaves
 // out one otherwise-qualifying bot, prepared in process and read after
@@ -820,6 +832,13 @@ const (
 	slackStatusHorizon = 10 * 24 * time.Hour
 	slackStatusReread  = 2 * 24 * time.Hour
 
+	// slackStatusDefaultRescanWindow and slackStatusDefaultRescanPeriod
+	// are the documented rescan_window and rescan_period defaults (7 days,
+	// 15 minutes) an instance shows when connectors.yaml leaves both keys
+	// out.
+	slackStatusDefaultRescanWindow = 7 * 24 * time.Hour
+	slackStatusDefaultRescanPeriod = 15 * time.Minute
+
 	// slackStatusRetryAfter holds the limited cycle in its Retry-After
 	// wait for the whole test, so nothing moves while status is read.
 	slackStatusRetryAfter = 3600
@@ -889,14 +908,41 @@ type slackStatusView struct {
 	state       string
 	rateLimited bool
 	keys        []string
+	// rescanWindow and rescanPeriod are the rescan settings the instance
+	// shows.
+	rescanWindow, rescanPeriod time.Duration
+}
+
+// assertRescanJSON checks that one surface's raw connector entry holds
+// rescan_window and rescan_period with exactly the duration strings of
+// window and period, so neither carries a conversation or a request
+// figure.
+func assertRescanJSON(t *testing.T, what string, entry json.RawMessage, window, period time.Duration) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(entry, &fields); err != nil {
+		t.Fatalf("%s: decode entry: %v\n%s", what, err, entry)
+	}
+	for _, f := range []struct {
+		key  string
+		want time.Duration
+	}{
+		{testkit.ConnectorFieldRescanWindow, window},
+		{testkit.ConnectorFieldRescanPeriod, period},
+	} {
+		var got string
+		if err := json.Unmarshal(fields[f.key], &got); err != nil || got != f.want.String() {
+			t.Errorf("%s: %s = %s; want the duration string %q alone (err %v)", what, f.key, fields[f.key], f.want.String(), err)
+		}
+	}
 }
 
 // assertSlackStatus reads status declaring c on both surfaces (CLI
 // --json, MCP) and the CLI table, requires the surfaces to agree, and
 // checks the instance's entry against v on each: its key set (the
-// request block admin's alone), state, rate-limited flag and thread
-// windows; and the table's columns, with the request table for admin
-// only. It returns the CLI status.
+// request block admin's alone), state, rate-limited flag, thread windows
+// and rescan window and period; and the table's columns and instance
+// row, with the request table for admin only. It returns the CLI status.
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
 	t.Helper()
 	raw := map[string][]byte{}
@@ -925,14 +971,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			t.Fatalf("%s: connector block %s; want one entry (err %v)", what, b, err)
 		}
 		assertJSONKeys(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], "", v.keys)
+		assertRescanJSON(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], v.rescanWindow, v.rescanPeriod)
 		if c.accepted && (st.Caller == nil || st.Caller.State != availability.CallerAccepted) {
 			t.Errorf("%s: caller block %+v; want accepted", what, st.Caller)
 		}
 		e := st.Connectors[0]
 		if e.Name != testkit.ConnectorsInstanceWork || e.State != v.state || e.RateLimited != v.rateLimited ||
-			e.ThreadHorizon != slackStatusHorizon.String() || e.ThreadRereadWindow != slackStatusReread.String() {
-			t.Errorf("%s: entry %+v; want %s in state %q, rate limited %v, horizon %s, D %s",
-				what, e, testkit.ConnectorsInstanceWork, v.state, v.rateLimited, slackStatusHorizon, slackStatusReread)
+			e.ThreadHorizon != slackStatusHorizon.String() || e.ThreadRereadWindow != slackStatusReread.String() ||
+			e.RescanWindow != v.rescanWindow.String() || e.RescanPeriod != v.rescanPeriod.String() {
+			t.Errorf("%s: entry %+v; want %s in state %q, rate limited %v, horizon %s, D %s, rescan window %s, period %s",
+				what, e, testkit.ConnectorsInstanceWork, v.state, v.rateLimited, slackStatusHorizon, slackStatusReread, v.rescanWindow, v.rescanPeriod)
 		}
 	}
 	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
@@ -943,24 +991,31 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	if err != nil {
 		t.Fatalf("recall status (%s): %v", c.name, err)
 	}
-	var header, requests int
+	columns := testkit.ConnectorTableColumnsRescan
+	cell := func(f []string, column string) string { return f[slices.Index(columns, column)] }
+	var header, rows, requests int
 	for _, line := range strings.Split(string(table), "\n") {
 		f := strings.Fields(line)
 		switch {
-		case slices.Equal(f, testkit.ConnectorTableColumnsThreadWindows):
+		case slices.Equal(f, columns):
 			header++
 		case slices.Equal(f, testkit.ConnectorRequestTableColumns):
 			requests++
-		case len(f) == len(testkit.ConnectorTableColumnsThreadWindows) && f[0] == testkit.ConnectorsInstanceWork:
-			if f[1] != v.state || f[4] != slackStatusHorizon.String() || f[5] != slackStatusReread.String() || f[6] != fmt.Sprint(v.rateLimited) {
-				t.Errorf("CLI status table (%s): instance row %q; want state %s, windows %s %s, rate limited %v",
-					c.name, line, v.state, slackStatusHorizon, slackStatusReread, v.rateLimited)
+		case len(f) == len(columns) && f[0] == testkit.ConnectorsInstanceWork:
+			rows++
+			if f[1] != v.state || cell(f, testkit.ConnectorTableColumnThreadHorizon) != slackStatusHorizon.String() ||
+				cell(f, testkit.ConnectorTableColumnRereadWindow) != slackStatusReread.String() ||
+				cell(f, testkit.ConnectorTableColumnRescanWindow) != v.rescanWindow.String() ||
+				cell(f, testkit.ConnectorTableColumnRescanPeriod) != v.rescanPeriod.String() ||
+				cell(f, testkit.ConnectorTableColumnRateLimited) != fmt.Sprint(v.rateLimited) {
+				t.Errorf("CLI status table (%s): instance row %q; want state %s, windows %s %s, rescan %s %s, rate limited %v",
+					c.name, line, v.state, slackStatusHorizon, slackStatusReread, v.rescanWindow, v.rescanPeriod, v.rateLimited)
 			}
 		}
 	}
-	if wantRequests := map[bool]int{true: 1, false: 0}[c.admin]; header != 1 || requests != wantRequests {
-		t.Errorf("CLI status table (%s): %d connector headers %v, %d request tables; want 1 and %d:\n%s",
-			c.name, header, testkit.ConnectorTableColumnsThreadWindows, requests, wantRequests, table)
+	if wantRequests := map[bool]int{true: 1, false: 0}[c.admin]; header != 1 || rows != 1 || requests != wantRequests {
+		t.Errorf("CLI status table (%s): %d connector headers %v, %d instance rows, %d request tables; want 1, 1 and %d:\n%s",
+			c.name, header, columns, rows, requests, wantRequests, table)
 	}
 	return statuses[testkit.StatusSurfaceCLI]
 }
@@ -980,9 +1035,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 //     with the fixed reason naming the instance and no conversation, and
 //     admin alone the request block, equal to the fake's counters.
 //
+// The rate-limited instance leaves rescan_window and rescan_period out
+// of connectors.yaml, so every caller sees the defaults (7 days, 15
+// minutes); the auth instance sets them (testkit.SlackRescan with
+// testkit.ConnectorsSlackRescanWindow and ConnectorsSlackRescanPeriod),
+// so every caller sees those values.
+//
 // Each read is equal on CLI --json and MCP, the request block's key is
 // absent for every non-admin caller on both surfaces and in the CLI
-// table, which shows the windows' columns to everyone.
+// table, which shows the windows' and rescan settings' columns to
+// everyone.
 func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
@@ -1002,7 +1064,8 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		})
 
 		for _, c := range callers {
-			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited}
+			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited,
+				rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
 			if c.admin {
 				v.keys = testkit.ConnectorKeysSlackRateLimitedAdmin
 			}
@@ -1020,7 +1083,11 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("auth after a revocation, disabled", func(t *testing.T) {
 		t.Parallel()
-		srv := startSlackStatusServe(t, env, testkit.VisibilityDisabled())
+		if testkit.ConnectorsSlackRescanWindow == slackStatusDefaultRescanWindow || testkit.ConnectorsSlackRescanPeriod == slackStatusDefaultRescanPeriod {
+			t.Fatalf("premise: the configured rescan settings %s, %s equal a default", testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod)
+		}
+		srv := startSlackStatusServe(t, env, testkit.VisibilityDisabled(),
+			testkit.SlackRescan(testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
 		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
@@ -1035,7 +1102,8 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		})
 
 		for _, c := range callers {
-			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded}
+			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded,
+				rescanWindow: testkit.ConnectorsSlackRescanWindow, rescanPeriod: testkit.ConnectorsSlackRescanPeriod}
 			if c.admin {
 				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
 			}
@@ -1223,9 +1291,9 @@ func assertDMListJSON(t *testing.T, what string, raw []byte, st availability.Sta
 // admin alone. A non-admin table holds none of forbidden.
 func assertDMListTable(t *testing.T, table []byte, c dmListCaller, warned bool, excluded string, forbidden []string) {
 	t.Helper()
-	columns := testkit.ConnectorTableColumnsThreadWindows
+	columns := testkit.ConnectorTableColumnsRescan
 	if warned {
-		columns = testkit.ConnectorTableColumnsDMListWarning
+		columns = testkit.ConnectorTableColumnsRescanDMListWarning
 	}
 	var header, dmList int
 	var excludedRows []string

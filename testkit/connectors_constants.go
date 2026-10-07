@@ -45,6 +45,12 @@ const (
 	// the default horizon (fakeslack.ShortRereadWindow, the D of the
 	// fake's between-D-and-the-horizon thread).
 	ConnectorsSlackRereadWindow = fakeslack.ShortRereadWindow
+	// ConnectorsSlackRescanWindow and ConnectorsSlackRescanPeriod are a
+	// non-default rescan_window and rescan_period (the defaults are
+	// config.DefaultSlackRescanWindow, 7 days, and
+	// config.DefaultSlackRescanPeriod, 15 minutes).
+	ConnectorsSlackRescanWindow = 3 * 24 * time.Hour
+	ConnectorsSlackRescanPeriod = 10 * time.Minute
 )
 
 // Cycle settings of the settings variants. Each differs from its
@@ -127,6 +133,12 @@ const (
 	// are a thread_horizon and a thread_reread_window longer than it.
 	ConnectorsPlantSlackHorizon           = "4127h"
 	ConnectorsPlantSlackRereadOverHorizon = "4129h"
+	// ConnectorsPlantZeroDuration is a zero duration, spelled so it is
+	// distinctive.
+	ConnectorsPlantZeroDuration = "0000m"
+	// ConnectorsPlantSlackRescanValue is a well-formed rescan_window
+	// value planted on a jsonl entry, where the key is unknown.
+	ConnectorsPlantSlackRescanValue = "4133h"
 	// ConnectorsPlantRelativePath is a relative jsonl path.
 	ConnectorsPlantRelativePath = connectorsPlantStem + "-relative/source.jsonl"
 	// ConnectorsPlantMalformedName is an instance name with an
@@ -165,4 +177,6 @@ var AllConnectorsFixtureLiterals = []string{
 	ConnectorsPlantCycleOverMembership,
 	ConnectorsPlantSlackHorizon,
 	ConnectorsPlantSlackRereadOverHorizon,
+	ConnectorsPlantZeroDuration,
+	ConnectorsPlantSlackRescanValue,
 }

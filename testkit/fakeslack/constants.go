@@ -96,7 +96,14 @@ const (
 	SubtypeBotMessage = "bot_message"
 	// SubtypeThreadBroadcast marks a reply also sent to the channel.
 	SubtypeThreadBroadcast = "thread_broadcast"
+	// SubtypeTombstone marks a deleted parent Slack keeps for its
+	// replies (Server.DeleteMessage); it is on the connector's skip
+	// list.
+	SubtypeTombstone = "tombstone"
 )
+
+// TombstoneText is the text Slack serves for a tombstone.
+const TombstoneText = "This message was deleted."
 
 // DefaultPageSize is the page size of every paged method unless
 // Options.PageSize sets another. Small, so every list in the default
@@ -392,6 +399,11 @@ const (
 	ShortRereadWindow = 14 * 24 * time.Hour
 	// RecentWindow is 7 days: MsgThreadInsideDOld is older than it.
 	RecentWindow = 7 * 24 * time.Hour
+	// RescanWindow is the rescan window RescanScenario assumes, the
+	// connector's default rescan_window (7 days). ShortRereadWindow lies
+	// between it and Horizon, so it is also the test D of the Q32 band
+	// (see RescanScenario).
+	RescanWindow = 7 * 24 * time.Hour
 )
 
 // Scenario message keys. Unless a comment says otherwise a message is in
@@ -502,6 +514,44 @@ const (
 	MsgDMSelf            MessageKey = "dmlist-self"
 	MsgDMBotToBot        MessageKey = "dmlist-bot-to-bot"
 	MsgGroupDMBots       MessageKey = "dmlist-groupdm-bots"
+
+	// RescanScenario's ChannelPublic messages (Epic 21; not in
+	// DefaultScenario), by age against RescanWindow. Inside the window,
+	// days clear of both its start and the rescan's trailing lag:
+	//
+	//   - MsgRescanTop, a top-level message;
+	//   - MsgRescanThread, a parent with two replies, MsgRescanThreadReply
+	//     and MsgRescanThreadSecondReply;
+	//   - MsgRescanGoneThread, a parent with one reply,
+	//     MsgRescanGoneThreadReply, for a whole-thread delete;
+	//   - MsgRescanOldParentReply, a reply under MsgRescanOldParent, a
+	//     parent older than the window but inside ShortRereadWindow (and
+	//     so the default D) and Horizon;
+	//   - MsgRescanMention, mentioning UserMentionFailing, whose
+	//     users.info fails from Start.
+	//
+	// Between the window and ShortRereadWindow, days clear of the
+	// window's start: MsgRescanOutside, a top-level message, and
+	// MsgRescanOutsideReply, MsgRescanOldParent's older reply.
+	//
+	// Inside the window under MsgThreadBeyondHorizon, a parent beyond
+	// Horizon: MsgRescanBeyondHorizonReply and
+	// MsgRescanBeyondHorizonSecondReply, stored by the backfill and never
+	// rescanned.
+	MsgRescanTop               MessageKey = "rescan-top"
+	MsgRescanThread            MessageKey = "rescan-thread"
+	MsgRescanThreadReply       MessageKey = "rescan-thread-reply"
+	MsgRescanThreadSecondReply MessageKey = "rescan-thread-second-reply"
+	MsgRescanGoneThread        MessageKey = "rescan-gone-thread"
+	MsgRescanGoneThreadReply   MessageKey = "rescan-gone-thread-reply"
+	MsgRescanOldParent         MessageKey = "rescan-old-parent"
+	MsgRescanOldParentReply    MessageKey = "rescan-old-parent-reply"
+	MsgRescanMention           MessageKey = "rescan-mention"
+	MsgRescanOutside           MessageKey = "rescan-outside"
+	MsgRescanOutsideReply      MessageKey = "rescan-outside-reply"
+
+	MsgRescanBeyondHorizonReply       MessageKey = "rescan-beyond-horizon-reply"
+	MsgRescanBeyondHorizonSecondReply MessageKey = "rescan-beyond-horizon-second-reply"
 )
 
 // FillerCount is the number of old filler messages in ChannelPublic,
@@ -529,6 +579,19 @@ func MessageToken(key MessageKey) string {
 		}
 	}
 	return b.String()
+}
+
+// editedStem starts every EditedToken.
+const editedStem = Stem + "edited"
+
+// EditedToken returns the distinctive lexical token of key's message
+// after a source edit: Stem, "edited", then the key's letters and
+// digits. It never contains MessageToken(key), so after an edit that
+// replaces the text with conversation token + " " + EditedToken(key), a
+// lexical lookup of the new token finds the message and one of the old
+// token finds nothing.
+func EditedToken(key MessageKey) string {
+	return editedStem + strings.TrimPrefix(MessageToken(key), Stem)
 }
 
 // Mention returns Slack's `<@U…>` form for a user ID.

@@ -121,6 +121,12 @@ type ConnectorHealthRecord struct {
 	ThreadHorizon      time.Duration
 	ThreadRereadWindow time.Duration
 
+	// RescanWindow and RescanPeriod are the instance's configured
+	// trailing-rescan window and period, or zero when its kind runs no
+	// rescan. They do not depend on Recorded.
+	RescanWindow time.Duration
+	RescanPeriod time.Duration
+
 	// RequestCounts are the instance's per-method request figures over
 	// the last 60 minutes, ordered by method; nil (or empty) when it sent
 	// no request in that window. They do not depend on Recorded. A

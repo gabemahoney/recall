@@ -16,8 +16,12 @@ package fakeslack_test
 // owner's DM listing, each 1:1 DM's two parties, the self-DM, the
 // bot-to-bot DM the owner cannot see, each partner's channels and bot
 // flag, an absent `is_bot` really omitted, the `types` log record), the
-// bot-flag control, the controls' failure on misuse, and that the
-// package imports only the standard library.
+// bot-flag control, the rescan variant (each message's place against the
+// rescan window, the Q32 band's existing data) and its controls (an
+// `edited` marker with the text kept, deletes of a message, a reply and
+// a parent that becomes a tombstone, a whole-thread delete), the
+// controls' failure on misuse, and that the package imports only the
+// standard library.
 //
 // The fake is harness code complex enough to have its own bugs (test
 // review guide exception): every later Slack test compares recall
@@ -77,6 +81,7 @@ type apiMsg struct {
 	Edited *struct {
 		TS string `json:"ts"`
 	} `json:"edited"`
+	Hidden bool `json:"hidden"`
 }
 
 type apiConv struct {
@@ -1248,6 +1253,17 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 				t.Errorf("Text does not return the edited text")
 			}
 		}},
+		{"mark a message edited and keep its text", func(t *testing.T, r *rig) {
+			text := r.fake.Text(t, fakeslack.MsgMentionKnown)
+			r.clock.Advance(time.Minute)
+			r.fake.MarkEdited(t, fakeslack.MsgMentionKnown)
+			ts := r.fake.MustTS(t, fakeslack.MsgMentionKnown)
+			msgs := r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPublic,
+				fakeslack.ParamOldest, ts, fakeslack.ParamLatest, ts, fakeslack.ParamInclusive, "true").Messages
+			if len(msgs) != 1 || msgs[0].Text != text || msgs[0].Edited == nil || msgs[0].Edited.TS != tsAt(r.clock.Now()) {
+				t.Errorf("after MarkEdited: %+v, want the unchanged text %q marked edited at the clock", msgs, text)
+			}
+		}},
 		{"add a member", func(t *testing.T, r *rig) {
 			r.fake.AddMember(t, fakeslack.ChannelPublic, fakeslack.UserDMPartner)
 			if got := members(r.c, fakeslack.ChannelPublic); !slices.Contains(got, fakeslack.UserDMPartner) || !slices.Equal(got, r.fake.Members(t, fakeslack.ChannelPublic)) {
@@ -1687,6 +1703,236 @@ func TestControls_HideReplyKeepsTheRootsThreadFields(t *testing.T) {
 	}
 }
 
+// historyMsg returns the message history serves at ts in ChannelPublic,
+// or nil when it serves none there.
+func historyMsg(tb testing.TB, r *rig, ts string) *apiMsg {
+	tb.Helper()
+	for _, m := range r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPublic,
+		fakeslack.ParamOldest, ts, fakeslack.ParamLatest, ts, fakeslack.ParamInclusive, "true").Messages {
+		if m.TS == ts {
+			return &m
+		}
+	}
+	return nil
+}
+
+func TestControls_DeleteMessageAndThread(t *testing.T) {
+	t.Parallel()
+	type keys = []fakeslack.MessageKey
+	cases := []struct {
+		name     string
+		scenario func() fakeslack.Scenario
+		// deleteMsgs are deleted with DeleteMessage, in order; thread,
+		// when set, with DeleteThread.
+		deleteMsgs keys
+		thread     fakeslack.MessageKey
+		// root is the thread whose state is checked; served are the
+		// replies it still serves, oldest first (nil: the thread is
+		// gone, every handle answers thread_not_found).
+		root   fakeslack.MessageKey
+		served keys
+		// tombstone: the root is served as a tombstone.
+		tombstone bool
+		// gone are the messages history no longer serves.
+		gone keys
+	}{
+		{name: "a reply", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanThreadReply},
+			root:       fakeslack.MsgRescanThread, served: keys{fakeslack.MsgRescanThreadSecondReply}},
+		// latest_reply moves back to the reply before it.
+		{name: "the newest reply", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanThreadSecondReply},
+			root:       fakeslack.MsgRescanThread, served: keys{fakeslack.MsgRescanThreadReply}},
+		// Unlike HideReply, the root no longer counts it, and history no
+		// longer serves it.
+		{name: "a broadcast reply", scenario: fakeslack.DefaultScenario,
+			deleteMsgs: keys{fakeslack.MsgThreadRecentBroadcast},
+			root:       fakeslack.MsgThreadRecent,
+			served:     keys{fakeslack.MsgThreadRecentReply, fakeslack.MsgThreadRecentSkippedReply, fakeslack.MsgThreadRecentFileOnlyReply},
+			gone:       keys{fakeslack.MsgThreadRecentBroadcast}},
+		{name: "a top-level message", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanTop},
+			root:       fakeslack.MsgRescanTop, gone: keys{fakeslack.MsgRescanTop}},
+		{name: "a parent with replies becomes a tombstone", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanThread},
+			root:       fakeslack.MsgRescanThread, served: keys{fakeslack.MsgRescanThreadReply, fakeslack.MsgRescanThreadSecondReply},
+			tombstone: true},
+		{name: "a tombstone loses a reply", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanThread, fakeslack.MsgRescanThreadSecondReply},
+			root:       fakeslack.MsgRescanThread, served: keys{fakeslack.MsgRescanThreadReply}, tombstone: true},
+		{name: "a tombstone loses its last reply", scenario: fakeslack.RescanScenario,
+			deleteMsgs: keys{fakeslack.MsgRescanThread, fakeslack.MsgRescanThreadReply, fakeslack.MsgRescanThreadSecondReply},
+			root:       fakeslack.MsgRescanThread, gone: keys{fakeslack.MsgRescanThread}},
+		{name: "a whole thread", scenario: fakeslack.RescanScenario,
+			thread: fakeslack.MsgRescanGoneThread,
+			root:   fakeslack.MsgRescanGoneThread, gone: keys{fakeslack.MsgRescanGoneThread}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := tc.scenario()
+			r := newRig(t, fakeslack.Options{Scenario: &sc})
+			before := walk(r.c, fakeslack.MethodConversationsHistory, messageTS, fakeslack.ParamChannel, fakeslack.ChannelPublic).items
+			rootTS := r.fake.MustTS(t, tc.root)
+			thread := []string{rootTS}
+			for _, m := range sc.Messages {
+				if m.Parent == tc.root && m.Phase == 0 {
+					thread = append(thread, r.fake.MustTS(t, m.Key))
+				}
+			}
+			// Every message of the thread before the delete, and the
+			// deleted messages: the handles that answer thread_not_found
+			// once the thread is gone.
+			handles := append(slices.Clone(thread), tsOf(t, r.fake, append(slices.Clone(tc.deleteMsgs), tc.gone...)...)...)
+			for _, k := range tc.deleteMsgs {
+				r.fake.DeleteMessage(t, k)
+			}
+			if tc.thread != "" {
+				r.fake.DeleteThread(t, tc.thread)
+			}
+
+			// History: exactly the gone messages left it.
+			gone := tsOf(t, r.fake, tc.gone...)
+			wantHist := slices.DeleteFunc(slices.Clone(before), func(ts string) bool { return slices.Contains(gone, ts) })
+			if got := walk(r.c, fakeslack.MethodConversationsHistory, messageTS, fakeslack.ParamChannel, fakeslack.ChannelPublic).items; !slices.Equal(got, wantHist) {
+				t.Errorf("history %v, want %v", got, wantHist)
+			}
+
+			// The thread: its served replies and the root's fields, or
+			// thread_not_found for every handle once it is gone.
+			if tc.served == nil {
+				for _, ts := range handles {
+					if a := r.c.call(fakeslack.MethodConversationsReplies, fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, ts); a.Error != fakeslack.ErrThreadNotFound {
+						t.Errorf("replies naming %s: error %q, want %q", ts, a.Error, fakeslack.ErrThreadNotFound)
+					}
+				}
+			} else {
+				served := tsOf(t, r.fake, tc.served...)
+				got := rootState(t, r, tc.root)
+				if w := (threadState{threadTS: rootTS, latest: served[len(served)-1], count: len(served)}); got != w {
+					t.Errorf("root thread fields %+v, want %+v", got, w)
+				}
+				for _, handle := range append([]string{rootTS}, served...) {
+					w := walk(r.c, fakeslack.MethodConversationsReplies, messageTS,
+						fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, handle).items
+					if got := append([]string{rootTS}, slices.DeleteFunc(w, func(ts string) bool { return ts == rootTS })...); !slices.Equal(got, append([]string{rootTS}, served...)) {
+						t.Errorf("replies naming %s served %v, want the root then %v", handle, got, served)
+					}
+				}
+				for _, ts := range tsOf(t, r.fake, tc.deleteMsgs...) {
+					if ts == rootTS {
+						continue
+					}
+					if a := r.c.call(fakeslack.MethodConversationsReplies, fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, ts); a.Error != fakeslack.ErrThreadNotFound {
+						t.Errorf("replies naming the deleted reply %s: error %q, want %q", ts, a.Error, fakeslack.ErrThreadNotFound)
+					}
+				}
+			}
+
+			// A tombstone: Slack's fixed shape, in history and at the head
+			// of the replies.
+			if tc.tombstone {
+				h := historyMsg(t, r, rootTS)
+				head := r.c.mustOK(fakeslack.MethodConversationsReplies, fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, rootTS).Messages[0]
+				for where, m := range map[string]*apiMsg{"history": h, "replies": &head} {
+					if m == nil || m.Subtype != fakeslack.SubtypeTombstone || m.Text != fakeslack.TombstoneText || !m.Hidden ||
+						m.User != "" || m.BotID != "" || m.Edited != nil || m.UserProfile != nil {
+						t.Errorf("%s serves the deleted parent as %+v, want a tombstone", where, m)
+					}
+				}
+			} else if m := historyMsg(t, r, rootTS); m != nil && m.Subtype == fakeslack.SubtypeTombstone {
+				t.Errorf("root served as a tombstone: %+v", m)
+			}
+
+			// TS still names every deleted message.
+			for _, k := range append(slices.Clone(tc.deleteMsgs), tc.gone...) {
+				if _, ok := r.fake.TS(t, k); !ok {
+					t.Errorf("TS(%s) reports it unrevealed after the delete", k)
+				}
+			}
+		})
+	}
+}
+
+func TestRescanScenario_PlacesTheFamilyAgainstTheWindow(t *testing.T) {
+	t.Parallel()
+	sc := fakeslack.RescanScenario()
+	r := newRig(t, fakeslack.Options{Scenario: &sc})
+	// clear is how far every fixture keeps from a window bound: the
+	// window's start, the newest minutes, the end of the test D.
+	const clear = 24 * time.Hour
+	if !(fakeslack.RescanWindow+clear < fakeslack.ShortRereadWindow && fakeslack.ShortRereadWindow+clear < fakeslack.Horizon) {
+		t.Fatalf("the Q32 band's test D %v is not between the rescan window %v and the horizon %v",
+			fakeslack.ShortRereadWindow, fakeslack.RescanWindow, fakeslack.Horizon)
+	}
+	age := func(k fakeslack.MessageKey) time.Duration {
+		us := micros(t, r.fake.MustTS(t, k))
+		return r.fake.Anchor().Sub(time.UnixMicro(us))
+	}
+	inside := []fakeslack.MessageKey{fakeslack.MsgRescanTop, fakeslack.MsgRescanThread, fakeslack.MsgRescanThreadReply,
+		fakeslack.MsgRescanThreadSecondReply, fakeslack.MsgRescanGoneThread, fakeslack.MsgRescanGoneThreadReply,
+		fakeslack.MsgRescanOldParentReply, fakeslack.MsgRescanMention,
+		fakeslack.MsgRescanBeyondHorizonReply, fakeslack.MsgRescanBeyondHorizonSecondReply}
+	outside := []fakeslack.MessageKey{fakeslack.MsgRescanOutside, fakeslack.MsgRescanOutsideReply, fakeslack.MsgRescanOldParent}
+	for _, k := range inside {
+		if a := age(k); a < clear || a > fakeslack.RescanWindow-clear {
+			t.Errorf("%s is %v old; want inside the window, %v clear of its bounds", k, a, clear)
+		}
+	}
+	for _, k := range outside {
+		if a := age(k); a < fakeslack.RescanWindow+clear || a > fakeslack.ShortRereadWindow-clear {
+			t.Errorf("%s is %v old; want between the window and the test D, %v clear of both", k, a, clear)
+		}
+	}
+	if a := age(fakeslack.MsgThreadBeyondHorizon); a < fakeslack.Horizon+clear {
+		t.Errorf("%s is %v old; want beyond the horizon %v, %v clear", fakeslack.MsgThreadBeyondHorizon, a, fakeslack.Horizon, clear)
+	}
+	// The Q32 band's existing data lies between the test D and the
+	// horizon.
+	for _, k := range []fakeslack.MessageKey{fakeslack.MsgThreadBetween, fakeslack.MsgThreadBetweenReply} {
+		if a := age(k); a < fakeslack.ShortRereadWindow+clear || a > fakeslack.Horizon-clear {
+			t.Errorf("%s is %v old; want between the test D and the horizon, %v clear of both", k, a, clear)
+		}
+	}
+
+	// Each family message is in ChannelPublic, carries its token, and
+	// the threads are as named.
+	all := append(slices.Clone(inside), outside...)
+	for _, k := range all {
+		if m := historyMsg(t, r, r.fake.MustTS(t, k)); m != nil && !strings.Contains(m.Text, fakeslack.MessageToken(k)) {
+			t.Errorf("%s: history text %q lacks its token", k, m.Text)
+		}
+		if strings.Contains(fakeslack.EditedToken(k), fakeslack.MessageToken(k)) || !strings.Contains(fakeslack.EditedToken(k), fakeslack.Stem) {
+			t.Errorf("%s: edited token %q contains the message token %q or lacks the stem", k, fakeslack.EditedToken(k), fakeslack.MessageToken(k))
+		}
+	}
+	for root, replies := range map[fakeslack.MessageKey][]fakeslack.MessageKey{
+		fakeslack.MsgRescanThread:     {fakeslack.MsgRescanThreadReply, fakeslack.MsgRescanThreadSecondReply},
+		fakeslack.MsgRescanGoneThread: {fakeslack.MsgRescanGoneThreadReply},
+		fakeslack.MsgRescanOldParent:  {fakeslack.MsgRescanOutsideReply, fakeslack.MsgRescanOldParentReply},
+		fakeslack.MsgThreadBeyondHorizon: {fakeslack.MsgThreadBeyondHorizonReply,
+			fakeslack.MsgRescanBeyondHorizonReply, fakeslack.MsgRescanBeyondHorizonSecondReply},
+	} {
+		want := threadState{threadTS: r.fake.MustTS(t, root), latest: r.fake.MustTS(t, replies[len(replies)-1]), count: len(replies)}
+		if got := rootState(t, r, root); got != want {
+			t.Errorf("%s thread fields %+v, want %+v", root, got, want)
+		}
+	}
+	if text := r.fake.Text(t, fakeslack.MsgRescanMention); !strings.Contains(text, fakeslack.Mention(fakeslack.UserMentionFailing)) {
+		t.Errorf("mention message text %q does not mention %s", text, fakeslack.UserMentionFailing)
+	}
+	if a := r.c.call(fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserMentionFailing); a.Error != fakeslack.ErrUserNotFound {
+		t.Errorf("users.info of the mentioned user: error %q, want %q until cleared", a.Error, fakeslack.ErrUserNotFound)
+	}
+
+	// The default scenario is untouched by the variant.
+	if def := fakeslack.DefaultScenario(); len(sc.Messages) != len(def.Messages)+len(all) ||
+		len(sc.Users) != len(def.Users) || len(sc.Conversations) != len(def.Conversations) {
+		t.Errorf("variant has %d messages, %d users, %d conversations; want the default's %d messages plus %d, and its %d users and %d conversations",
+			len(sc.Messages), len(sc.Users), len(sc.Conversations), len(def.Messages), len(all), len(def.Users), len(def.Conversations))
+	}
+}
+
 func TestUsersConversations_NonPublicListedOnlyWhenTheOwnerIsAMember(t *testing.T) {
 	t.Parallel()
 	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
@@ -2009,6 +2255,8 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 	badScenario := fakeslack.DefaultScenario()
 	badScenario.Conversations[0].Members = append(badScenario.Conversations[0].Members, fakeslack.UserUnknown)
 	revoked := r.token.Reveal()
+	const deleted = fakeslack.MsgLateRoot
+	r.fake.DeleteMessage(t, deleted)
 	r.fake.RevokeToken(t)
 	type misuse struct {
 		name string
@@ -2053,6 +2301,16 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 		{"SetBotFlag with no flag", func(tb testing.TB) { r.fake.SetBotFlag(tb, fakeslack.UserDisplay, 0) }},
 		{"Post with an existing key", func(tb testing.TB) {
 			r.fake.Post(tb, fakeslack.Message{Key: fakeslack.MsgLateRoot, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay})
+		}},
+		{"MarkEdited of an unknown key", func(tb testing.TB) { r.fake.MarkEdited(tb, "selftest-no-such-key") }},
+		{"DeleteMessage of an unknown key", func(tb testing.TB) { r.fake.DeleteMessage(tb, "selftest-no-such-key") }},
+		{"DeleteMessage of an unrevealed message", func(tb testing.TB) { r.fake.DeleteMessage(tb, fakeslack.MsgPhaseTopLevel) }},
+		{"DeleteMessage of a deleted message", func(tb testing.TB) { r.fake.DeleteMessage(tb, deleted) }},
+		{"DeleteThread of a reply", func(tb testing.TB) { r.fake.DeleteThread(tb, fakeslack.MsgThreadRecentReply) }},
+		{"DeleteThread of an unrevealed message", func(tb testing.TB) { r.fake.DeleteThread(tb, fakeslack.MsgPhaseTopLevel) }},
+		{"DeleteThread of a deleted message", func(tb testing.TB) { r.fake.DeleteThread(tb, deleted) }},
+		{"Post under a deleted parent", func(tb testing.TB) {
+			r.fake.Post(tb, fakeslack.Message{Key: "selftest-under-deleted", Channel: fakeslack.ChannelPublic, Parent: deleted, User: fakeslack.UserDisplay})
 		}},
 	}
 	// A per-conversation error on a served method that takes no

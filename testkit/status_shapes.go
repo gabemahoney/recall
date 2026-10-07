@@ -435,6 +435,13 @@ const (
 	// every caller; absent for a JSONL instance (SR-14.3).
 	ConnectorFieldThreadHorizon      = "thread_horizon"
 	ConnectorFieldThreadRereadWindow = "thread_reread_window"
+	// ConnectorFieldRescanWindow and ConnectorFieldRescanPeriod are the
+	// configured trailing-rescan window and period of an instance whose
+	// kind runs a trailing rescan (a Slack instance), shown to every
+	// caller as Go duration strings (for example "168h0m0s"); absent for
+	// a JSONL instance (SR-14.3, SR-5.4).
+	ConnectorFieldRescanWindow = "rescan_window"
+	ConnectorFieldRescanPeriod = "rescan_period"
 	// ConnectorFieldRequestCounts is the admin-only per-method request
 	// block (SR-5.2, SR-14.2): one entry per method with a request in
 	// the last 60 minutes, keys RequestCountKeys. Absent for every other
@@ -543,15 +550,30 @@ var ConnectorKeysThreadWindows = []string{
 	ConnectorFieldThreadRereadWindow,
 }
 
+// ConnectorKeysRescan are the trailing-rescan keys every caller sees on
+// an instance whose kind runs a trailing rescan (a Slack instance),
+// recorded health or not: the window and the period, never a
+// conversation or a request figure.
+var ConnectorKeysRescan = []string{
+	ConnectorFieldRescanWindow,
+	ConnectorFieldRescanPeriod,
+}
+
+// ConnectorKeysSlackSettings are the configured-settings keys every
+// caller sees on a Slack instance: the thread windows and the rescan
+// window and period.
+var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, ConnectorKeysRescan...)
+
 // Slack instance entry key sets (SR-14.2, SR-14.3), composed from the
 // per-instance sets above. Every caller's set carries the thread
-// windows; the Admin variants add the admin-only request block, which
-// every other audience is denied. A Slack instance whose last cycle
-// succeeded (ok, backfilling) or that failed after an earlier success
-// (auth after a revocation) has ConnectorKeysSlackSucceeded; while it is
-// being rate limited, ConnectorKeysSlackRateLimited.
+// windows and the rescan window and period (ConnectorKeysSlackSettings);
+// the Admin variants add the admin-only request block, which every
+// other audience is denied. A Slack instance whose last cycle succeeded
+// (ok, backfilling) or that failed after an earlier success (auth after
+// a revocation) has ConnectorKeysSlackSucceeded; while it is being rate
+// limited, ConnectorKeysSlackRateLimited.
 var (
-	ConnectorKeysSlackSucceeded        = StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysThreadWindows...)
+	ConnectorKeysSlackSucceeded        = StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysSlackSettings...)
 	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRequestCounts)
 	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
 	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldRequestCounts)
@@ -602,12 +624,34 @@ const ConnectorTableEmptyCell = "-"
 // ConnectorTableColumns is the connector table header, in column order.
 var ConnectorTableColumns = []string{"CONNECTOR", "STATE", "LINE", "LAST_SUCCESSFUL_CYCLE"}
 
+// Connector table column names beyond ConnectorTableColumns, in the
+// order the table shows them.
+const (
+	ConnectorTableColumnThreadHorizon     = "THREAD_HORIZON"
+	ConnectorTableColumnRereadWindow      = "REREAD_WINDOW"
+	ConnectorTableColumnRescanWindow      = "RESCAN_WINDOW"
+	ConnectorTableColumnRescanPeriod      = "RESCAN_PERIOD"
+	ConnectorTableColumnRateLimited       = "RATE_LIMITED"
+	ConnectorTableColumnDMListWarningBots = "DM_LIST_WARNING_BOTS"
+)
+
 // ConnectorTableColumnsThreadWindows is the connector table header when
-// some entry carries the thread windows or the rate-limited flag (a
-// Slack instance): ConnectorTableColumns, then the horizon, D and
-// whether the instance is rate limited ("true" or "false"). A table
-// with no such entry (JSONL only) keeps ConnectorTableColumns.
-var ConnectorTableColumnsThreadWindows = StatusKeysWith(ConnectorTableColumns, "THREAD_HORIZON", "REREAD_WINDOW", "RATE_LIMITED")
+// some entry carries the thread windows or the rate-limited flag and no
+// entry carries a rescan window or period: ConnectorTableColumns, then
+// the horizon, D and whether the instance is rate limited ("true" or
+// "false"). A table with no such entry (JSONL only) keeps
+// ConnectorTableColumns.
+var ConnectorTableColumnsThreadWindows = StatusKeysWith(ConnectorTableColumns,
+	ConnectorTableColumnThreadHorizon, ConnectorTableColumnRereadWindow, ConnectorTableColumnRateLimited)
+
+// ConnectorTableColumnsRescan is the connector table header when some
+// entry carries a rescan window or period (a Slack instance, which
+// always does): ConnectorTableColumnsThreadWindows with the rescan
+// window and period between D and the rate-limited flag
+// (ConnectorTableEmptyCell for an entry with none).
+var ConnectorTableColumnsRescan = StatusKeysWith(ConnectorTableColumns,
+	ConnectorTableColumnThreadHorizon, ConnectorTableColumnRereadWindow,
+	ConnectorTableColumnRescanWindow, ConnectorTableColumnRescanPeriod, ConnectorTableColumnRateLimited)
 
 // ConnectorRequestTableColumns is the header of the admin-only request
 // table that follows the connector table when some entry carries
@@ -615,11 +659,16 @@ var ConnectorTableColumnsThreadWindows = StatusKeysWith(ConnectorTableColumns, "
 var ConnectorRequestTableColumns = []string{"CONNECTOR", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
 
 // ConnectorTableColumnsDMListWarning is the connector table header when
-// some entry carries a DM-list warning (a Slack instance):
-// ConnectorTableColumnsThreadWindows, then the warning's bot count
-// (ConnectorTableEmptyCell for an entry with none). Every caller's table
-// has it; a table with no warning keeps its columns.
-var ConnectorTableColumnsDMListWarning = StatusKeysWith(ConnectorTableColumnsThreadWindows, "DM_LIST_WARNING_BOTS")
+// some entry carries a DM-list warning and no entry a rescan window or
+// period: ConnectorTableColumnsThreadWindows, then the warning's bot
+// count (ConnectorTableEmptyCell for an entry with none). Every caller's
+// table has it; a table with no warning keeps its columns.
+// ConnectorTableColumnsRescanDMListWarning is the same with the rescan
+// columns, as a served Slack instance's table shows it.
+var (
+	ConnectorTableColumnsDMListWarning       = StatusKeysWith(ConnectorTableColumnsThreadWindows, ConnectorTableColumnDMListWarningBots)
+	ConnectorTableColumnsRescanDMListWarning = StatusKeysWith(ConnectorTableColumnsRescan, ConnectorTableColumnDMListWarningBots)
+)
 
 // ConnectorDMListTableColumns is the header of the admin-only DM-list
 // table that follows the request table when some warning carries poster

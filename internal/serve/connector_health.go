@@ -25,9 +25,16 @@ type connectorHealthSource struct {
 	store *store.Store
 	// enabled are the enabled instance names, sorted.
 	enabled []string
-	// windows are the configured thread windows of the enabled instances
-	// whose kind has them, by name.
-	windows map[string][2]time.Duration
+	// windows are the configured thread and rescan windows of the
+	// enabled instances, by name.
+	windows map[string]instanceWindows
+}
+
+// instanceWindows are one instance's configured windows, each zero when
+// its kind has none.
+type instanceWindows struct {
+	horizon, reread time.Duration
+	rescan, period  time.Duration
 }
 
 var _ availability.ConnectorHealthAtSource = connectorHealthSource{}
@@ -43,12 +50,17 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 	}
 	enabled := dep.Config.Connectors.Enabled()
 	names := make([]string, 0, len(enabled))
-	windows := make(map[string][2]time.Duration, len(enabled))
+	windows := make(map[string]instanceWindows, len(enabled))
 	for _, in := range enabled {
 		names = append(names, in.Name)
+		var w instanceWindows
 		if horizon, reread, ok := in.ThreadWindows(); ok {
-			windows[in.Name] = [2]time.Duration{horizon, reread}
+			w.horizon, w.reread = horizon, reread
 		}
+		if rescan, period, ok := in.RescanWindows(); ok {
+			w.rescan, w.period = rescan, period
+		}
+		windows[in.Name] = w
 	}
 	sort.Strings(names)
 	return connectorHealthSource{store: s, enabled: names, windows: windows}
@@ -60,8 +72,9 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 // row is returned unrecorded. The line of a malformed_source state is
 // parsed from the stored detail (ingest.HealthDetailLine); the detail's
 // text itself is not passed on. Each record also carries the instance's
-// configured thread windows, when its kind has them
-// (config.ConnectorInstanceConfig.ThreadWindows), and its per-method
+// configured thread windows and rescan window and period, when its
+// kind has them (config.ConnectorInstanceConfig.ThreadWindows,
+// RescanWindows), and its per-method
 // request figures over the last 60 minutes at now, from the durable
 // counts (store.RequestCountSummaries) judged on the wall clock (see
 // ConnectorHealthAt); status scoping keeps those for admin. A recorded
@@ -106,7 +119,8 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 			rec.RequestCounts = &cs
 		}
 		if w, ok := c.windows[name]; ok {
-			rec.ThreadHorizon, rec.ThreadRereadWindow = w[0], w[1]
+			rec.ThreadHorizon, rec.ThreadRereadWindow = w.horizon, w.reread
+			rec.RescanWindow, rec.RescanPeriod = w.rescan, w.period
 		}
 		if r, ok := byName[name]; ok {
 			rec.Recorded = true

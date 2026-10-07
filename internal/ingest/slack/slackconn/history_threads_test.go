@@ -26,10 +26,11 @@ package slackconn_test
 //     stored;
 //   - a late root gets its own ts as thread key once its first reply
 //     arrives, groups with the reply, and records no edit;
-//   - emission rule: a source edit of fetched messages, a top-level
-//     message inside D and a reply, creates no edit and leaves the
-//     stored text unchanged over several cycles, even when the thread
-//     is fetched again for a new reply;
+//   - emission rule, on the per-cycle path alone (no rescan): a source
+//     edit of fetched messages, a top-level message inside D and a
+//     reply, creates no edit and leaves the stored text unchanged over
+//     several cycles, even when the thread is fetched again for a new
+//     reply;
 //   - after a restart, threads whose latest_reply did not move are not
 //     fetched again;
 //   - after downtime longer than D, the next cycle reads back to the
@@ -38,8 +39,10 @@ package slackconn_test
 //
 // Not here: the backfill and fetched count (history_backfill_test.go);
 // the mark when a thread's fetch finds no reply up to its latest_reply
-// (history_thread_marks_test.go); the rescan and the Q32 re-read
-// (a later rescan (SR-5.4)); store-level thread state (internal/store).
+// (history_thread_marks_test.go); the trailing rescan (its own tests
+// next to rescan.go; tests here that pin per-cycle request counts or
+// "never re-delivered" run with SlackOptions.NoRescan) and the Q32
+// re-read; store-level thread state (internal/store).
 
 import (
 	"encoding/json"
@@ -80,7 +83,15 @@ func postReply(t *testing.T, s *testkit.SlackHarness, key, parent fakeslack.Mess
 // backfills it in one cycle.
 func backfilled(t *testing.T, opts ...testkit.SlackInstanceOption) *testkit.SlackHarness {
 	t.Helper()
-	s := loadSlack(t, testkit.SlackOptions{Instance: opts, Cycles: 1})
+	return backfilledWith(t, testkit.SlackOptions{Instance: opts})
+}
+
+// backfilledWith loads the default instance with o and backfills it in
+// one cycle.
+func backfilledWith(t *testing.T, o testkit.SlackOptions) *testkit.SlackHarness {
+	t.Helper()
+	o.Cycles = 1
+	s := loadSlack(t, o)
 	for _, ch := range allowlisted {
 		if st, ok := s.IngestState(t, ch); !ok || !st.BackfillComplete {
 			t.Fatalf("premise: %s backfill incomplete after one cycle: %+v", ch, st)
@@ -221,7 +232,9 @@ func TestThreads_LaterRepliesFoundAfterTheNextCycle(t *testing.T) {
 
 func TestThreads_RepliesFetchedOnlyWhenLatestReplyMoves(t *testing.T) {
 	t.Parallel()
-	s := backfilled(t)
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s := backfilledWith(t, testkit.SlackOptions{NoRescan: true})
 
 	// Idle: no thread fetched (the thread whose newest replies are
 	// skipped included), nothing re-delivered.
@@ -307,7 +320,10 @@ func TestThreads_HistoryRereadCoversExactlyD(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s := backfilled(t, tc.opts...)
+			// NoRescan: this test isolates the per-cycle path; the
+			// trailing rescan is covered by its own tests next to
+			// rescan.go.
+			s := backfilledWith(t, testkit.SlackOptions{Instance: tc.opts, NoRescan: true})
 			if s.Config.Slack.ThreadRereadWindow != tc.D {
 				t.Fatalf("premise: D = %v, want %v", s.Config.Slack.ThreadRereadWindow, tc.D)
 			}
@@ -399,9 +415,17 @@ func TestThreads_LateRootKeyedWithoutAnEdit(t *testing.T) {
 	}
 }
 
+// TestThreads_SourceEditOfAFetchedMessageIsNotSeen pins a property of
+// the per-cycle path alone (Epic 19's emission rule): it emits only
+// messages recall has not fetched, so it never re-delivers a source
+// edit. With the trailing rescan on, as in production, an edit inside
+// rescan_window is picked up by the rescan; that is covered by the
+// rescan's own tests next to rescan.go.
 func TestThreads_SourceEditOfAFetchedMessageIsNotSeen(t *testing.T) {
 	t.Parallel()
-	s := backfilled(t)
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s := backfilledWith(t, testkit.SlackOptions{NoRescan: true})
 	keys := []fakeslack.MessageKey{fakeslack.MsgThreadRecent, fakeslack.MsgThreadRecentReply}
 	stored := map[fakeslack.MessageKey]string{}
 	for _, k := range keys {
@@ -443,7 +467,9 @@ func TestThreads_SourceEditOfAFetchedMessageIsNotSeen(t *testing.T) {
 
 func TestThreads_RestartDoesNotRefetchUnmovedThreads(t *testing.T) {
 	t.Parallel()
-	s := backfilled(t)
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s := backfilledWith(t, testkit.SlackOptions{NoRescan: true})
 
 	// Marks from the backfill survive a restart.
 	s.Restart(t)

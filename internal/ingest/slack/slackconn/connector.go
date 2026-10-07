@@ -36,6 +36,15 @@ type Config struct {
 	ThreadHorizon      time.Duration
 	ThreadRereadWindow time.Duration
 
+	// RescanWindow and RescanPeriod are rescan_window and rescan_period,
+	// with defaults applied: the trailing rescan (rescan.go) re-reads the
+	// newest RescanWindow of every included conversation once per
+	// RescanPeriod. Both zero means the connector runs no rescan (a
+	// caller that wants only the per-cycle path); otherwise both must be
+	// positive. internal/config always supplies positive values.
+	RescanWindow time.Duration
+	RescanPeriod time.Duration
+
 	// DMInclude is dm_include: whether the token owner's 1:1 DMs with
 	// bots are listed and selected at all (SR-5.3). The zero value
 	// includes no DM; internal/config's default is true. When false the
@@ -65,8 +74,18 @@ type Connector struct {
 	channels []string
 	horizon  time.Duration
 	reread   time.Duration
+	// rescanWindow and rescanPeriod are the trailing rescan's settings;
+	// both zero when the connector runs no rescan.
+	rescanWindow time.Duration
+	rescanPeriod time.Duration
 
 	mu sync.Mutex
+	// rescans is the trailing rescan's schedule (rescan.go).
+	rescans *schedule
+	// cycle counts StartCycle calls, and walked is the cycle in which
+	// each conversation's last walk ended (rescan.go).
+	cycle  uint64
+	walked map[string]uint64
 	// listed is the last descriptor of each allowlisted conversation
 	// listed since the connector was built.
 	listed map[string]ingest.Conversation
@@ -132,12 +151,20 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.ThreadHorizon <= 0 || cfg.ThreadRereadWindow <= 0 || cfg.ThreadRereadWindow > cfg.ThreadHorizon {
 		return nil, errors.New("slackconn.New: thread horizon and re-read window must be positive, the window no longer than the horizon")
 	}
+	if !(cfg.RescanWindow == 0 && cfg.RescanPeriod == 0) && (cfg.RescanWindow <= 0 || cfg.RescanPeriod <= 0) {
+		return nil, errors.New("slackconn.New: rescan window and period must both be positive, or both zero for no rescan")
+	}
 	conn := &Connector{
 		channels: append([]string(nil), cfg.Channels...),
 		horizon:  cfg.ThreadHorizon,
 		reread:   cfg.ThreadRereadWindow,
 		listed:   map[string]ingest.Conversation{},
 		dir:      newDirectory(),
+
+		rescanWindow: cfg.RescanWindow,
+		rescanPeriod: cfg.RescanPeriod,
+		rescans:      newSchedule(cfg.RescanPeriod),
+		walked:       map[string]uint64{},
 
 		dmInclude: cfg.DMInclude,
 		dmBotsAdd: idSet(cfg.DMBotsAdd),
@@ -191,6 +218,14 @@ func (c *Connector) ThreadHorizon() time.Duration { return c.horizon }
 // ThreadRereadWindow returns thread_reread_window (D).
 func (c *Connector) ThreadRereadWindow() time.Duration { return c.reread }
 
+// RescanWindow returns rescan_window (zero when the connector runs no
+// rescan).
+func (c *Connector) RescanWindow() time.Duration { return c.rescanWindow }
+
+// RescanPeriod returns rescan_period (zero when the connector runs no
+// rescan).
+func (c *Connector) RescanPeriod() time.Duration { return c.rescanPeriod }
+
 // StartCycle clears the previous cycle's report and failed lookups
 // (posters.go) and authenticates when the client holds no accepted
 // token (the first cycle after a start): auth.test is then the cycle's
@@ -202,6 +237,7 @@ func (c *Connector) ThreadRereadWindow() time.Duration { return c.reread }
 func (c *Connector) StartCycle(ctx context.Context) error {
 	c.mu.Lock()
 	c.unavailable = nil
+	c.cycle++
 	c.mu.Unlock()
 	c.dir.startCycle()
 	if c.client.Authenticated() {

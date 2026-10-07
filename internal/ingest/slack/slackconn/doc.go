@@ -170,7 +170,7 @@
 //     as a root, which is not an edit); and a reply also sent to the
 //     channel whose root lies before D, unless the root's mark covers
 //     it. It never re-delivers a message recall fetched, so an edit or
-//     delete is not seen here: that is a later rescan's (SR-5.4). A
+//     delete is not seen here: that is the trailing rescan's (below). A
 //     parent older than D is not followed, and the marks of roots older
 //     than the horizon are pruned: replies to them are not tracked after
 //     backfill, the documented horizon gap.
@@ -187,6 +187,38 @@
 // could store and has not. Thread state is read through
 // core (ingest.ThreadTracker, ingest.ThreadState); this package never
 // sees the store.
+//
+// # Trailing rescan (SR-5.4, SR-5.2)
+//
+// With rescan_window and rescan_period set (Config.RescanWindow,
+// Config.RescanPeriod; serve always sets both), each included
+// conversation whose backfill is complete, channels and included DMs
+// alike, is rescanned once per rescan_period on the injected clock
+// (rescan.go). The schedule is held in memory; the first rescan after
+// the process starts follows the conversation's first steady-state
+// pass. The rescan runs in the cycle's polling step, after that cycle's
+// steady-state pass of the same conversation, as further Fetch steps,
+// so the runner's auth stop, the ingest gate and the per-conversation
+// isolation cover it, and every request goes through the counted,
+// paced Client and appears in the per-method counts.
+//
+// It re-reads the conversation's history over the window, and the
+// replies inside the window of every thread whose root is inside the
+// thread horizon and either has thread state whose latest fetched reply
+// is inside the window (parents older than the window included) or was
+// found by the rescan's history pages. It re-delivers every message and
+// reply it reads that the connector does not skip, so core's raw-text
+// hash decides edits (an unchanged one queues nothing), and it reports
+// each range it read completely as an ingest.PresenceReport, so core
+// deletes the stored messages and replies no longer there. A parent
+// Slack now serves as a tombstone is skipped, so it is absent from its
+// top-level range and its item is deleted, while its replies are kept;
+// a thread Slack reports as gone (thread_not_found) is an empty thread
+// range, not a conversation error. Edits and deletes older than the
+// window, and replies under parents beyond the horizon, are never
+// rescanned. A step interrupted by an error, a gate refusal or a page
+// core could not store reports nothing for its unfinished part, and
+// the rescan is finished in a later cycle.
 //
 // # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
 //
@@ -249,6 +281,6 @@
 //
 // The package imports nothing from internal/store (SR-4.1) and reads no
 // file and no environment variable: its token provider, base URL and
-// clock are passed in. Later Slack work (rescans) lives here too, and
-// calls Slack only through Client.
+// clock are passed in. Every Slack call, the rescan's included, goes
+// through Client.
 package slackconn

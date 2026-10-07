@@ -71,7 +71,8 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"For a connector instance that tracks thread replies within a horizon, every caller sees that thread-reply horizon, its per-cycle re-read window " +
 			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute. " +
 			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
-			"with the number of bots; only admin sees their poster IDs.",
+			"with the number of bots; only admin sees their poster IDs. " +
+			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -315,12 +316,13 @@ func secondsOrDash(n *int64) string {
 // tab-aligned table with one row per enabled instance, in the block's
 // (name) order. Absent values (no recorded state, no line, no
 // successful cycle) render as "-". When any entry carries thread
-// windows or the rate-limited flag (an instance whose kind tracks
-// threads, or one being rate limited), three columns follow:
-// THREAD_HORIZON and REREAD_WINDOW (the durations as status carries
-// them, "-" when absent) and RATE_LIMITED ("true" or "false"); a block
-// with none of them keeps the four columns, so a JSONL-only table is
-// unchanged. When any entry carries a DM-list warning, a last column
+// windows, rescan settings or the rate-limited flag (an instance whose
+// kind tracks threads or rescans, or one being rate limited), columns
+// follow: THREAD_HORIZON and REREAD_WINDOW (the durations as status
+// carries them, "-" when absent), then, only when some entry carries a
+// rescan window or period, RESCAN_WINDOW and RESCAN_PERIOD (likewise),
+// then RATE_LIMITED ("true" or "false"); a block with none of them keeps
+// the four columns, so a JSONL-only table is unchanged. When any entry carries a DM-list warning, a last column
 // follows: DM_LIST_WARNING_BOTS, the warning's bot count ("-" for an
 // entry with none); a block with no warning keeps its columns. Then, when
 // any entry carries request counts (admin), the request table
@@ -331,10 +333,13 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	if len(conns) == 0 {
 		return nil
 	}
-	extended, warned := false, false
+	extended, rescans, warned := false, false, false
 	for _, c := range conns {
 		if c.ThreadHorizon != "" || c.ThreadRereadWindow != "" || c.RateLimited {
 			extended = true
+		}
+		if c.RescanWindow != "" || c.RescanPeriod != "" {
+			extended, rescans = true, true
 		}
 		if c.DMListWarning != nil {
 			warned = true
@@ -343,7 +348,11 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	header := "CONNECTOR\tSTATE\tLINE\tLAST_SUCCESSFUL_CYCLE"
 	if extended {
-		header += "\tTHREAD_HORIZON\tREREAD_WINDOW\tRATE_LIMITED"
+		header += "\tTHREAD_HORIZON\tREREAD_WINDOW"
+		if rescans {
+			header += "\tRESCAN_WINDOW\tRESCAN_PERIOD"
+		}
+		header += "\tRATE_LIMITED"
 	}
 	if warned {
 		header += "\tDM_LIST_WARNING_BOTS"
@@ -362,7 +371,11 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 		}
 		row := fmt.Sprintf("%s\t%s\t%s\t%s", c.Name, dashIfEmpty(c.State), line, last)
 		if extended {
-			row += fmt.Sprintf("\t%s\t%s\t%t", dashIfEmpty(c.ThreadHorizon), dashIfEmpty(c.ThreadRereadWindow), c.RateLimited)
+			row += fmt.Sprintf("\t%s\t%s", dashIfEmpty(c.ThreadHorizon), dashIfEmpty(c.ThreadRereadWindow))
+			if rescans {
+				row += fmt.Sprintf("\t%s\t%s", dashIfEmpty(c.RescanWindow), dashIfEmpty(c.RescanPeriod))
+			}
+			row += fmt.Sprintf("\t%t", c.RateLimited)
 		}
 		if warned {
 			bots := "-"

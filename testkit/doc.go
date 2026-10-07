@@ -190,7 +190,8 @@
 // one slack instance (ConnectorsInstanceWork, the fake Slack Web API's
 // public and private channels, SecretsTokenKey) changed by additive
 // SlackInstanceOption values (SlackChannels, SlackTokenKey,
-// SlackThreadHorizon, SlackThreadRereadWindow, SlackDMInclude,
+// SlackThreadHorizon, SlackThreadRereadWindow, SlackRescanWindow,
+// SlackRescanPeriod, SlackRescan (both rescan keys), SlackDMInclude,
 // SlackDMBotsAdd, SlackDMBotsOnly (none given renders []: set and
 // empty), SlackDisabled, SlackCycleInterval, and SlackExtra for keys a
 // later Epic adds), and SlackInstanceSpec renders any other slack entry.
@@ -204,7 +205,10 @@
 // AllConnectorsInvalidFixtures. Every DM-key invalid variant, one per
 // validation class (ConnectorsInvalidSlackDM*, and
 // ConnectorsInvalidJSONLDMKey for a DM key in a jsonl entry), is listed
-// by AllConnectorsInvalidSlackDMFixtures. Each records the
+// by AllConnectorsInvalidSlackDMFixtures, and every rescan-key invalid
+// variant (ConnectorsInvalidSlackRescan*, and
+// ConnectorsInvalidJSONLRescanKey for a rescan key in a jsonl entry) by
+// AllConnectorsInvalidSlackRescanFixtures. Each records the
 // Problem and schema Key config reports for it and the Planted values
 // no error or status text may contain (registered in the SR-10.1
 // deny-set as AllConnectorsFixtureLiterals). The missing-file-over-

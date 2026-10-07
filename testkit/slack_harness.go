@@ -75,6 +75,17 @@ package testkit
 // every snapshot on the wall clock, so each keeps the age it reached on
 // the harness clock.
 //
+// # Trailing rescan (Epic 21)
+//
+// The instance's rescan_window and rescan_period (defaults 7 days and
+// 15 minutes) reach the connector in-process and served alike; set them
+// with SlackRescan (or SlackRescanWindow, SlackRescanPeriod) in
+// Instance. The first rescan follows the first steady-state pass after
+// Load or Restart; later ones are due once per rescan_period on the
+// harness Clock, so a test advances Clock between cycles to make one
+// due. SlackOptions.NoRescan builds the in-process connector without
+// it, for tests of the per-cycle path alone.
+//
 // # Extending
 //
 // Options are additive. A later Epic adds a field to SlackOptions or
@@ -165,6 +176,14 @@ type SlackOptions struct {
 	// Settings.BackfillBudget can end a backfill cycle early. Zero
 	// leaves the clock still during a cycle. Must not be negative.
 	RequestClockStep time.Duration
+
+	// NoRescan builds the connector with no trailing rescan (its
+	// slackconn.Config rescan settings zero), at Load and at every
+	// Restart, for a test that pins the per-cycle path alone (Epic 19's
+	// "an already-fetched message is never re-delivered"). The instance's
+	// rescan_window and rescan_period are still parsed and shown in
+	// status. False, the default, runs the rescan as serve does.
+	NoRescan bool
 }
 
 // SlackHarness drives the Slack connector of a Handle loaded with
@@ -200,6 +219,7 @@ type SlackHarness struct {
 
 	client      func(*slackconn.ClientConfig)
 	requestStep time.Duration
+	noRescan    bool
 	// connectors is the instance's connectors.yaml, written into the
 	// state directory by AdminStatus.
 	connectors ConnectorsFixture
@@ -259,6 +279,7 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 		Settings:     settings,
 		client:       so.Client,
 		requestStep:  so.RequestClockStep,
+		noRescan:     so.NoRescan,
 		connectors:   connectors,
 	}
 	h.Slack = sh
@@ -357,6 +378,8 @@ func (s *SlackHarness) build(tb testing.TB) {
 		Channels:           sc.Channels,
 		ThreadHorizon:      sc.ThreadHorizon,
 		ThreadRereadWindow: sc.ThreadRereadWindow,
+		RescanWindow:       sc.RescanWindow,
+		RescanPeriod:       sc.RescanPeriod,
 		DMInclude:          sc.DMInclude,
 		DMBotsAdd:          sc.DMBotsAdd,
 		DMBotsOnly:         sc.DMBotsOnly,
@@ -366,6 +389,9 @@ func (s *SlackHarness) build(tb testing.TB) {
 			Token:    slackSecretsFileToken(s.Secrets.Path, s.h.StateDir, sc.TokenKey),
 			Clock:    s.Clock,
 		},
+	}
+	if s.noRescan {
+		cfg.RescanWindow, cfg.RescanPeriod = 0, 0
 	}
 	if s.client != nil {
 		s.client(&cfg.Client)

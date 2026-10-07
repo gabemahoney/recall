@@ -67,6 +67,19 @@
 // mark never passes a reply that is not stored, and a page that fails
 // or that the ingest gate refuses moves no mark.
 //
+// # Presence reports
+//
+// A page may carry presence reports (ingest.FetchResult.Presence): the
+// connector's statement of every message present in a range it has
+// just re-read completely. The runner hands each to core
+// (core.ConnectorInstance.ApplyPresence), which deletes the stored
+// items of that range the report does not name, after every message of
+// the page is stored and before the page's cursor is recorded. A report
+// that fails, or that the ingest gate refuses, fails the page as a
+// message does: its cursor and marks are not recorded and it is fetched
+// again. A report naming another conversation fails the page as
+// malformed_source.
+//
 // # Ingest gate
 //
 // Message emission passes through core.IngestSink's gate. While it
@@ -378,6 +391,9 @@ type CycleReport struct {
 	BackfillSpent time.Duration
 	// Messages counts message outcomes.
 	Messages map[core.MessageOutcome]int
+	// PresenceDeleted counts the items deleted by the connector's
+	// presence reports (ingest.FetchResult.Presence) in stored pages.
+	PresenceDeleted int
 	// ConversationErrors are per-conversation failures, by ID.
 	ConversationErrors map[string]error
 	// Condition is the connector's cycle condition
@@ -1162,6 +1178,25 @@ func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) 
 			return ingest.FetchResult{}, false
 		}
 		rep.Messages[outcome]++
+	}
+	// Presence reports, once every message of the page is stored and
+	// before the cursor: a report applied but whose page is not recorded
+	// is applied again with the page (a repeat deletes nothing more).
+	for _, p := range res.Presence {
+		if p.ConversationID != id {
+			r.conversationError(ctx, rep, id, ingest.NewError(ingest.ClassMalformedSource, "presence report belongs to another conversation"))
+			return ingest.FetchResult{}, false
+		}
+		n, err := r.ci.ApplyPresence(ctx, p)
+		rep.PresenceDeleted += n
+		if errors.Is(err, core.ErrIngestRefused) {
+			rep.Gated = true
+			return ingest.FetchResult{}, false
+		}
+		if err != nil {
+			r.conversationError(ctx, rep, id, err)
+			return ingest.FetchResult{}, false
+		}
 	}
 	// The cursor, the page's thread marks and its thread-state pruning
 	// are recorded together, only now that every message is stored.

@@ -38,8 +38,8 @@ func (s *Server) Post(tb testing.TB, m Message) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m.Phase, m.Offset = s.st.phase, 0
-	if p := s.st.msgs[m.Parent]; m.Parent != "" && (p == nil || !p.revealed) {
-		tb.Fatalf("fakeslack.Post %q: parent %q is not a revealed message", m.Key, m.Parent)
+	if p := s.st.msgs[m.Parent]; m.Parent != "" && (p == nil || !p.revealed || p.deleted) {
+		tb.Fatalf("fakeslack.Post %q: parent %q is not a revealed message that is still there", m.Key, m.Parent)
 	}
 	if err := s.st.addMessage(m); err != nil {
 		tb.Fatalf("fakeslack.Post: %v", err)
@@ -89,6 +89,64 @@ func (s *Server) EditText(tb testing.TB, key MessageKey, text string) {
 	ms := s.message(tb, key)
 	ms.Text = text
 	ms.editedMicros = s.now().UnixMicro()
+}
+
+// MarkEdited marks a message `edited` at the clock's current reading
+// and leaves its text as it is: Slack records an edit that saved the
+// same text.
+func (s *Server) MarkEdited(tb testing.TB, key MessageKey) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.message(tb, key).editedMicros = s.now().UnixMicro()
+}
+
+// DeleteMessage deletes a revealed message at the source, as a Slack
+// user deleting it does:
+//
+//   - a reply is no longer served (conversations.replies, and
+//     conversations.history for a broadcast reply) and no longer counted:
+//     its root's `reply_count` and `latest_reply` follow the replies left.
+//     Deleting the last reply of a tombstoned parent removes the
+//     tombstone too;
+//   - a top-level message with replies becomes a tombstone: history and
+//     replies serve it with subtype SubtypeTombstone, text TombstoneText
+//     and `hidden` true, with its thread fields, and its replies stay;
+//   - any other top-level message is no longer served, and
+//     conversations.replies naming it answers ErrThreadNotFound.
+//
+// TS and MustTS still return its ts. It fails tb for an unknown,
+// unrevealed or already deleted message.
+func (s *Server) DeleteMessage(tb testing.TB, key MessageKey) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.message(tb, key)
+	if !ms.revealed || ms.deleted {
+		tb.Fatalf("fakeslack.DeleteMessage: %q is not a revealed message that is still there", key)
+	}
+	ms.deleted = true
+}
+
+// DeleteThread deletes a revealed top-level message and every reply to
+// it at once: none is served or counted, and conversations.replies
+// naming the root or any of the replies answers ErrThreadNotFound.
+// TS and MustTS still return their ts. It fails tb for a reply, an
+// unrevealed message or one already deleted.
+func (s *Server) DeleteThread(tb testing.TB, root MessageKey) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.message(tb, root)
+	if ms.Parent != "" || !ms.revealed || ms.deleted {
+		tb.Fatalf("fakeslack.DeleteThread: %q is not a revealed top-level message that is still there", root)
+	}
+	ms.deleted = true
+	for _, o := range s.st.convs[ms.Channel].msgs {
+		if o.Parent == root {
+			o.deleted = true
+		}
+	}
 }
 
 // HideReply stops serving a revealed reply, as if it was deleted, while

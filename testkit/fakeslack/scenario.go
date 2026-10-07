@@ -269,6 +269,66 @@ func DMListScenario() Scenario {
 	return sc
 }
 
+// RescanScenario returns DefaultScenario extended with the rescan family
+// (Epic 21, SR-18.4), for tests of the trailing rescan's edits and
+// deletes. Every message is in ChannelPublic, revealed at phase 0, and
+// placed against RescanWindow (the default rescan_window) days clear of
+// its start and of the newest minutes:
+//
+//   - inside the window (about two days old): MsgRescanTop; the thread
+//     MsgRescanThread with MsgRescanThreadReply and
+//     MsgRescanThreadSecondReply; the thread MsgRescanGoneThread with
+//     MsgRescanGoneThreadReply; MsgRescanOldParentReply, the in-window
+//     reply under MsgRescanOldParent; MsgRescanMention, mentioning
+//     UserMentionFailing (whose users.info fails until
+//     ClearUserLookupError);
+//   - between the window and ShortRereadWindow (ten to twelve days
+//     old): MsgRescanOutside, MsgRescanOldParent and its older reply
+//     MsgRescanOutsideReply;
+//   - inside the window under MsgThreadBeyondHorizon, a parent beyond
+//     Horizon: MsgRescanBeyondHorizonReply and
+//     MsgRescanBeyondHorizonSecondReply (the backfill stores them; no
+//     rescan reads them).
+//
+// Every text is TokenPublic and the message's MessageToken (and the
+// mention); a source edit in a test writes EditedToken. The controls
+// apply the mutations: EditText, MarkEdited (an edit that keeps the
+// text), DeleteMessage (a message, a reply, or a parent that becomes a
+// tombstone) and DeleteThread.
+//
+// The Q32 band (a D shorter than the horizon) needs no addition:
+// ShortRereadWindow is the test D, between RescanWindow and Horizon;
+// MsgThreadBetween and MsgThreadBetweenReply are already-fetched
+// messages between it and the horizon, and a late reply to
+// MsgThreadBetween is MsgThreadBetweenLateReply (phase 1) or one a test
+// posts with Post.
+//
+// No user, conversation, member or later phase is added.
+func RescanScenario() Scenario {
+	sc := DefaultScenario()
+	pub := func(key MessageKey, off time.Duration, user string, parent MessageKey, extra ...string) Message {
+		return Message{Key: key, Channel: ChannelPublic, Parent: parent, Offset: off, User: user, Text: text(TokenPublic, key, extra...)}
+	}
+	inside := -2 * day
+	sc.Messages = append(sc.Messages,
+		pub(MsgRescanOldParent, -12*day, UserRealOnly, ""),
+		pub(MsgRescanOutsideReply, -11*day, UserDisplay, MsgRescanOldParent),
+		pub(MsgRescanOutside, -10*day, UserUsernameOnly, ""),
+
+		pub(MsgRescanTop, inside, UserDisplay, ""),
+		pub(MsgRescanThread, inside+hour, UserRealOnly, ""),
+		pub(MsgRescanThreadReply, inside+2*hour, UserDisplay, MsgRescanThread),
+		pub(MsgRescanThreadSecondReply, inside+3*hour, UserUsernameOnly, MsgRescanThread),
+		pub(MsgRescanOldParentReply, inside+4*hour, UserDisplay, MsgRescanOldParent),
+		pub(MsgRescanMention, inside+5*hour, UserDisplay, "", Mention(UserMentionFailing)),
+		pub(MsgRescanGoneThread, inside+6*hour, UserRealOnly, ""),
+		pub(MsgRescanGoneThreadReply, inside+7*hour, UserDisplay, MsgRescanGoneThread),
+		pub(MsgRescanBeyondHorizonReply, inside+8*hour, UserRealOnly, MsgThreadBeyondHorizon),
+		pub(MsgRescanBeyondHorizonSecondReply, inside+9*hour, UserDisplay, MsgThreadBeyondHorizon),
+	)
+	return sc
+}
+
 // AttributionScenario returns DefaultScenario extended with the
 // attribution family (Epic 19, SR-5.5), for tests of how a message's
 // author is resolved when it is not a plain user post:

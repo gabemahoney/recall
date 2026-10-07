@@ -28,7 +28,8 @@ package core_test
 //     at zero; admin every row with lag, the counts (upgrade and
 //     request counts) and the DM-list warnings' poster IDs; every
 //     caller the connector entries' state, rate-limited flag, thread
-//     windows and DM-list warning with its bot count; disabled-mode
+//     windows, rescan window and period and DM-list warning with its bot
+//     count; disabled-mode
 //     non-admin every row without lag, counts or poster IDs, with the identity
 //     enforced mode would give; open mode the provider's status exactly.
 //     The provider axis also carries the Epic 15 outages (SR-14.4): the
@@ -627,8 +628,9 @@ func e15statusWantServedSS(stName string, prov availability.Status) []string {
 }
 
 // withConnectorHealthSS returns st with its connector entries (a copy)
-// carrying the request-accounting fields: the rate-limited flag and the
-// thread windows every caller sees, and the per-method request counts
+// carrying the request-accounting fields: the rate-limited flag, the
+// thread windows and the rescan window and period (SR-5.4) every caller
+// sees, and the per-method request counts
 // that only admin and open mode see (SR-5.2, SR-14.2); and a DM-list
 // warning (SR-5.3), whose count every caller sees and whose poster IDs
 // only admin and open mode see.
@@ -638,6 +640,7 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 	for i := range conns {
 		conns[i].RateLimited = true
 		conns[i].ThreadHorizon, conns[i].ThreadRereadWindow = "2160h0m0s", "720h0m0s"
+		conns[i].RescanWindow, conns[i].RescanPeriod = "168h0m0s", "15m0s"
 		conns[i].RequestCounts = []availability.ConnectorRequestCount{
 			{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
 			{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},

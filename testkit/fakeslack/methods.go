@@ -27,6 +27,8 @@ type wireMessage struct {
 	Files        []wireFile      `json:"files,omitempty"`
 	UserProfile  *wireMsgProfile `json:"user_profile,omitempty"`
 	Edited       *wireEdited     `json:"edited,omitempty"`
+	// Hidden is set on a tombstone (Slack's `hidden: true`).
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 type wireFile struct {
@@ -259,7 +261,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 	}
 	var items []*msgState
 	for _, ms := range cs.msgs {
-		if !ms.revealed || ms.hidden || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
+		if !s.st.served(cs, ms) || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
 			continue
 		}
 		if hasCursor && (forward && ms.micros <= after || !forward && ms.micros >= after) {
@@ -354,18 +356,20 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 	}, ""
 }
 
-// threadRoot returns the visible top-level message of cs whose thread
-// holds the visible message at ts (the message itself when it is
-// top-level), or nil when cs has no visible message at ts.
+// threadRoot returns the served top-level message of cs (a tombstone
+// included) whose thread holds the served message at ts (the message
+// itself when it is top-level), or nil when cs serves no message at ts:
+// a deleted message, or every message of a deleted thread, is no
+// handle.
 func (s *Server) threadRoot(cs *convState, ts int64) *msgState {
 	for _, ms := range cs.msgs {
-		if !ms.revealed || ms.hidden || ms.micros != ts {
+		if !s.st.served(cs, ms) || ms.micros != ts {
 			continue
 		}
 		if ms.Parent == "" {
 			return ms
 		}
-		if root := s.st.msgs[ms.Parent]; root != nil && root.revealed {
+		if root := s.st.msgs[ms.Parent]; root != nil && s.st.served(cs, root) {
 			return root
 		}
 	}
@@ -540,6 +544,24 @@ func pageOf[T any](items []T, size int) ([]T, bool) {
 
 // wire renders one message as the token owner sees it now.
 func (s *Server) wire(cs *convState, ms *msgState) wireMessage {
+	if s.st.tombstone(cs, ms) {
+		// Slack's tombstone of a deleted parent that still has replies:
+		// fixed text, subtype tombstone, hidden, the thread fields kept;
+		// no author, blocks, files, profile or edit (Slack names its own
+		// system user as the author; the fake names none).
+		replies := s.st.replies(cs, ms.Key)
+		ts := formatTS(ms.micros)
+		return wireMessage{
+			Type:        "message",
+			Subtype:     SubtypeTombstone,
+			TS:          ts,
+			ThreadTS:    ts,
+			ReplyCount:  len(replies),
+			LatestReply: formatTS(replies[len(replies)-1].micros),
+			Text:        TombstoneText,
+			Hidden:      true,
+		}
+	}
 	w := wireMessage{
 		Type:    "message",
 		Subtype: ms.Subtype,

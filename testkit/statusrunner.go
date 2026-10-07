@@ -482,6 +482,8 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.str(p+ConnectorFieldRateLimited, fmt.Sprint(a[i].RateLimited), fmt.Sprint(b[i].RateLimited))
 		w.quoted(p+ConnectorFieldThreadHorizon, a[i].ThreadHorizon, b[i].ThreadHorizon)
 		w.quoted(p+ConnectorFieldThreadRereadWindow, a[i].ThreadRereadWindow, b[i].ThreadRereadWindow)
+		w.quoted(p+ConnectorFieldRescanWindow, a[i].RescanWindow, b[i].RescanWindow)
+		w.quoted(p+ConnectorFieldRescanPeriod, a[i].RescanPeriod, b[i].RescanPeriod)
 		w.requestCounts(p+ConnectorFieldRequestCounts, a[i].RequestCounts, b[i].RequestCounts)
 		if w.presence(p+ConnectorFieldDMListWarning, a[i].DMListWarning != nil, b[i].DMListWarning != nil) {
 			d := p + ConnectorFieldDMListWarning + "."

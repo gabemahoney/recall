@@ -26,8 +26,10 @@ package slackconn_test
 //
 // Not here: the backfill's thread_not_found (history_backfill_test.go);
 // marks of fetched replies, skipped ones included, and the per-cycle
-// tracking (history_threads_test.go); store-level thread state
-// (internal/store).
+// tracking (history_threads_test.go); the trailing rescan (its own
+// tests next to rescan.go; every test here counts per-cycle thread
+// fetches, so runs with SlackOptions.NoRescan); store-level thread
+// state (internal/store).
 
 import (
 	"bytes"
@@ -145,7 +147,9 @@ func backfilledMark(t *testing.T, opts testkit.SlackOptions) (*testkit.SlackHarn
 
 func TestThreadMarks_ThreadNotFoundMarksLatestReply(t *testing.T) {
 	t.Parallel()
-	s, backfillMark := backfilledMark(t, testkit.SlackOptions{})
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s, backfillMark := backfilledMark(t, testkit.SlackOptions{NoRescan: true})
 
 	lost := postPrivateReply(t, s, privateNewReply)
 	s.Fake.SetConversationError(t, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate, fakeslack.ErrThreadNotFound)
@@ -190,7 +194,10 @@ func TestThreadMarks_RepliesGoneWhileLatestReplyStays(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, backfillMark := backfilledMark(t, testkit.SlackOptions{})
+			// NoRescan: this test isolates the per-cycle path; the
+			// trailing rescan is covered by its own tests next to
+			// rescan.go.
+			s, backfillMark := backfilledMark(t, testkit.SlackOptions{NoRescan: true})
 			kept := ""
 			if tc.hideNewest {
 				kept = postPrivateReply(t, s, privateNewReply)
@@ -287,7 +294,9 @@ func (t shimTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{})
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s := loadSlack(t, testkit.SlackOptions{NoRescan: true})
 	// The thread's only reply is gone while its parent still reports
 	// it, so only latest_reply can mark the thread.
 	gone := s.Fake.MustTS(t, fakeslack.MsgPrivateReply)
@@ -336,7 +345,9 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 func TestThreadMarks_EarlyPagingStopLeavesTheMark(t *testing.T) {
 	t.Parallel()
 	shim := &answerShim{}
-	s, backfillMark := backfilledMark(t, testkit.SlackOptions{Client: shim.client})
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s, backfillMark := backfilledMark(t, testkit.SlackOptions{Client: shim.client, NoRescan: true})
 	gone := postPrivateReply(t, s, privateNewReply)
 	s.Fake.HideReply(t, privateNewReply)
 
@@ -369,7 +380,9 @@ func TestThreadMarks_EarlyPagingStopLeavesTheMark(t *testing.T) {
 
 func TestThreadMarks_LatestReplyAheadOfTheClockLeavesTheMark(t *testing.T) {
 	t.Parallel()
-	s, backfillMark := backfilledMark(t, testkit.SlackOptions{})
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	s, backfillMark := backfilledMark(t, testkit.SlackOptions{NoRescan: true})
 
 	// A reply Slack places two hours after recall's clock reads.
 	const ahead = 2 * time.Hour
