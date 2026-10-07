@@ -108,6 +108,12 @@ func currentUserVersion(ctx context.Context, db *sql.DB) (int, error) {
 // bumps user_version in the same transaction so a mid-migration crash
 // cannot leave the DB half-migrated.
 //
+// Another process opening the database at the same time may have
+// applied the migration since Migrate read the version, so the version
+// is read again inside the transaction and the migration skipped when
+// it is already applied. Store's transactions begin IMMEDIATE (Open's
+// _txlock), so that read is made under the write lock and is current.
+//
 // user_version is set with a literal integer because SQLite refuses
 // parameter substitution inside PRAGMA statements.
 func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
@@ -117,6 +123,13 @@ func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var current int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+	if current >= m.version {
+		return nil
+	}
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		return fmt.Errorf("exec sql: %w", err)
 	}

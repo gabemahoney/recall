@@ -10,7 +10,8 @@ package store
 //     create-and-migrate of Open.
 //
 // Both open with mode=ro and query_only, so no statement can write.
-// Like every read-only open (readonly.go), a database in WAL mode whose
+// Like every read-only open (readonly.go), they wait out lock
+// contention at the start of a read, and a database in WAL mode whose
 // -wal and -shm companions are absent gets them created empty by
 // SQLite; the main file is never touched.
 
@@ -67,7 +68,9 @@ func ScanLogTable(ctx context.Context, stateDir, table string, fn func(cell []by
 		if !exists {
 			return ErrTableMissing
 		}
-		// table is one of the constant names above.
+		// table is one of the constant names above. A scan that meets
+		// lock contention is retried only before its first row
+		// (readonly_retry.go), so fn never gets a cell twice.
 		rows, err := db.QueryContext(ctx, "SELECT * FROM "+table)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", table, err)
@@ -129,7 +132,7 @@ func OpenReadOnly(stateDir string) (*Store, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("store.OpenReadOnly: %q is not a regular file", dbPath)
 	}
-	db, err := sql.Open(DriverName, readOnlyDSN(dbPath))
+	db, err := openReadOnlyDB(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("store.OpenReadOnly: open %q: %w", dbPath, err)
 	}

@@ -20,7 +20,8 @@ package store
 // Not here: states written by real JSONL cycles, the testkit corpus and
 // legacy Slack items, and the probe of a populated or live database
 // (instancedata_test.go, package store_test); the core seam
-// (internal/core/instancedata_test.go).
+// (internal/core/instancedata_test.go); read-only reads waiting out lock
+// contention (contention_test.go).
 
 import (
 	"context"

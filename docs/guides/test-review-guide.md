@@ -69,6 +69,10 @@ meaningful. Coverage comes from cases, not test count.
       signal or polls an observable condition under a `time.Now`
       deadline; no fixed sleep, yield count or retry count stands in for
       it; see [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
+      that opens recall's database without `store.Open` puts the
+      `busy_timeout` `_pragma` before every other pragma; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
 - [ ] **Stale tests updated, not appended around.** When behavior changes,
