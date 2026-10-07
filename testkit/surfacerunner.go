@@ -63,6 +63,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -102,8 +103,8 @@ const (
 // SurfaceRequest is the surface-neutral query shape. Fields mirror the
 // two wire surfaces exactly:
 //
-//   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--after/
-//     --before/--filter/--k/--max-total/--cursor/--half-life-days/
+//   - CLI: cmd/recall/query.go flags (--source/--scope/--author/--poster/
+//     --after/--before/--filter/--k/--max-total/--cursor/--half-life-days/
 //     --mode/--intent/--json).
 //   - MCP:  internal/mcp.queryArgs JSON body.
 //
@@ -121,6 +122,12 @@ type SurfaceRequest struct {
 	Author string
 	After  string
 	Before string
+
+	// Poster is the SR-9.1 poster filter (--poster / poster). Nil means
+	// "flag omitted"; a non-nil value is sent as given, so a non-nil
+	// empty or whitespace-only string reaches each surface's validation
+	// (present but empty is never "filter unused").
+	Poster *string
 
 	// Filters is the repeated key/value predicate. A nil Value is the
 	// bare "key exists" predicate; a non-nil empty-string Value is
@@ -578,6 +585,9 @@ func buildCLIArgs(stateDir string, req SurfaceRequest) []string {
 	if req.Author != "" {
 		args = append(args, "--author", req.Author)
 	}
+	if req.Poster != nil {
+		args = append(args, "--poster", *req.Poster)
+	}
 	if req.After != "" {
 		args = append(args, "--after", req.After)
 	}
@@ -693,6 +703,9 @@ func mcpArgs(req SurfaceRequest) map[string]any {
 	if req.Author != "" {
 		out["author"] = req.Author
 	}
+	if req.Poster != nil {
+		out["poster"] = *req.Poster
+	}
 	if req.After != "" {
 		out["after"] = req.After
 	}
@@ -803,6 +816,15 @@ func WellFormedRequestID(s string) bool {
 //     an opaque codec, but token equality across surfaces is stronger
 //     than the SR-10.2 requirement and would flake on codec micro-
 //     changes)
+//   - matched_posters (SR-9.1): absent (nil) on one page and present on
+//     another is a mismatch, as is an empty list against a non-empty
+//     one; entries are compared in order, field by field, with a null
+//     matched_name or current_name distinct from any value
+//   - per-envelope posters (SR-9.2): absent (nil) on one page and present
+//     on another is a mismatch, as is an empty list against a non-empty
+//     one; entries are compared in order, field by field: poster_id,
+//     names_at_ingest (in order, a null list distinct from an empty one)
+//     and current_name (null distinct from any value)
 //
 // Additionally, EVERY page (baseline included) must carry a request_id
 // that is present and a well-formed canonical lowercase v4 UUID
@@ -887,6 +909,13 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 				"cursor-presence mismatch: %s=%v %s=%v",
 				baseName, basePresent, name, otherPresent))
 		}
+		// matched_posters (SR-9.1): presence, then entries in order.
+		if diff := matchedPostersDiff(base.MatchedPosters, other.MatchedPosters); diff != "" {
+			lines = append(lines, fmt.Sprintf(
+				"matched_posters mismatch: %s, %s=%s %s=%s",
+				diff, baseName, renderMatchedPosters(base.MatchedPosters),
+				name, renderMatchedPosters(other.MatchedPosters)))
+		}
 		// Result count
 		if len(base.Results) != len(other.Results) {
 			lines = append(lines, fmt.Sprintf(
@@ -894,7 +923,7 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 				baseName, len(base.Results), name, len(other.Results)))
 			continue
 		}
-		// Per-envelope: constituent IDs, then score
+		// Per-envelope: constituent IDs, then score and posters
 		for i := range base.Results {
 			bIDs := constituentItemIDs(base.Results[i])
 			oIDs := constituentItemIDs(other.Results[i])
@@ -911,6 +940,12 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 					"rank %d score mismatch (epsilon=%g): %s=%g %s=%g",
 					i, epsilon, baseName, bs, name, os))
 			}
+			bp, op := base.Results[i].Posters, other.Results[i].Posters
+			if diff := hitPostersDiff(bp, op); diff != "" {
+				lines = append(lines, fmt.Sprintf(
+					"rank %d posters mismatch: %s, %s=%s %s=%s",
+					i, diff, baseName, renderHitPosters(bp), name, renderHitPosters(op)))
+			}
 		}
 	}
 	if len(lines) == 0 {
@@ -918,6 +953,108 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 	}
 	return fmt.Errorf("cross-surface equivalence failed (baseline=%q):\n  %s",
 		baseName, strings.Join(lines, "\n  "))
+}
+
+// matchedPostersDiff describes the first difference between two pages'
+// matched_posters, or returns "" when they agree. A nil list (the field
+// absent) differs from any non-nil one, the empty list included.
+func matchedPostersDiff(a, b []core.MatchedPoster) string {
+	switch {
+	case (a == nil) != (b == nil):
+		return "present on one page only"
+	case len(a) != len(b):
+		return fmt.Sprintf("entry count %d vs %d", len(a), len(b))
+	}
+	for i := range a {
+		switch {
+		case a[i].PosterID != b[i].PosterID:
+			return fmt.Sprintf("entry %d poster_id differs", i)
+		case !sameOptionalName(a[i].MatchedName, b[i].MatchedName):
+			return fmt.Sprintf("entry %d matched_name differs", i)
+		case !sameOptionalName(a[i].CurrentName, b[i].CurrentName):
+			return fmt.Sprintf("entry %d current_name differs", i)
+		}
+	}
+	return ""
+}
+
+// sameOptionalName reports whether two nullable names agree: both null,
+// or both present and equal.
+func sameOptionalName(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// renderMatchedPosters renders a matched_posters list for a diagnostic:
+// "absent" for nil, null names as null.
+func renderMatchedPosters(ms []core.MatchedPoster) string {
+	if ms == nil {
+		return "absent"
+	}
+	name := func(p *string) string {
+		if p == nil {
+			return "null"
+		}
+		return fmt.Sprintf("%q", *p)
+	}
+	parts := make([]string, len(ms))
+	for i, m := range ms {
+		parts[i] = fmt.Sprintf("{%s matched=%s current=%s}", m.PosterID, name(m.MatchedName), name(m.CurrentName))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// hitPostersDiff describes the first difference between two envelopes'
+// posters, or returns "" when they agree. A nil list (the field absent)
+// differs from any non-nil one, the empty list included; within an entry
+// a null names_at_ingest differs from an empty one.
+func hitPostersDiff(a, b []coretype.HitPoster) string {
+	switch {
+	case (a == nil) != (b == nil):
+		return "present on one page only"
+	case len(a) != len(b):
+		return fmt.Sprintf("entry count %d vs %d", len(a), len(b))
+	}
+	for i := range a {
+		switch {
+		case a[i].PosterID != b[i].PosterID:
+			return fmt.Sprintf("entry %d poster_id differs", i)
+		case (a[i].NamesAtIngest == nil) != (b[i].NamesAtIngest == nil):
+			return fmt.Sprintf("entry %d names_at_ingest null on one page only", i)
+		case !slices.Equal(a[i].NamesAtIngest, b[i].NamesAtIngest):
+			return fmt.Sprintf("entry %d names_at_ingest differs", i)
+		case !sameOptionalName(a[i].CurrentName, b[i].CurrentName):
+			return fmt.Sprintf("entry %d current_name differs", i)
+		}
+	}
+	return ""
+}
+
+// renderHitPosters renders an envelope's posters for a diagnostic:
+// "absent" for nil, a null names_at_ingest or current_name as null.
+func renderHitPosters(ps []coretype.HitPoster) string {
+	if ps == nil {
+		return "absent"
+	}
+	parts := make([]string, len(ps))
+	for i, p := range ps {
+		names := "null"
+		if p.NamesAtIngest != nil {
+			quoted := make([]string, len(p.NamesAtIngest))
+			for j, n := range p.NamesAtIngest {
+				quoted[j] = fmt.Sprintf("%q", n)
+			}
+			names = "[" + strings.Join(quoted, " ") + "]"
+		}
+		current := "null"
+		if p.CurrentName != nil {
+			current = fmt.Sprintf("%q", *p.CurrentName)
+		}
+		parts[i] = fmt.Sprintf("{%s at_ingest=%s current=%s}", p.PosterID, names, current)
+	}
+	return "[" + strings.Join(parts, " ") + "]"
 }
 
 // constituentItemIDs extracts the ordered ItemID sequence from an

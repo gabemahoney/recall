@@ -25,7 +25,8 @@ package core
 // unpaged candidate list above the threshold, ordered by score
 // descending then poster ID ascending — and slices the page out of that
 // list. Nothing is picked: every candidate is returned, ranked and
-// paginated.
+// paginated. The read and the ranking (rankPosterNames) are shared with
+// the query poster filter's name resolution (poster_filter.go).
 //
 // # Validation
 //
@@ -228,17 +229,7 @@ func PosterLookup(ctx context.Context, s *store.Store, req PosterLookupRequest) 
 		return nil, err
 	}
 
-	var rows []store.LookupName
-	if st.Exact {
-		rows, err = s.LookupNamesExact(ctx, form)
-	} else {
-		rows, err = s.LookupNames(ctx)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("core.PosterLookup: %w", err)
-	}
-
-	cands, err := namematch.Rank(st.Query, st.Exact, lookupPosters(rows))
+	cands, err := rankPosterNames(ctx, s, st.Query, form, st.Exact)
 	if errors.Is(err, namematch.ErrEmptyQuery) {
 		// Unreachable: resolvePosterLookup rejected an empty form with
 		// the same normalization. Kept so the matcher's sentinel can
@@ -313,6 +304,32 @@ func resolvePosterLookup(req PosterLookupRequest) (PosterLookupCursor, string, e
 		return PosterLookupCursor{}, "", errPosterLookupNameEmpty()
 	}
 	return st, form, nil
+}
+
+// rankPosterNames is the one read-and-rank path of poster names, shared
+// by poster name lookup (PosterLookup) and the query poster filter
+// (ResolvePosterFilter): it reads every accrued name (store.LookupNames;
+// in exact mode the narrower store.LookupNamesExact over form, whose
+// result equals filtering the bulk read) and ranks them through
+// namematch.Rank, returning the complete, unpaged candidate list.
+// query is the raw name (Rank normalizes it); form is its lookup form
+// (namenorm.Lookup), which the caller has checked is non-empty. Read
+// errors and Rank's errors (namematch.ErrEmptyQuery included) are
+// returned unwrapped for the caller to wrap.
+func rankPosterNames(ctx context.Context, s *store.Store, query, form string, exact bool) ([]namematch.Candidate, error) {
+	var (
+		rows []store.LookupName
+		err  error
+	)
+	if exact {
+		rows, err = s.LookupNamesExact(ctx, form)
+	} else {
+		rows, err = s.LookupNames(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return namematch.Rank(query, exact, lookupPosters(rows))
 }
 
 // lookupPosters shapes the store rows for the matcher with two

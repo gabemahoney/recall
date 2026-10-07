@@ -99,6 +99,14 @@ type TimestampRange struct {
 //     actually matched the query payload. Singleton degenerate: the same
 //     single-element list. Chunk envelopes carry the true subset (SR-5.2
 //     admission: only constituents that passed all active filters).
+//   - Posters — who posted (SR-9.2): one HitPoster per distinct author
+//     of the envelope's constituents (matched and context alike) that is
+//     a known poster, in order of first appearance among the
+//     constituents. Computed from the constituent items, so chunk
+//     envelopes (which carry no Author) have it too. Nil when no
+//     constituent author is a known poster, so the JSON key is absent
+//     (omitempty) and such an envelope is byte-identical to one built
+//     before the field existed. Author is unchanged by it.
 //   - TopicSummary — reserved for E8. Defined-but-empty in E7: the
 //     canonical wire slot exists so E8 can populate it without a
 //     coretype churn, but every envelope in this Epic serializes it as
@@ -112,6 +120,7 @@ type Envelope struct {
 	Source              string          `json:"source"`
 	Scope               string          `json:"scope,omitempty"`
 	Author              string          `json:"author,omitempty"`
+	Posters             []HitPoster     `json:"posters,omitempty"`
 	Text                string          `json:"text"`
 	Constituents        []Constituent   `json:"constituents"`
 	Timestamp           time.Time       `json:"timestamp"`
@@ -120,4 +129,22 @@ type Envelope struct {
 	Score               float64         `json:"score"`
 	Mode                RetrievalMode   `json:"mode"`
 	MatchedConstituents []Constituent   `json:"matched_constituents"`
+}
+
+// HitPoster is one entry of Envelope.Posters (SR-9.2): a known poster
+// that authored at least one of the envelope's constituents.
+type HitPoster struct {
+	// PosterID is the poster ID `<instance>:<native-id>` (the
+	// constituents' author).
+	PosterID string `json:"poster_id"`
+	// NamesAtIngest are the distinct author names recorded at ingest on
+	// this envelope's constituents by this poster, in constituent order,
+	// distinct by exact stored string. A constituent with no recorded
+	// name contributes nothing; the current name never feeds it. Never
+	// nil: an empty list when no constituent recorded a name, so it
+	// serializes as [] (never null).
+	NamesAtIngest []string `json:"names_at_ingest"`
+	// CurrentName is the poster's current name, or nil (JSON null) when
+	// unknown.
+	CurrentName *string `json:"current_name"`
 }

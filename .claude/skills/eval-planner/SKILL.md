@@ -67,6 +67,8 @@ Three mechanisms drive every choice below. Confirm them against `recall query --
 - **Ranked modes are filter-first and span all history.** A query WITH text runs a ranked mode (semantic / lexical / hybrid). `--author`, `--scope`, and every other filter narrow the candidate set FIRST, and ranking then spans that population's ENTIRE history — there is no recency window, and anything a filter excludes is excluded silently.
 - **Every query word competes in the ranking.** Lexical matching scores across ALL the query tokens, and hybrid's semantic leg additionally matches by overall meaning. Padding the text with extra descriptive words dilutes an exact token's signal, and broader modes pull in items that are merely near the topic. More words and broader modes raise recall and LOWER precision — choose per question which of the two the answer actually needs.
 
+`--author` matches an exact author ID; when you already hold the exact author ID, use `--author`. `--poster` takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in `matched_posters`; an empty `matched_posters` means no poster record matched — use `--author` instead.
+
 Decide by what the question asks for, not by whether it names a person:
 
 1. **Exact-token / identifier lookups** — error codes, literal strings, distinctive names ("who hit error XYZ123", "the thread quoting `<literal>`"). The answer is the few items containing the token, so precision dominates: use `--mode lexical` with the identifying token(s) only.

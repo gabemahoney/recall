@@ -121,6 +121,31 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   identifiers name a role, never a person's name, because the lint
   matches identifiers too. The matcher's rules are in
   [name-matching.md](../architecture/name-matching.md).
+- **The query poster filter uses the poster-filter fixture (SR-9.1).**
+  Every test of `--poster` / `poster` and `matched_posters` takes its
+  posters, names, conversations, messages and filter values from
+  `testkit/poster_filter_fixture.go`: the `PosterFilter*` poster and
+  name constants, the messages (`PosterFilterMessages`,
+  `PosterFilterMessagesBy`, `PosterFilterThread`), the rename scripts
+  (`PosterFilterScriptRenameAway`, `PosterFilterScriptRenameBack`,
+  `PosterFilterScriptMidChain`, applied with `PosterFilterApplyScript`)
+  and the expected outcomes (`PosterFilterCases`, each a
+  `PosterFilterCase` with its matched posters, `PosterIDs` and
+  `Messages`, and `PosterFilterSharedNameAfterMidChain`). In-process
+  tests load it with `LoadPosterFilter`; serve and surface tests get a
+  connector deployment with fresh membership from
+  `PreparePosterFilterState` and put the value on
+  `SurfaceRequest.Poster` (nil means the filter is unused; a non-nil
+  empty value reaches each surface's validation), and
+  `CheckEquivalence` compares `matched_posters` and each envelope's
+  `posters` (an absent field differs from an empty list, a null
+  `names_at_ingest` from `[]`, and a null `current_name` from a
+  value). A demo transcript shows the command a user would type with
+  `testkit.CLIQueryCommandLine`, rendered from the runners' own argv
+  (a caller declared through a variable shows only its name). The
+  fixture is read-only for consumers: a new case is added there, with
+  its hand-derived outcome. Its literals are in the deny-set through
+  `AllPosterFilterIDLiterals` and `AllPosterFilterTextLiterals`.
 - **No inline YAML, JSON or JSONL in test files.** Scope: config files
   and JSONL connector sources. Build JSONL records as
   `testkit.JSONLRecord` values from constants and render them with

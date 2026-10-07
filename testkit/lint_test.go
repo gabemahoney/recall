@@ -243,6 +243,16 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllNameEvalIDLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: the poster-filter fixture (poster_filter_fixture.go). The
+	// poster, conversation and message ID prefixes, which cover every ID
+	// by substring, the name stem in each case the fixture uses, and the
+	// conversation and shared tokens every message text carries.
+	for _, s := range AllPosterFilterIDLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range AllPosterFilterTextLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

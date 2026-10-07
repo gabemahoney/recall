@@ -654,11 +654,14 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64, r ConversationRe
 // (core.chunkConstituentFilter does).
 type ConstituentFilter struct {
 	// Items carries the first-class predicates (source, scope, after,
-	// before, author) and the conversation restriction (Conversations),
-	// evaluated per constituent against the items table through the same
-	// construction as ListItems (itemPredicates). Limit and
-	// WithAnnotations are ignored. A restricted Conversations admits only
-	// chunks with a constituent in the set; restricted-empty admits none.
+	// before, author), the author-set restriction (Authors) and the
+	// conversation restriction (Conversations), evaluated per constituent
+	// against the items table through the same construction as ListItems
+	// (itemPredicates). Limit and WithAnnotations are ignored. A
+	// restricted Conversations admits only chunks with a constituent in
+	// the set; restricted-empty admits none. A non-nil Authors admits only
+	// chunks with a constituent by one of its authors; a non-nil empty
+	// Authors admits none.
 	Items ListFilter
 
 	// ItemIDs, when non-nil, additionally requires the constituent to be
@@ -670,11 +673,15 @@ type ConstituentFilter struct {
 }
 
 // admitsNone reports whether cf provably admits no chunk (a present but
-// empty ItemIDs set), so callers can skip the query. It tests presence
-// (non-nil) rather than length alone, so an empty set is never read as
-// "no ID predicate".
+// empty ItemIDs set, or a present but empty Items.Authors set), so
+// callers can skip the query. It tests presence (non-nil) rather than
+// length alone, so an empty set is never read as "no predicate".
 func (cf *ConstituentFilter) admitsNone() bool {
-	return cf != nil && cf.ItemIDs != nil && len(cf.ItemIDs) == 0
+	if cf == nil {
+		return false
+	}
+	return (cf.ItemIDs != nil && len(cf.ItemIDs) == 0) ||
+		(cf.Items.Authors != nil && len(cf.Items.Authors) == 0)
 }
 
 // constituentExists returns an EXISTS predicate over the chunk whose
@@ -746,9 +753,9 @@ func jsonIntArray(ids []int64) string {
 // f.Conversations restricts the chunks on their own (source, scope)
 // (SR-12.4 item 8): a chunk is visible if and only if its conversation
 // is, so the KNN candidate population, and therefore its top-k, holds
-// visible chunks only. Restricted-empty returns no IDs. f.Author is
-// ignored (a chunk has no single author; use cf). Unrestricted adds no
-// SQL.
+// visible chunks only. Restricted-empty returns no IDs. f.Author and
+// f.Authors are ignored (a chunk has no single author; use cf, whose Items
+// carries them per constituent). Unrestricted adds no SQL.
 func (s *Store) ListChunkIDs(ctx context.Context, f ListFilter, cf *ConstituentFilter) ([]int64, error) {
 	if cf.admitsNone() {
 		return nil, nil

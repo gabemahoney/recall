@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -326,6 +327,39 @@ type ListFilter struct {
 	// and COUNT. The zero value is unrestricted and adds no SQL; see
 	// ConversationRestriction for the invariant.
 	Conversations ConversationRestriction
+
+	// Authors restricts rows to items whose author is one of these IDs
+	// (SR-9.1, the poster filter's resolved poster set). It has three
+	// states, told apart by presence rather than length:
+	//
+	//   - nil: unused. No SQL text and no bind parameter are added, so the
+	//     statement is identical to one built without the field.
+	//   - non-nil, non-empty: only items authored by one of the IDs match.
+	//   - non-nil, empty: nothing matches. An empty set is never "no
+	//     restriction" (the SR-12.4 empty-set rule, as for Conversations).
+	//
+	// Like Conversations it is applied in the shared item predicates
+	// (itemPredicates), so ListItems, CountItems, the lexical search and
+	// the chunk constituent existence check all inherit it, ANDed with
+	// every other predicate, before ORDER BY, LIMIT and COUNT. The set
+	// binds as ONE JSON-array parameter unnested by json_each, so a set
+	// of any size stays within SQLite's bind-parameter limit. Items with
+	// no author never match a non-nil set.
+	Authors []string
+}
+
+// authorSetPredicate is the one SQL construction of ListFilter.Authors
+// over the author column col. A nil set returns ("", nil): no SQL and no
+// argument. A non-nil set, the empty set included, returns an IN over
+// json_each of one JSON-array parameter; the empty set unnests to no row,
+// so the IN matches nothing.
+func authorSetPredicate(col string, authors []string) (string, []any) {
+	if authors == nil {
+		return "", nil
+	}
+	// Marshalling a []string cannot fail; a non-nil empty slice is "[]".
+	b, _ := json.Marshal(authors)
+	return col + " IN (SELECT value FROM json_each(?))", []any{string(b)}
 }
 
 // whereClause builds the shared first-class WHERE fragment (and its
@@ -345,7 +379,8 @@ func whereClause(f ListFilter) (string, []any) {
 }
 
 // itemPredicates is the one construction of the five first-class item
-// predicates (source/scope/after/before/author), plus the conversation
+// predicates (source/scope/after/before/author), plus the author-set
+// restriction (f.Authors, only when non-nil) and the conversation
 // restriction (f.Conversations, last, and only when restricted), and their
 // positional args, each column qualified with prefix ("" for the bare
 // items table, "items." in the lexical join, "i." for an aliased join).
@@ -377,6 +412,10 @@ func itemPredicates(f ListFilter, prefix string) ([]string, []any) {
 	if f.Author != "" {
 		conds = append(conds, prefix+"author = ?")
 		args = append(args, f.Author)
+	}
+	if pred, pargs := authorSetPredicate(prefix+"author", f.Authors); pred != "" {
+		conds = append(conds, pred)
+		args = append(args, pargs...)
 	}
 	if pred, pargs := f.Conversations.sqlPredicate(prefix+"source", prefix+"scope"); pred != "" {
 		conds = append(conds, pred)
@@ -454,9 +493,11 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 // pair-filtered count is computed by the caller from the browse page
 // fetch's rows, not here (see core.browseQueryWithTotal).
 //
-// A restricted count with no time or author predicate is answered from
-// item_conversation_counts (migration 010), one row per visible
-// conversation, instead of one index entry per visible item. The table
+// A restricted count with no time, author or author-set predicate is
+// answered from item_conversation_counts (migration 010), one row per
+// visible conversation, instead of one index entry per visible item
+// (that table has no author column, so an author-set count always reads
+// items). The table
 // carries the same source and scope columns as items, so the same
 // whereClause construction (source, scope and the restriction) applies
 // to it unchanged, and its triggers keep each row equal to the items
@@ -474,7 +515,7 @@ func (s *Store) ListItems(ctx context.Context, f ListFilter) ([]coretype.Item, e
 func (s *Store) CountItems(ctx context.Context, f ListFilter) (int64, error) {
 	where, args := whereClause(f)
 	q := "SELECT COUNT(*) FROM items" + where
-	if f.Conversations.IsRestricted() && f.After.IsZero() && f.Before.IsZero() && f.Author == "" {
+	if f.Conversations.IsRestricted() && f.After.IsZero() && f.Before.IsZero() && f.Author == "" && f.Authors == nil {
 		q = "SELECT COALESCE(SUM(n), 0) FROM item_conversation_counts" + where
 	}
 

@@ -48,6 +48,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -1055,5 +1056,243 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 	if withIntent.TotalMatching != nil && plain.TotalMatching != nil &&
 		*withIntent.TotalMatching != *plain.TotalMatching {
 		t.Errorf("intent changed total_matching: %d vs %d", *withIntent.TotalMatching, *plain.TotalMatching)
+	}
+}
+
+// # Poster filter capture (t3.4oh.j7.2d.14, SR-9.1 / SR-17)
+//
+// query_log.filters_json records the poster filter like any other filter
+// (SR-9.1), and a query that does not use it records no poster key at all
+// (SR-17: byte-identical to before the filter existed). The rows are read
+// through the same testkit querylog reader; filters_json is DECODED and
+// its key set asserted, never compared against the codec's own output, so
+// a codec change that leaks a poster key onto an unfiltered query (or
+// drops it from a filtered one) fails here. The poster-carrying store is
+// Epic 9's JSONL main fixture (testkit.Load with Options.JSONL), whose
+// posters and names are testkit constants.
+
+// filterSpecKeysUnused is the decoded key set of filters_json for a query
+// that uses no poster filter: the FilterSpec fields that predate it.
+var filterSpecKeysUnused = []string{"Source", "Scope", "Author", "After", "Before", "Pairs"}
+
+// filterSpecKeyPoster is the filters_json key carrying the poster filter
+// value (FilterSpec.Poster, no JSON tag name of its own).
+const filterSpecKeyPoster = "Poster"
+
+// loadPosterCaptureStore loads Epic 9's JSONL main fixture: a store whose
+// poster records the poster filter resolves against.
+func loadPosterCaptureStore(t *testing.T) *testkit.Handle {
+	t.Helper()
+	return testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+}
+
+// posterBrowseCaptureRequest is browseCaptureRequest with the poster
+// filter set to value.
+func posterBrowseCaptureRequest(t *testing.T, value string, k, maxTotal int) core.PageRequest {
+	t.Helper()
+	filter, err := core.NewFilter(core.FilterSpec{Poster: &value})
+	if err != nil {
+		t.Fatalf("NewFilter(poster %q): %v", value, err)
+	}
+	return core.PageRequest{
+		Filter:    filter,
+		K:         k,
+		KHasValue: k > 0,
+		MaxTotal:  maxTotal,
+		Mode:      coretype.RetrievalModeBrowse,
+	}
+}
+
+// decodeFiltersJSON decodes a row's filters_json into its top-level
+// members, failing on a NULL column or undecodable JSON.
+func decodeFiltersJSON(t *testing.T, row testkit.QueryLogEntry) map[string]json.RawMessage {
+	t.Helper()
+	if !row.FiltersJSON.Valid {
+		t.Fatalf("filters_json is NULL, want the normalized filter")
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(row.FiltersJSON.String), &got); err != nil {
+		t.Fatalf("decode filters_json %q: %v", row.FiltersJSON.String, err)
+	}
+	return got
+}
+
+// assertFiltersJSONKeys asserts that decoded's key set is exactly want.
+func assertFiltersJSONKeys(t *testing.T, decoded map[string]json.RawMessage, want []string) {
+	t.Helper()
+	wantSet := map[string]bool{}
+	for _, k := range want {
+		wantSet[k] = true
+		if _, ok := decoded[k]; !ok {
+			t.Errorf("filters_json lacks key %q; got keys %v", k, filtersJSONKeyList(decoded))
+		}
+	}
+	for k := range decoded {
+		if !wantSet[k] {
+			t.Errorf("filters_json has unexpected key %q; want exactly %v", k, want)
+		}
+	}
+}
+
+// filtersJSONKeyList lists m's keys for failure output.
+func filtersJSONKeyList(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// assertFiltersJSONPoster asserts that filters_json records exactly the
+// poster value given on the fresh query, beside the pre-existing keys.
+func assertFiltersJSONPoster(t *testing.T, row testkit.QueryLogEntry, value string) {
+	t.Helper()
+	decoded := decodeFiltersJSON(t, row)
+	assertFiltersJSONKeys(t, decoded, append(append([]string(nil), filterSpecKeysUnused...), filterSpecKeyPoster))
+	raw, ok := decoded[filterSpecKeyPoster]
+	if !ok {
+		return // already reported by the key-set check
+	}
+	var got string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("filters_json %s = %s, want a JSON string: %v", filterSpecKeyPoster, raw, err)
+	}
+	if got != value {
+		t.Errorf("filters_json %s = %q, want the query's value %q", filterSpecKeyPoster, got, value)
+	}
+}
+
+// TestQueryLogCapture_PosterFilter_FreshRowRecordsValue pins SR-9.1: a
+// fresh query with the poster filter writes one row whose filters_json
+// carries the poster value beside the other filter keys — whether the
+// value resolves by poster ID, by an accrued name, or to nobody (a
+// no-match query is still an executed query with a row). The value is
+// recorded exactly as given, never normalized: an accrued name padded
+// with whitespace, '@'-prefixed and in another case still resolves to
+// its poster, and filters_json holds the raw value.
+func TestQueryLogCapture_PosterFilter_FreshRowRecordsValue(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		// wantMatched, when non-empty, is the one poster ID the value must
+		// resolve to (proving a non-normalized value still matched).
+		wantMatched string
+	}{
+		{name: "poster ID", value: testkit.JSONLPosterID(testkit.JSONLHuman)},
+		{name: "accrued name", value: testkit.JSONLHumanAltName},
+		{name: "no match", value: testkit.CallerUnknownPosterID},
+		{
+			name:        "accrued name not normalized",
+			value:       " @" + strings.ToUpper(testkit.JSONLHumanAltName) + " ",
+			wantMatched: testkit.JSONLPosterID(testkit.JSONLHuman),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := loadPosterCaptureStore(t)
+			ctx := context.Background()
+
+			req := posterBrowseCaptureRequest(t, tc.value, 4, 100)
+			page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithSurface(core.SurfaceCLI))
+			if err != nil {
+				t.Fatalf("fresh QueryPage with poster %q: %v", tc.value, err)
+			}
+			if tc.wantMatched != "" {
+				if len(page.MatchedPosters) != 1 || page.MatchedPosters[0].PosterID != tc.wantMatched {
+					t.Fatalf("matched_posters = %+v, want exactly %q", page.MatchedPosters, tc.wantMatched)
+				}
+			}
+
+			logs := readQueryLog(t, h.Store)
+			if len(logs) != 1 {
+				t.Fatalf("got %d query_log rows, want exactly 1", len(logs))
+			}
+			if logs[0].Refused {
+				t.Fatalf("poster-filtered query row refused=true, want an executed row")
+			}
+			if !logs[0].ResultCount.Valid || logs[0].ResultCount.Int64 != int64(len(page.Results)) {
+				t.Errorf("row result_count = %+v, want page count %d", logs[0].ResultCount, len(page.Results))
+			}
+			assertFiltersJSONPoster(t, logs[0], tc.value)
+		})
+	}
+}
+
+// TestQueryLogCapture_PosterFilter_ContinuationLeavesFiltersJSON pins that
+// a continuation of a poster-filtered chain appends to the originating
+// row without touching its filters_json: the poster value recorded by the
+// fresh query is still there, byte-identical, after page 2.
+func TestQueryLogCapture_PosterFilter_ContinuationLeavesFiltersJSON(t *testing.T) {
+	h := loadPosterCaptureStore(t)
+	ctx := context.Background()
+
+	value := testkit.JSONLPosterID(testkit.JSONLHuman)
+	req := posterBrowseCaptureRequest(t, value, 2, 100)
+	page1, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if !page1.HasMore || page1.NextCursor == nil {
+		t.Fatalf("page 1: want a continuable poster-filtered chain; has_more=%v cursor_nil=%v results=%d",
+			page1.HasMore, page1.NextCursor == nil, len(page1.Results))
+	}
+
+	before := readQueryLog(t, h.Store)
+	if len(before) != 1 {
+		t.Fatalf("after page 1: got %d query_log rows, want 1", len(before))
+	}
+	assertFiltersJSONPoster(t, before[0], value)
+
+	page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if len(page2.Results) == 0 {
+		t.Fatalf("page 2: no results; the continuation must deliver the chain's next page")
+	}
+
+	after := readQueryLog(t, h.Store)
+	if len(after) != 1 {
+		t.Fatalf("after page 2: got %d query_log rows, want 1 (continuation appends, never inserts)", len(after))
+	}
+	if after[0].ID != before[0].ID {
+		t.Fatalf("continuation wrote to row %d, want the originating row %d", after[0].ID, before[0].ID)
+	}
+	if after[0].FiltersJSON != before[0].FiltersJSON {
+		t.Errorf("continuation changed filters_json:\n before=%+v\n after =%+v", before[0].FiltersJSON, after[0].FiltersJSON)
+	}
+	// The append did happen (so the unchanged filters_json is not a
+	// write that never ran).
+	if want := int64(len(page1.Results) + len(page2.Results)); !after[0].ResultCount.Valid || after[0].ResultCount.Int64 != want {
+		t.Errorf("continuation result_count = %+v, want cumulative %d", after[0].ResultCount, want)
+	}
+}
+
+// TestQueryLogCapture_PosterFilter_UnusedHasNoPosterKey pins SR-17: a
+// query that does not use the poster filter records filters_json with
+// exactly the pre-existing keys and no poster key — on the legacy corpus
+// and on a store that holds poster records alike.
+func TestQueryLogCapture_PosterFilter_UnusedHasNoPosterKey(t *testing.T) {
+	cases := []struct {
+		name string
+		load func(t *testing.T) *testkit.Handle
+	}{
+		{name: "legacy corpus", load: func(t *testing.T) *testkit.Handle { return testkit.Load(t) }},
+		{name: "store with posters", load: loadPosterCaptureStore},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.load(t)
+			ctx := context.Background()
+
+			if _, err := core.QueryPage(ctx, h.Store, browseCaptureRequest(t, 4, 100), testkit.OpenVisibility); err != nil {
+				t.Fatalf("fresh QueryPage without poster: %v", err)
+			}
+			logs := readQueryLog(t, h.Store)
+			if len(logs) != 1 {
+				t.Fatalf("got %d query_log rows, want exactly 1", len(logs))
+			}
+			assertFiltersJSONKeys(t, decodeFiltersJSON(t, logs[0]), filterSpecKeysUnused)
+		})
 	}
 }

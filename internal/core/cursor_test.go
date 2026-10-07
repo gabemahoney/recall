@@ -1,7 +1,7 @@
 package core_test
 
 // Cursor codec unit tests (t3.o7w.4z.ez.ae, t3.4oh.6b.yp.eo,
-// t3.4oh.fh.5p.p5). The codec boundary of every cursor-bearing
+// t3.4oh.fh.5p.p5, t3.4oh.j7.2d.da). The codec boundary of every cursor-bearing
 // operation — query (EncodeCursor / DecodeCursor), poster list
 // (EncodePosterListCursor / DecodePosterListCursor) and poster name
 // lookup (EncodePosterLookupCursor / DecodePosterLookupCursor). Cover:
@@ -12,6 +12,10 @@ package core_test
 //     decomposed text kept verbatim), exact flag, k, max_total,
 //     delivered count and last (score, poster ID) position (poster
 //     lookup);
+//   - a query cursor carrying a poster filter and its frozen matched-poster
+//     set (SR-9.1) keeps the filter value and every entry — order, poster
+//     IDs, null matched_name and null current_name included — under
+//     version byte 1, here and in a fresh process;
 //   - the lookup position score survives the codec bit-exactly
 //     (math.Float64bits), on the wire and after decode, for scores a
 //     15-digit or otherwise rounded rendering would change (SR-8.6);
@@ -28,17 +32,20 @@ package core_test
 //     operations) as CursorErrMalformed wrapping ErrCursorOperation,
 //     and the poster-list and poster-lookup entry points reject
 //     payloads no page could have issued;
-//   - pre-feature query cursors (SR-8.8, SR-17): a pre-request-id body
-//     and tokens minted by the 237ea59 encoder (no operation marker)
-//     decode as query cursors, and today's encoder reproduces the
-//     237ea59 bytes exactly;
+//   - pre-feature query cursors (SR-8.8, SR-9.1, SR-17): a
+//     pre-request-id body and tokens minted by the 237ea59 encoder (no
+//     operation marker, no poster filter) decode as query cursors with no
+//     poster set, and today's encoder reproduces the 237ea59 bytes
+//     exactly, so an unused poster filter adds nothing to the wire;
 //   - no payload carries visibility or caller data (SR-12.5): the wire
 //     keys of every payload are a closed set.
 //
 // Not here: cross-operation rejection through the CLI and MCP surfaces
-// (the surface binding and acceptance tests), and poster-list and
+// (the surface binding and acceptance tests), poster-list and
 // poster-lookup chains through core.PosterList / core.PosterLookup (the
-// poster read and poster lookup tests).
+// poster read and poster lookup tests), and the poster set staying
+// frozen across a real chain with a mid-chain rename (the poster filter
+// behaviour tests).
 
 import (
 	"bytes"
@@ -111,6 +118,60 @@ func samplePayload() *core.CursorPayload {
 		Delivered:     17,
 		RequestID:     samplePayloadRequestID,
 	}
+}
+
+// cursorStrPtr returns a pointer to s, for the poster filter value and
+// the matched-poster names (nil means JSON null).
+func cursorStrPtr(s string) *string { return &s }
+
+// posterFilterPayloadCases are query payloads carrying an active poster
+// filter and the matched-poster set its fresh query froze (SR-9.1), in
+// poster-ID order as resolution mints it: an ID match (null
+// matched_name), a renamed poster matched by its past name, and a shared
+// name matching several posters, one with no known current name (null
+// current_name). Every other field is samplePayload's. Poster IDs, names
+// and filter values are name-lookup fixture constants (SR-18.4).
+func posterFilterPayloadCases() []struct {
+	name string
+	in   *core.CursorPayload
+} {
+	withPoster := func(value string, matched ...core.MatchedPoster) *core.CursorPayload {
+		p := samplePayload()
+		p.Query.Filter.Poster = cursorStrPtr(value)
+		p.Query.MatchedPosters = matched
+		return p
+	}
+	return []struct {
+		name string
+		in   *core.CursorPayload
+	}{
+		{"ID match, matched_name null", withPoster(testkit.NameLookupRenamedID, core.MatchedPoster{
+			PosterID: testkit.NameLookupRenamedID, CurrentName: cursorStrPtr(testkit.NameLookupRenamedCurrentName),
+		})},
+		{"past-name match, matched_name differs from current_name", withPoster(testkit.NameLookupRenamedPastName, core.MatchedPoster{
+			PosterID:    testkit.NameLookupRenamedID,
+			MatchedName: cursorStrPtr(testkit.NameLookupRenamedPastName),
+			CurrentName: cursorStrPtr(testkit.NameLookupRenamedCurrentName),
+		})},
+		{"shared name, several posters, one current_name null", withPoster(testkit.NameLookupQueryShared,
+			core.MatchedPoster{
+				PosterID:    testkit.NameLookupSharedUpperID,
+				MatchedName: cursorStrPtr(testkit.NameLookupSharedName),
+				CurrentName: cursorStrPtr(testkit.NameLookupSharedName),
+			},
+			core.MatchedPoster{
+				PosterID:    testkit.NameLookupSharedLowerID,
+				MatchedName: cursorStrPtr(testkit.NameLookupSharedName),
+			},
+		)},
+	}
+}
+
+// fmtCursorPayload renders p as its JSON so a drift in a pointer field
+// shows the value, not an address.
+func fmtCursorPayload(p *core.CursorPayload) string {
+	b, _ := json.Marshal(p)
+	return string(b)
 }
 
 // cursorBoolPtr returns a pointer to b, for the poster list's tri-state bot
@@ -336,6 +397,49 @@ func TestCursorCodec_RoundTripFieldIdentity(t *testing.T) {
 	}
 }
 
+// TestCursorCodec_PosterFilterRoundTrip pins the frozen poster set at the
+// codec (SR-9.1): a query cursor carrying a poster filter decodes with
+// the filter value and the matched-poster list identical to the input —
+// same entries in the same order, a null matched_name or current_name
+// still null (not an empty string) — and its version byte is still 1:
+// the set is an additive v1 field, never a version bump.
+func TestCursorCodec_PosterFilterRoundTrip(t *testing.T) {
+	var nullMatched, nullCurrent, multi bool
+	for _, tc := range posterFilterPayloadCases() {
+		for _, m := range tc.in.Query.MatchedPosters {
+			nullMatched = nullMatched || m.MatchedName == nil
+			nullCurrent = nullCurrent || m.CurrentName == nil
+		}
+		multi = multi || len(tc.in.Query.MatchedPosters) > 1
+		t.Run(tc.name, func(t *testing.T) {
+			tok, err := core.EncodeCursor(tc.in)
+			if err != nil {
+				t.Fatalf("EncodeCursor: %v", err)
+			}
+			raw, err := base64.RawURLEncoding.DecodeString(tok)
+			if err != nil {
+				t.Fatalf("base64 decode token: %v", err)
+			}
+			if raw[0] != 0x01 {
+				t.Errorf("version byte %#02x, want 0x01: the poster set must extend v1, not bump it", raw[0])
+			}
+			out, err := core.DecodeCursor(tok)
+			if err != nil {
+				t.Fatalf("DecodeCursor: %v", err)
+			}
+			if !reflect.DeepEqual(out, tc.in) {
+				t.Errorf("round trip drift:\ngot  %s\nwant %s", fmtCursorPayload(out), fmtCursorPayload(tc.in))
+			}
+		})
+	}
+	// Guard against a vacuous table: the nulls and the multi-poster set
+	// must actually be exercised.
+	if !nullMatched || !nullCurrent || !multi {
+		t.Fatalf("cases miss a shape: null matched_name %v, null current_name %v, several posters %v",
+			nullMatched, nullCurrent, multi)
+	}
+}
+
 // TestCursorCodec_PosterListRoundTripFieldIdentity pins that a
 // poster-list cursor carries its whole chain state through the codec:
 // the bot filter (including false, which must not collapse into "no
@@ -514,9 +618,10 @@ func runCursorChild(token, op string) {
 // minted here decodes in a FRESH process of the test binary (no shared
 // state, no init-time hooks, nothing cached in this process) to the
 // same fields, and the child's re-encoding is byte-identical to the
-// parent's token. Covered for every operation; the poster-list cases
-// span every filter shape, and the poster-lookup cases every score the
-// round-trip table carries, compared bit-exactly.
+// parent's token. Covered for every operation; the query cases include
+// every frozen poster set of the poster-filter table, the poster-list
+// cases span every filter shape, and the poster-lookup cases every score
+// the round-trip table carries, compared bit-exactly.
 func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 	if tok := os.Getenv(cursorChildTokenEnv); tok != "" {
 		runCursorChild(tok, os.Getenv(cursorChildOpEnv))
@@ -549,6 +654,25 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 			}
 		},
 	}}
+	for _, fc := range posterFilterPayloadCases() {
+		in := fc.in
+		tok, err := core.EncodeCursor(in)
+		if err != nil {
+			t.Fatalf("EncodeCursor(%s): %v", fc.name, err)
+		}
+		cases = append(cases, freshCase{
+			name: "query with poster filter/" + fc.name, op: "query", token: tok,
+			check: func(t *testing.T, res cursorChildResult) {
+				var got core.CursorPayload
+				if err := json.Unmarshal(res.Decoded, &got); err != nil {
+					t.Fatalf("unmarshal child payload: %v", err)
+				}
+				if !reflect.DeepEqual(&got, in) {
+					t.Errorf("fresh-process decode drift:\ngot  %s\nwant %s", fmtCursorPayload(&got), fmtCursorPayload(in))
+				}
+			},
+		})
+	}
 	for _, pc := range posterListCursorCases() {
 		in := pc.in
 		tok, err := core.EncodePosterListCursor(in)
@@ -1022,7 +1146,7 @@ type goldenQueryCursor struct {
 
 // golden237ea59Cursors returns query tokens produced by EncodeCursor at
 // commit 237ea59 (built from that tree, base64 copied verbatim). They
-// carry no operation marker. The ranked case sets every field, the
+// carry no operation marker and predate the poster filter. The ranked case sets every field, the
 // omitempty ones (HalfLifeDays, RequestID) included; the browse case
 // leaves those empty so their keys are absent. The filter values are
 // neutral strings, not corpus or fixture data, so the pinned bytes
@@ -1084,10 +1208,14 @@ func golden237ea59Cursors() []goldenQueryCursor {
 // no error:
 //   - pre-request-id: a body with no RequestID key decodes with an empty
 //     RequestID (the omitempty zero value);
-//   - pre-operation-tag (237ea59): tokens with no "Op" key decode as
-//     query cursors with every field identical to the payload they were
-//     minted from, and today's EncodeCursor of that payload reproduces
-//     the 237ea59 token byte for byte (no "Op" key is written).
+//   - pre-operation-tag and pre-poster-filter (237ea59): tokens with no
+//     "Op" key decode as query cursors with every field identical to the
+//     payload they were minted from, and today's EncodeCursor of that
+//     payload reproduces the 237ea59 token byte for byte (no "Op" key is
+//     written);
+//   - pre-poster-filter (SR-9.1): both kinds decode with no poster filter
+//     and no frozen poster set, and the byte-identical re-encoding shows
+//     an unused poster filter writes neither key.
 func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 	t.Run("pre-request-id body decodes with empty RequestID", func(t *testing.T) {
 		// A minimal, valid pre-feature payload body: note the ABSENCE of
@@ -1113,6 +1241,7 @@ func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 		if out.Delivered != 17 {
 			t.Errorf("Delivered: got %d want 17", out.Delivered)
 		}
+		assertNoPosterFilter(t, out)
 	})
 
 	for _, g := range golden237ea59Cursors() {
@@ -1132,6 +1261,7 @@ func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 			if !reflect.DeepEqual(out, g.in) {
 				t.Errorf("237ea59 token decoded with different fields:\ngot  %+v\nwant %+v", *out, *g.in)
 			}
+			assertNoPosterFilter(t, out)
 
 			minted, err := core.EncodeCursor(g.in)
 			if err != nil {
@@ -1142,6 +1272,18 @@ func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 					cursorWireBody(t, minted), cursorWireBody(t, g.token))
 			}
 		})
+	}
+}
+
+// assertNoPosterFilter checks that a decoded pre-feature cursor carries
+// no poster filter and no frozen poster set.
+func assertNoPosterFilter(t *testing.T, p *core.CursorPayload) {
+	t.Helper()
+	if p.Query.Filter.Poster != nil {
+		t.Errorf("Filter.Poster: got %q want nil (pre-feature cursor)", *p.Query.Filter.Poster)
+	}
+	if p.Query.MatchedPosters != nil {
+		t.Errorf("MatchedPosters: got %+v want nil (pre-feature cursor)", p.Query.MatchedPosters)
 	}
 }
 
@@ -1224,21 +1366,29 @@ func cursorSortedKeys(t *testing.T, raw []byte) []string {
 // never visibility, caller identity or any other per-caller data — so a
 // field added to any payload has to be added here deliberately. The
 // query payload carries no "Op" key; the poster-list and poster-lookup
-// payloads lead with their own operation tags.
+// payloads lead with their own operation tags. A matched-poster entry
+// writes all three keys even when a name is null.
 func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
-	queryTok, err := core.EncodeCursor(golden237ea59Cursors()[0].in)
+	queryIn := golden237ea59Cursors()[0].in
+	queryIn.Query.Filter.Poster = cursorStrPtr(testkit.NameLookupQueryShared)
+	queryIn.Query.MatchedPosters = []core.MatchedPoster{{PosterID: testkit.NameLookupSharedUpperID}}
+	queryTok, err := core.EncodeCursor(queryIn)
 	if err != nil {
 		t.Fatalf("EncodeCursor: %v", err)
 	}
 	var query struct {
 		Query struct {
-			Filter json.RawMessage
+			Filter         json.RawMessage
+			MatchedPosters []json.RawMessage
 		}
 		Position json.RawMessage
 	}
 	queryBody := cursorWireBody(t, queryTok)
 	if err := json.Unmarshal(queryBody, &query); err != nil {
 		t.Fatalf("unmarshal query body: %v", err)
+	}
+	if len(query.Query.MatchedPosters) != 1 {
+		t.Fatalf("query body carries %d matched posters, want 1: %s", len(query.Query.MatchedPosters), queryBody)
 	}
 	var queryObj map[string]json.RawMessage
 	if err := json.Unmarshal(queryBody, &queryObj); err != nil {
@@ -1262,8 +1412,9 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		want []string
 	}{
 		{"query payload", queryBody, []string{"Delivered", "Position", "Query", "ReferenceTime", "RequestID"}},
-		{"query.Query", queryObj["Query"], []string{"Filter", "HalfLifeDays", "K", "MaxTotal", "Mode", "Text"}},
-		{"query.Query.Filter", query.Query.Filter, []string{"After", "Author", "Before", "Pairs", "Scope", "Source"}},
+		{"query.Query", queryObj["Query"], []string{"Filter", "HalfLifeDays", "K", "MatchedPosters", "MaxTotal", "Mode", "Text"}},
+		{"query.Query.Filter", query.Query.Filter, []string{"After", "Author", "Before", "Pairs", "Poster", "Scope", "Source"}},
+		{"query.Query.MatchedPosters[0]", query.Query.MatchedPosters[0], []string{"current_name", "matched_name", "poster_id"}},
 		{"query.Position", query.Position, []string{"ItemID", "SortKey", "Timestamp"}},
 		{"poster-list payload", posterBody, []string{"After", "Bot", "Delivered", "IncludeGone", "K", "MaxTotal", "Op", "Source"}},
 		{"poster-lookup payload", lookupBody, []string{"AfterID", "AfterScore", "Delivered", "Exact", "K", "MaxTotal", "Op", "Query"}},

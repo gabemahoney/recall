@@ -27,13 +27,18 @@ package core
 // step drops every envelope at-or-before the stored position under the
 // mode's own compare direction.
 //
-// # E6 forward-compat
+// # Forward compatibility
 //
-// The recency epic (E6) will EXTEND the normalized-query blob with a
-// half-life parameter — NO placeholder field lives here today. Forward
-// compatibility comes from the cursor codec's version byte (see
-// cursor.go), not from reserved fields on this struct. When E6 lands,
-// it adds a field to CursorPayload AND bumps the codec's version byte.
+// The payload grows by ADDITIVE fields tagged `json:",omitempty"` under
+// the unchanged v1 version byte (cursor.go's version-byte rule): an old
+// encoder omits the field, a new decoder reads its zero value, so tokens
+// minted before the field existed decode and page unchanged, and a token
+// that does not use the field is byte-identical to one minted before it.
+// E6's NormalizedQuery.HalfLifeDays, CursorPayload.RequestID, Epic 17's
+// FilterSpec.Poster and NormalizedQuery.MatchedPosters are such fields.
+// The version byte is bumped only for a wire-incompatible change (a
+// rename, a type change, a removed field, a changed meaning). No field is
+// reserved ahead of use.
 
 import (
 	"time"
@@ -141,9 +146,9 @@ type KeysetPosition struct {
 // pages. Fields:
 //
 //   - Query: the normalized query blob (mode, text, filters, k,
-//     max_total). E6 will EXTEND this blob with its half-life
-//     parameter; today no bias-related field exists and none is
-//     reserved (the codec's version byte handles forward-compat).
+//     max_total, E6's half-life and, with a poster filter, the frozen
+//     matched-poster list). It grows by additive omitempty fields under
+//     the unchanged version byte (see "Forward compatibility" above).
 //   - ReferenceTime: frozen when page 1 is served, round-tripped
 //     verbatim in every subsequent cursor. E6 consumes it; E5 only
 //     preserves it.
@@ -188,6 +193,16 @@ type NormalizedQuery struct {
 	// resumption decays against the same half-life the fresh query
 	// captured.
 	HalfLifeDays float64 `json:",omitempty"`
+	// MatchedPosters is the poster filter's resolved poster set (SR-9.1),
+	// the complete matched-poster list, frozen when the fresh query
+	// resolved Filter.Poster (ResolvePosterFilter). Every page of the
+	// chain filters by it and reports it verbatim as matched_posters; it
+	// is never re-resolved, so a rename mid-chain changes neither the set
+	// nor any entry's names. Additive and omitempty: absent when the
+	// filter is unused, so such cursors are byte-identical to before. A
+	// cursor is minted only with a non-empty set (no match gives an empty,
+	// final page); a used filter whose list is absent is the empty set.
+	MatchedPosters []MatchedPoster `json:",omitempty"`
 }
 
 // Page is the core's paginated response. Results is always non-nil (an
@@ -229,6 +244,15 @@ type NormalizedQuery struct {
 // per b.h7s, a larger page budget) on a fresh chain retrieves the rest.
 // The exact remaining/total count on ranked modes is deferred to b.wxp;
 // this field is the boolean half only.
+//
+// MatchedPosters is the SR-9.1 poster filter's resolved poster set, in
+// poster ID order: present on every page of a chain whose fresh query
+// used the filter, identical on each (taken from the cursor-frozen
+// NormalizedQuery.MatchedPosters), and `[]` (never null) when nothing
+// matched, which also gives an empty, final page and no error. It depends
+// only on poster records, never on the caller's visibility. It is ABSENT
+// (omitzero on a nil slice) when the filter is unused, so such pages are
+// byte-identical to before.
 type Page struct {
 	Results          []coretype.Envelope `json:"results"`
 	HasMore          bool                `json:"has_more"`
@@ -236,4 +260,5 @@ type Page struct {
 	NextCursor       *string             `json:"cursor,omitempty"`
 	TotalMatching    *int64              `json:"total_matching,omitempty"`
 	RequestID        *string             `json:"request_id,omitempty"`
+	MatchedPosters   []MatchedPoster     `json:"matched_posters,omitzero"`
 }

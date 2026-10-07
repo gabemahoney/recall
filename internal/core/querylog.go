@@ -72,7 +72,10 @@ type queryLogInputs struct {
 //     two fresh-row writes pass a present value; continuations never
 //     touch this column.
 //   - mode: the resolved effective mode string (resolveMode output).
-//   - filters_json: the normalized FilterSpec marshalled to JSON.
+//   - filters_json: the normalized FilterSpec marshalled to JSON. With a
+//     poster filter it carries the raw value under "Poster" (SR-9.1);
+//     unused, the key is absent and the JSON is unchanged (SR-17). The
+//     resolved poster set is not recorded here.
 //   - k / half_life_days: the resolved page knobs.
 //   - refused / refusal_reason: the fresh-gate refusal flag + reason.
 //   - latency_ms / result_count / has_more: caller-measured values.

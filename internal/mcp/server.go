@@ -641,6 +641,9 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"with the token alone (extra words dilute the match); enumerations (\"every mention of X\") -> lexical, no unrequested filters; " +
 	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse (ranked order is relevance, not recency). " +
 	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
+	"author matches an exact author ID; when you already hold the exact author ID, use author. " +
+	"poster takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in matched_posters; " +
+	"an empty matched_posters means no poster record matched — use author instead. " +
 	"Results are the shared paginated envelope: {results, has_more, more_beyond_budget, cursor}; browse responses add total_matching. " +
 	"more_beyond_budget is false on every page until a budget-exhausted terminal page flips it true: it means you delivered max_total but more matching items exist — raise max_total to get them. " +
 	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters. " +
@@ -684,6 +687,7 @@ const queryInputSchema = `{
     "source":         {"type": "string", "description": "restrict to items from this source"},
     "scope":          {"type": "string", "description": "restrict to items in this scope"},
     "author":         {"type": "string", "description": "restrict to items from this author"},
+    "poster":         {"type": "string", "description": "restrict to messages by every poster this value matches: an existing poster ID (<instance>:<native-id>) matches that poster alone; any other value is a name matched exactly (as recall_poster_lookup with exact) across every name a poster has had. Must not be empty after normalization. Every page then carries matched_posters [{poster_id, matched_name, current_name}] in poster ID order (matched_name null for an ID match; [] with no results when nothing matches); narrow by passing a poster_id from it. Fresh-query only."},
     "after":          {"type": "string", "description": "RFC3339 lower bound (inclusive)"},
     "before":         {"type": "string", "description": "RFC3339 upper bound (inclusive)"},
     "filters": {
@@ -751,7 +755,8 @@ type queryEntryArg struct {
 // queryArgs decodes recall_query's arguments. K, MaxTotal, and
 // HalfLifeDays are pointers so the handler can mirror the CLI's
 // Changed() discipline (an explicit 0 or a negative value is a
-// validation error; absence takes the core default).
+// validation error; absence takes the core default). Poster is a pointer
+// for the same reason: poster:"" is present and reaches validation.
 type queryArgs struct {
 	Text         string           `json:"text,omitempty"`
 	Intent       string           `json:"intent,omitempty"`
@@ -759,6 +764,7 @@ type queryArgs struct {
 	Source       string           `json:"source,omitempty"`
 	Scope        string           `json:"scope,omitempty"`
 	Author       string           `json:"author,omitempty"`
+	Poster       *string          `json:"poster,omitempty"`
 	After        string           `json:"after,omitempty"`
 	Before       string           `json:"before,omitempty"`
 	Filters      []queryFilterArg `json:"filters,omitempty"`
@@ -877,6 +883,9 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		if args.Author != "" {
 			offenders = append(offenders, "author")
 		}
+		if args.Poster != nil {
+			offenders = append(offenders, "poster")
+		}
 		if args.After != "" {
 			offenders = append(offenders, "after")
 		}
@@ -957,6 +966,17 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		return handlerRejection(record, queryToolName, rawArgs, "recall_query: "+perr.Error())
 	}
 
+	// SR-9.1 poster filter, presence-aware (poster:"" is present). The
+	// core owns normalization; an empty-after-normalization value is the
+	// shared validation error, restated in MCP spelling ("recall_query:
+	// poster: <reason>", the CLI's "--poster: <reason>") and recorded
+	// mcp_handler before the closure.
+	if args.Poster != nil {
+		if err := core.ValidatePosterFilter(*args.Poster); err != nil {
+			return handlerRejection(record, queryToolName, rawArgs, posterValidationMessage(queryToolName, err))
+		}
+	}
+
 	filter, ferr := core.NewFilter(core.FilterSpec{
 		Source: args.Source,
 		Scope:  args.Scope,
@@ -964,6 +984,7 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		After:  afterT,
 		Before: beforeT,
 		Pairs:  pairs,
+		Poster: args.Poster,
 	})
 	if ferr != nil {
 		// Pre-closure per the SR-5.3 boundary rule: the MCP no-record set is
@@ -1297,7 +1318,8 @@ type posterGetArgs struct {
 // prefix: the query's cursor-exclusivity wording naming each offending
 // parameter; "<param> <reason>" for a bound on a paged parameter, as
 // recall_query words "k must be >= 1 (got 0)"; and "<param>: <reason>"
-// for a missing or malformed value (poster_id, lookup's name), as
+// for a missing or malformed value (poster_id, lookup's name, the query
+// poster filter), as
 // recall_query words "after: not a valid RFC3339 timestamp". The CLI restates the same core errors in its own
 // spelling (cmd/recall/poster.go).
 func posterValidationMessage(tool string, err error) string {
@@ -1311,7 +1333,7 @@ func posterValidationMessage(tool string, err error) string {
 	}
 	var verr *core.PosterValidationError
 	if errors.As(err, &verr) {
-		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName {
+		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName || verr.Param == core.PosterParamPoster {
 			return tool + ": " + string(verr.Param) + ": " + verr.Reason
 		}
 		return tool + ": " + string(verr.Param) + " " + verr.Reason

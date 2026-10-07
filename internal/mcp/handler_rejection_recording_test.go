@@ -116,7 +116,9 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 // rejections the same way: a cursor with one or with every fresh
 // parameter (name and exact included, even when empty or false), a fresh
 // lookup with no name, the k / max_total bounds and an argument the
-// typed decode cannot hold.
+// typed decode cannot hold. The recall_query poster cases pin SR-9.1's
+// pre-closure rejections: poster as a cursor offender (alone, empty and
+// beside its neighbours) and a fresh poster empty after normalization.
 //
 // Only raise sites REACHABLE through the real registration path appear here.
 // The schema-shadowed sites (core.NewFilter, the recall_status probe, the
@@ -158,6 +160,46 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			tool:         queryToolName,
 			raw:          json.RawMessage(`{"cursor":"opaque","text":"x"}`),
 			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: text",
+			pinExactText: true,
+		},
+		{
+			// SR-9.1: the poster filter is fresh-query only (its resolved
+			// set is frozen in the cursor), so it is a cursor offender on
+			// its own.
+			name:         "query/cursor-exclusivity-poster",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","poster":"` + mcpTestPosterID + `"}`),
+			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: poster",
+			pinExactText: true,
+		},
+		{
+			// A present-but-empty poster is still a supplied fresh-query
+			// parameter: exclusivity runs before the empty-value check, so
+			// the refusal names poster rather than reporting it empty.
+			name:         "query/cursor-exclusivity-poster-empty",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","poster":""}`),
+			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: poster",
+			pinExactText: true,
+		},
+		{
+			// poster beside its canonical neighbours, given in reverse key
+			// order: offenders are named in canonical order with poster
+			// right after author and before after.
+			name:         "query/cursor-exclusivity-poster-combined-order",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","after":"2026-01-01T00:00:00Z","poster":"` + mcpTestPosterID + `","author":"` + mcpTestPosterIDOther + `"}`),
+			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: author, poster, after",
+			pinExactText: true,
+		},
+		{
+			// SR-9.1: a fresh query whose poster is empty after
+			// normalization (whitespace only; the JSON \t escape decodes to
+			// a tab) is rejected in-handler before the closure runs.
+			name:         "query/poster-empty",
+			tool:         queryToolName,
+			raw:          json.RawMessage(`{"intent":"q","poster":" \t "}`),
+			wantMsg:      "recall_query: poster: must not be empty after normalization",
 			pinExactText: true,
 		},
 		{

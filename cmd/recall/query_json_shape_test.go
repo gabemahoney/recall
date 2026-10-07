@@ -5,9 +5,11 @@ package main
 // field breaks a test rather than silently drifts.
 //
 // Confirmed against internal/coretype/envelope.go:
-//   Envelope: source, scope(omitempty), author(omitempty), text,
-//             constituents, timestamp, score, mode, matched_constituents
+//   Envelope: source, scope(omitempty), author(omitempty),
+//             posters(omitempty), text, constituents, timestamp, score,
+//             mode, matched_constituents
 //   Constituent: item_id, source_ref(omitempty)
+//   HitPoster: poster_id, names_at_ingest, current_name (nullable)
 //   Browse degeneracies: score==0, mode=="browse",
 //                        matched_constituents == constituents.
 
@@ -15,6 +17,7 @@ import (
 	"encoding/json"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -438,5 +441,366 @@ func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string
 	if len(missing) > 0 || len(extra) > 0 {
 		t.Fatalf("%s key set mismatch\nwant: %v\ngot:  %v\nmissing: %v\nextra:   %v",
 			label, wantSorted, gotKeys, missing, extra)
+	}
+}
+
+// # matched_posters shape (t3.4oh.j7.2d.14, SR-9.1 / SR-17)
+//
+// `recall query --poster <value> --json` carries a top-level
+// matched_posters list: each entry has exactly poster_id, matched_name and
+// current_name, with the nullable two serialized as JSON null (present,
+// never omitted); a value that matches nobody serializes the list as `[]`,
+// never null; without --poster the key is absent from the raw bytes. The
+// state directory is a connector deployment over Epic 9's JSONL main
+// fixture (testkit constants name its posters), with visibility disabled
+// so the query is served without a caller declaration.
+
+// matchedPosterEntryKeysB is the exact key set of one matched_posters
+// entry.
+var matchedPosterEntryKeysB = []string{"poster_id", "matched_name", "current_name"}
+
+// loadPosterStateB prepares a connector deployment over the JSONL main
+// fixture that `recall query` serves, and returns its state directory.
+func loadPosterStateB(t *testing.T) string {
+	t.Helper()
+	isolateConnectorCLI(t)
+	st := testkit.PrepareConnectorInstanceData(t)
+	testkit.ConnectorsSingle(st.JSONLPath).Write(t, st.StateDir)
+	testkit.VisibilityDisabled().Write(t, st.StateDir)
+	return st.StateDir
+}
+
+// runQueryJSONB runs `recall --state-dir <dir> query <args...> --json`,
+// requiring exit 0, and returns stdout.
+func runQueryJSONB(t *testing.T, stateDir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"--state-dir", stateDir, "query"}, args...)
+	code, stdout, stderr := run(t, append(full, "--json")...)
+	if code != 0 {
+		t.Fatalf("recall %v: exit %d, stderr %q", full, code, stderr)
+	}
+	return stdout
+}
+
+// matchedPostersB returns the page's matched_posters as a JSON array,
+// failing when the key is absent or not an array (null included).
+func matchedPostersB(t *testing.T, stdout string) []any {
+	t.Helper()
+	page := unmarshalPageDocB(t, stdout)
+	raw, ok := page["matched_posters"]
+	if !ok {
+		t.Fatalf("--poster JSON must carry matched_posters; page=%s", stdout)
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("matched_posters must be a JSON array, got %v (%T); page=%s", raw, raw, stdout)
+	}
+	return list
+}
+
+// TestJSONShape_MatchedPostersEntryKeys_B pins the matched_posters entry
+// shape: exactly poster_id, matched_name and current_name. A poster-ID
+// match of a poster with no current name carries both nullable keys as
+// JSON null (present, not omitted); a name match carries both as strings.
+func TestJSONShape_MatchedPostersEntryKeys_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	authorOnly := testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name        string
+		value       string
+		wantID      string
+		wantMatched *string // nil: JSON null
+		wantCurrent *string // nil: JSON null
+	}{
+		{name: "ID match, no current name: nulls present", value: authorOnly, wantID: authorOnly},
+		{name: "name match with a current name", value: testkit.JSONLHumanAltName, wantID: human,
+			wantMatched: str(testkit.JSONLHumanAltName), wantCurrent: str(testkit.JSONLHumanName)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout := runQueryJSONB(t, stateDir, "--poster", tc.value)
+			list := matchedPostersB(t, stdout)
+			if len(list) != 1 {
+				t.Fatalf("matched_posters has %d entries, want 1: %s", len(list), stdout)
+			}
+			entry, ok := list[0].(map[string]any)
+			if !ok {
+				t.Fatalf("matched_posters[0] must be a JSON object, got %T", list[0])
+			}
+			assertKeySetB(t, "matched_posters[0]", entry, matchedPosterEntryKeysB)
+
+			if got, ok := entry["poster_id"].(string); !ok || got != tc.wantID {
+				t.Errorf("poster_id = %v (%T), want %q", entry["poster_id"], entry["poster_id"], tc.wantID)
+			}
+			assertNullableStringB(t, "matched_name", entry["matched_name"], tc.wantMatched)
+			assertNullableStringB(t, "current_name", entry["current_name"], tc.wantCurrent)
+		})
+	}
+}
+
+// assertNullableStringB asserts a decoded JSON value is null (want nil)
+// or the string *want. The key's presence is the key-set check's job.
+func assertNullableStringB(t *testing.T, key string, got any, want *string) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Errorf("%s = %v (%T), want JSON null", key, got, got)
+		}
+		return
+	}
+	if s, ok := got.(string); !ok || s != *want {
+		t.Errorf("%s = %v (%T), want %q", key, got, got, *want)
+	}
+}
+
+// TestJSONShape_MatchedPostersEmptyOnNoMatch_B pins that a --poster value
+// matching no poster yields an empty page whose matched_posters is the
+// empty list `[]` — never null, never absent.
+func TestJSONShape_MatchedPostersEmptyOnNoMatch_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	stdout := runQueryJSONB(t, stateDir, "--poster", testkit.CallerUnknownPosterID)
+	if list := matchedPostersB(t, stdout); len(list) != 0 {
+		t.Fatalf("no-match matched_posters has %d entries, want 0: %s", len(list), stdout)
+	}
+	if envs := unmarshalQueryPage(t, stdout); len(envs) != 0 {
+		t.Fatalf("no-match page has %d results, want 0: %s", len(envs), stdout)
+	}
+	// The raw member, not just its decoded value: `[]` byte for byte.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("query --json parse: %v (%q)", err, stdout)
+	}
+	if got := strings.Join(strings.Fields(string(raw["matched_posters"])), ""); got != "[]" {
+		t.Fatalf("no-match matched_posters serialized as %q, want []: %q", raw["matched_posters"], stdout)
+	}
+	if strings.Contains(stdout, "null") {
+		t.Fatalf("no-match JSON must not contain null: %q", stdout)
+	}
+}
+
+// TestJSONShape_MatchedPostersAbsentWhenUnused_B pins SR-17: without
+// --poster the raw JSON bytes carry no matched_posters key, in a legacy
+// deployment and in a connector deployment whose store holds posters.
+func TestJSONShape_MatchedPostersAbsentWhenUnused_B(t *testing.T) {
+	cases := []struct {
+		name  string
+		state func(t *testing.T) string
+	}{
+		{name: "legacy corpus", state: func(t *testing.T) string {
+			isolate(t)
+			return testkit.Load(t).StateDir
+		}},
+		{name: "connector deployment with posters", state: loadPosterStateB},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout := runQueryJSONB(t, tc.state(t), "--k", "1")
+			if envs := unmarshalQueryPage(t, stdout); len(envs) != 1 {
+				t.Fatalf("unfiltered browse: got %d results, want 1: %s", len(envs), stdout)
+			}
+			if strings.Contains(stdout, "matched_posters") {
+				t.Fatalf("JSON without --poster must not contain matched_posters: %q", stdout)
+			}
+		})
+	}
+}
+
+// # posters on hits shape (t3.4oh.j7.31.pe, SR-9.2 / SR-17)
+//
+// Every result envelope whose constituents were posted by a known poster
+// carries a `posters` list: each entry has exactly poster_id,
+// names_at_ingest and current_name; names_at_ingest is always a JSON
+// array (never null) and current_name is JSON null (present, never
+// omitted) when the poster has no current name. The field is additive:
+// a legacy-corpus envelope (free-form authors, no poster records) keeps
+// exactly fullEnvelopeKeysB and its raw bytes carry no `posters` key.
+// The connector state is loadPosterStateB's (Epic 9's JSONL main
+// fixture); every channel-one message is a singleton envelope in lexical
+// mode, one per poster.
+
+// hitPosterEntryKeysB is the exact key set of one posters entry.
+var hitPosterEntryKeysB = []string{"poster_id", "names_at_ingest", "current_name"}
+
+// connectorHitEnvelopeKeysB is the exact top-level key set of a
+// connector-item singleton envelope: the full legacy set plus posters.
+var connectorHitEnvelopeKeysB = append(append([]string(nil), fullEnvelopeKeysB...), "posters")
+
+// hitPostersB returns env's posters as a JSON array, failing when the
+// key is absent or not an array (null included).
+func hitPostersB(t *testing.T, label string, env map[string]any) []any {
+	t.Helper()
+	raw, ok := env["posters"]
+	if !ok {
+		t.Fatalf("%s: envelope must carry posters: %v", label, env)
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("%s: posters must be a JSON array, got %v (%T)", label, raw, raw)
+	}
+	return list
+}
+
+// assertHitPosterEntryB asserts one posters entry's exact key set and
+// value types: poster_id a string, names_at_ingest an array of strings
+// (never null), current_name a string or null. Returns the decoded
+// entry.
+func assertHitPosterEntryB(t *testing.T, label string, raw any) map[string]any {
+	t.Helper()
+	entry, ok := raw.(map[string]any)
+	if !ok {
+		t.Fatalf("%s must be a JSON object, got %T", label, raw)
+	}
+	assertKeySetB(t, label, entry, hitPosterEntryKeysB)
+	if _, ok := entry["poster_id"].(string); !ok {
+		t.Errorf("%s.poster_id must be a JSON string, got %v (%T)", label, entry["poster_id"], entry["poster_id"])
+	}
+	names, ok := entry["names_at_ingest"].([]any)
+	if !ok {
+		t.Fatalf("%s.names_at_ingest must be a JSON array (never null), got %v (%T)",
+			label, entry["names_at_ingest"], entry["names_at_ingest"])
+	}
+	for i, n := range names {
+		if _, ok := n.(string); !ok {
+			t.Errorf("%s.names_at_ingest[%d] must be a JSON string, got %v (%T)", label, i, n, n)
+		}
+	}
+	switch entry["current_name"].(type) {
+	case nil, string:
+	default:
+		t.Errorf("%s.current_name must be a JSON string or null, got %v (%T)",
+			label, entry["current_name"], entry["current_name"])
+	}
+	return entry
+}
+
+// TestJSONShape_HitPostersEntryKeys_B pins the posters shape on every
+// connector-item envelope of a lexical query: the envelope key set is
+// the full set plus posters, each singleton carries one entry whose
+// poster_id is the unchanged author field, and each entry has exactly
+// the three keys with the documented types. Two envelopes pin values:
+// the author-only poster (no current name) carries current_name as JSON
+// null, and the human's alt-named message shows its name at ingest
+// beside a different current name.
+func TestJSONShape_HitPostersEntryKeys_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+
+	stdout := runQueryJSONB(t, stateDir, testkit.JSONLTokenChannelOne, "--mode", "lexical")
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) == 0 {
+		t.Fatalf("channel-one lexical query returned no results: %s", stdout)
+	}
+
+	str := func(s string) *string { return &s }
+	want := map[string]struct {
+		posterID string
+		names    []string
+		current  *string // nil: JSON null
+	}{
+		testkit.JSONLTextAuthorOnly: {
+			posterID: testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster),
+			names:    []string{testkit.JSONLAuthorOnlyNameSeen},
+		},
+		testkit.JSONLTextHumanMention: {
+			posterID: testkit.JSONLPosterID(testkit.JSONLHuman),
+			names:    []string{testkit.JSONLHumanAltName},
+			current:  str(testkit.JSONLHumanName),
+		},
+	}
+	seen := map[string]bool{}
+
+	for i, env := range envs {
+		label := "envelope[" + strconv.Itoa(i) + "]"
+		assertKeySetB(t, label, env, connectorHitEnvelopeKeysB)
+		list := hitPostersB(t, label, env)
+		if len(list) != 1 {
+			t.Fatalf("%s: singleton posters has %d entries, want 1: %v", label, len(list), env)
+		}
+		entry := assertHitPosterEntryB(t, label+".posters[0]", list[0])
+		if author, _ := env["author"].(string); author == "" || entry["poster_id"] != author {
+			t.Errorf("%s: posters[0].poster_id = %v, want the envelope author %v (author unchanged)",
+				label, entry["poster_id"], env["author"])
+		}
+
+		text, _ := env["text"].(string)
+		w, pinned := want[text]
+		if !pinned {
+			continue
+		}
+		seen[text] = true
+		if entry["poster_id"] != w.posterID {
+			t.Errorf("%s (%q): poster_id = %v, want %q", label, text, entry["poster_id"], w.posterID)
+		}
+		gotNames, _ := json.Marshal(entry["names_at_ingest"])
+		wantNames, _ := json.Marshal(w.names)
+		if string(gotNames) != string(wantNames) {
+			t.Errorf("%s (%q): names_at_ingest = %s, want %s", label, text, gotNames, wantNames)
+		}
+		assertNullableStringB(t, "current_name", entry["current_name"], w.current)
+	}
+	for text := range want {
+		if !seen[text] {
+			t.Errorf("no envelope with text %q in the channel-one results: %s", text, stdout)
+		}
+	}
+}
+
+// TestJSONShape_HitPostersAuthorFilterUnchanged_B pins that --author
+// still filters on the envelope author (a poster ID on connector items)
+// and that posters rides alongside it: every result is by the filtered
+// author, whose ID is also the single posters entry.
+func TestJSONShape_HitPostersAuthorFilterUnchanged_B(t *testing.T) {
+	stateDir := loadPosterStateB(t)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+
+	stdout := runQueryJSONB(t, stateDir, "--author", human)
+	envs := unmarshalQueryPage(t, stdout)
+	if len(envs) == 0 {
+		t.Fatalf("--author %s returned no results: %s", human, stdout)
+	}
+	for i, env := range envs {
+		label := "envelope[" + strconv.Itoa(i) + "]"
+		if env["author"] != human {
+			t.Errorf("%s: author = %v, want %q", label, env["author"], human)
+		}
+		list := hitPostersB(t, label, env)
+		if len(list) != 1 {
+			t.Fatalf("%s: posters has %d entries, want 1: %v", label, len(list), env)
+		}
+		if entry := assertHitPosterEntryB(t, label+".posters[0]", list[0]); entry["poster_id"] != human {
+			t.Errorf("%s: posters[0].poster_id = %v, want %q", label, entry["poster_id"], human)
+		}
+	}
+}
+
+// TestJSONShape_HitPostersAbsentOnLegacy_B pins SR-17 additivity on the
+// legacy corpus: in browse and lexical mode every envelope keeps exactly
+// fullEnvelopeKeysB, and the raw JSON bytes carry no posters key.
+func TestJSONShape_HitPostersAbsentOnLegacy_B(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "browse", args: []string{"--scope", testkit.ChannelEngInfraEmberwatch}},
+		{name: "lexical", args: []string{testkit.TokenSolo, "--mode", "lexical"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			stdout := runQueryJSONB(t, testkit.Load(t).StateDir, tc.args...)
+			envs := unmarshalQueryPage(t, stdout)
+			if len(envs) == 0 {
+				t.Fatalf("legacy %s query returned no results: %s", tc.name, stdout)
+			}
+			for i, env := range envs {
+				assertKeySetB(t, "legacy envelope["+strconv.Itoa(i)+"]", env, fullEnvelopeKeysB)
+			}
+			if strings.Contains(stdout, `"posters"`) {
+				t.Fatalf("legacy JSON must not contain a posters key: %q", stdout)
+			}
+		})
 	}
 }

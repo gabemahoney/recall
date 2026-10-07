@@ -109,6 +109,20 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			wantPresent: true,
 		},
 		{
+			// --poster is presence-aware: an explicit empty value reaches
+			// validation and is stamped cli_validation before any DB access.
+			name:        "cli_validation/query_poster_empty",
+			args:        []string{"query", "--poster", testkit.PosterFilterQueryEmpty},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/query_poster_whitespace_only",
+			args:        []string{"query", "--poster", testkit.PosterFilterQueryWhitespace},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
 			// Pre-core annotate validation stamped inside parseSetEntries
 			// (--set with no '='). The "neither --tag nor --set" case is a
 			// POST-core EmptyAnnotateError (unstamped by design, SR-3.3), so

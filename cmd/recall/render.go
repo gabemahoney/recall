@@ -95,6 +95,12 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	// Posters on hits (SR-9.2), right under the rows they describe. The
+	// block prints only when at least one result carries posters; without
+	// any the table is byte-identical to before.
+	if err := renderHitPosters(w, page.Results); err != nil {
+		return err
+	}
 	// Browse truncation magnitude (b.b81). On a browse response the core
 	// attaches total_matching — the full count of filter matches, of
 	// which this page shows only the newest len(results). Surface it as
@@ -105,6 +111,15 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if page.TotalMatching != nil {
 		if _, err := fmt.Fprintf(w, "\n--- showing newest %d of %d matching (browse is newest-first; add query text to rank over the full history)\n",
 			len(page.Results), *page.TotalMatching); err != nil {
+			return err
+		}
+	}
+	// Matched-posters line (SR-9.1). Printed only when the query used
+	// --poster (the page then carries matched_posters, possibly empty);
+	// without it the page has none and this prints nothing, so the table
+	// is byte-identical to before.
+	if page.MatchedPosters != nil {
+		if err := renderMatchedPosters(w, page.MatchedPosters); err != nil {
 			return err
 		}
 	}
@@ -122,6 +137,78 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 		}
 	}
 	return nil
+}
+
+// renderMatchedPosters writes the --poster trailer line in the query
+// table's "--- " trailer convention: every matched poster in page order
+// (poster ID ascending), each with how the value matched it — the
+// matched accrued name, or "ID" when the value was the poster ID — and
+// its current name ("-" when unknown). No match prints "none". The JSON
+// path (matched_posters) is the machine contract.
+//
+//	--- matched posters: work:U0EXAMPLE01 (matched "Old Name", current "New Name"), work:U0EXAMPLE02 (matched ID, current -)
+func renderMatchedPosters(w io.Writer, matched []core.MatchedPoster) error {
+	if len(matched) == 0 {
+		_, err := fmt.Fprintln(w, "\n--- matched posters: none")
+		return err
+	}
+	parts := make([]string, len(matched))
+	for i, m := range matched {
+		how := "ID"
+		if m.MatchedName != nil {
+			how = strconv.Quote(oneLine(*m.MatchedName))
+		}
+		current := "-"
+		if m.CurrentName != nil {
+			current = strconv.Quote(oneLine(*m.CurrentName))
+		}
+		parts[i] = fmt.Sprintf("%s (matched %s, current %s)", m.PosterID, how, current)
+	}
+	_, err := fmt.Fprintf(w, "\n--- matched posters: %s\n", strings.Join(parts, ", "))
+	return err
+}
+
+// renderHitPosters writes the posters-on-hits block (SR-9.2) in the query
+// table's "--- " trailer convention, leaving the table and its AUTHOR
+// column untouched. One line per result that carries posters, in result
+// order, keyed by the row's ITEM cell; each poster shows its ID, the
+// distinct names recorded at ingest on that result ("-" when none) and
+// its current name ("-" when unknown). Results without posters get no
+// line, and with none at all nothing prints. The JSON path (posters) is
+// the machine contract.
+//
+//	--- posters by item:
+//	  12@ref: work:U0EXAMPLE01 (at ingest "Old Name"; current "New Name")
+//	  40: work:U0EXAMPLE02 (at ingest "A", "B"; current -), work:U0EXAMPLE03 (at ingest -; current "C")
+func renderHitPosters(w io.Writer, results []coretype.Envelope) error {
+	var lines []string
+	for _, e := range results {
+		if len(e.Posters) == 0 {
+			continue
+		}
+		parts := make([]string, len(e.Posters))
+		for i, p := range e.Posters {
+			atIngest := "-"
+			if len(p.NamesAtIngest) > 0 {
+				names := make([]string, len(p.NamesAtIngest))
+				for j, n := range p.NamesAtIngest {
+					names[j] = strconv.Quote(oneLine(n))
+				}
+				atIngest = strings.Join(names, ", ")
+			}
+			current := "-"
+			if p.CurrentName != nil {
+				current = strconv.Quote(oneLine(*p.CurrentName))
+			}
+			parts[i] = fmt.Sprintf("%s (at ingest %s; current %s)", p.PosterID, atIngest, current)
+		}
+		lines = append(lines, "  "+formatItemRef(e)+": "+strings.Join(parts, ", "))
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	_, err := fmt.Fprintf(w, "\n--- posters by item:\n%s\n", strings.Join(lines, "\n"))
+	return err
 }
 
 // renderPaginationTrailer writes the shared pagination trailer line of

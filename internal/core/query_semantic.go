@@ -198,6 +198,7 @@ func filteredItems(ctx context.Context, s *store.Store, f Filter, restr store.Co
 		After:           f.after,
 		Before:          f.before,
 		Author:          f.author,
+		Authors:         f.storeAuthors(),
 		WithAnnotations: f.HasPairs(),
 		Conversations:   restr,
 	}

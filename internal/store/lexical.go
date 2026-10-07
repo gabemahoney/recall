@@ -115,8 +115,9 @@ func (s *Store) lexicalSearchImpl(ctx context.Context, text string, f ListFilter
 	// ORDER BY score DESC, id DESC: best relevance first, item-ID tie-
 	// break for total ordering (see package-level discipline).
 	//
-	// The item predicates (source/scope/after/before/author and the
-	// conversation restriction f.Conversations) come from itemPredicates,
+	// The item predicates (source/scope/after/before/author, the
+	// author-set restriction f.Authors and the conversation restriction
+	// f.Conversations) come from itemPredicates,
 	// the same construction ListItems and CountItems use, so the lexical
 	// population and the browse population cannot drift. The restriction
 	// lands in the same WHERE as MATCH, so it narrows the population
@@ -219,8 +220,8 @@ type ChunkLexicalHit struct {
 // f.Conversations restricts the chunks on their own (source, scope)
 // (SR-12.4 item 7), in the same WHERE as MATCH, so an invisible chunk
 // never takes a rank or a LIMIT slot. Restricted-empty returns no hits.
-// f.Author is ignored (a chunk has no single author; use cf).
-// Unrestricted adds no SQL.
+// f.Author and f.Authors are ignored (a chunk has no single author; use
+// cf, whose Items carries them per constituent). Unrestricted adds no SQL.
 func (s *Store) LexicalSearchChunks(ctx context.Context, text string, f ListFilter, cf *ConstituentFilter, limit int, anyToken bool) ([]ChunkLexicalHit, error) {
 	matchExpr, ok := buildFTSMatchExprWith(text, anyToken)
 	if !ok || cf.admitsNone() {

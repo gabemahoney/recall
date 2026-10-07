@@ -296,7 +296,26 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 // candidate population of every item leg and every chunk leg (the
 // chunkify fold and both direct chunk legs) in store query construction,
 // before ranking and k.
+//
+// Every returned envelope carries its SR-9.2 posters (hit_posters.go),
+// attached once over the final list, under the same decision.
 func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility, opts ...QueryOption) ([]coretype.Envelope, error) {
+	envs, restr, err := queryEnvelopes(ctx, s, req, vis, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachHitPosters(ctx, s, envs, restr); err != nil {
+		return nil, err
+	}
+	return envs, nil
+}
+
+// queryEnvelopes is Query without the SR-9.2 posters attachment: the
+// access gate, the missing-decision check and the pipeline. It also
+// returns the store restriction the pipeline ran under, so the caller
+// attaches posters under the same decision. QueryPage calls it directly
+// and attaches posters to the sliced page only.
+func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility, opts ...QueryOption) ([]coretype.Envelope, store.ConversationRestriction, error) {
 	var cfg queryConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -307,15 +326,27 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// narrows the decision. No-op in open mode.
 	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
 	if err != nil {
-		return nil, err
+		return nil, store.ConversationRestriction{}, err
 	}
 	// SR-12.1 missing-decision check: right after the access gate, before
 	// the availability gate and any read. restr is the one conversion of
 	// the decision every store call below receives.
 	restr, err := vis.StoreRestriction()
 	if err != nil {
-		return nil, err
+		return nil, store.ConversationRestriction{}, err
 	}
+	envs, err := runQueryPipeline(ctx, s, req, restr, cfg)
+	if err != nil {
+		return nil, store.ConversationRestriction{}, err
+	}
+	return envs, restr, nil
+}
+
+// runQueryPipeline is the body of Query after the access gate and the
+// missing-decision check: the availability gate, poster-filter
+// resolution, mode dispatch, chunk folding, both direct chunk legs,
+// decay and dedup, all under restr.
+func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, cfg queryConfig) ([]coretype.Envelope, error) {
 	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
 	// modes — semantic, lexical, hybrid, browse — refuse with byte-
 	// identical text when the query path is down (see
@@ -323,6 +354,19 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// entry points).
 	if err := checkAvailabilityGate(ctx, cfg); err != nil {
 		return nil, err
+	}
+	// SR-9.1 poster filter: a single-shot caller hands in the filter as
+	// NewFilter built it, unresolved, so it is resolved here, once, from
+	// poster records only (poster_filter.go; no visibility input). QueryPage
+	// attaches the set itself (resolved on the fresh query, frozen in the
+	// cursor), so its call arrives resolved and this is skipped. Every leg
+	// below reads the attached set; an empty one is TrivialEmpty.
+	if req.Filter.posterUnresolved() {
+		matched, perr := ResolvePosterFilter(ctx, s, *req.Filter.poster)
+		if perr != nil {
+			return nil, perr
+		}
+		req.Filter = req.Filter.withMatchedPosters(matched)
 	}
 	mode, err := req.resolveMode()
 	if err != nil {
@@ -426,9 +470,9 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	}
 
 	// SR-5.2 filter-first restriction shared by both chunk legs: nil
-	// unless --author or a --filter pair is active or the decision is
-	// restricted (see chunkConstituentFilter and the query_chunk.go file
-	// header).
+	// unless --author, --poster or a --filter pair is active or the
+	// decision is restricted (see chunkConstituentFilter and the
+	// query_chunk.go file header).
 	cf, cerr := chunkConstituentFilter(ctx, s, req.Filter, restr, passingIDs)
 	if cerr != nil {
 		return nil, cerr
@@ -496,8 +540,8 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	// function over the final-scored envelope list; runs immediately
 	// after decay (so the "higher score wins" rule respects bias) and
 	// strictly before the pagination engine slices (QueryPage in
-	// pagination_engine.go slices whatever Query returns). Order-
-	// preserving; the paginator just sees a shorter list. See dedup.go
+	// pagination_engine.go slices whatever queryEnvelopes returns).
+	// Order-preserving; the paginator just sees a shorter list. See dedup.go
 	// for the tie policy (chunk on tie) and the SR-5.4 rationale.
 	envs = dedupChunkVsConstituent(envs)
 	return envs, nil
@@ -623,6 +667,7 @@ func browseListFilter(f Filter, restr store.ConversationRestriction) store.ListF
 		After:           f.after,
 		Before:          f.before,
 		Author:          f.author,
+		Authors:         f.storeAuthors(),
 		WithAnnotations: f.HasPairs(),
 		Conversations:   restr,
 	}

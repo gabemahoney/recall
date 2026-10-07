@@ -52,6 +52,9 @@ var cursorConflictFlags = []string{
 	"after",
 	"before",
 	"author",
+	// --poster is the SR-9.1 poster filter: its resolved poster set is
+	// frozen in the cursor, so it is fresh-query-only like --author.
+	"poster",
 	"filter",
 	"k",
 	"max-total",
@@ -78,6 +81,12 @@ var cursorConflictFlags = []string{
 //	--after           RFC3339 timestamp, lower bound (inclusive)
 //	--before          RFC3339 timestamp, upper bound (inclusive)
 //	--author          single string, author predicate
+//	--poster          poster filter (SR-9.1): a poster ID matches that
+//	                  poster alone; any other value is a name matched
+//	                  exactly across every name a poster has had. The
+//	                  page lists the matches in matched_posters. Presence-
+//	                  aware: --poster "" reaches validation (an empty-
+//	                  after-normalization value is cli_validation).
 //	--filter <key>[=<value>]  repeatable metadata-or-annotation predicate
 //	--k               page size (absent → core.DefaultK; must be in 1..core.MaxK)
 //	--max-total       cumulative delivery cap (default 100, must be >= 1)
@@ -99,6 +108,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		after        string
 		before       string
 		author       string
+		poster       string
 		rawPairs     []string
 		k            int
 		maxTotal     int
@@ -130,6 +140,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
 			"Ranked modes are filter-first: --author (and every other filter) narrows the candidate set BEFORE ranking, " +
 			"and ranking then spans the author's ENTIRE history — there is no recency window in the ranked modes. " +
+			"--author matches an exact author ID; when you already hold the exact author ID, use --author. " +
+			"--poster takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in matched_posters; " +
+			"an empty matched_posters means no poster record matched — use --author instead. " +
 			"The --mode flag accepts 'browse', 'lexical', 'semantic', and 'hybrid'.\n" +
 			"\n" +
 			"The `--filter <key>[=<value>]` flag is repeatable. With a value, the pair matches an item " +
@@ -243,6 +256,19 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				After:  afterT,
 				Before: beforeT,
 				Pairs:  pairs,
+			}
+			// --poster (SR-9.1) is presence-aware: an explicit --poster ""
+			// is a present value and reaches validation, never "unused".
+			// The core owns the normalization; a value empty after it is
+			// the shared validation error, restated in CLI spelling
+			// ("--poster: <reason>") and stamped cli_validation here,
+			// before any DB access (posterCLIValidationError).
+			if f.Changed("poster") {
+				if err := core.ValidatePosterFilter(poster); err != nil {
+					return posterCLIValidationError(err)
+				}
+				v := poster
+				spec.Poster = &v
 			}
 			filter, err := core.NewFilter(spec)
 			if err != nil {
@@ -431,6 +457,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	f.StringVar(&after, "after", "", "restrict to items at or after this RFC3339 timestamp")
 	f.StringVar(&before, "before", "", "restrict to items at or before this RFC3339 timestamp")
 	f.StringVar(&author, "author", "", "restrict to items from this author")
+	f.StringVar(&poster, "poster", "",
+		"restrict to messages by every poster this value matches: an existing poster ID matches that poster alone; "+
+			"any other value is a name matched exactly (as poster lookup --exact) across every name a poster has had. "+
+			"Results list the matches in matched_posters")
 	f.StringArrayVar(&rawPairs, "filter", nil,
 		"metadata-or-annotation predicate as <key>[=<value>] (repeatable; bare key means key-exists)")
 	// --k default 0 is the "absent" sentinel — cobra's Flags().Changed("k")

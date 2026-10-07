@@ -163,6 +163,10 @@ paging through a lookup with `--cursor` can skip or repeat a poster whose
 names change in the meantime; run the lookup again from the start if names
 may have changed.
 
+Query hits show the author name recorded when each message was ingested; for
+backfilled messages that is the name at backfill time, not the name in use
+when the message was posted.
+
 ## Release validation
 
 After initial deploy, after every upgrade, and before any release:
