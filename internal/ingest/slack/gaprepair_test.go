@@ -20,13 +20,28 @@ package slack
 //   - HWM NOT advanced on failure (fetch or reconcile error).
 //   - HWM unchanged when nothing was fetched AND the channel already
 //     had an HWM (idempotent no-op reconnect).
-//   - GapRepairComplete: false at reconnect start, true after all
-//     channels succeed, stays false if any channel fails.
+//   - GapRepairComplete: false at reconnect start; true only after
+//     every channel succeeded AND every live event buffered during the
+//     pass has been dispatched (b.1dy); stays false if any channel
+//     fails or shutdown cuts the drain short; a reconnect re-arms it
+//     to false and the new pass's outcome governs.
 //   - Composite health (slack.Health): true iff TailConnected AND
 //     GapRepairComplete.
-//   - Live events arriving during a slow repair are buffered and
+//   - Live events arriving during a repair pass are buffered and
 //     dispatched IN ORDER after the repair completes.
 //   - Config validation.
+//
+// # Waiting
+//
+// OnConnect exposes no completion signal, and a drain cut short by
+// shutdown leaves no other trace. Tests that must know a repair pass
+// has returned, or that must observe the drain mid-way, therefore run
+// in a testing/synctest bubble and step with synctest.Wait, which
+// returns once every other goroutine in the bubble is blocked on a
+// bubble channel or has exited (Run idle on its event channel, the
+// pass parked in a held lister or sink, or returned). No step in them
+// waits on time. The other tests poll an observable condition with
+// waitForOrch under a wall-clock deadline.
 //
 // # No-literals discipline
 //
@@ -37,8 +52,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -69,7 +86,6 @@ const (
 	orchTextB     = "orch fixture body B"
 	orchLiveTextX = "orch live event X"
 	orchLiveTextY = "orch live event Y"
-	orchLiveTextZ = "orch live event Z"
 )
 
 // ---------------------------------------------------------------------
@@ -166,7 +182,8 @@ type orchRig struct {
 	fetcher    *GapFetcher
 	reconciler *Reconciler
 	dispatcher *Dispatcher
-	sink       *recordingSink
+	sink       *recordingSink // what the dispatcher stored
+	held       *heldSink      // set by withHeldSink; sits in front of sink
 	marks      *fakeMarks
 	histAPI    *fakeHistoryAPI
 	lister     *fakeEligibleLister
@@ -176,11 +193,14 @@ type orchRig struct {
 
 // fakeEligibleLister is the EligibleChannelLister seam. It records
 // call count so a test can assert enumerate-once-per-connect.
+// holds[i], when non-nil, parks the i-th List call until it is closed
+// (or ctx is cancelled), so a test can keep a repair pass in flight.
 type fakeEligibleLister struct {
 	mu       sync.Mutex
 	channels []Channel
 	err      error
 	calls    int
+	holds    []chan struct{}
 }
 
 func newFakeEligibleLister(chs ...Channel) *fakeEligibleLister {
@@ -189,14 +209,79 @@ func newFakeEligibleLister(chs ...Channel) *fakeEligibleLister {
 
 func (f *fakeEligibleLister) List(ctx context.Context) ([]Channel, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls++
-	if f.err != nil {
-		return nil, f.err
+	var hold chan struct{}
+	if f.calls < len(f.holds) {
+		hold = f.holds[f.calls]
 	}
+	f.calls++
+	err := f.err
 	out := make([]Channel, len(f.channels))
 	copy(out, f.channels)
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// heldSink is the dispatcher's ingest.Sink under withHeldSink. Every
+// Emit parks until release is closed, then stores the event in the
+// rig's recordingSink; an Emit whose ctx is cancelled first returns
+// ctx.Err() and stores nothing. attempts counts every Emit, parked or
+// finished, so a test can tell where a drain stopped.
+type heldSink struct {
+	inner   *recordingSink
+	release chan struct{}
+
+	mu       sync.Mutex
+	attempts int
+}
+
+func (s *heldSink) Emit(ctx context.Context, ev ingest.Event) error {
+	s.mu.Lock()
+	s.attempts++
+	s.mu.Unlock()
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.inner.Emit(ctx, ev)
+}
+
+func (s *heldSink) attemptCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempts
+}
+
+// pushLiveText sends one live channel message carrying text into the
+// repairer's event stream.
+func pushLiveText(events chan<- socketmode.Event, text string) {
+	m := plainInnerMessage()
+	m.Text = text
+	events <- wrapEvent(m)
+}
+
+// storedTexts returns the text of every event the sink stored, in
+// order, failing the test on any event that is not a new item.
+func storedTexts(t *testing.T, sink *recordingSink) []string {
+	t.Helper()
+	var out []string
+	for i, ev := range sink.snapshot() {
+		if ev.Kind != ingest.KindNewItem || ev.NewItem == nil {
+			t.Fatalf("stored event %d: Kind=%q NewItem=%v; want a new item", i, ev.Kind, ev.NewItem)
+		}
+		out = append(out, ev.NewItem.Text)
+	}
+	return out
 }
 
 func buildOrchRig(t *testing.T, opts ...func(*orchRigOpts)) *orchRig {
@@ -221,7 +306,22 @@ func buildOrchRig(t *testing.T, opts ...func(*orchRigOpts)) *orchRig {
 		with(orchChanIDB, orchChanNameB, KindPublicChannel).
 		with(orchChanIDC, orchChanNameC, KindPublicChannel)
 	log := &bytes.Buffer{}
-	dispatcher, sink := buildDispatcher(t, resolver, nil, log)
+	sink := &recordingSink{}
+	var held *heldSink
+	var dispatchSink ingest.Sink = sink
+	if o.holdSink {
+		held = &heldSink{inner: sink, release: make(chan struct{})}
+		dispatchSink = held
+	}
+	dispatcher, err := NewDispatcher(DispatcherConfig{
+		Sink:      dispatchSink,
+		Resolver:  resolver,
+		Permalink: NewPermalinker(fixWorkspaceBaseURL),
+		LogSink:   log,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
 
 	stored := newFakeLister(o.storedItems...)
 	reconciler, err := NewReconciler(ReconcilerConfig{
@@ -238,6 +338,7 @@ func buildOrchRig(t *testing.T, opts ...func(*orchRigOpts)) *orchRig {
 		marks.seed(s.id, s.ts)
 	}
 	lister := newFakeEligibleLister(o.eligible...)
+	lister.holds = o.listerHolds
 
 	cfg := GapRepairerConfig{
 		Fetcher:    fetcher,
@@ -260,6 +361,7 @@ func buildOrchRig(t *testing.T, opts ...func(*orchRigOpts)) *orchRig {
 		reconciler: reconciler,
 		dispatcher: dispatcher,
 		sink:       sink,
+		held:       held,
 		marks:      marks,
 		histAPI:    histAPI,
 		lister:     lister,
@@ -278,6 +380,8 @@ type orchRigOpts struct {
 	markSeeds   []orchMarkSeed
 	storedItems []StoredItem
 	clock       func() time.Time
+	listerHolds []chan struct{}
+	holdSink    bool
 }
 
 func withEligible(chs ...Channel) func(*orchRigOpts) {
@@ -291,6 +395,17 @@ func withStored(items ...StoredItem) func(*orchRigOpts) {
 }
 func withClock(clk func() time.Time) func(*orchRigOpts) {
 	return func(o *orchRigOpts) { o.clock = clk }
+}
+
+// withListerHolds parks the i-th eligible-channel List call on
+// holds[i] (nil: that call is not held).
+func withListerHolds(holds ...chan struct{}) func(*orchRigOpts) {
+	return func(o *orchRigOpts) { o.listerHolds = holds }
+}
+
+// withHeldSink puts a heldSink in front of the rig's recordingSink.
+func withHeldSink() func(*orchRigOpts) {
+	return func(o *orchRigOpts) { o.holdSink = true }
 }
 
 // waitForOrch polls until check() returns true or the timeout elapses. Used
@@ -555,8 +670,12 @@ func TestGapRepairer_HWMNotAdvancedOnFailure(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// TestGapRepairer_GapCompleteTransitions — the three edges required
-// by the AC.
+// TestGapRepairer_GapCompleteTransitions — the edges required by the
+// AC: false before and at reconnect start, true after a clean pass,
+// and false again from a new OnConnect until the new pass's own
+// outcome. The "stays false when any channel fails" edge, with live
+// events buffered, is a case of
+// TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained.
 // ---------------------------------------------------------------------
 
 func TestGapRepairer_GapCompleteTransitions(t *testing.T) {
@@ -580,88 +699,54 @@ func TestGapRepairer_GapCompleteTransitions(t *testing.T) {
 		waitForOrch(t, 2*time.Second, "gapComplete true after clean pass", rig.repairer.GapRepairComplete)
 	})
 
-	t.Run("stays false when any channel fails", func(t *testing.T) {
-		t.Parallel()
-
-		hwmA, _ := parseTs(orchTsHWMA)
-		rig := buildOrchRig(t,
-			withEligible(
-				Channel{ID: orchChanIDA, Kind: KindPublicChannel},
-				Channel{ID: orchChanIDB, Kind: KindPublicChannel},
-			),
-			withMarks(orchMarkSeed{orchChanIDA, hwmA}),
-		)
-		// A succeeds, B fails.
-		rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
-		rig.histAPI.push(orchChanIDB, gapAPIStep{err: errors.New("B on fire")})
-
-		rig.repairer.OnConnect(context.Background())
-		// Wait until both channels have been attempted; gapComplete must
-		// then be false.
-		waitForOrch(t, 2*time.Second, "B attempted", func() bool {
-			return len(rig.histAPI.callsFor(orchChanIDB)) > 0
-		})
-		// Poll for a short window to confirm gapComplete does NOT flip
-		// on: repair-goroutine scheduling can lag behind the last fetch.
-		time.Sleep(50 * time.Millisecond)
-		if rig.repairer.GapRepairComplete() {
-			t.Errorf("GapRepairComplete = true after a channel failure; want false")
-		}
-	})
-
 	t.Run("re-flips false on a new OnConnect after prior success", func(t *testing.T) {
 		t.Parallel()
 
-		hwmA, _ := parseTs(orchTsHWMA)
-		rig := buildOrchRig(t,
-			withEligible(Channel{ID: orchChanIDA, Kind: KindPublicChannel}),
-			withMarks(orchMarkSeed{orchChanIDA, hwmA}),
-		)
-		// Two connect cycles: script two empty responses.
-		rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
-		rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+		// Pass 1 succeeds and returns. The reconnect's pass 2 is held at
+		// the lister, buffers a live event, then fails on channel A: the
+		// flag reads false from the reconnect on, through pass 2's drain
+		// and after it, so pass 1's success never shows through. Runs in
+		// a synctest bubble (see the file comment, Waiting).
+		synctest.Test(t, func(t *testing.T) {
+			hold := make(chan struct{})
+			rig := buildOrchRig(t,
+				withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
+				withListerHolds(nil, hold),
+			)
+			rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+			rig.histAPI.push(orchChanIDA, gapAPIStep{err: errors.New("channel A history down")})
 
-		rig.repairer.OnConnect(context.Background())
-		waitForOrch(t, 2*time.Second, "first pass done", rig.repairer.GapRepairComplete)
-		// A second OnConnect should transition gapComplete back to false
-		// briefly. Because runRepair may race the assertion, we assert
-		// via a signal: gate the second fetch on a blocking API step
-		// so we can observe the "false" window deterministically.
+			events := make(chan socketmode.Event)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go rig.repairer.Run(ctx, events)
 
-		// Rebuild with a gated fetch for the second cycle.
-		gate := make(chan struct{})
-		rig2 := buildOrchRig(t,
-			withEligible(Channel{ID: orchChanIDA, Kind: KindPublicChannel}),
-			withMarks(orchMarkSeed{orchChanIDA, hwmA}),
-		)
-		rig2.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
-		rig2.repairer.OnConnect(context.Background())
-		waitForOrch(t, 2*time.Second, "first pass complete", rig2.repairer.GapRepairComplete)
-
-		// Now install a blocking step for the second call and connect.
-		rig2.histAPI.script[orchChanIDA] = []gapAPIStep{
-			{resp: gapResp(nil, false, "")},
-		}
-		// Replace the API's step for A with a gated one: wrap by
-		// intercepting through a small helper. Simpler: push a second
-		// step that is empty; OnConnect flips gapComplete false at the
-		// atomic Store call BEFORE runRepair runs.
-		_ = gate
-		rig2.repairer.OnConnect(context.Background())
-		// Observe the momentary false — poll briefly.
-		flippedFalse := false
-		deadline := time.Now().Add(500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if !rig2.repairer.GapRepairComplete() {
-				flippedFalse = true
-				break
+			rig.repairer.OnConnect(ctx)
+			synctest.Wait() // pass 1 returned
+			if !rig.repairer.GapRepairComplete() {
+				t.Fatalf("GapRepairComplete = false after a clean first pass; want true")
 			}
-			time.Sleep(1 * time.Millisecond)
-		}
-		if !flippedFalse {
-			t.Errorf("GapRepairComplete never re-flipped false on second OnConnect")
-		}
-		waitForOrch(t, 2*time.Second, "second pass complete", rig2.repairer.GapRepairComplete)
+
+			rig.repairer.OnConnect(ctx)
+			if rig.repairer.GapRepairComplete() {
+				t.Fatalf("GapRepairComplete = true right after a reconnect; want false")
+			}
+			synctest.Wait() // pass 2 parked in the lister
+			pushLiveText(events, orchLiveTextX)
+			synctest.Wait() // Run buffered the event
+			if rig.repairer.GapRepairComplete() {
+				t.Fatalf("GapRepairComplete = true while the reconnect's pass is in flight; want false")
+			}
+
+			close(hold)
+			synctest.Wait() // pass 2 returned
+			if rig.repairer.GapRepairComplete() {
+				t.Errorf("GapRepairComplete = true after the reconnect's pass failed; want false (the earlier success must not show through)")
+			}
+			if got, want := storedTexts(t, rig.sink), []string{orchLiveTextX}; !slices.Equal(got, want) {
+				t.Errorf("stored live events = %q, want %q (pass 2 drains its buffer even on failure)", got, want)
+			}
+		})
 	})
 }
 
@@ -725,133 +810,149 @@ func TestHealth_NilSources(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// TestGapRepairer_LiveEventsBufferedThenDrainedInOrder — the D4 rule.
+// TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained — the D4 rule
+// and b.1dy. Live events that arrive while a repair pass is in flight
+// are buffered, not dispatched; once the pass ends they are dispatched
+// in arrival order; and GapRepairComplete turns true only after the
+// last of them has been stored, and only if every channel repaired.
 //
-// Setup: a slow repair (fetcher blocked on a gate channel). We push
-// three live events through the events chan while repair is in flight,
-// assert they do NOT reach the sink, release the gate, and assert they
-// arrive in exact order after the repair completes.
+// Each case holds the pass at the eligible-channel lister, pushes its
+// live events (two, or one), releases the pass, and lets the drain park
+// in the first Sink.Emit, where the flag must still read false. The
+// case then releases the sink, or cancels the repair ctx (shutdown
+// mid-drain), and checks the flag and the stored events once the pass
+// has returned. With one event, the cancel lands during the last
+// dispatch: the buffer is then empty, but the event was not stored, so
+// the flag must stay false. Runs in a synctest bubble (see the file
+// comment, Waiting).
 // ---------------------------------------------------------------------
 
-func TestGapRepairer_LiveEventsBufferedThenDrainedInOrder(t *testing.T) {
+func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 	t.Parallel()
 
-	hwmA, _ := parseTs(orchTsHWMA)
-	// The fake historyAPI does not natively block; wrap it in a shim
-	// via a gated custom step. Simplest: replace the fetcher's API with
-	// a blocking wrapper. buildOrchRig owns the api; extract and reuse.
-	gate := make(chan struct{})
-	blockingAPI := &gatedHistoryAPI{inner: newFakeHistoryAPI(), gate: gate}
-	blockingAPI.inner.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+	chA := Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}
+	chB := Channel{ID: orchChanIDB, Name: orchChanNameB, Kind: KindPublicChannel}
+	emptyPage := gapAPIStep{resp: gapResp(nil, false, "")}
+	bothLive := []string{orchLiveTextX, orchLiveTextY}
 
-	// Build repairer manually to inject the gated API.
-	fetcher, err := NewGapFetcher(GapFetcherConfig{API: blockingAPI})
-	if err != nil {
-		t.Fatalf("NewGapFetcher: %v", err)
+	cases := []struct {
+		name     string
+		eligible []Channel
+		history  map[string]gapAPIStep
+		// live is the live events pushed while the pass is in flight.
+		live []string
+		// cancelDrain cancels the repair ctx while the first buffered
+		// event is parked in Sink.Emit, instead of releasing the sink.
+		cancelDrain  bool
+		wantComplete bool
+		wantStored   []string
+		wantAttempts int // Sink.Emit calls, parked or finished
+	}{
+		{
+			name:         "every channel repaired: complete once both buffered events are stored",
+			eligible:     []Channel{chA},
+			history:      map[string]gapAPIStep{orchChanIDA: emptyPage},
+			live:         bothLive,
+			wantComplete: true,
+			wantStored:   bothLive,
+			wantAttempts: 2,
+		},
+		{
+			name:         "no eligible channels (vacuous success): complete once both buffered events are stored",
+			live:         bothLive,
+			wantComplete: true,
+			wantStored:   bothLive,
+			wantAttempts: 2,
+		},
+		{
+			name:     "one channel failed: buffered events still stored, never complete",
+			eligible: []Channel{chA, chB},
+			history: map[string]gapAPIStep{
+				orchChanIDA: emptyPage,
+				orchChanIDB: {err: errors.New("channel B history down")},
+			},
+			live:         bothLive,
+			wantComplete: false,
+			wantStored:   bothLive,
+			wantAttempts: 2,
+		},
+		{
+			name:         "repair ctx cancelled mid-drain: rest of the buffer dropped, never complete",
+			eligible:     []Channel{chA},
+			history:      map[string]gapAPIStep{orchChanIDA: emptyPage},
+			live:         bothLive,
+			cancelDrain:  true,
+			wantComplete: false,
+			wantStored:   nil,
+			wantAttempts: 1,
+		},
+		{
+			name:         "repair ctx cancelled during the last buffered dispatch: buffer empty but event not stored, never complete",
+			eligible:     []Channel{chA},
+			history:      map[string]gapAPIStep{orchChanIDA: emptyPage},
+			live:         []string{orchLiveTextX},
+			cancelDrain:  true,
+			wantComplete: false,
+			wantStored:   nil,
+			wantAttempts: 1,
+		},
 	}
-	resolver := newFakeResolver().with(orchChanIDA, orchChanNameA, KindPublicChannel)
-	log := &bytes.Buffer{}
-	dispatcher, sink := buildDispatcher(t, resolver, nil, log)
-	stored := newFakeLister()
-	reconciler, err := NewReconciler(ReconcilerConfig{Dispatcher: dispatcher, Lister: stored, LogSink: log})
-	if err != nil {
-		t.Fatalf("NewReconciler: %v", err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				hold := make(chan struct{})
+				rig := buildOrchRig(t, withEligible(tc.eligible...), withListerHolds(hold), withHeldSink())
+				for id, step := range tc.history {
+					rig.histAPI.push(id, step)
+				}
+
+				events := make(chan socketmode.Event)
+				runCtx, stopRun := context.WithCancel(context.Background())
+				defer stopRun()
+				repairCtx, cancelRepair := context.WithCancel(context.Background())
+				defer cancelRepair()
+				go rig.repairer.Run(runCtx, events)
+
+				rig.repairer.OnConnect(repairCtx)
+				synctest.Wait() // pass parked in the lister
+				for _, text := range tc.live {
+					pushLiveText(events, text)
+				}
+				synctest.Wait() // Run handled every event
+				if n := rig.held.attemptCount(); n != 0 {
+					t.Fatalf("Sink.Emit called %d times while the repair pass was in flight; want 0 (live events must buffer)", n)
+				}
+
+				close(hold)
+				synctest.Wait() // pass repaired; drain parked in the first Emit
+				if n := rig.held.attemptCount(); n != 1 {
+					t.Fatalf("drain made %d Sink.Emit calls before parking; want 1", n)
+				}
+				if rig.repairer.GapRepairComplete() {
+					t.Fatalf("GapRepairComplete = true while buffered live events are still dispatching; want false")
+				}
+
+				if tc.cancelDrain {
+					cancelRepair()
+				} else {
+					close(rig.held.release)
+				}
+				synctest.Wait() // pass returned
+
+				if got := rig.repairer.GapRepairComplete(); got != tc.wantComplete {
+					t.Errorf("GapRepairComplete after the pass = %v, want %v", got, tc.wantComplete)
+				}
+				if got := storedTexts(t, rig.sink); !slices.Equal(got, tc.wantStored) {
+					t.Errorf("stored live events = %q, want %q (arrival order)", got, tc.wantStored)
+				}
+				if n := rig.held.attemptCount(); n != tc.wantAttempts {
+					t.Errorf("Sink.Emit calls = %d, want %d", n, tc.wantAttempts)
+				}
+			})
+		})
 	}
-	marks := newFakeMarks().seed(orchChanIDA, hwmA)
-	lister := newFakeEligibleLister(Channel{ID: orchChanIDA, Kind: KindPublicChannel})
-	repairer, err := NewGapRepairer(GapRepairerConfig{
-		Fetcher: fetcher, Reconciler: reconciler, Marks: marks,
-		Lister: lister, Dispatcher: dispatcher, LogSink: log,
-	})
-	if err != nil {
-		t.Fatalf("NewGapRepairer: %v", err)
-	}
-
-	// Run the repairer's event loop.
-	events := make(chan socketmode.Event, 8)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go repairer.Run(ctx, events)
-
-	// Start the repair; fetch blocks on the gate.
-	repairer.OnConnect(ctx)
-
-	// Push three live events while repair is in flight. Give the
-	// repair goroutine a moment to flip `repairing` first.
-	waitForOrch(t, 2*time.Second, "gate reached (repair in flight)", func() bool {
-		return blockingAPI.reached()
-	})
-	// Sanity: gapComplete is false while repair is in flight.
-	if repairer.GapRepairComplete() {
-		t.Fatalf("GapRepairComplete = true during repair; want false")
-	}
-
-	pushLive := func(text string) {
-		m := plainInnerMessage()
-		m.Text = text
-		events <- wrapEvent(m)
-	}
-	pushLive(orchLiveTextX)
-	pushLive(orchLiveTextY)
-	pushLive(orchLiveTextZ)
-
-	// Sleep briefly and assert nothing dispatched yet.
-	time.Sleep(50 * time.Millisecond)
-	if sink.callCount() != 0 {
-		t.Fatalf("Sink.Emit = %d during repair; want 0 (events must buffer)", sink.callCount())
-	}
-
-	// Release the gate → repair completes → buffer drains.
-	close(gate)
-	waitForOrch(t, 2*time.Second, "gapComplete true", repairer.GapRepairComplete)
-	waitForOrch(t, 2*time.Second, "3 events dispatched", func() bool { return sink.callCount() == 3 })
-
-	// Order preservation: the three NewItem events carry the exact
-	// texts in the exact order they were queued.
-	got := sink.snapshot()
-	wantOrder := []string{orchLiveTextX, orchLiveTextY, orchLiveTextZ}
-	for i, want := range wantOrder {
-		if got[i].NewItem == nil || got[i].NewItem.Text != want {
-			t.Errorf("event %d text = %+v, want %q", i, got[i].NewItem, want)
-		}
-		if got[i].Kind != ingest.KindNewItem {
-			t.Errorf("event %d kind = %q, want KindNewItem", i, got[i].Kind)
-		}
-	}
-}
-
-// gatedHistoryAPI wraps a fakeHistoryAPI and blocks on `gate` for the
-// first call so a test can observe the "repair in flight" window.
-type gatedHistoryAPI struct {
-	inner   *fakeHistoryAPI
-	gate    chan struct{}
-	once    sync.Once
-	entered chan struct{}
-	mu      sync.Mutex
-	hit     bool
-}
-
-func (g *gatedHistoryAPI) reached() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.hit
-}
-
-func (g *gatedHistoryAPI) GetConversationHistoryContext(ctx context.Context, params *slack.GetConversationHistoryParameters) (*slack.GetConversationHistoryResponse, error) {
-	g.mu.Lock()
-	g.hit = true
-	g.mu.Unlock()
-	// Block on gate then delegate. Only the first call blocks (once).
-	first := false
-	g.once.Do(func() { first = true })
-	if first {
-		select {
-		case <-g.gate:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return g.inner.GetConversationHistoryContext(ctx, params)
 }
 
 // ---------------------------------------------------------------------
@@ -998,52 +1099,6 @@ func TestGapRepairer_HWMOnlyKindDefinitenessMatrix(t *testing.T) {
 			t.Errorf("log missing MF1 proceed line; got %q", log.String())
 		}
 	})
-}
-
-// ---------------------------------------------------------------------
-// TestGapRepairer_EmptyEligibleSet_VacuousSuccessAndDrain — pins the
-// engineer's empty-set fix: OnConnect with zero eligible channels
-// flips GapRepairComplete true (vacuous success) AND still drains
-// live events buffered during the (instantaneous) repair.
-// ---------------------------------------------------------------------
-
-func TestGapRepairer_EmptyEligibleSet_VacuousSuccessAndDrain(t *testing.T) {
-	t.Parallel()
-
-	rig := buildOrchRig(t) // no eligible channels, no seeded marks
-
-	// Start Run first so live events can arrive during the repair
-	// window. finishRepair drains through the same dispatcher.
-	events := make(chan socketmode.Event, 4)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go rig.repairer.Run(ctx, events)
-
-	// Push a live event AFTER OnConnect so it lands in the buffer if
-	// repair is still flagged in-flight, or is dispatched immediately
-	// otherwise. Either path must terminate with the event delivered.
-	rig.repairer.OnConnect(ctx)
-	m1 := plainInnerMessage()
-	m1.Text = orchLiveTextX
-	m2 := plainInnerMessage()
-	m2.Text = orchLiveTextY
-	events <- wrapEvent(m1)
-	events <- wrapEvent(m2)
-
-	// Vacuous success: gapComplete flips true even with zero channels.
-	waitForOrch(t, 2*time.Second, "gapComplete true (empty eligible)", rig.repairer.GapRepairComplete)
-
-	// Live events arrive in order — the drain path AND the passthrough
-	// path both preserve order because both share the same mutex-guarded
-	// buffered slice.
-	waitForOrch(t, 2*time.Second, "2 events dispatched", func() bool { return rig.sink.callCount() == 2 })
-	got := rig.sink.snapshot()
-	if got[0].NewItem == nil || got[0].NewItem.Text != orchLiveTextX {
-		t.Errorf("event 0 = %+v, want text %q", got[0].NewItem, orchLiveTextX)
-	}
-	if got[1].NewItem == nil || got[1].NewItem.Text != orchLiveTextY {
-		t.Errorf("event 1 = %+v, want text %q", got[1].NewItem, orchLiveTextY)
-	}
 }
 
 // ---------------------------------------------------------------------

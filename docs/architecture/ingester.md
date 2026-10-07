@@ -1863,14 +1863,24 @@ the plain `Dispatcher.Run(ctx, tail.Events())` wiring:
    appended to an in-memory slice under `mu`; otherwise dispatched
    immediately via `Dispatcher.DispatchEvent`.
 3. When the repair goroutine finishes, `finishRepair` drains the
-   buffered slice **in arrival order** through `DispatchEvent`, then
-   flips `repairing` off — under the SAME mutex the `Run` append side
+   buffered slice **in arrival order** through `DispatchEvent`
+   (events buffered meanwhile join the drain), then, with the buffer
+   empty, flips `repairing` off — under the SAME mutex the `Run` append side
    uses. That interlock is what keeps a late-arriving live event from
    being dispatched before an earlier-arriving buffered event.
 4. `gapComplete` flips true iff every eligible channel repaired
-   successfully. A single per-channel failure leaves it false so the
-   composite health signal (§5) stays red until a later reconnect's
-   repair succeeds cleanly.
+   successfully (or no channel was eligible) AND the buffered live
+   events have all been dispatched. `finishRepair` sets it in the
+   same locked step that clears `repairing`, once the buffer is
+   empty, so `GapRepairComplete` never reads true while a buffered
+   event is still on its way to the sink, and a following
+   `OnConnect` (which takes the same lock) cannot be overwritten by
+   a late success. It never flips true when the repair ctx was
+   cancelled, whether the drain was cut short (the remaining buffered
+   events are dropped) or the cancel came during the last dispatch. A
+   single per-channel failure leaves it false so the composite
+   health signal (§5) stays red until a later reconnect's repair
+   succeeds cleanly.
 
 Per-channel failures do NOT abort the pass: the failing channel is
 logged, its HWM is left untouched, and the pass proceeds to the next
