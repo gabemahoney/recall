@@ -309,6 +309,20 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     stale membership prepared on the injected clock
     (`testkit.SlackPrepareClock`, then `SlackHarness.ServeState`),
     never by waiting.
+  - The harness runs the trailing rescan by default, as serve does:
+    the first rescan follows the first steady-state pass after `Load`
+    or `Restart`, and a later one becomes due only when the test moves
+    the harness clock by `rescan_period` between cycles. A test that
+    pins the per-cycle path alone (for example "an already-fetched
+    message is never re-delivered") sets `SlackOptions.NoRescan`;
+    status still shows the instance's rescan settings. Rescan tests use
+    the fake's rescan variant, `fakeslack.RescanScenario()` (messages
+    placed against `fakeslack.RescanWindow`, the default
+    `rescan_window`), and its source-change controls: `EditText`,
+    `MarkEdited` (marked `edited`, text unchanged), `DeleteMessage` and
+    `DeleteThread`. An in-window rescan case also runs with
+    `NoRescan` and asserts nothing reflected, so it fails without the
+    rescan.
 
   Where the fake's behaviour mirrors a
   documented Slack detail a connector test depends on (the package
@@ -338,6 +352,16 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     429, an armed 5xx, the token check, a per-conversation error, the
     method. A 429 or 5xx armed for the next N calls therefore hits
     exactly those N, even with a revoked token.
+  - `DeleteMessage` follows Slack's delete: a deleted reply is gone; a
+    deleted parent that still has replies stays as a tombstone (served
+    in history and at the head of its replies, subtype `tombstone`, no
+    author) and its replies stay; any other deleted message is gone.
+    A deleted message other than a tombstone is no
+    `conversations.replies` handle: naming it answers
+    `thread_not_found`.
+    `DeleteThread` removes a parent and all its replies at once, and
+    `conversations.replies` naming any of them answers
+    `thread_not_found`.
   - `RevokeToken` is permanent: a revoked token is never accepted
     again, and recovery needs a new run-time token passed to
     `AcceptToken`.

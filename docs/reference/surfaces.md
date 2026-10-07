@@ -1005,9 +1005,11 @@ disabled-mode warning on stderr; it carries it in its output.
 - **Connector health.** One entry per enabled instance, sorted by name: its
   state, the line of a `malformed_source` state, its last successful
   cycle, whether it is being rate limited and, for a `kind: slack`
-  instance, its thread-reply horizon (`thread_horizon`) and per-cycle
-  re-read window, D (`thread_reread_window`), and its DM-list warning with
-  the number of bots it concerns (`dm_list_warning`), when it has one.
+  instance, its thread-reply horizon (`thread_horizon`), per-cycle
+  re-read window, D (`thread_reread_window`), trailing-rescan window
+  (`rescan_window`) and rescan period (`rescan_period`), and its DM-list
+  warning with the number of bots it concerns (`dm_list_warning`), when it
+  has one.
   Every caller sees these.
   Admin also sees each instance's request counts per source method: the
   requests in the last 60 minutes and the busiest single minute among
@@ -1070,14 +1072,18 @@ The same status in JSON:
 }
 ```
 
-For a `kind: slack` instance `work` with a 30-day horizon and a 7-day re-read
-window, being rate limited after a recent successful cycle, the connector table
-gains three columns. They appear whenever an instance has thread windows or is
-rate limited, so a table of JSONL instances only keeps the four columns above:
+For a `kind: slack` instance `work` with a 30-day horizon, a 7-day re-read
+window and the default rescan settings (a 7-day window every 15 minutes),
+being rate limited after a recent successful cycle, the connector table gains
+five columns. `THREAD_HORIZON`, `REREAD_WINDOW` and `RATE_LIMITED` appear
+whenever an instance has thread windows or is rate limited; `RESCAN_WINDOW`
+and `RESCAN_PERIOD`, between `REREAD_WINDOW` and `RATE_LIMITED`, appear
+whenever an instance has a rescan window or period. A table of JSONL
+instances only keeps the four columns above:
 
 ```
-CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED
-work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       true
+CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED
+work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          true
 ```
 
 and its JSON entry is:
@@ -1089,7 +1095,9 @@ and its JSON entry is:
   "last_successful_cycle_at": "2026-10-05T11:59:30Z",
   "rate_limited": true,
   "thread_horizon": "720h0m0s",
-  "thread_reread_window": "168h0m0s"
+  "thread_reread_window": "168h0m0s",
+  "rescan_window": "168h0m0s",
+  "rescan_period": "15m0s"
 }
 ```
 
@@ -1105,7 +1113,7 @@ work       conversations.replies  18                        7
 work       users.info             9                         4
 ```
 
-and, in the entry, after `thread_reread_window`:
+and, in the entry, after `rescan_period`:
 
 ```json
 "request_counts": [
@@ -1124,8 +1132,8 @@ for an instance without a warning). It appears only when some instance has
 a warning:
 
 ```
-CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS
-work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       false         2
+CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS
+work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2
 ```
 
 and every caller's JSON entry ends with:
@@ -1222,6 +1230,8 @@ and the JSON excerpt:
 | `connectors[].rate_limited` | `true` while the instance is being rate limited: from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none. Shown whatever `state` is, since `backfilling`, `conversation_unavailable` or another error class outranks `rate_limited` there. Absent when not rate limited. Table: `RATE_LIMITED`, `true` or `false`. |
 | `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon`, as a Go duration (`720h0m0s` for 30 days): thread state is kept only for roots newer than it, and replies to threads older than it are not tracked ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `THREAD_HORIZON`. |
 | `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. After backfill, a new reply to a thread whose root is older than D reaches recall only if it is also sent to the channel ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `REREAD_WINDOW`. |
+| `connectors[].rescan_window` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_window`, as a Go duration (`168h0m0s` for the 7-day default). How far back the rescan re-reads messages and thread replies for source edits and deletes. Absent for a `kind: jsonl` instance. Table: `RESCAN_WINDOW`, `-` for an instance without one, a column present only when some instance has a rescan window or period. |
+| `connectors[].rescan_period` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_period`, how often each conversation is rescanned, as a Go duration (`15m0s` by default). An edit or delete inside the window shows within about this period plus one `cycle_interval`. Absent for a `kind: jsonl` instance. Table: `RESCAN_PERIOD`, under the same rule as `RESCAN_WINDOW`. |
 | `connectors[].request_counts` | Admin only: one entry per source method the instance called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method. Never per conversation. Absent for every other caller, and when the instance sent no request in the window. The counts are recorded at the end of each cycle, so during a cycle they do not yet include that cycle's requests. Table: the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. |
 | `connectors[].request_counts[].method` | The source method, for `kind: slack` the Web API method. |
 | `connectors[].request_counts[].last_60_minutes` | The method's requests in the window, every request counted whatever its answer. |
@@ -2274,8 +2284,9 @@ mode, mode warnings, config problem and connector health of
 [Connector deployment status](#connector-deployment-status). `recall
 serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
-same health. The connector entries' `thread_horizon` and
-`thread_reread_window`, like the set of enabled instances, come from each
+same health. The connector entries' `thread_horizon`,
+`thread_reread_window`, `rescan_window` and `rescan_period`, like the set of
+enabled instances, come from each
 process's own `connectors.yaml`, so after an edit to it without a serve
 restart the one-shot `recall status` shows the new values while serve still
 runs with, and reports, the old ones. `recall_status`'s `admin_secret.state` is the state `recall serve` read from

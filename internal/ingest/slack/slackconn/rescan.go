@@ -24,7 +24,11 @@ package slackconn
 //     whole seconds of that span as a top-level range (the next page
 //     re-reads the part second below them), so every reported bound
 //     sits on a whole second, as core's precision rule asks
-//     (ingest.PresenceReport). The last page reports down to From;
+//     (ingest.PresenceReport). The last page (has_more false and no
+//     next_cursor) reports down to From. A page that says there is more
+//     but holds no message inside its bounds ends the history pass and
+//     reports nothing: [From, its `latest`) was not read, so it is left
+//     for the next rescan, and its deletes wait until then;
 //   - when the history is read, the threads to rescan are listed: every
 //     root with thread state whose latest fetched reply is at or after
 //     From (parents older than the window included), and every thread
@@ -32,7 +36,8 @@ package slackconn
 //     the thread horizon. Each thread's replies in [From, Until) are
 //     read whole and reported as that root's thread range; a thread
 //     Slack no longer has (thread_not_found) is an empty range. A
-//     thread whose paging ends early reports nothing.
+//     thread whose paging ends early (more to read, by has_more or
+//     next_cursor, but no fresh cursor) reports nothing.
 //
 // Until is the rescan's start minus rescanLag, on a whole second, so a
 // message posted after a page was read (Slack's clock a little behind
@@ -236,7 +241,10 @@ func (c *Connector) rescanStep(ctx context.Context, conversationID string, st cu
 // message it does not skip (re-delivered whether or not recall holds
 // it), queues the thread parents inside the horizon and returns the
 // top-level presence of the whole seconds it read completely (nil when
-// it read none). It moves Before past the page, or sets HistoryDone.
+// it read none). It moves Before past the page, or sets HistoryDone:
+// when Slack has no more to send (reported down to From), or when it
+// has more but the page holds no message inside the bounds (nothing
+// reported, see the file comment).
 func (c *Connector) rescanHistoryPage(ctx context.Context, conversationID string, rs *rescanState) ([]ingest.Message, *ingest.PresenceReport, error) {
 	from, before := tsMicros(rs.From), tsMicros(rs.Before)
 	params := url.Values{
@@ -284,11 +292,23 @@ func (c *Connector) rescanHistoryPage(ctx context.Context, conversationID string
 		}
 	}
 
+	// Slack says it has more to send when either signal says so; only an
+	// answer with neither proves [From, Before) was read whole.
+	more := ans.HasMore || ans.ResponseMetadata.NextCursor != ""
 	var lo int64
 	switch {
-	case !ans.HasMore || minTS >= before:
+	case !more:
 		rs.HistoryDone = true
 		lo = from
+	case minTS >= before:
+		// More to read, but no message of the page lies inside the
+		// bounds, so there is nothing to move Before to. The history pass
+		// ends here and [From, Before) is left unreported: it was not
+		// read, so none of its items may be deleted. The next rescan
+		// reads it again. Ending the pass, not failing the step, keeps
+		// the rescan from sticking on this page.
+		rs.HistoryDone = true
+		lo = before
 	default:
 		// [minTS, before) was read completely. Report its whole seconds;
 		// the next page re-reads the part second below them. A page
@@ -412,8 +432,11 @@ func (c *Connector) rescanThread(ctx context.Context, conversationID string, rs 
 				present = append(present, msg.ID)
 			}
 		}
+		// The thread is read whole only when Slack signals no more by
+		// both has_more and next_cursor; more without a fresh cursor
+		// ends the paging early, and the thread reports nothing.
 		next := ans.ResponseMetadata.NextCursor
-		if !ans.HasMore {
+		if !ans.HasMore && next == "" {
 			whole = true
 			break
 		}

@@ -38,14 +38,25 @@ package slackconn_test
 //     starts on the second of a top-level message and of a reply a
 //     fraction past it deletes nothing when the source is unchanged and
 //     reflects their edits and deletes, while a message a quarter second
-//     before that second is never touched.
+//     before that second is never touched; and when a history page ends
+//     inside a second two posted messages share, the part second is not
+//     reported (nothing deleted when the source is unchanged) and an
+//     edit or delete of the message the next page reads is reflected;
+//   - Slack's paging signals, on answers the fake does not give (rewritten
+//     by answerShim): a history page that says there is more (has_more,
+//     or a next_cursor with has_more false) but holds no message inside
+//     its bounds deletes nothing, and the next whole rescan reflects a
+//     pending delete; a replies page with has_more false but a
+//     next_cursor is followed, so the thread is reported only once its
+//     paging ends.
 //
 // Every in-window case also runs with the rescan disabled
 // (SlackOptions.NoRescan) and then shows nothing reflected, so it fails
 // without the rescan. Bounds come from the configured rescan period and
 // config.DefaultConnectorCycleInterval; fixtures sit days clear of the
 // window's start and of the rescan's trailing minute, except in the
-// sub-second test, which places them on the range start on purpose.
+// sub-second tests, which place them on the range start or across a
+// history page boundary on purpose.
 //
 // Not here: the per-cycle path never re-delivering an edit inside D
 // (history_threads_test.go); core's render-on-change seam
@@ -58,8 +69,10 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -763,6 +776,390 @@ func TestRescan_SubSecondTSAtTheRangeStart(t *testing.T) {
 				}
 				if rep.PresenceDeleted != deleted[fakeslack.ChannelPublic] {
 					t.Errorf("presence deleted %d items; want %d", rep.PresenceDeleted, deleted[fakeslack.ChannelPublic])
+				}
+				wantFetchedDroppedBy(t, s, fetched, deleted)
+			})
+		}
+	}
+}
+
+// Messages TestRescan_SubSecondTSSecondSplitByAPageBoundary posts,
+// beyond the scenario: two in one second (splitLow, then splitHigh a
+// half second later) and two newer ones that, with splitHigh, fill the
+// rescan's first history page.
+const (
+	splitLow    fakeslack.MessageKey = "public-rescan-split-low"
+	splitHigh   fakeslack.MessageKey = "public-rescan-split-high"
+	splitNewer  fakeslack.MessageKey = "public-rescan-split-newer"
+	splitNewest fakeslack.MessageKey = "public-rescan-split-newest"
+)
+
+// TestRescan_SubSecondTSSecondSplitByAPageBoundary pins the history
+// pages' whole-second presence on ts like Slack's: two top-level
+// messages share one second (a quarter and three quarters past it) and
+// the rescan's first history page ends between them, so that page has
+// read their second only in part:
+//
+//   - with no source change, the rescan deletes nothing (the page does
+//     not report the part second, where the lower message would read as
+//     absent) and changes no stored item;
+//   - an edit and a delete of the lower message, which only the next
+//     page reads, are reflected, and the other three messages are kept
+//     unchanged.
+//
+// The edit and delete cases also run with the rescan disabled and then
+// reflect nothing. Assertions are on the stored items: search folds
+// messages this close together.
+func TestRescan_SubSecondTSSecondSplitByAPageBoundary(t *testing.T) {
+	t.Parallel()
+	posted := []fakeslack.MessageKey{splitLow, splitHigh, splitNewer, splitNewest}
+	type change int
+	const (
+		none change = iota
+		edit
+		del
+	)
+	cases := []struct {
+		name   string
+		change change
+		modes  []bool // noRescan values
+	}{
+		{"no source change", none, []bool{false}},
+		{"edit of the lower message", edit, []bool{false, true}},
+		{"delete of the lower message", del, []bool{false, true}},
+	}
+	for _, tc := range cases {
+		for _, noRescan := range tc.modes {
+			name := tc.name
+			if noRescan {
+				name += "/rescan disabled"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				s := rescanned(t, testkit.SlackOptions{NoRescan: noRescan}).Slack
+				post := func(k fakeslack.MessageKey, after time.Duration) {
+					s.Clock.Advance(after)
+					s.Fake.Post(t, fakeslack.Message{Key: k, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay,
+						Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(k)})
+				}
+				post(splitLow, time.Minute+250*time.Millisecond)
+				post(splitHigh, 500*time.Millisecond)
+				post(splitNewer, 2*time.Second)
+				post(splitNewest, time.Second)
+
+				// Premises: the two split messages share a second, carry
+				// sub-second ts, and only the two newer posts are newer than
+				// it in the conversation, so the first page (the fake's page
+				// size) ends on the higher one.
+				low, high := tsTime(t, s.Fake.MustTS(t, splitLow)), tsTime(t, s.Fake.MustTS(t, splitHigh))
+				second := low.Truncate(time.Second)
+				if low.Nanosecond() == 0 || high.Nanosecond() == 0 || high.Truncate(time.Second) != second || !low.Before(high) {
+					t.Fatalf("premise: %s at %v and %s at %v; want sub-second ts in one second, the first lower", splitLow, low, splitHigh, high)
+				}
+				if got := s.Fake.PageSize(); got != len(posted)-1 {
+					t.Fatalf("premise: fake page size %d; want %d, so the first page ends on %s", got, len(posted)-1, splitHigh)
+				}
+				sc := fakeslack.RescanScenario()
+				for _, m := range sc.Messages {
+					if m.Channel != fakeslack.ChannelPublic {
+						continue
+					}
+					if ts, ok := s.Fake.TS(t, m.Key); ok && !tsTime(t, ts).Before(second) {
+						t.Fatalf("premise: %s at %v is not older than the split second %v", m.Key, tsTime(t, ts), second)
+					}
+				}
+
+				// Store the posts on the per-cycle path, then change the source.
+				nextCycle(t, s)
+				s.DrainQueues(t)
+				stored := storedIn(t, s, fakeslack.ChannelPublic)
+				ingested := map[fakeslack.MessageKey]string{}
+				for _, k := range posted {
+					it, ok := stored[extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, k))]
+					if !ok {
+						t.Fatalf("premise: %s not stored after a cycle", k)
+					}
+					ingested[k] = it.Text
+				}
+				fetched := fetchedCounts(t, s)
+				var text string
+				switch tc.change {
+				case edit:
+					text = editTo(t, s, splitLow)
+				case del:
+					s.Fake.DeleteMessage(t, splitLow)
+				}
+				n := len(s.Fake.Requests())
+				reps := runFor(t, s, rescanBound(s))
+				reqs := s.Fake.Requests()[n:]
+
+				if !noRescan {
+					// The first page ended inside the split second: the walk
+					// moved on to that second's end, re-reading it.
+					latest := slackTS(second.Add(time.Second))
+					if !slices.ContainsFunc(requestsOf(reqs, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic),
+						func(q fakeslack.Request) bool { return q.Latest == latest && q.Oldest != "" }) {
+						t.Fatalf("premise: no rescan history request of %s up to latest %s:\n%+v",
+							fakeslack.ChannelPublic, latest, requestsOf(reqs, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic))
+					}
+				}
+
+				reflected := !noRescan
+				items := storedIn(t, s, fakeslack.ChannelPublic)
+				deleted := map[string]int{}
+				if tc.change == del && reflected {
+					deleted[fakeslack.ChannelPublic] = 1
+				}
+				for _, k := range posted {
+					id := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, k))
+					it, ok := items[id]
+					switch {
+					case k == splitLow && tc.change == del && reflected:
+						if ok {
+							t.Errorf("delete of %s (ts %s) not reflected: still stored", k, s.Fake.MustTS(t, k))
+						}
+					case !ok:
+						t.Errorf("%s (ts %s) is not stored; want it kept", k, s.Fake.MustTS(t, k))
+					case k == splitLow && tc.change == edit && reflected:
+						if it.Text != text {
+							t.Errorf("edit of %s not reflected: stored %q, want %q", k, it.Text, text)
+						}
+					default:
+						if it.Text != ingested[k] {
+							t.Errorf("%s stored %q; want the text at ingest %q", k, it.Text, ingested[k])
+						}
+					}
+				}
+				for id := range stored {
+					if _, ok := items[id]; !ok && (tc.change != del || !reflected || id != extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, splitLow))) {
+						t.Errorf("%s was deleted; want only the delete of %s", id, splitLow)
+					}
+				}
+				if got := presenceDeleted(reps); got != deleted[fakeslack.ChannelPublic] {
+					t.Errorf("presence deleted %d items; want %d", got, deleted[fakeslack.ChannelPublic])
+				}
+				wantFetchedDroppedBy(t, s, fetched, deleted)
+			})
+		}
+	}
+}
+
+// strayCursor is a next_cursor TestRescan_HistoryPageWithMoreButNothingInBounds
+// writes into a history answer that says has_more false. The rescan
+// pages history by `latest`, never by cursor, so it is never sent.
+const strayCursor = "rescan-history-cursor-never-followed"
+
+// TestRescan_HistoryPageWithMoreButNothingInBounds pins the guard on a
+// rescan history page on which Slack says there is more to send (by
+// has_more, or by a next_cursor with has_more false) but sends no
+// message inside the page's bounds, none at all or only messages
+// outside them. A source delete of an in-window top-level message is
+// pending; every conversations.history answer of the channel is
+// rewritten so for one rescan period plus a cycle:
+//
+//   - the rescan deletes nothing (its history pass read nothing, so it
+//     reports no range), every stored item stays, the pending delete is
+//     not reflected, fetched does not drop, and its thread pass still
+//     runs;
+//   - once Slack answers whole again, the next rescan reflects the
+//     pending delete and nothing else: the unread part heals.
+//
+// The per-cycle path reads the same rewritten answers and ingests
+// nothing from them. The heal's rescan-disabled counterpart is
+// TestRescan_InWindowEditsAndDeletesReflectedWithinThePeriodPlusOneCycle
+// ("top-level delete").
+func TestRescan_HistoryPageWithMoreButNothingInBounds(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		hasMore     bool
+		nextCursor  string
+		outOfBounds bool // messages at the request's oldest and latest, else none
+	}{
+		{"has_more, no message", true, "", false},
+		{"has_more, only messages outside the bounds", true, "", true},
+		{"next_cursor without has_more, no message", false, strayCursor, false},
+		{"next_cursor without has_more, only messages outside the bounds", false, strayCursor, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			shim := &answerShim{}
+			s := rescanned(t, testkit.SlackOptions{Client: shim.client}).Slack
+			if age := s.Clock.Now().Sub(tsTime(t, s.Fake.MustTS(t, fakeslack.MsgRescanTop))); age >= s.Config.Slack.RescanWindow {
+				t.Fatalf("premise: %s is %v old, outside the window %v", fakeslack.MsgRescanTop, age, s.Config.Slack.RescanWindow)
+			}
+			fetched := fetchedCounts(t, s)
+			stored := storedIn(t, s, fakeslack.ChannelPublic)
+			gone := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, fakeslack.MsgRescanTop))
+			// A pending in-window delete only a rescan history page sees.
+			s.Fake.DeleteMessage(t, fakeslack.MsgRescanTop)
+
+			var rewritten atomic.Int64
+			shim.arm(func(method string, form url.Values, ans map[string]any) {
+				if method != fakeslack.MethodConversationsHistory || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPublic {
+					return
+				}
+				msgs := []any{}
+				if tc.outOfBounds {
+					// At `oldest` and at `latest`: just outside both bounds.
+					for _, ts := range []string{form.Get(fakeslack.ParamOldest), form.Get(fakeslack.ParamLatest)} {
+						msgs = append(msgs, map[string]any{"type": "message", "user": fakeslack.UserDisplay,
+							"text": fakeslack.TokenPublic, "ts": ts})
+					}
+				}
+				ans["messages"] = msgs
+				ans["has_more"] = tc.hasMore
+				ans["response_metadata"] = map[string]any{"next_cursor": tc.nextCursor}
+				rewritten.Add(1)
+			})
+			n := len(s.Fake.Requests())
+			reps := runFor(t, s, rescanBound(s))
+			reqs := s.Fake.Requests()[n:]
+			shim.arm(nil)
+
+			if rewritten.Load() == 0 {
+				t.Fatalf("premise: no history answer of %s rewritten", fakeslack.ChannelPublic)
+			}
+			// Nothing the history pages return leads to a thread, so a
+			// replies request of the channel is the rescan's thread pass.
+			if len(requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic)) == 0 {
+				t.Errorf("no conversations.replies request of %s: the rescan's thread pass did not run", fakeslack.ChannelPublic)
+			}
+			if got := presenceDeleted(reps); got != 0 {
+				t.Errorf("presence deleted %d items over a history Slack did not send; want none", got)
+			}
+			if got, want := sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), sortedKeys(stored); !slices.Equal(got, want) {
+				t.Errorf("stored after the rescan\n%v\nwant unchanged\n%v", got, want)
+			}
+			wantDeleted(t, s, fakeslack.ChannelPublic, fakeslack.MsgRescanTop, false)
+			wantFetchedDroppedBy(t, s, fetched, nil)
+
+			// Slack answers whole again: the next rescan reads the part
+			// left unread and reflects the pending delete.
+			reps = runFor(t, s, rescanBound(s))
+			if got := presenceDeleted(reps); got != 1 {
+				t.Errorf("presence deleted %d items once Slack answers whole; want the pending delete only", got)
+			}
+			wantDeleted(t, s, fakeslack.ChannelPublic, fakeslack.MsgRescanTop, true)
+			delete(stored, gone)
+			if got, want := sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), sortedKeys(stored); !slices.Equal(got, want) {
+				t.Errorf("stored after the healing rescan\n%v\nwant\n%v", got, want)
+			}
+			wantFetchedDroppedBy(t, s, fetched, map[string]int{fakeslack.ChannelPublic: 1})
+		})
+	}
+}
+
+// rescanExtraReply is a reply
+// TestRescan_RepliesPageWithACursorButNoHasMore posts to MsgRescanThread
+// after the scenario's two, so the thread spans three pages of one
+// reply each, and two once one is deleted.
+const rescanExtraReply fakeslack.MessageKey = "public-rescan-thread-extra-reply"
+
+// TestRescan_RepliesPageWithACursorButNoHasMore pins the rescan's
+// thread paging on an answer Slack can send: a conversations.replies
+// page with has_more false but a next_cursor. At page size one,
+// MsgRescanThread's replies span several pages, and every answer of
+// that thread with more to send is rewritten to has_more false,
+// keeping its cursor:
+//
+//   - the rescan follows the cursor, so the thread is reported only
+//     once its paging really ends: with no source change it deletes
+//     nothing (a report after the first page would delete the replies
+//     on the later ones);
+//   - a reply deleted at the source is deleted, and the reply on the
+//     page after it is kept, with fetched dropping by exactly one.
+//
+// The delete case also runs with the rescan disabled and then reflects
+// nothing.
+func TestRescan_RepliesPageWithACursorButNoHasMore(t *testing.T) {
+	t.Parallel()
+	replies := []fakeslack.MessageKey{fakeslack.MsgRescanThreadReply, fakeslack.MsgRescanThreadSecondReply, rescanExtraReply}
+	const gone = fakeslack.MsgRescanThreadSecondReply
+	cases := []struct {
+		name  string
+		del   bool
+		modes []bool // noRescan values
+	}{
+		{"no source change", false, []bool{false}},
+		{"delete of a reply", true, []bool{false, true}},
+	}
+	for _, tc := range cases {
+		for _, noRescan := range tc.modes {
+			name := tc.name
+			if noRescan {
+				name += "/rescan disabled"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				shim := &answerShim{}
+				s := rescanned(t, testkit.SlackOptions{Client: shim.client, Fake: fakeslack.Options{PageSize: 1}, NoRescan: noRescan}).Slack
+				root := s.Fake.MustTS(t, fakeslack.MsgRescanThread)
+				s.Fake.Post(t, fakeslack.Message{Key: rescanExtraReply, Channel: fakeslack.ChannelPublic, Parent: fakeslack.MsgRescanThread,
+					User: fakeslack.UserDisplay, Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(rescanExtraReply)})
+				nextCycle(t, s)
+				s.DrainQueues(t)
+				stored := storedIn(t, s, fakeslack.ChannelPublic)
+				for _, k := range replies {
+					if _, ok := stored[extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, k))]; !ok {
+						t.Fatalf("premise: %s not stored after a cycle", k)
+					}
+				}
+				if age := s.Clock.Now().Sub(tsTime(t, s.Fake.MustTS(t, fakeslack.MsgRescanThreadReply))); age >= s.Config.Slack.RescanWindow {
+					t.Fatalf("premise: %s is %v old, outside the window %v", fakeslack.MsgRescanThreadReply, age, s.Config.Slack.RescanWindow)
+				}
+				fetched := fetchedCounts(t, s)
+				goneID := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, gone))
+				if tc.del {
+					s.Fake.DeleteMessage(t, gone)
+				}
+
+				var rewritten atomic.Int64
+				shim.arm(func(method string, form url.Values, ans map[string]any) {
+					if method != fakeslack.MethodConversationsReplies || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPublic ||
+						form.Get(fakeslack.ParamTS) != root {
+						return
+					}
+					if more, _ := ans["has_more"].(bool); more {
+						ans["has_more"] = false
+						rewritten.Add(1)
+					}
+				})
+				n := len(s.Fake.Requests())
+				reps := runFor(t, s, rescanBound(s))
+				reqs := s.Fake.Requests()[n:]
+				shim.arm(nil)
+
+				if !noRescan {
+					if rewritten.Load() == 0 {
+						t.Fatalf("premise: no replies answer of thread %s rewritten to has_more false with a cursor", root)
+					}
+					if !slices.ContainsFunc(requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic),
+						func(q fakeslack.Request) bool { return q.TS == root && q.Cursor != "" }) {
+						t.Errorf("the rescan did not follow the next_cursor of thread %s", root)
+					}
+				}
+
+				reflected := tc.del && !noRescan
+				deleted := map[string]int{}
+				if reflected {
+					deleted[fakeslack.ChannelPublic] = 1
+				}
+				items := storedIn(t, s, fakeslack.ChannelPublic)
+				for id := range stored {
+					_, ok := items[id]
+					switch {
+					case reflected && id == goneID:
+						if ok {
+							t.Errorf("delete of %s (%s) not reflected: still stored", gone, id)
+						}
+					case !ok:
+						t.Errorf("%s was deleted; want it kept", id)
+					}
+				}
+				if got := presenceDeleted(reps); got != deleted[fakeslack.ChannelPublic] {
+					t.Errorf("presence deleted %d items; want %d", got, deleted[fakeslack.ChannelPublic])
 				}
 				wantFetchedDroppedBy(t, s, fetched, deleted)
 			})

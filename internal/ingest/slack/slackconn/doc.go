@@ -218,7 +218,10 @@
 // window, and replies under parents beyond the horizon, are never
 // rescanned. A step interrupted by an error, a gate refusal or a page
 // core could not store reports nothing for its unfinished part, and
-// the rescan is finished in a later cycle.
+// the rescan is finished in a later cycle. A history page on which
+// Slack says it has more but sends no message inside the bounds ends
+// the rescan's history pass without reporting the part not yet read,
+// which the next rescan reads again.
 //
 // # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
 //
