@@ -13,7 +13,6 @@ package testkit
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -406,9 +405,7 @@ func sleepBinary(t *testing.T) string {
 		t.Fatalf("look up sleep: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "recall-sleep")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec "+sleep+" 300\n"), 0o700); err != nil {
-		t.Fatalf("write sleep binary: %v", err)
-	}
+	writeStandIn(t, path, "#!/bin/sh\nexec "+sleep+" 300\n")
 	return path
 }
 

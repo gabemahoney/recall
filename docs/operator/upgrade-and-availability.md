@@ -22,8 +22,12 @@ database and enters upgrade mode when they differ.
 
 During the upgrade window, both the query path and the ingest path are
 `not_operational`. All queries and ingest calls are refused with the reason
-`upgrade in progress: re-embedded X of Y`. The Slack tail disconnects for the
-duration. Progress is visible via `recall status` (CLI) or `recall_status` (MCP).
+`upgrade in progress: re-embedded X of Y`, or the bare
+`upgrade in progress` for callers the counts are withheld from (see
+[Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The Slack
+tail disconnects for the duration, and connector instances store no
+messages. Progress is visible via `recall status` (CLI) or `recall_status`
+(MCP).
 
 ### Preconditions
 
@@ -105,6 +109,22 @@ While the upgrade is running:
   ```
   or the equivalent `recall_status` MCP tool against a running `recall serve`.
   Progress is shown as `upgrade: re-embedded X of Y`.
+- **In a connector deployment the counts are admin-only.** Every other
+  caller sees `upgrade: in progress` and the bare reason
+  `upgrade in progress`, in status and in its query and annotate refusals
+  ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). Run the
+  status command as admin
+  ([Admin through the CLI](setup.md#admin-through-the-cli)) to watch the
+  progress.
+- **Connector instances** keep cycling but store no messages: polling and
+  backfill fetch nothing, and no cursor moves. Membership snapshots and
+  poster refresh are not gated and run in every cycle, so a long upgrade
+  never by itself makes a conversation's membership stale or a poster's
+  name out of date. A refused message is not a failure and not an error
+  class. Details are in
+  [ingester architecture §7.1](../architecture/ingester.md#71-connector-instances).
+- **Poster and membership reads** keep answering
+  ([Poster and membership reads keep answering](#poster-and-membership-reads-keep-answering)).
 - **Standalone CLI** — a `recall query` or `recall annotate` launched in
   a separate terminal while `recall serve` is running the upgrade in another
   process will also refuse with the upgrade reason. The upgrade gate is
@@ -125,6 +145,9 @@ When the upgrade completes:
   ```
 - Both paths return to `operational`.
 - The Slack tail reconnects and runs gap repair.
+- Connector instances resume message ingest at their next cycle, from their
+  stored cursors. A page cut short by the window is fetched again;
+  re-delivery is idempotent, so that is harmless.
 - Old-model vectors are deleted from the database.
 - After this point, no query can be satisfied by an old-model vector.
 
@@ -214,7 +237,49 @@ ingest availability gate runs the same probes, except `supervisor` and
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
-### Poster reads keep answering
+Status answers every caller and never refuses; in a connector deployment
+and under a config problem, what it shows depends on the caller. The tiers
+and fields are in
+[Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
+
+### Connector health and backfilling
+
+In a connector deployment, status shows each enabled instance's health:
+its state (`ok`, `backfilling`, or an error class such as `auth` or
+`rate_limited`) and the end of its last successful cycle. Health is
+per instance and names no conversation, so every caller sees the same.
+
+- **Backfilling is healthy.** An instance reports `backfilling` while any
+  of its conversations is still backfilling. Backfill alone never makes the
+  ingest path `not_operational`: an instance with a recent successful cycle
+  is healthy whatever its backfill state.
+- **Per-conversation progress is in the rows.** Each conversation a caller
+  can see has a row whose `backfill` reads `in_progress` until its backfill
+  reaches the present, then `complete`, with its fetched and stored counts
+  ([Caller-scoped status](../reference/surfaces.md#caller-scoped-status)).
+- **What does make the ingest path `not_operational`:** an enabled
+  instance in `auth` error, or one with no successful cycle within 5
+  minutes. The texts are under [Reason strings](#reason-strings).
+
+### Upgrade counts are admin-only
+
+The upgrade's done and total counts reach only admin and open mode. In a
+connector deployment and under a config problem, every other caller sees
+the bare `upgrade in progress`:
+
+| Where | Admin and open mode | Every other caller |
+|-------|---------------------|--------------------|
+| Status table | `upgrade: re-embedded X of Y` | `upgrade: in progress` |
+| Status JSON `upgrade` | `{"in_progress": true, "done": X, "total": Y}` | `{"in_progress": true}` |
+| Path reasons in status | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
+| Query refusals (every mode, fresh and continued) and annotate's ingest refusal | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
+
+Before the upgrade has counted its work (total 0), everyone sees the bare
+reason. In a connector deployment, monitor the upgrade by running
+`recall status` as admin
+([Admin through the CLI](setup.md#admin-through-the-cli)).
+
+### Poster and membership reads keep answering
 
 `recall poster list|get|lookup` and `recall_poster_list|get|lookup` answer
 whenever the database is readable. Embedder, chunker, tail, connector and
@@ -226,6 +291,14 @@ missing while the database holds instance data; `visibility.yaml` invalid;
 or the pair breaking the cross-file rule), `recall serve` does not start, so
 only the CLI commands answer until the problem is fixed. See
 [Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging).
+
+The membership reads (`recall poster conversations`,
+`recall conversation members` and their MCP tools) answer on the same terms
+throughout an upgrade and while either path is `not_operational`. They
+differ in one way: they pass the caller check of a connector deployment, so
+a refused caller is refused in any state, and under a config problem every
+caller is refused. See
+[Membership availability and logging](../reference/surfaces.md#membership-availability-and-logging).
 
 ### All query modes fail together
 
@@ -240,7 +313,7 @@ while semantic is broken.
 | Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. Does not apply when at least one connector instance is configured (enabled or not) and the legacy Slack tail is [not configured](#when-the-legacy-slack-tail-is-configured). |
-| Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`. The `upgrade` field in the status JSON carries `{in_progress, done, total}`. |
+| Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
 | SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
 
 ### Chunker-down: pipeline not draining, not events dropped
@@ -261,8 +334,8 @@ The exact reason strings emitted are:
 | Chunker down | `chunking backend unavailable` |
 | Tail down | `ingest tail unavailable` |
 | Database unavailable | `database unavailable` |
-| Upgrade in progress (no count yet) | `upgrade in progress` |
-| Upgrade in progress (with count) | `upgrade in progress: re-embedded X of Y` |
+| Upgrade in progress (no count yet, or counts withheld from the caller) | `upgrade in progress` |
+| Upgrade in progress (with count; admin and open mode only) | `upgrade in progress: re-embedded X of Y` |
 | Connector instance in auth error | `connector instance "<name>": auth error` |
 | Connector instance with no successful cycle within 5 minutes, no health recorded | `connector instance "<name>": no successful cycle within 5 minutes` |
 | Connector instance with no successful cycle within 5 minutes, health recorded | `connector instance "<name>": no successful cycle within 5 minutes (state <state>)` |
@@ -303,6 +376,8 @@ query-refusal gate uses the same constants as the status surface, so
 
 ### JSON shape
 
+During an upgrade, as admin or in open mode:
+
 ```json
 {
   "query": {
@@ -321,13 +396,35 @@ query-refusal gate uses the same constants as the status surface, so
 }
 ```
 
-`reason` is omitted from the JSON when the path is `operational` (JSON
-`omitempty`). `upgrade` is omitted when no upgrade is in progress.
+Every other caller in a connector deployment, or under a config problem,
+gets the bare reason and the `upgrade` block without counts:
+
+```json
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "upgrade in progress"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "upgrade in progress"
+  },
+  "upgrade": {
+    "in_progress": true
+  }
+}
+```
+
+(The connector-deployment fields that follow are left out of both
+examples.) `reason` is omitted from the JSON when the path is `operational`
+(JSON `omitempty`). `upgrade` is omitted when no upgrade is in progress.
 `supervisor` is present only when a supervisor has written its state to the
 queried state directory; its fields are in the
 [surface reference](../reference/surfaces.md#supervisor-block). `mode`,
-`mode_warnings`, `config_problem`, `admin_secret` and `connectors` are
-present only in a connector deployment or under a config problem; see
-[Connector deployment status](../reference/surfaces.md#connector-deployment-status).
+`mode_warnings`, `config_problem`, `admin_secret`, `connectors`, `caller` and
+`conversations` are present only in a connector deployment or under a config
+problem; see
+[Connector deployment status](../reference/surfaces.md#connector-deployment-status)
+and [Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
 
 `state` serializes as exactly `"operational"` or `"not_operational"`.

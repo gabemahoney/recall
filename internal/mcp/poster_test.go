@@ -655,3 +655,36 @@ func TestPosterMCP_CursorErrorWordedLikeQuery(t *testing.T) {
 		t.Errorf("cursor-error wording differs after the tool name:\n poster list: %q\n query:       %q", p, q)
 	}
 }
+
+// membershipCallerSentence is the closing sentence both membership tools'
+// advertised descriptions carry: the SR-11.3 caller gate's refusals.
+const membershipCallerSentence = "Conversation membership is protected: in a connector deployment with enforcement on, " +
+	"an undeclared or unrecognized caller is refused, and without visibility.yaml every caller but admin is refused " +
+	"(visibility config missing); while a recall config file is invalid, every caller is refused, admin included."
+
+// TestPosterMCP_MembershipDescriptionsEndWithCallerSentence pins that
+// recall_poster_conversations and recall_conversation_members, as
+// advertised over tools/list, both end with the caller sentence.
+func TestPosterMCP_MembershipDescriptionsEndWithCallerSentence(t *testing.T) {
+	session, _ := newEnforcementSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	descriptions := make(map[string]string, len(res.Tools))
+	for _, tool := range res.Tools {
+		descriptions[tool.Name] = tool.Description
+	}
+	for _, name := range []string{posterConversationsToolName, conversationMembersToolName} {
+		desc, ok := descriptions[name]
+		if !ok {
+			t.Errorf("%s not advertised", name)
+			continue
+		}
+		if !strings.HasSuffix(desc, " "+membershipCallerSentence) {
+			t.Errorf("%s description does not end with the caller sentence:\n%s", name, desc)
+		}
+	}
+}

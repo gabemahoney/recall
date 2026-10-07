@@ -229,7 +229,8 @@ two refreshes.
 The latch is stored in its own table (migration 009). Any recall
 process that evaluates a valid configuration whose `connectors.yaml`
 declares at least one instance sets it: serve at start, and one-shot
-`query`, `annotate` and `status` on every invocation. Setting it again
+`query`, `annotate`, `status` and the membership reads (`poster
+conversations`, `conversation members`) on every invocation. Setting it again
 changes nothing; its time is the first set. The poster reads'
 disabled-mode check, the admin check on every `recall ingest …`
 command, and the operator's secrets-exposure check evaluate read-only
@@ -258,8 +259,8 @@ or disabled (an invalid file that says `enforce: false` included), and:
   formatter line, and exits 1. No invocation-log row is written and
   the database is unchanged (a read-only probe may leave empty
   `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
-- **CLI `query` and `annotate`** refuse with that text, for every
-  caller, admin included (step 1 below).
+- **CLI `query`, `annotate` and the membership reads** refuse with that
+  text, for every caller, admin included (step 1 below).
 - **Poster reads** (`recall poster list|get|lookup`) keep working.
 - **`status`** exits 0 and reports mode `undetermined` and the config
   problem, so an operator can see what to fix. It still fails, like a
@@ -941,26 +942,11 @@ ignored, no caller block or conversation row is added, and the upgrade
 counts stay. Apart from the supervisor block, open-mode status is
 unchanged by everything in this section.
 
-In a **connector deployment**, and under a **config error**, every
-caller sees the service-level elements: the query and ingest path
-states and reasons, the supervisor block, the mode, its warnings, any
-config problem (including `visibility config missing`), the admin
-secret's state, per-instance connector health and the upgrade
-in-progress flag. Each caller also gets a caller block, and some get
-conversation rows:
+The caller-facing tiers and fields are stated once, in
+[Caller-scoped status](../reference/surfaces.md#caller-scoped-status);
+this section records how they are decided in a **connector deployment**
+and under a **config error**:
 
-| Tier | Caller block | Conversation rows | Admin-only fields |
-|------|--------------|-------------------|-------------------|
-| Refused or undeclared (enforced, visibility config missing, config error) | `missing` when nothing is declared, `not_recognized` for every other declaration | None | Withheld |
-| Accepted (enforced, `visibility.yaml` present) | `accepted`, with poster ID, name and visible-conversation count | Its visible set only | Withheld |
-| Admin (every connector state, config error included) | `admin` | Every included conversation | Shown |
-| Disabled mode, non-admin | The identity result enforced mode would give: `missing`, `not_recognized` or `accepted` | Every included conversation | Withheld |
-
-- **A refused caller sees service-level health only.** A wrong admin
-  secret, an unknown, gone or non-allowlisted poster, a malformed ID
-  and any declaration under a config error or with `visibility.yaml`
-  missing all read `not_recognized`, byte-identical to each other.
-  Status names no refusal cause.
 - **Admin is checked first.** Status compares the declaration with
   the admin secret before anything else, so admin sees every row under
   a config error or with `visibility.yaml` missing. Message reads still
@@ -969,6 +955,11 @@ conversation rows:
 - **Disabled mode.** Everyone sees every row, as everyone reads
   everything (§2a). Status still resolves a non-admin declaration, only
   to report the identity it would have in enforced mode.
+- **`not_recognized` is byte-identical across causes.** A wrong admin
+  secret, an unknown, gone or non-allowlisted poster, a malformed ID
+  and any non-admin declaration under a config error or with
+  `visibility.yaml` missing all read `not_recognized`, identical to each
+  other. Status names no refusal cause.
 
 ### The caller block
 
@@ -1057,7 +1048,7 @@ One core implementation serves both surfaces
 ([`internal/core`](../../internal/core/membership.go)), over the store
 reads in [`internal/store`](../../internal/store/memberships_read.go).
 The caller-facing shapes are in
-[Poster records](../reference/surfaces.md#poster-records).
+[Conversation membership](../reference/surfaces.md#conversation-membership).
 
 Poster records (list, get, lookup) stay open to every caller (§12).
 Membership is the protected part: who is in which conversation is

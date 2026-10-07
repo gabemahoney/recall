@@ -16,8 +16,12 @@ package core
 // Unlike poster records (poster_read.go, SR-8.3), membership answers only
 // within the caller's visible set: the same set its message reads see.
 // Every entry point takes a required Visibility and the request's caller
-// declaration, and runs the shared caller gate (access.go) first, before
-// validation, cursor decode and any read but the gate's own. Surfaces
+// declaration. The bindings validate first, through the exposed
+// ValidatePosterConversationsRequest / ValidateConversationMembersRequest,
+// so a malformed request is rejected before any gate runs. For a
+// well-formed request the entry point runs the shared caller gate
+// (access.go) first, before its own re-validation, cursor decode and any
+// read but the gate's own. Surfaces
 // pass GatedVisibility(deployment), so the SR-11.3 steps apply in order:
 // a config error refuses every caller, admin included; admin proceeds
 // over everything; a connector deployment without visibility.yaml

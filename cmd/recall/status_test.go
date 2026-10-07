@@ -1786,6 +1786,27 @@ func TestStatusCLI_HelpAddsCallerScopeSentence(t *testing.T) {
 	}
 }
 
+// statusHelpUpgradeReasonSentence is how `recall status --help` words
+// the upgrade reason: the progress fraction only in open mode and for
+// admin, the bare reason for everyone else (SR-14.2 count redaction).
+const statusHelpUpgradeReasonSentence = "When an upgrade is in progress the reason includes the re-embed progress fraction " +
+	"in open mode and for admin; any other caller in a connector deployment, or while a recall config file is invalid, " +
+	"sees the bare \"upgrade in progress\" reason."
+
+// TestStatusCLI_HelpScopesUpgradeReasonSentence pins the upgrade-reason
+// sentence of `recall status --help`, so it states the redaction rather
+// than promising the fraction to every caller.
+func TestStatusCLI_HelpScopesUpgradeReasonSentence(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := run(t, "status", "--help")
+	if code != 0 {
+		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, statusHelpUpgradeReasonSentence) {
+		t.Fatalf("recall status --help lacks the scoped upgrade-reason sentence:\n%s", stdout)
+	}
+}
+
 // Caller-scoped blocks (SR-14.2). The cases below carry a caller block
 // and, for an accepted caller, admin and a disabled-mode caller,
 // conversation rows; an accepted caller's upgrade counts are withheld.

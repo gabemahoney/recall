@@ -1357,3 +1357,28 @@ func TestMembershipCLI_CursorRejectsFreshInputs(t *testing.T) {
 		})
 	}
 }
+
+// membershipCallerHelpPS is the caller paragraph both membership
+// commands' --help carry: the SR-11.3 caller gate's refusals.
+const membershipCallerHelpPS = "Declare the caller with --principal or --principal-env. In a connector deployment " +
+	"with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every " +
+	"caller but admin is refused with \"visibility config missing\". While a recall config file is invalid, " +
+	"every caller is refused, admin included.\n"
+
+// TestMembershipCLI_HelpStatesCallerGate pins the caller paragraph in
+// the --help of both `recall poster conversations` and `recall
+// conversation members`.
+func TestMembershipCLI_HelpStatesCallerGate(t *testing.T) {
+	isolate(t)
+	for _, args := range [][]string{{"poster", "conversations"}, {"conversation", "members"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			code, stdout, stderr := run(t, append(args, "--help")...)
+			if code != 0 {
+				t.Fatalf("recall %s --help: exit %d, stderr %q", strings.Join(args, " "), code, stderr)
+			}
+			if !strings.Contains(stdout, membershipCallerHelpPS) {
+				t.Fatalf("recall %s --help lacks the caller paragraph:\n%s", strings.Join(args, " "), stdout)
+			}
+		})
+	}
+}

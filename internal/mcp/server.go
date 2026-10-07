@@ -1560,6 +1560,13 @@ func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn Poster
 	return renderPosterLookupPage(page)
 }
 
+// membershipCallerDescription is the membership tools' shared closing
+// sentence: the SR-11.3 caller gate's refusals as a tool caller meets
+// them.
+const membershipCallerDescription = "Conversation membership is protected: in a connector deployment with enforcement on, " +
+	"an undeclared or unrecognized caller is refused, and without visibility.yaml every caller but admin is refused " +
+	"(visibility config missing); while a recall config file is invalid, every caller is refused, admin included."
+
 // posterConversationsToolDescription and
 // conversationMembersToolDescription are the SR-8.7 membership tools'
 // manifest hints.
@@ -1571,7 +1578,7 @@ const posterConversationsToolDescription = "List the conversations where a poste
 	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
 	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
 	"A returned cursor resumes the same listing, is exclusive with every other parameter and resumes only this tool. " +
-	"Conversation membership is protected: a caller that is not recognized is refused."
+	membershipCallerDescription
 
 const conversationMembersToolDescription = "List the current members of a conversation you can see " +
 	"(the same conversations your message reads see; admin: any). conversation is <instance>:<native-conversation-id>. " +
@@ -1581,7 +1588,7 @@ const conversationMembersToolDescription = "List the current members of a conver
 	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
 	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
 	"A returned cursor resumes the same listing, is exclusive with every other parameter and resumes only this tool. " +
-	"Conversation membership is protected: a caller that is not recognized is refused."
+	membershipCallerDescription
 
 // posterConversationsInputSchema mirrors `recall poster conversations
 // <poster-id>`'s surface (SR-8.1): the positional is the CLI form of

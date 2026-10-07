@@ -73,6 +73,13 @@ func membershipDeployment(ctx context.Context, stateDir string, stderr io.Writer
 	return deployment, nil
 }
 
+// membershipCallerHelp is the shared caller paragraph of both commands'
+// long help: the SR-11.3 caller gate's refusals as the CLI meets them.
+const membershipCallerHelp = "Declare the caller with --principal or --principal-env. In a connector deployment " +
+	"with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every " +
+	"caller but admin is refused with \"visibility config missing\". While a recall config file is invalid, " +
+	"every caller is refused, admin included.\n"
+
 // membershipPagingHelp is the shared pagination paragraph of both
 // commands' long help; positional names the command's positional.
 func membershipPagingHelp(positional string) string {
@@ -117,8 +124,7 @@ func newPosterConversationsCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			"<poster-id> is <instance>:<native-id>, for example work:U0EXAMPLE01. A malformed ID is rejected; an " +
 			"unknown poster gives an empty page.\n" +
 			"\n" +
-			"Declare the caller with --principal or --principal-env. In a connector deployment with enforcement on, " +
-			"an undeclared or unrecognized caller is refused.\n" +
+			membershipCallerHelp +
 			"\n" +
 			membershipPagingHelp("<poster-id>"),
 		Args:          cobra.MaximumNArgs(1),
@@ -234,8 +240,7 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			"reference is rejected. A conversation the caller cannot see and a conversation that does not exist " +
 			"both give the same empty page.\n" +
 			"\n" +
-			"Declare the caller with --principal or --principal-env. In a connector deployment with enforcement on, " +
-			"an undeclared or unrecognized caller is refused.\n" +
+			membershipCallerHelp +
 			"\n" +
 			membershipPagingHelp("<conversation-ref>"),
 		Args:          cobra.MaximumNArgs(1),
