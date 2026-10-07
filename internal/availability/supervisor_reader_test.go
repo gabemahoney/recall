@@ -805,6 +805,22 @@ func fifoWriterOpen(path string) error {
 	return syscall.Close(fd)
 }
 
+// attachFIFOWriter opens (and closes) a writer on the FIFO at path once a
+// reader is blocked in open on it, retrying while no reader is there yet
+// (ENXIO) until deadline. Attaching releases that reader.
+func attachFIFOWriter(path string, deadline time.Time) error {
+	for {
+		err := fifoWriterOpen(path)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.ENXIO) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // waitFIFOReaderGone waits until nothing holds the FIFO at path open for
 // reading, i.e. the read that opened it has returned and closed it.
 func waitFIFOReaderGone(path string, deadline time.Time) error {
@@ -849,19 +865,10 @@ func TestProbeSupervisor_BlockedReadTimesOutUnreadable(t *testing.T) {
 		if released {
 			return
 		}
-		// Attach a writer once the reader is blocked in open (ENXIO
-		// until then), then wait for the reader to finish.
 		deadline := time.Now().Add(5 * time.Second)
-		for {
-			err := fifoWriterOpen(path)
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, syscall.ENXIO) || time.Now().After(deadline) {
-				t.Errorf("release blocked supervisor read: %v", err)
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		if err := attachFIFOWriter(path, deadline); err != nil {
+			t.Errorf("release blocked supervisor read: %v", err)
+			return
 		}
 		if err := waitFIFOReaderGone(path, deadline); err != nil {
 			t.Errorf("release blocked supervisor read: %v", err)
@@ -887,7 +894,11 @@ func TestProbeSupervisor_BlockedReadTimesOutUnreadable(t *testing.T) {
 		t.Errorf("ProbeSupervisor took %v, want between the %v timeout and 2s", elapsed, timeout)
 	}
 
-	if err := fifoWriterOpen(path); err != nil {
+	// The probe returns at its deadline whether or not the abandoned read
+	// goroutine has been scheduled into open yet, so under load the
+	// reader may appear a little after the probe returns. A read that
+	// failed fast never opens the FIFO, so it still fails here.
+	if err := attachFIFOWriter(path, time.Now().Add(5*time.Second)); err != nil {
 		t.Fatalf("no reader blocked on the FIFO after ProbeSupervisor returned (%v); the verdict did not come from the timeout", err)
 	}
 	released = true
