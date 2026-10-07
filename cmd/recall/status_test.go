@@ -68,7 +68,11 @@ package main
 // where absent), after the deployment lines and before the supervisor
 // block. A status without the block (every open-mode and config-problem
 // case above) emits neither the key nor the table. `recall status
-// --help` keeps its text and adds the tail-rule sentence.
+// --help` keeps its text and adds the tail-rule sentence. A Slack
+// entry's thread windows, rate-limited flag, admin request counts and
+// DM-list warning add the table's extra columns and the admin-only
+// request and DM-list tables (the warning's count for every caller, its
+// poster IDs for admin only).
 //
 // Caller-scoped blocks (SR-14.2): a status carrying the caller block
 // (each state, an accepted caller with and without a name and with no
@@ -1823,17 +1827,24 @@ const statusHelpConnectorHealthSentence = "For a connector instance that tracks 
 	"every caller sees that thread-reply horizon, its per-cycle re-read window and whether it is being rate limited; " +
 	"admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute."
 
+// statusHelpDMListWarningSentence is the sentence the DM-list warning
+// (SR-5.3, SR-14.2; Epic 20) appended after the connector-health one.
+const statusHelpDMListWarningSentence = "When a configured DM list leaves out bots whose DM would otherwise be included, " +
+	"every caller sees that instance's DM-list warning with the number of bots; only admin sees their poster IDs."
+
 // TestStatusCLI_HelpAddsConnectorHealthSentence pins that `recall status
 // --help` appends the thread-window, rate-limit and request-count
-// sentence right after the caller-scope text.
+// sentence right after the caller-scope text, and the DM-list warning
+// sentence right after it.
 func TestStatusCLI_HelpAddsConnectorHealthSentence(t *testing.T) {
 	isolate(t)
 	code, stdout, stderr := run(t, "status", "--help")
 	if code != 0 {
 		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
 	}
-	if !strings.Contains(strings.Join(strings.Fields(stdout), " "), statusHelpCallerScopeSentence+" "+statusHelpConnectorHealthSentence) {
-		t.Fatalf("recall status --help lacks the connector-health sentence right after the caller-scope text:\n%s", stdout)
+	if !strings.Contains(strings.Join(strings.Fields(stdout), " "),
+		statusHelpCallerScopeSentence+" "+statusHelpConnectorHealthSentence+" "+statusHelpDMListWarningSentence) {
+		t.Fatalf("recall status --help lacks the connector-health and DM-list warning sentences right after the caller-scope text:\n%s", stdout)
 	}
 }
 
@@ -1842,14 +1853,20 @@ func TestStatusCLI_HelpAddsConnectorHealthSentence(t *testing.T) {
 // flag: the three extra columns for every row ("-" for an instance
 // without windows, the flag as true or false), and, only when an entry
 // carries request counts (admin), the request table right after it, one
-// row per instance and method in block order. Cutting both out leaves
-// the table of the same status without a block.
+// row per instance and method in block order. When an entry carries a
+// DM-list warning (SR-5.3), a last DM_LIST_WARNING_BOTS column holds its
+// bot count ("-" for an instance without one) for every caller, and only
+// when the warning carries poster IDs (admin) does the DM-list table
+// follow the request table, one row per instance and poster ID; without
+// a warning neither appears. Cutting the block out leaves the table of
+// the same status without a block.
 func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	last := connectorCycleAt
 	home, work := testkit.ConnectorsInstanceHome, testkit.ConnectorsInstanceWork
 	rateLimited := string(ingest.ClassRateLimited)
 	const horizon, reread = "2160h0m0s", "720h0m0s"
-	entries := func(admin bool) []availability.ConnectorStatus {
+	excluded := []string{testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot)}
+	entries := func(admin, warned bool) []availability.ConnectorStatus {
 		conns := []availability.ConnectorStatus{
 			{Name: home, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last},
 			{Name: work, State: rateLimited, LastSuccessfulCycleAt: &last, RateLimited: true, ThreadHorizon: horizon, ThreadRereadWindow: reread},
@@ -1860,21 +1877,36 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				{Method: "test.members", Last60Minutes: 4, BusiestMinute: 2},
 			}
 		}
+		if warned {
+			conns[1].DMListWarning = &availability.ConnectorDMListWarning{BotCount: len(excluded)}
+			if admin {
+				conns[1].DMListWarning.PosterIDs = excluded
+			}
+		}
 		return conns
 	}
 	header := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED\n" +
 		"home       ok            -     2026-10-05T09:30:15Z   -               -              false\n" +
 		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true\n"
+	warnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS\n" +
+		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -\n" +
+		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          2\n"
+	requests := "CONNECTOR  METHOD        REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE\n" +
+		"work       test.history  120                       9\n" +
+		"work       test.members  4                         2\n"
+	dmList := "CONNECTOR  DM_LIST_EXCLUDED_POSTER\n" +
+		"work       " + excluded[0] + "\n" +
+		"work       " + excluded[1] + "\n"
 	cases := []struct {
-		name      string
-		admin     bool
-		wantBlock string
+		name          string
+		admin, warned bool
+		columns       []string
+		wantBlock     string
 	}{
-		{"every caller: windows and flag, no request table", false, header},
-		{"admin: the request table follows", true, header +
-			"CONNECTOR  METHOD        REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE\n" +
-			"work       test.history  120                       9\n" +
-			"work       test.members  4                         2\n"},
+		{"every caller: windows and flag, no request table", false, false, testkit.ConnectorTableColumnsThreadWindows, header},
+		{"admin: the request table follows", true, false, testkit.ConnectorTableColumnsThreadWindows, header + requests},
+		{"every caller with a DM-list warning: the count column, no ID", false, true, testkit.ConnectorTableColumnsDMListWarning, warnedHeader},
+		{"admin with a DM-list warning: the DM-list table follows the request table", true, true, testkit.ConnectorTableColumnsDMListWarning, warnedHeader + requests + dmList},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1882,7 +1914,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				Query:      availability.PathStatus{State: availability.StateOperational},
 				Ingest:     availability.PathStatus{State: availability.StateOperational},
 				Mode:       availability.ModeEnforced,
-				Connectors: entries(tc.admin),
+				Connectors: entries(tc.admin, tc.warned),
 			}
 			var buf bytes.Buffer
 			if err := renderStatusTable(&buf, in); err != nil {
@@ -1892,13 +1924,13 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 			lines := strings.SplitAfter(out, "\n")
 			start := -1
 			for i, l := range lines {
-				if reflect.DeepEqual(strings.Fields(l), testkit.ConnectorTableColumnsThreadWindows) {
+				if reflect.DeepEqual(strings.Fields(l), tc.columns) {
 					start = i
 					break
 				}
 			}
 			if start < 0 {
-				t.Fatalf("no connector table header %v:\n%s", testkit.ConnectorTableColumnsThreadWindows, out)
+				t.Fatalf("no connector table header %v:\n%s", tc.columns, out)
 			}
 			end := start + strings.Count(tc.wantBlock, "\n")
 			if end > len(lines) {
@@ -1913,6 +1945,13 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 			}
 			if cut := strings.Join(lines[:start], "") + strings.Join(lines[end:], ""); cut != plain.String() {
 				t.Fatalf("table differs beyond the connector block\n--- cut ---\n%s\n--- without block ---\n%s", cut, plain.String())
+			}
+			if !tc.admin {
+				for _, id := range excluded {
+					if strings.Contains(out, id) {
+						t.Fatalf("a non-admin table names a DM-list poster ID:\n%s", out)
+					}
+				}
 			}
 		})
 	}

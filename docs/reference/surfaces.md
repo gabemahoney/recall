@@ -977,8 +977,8 @@ problem (an invalid `connectors.yaml` or `visibility.yaml`, a missing
 breaks the cross-file rule), status adds up to five service-level elements.
 In open mode none of them appears and the output is exactly as described
 above. They carry no conversation, poster or member identity and no secret,
-so every caller sees the same, apart from the connector request counts,
-which only admin sees. Status also adds a caller block and the
+so every caller sees the same, apart from the connector request counts and
+the poster IDs behind a DM-list warning, which only admin sees. Status also adds a caller block and the
 conversation rows that caller may see, described in
 [Caller-scoped status](#caller-scoped-status). Status never writes the
 disabled-mode warning on stderr; it carries it in its output.
@@ -1006,14 +1006,18 @@ disabled-mode warning on stderr; it carries it in its output.
   state, the line of a `malformed_source` state, its last successful
   cycle, whether it is being rate limited and, for a `kind: slack`
   instance, its thread-reply horizon (`thread_horizon`) and per-cycle
-  re-read window, D (`thread_reread_window`). Every caller sees these.
+  re-read window, D (`thread_reread_window`), and its DM-list warning with
+  the number of bots it concerns (`dm_list_warning`), when it has one.
+  Every caller sees these.
   Admin also sees each instance's request counts per source method: the
   requests in the last 60 minutes and the busiest single minute among
-  them, per instance and method, never per conversation. Present only in
+  them, per instance and method, never per conversation; and the poster
+  IDs behind each DM-list warning. Present only in
   a connector deployment with at least one enabled instance; omitted under
   a config problem and when the health cannot be read. Table: a
   `CONNECTOR` table after the mode line and before the supervisor block,
-  with `-` for an absent value, followed for admin by the request table.
+  with `-` for an absent value, followed for admin by the request table
+  and the DM-list table.
 
 In a connector deployment the ingest path is also `not_operational` when an
 enabled instance is in `auth` error, when it has had no successful cycle
@@ -1113,6 +1117,43 @@ and, in the entry, after `thread_reread_window`:
 ]
 ```
 
+When `dm_bots_only` leaves out two bots whose DM with the token owner would
+otherwise be included (`work:U0EXAMPLE04` and `work:U0EXAMPLE05`), every
+caller's connector table gains a last column, the warning's bot count (`-`
+for an instance without a warning). It appears only when some instance has
+a warning:
+
+```
+CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS
+work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       false         2
+```
+
+and every caller's JSON entry ends with:
+
+```json
+"dm_list_warning": {
+  "bot_count": 2
+}
+```
+
+Admin's view adds, after the request table, one row per instance and
+excluded bot:
+
+```
+CONNECTOR  DM_LIST_EXCLUDED_POSTER
+work       work:U0EXAMPLE04
+work       work:U0EXAMPLE05
+```
+
+and admin's entry carries the IDs:
+
+```json
+"dm_list_warning": {
+  "bot_count": 2,
+  "poster_ids": ["work:U0EXAMPLE04", "work:U0EXAMPLE05"]
+}
+```
+
 In disabled mode the table adds:
 
 ```
@@ -1185,6 +1226,9 @@ and the JSON excerpt:
 | `connectors[].request_counts[].method` | The source method, for `kind: slack` the Web API method. |
 | `connectors[].request_counts[].last_60_minutes` | The method's requests in the window, every request counted whatever its answer. |
 | `connectors[].request_counts[].busiest_minute` | The largest number of the method's requests in any single minute of the window. |
+| `connectors[].dm_list_warning` | The DM-list warning: `dm_bots_only` leaves out bots whose DM with the token owner would otherwise be included (each is in an allowlisted channel or on `dm_bots_add`, and its bot flag is true). Every caller sees it, refused and undeclared callers and disabled mode included. A bot in no allowlisted channel and on no list never counts. Absent when no bot is left out, including when `dm_bots_only` is unset or `dm_include` is `false`. It is the instance's last successful DM listing's: a cycle whose listing fails keeps it, so it survives a restart. Table: `DM_LIST_WARNING_BOTS`, the count or `-`, a column present only when some instance has a warning. |
+| `connectors[].dm_list_warning.bot_count` | The number of bots left out, at least 1. Every caller sees it. |
+| `connectors[].dm_list_warning.poster_ids` | Admin only: the left-out bots' poster IDs, ascending. Absent for every other caller, disabled mode included, because naming them would reveal that those DMs exist. Table: the `CONNECTOR DM_LIST_EXCLUDED_POSTER` table, after the request table. |
 
 | `problem` code | Problem text in `message` |
 |----------------|---------------------------|
@@ -1250,7 +1294,7 @@ adds a caller block for every caller, and conversation rows for some:
 | Declares nothing | `missing` | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | Withheld |
 | An [accepted caller](#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Withheld |
-| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` |
+| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
 
 - **Refused or undeclared callers see service-level health only.** A
   declaration reads `not_recognized` when it is not an accepted caller
@@ -2240,7 +2284,9 @@ differ until serve restarts.
 
 In a connector deployment the struct is scoped to the caller exactly as
 `recall status` is: the same caller block, conversation rows, admin-only
-`lag`, admin-only connector `request_counts` and upgrade-count redaction
+`lag`, admin-only connector `request_counts` and DM-list warning
+`poster_ids` (the warning and its `bot_count` reach every caller), and
+upgrade-count redaction
 ([Caller-scoped status](#caller-scoped-status)). The caller is declared
 through the `X-Recall-Principal` header, never a tool argument (see
 [MCP tools](#mcp-tools)); `recall_status` takes no arguments, never

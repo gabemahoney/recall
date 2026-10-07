@@ -40,7 +40,7 @@ package slackconn_test
 // list`, two-member visibility, and a DM that stops being polled, kept
 // and goes admin-only (test/acceptance's Slack DM file); the DM keys'
 // config parsing (internal/config/connectors_test.go); the dm_bots_only
-// warning (DMBotsOnlyExcluded, Task 3); the legacy refusal of a DM ID on
+// warning (dm_list_warning_test.go); the legacy refusal of a DM ID on
 // `channels` (conversations_test.go).
 
 import (

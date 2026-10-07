@@ -95,6 +95,14 @@ func (c *Connector) DMBotsOnlyExcluded() []string {
 	return append([]string(nil), c.onlyExcluded...)
 }
 
+// ListExcluded implements ingest.ListExclusionReporter with
+// DMBotsOnlyExcluded: the bots dm_bots_only leaves out whose DM with the
+// token owner would otherwise be included. The runner asks only after a
+// successful Conversations, so the set is that listing's.
+func (c *Connector) ListExcluded() []string {
+	return c.DMBotsOnlyExcluded()
+}
+
 // selectDMs applies the DM rule (SR-5.3) to the token owner's 1:1 DMs
 // and returns the included ones as dm descriptors, with no name, in
 // users.conversations' order. skip holds conversation IDs already
@@ -207,8 +215,8 @@ func (c *Connector) setDMs(partners map[string]string, onlyExcluded []string) {
 
 // selectionBotFlag returns a DM partner's bot flag, asking users.info
 // when DM selection has made no attempt about the partner in the current
-// poster-refresh epoch: so selection asks about a partner at most once
-// per full poster refresh period. The answer goes through the directory
+// poster-refresh epoch: so selection asks about a partner once after
+// each full poster refresh. The answer goes through the directory
 // of names (Connector.user, forced), so one users.info answer serves
 // selection and the cycle's later observed poster refresh and mention
 // lookups alike; a poster report is still made only for an ID the

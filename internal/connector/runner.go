@@ -100,6 +100,18 @@
 // operational (SR-4.3: a failure in one conversation never stops the
 // others).
 //
+// # List warning (SR-5.3)
+//
+// A connector that implements ingest.ListExclusionReporter is asked,
+// after EndCycle of a cycle whose listing succeeded and was recorded,
+// for the partners its listing left out only because an
+// operator-configured list does not name them. The cycle's health write
+// replaces the instance's stored list warning with them (as poster IDs
+// composed by core; none clears it). A cycle whose listing failed, or
+// that did not list (a StartCycle failure, a selection view that could
+// not be built, a wait to retry authentication), keeps the stored
+// warning. The partners are never logged and never reach health detail.
+//
 // # Health state
 //
 // The state recorded at the end of a cycle is, in this order of
@@ -371,6 +383,14 @@ type CycleReport struct {
 	// Condition is the connector's cycle condition
 	// (ingest.ConditionReporter), or nil. It does not fail the cycle.
 	Condition error
+	// ListExclusionsTaken reports that the cycle took the connector's
+	// list exclusions (ingest.ListExclusionReporter): the connector
+	// implements it and the cycle's listing succeeded. The cycle's health
+	// then replaces the stored list warning with ListExcluded, the native
+	// poster IDs the connector reported; otherwise the stored warning is
+	// kept and ListExcluded is nil.
+	ListExclusionsTaken bool
+	ListExcluded        []string
 	// RateLimited reports that the cycle met a rate limit.
 	RateLimited bool
 	// AuthWaiting reports that the cycle did not reach the connector's
@@ -439,7 +459,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	if err != nil {
 		r.abort(ctx, &rep, err)
-		r.endCycle(ctx, &rep)
+		r.endCycle(ctx, &rep, false)
 		return rep
 	}
 	ids := make([]string, 0, len(convs))
@@ -489,7 +509,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.backfill(ctx, &rep, ids, backfillDone, cursors)
 	}
 
-	r.endCycle(ctx, &rep)
+	r.endCycle(ctx, &rep, true)
 	if ctx.Err() != nil {
 		rep.Aborted = true
 		return rep
@@ -692,8 +712,11 @@ func (r *Runner) abort(ctx context.Context, rep *CycleReport, err error) {
 }
 
 // endCycle calls EndCycle and records its failure as instance-wide,
-// then takes the connector's cycle condition (ingest.ConditionReporter).
-func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
+// then takes the connector's cycle condition (ingest.ConditionReporter)
+// and, when listed reports that the cycle's listing succeeded and was
+// recorded, its list exclusions (ingest.ListExclusionReporter), which
+// recordHealth writes.
+func (r *Runner) endCycle(ctx context.Context, rep *CycleReport, listed bool) {
 	if err := r.conn.EndCycle(ctx); err != nil {
 		r.instanceError(rep, err)
 	}
@@ -702,6 +725,10 @@ func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
 			rep.Condition = c
 			r.noteError(rep, c)
 		}
+	}
+	if lr, ok := r.conn.(ingest.ListExclusionReporter); ok && listed {
+		rep.ListExclusionsTaken = true
+		rep.ListExcluded = lr.ListExcluded()
 	}
 }
 
@@ -712,11 +739,19 @@ func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
 // class and detail; else state, or rate_limited in place of ok when the
 // cycle met a rate limit. A cycle with no instance-wide failure is a
 // successful cycle. The rate-limited flag is the cycle's, whatever the
-// state.
+// state. The list warning is replaced only when the cycle took the
+// connector's list exclusions (CycleReport.ListExclusionsTaken), whatever
+// the state; otherwise the stored one is kept.
 func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state string) {
 	limited, limit := r.limitState()
 	rep.RateLimited = limited
-	h := core.HealthReport{State: state, FullPosterRefresh: rep.PosterRefresh == PosterRefreshFull, RateLimited: limited}
+	h := core.HealthReport{
+		State:               state,
+		FullPosterRefresh:   rep.PosterRefresh == PosterRefreshFull,
+		RateLimited:         limited,
+		ReplaceListExcluded: rep.ListExclusionsTaken,
+		ListExcluded:        rep.ListExcluded,
+	}
 	switch {
 	case rep.InstanceError != nil:
 		h.State = string(ingest.ClassOf(rep.InstanceError))

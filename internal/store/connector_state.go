@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -880,6 +881,12 @@ type ConnectorHealth struct {
 	// RateLimited reports that the instance is being rate limited (it
 	// has a 013 connector_rate_limits row).
 	RateLimited bool
+	// ListExcluded are the poster IDs behind the instance's list warning
+	// (its 014 connector_list_exclusions rows), ascending (bytewise): the
+	// partners its last successful conversation listing left out only
+	// because an operator-configured list does not name them. Nil when
+	// there are none.
+	ListExcluded []string
 }
 
 // HealthUpdate is one write of an instance's health.
@@ -898,6 +905,14 @@ type HealthUpdate struct {
 	// starts, at At) the instance's connector_rate_limits row, false
 	// deletes it.
 	RateLimited bool
+	// ReplaceListExcluded makes the write replace the instance's list
+	// warning posters (014 connector_list_exclusions) with ListExcluded;
+	// an empty ListExcluded clears them. False keeps the stored ones.
+	ReplaceListExcluded bool
+	// ListExcluded are poster IDs of the instance (`<instance>:<native>`,
+	// each parsed with ident.ParsePosterID; duplicates are stored once).
+	// Read only when ReplaceListExcluded is set.
+	ListExcluded []string
 	// At is when the update is made, recorded as the start of a rate
 	// limit that begins with it; zero means the wall clock.
 	At time.Time
@@ -911,13 +926,22 @@ func (u HealthUpdate) Now() time.Time {
 	return u.At
 }
 
-// UpdateConnectorHealth writes an instance's health.
+// UpdateConnectorHealth writes an instance's health. A list-excluded
+// poster ID that is not one of the instance's poster IDs rejects the
+// whole write (the error does not echo it).
 func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u HealthUpdate) error {
 	if strings.TrimSpace(u.State) == "" {
 		return fmt.Errorf("store.UpdateConnectorHealth: state is required")
 	}
 	if err := ident.ValidateInstanceName(instance); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
+	}
+	if u.ReplaceListExcluded {
+		for _, id := range u.ListExcluded {
+			if r, err := ident.ParsePosterID(id); err != nil || r.Instance != instance {
+				return fmt.Errorf("store.UpdateConnectorHealth: a list-excluded poster ID is not a poster ID of the instance")
+			}
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -950,6 +974,20 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 	if err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: rate limit: %w", err)
 	}
+	// The list warning's posters (014): replaced as a whole, only when
+	// the update carries them.
+	if u.ReplaceListExcluded {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM connector_list_exclusions WHERE instance = ?`, instance); err != nil {
+			return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+		}
+		for _, id := range u.ListExcluded {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)
+				ON CONFLICT(instance, poster_id) DO NOTHING`, instance, id); err != nil {
+				return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: commit: %w", err)
 	}
@@ -961,7 +999,7 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (ConnectorHealth, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
-			r.instance IS NOT NULL
+			r.instance IS NOT NULL, `+listExcludedColumn+`
 		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
 		WHERE h.instance = ?`, instance)
 	h, err := scanHealth(row)
@@ -979,7 +1017,7 @@ func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (Connec
 func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
-			r.instance IS NOT NULL
+			r.instance IS NOT NULL, `+listExcludedColumn+`
 		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
 		ORDER BY h.instance ASC`)
 	if err != nil {
@@ -1000,17 +1038,29 @@ func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, err
 	return out, nil
 }
 
+// listExcludedColumn is the health reads' column of the instance's list
+// warning posters (014): their poster IDs joined by newlines (which no
+// poster ID contains, ident.ValidateNative), or NULL when there are
+// none. It is part of the health statement, so a read sees the posters
+// and the health of one write.
+const listExcludedColumn = `(SELECT group_concat(e.poster_id, char(10)) FROM connector_list_exclusions e WHERE e.instance = h.instance)`
+
 func scanHealth(r rowScanner) (ConnectorHealth, error) {
 	var (
 		h                 ConnectorHealth
 		detail            sql.NullString
 		cycleAt, posterAt sql.NullInt64
 		limited           int64
+		excluded          sql.NullString
 	)
-	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt, &limited); err != nil {
+	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt, &limited, &excluded); err != nil {
 		return ConnectorHealth{}, err
 	}
 	h.RateLimited = limited != 0
+	if excluded.Valid && excluded.String != "" {
+		h.ListExcluded = strings.Split(excluded.String, "\n")
+		sort.Strings(h.ListExcluded)
+	}
 	h.ErrorDetail = detail.String
 	if cycleAt.Valid {
 		h.LastSuccessfulCycleAt = time.Unix(cycleAt.Int64, 0).UTC()

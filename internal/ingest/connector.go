@@ -352,15 +352,18 @@ type MessageRenderer interface {
 // refresh is not a full one), Posters, Fetch (polling, then backfill;
 // for a connector that implements MessageRenderer, core calls
 // RenderMessage while it stores each page's messages), and EndCycle
-// (then CycleCondition and TakeRequestCounts, for a connector that
-// implements ConditionReporter or RequestCounter). A ClassAuth failure
-// ends the cycle's remaining work (no further Membership, Posters or
-// Fetch), but that cycle still calls EndCycle and CycleCondition, unless
-// the failure was StartCycle's. From the next cycle on, the runner calls
-// none of StartCycle through EndCycle (nor CycleCondition) for the
-// instance, retries authentication at most once per auth retry interval
-// (see Reauthenticator) and resumes once a retry succeeds; it still
-// takes the request counts every cycle.
+// (then CycleCondition, ListExcluded and TakeRequestCounts, for a
+// connector that implements ConditionReporter, ListExclusionReporter or
+// RequestCounter; ListExcluded only when Conversations succeeded and
+// core recorded its listing). A ClassAuth failure ends the cycle's
+// remaining work (no further Membership, Posters or Fetch), but that
+// cycle still calls EndCycle and CycleCondition (and ListExcluded, when
+// Conversations succeeded and core recorded its listing), unless the
+// failure was StartCycle's. From the next cycle on, the
+// runner calls none of StartCycle through EndCycle (nor CycleCondition
+// or ListExcluded) for the instance, retries authentication at most once
+// per auth retry interval (see Reauthenticator) and resumes once a retry
+// succeeds; it still takes the request counts every cycle.
 //
 // # A read that fails part-way
 //
@@ -558,6 +561,31 @@ type ConditionReporter interface {
 	// CycleCondition returns the condition of the cycle that just ended,
 	// or nil. Its detail must never carry a conversation identity.
 	CycleCondition() *Error
+}
+
+// ListExclusionReporter is an optional interface for a Connector whose
+// selection applies an operator-configured list that can leave out a
+// partner whose conversation would otherwise be included (SR-5.3's list
+// warning): for example a list that, when set, limits included
+// conversations to the partners it names. Status warns while any partner
+// is excluded that way: every caller sees the warning and the number of
+// partners, and only admin sees their poster IDs (SR-14.2).
+//
+// The runner calls ListExcluded once per cycle, after EndCycle, and only
+// in a cycle whose Conversations succeeded (and whose listing core
+// recorded): core then replaces the instance's stored warning with the
+// result, durably, in the cycle's health. A cycle whose listing failed,
+// or that did not list (StartCycle failed, or the instance waits to
+// retry authentication), keeps the stored warning. Recording it creates
+// no poster, conversation or membership record.
+type ListExclusionReporter interface {
+	// ListExcluded returns the native poster IDs of the partners the
+	// cycle's successful Conversations left out only because the
+	// operator list does not name them, each of whom would otherwise
+	// have had a conversation included; empty when there are none, and
+	// always empty when the connector applies no such list. It does not
+	// fail. The IDs never appear in health detail or a log line.
+	ListExcluded() []string
 }
 
 // PosterChangeReporter is an optional interface for a Connector whose

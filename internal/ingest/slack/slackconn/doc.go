@@ -110,7 +110,7 @@
 // users.info is asked, and only for a P past condition 1, whatever
 // condition 2 says (so DMBotsOnlyExcluded can name an otherwise
 // qualifying bot that dm_bots_only leaves out). Selection asks about
-// each partner at most once per full poster refresh period, through the
+// each partner once after each full poster refresh, through the
 // directory of names (so one answer also serves the cycle's later
 // lookups); a failed lookup keeps the last known flag (unknown when
 // none). A selection lookup never becomes a poster report by itself:
@@ -118,6 +118,13 @@
 // Conversations, so no included flag changes that cycle. users.info
 // answers is_bot tri-state (UserInfo.BotFlag): an absent is_bot is
 // unknown, never false.
+//
+// The bots dm_bots_only leaves out whose DM would otherwise be included
+// (DMBotsOnlyExcluded) are the connector's list warning (ListExcluded,
+// ingest.ListExclusionReporter): after each successful listing the
+// runner records them in the instance's health, and status shows their
+// number to every caller and their poster IDs to admin only (SR-14.2).
+// They get no descriptor, membership or poster report.
 //
 // The owner's self-DM, group DMs, DMs without the owner and every DM
 // the rule does not select are never listed, so they get no

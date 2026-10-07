@@ -103,14 +103,15 @@ type Connector struct {
 }
 
 var (
-	_ ingest.Connector            = (*Connector)(nil)
-	_ ingest.ThreadTracker        = (*Connector)(nil)
-	_ ingest.MessageRenderer      = (*Connector)(nil)
-	_ ingest.Reauthenticator      = (*Connector)(nil)
-	_ ingest.RateLimitObserver    = (*Connector)(nil)
-	_ ingest.ConditionReporter    = (*Connector)(nil)
-	_ ingest.RequestCounter       = (*Connector)(nil)
-	_ ingest.ConversationSelector = (*Connector)(nil)
+	_ ingest.Connector             = (*Connector)(nil)
+	_ ingest.ThreadTracker         = (*Connector)(nil)
+	_ ingest.MessageRenderer       = (*Connector)(nil)
+	_ ingest.Reauthenticator       = (*Connector)(nil)
+	_ ingest.RateLimitObserver     = (*Connector)(nil)
+	_ ingest.ConditionReporter     = (*Connector)(nil)
+	_ ingest.RequestCounter        = (*Connector)(nil)
+	_ ingest.ConversationSelector  = (*Connector)(nil)
+	_ ingest.ListExclusionReporter = (*Connector)(nil)
 )
 
 // New builds a connector. It sends nothing; the first StartCycle

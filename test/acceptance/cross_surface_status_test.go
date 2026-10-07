@@ -77,6 +77,21 @@ package acceptance
 // the instance. The JSONL-only and open-mode outputs above are unchanged
 // (their goldens and key sets carry none of these fields).
 //
+// DM-list warning (SR-5.3, SR-14.2, SR-14.3; Epic 20 AC 3): one served
+// deployment of the Slack DM caller roster, whose dm_bots_only leaves
+// out one otherwise-qualifying bot, prepared in process and read after
+// serve's own cycle in three phases: enforced (undeclared, an unknown
+// ID, a wrong admin secret, an accepted bot, admin), disabled (the
+// undeclared caller, the accepted bot, admin) and with dm_bots_only
+// unset (undeclared, admin). Every caller sees the warning and its bot
+// count on CLI --json, MCP and the CLI table's count column, equal across
+// the JSON surfaces; admin alone sees the excluded bot's poster ID (in
+// JSON and the admin-only DM-list table); no non-admin output names the
+// bot's poster ID, native ID, names or DM, disabled mode included; with
+// dm_bots_only unset the warning clears and no output carries it. Which
+// bots a list excludes, and when the warning is recorded, are the
+// connector's and runner's tests' concern.
+//
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is Task 3's cross-surface runner responsibility —
 // this file only proves the epic's parity criterion with two
@@ -1035,5 +1050,318 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 				}
 			}
 		}
+	})
+}
+
+// DM-list warning on the status surfaces (TestStatus_CrossSurfaceDMListWarning).
+const (
+	// dmListWarningCycles bounds the in-process cycles that prepare the
+	// warning; the clock starts that many cycle steps before the wall
+	// clock, inside membership_max_age, so the prepared memberships are
+	// fresh when serve reads them.
+	dmListWarningCycles = 4
+
+	// dmListWarningCycleInterval is the served instance's cycle_interval:
+	// long enough that serve runs only its first cycle while status is
+	// read, so each read sees one recorded state, and below the default
+	// membership_max_age, as config requires.
+	dmListWarningCycleInterval = 10 * time.Minute
+)
+
+// dmListCaller is one caller of the DM-list warning cases and its caller
+// state.
+type dmListCaller struct {
+	name   string
+	caller testkit.SurfaceCaller
+	state  string
+	admin  bool
+}
+
+// dmListRead is one caller's status on each surface: the raw CLI --json
+// and MCP text, decoded, and the CLI table.
+type dmListRead struct {
+	raw      map[string][]byte
+	statuses map[string]availability.Status
+	table    []byte
+}
+
+// prepareDMListWarningServe prepares, in process on a clock that ends
+// before wall time, the DM caller roster's deployment (dm_bots_only the
+// two partner bots, so the otherwise-qualifying fakeslack.
+// UserDMBotOnlyExcluded is left out) until admin's status carries the
+// DM-list warning, then serves that state. It returns the serve and the
+// last successful cycle the preparation recorded.
+func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
+	t.Helper()
+	clock := testkit.SlackPrepareClock(dmListWarningCycles * slackDMCycleStep)
+	vis := testkit.SlackDMVisibility(0)
+	h := testkit.Load(t, testkit.Options{
+		Visibility: &vis,
+		Slack: &testkit.SlackOptions{
+			Fake:     testkit.SlackDMListFake(),
+			Instance: append(testkit.SlackDMRosterInstance(), testkit.SlackCycleInterval(dmListWarningCycleInterval)),
+			Clock:    clock,
+		},
+	})
+	sh := h.Slack
+	var prepared availability.ConnectorStatus
+	for i := 0; prepared.DMListWarning == nil; i++ {
+		if i == dmListWarningCycles {
+			t.Fatalf("premise: no DM-list warning after %d prepared cycles; admin entry %+v", i, prepared)
+		}
+		clock.Advance(slackDMCycleStep)
+		if rep := sh.Cycle(t); rep.InstanceError != nil {
+			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
+		}
+		prepared, _ = connectorEntry(sh.AdminStatus(t), testkit.ConnectorsInstanceWork)
+	}
+	if prepared.LastSuccessfulCycleAt == nil {
+		t.Fatalf("premise: the prepared instance recorded no successful cycle: %+v", prepared)
+	}
+	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: connectorServeEnv(t)})
+	if err != nil {
+		t.Fatalf("SlackHarness.ServeState: %v", err)
+	}
+	return srv, *prepared.LastSuccessfulCycleAt
+}
+
+// waitDMListCycle waits for a successful cycle of the running serve
+// recorded after `after`, whose DM-list warning is present when warned
+// (absent otherwise), and returns that cycle's time.
+func waitDMListCycle(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, after time.Time, warned bool) time.Time {
+	t.Helper()
+	var at time.Time
+	waitSlackEntry(t, ctx, srv, admin, fmt.Sprintf("a cycle after %s with the DM-list warning present %v", after, warned), func(e availability.ConnectorStatus) bool {
+		if e.LastSuccessfulCycleAt == nil || !e.LastSuccessfulCycleAt.After(after) || (e.DMListWarning != nil) != warned {
+			return false
+		}
+		at = *e.LastSuccessfulCycleAt
+		return true
+	})
+	return at
+}
+
+// readDMListStatus reads status declaring c on CLI --json, MCP and the
+// CLI table, and requires the two JSON surfaces to agree
+// (CheckStatusEquivalence).
+func readDMListStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c dmListCaller) dmListRead {
+	t.Helper()
+	r := dmListRead{raw: map[string][]byte{}, statuses: map[string]availability.Status{}}
+	cli, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, c.caller)
+	if err != nil {
+		t.Fatalf("recall status --json (%s): %v", c.name, err)
+	}
+	r.raw[testkit.StatusSurfaceCLI] = cli
+	text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
+	if err != nil {
+		t.Fatalf("recall_status (%s): %v", c.name, err)
+	}
+	r.raw[testkit.StatusSurfaceMCP] = []byte(text)
+	for surface, b := range r.raw {
+		var st availability.Status
+		if err := json.Unmarshal(b, &st); err != nil {
+			t.Fatalf("%s status (%s): decode: %v\n%s", surface, c.name, err, b)
+		}
+		r.statuses[surface] = st
+	}
+	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
+		t.Errorf("caller %s: %v", c.name, err)
+	}
+	if r.table, err = testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, false, c.caller); err != nil {
+		t.Fatalf("recall status (%s): %v", c.name, err)
+	}
+	return r
+}
+
+// assertDMListJSON checks one JSON surface's status for caller c: the
+// caller state; the instance entry's key set, with the warning present
+// exactly when warned; the warning's inner keys and bot count (one) and,
+// for admin alone, the excluded bot's poster ID. A non-admin output
+// holds none of forbidden, and with no warning no output names the
+// warning key.
+func assertDMListJSON(t *testing.T, what string, raw []byte, st availability.Status, c dmListCaller, warned bool, excluded string, forbidden []string) {
+	t.Helper()
+	if st.Caller == nil || st.Caller.State.String() != c.state {
+		t.Errorf("%s: caller block %+v; want state %q", what, st.Caller, c.state)
+	}
+	var top struct {
+		Connectors []json.RawMessage `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil || len(top.Connectors) != 1 || len(st.Connectors) != 1 {
+		t.Fatalf("%s: connector block %s; want one entry (err %v)", what, raw, err)
+	}
+	entry := what + " " + testkit.StatusFieldConnectors + "[0]"
+	keys := map[[2]bool][]string{
+		{false, false}: testkit.ConnectorKeysSlackSucceeded,
+		{false, true}:  testkit.ConnectorKeysSlackSucceededAdmin,
+		{true, false}:  testkit.ConnectorKeysSlackDMListWarning,
+		{true, true}:   testkit.ConnectorKeysSlackDMListWarningAdmin,
+	}[[2]bool{warned, c.admin}]
+	assertJSONKeys(t, entry, top.Connectors[0], "", keys)
+	if !warned {
+		if strings.Contains(string(raw), testkit.ConnectorFieldDMListWarning) {
+			t.Errorf("%s: names %q with dm_bots_only unset:\n%s", what, testkit.ConnectorFieldDMListWarning, raw)
+		}
+		return
+	}
+	innerKeys, wantIDs := testkit.DMListWarningKeys, []string(nil)
+	if c.admin {
+		innerKeys, wantIDs = testkit.DMListWarningKeysAdmin, []string{excluded}
+	}
+	assertJSONKeys(t, entry, top.Connectors[0], testkit.ConnectorFieldDMListWarning, innerKeys)
+	if w := st.Connectors[0].DMListWarning; w == nil || w.BotCount != 1 || !slices.Equal(w.PosterIDs, wantIDs) {
+		t.Errorf("%s: DM-list warning %+v; want bot count 1 and poster IDs %q", what, w, wantIDs)
+	}
+	if !c.admin {
+		assertNoneOf(t, what, string(raw), forbidden)
+	}
+}
+
+// assertDMListTable checks caller c's CLI table: the connector header
+// with the warning's column exactly when warned, the instance row's bot
+// count, and the DM-list table, naming the excluded bot's poster ID, for
+// admin alone. A non-admin table holds none of forbidden.
+func assertDMListTable(t *testing.T, table []byte, c dmListCaller, warned bool, excluded string, forbidden []string) {
+	t.Helper()
+	columns := testkit.ConnectorTableColumnsThreadWindows
+	if warned {
+		columns = testkit.ConnectorTableColumnsDMListWarning
+	}
+	var header, dmList int
+	var excludedRows []string
+	inDMList := false
+	for _, line := range strings.Split(string(table), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case slices.Equal(f, columns):
+			header++
+		case slices.Equal(f, testkit.ConnectorDMListTableColumns):
+			dmList++
+			inDMList = true
+			continue
+		case len(f) == len(columns) && f[0] == testkit.ConnectorsInstanceWork && warned:
+			if f[len(f)-1] != "1" {
+				t.Errorf("CLI status table (%s): instance row %q; want the bot count 1 last", c.name, line)
+			}
+		}
+		// The DM-list table's rows are the lines after its header that
+		// start with the instance's name.
+		if inDMList {
+			if len(f) == 0 || f[0] != testkit.ConnectorsInstanceWork {
+				inDMList = false
+				continue
+			}
+			excludedRows = append(excludedRows, line)
+			if !slices.Equal(f, []string{testkit.ConnectorsInstanceWork, excluded}) {
+				t.Errorf("CLI status table (%s): DM-list row %q; want %s %s", c.name, line, testkit.ConnectorsInstanceWork, excluded)
+			}
+		}
+	}
+	wantDMList := map[bool]int{true: 1, false: 0}[warned && c.admin]
+	if header != 1 || dmList != wantDMList || len(excludedRows) != wantDMList {
+		t.Errorf("CLI status table (%s): %d connector headers %v, %d DM-list tables with rows %q; want 1, and %d table with one row:\n%s",
+			c.name, header, columns, dmList, excludedRows, wantDMList, table)
+	}
+	if !c.admin {
+		assertNoneOf(t, "CLI status table ("+c.name+")", string(table), forbidden)
+	}
+}
+
+// TestStatus_CrossSurfaceDMListWarning reads the DM-list warning (SR-5.3,
+// SR-14.2, SR-14.3; Epic 20 AC 3) on one served deployment, the DM caller
+// roster's: dm_bots_only names the two partner bots, so the
+// otherwise-qualifying bot fakeslack.UserDMBotOnlyExcluded is left out.
+// The state is prepared in process and served; each phase reads after
+// serve's own cycle, which keeps the state still while status is read:
+//
+//   - enforced: undeclared, an unknown ID, a wrong admin secret, an
+//     accepted bot (a roster DM partner) and admin;
+//   - disabled (visibility.yaml `enforce: false`, serve restarted):
+//     undeclared, the accepted bot and admin;
+//   - dm_bots_only unset (serve restarted with the key removed): the
+//     excluded bot's DM now qualifies and the warning clears; undeclared
+//     and admin.
+//
+// While the warning stands, every caller sees it and its bot count on
+// CLI --json and MCP, equal across the two, and the count in the CLI
+// table's last connector column; admin alone sees the excluded bot's
+// poster ID, in JSON and in the admin-only DM-list table. No non-admin
+// output (JSON or table) names the excluded bot's poster ID, native ID,
+// names or DM. With dm_bots_only unset no output carries a warning
+// element. Open-mode and JSONL-only outputs are pinned unchanged by the
+// tests above.
+func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+	t.Cleanup(cancel)
+	srv, prepared := prepareDMListWarningServe(t)
+	admin := srv.RosterCaller(t, testkit.SlackDMRosterAdmin)
+	wrong := testkit.NewWrongSecret(t, srv.Secrets.AdminSecret)
+	secrets := []testkit.TestSecret{srv.Secrets.AdminSecret, wrong}
+	excluded := testkit.SlackPosterID(fakeslack.UserDMBotOnlyExcluded)
+	forbidden := []string{excluded, fakeslack.UserDMBotOnlyExcluded, fakeslack.DMBotOnlyExcluded,
+		fakeslack.DMBotOnlyExcludedUsername, fakeslack.DMBotOnlyExcludedDisplay}
+
+	callers := map[string]dmListCaller{}
+	for _, c := range []dmListCaller{
+		{name: "undeclared", state: testkit.StatusCallerMissing},
+		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID), state: testkit.StatusCallerNotRecognized},
+		{name: "wrong admin secret", caller: testkit.CallerLiteral(wrong.Reveal()), state: testkit.StatusCallerNotRecognized},
+		{name: "accepted bot", caller: srv.RosterCaller(t, testkit.SlackDMRosterBotPublic), state: testkit.StatusCallerAccepted},
+		{name: "admin", caller: admin, state: testkit.StatusCallerAdmin, admin: true},
+	} {
+		callers[c.name] = c
+	}
+	readAll := func(t *testing.T, names []string, warned bool) {
+		// Once dm_bots_only is unset the bot's DM is included, so its
+		// row is no longer withheld from disabled mode's non-admin callers.
+		forbidden := forbidden
+		if !warned {
+			forbidden = nil
+		}
+		for _, name := range names {
+			c := callers[name]
+			t.Run(name, func(t *testing.T) {
+				r := readDMListStatus(t, ctx, srv, c)
+				for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+					t.Run(surface+"_json", func(t *testing.T) {
+						testkit.AssertNoSecrets(t, surface, r.raw[surface], secrets...)
+						assertDMListJSON(t, surface+" status ("+name+")", r.raw[surface], r.statuses[surface], c, warned, excluded, forbidden)
+					})
+				}
+				t.Run(testkit.StatusSurfaceCLI+"_table", func(t *testing.T) {
+					testkit.AssertNoSecrets(t, "CLI status table", r.table, secrets...)
+					assertDMListTable(t, r.table, c, warned, excluded, forbidden)
+				})
+				if e, ok := connectorEntry(r.statuses[testkit.StatusSurfaceCLI], testkit.ConnectorsInstanceWork); ok && e.DMListWarning != nil {
+					t.Logf("caller state %s: DM-list warning bot_count %d, %d poster ID(s), equal on CLI and MCP",
+						c.state, e.DMListWarning.BotCount, len(e.DMListWarning.PosterIDs))
+				} else {
+					t.Logf("caller state %s: no DM-list warning", c.state)
+				}
+			})
+		}
+	}
+
+	last := waitDMListCycle(t, ctx, srv, admin, prepared, true)
+	t.Run("enforced", func(t *testing.T) {
+		readAll(t, []string{"undeclared", "unknown ID", "wrong admin secret", "accepted bot", "admin"}, true)
+	})
+
+	testkit.VisibilityDisabled().Write(t, srv.StateDir)
+	if err := srv.Restart(t); err != nil {
+		t.Fatalf("restart serve in disabled mode: %v", err)
+	}
+	last = waitDMListCycle(t, ctx, srv, admin, last, true)
+	t.Run("disabled", func(t *testing.T) {
+		readAll(t, []string{"undeclared", "accepted bot", "admin"}, true)
+	})
+
+	if err := srv.RestartWithInstance(t, testkit.SlackCycleInterval(dmListWarningCycleInterval)); err != nil {
+		t.Fatalf("restart serve with dm_bots_only unset: %v", err)
+	}
+	waitDMListCycle(t, ctx, srv, admin, last, false)
+	t.Run("dm_bots_only_unset", func(t *testing.T) {
+		readAll(t, []string{"undeclared", "admin"}, false)
 	})
 }

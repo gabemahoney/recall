@@ -217,9 +217,9 @@ decides when its one method, `RenderMessage`, runs:
 For a connector without it, such as the JSONL connector, core stores
 `SearchText`, else `Text`.
 
-**Runner hooks (optional).** Four more optional interfaces let a
+**Runner hooks (optional).** Five more optional interfaces let a
 connector tell the runner about its source without failing a cycle.
-All four are source-neutral: they name no source, and the runner treats
+All five are source-neutral: they name no source, and the runner treats
 every connector that implements them the same way
 ([Authentication failures](#authentication-failures),
 [Rate limits](#rate-limits), [Request accounting](#request-accounting)).
@@ -230,6 +230,7 @@ A connector without them behaves as described for each.
 | `ingest.Reauthenticator`   | `Reauthenticate(ctx)` | Instead of a cycle, at most once per auth retry interval, after a call failed with `auth`. | Obtain the credentials afresh and check them with the source. A failure is an `*ingest.Error` (`auth` when the credentials are missing or refused) whose detail never carries a credential. Without it, a full cycle is the retry, at the same pace. |
 | `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built.                                         | The connector calls `report` each time the source asks it to slow down, before it waits out the source's retry instruction itself, so health shows the limit while it waits. Without it, only a call that fails with `rate_limited` tells the runner. |
 | `ingest.ConditionReporter` | `CycleCondition()`    | Once per cycle, after `EndCycle`.                                             | A condition worth showing in health that is not a failure of the cycle, for example a configured conversation the source reports unavailable while every other one was read. Its detail never names a conversation. Without it, health shows only failures and progress. |
+| `ingest.ListExclusionReporter` | `ListExcluded()` | Once per cycle, after `EndCycle`, only in a cycle whose `Conversations` succeeded and whose listing core recorded. | The native poster IDs of the partners an operator-configured list left out of that listing, each of whose conversation would otherwise have been included (the list warning). It cannot fail. Core replaces the instance's stored warning with them in the cycle's health; a cycle that did not list, or whose listing failed, keeps the stored one. The IDs never reach health detail or a log line. Without it, no warning is recorded. |
 | `ingest.RequestCounter`    | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and once when the runner's loop stops. | The requests sent since the last call, as `ingest.RequestCount` values (method, UTC minute, count), then forgotten. It cannot fail. A count names no conversation. Without it, nothing is counted. |
 
 `EndCycle` keeps its meaning: a failure from it is instance-wide. A
@@ -570,12 +571,13 @@ and
 [`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql).
 Both add new tables only. Migrations 001 to 006 are byte-unchanged,
 and no existing table is rebuilt or altered, so a version-6 database
-migrates forward with every row intact. Three later migrations add to
+migrates forward with every row intact. Four later migrations add to
 connector state in the same additive way:
 [`011_thread_key_index.sql`](../../internal/store/migrations/011_thread_key_index.sql),
-[`012_thread_state.sql`](../../internal/store/migrations/012_thread_state.sql)
-and
+[`012_thread_state.sql`](../../internal/store/migrations/012_thread_state.sql),
 [`013_connector_requests.sql`](../../internal/store/migrations/013_connector_requests.sql)
+and
+[`014_connector_list_exclusions.sql`](../../internal/store/migrations/014_connector_list_exclusions.sql)
 (below). Migrations 009 and 010 belong to the read path
 ([read-path-visibility.md](read-path-visibility.md)).
 `internal/store/schema_test.go` pins this. Each migration's header
@@ -729,6 +731,35 @@ Connectors reach thread state only through the contract
   keeps the start of the current limit. Every object is created
   `IF NOT EXISTS`, so re-running the migration leaves the same schema
   and rows.
+
+### The list warning (014)
+
+- **`connector_list_exclusions`**: one row per (instance, poster ID)
+  for each partner the instance's last recorded listing left out only
+  because an operator-configured list does not name it, though its
+  conversation would otherwise be included (for the Slack connector,
+  the bots `dm_bots_only` leaves out, §1k). No row means no warning;
+  the count is the row count. The schema refuses an empty instance and
+  a poster ID that is not `<instance>:<native>`.
+- **A table of its own.** As with 013's rate-limited mark, it is not a
+  column of `connector_health`, so 008's table is unchanged and the
+  migration stays re-runnable over its own objects.
+- **No foreign key to `posters`.** A left-out partner's conversation
+  was never included, so it is usually not a poster recall knows, and
+  recording the warning creates no poster, conversation or membership
+  record.
+- **Why durable.** Status reads it with the instance's health on every
+  call, so both surfaces agree, including while serve is down, and the
+  warning survives a restart until the first cycle that lists.
+- **Application-enforced rules.** Rows are written only with the
+  instance's health, in the same transaction, and only in a cycle whose
+  listing succeeded: the write replaces every row of the instance with
+  the cycle's set, and an empty set clears them. A cycle whose listing
+  failed, or that did not list, keeps the rows. Core composes each
+  poster ID (`ConnectorInstance.PosterID`); a native ID that composes
+  none is dropped without being echoed, and the store rejects, again
+  without echoing it, an ID that is not one of the instance's poster
+  IDs.
 
 ### Lifetimes
 
@@ -1039,7 +1070,11 @@ in the first cycle in which no conversation is backfilling. Status
 shows the state, so it shows the condition only from that cycle on.
 The rate-limited flag is recorded beside the state
 (`connector_rate_limits`, §1c), so a limit stays visible under a state
-that outranks it. A cycle with no instance-wide failure, a condition
+that outranks it. A cycle whose listing succeeded and was recorded
+also replaces the list warning (`connector_list_exclusions`, §1c) with
+what the connector's `ListExclusionReporter` (§1.1) reports, whatever
+the state, clearing it when nothing is left out; every other cycle
+keeps it. A cycle with no instance-wide failure, a condition
 included, is a successful cycle and stamps the last successful cycle; a
 successful full poster refresh stamps its own time. An ingest-gate
 refusal is not an error class and does not change health (§7.1). How
@@ -1847,14 +1882,22 @@ For each enabled instance, sorted by name, status shows:
 - **request counts** per source method, admin only: the requests in
   the last 60 minutes and the busiest single minute
   ([Request accounting](#request-accounting)), read from
-  `connector_request_counts` (§1c) on the status call's clock.
+  `connector_request_counts` (§1c) on the status call's clock;
+- **DM-list warning** (`dm_list_warning`), present only when at least
+  one partner is left out: its count for every caller, and the left-out
+  partners' poster IDs for admin only, read from
+  `connector_list_exclusions` (§1c) in the same statement as the health
+  row, so one read sees one write.
 
 An enabled instance with no health row yet shows its name, and its
 thread windows and request counts when it has them.
 
-The block carries no conversation, poster or member identity. Every
-caller sees the same block, except the request counts, which core's
-caller-scoped status removes for every caller but admin
+The block carries no conversation or member identity, and no poster
+identity except the DM-list warning's poster IDs. Every caller sees the
+same block, except the request counts and those poster IDs, which
+core's caller-scoped status removes for every caller but admin (naming
+the left-out bots would reveal that their DMs with the token owner
+exist)
 ([read-path-visibility.md §9](read-path-visibility.md#9-status)). It appears as the JSON key `connectors`
 (before the caller block and the conversation rows) and as a table
 after the mode lines, before the caller line and the supervisor block,
@@ -2276,6 +2319,20 @@ in the operator guide ([Instances](../operator/setup.md#instances)).
   longer read, nothing is deleted, and its items become admin-only
   once its membership is stale. `dm_include: false` lists no DM and
   makes no DM-selection request; both lists then have no effect.
+- **The DM-list warning.** The partners that pass condition 1 and have
+  a true bot flag but fail condition 2 are the bots `dm_bots_only`
+  leaves out whose DM would otherwise be included. An empty
+  `dm_bots_only` counts every such bot; a `dm_bots_add` bot not on
+  `dm_bots_only` counts. Nothing is counted when `dm_bots_only` is
+  unset or `dm_include` is `false`, and never a partner in no
+  allowlisted channel and on no list, a non-bot or an unknown-flag
+  partner. The connector reports them through the generic
+  `ingest.ListExclusionReporter` (§1.1); core persists them with the
+  cycle's health only after a successful listing, replacing the stored
+  set and clearing it when empty, and a failed listing keeps it (§1c,
+  §1d). Status shows the count to every caller and the poster IDs to
+  admin only (§1j). They get no descriptor, membership or poster
+  report.
 
 **Timing.** The selection view is built before the cycle's membership
 refresh (§1.1), so it reflects earlier cycles. On a fresh state, a DM
@@ -2295,6 +2352,12 @@ process's poster refresh has looked the partner up, a `dm_bots_add`
 bot with no fresh channel membership whose lookup fails has an unknown
 flag and its DM is left out until a lookup answers. This is accepted:
 nothing is deleted.
+The DM-list warning follows the same view: on a fresh state a bot
+that qualifies through channel membership is first counted in the
+second cycle, and a left-out bot not on `dm_bots_add` that leaves every
+allowlisted channel stops counting two cycles later, because one
+cycle's membership refresh records the departure and the next cycle's
+selection reads it.
 
 ### Messages: mapping and the fetched count
 
@@ -3241,3 +3304,4 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D67  | Deselection is generic: the `included` flag is the latest successful listing; a conversation it omits gets no membership refresh, poll or backfill, keeps every stored row, and resumes from its stored cursor when listed again; a failed listing changes no flag (§1d). | One rule covers a channel removed from an allowlist and a DM that stops qualifying; nothing is lost, and its items become admin-only through the read path's own staleness rule once membership ages out. |
 | D68  | A connector that selects from `recall`'s membership data receives a read-only selection view (`ingest.SelectionView`) from the runner each cycle, built by core with the read path's fresh-membership predicate under the effective `membership_max_age` (§1.1). | Connectors never import the store, and a connector's selection and a caller's visible set can never judge freshness differently. |
 | D69  | The Slack connector includes a 1:1 DM of the token owner only when its partner is a fresh member of an allowlisted channel or on `dm_bots_add`, then on `dm_bots_only` when set, then has a true bot flag (unknown is not a bot); `users.info` is asked only about partners past the first condition, the stored flag first, once after each full poster refresh, and a selection lookup never creates a poster; any other DM is never listed and leaves no record (§1k). | Bots get their DMs with the owner indexed and visible to the two parties, while a human partner is never looked up and no human, group or bot-to-bot DM is read or recorded. |
+| D70  | A connector's operator-list exclusions (`ingest.ListExclusionReporter`; for Slack, the bots `dm_bots_only` leaves out whose DM would otherwise be included) are stored per instance in `connector_list_exclusions` (014) with the cycle's health, replaced only after a successful, recorded listing and cleared when empty; status shows the warning and count to every caller and the poster IDs to admin only (§1c, §1d, §1j, §1k). | The operator learns that a list is hiding bots that would otherwise qualify, durably and identically on both surfaces, without a non-admin caller learning which DMs exist; a failed listing never clears a true warning, and no record is created for a left-out partner. |
