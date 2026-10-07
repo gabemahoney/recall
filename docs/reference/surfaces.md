@@ -301,10 +301,16 @@ ranked modes are filter-first — `--author` (and every other filter) narrows th
 candidate set *before* ranking (with one `--after`/`--before` exception for
 chunk envelopes, see [Filters on chunk envelopes](#filters-on-chunk-envelopes)),
 and ranking then spans that filtered population's entire history, with no
-recency window (recency decay is opt-in via `--half-life-days`). Match the mode to the question rather than defaulting to
-one: exact-token or identifier lookups (error codes, literal strings) want
-`--mode lexical` with the token alone — extra query words dilute the match, and
-hybrid's semantic leg buries the literal hit under near-topic items;
+recency window (recency decay is opt-in via `--half-life-days`).
+`--author` matches an exact author ID; when you already hold the exact author
+ID, use `--author`. `--poster` takes a poster ID or any name
+the poster has had (matched exactly) and reports the posters it matched in
+`matched_posters`; an empty `matched_posters` means no poster record matched,
+so use `--author` instead (see [Poster filter](#poster-filter)). Match the mode
+to the question rather than defaulting to one: exact-token or identifier
+lookups (error codes, literal strings) want `--mode lexical` with the token
+alone — extra query words dilute the match, and hybrid's semantic leg buries
+the literal hit under near-topic items;
 enumeration questions ("every mention of X") want `--mode lexical` with the
 term itself and no scope filter the question didn't name, because filters
 exclude silently; topical or persona questions ("what does X talk about",
@@ -348,6 +354,7 @@ All filter flags are conjunctive (AND). All are mutually exclusive with
 | `--after <RFC3339>` | Items at or after this timestamp (inclusive). |
 | `--before <RFC3339>` | Items at or before this timestamp (inclusive). |
 | `--author <s>` | Restrict to items from this author. |
+| `--poster <id-or-name>` | Restrict to messages by every poster the value matches: a poster ID, or any name a poster has had, matched exactly. See [Poster filter](#poster-filter). |
 | `--filter <key>[=<value>]` | Metadata-or-annotation predicate. **Repeatable.** |
 
 `--filter` grammar (SR-5.2):
@@ -388,6 +395,104 @@ written once when the item is stored. This is the canonical list; the MCP
   `author_user_id`, `permalink`, `subtype`, `thread_ts`) and carry none of
   these keys.
 
+##### Poster filter
+
+`--poster <id-or-name>` (`poster` on [`recall_query`](#recall_query)) selects
+the messages written by every poster the value resolves to. The value is
+resolved once, on the fresh query:
+
+- **A poster ID selects that poster alone.** A value equal, byte for byte, to
+  an existing poster ID, such as `work:U0EXAMPLE01`, selects that poster, even
+  when another poster has a name equal to the value.
+- **Any other value is a name, matched in exact mode.** It is compared with
+  every name each poster has had, past names included, as an
+  [exact-mode](#exact-mode) poster lookup compares it (after the
+  [normalization](#name-matching) of name matching). Every poster with a
+  matching name is selected; nothing is auto-picked.
+- **It combines with every other filter by AND.** `--author` is an exact
+  match on the item author and can be combined with `--poster`: a message
+  then satisfies both.
+- **Only poster authors match.** An item whose author is not a poster ID,
+  such as a legacy Slack tail item, never matches.
+- **An empty value is a validation error.** A value that is empty after
+  normalization (`""`, whitespace only, a lone `@`) is rejected before
+  anything is read:
+
+  ```
+  recall: --poster: must not be empty after normalization
+  recall_query: poster: must not be empty after normalization
+  ```
+
+**`matched_posters`.** Every page of a query that uses the poster filter
+carries a page-level `matched_posters` list, the posters the value resolved
+to:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `poster_id` | string | The poster ID, `<instance>:<native-id>`. |
+| `matched_name` | string or `null` | The recorded name the value matched, as recorded; it can be a past name. `null` when the value matched the poster ID. |
+| `current_name` | string or `null` | The poster's current name; `null` when unknown. |
+
+- **Order.** Poster ID ascending, bytewise.
+- **Identical on every page** of the cursor chain.
+- **No match is not an error.** When the value matches no poster,
+  `matched_posters` is `[]` and the page has no results, with no error and
+  exit code 0 on the CLI. This includes a deployment with no poster records,
+  such as an open-mode state directory or one holding only legacy Slack
+  items.
+- **Absent when unused.** A page of a query without the poster filter has no
+  `matched_posters` key.
+- **The same for every caller.** The list depends only on poster records,
+  which are [not private](#poster-records-are-not-private), never on which
+  messages the caller can see. The messages returned stay limited to the
+  caller's visible conversations ([Read scoping](#read-scoping)).
+
+When a name matches several posters, pass one `poster_id` from the list as
+the value to narrow the query to that poster.
+
+```json
+{
+  "results": [...],
+  "has_more": false,
+  "more_beyond_budget": false,
+  "matched_posters": [
+    {"poster_id": "work:U0EXAMPLE01", "matched_name": "Example Name", "current_name": "Example Poster"},
+    {"poster_id": "work:U0EXAMPLE02", "matched_name": "Example Name", "current_name": null}
+  ]
+}
+```
+
+(`request_id` elided.)
+
+**Paging.** The poster filter is a fresh-query parameter: given with a cursor
+it is named in the [cursor-exclusivity](#cursor-exclusivity) offender list
+(`--poster` on the CLI, `poster` on MCP). The cursor carries the resolved
+poster set, as an additive field within the same cursor wire version, so every
+page of a chain filters by the same posters and repeats the same
+`matched_posters`, even when names change mid-chain; a name lookup chain, by
+contrast, re-ranks current names on every page and
+[can skip or repeat a poster](#name-lookup-chains-can-skip-or-repeat-a-poster).
+Everything else about paging is the
+[Shared pagination contract](#shared-pagination-contract).
+
+**Human output.** The CLI table prints one `matched posters` trailer line,
+after the browse total line and before the pagination trailer. Each poster
+shows how the value matched it (the matched name, or `ID`) and its current
+name (`-` when unknown):
+
+```
+--- matched posters: work:U0EXAMPLE01 (matched "Example Name", current "Example Poster"), work:U0EXAMPLE02 (matched "Example Name", current -)
+--- matched posters: work:U0EXAMPLE01 (matched ID, current "Example Poster")
+--- matched posters: none
+```
+
+Without `--poster` the line is not printed.
+
+**Query log.** `query_log.filters_json` records the poster filter value as
+supplied, under the key `Poster`; the resolved poster set is not recorded
+(see the
+[operator setup guide](../operator/setup.md#11-query-log-recall_query_log)).
+
 ##### Filters on chunk envelopes
 
 A chunk envelope groups adjacent messages, which can differ in author,
@@ -396,12 +501,13 @@ on its own, never against the chunk as a whole (SR-5.2 admission rule):
 
 - A chunk is returned only if at least one of its messages passes **every**
   active filter on its own: `--source`, `--scope`, `--after`, `--before`,
-  `--author`, and every `--filter` pair. One message by `--author X` plus a
-  different message carrying `--filter urgent` does not qualify the chunk.
+  `--author`, `--poster`, and every `--filter` pair. One message by
+  `--author X` plus a different message carrying `--filter urgent` does not
+  qualify the chunk.
 - `matched_constituents` lists only the passing messages. The chunk's other
   messages still appear in `constituents` and `text` as context, even when they
-  are by another author, fall outside the `--after`/`--before` window, or fail
-  a `--filter` pair.
+  are by another author or poster, fall outside the `--after`/`--before`
+  window, or fail a `--filter` pair.
 - A chunk in which no single message passes every filter is not returned. This
   includes a chunk whose time span overlaps the `--after`/`--before` window
   when none of its messages falls inside it.
@@ -414,14 +520,16 @@ fallback every message is a candidate, so any passing message qualifies the
 chunk. A lexical chunk hit is therefore dropped from the lexical leg when some
 of its messages contain a query token but none of those pass every filter. In
 hybrid mode, the semantic leg can still return that chunk. A chunk envelope
-has no `author` field. To see which messages satisfied `--author`, read
-`matched_constituents`.
+has no `author` field. To see which messages satisfied `--author` or
+`--poster`, read `matched_constituents`; to see who wrote the chunk's
+messages, read [`posters`](#posters-on-result-envelopes).
 
 Chunks that match directly on their own text or embedding are also filtered
-before ranking. With `--author` or any `--filter` pair active, only chunks
-with at least one passing message are ranked, so the `--max-total` depth is
-spent on chunks that are returned. The exception is `--after`/`--before`
-without `--author` or a `--filter` pair. The time window then narrows these
+before ranking. With `--author`, `--poster` or any `--filter` pair active,
+only chunks with at least one passing message are ranked, so the
+`--max-total` depth is spent on chunks that are returned. The exception is
+`--after`/`--before` without `--author`, `--poster` or a `--filter` pair. The
+time window then narrows these
 chunks by their time span before ranking, and each message is checked after
 ranking. A chunk that straddles an `--after` or `--before` bound can take a
 depth slot and then be dropped by that check. So a query filtered only by
@@ -486,12 +594,16 @@ semantics, conflict rules, and the has-more / final-page contract.
 | `--json` | Emit results as JSON instead of a human table. Allowed alongside `--cursor`. |
 
 Human table: one row per result envelope, with source, scope, matched text, and
-score. On a browse response the table is followed by a trailer line —
+score. When any result has [`posters`](#posters-on-result-envelopes), the
+table is followed by a `--- posters by item:` block. On a browse response a
+trailer line follows —
 `--- showing newest N of TOTAL matching (browse is newest-first; add query text
 to rank over the full history)` — surfacing the [`total_matching`](#browse-total_matching)
-magnitude; the trailer is absent on ranked responses. JSON: the shared
-`*core.Page` struct — `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?}` —
-byte-identical to the MCP responses.
+magnitude; the trailer is absent on ranked responses. A query with `--poster`
+then prints its [`--- matched posters:`](#poster-filter) line. JSON: the shared
+`*core.Page` struct — `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?, matched_posters?}` —
+byte-identical to the MCP responses. `matched_posters` is present only when
+the query uses the [poster filter](#poster-filter).
 
 `request_id` is a page-level field (not a per-result field): an RFC 4122 v4
 UUID minted when a fresh query runs and echoed unchanged on every continuation
@@ -604,6 +716,70 @@ fallback, is narrowed to the constituents that pass every filter on their own.
 A chunk left with none is dropped from that leg. See
 [Filters on chunk envelopes](#filters-on-chunk-envelopes), which also covers
 what hybrid mode returns in that case.
+
+##### Posters on result envelopes
+
+Every result envelope, singleton or chunk, in every mode, can carry a
+`posters` list: who wrote its messages. It has one entry per distinct author
+of the envelope's constituents that is a known poster, in order of first
+appearance among the constituents. Every constituent counts, matched and
+context alike. Each entry:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `poster_id` | string | The poster ID, `<instance>:<native-id>`. |
+| `names_at_ingest` | array of string | The distinct author names recorded at ingest on this envelope's constituents by this poster, in constituent order. Never `null`; `[]` when none of them recorded a name. A rename after ingest never changes it. |
+| `current_name` | string or `null` | The poster's current name; `null` when unknown. |
+
+- **Absent without poster authors.** An envelope none of whose authors is a
+  known poster has no `posters` key. Open mode has no poster records (only
+  connector ingest creates them), and legacy Slack tail authors are not
+  poster IDs, so open-mode output and legacy items' envelopes carry no
+  `posters`.
+- **Relation to `author`.** A singleton always carries its `author` field;
+  when that author is a known poster, `posters` has one entry whose
+  `poster_id` equals `author`. A chunk envelope has no `author` field, and
+  `posters` is how it shows who wrote it.
+- **Relation to `matched_constituents`.** `posters` covers every
+  constituent, so it can name authors of context messages that did not pass
+  the filters; `matched_constituents` says which messages passed.
+- **Names are the names at ingest.** `names_at_ingest` shows the name each
+  message was recorded under when it was ingested, which is not always the
+  name in use when it was posted (see
+  [Hits show the name recorded at ingest](#hits-show-the-name-recorded-at-ingest));
+  `current_name` shows who that poster is now.
+
+Chunk envelope with `posters` (other fields elided):
+
+```json
+{
+  "timestamp_range": {
+    "start": "2026-03-15T10:22:00Z",
+    "end":   "2026-03-15T10:24:00Z"
+  },
+  "posters": [
+    {"poster_id": "work:U0EXAMPLE01", "names_at_ingest": ["Example Name", "Example Poster"], "current_name": "Example Poster"},
+    {"poster_id": "work:U0EXAMPLE02", "names_at_ingest": [], "current_name": null}
+  ],
+  "constituents": [
+    {"item_id": 10, "source_ref": "..."},
+    {"item_id": 11, "source_ref": "..."},
+    {"item_id": 12, "source_ref": "..."}
+  ]
+}
+```
+
+In the CLI human table, a `--- posters by item:` block follows the table
+rows when any result has `posters`, with one line per such result, keyed by
+the row's item cell. Each poster shows its names at ingest (`-` when none)
+and its current name (`-` when unknown); results without `posters` get no
+line, and without any the block is not printed:
+
+```
+--- posters by item:
+  10@ref: work:U0EXAMPLE01 (at ingest "Example Name", "Example Poster"; current "Example Poster")
+  40: work:U0EXAMPLE02 (at ingest -; current -), work:U0EXAMPLE03 (at ingest "Other Name"; current "Other Name")
+```
 
 #### Score field convention
 
@@ -1483,6 +1659,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `source` | string | — | Filter by source. |
 | `scope` | string | — | Filter by scope. |
 | `author` | string | — | Filter by author. |
+| `poster` | string | — | Restrict to messages by every poster the value matches: a poster ID, or any name a poster has had, matched exactly. Must not be empty after normalization. Same resolution, `matched_posters` and paging as the CLI `--poster` (see [Poster filter](#poster-filter)). |
 | `after` | string (RFC3339) | — | Lower timestamp bound. |
 | `before` | string (RFC3339) | — | Upper timestamp bound. |
 | `filters` | array of `{key, value?}` | — | Metadata-or-annotation predicates. Absent `value` = any-value key-exists; present `value` (including `""`) = strict equality. Same keys and matching as the CLI `--filter`, including the [connector metadata keys](#connector-metadata-keys) and their `mentions` rule. |
@@ -1492,7 +1669,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | `max_total` | integer | `100` | Cumulative cap across the cursor chain. |
 | `cursor` | string | — | Resume token. Exclusive with all fresh-query parameters (see [Shared pagination contract](#shared-pagination-contract)). Accepts only a cursor `recall_query` or `recall query` issued (see [Cursor binding](#cursor-binding)). |
 
-Response: the shared `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?}`
+Response: the shared `{results, has_more, more_beyond_budget, cursor?, total_matching?, request_id?, matched_posters?}`
 JSON envelope, including the `more_beyond_budget` truncation-honesty flag (see
 [more_beyond_budget](#more_beyond_budget)), which lands identically on both
 surfaces. Browse responses add
@@ -1501,12 +1678,15 @@ is absent on ranked responses. `request_id` is the page-level id described in th
 CLI [`recall query` Output](#output) section (mint-on-fresh-query,
 echoed-unchanged-on-continuation, absent-not-empty); on a refused query it rides
 in the `TextContent` per [Query-refusal request id](#query-refusal-request-id).
+`matched_posters` is present only when the call uses `poster`, as described
+in [Poster filter](#poster-filter).
 Each element of `results` is an envelope described in
 [Result envelope shape](#result-envelope-shape) — see that section for
-chunk vs. singleton discrimination (`timestamp_range`) and
-`matched_constituents` semantics. The filter parameters (`source`, `scope`,
-`author`, `after`, `before`, `filters`) apply to chunk envelopes per message,
-as described in [Filters on chunk envelopes](#filters-on-chunk-envelopes).
+chunk vs. singleton discrimination (`timestamp_range`),
+`matched_constituents` semantics and [`posters`](#posters-on-result-envelopes).
+The filter parameters (`source`, `scope`, `author`, `poster`, `after`,
+`before`, `filters`) apply to chunk envelopes per message, as described in
+[Filters on chunk envelopes](#filters-on-chunk-envelopes).
 
 In a [connector deployment](#connector-deployments), a `recall_query` call
 first passes [the access gate](#the-access-gate), and an accepted caller
@@ -1517,7 +1697,9 @@ The tool description states the same browse-truncation guidance the CLI `--help`
 carries: no text = browse = newest-first truncation at `k`; add query text to
 rank over the filtered population's full history (ranked modes filter-first, no
 recency window); prefer `hybrid` for topical or persona questions about an
-author.
+author; and the same author-vs-poster rule, with `author` and `poster` in place
+of the CLI flags (see the author-vs-poster guidance under
+[`recall query`](#recall-query)).
 
 ### `recall_annotate`
 
@@ -1903,6 +2085,15 @@ rather than resuming the old cursor.
 - **Name times are recall's observation times, not the source's.** A name's
   `first_seen` is when recall first saw it, not when the poster adopted it.
 
+### Hits show the name recorded at ingest
+
+A hit's [`posters`](#posters-on-result-envelopes) show, in
+`names_at_ingest`, the author name recorded when each message was ingested.
+For a message ingested as it was posted, that is the name in use then. For a
+backfilled message it is the author's name at backfill time, not the name in
+use when the message was posted: an old message backfilled after its author
+was renamed shows the new name. `current_name` shows the poster's name now.
+
 ---
 
 ## Poster records
@@ -2250,7 +2441,9 @@ The cursor is a stateless, opaque, URL-safe base64 token. It encodes the
 issuing operation's normalized parameters and its position in the chain:
 
 - **Queries:** the full normalized query (mode, text, filters, k, max_total,
-  half-life), the frozen reference time used for recency scoring, the keyset
+  half-life), the resolved poster set of a
+  [poster filter](#poster-filter), the frozen reference time used for
+  recency scoring, the keyset
   position of the last delivered result, and the running count of results
   delivered so far.
 - **Poster list:** the filters (`bot`, `source`, `include_gone`), `k`,
@@ -2285,11 +2478,11 @@ recall_query: cursor is exclusive with fresh-query parameters; remove: mode, k
 ```
 
 The fresh parameters are the operation's own: for queries, the positional
-text and every query flag or parameter (`intent` included); for the poster
-list, `bot`, `source`, `include_gone`, `k` and `max_total`; for the poster
-lookup, `name` (the CLI positional), `exact`, `k` and `max_total`. The `--json` flag
-is presentation, and `--state-dir`, `--principal` and `--principal-env` are
-environment — they are allowed alongside `--cursor` and are never offenders.
+text and every query flag or parameter (`poster` and `intent` included); for
+the poster list, `bot`, `source`, `include_gone`, `k` and `max_total`; for the
+poster lookup, `name` (the CLI positional), `exact`, `k` and `max_total`. The
+`--json` flag is presentation, and `--state-dir`, `--principal` and
+`--principal-env` are environment — they are allowed alongside `--cursor` and are never offenders.
 
 ### Malformed or version-mismatched cursor
 

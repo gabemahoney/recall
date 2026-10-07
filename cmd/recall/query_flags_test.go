@@ -616,3 +616,42 @@ func itemIDFromEnvelopeB(env map[string]any) int64 {
 	}
 	return -1
 }
+
+// TestQueryFlags_HelpDescribesPoster_B pins the SR-9.3 CLI half of the
+// poster documentation: `recall query --help` lists --poster with a
+// non-empty description, and the long text (everything before "Usage:")
+// mentions --poster. Stable substrings only — no help prose is pinned, so
+// rewording either description passes while dropping one fails.
+func TestQueryFlags_HelpDescribesPoster_B(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := runFlagsB(t, "query", "--help")
+	if code != 0 {
+		t.Fatalf("query --help exit = %d, want 0. stderr=%q", code, stderr)
+	}
+	out := stdout + stderr
+
+	usage := strings.Index(out, "Usage:")
+	if usage < 0 {
+		t.Fatalf("query --help has no Usage: section: %q", out)
+	}
+	if long := out[:usage]; !strings.Contains(long, "--poster") {
+		t.Errorf("query --help long text (before Usage:) must mention --poster")
+	}
+
+	var desc string
+	found := false
+	for _, line := range strings.Split(out[usage:], "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "--poster" && fields[1] == "string" {
+			found = true
+			desc = strings.TrimSpace(strings.Join(fields[2:], " "))
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("query --help flag list has no `--poster string` line: %q", out[usage:])
+	}
+	if desc == "" {
+		t.Errorf("query --help lists --poster with an empty description")
+	}
+}

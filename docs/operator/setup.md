@@ -1333,6 +1333,12 @@ operations are described in the
   and its last-seen time is when recall last saw it. A long interval between
   cycles, or a source backfilled long after the fact, makes these times later
   than the changes they record.
+- **Query hits show the author name recorded at ingest.** recall records each
+  message's author name when it ingests the message, and hits show that name
+  beside the poster's current name. For a backfilled message it is the
+  author's name at backfill time, not the name in use when the message was
+  posted, so backfilling a source after a rename shows the new name on its
+  old messages.
 
 ### Paged name lookups can skip or repeat a poster
 
@@ -3248,7 +3254,9 @@ for rejected invocations (documented under the evidence contract further down):
   the query `text`,
   the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
-  `latency_ms`, `result_count`, and `has_more`.
+  `latency_ms`, `result_count`, and `has_more`. `filters_json` records a
+  [poster filter](../reference/surfaces.md#poster-filter) value as supplied,
+  not the posters it resolved to.
 - `query_results` — one row per delivered result envelope, keyed to its
   `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
   smallest constituent item ID), and the final delivered `score`.

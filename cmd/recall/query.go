@@ -140,6 +140,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
 			"Ranked modes are filter-first: --author (and every other filter) narrows the candidate set BEFORE ranking, " +
 			"and ranking then spans the author's ENTIRE history — there is no recency window in the ranked modes. " +
+			"--author matches an exact author ID; when you already hold the exact author ID, use --author. " +
+			"--poster takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in matched_posters; " +
+			"an empty matched_posters means no poster record matched — use --author instead. " +
 			"The --mode flag accepts 'browse', 'lexical', 'semantic', and 'hybrid'.\n" +
 			"\n" +
 			"The `--filter <key>[=<value>]` flag is repeatable. With a value, the pair matches an item " +

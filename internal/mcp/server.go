@@ -641,6 +641,9 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"with the token alone (extra words dilute the match); enumerations (\"every mention of X\") -> lexical, no unrequested filters; " +
 	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse (ranked order is relevance, not recency). " +
 	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
+	"author matches an exact author ID; when you already hold the exact author ID, use author. " +
+	"poster takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in matched_posters; " +
+	"an empty matched_posters means no poster record matched — use author instead. " +
 	"Results are the shared paginated envelope: {results, has_more, more_beyond_budget, cursor}; browse responses add total_matching. " +
 	"more_beyond_budget is false on every page until a budget-exhausted terminal page flips it true: it means you delivered max_total but more matching items exist — raise max_total to get them. " +
 	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters. " +
