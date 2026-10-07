@@ -18,6 +18,15 @@ package main
 // facade so this file stays pure wiring — same posture as buildQueryClosure
 // / MaybeColdStartBackfill on the serve side.
 //
+// # Admin only in connector deployments (SR-12.6)
+//
+// The `ingest` command carries requiresAdminAnnotation, so installAdminGate
+// (admingate.go) puts every runnable command of the subtree, including
+// any leaf added later, behind the admin gate at registration: in a
+// connector deployment (enforced or disabled) or under a config error,
+// only admin proceeds and everyone else gets "admin caller required". No
+// leaf carries gate code of its own. Open mode is unchanged.
+//
 // # Surface containment
 //
 // Forget is CLI-only. There is no MCP tool that reaches this code —
@@ -36,14 +45,24 @@ import (
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
-// newIngestCmd registers the `ingest` subtree on the root command.
+// ingestAdminHelpNote is the help note on `ingest` and its leaves: the
+// admin requirement installAdminGate enforces.
+const ingestAdminHelpNote = "In a connector deployment (enforcement on or off), or while a recall " +
+	"config file is invalid, every ingest command requires admin: declare the admin secret with " +
+	"--principal-env naming the variable that holds it. Any other caller gets \"admin caller " +
+	"required\". In open mode caller flags are accepted and ignored."
+
+// newIngestCmd registers the `ingest` subtree on the root command. Its
+// requiresAdminAnnotation puts the whole subtree behind the admin gate
+// (admingate.go).
 func newIngestCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ingest",
 		Short: "Operator commands for ingestion pipelines",
 		Long: "Operator commands that drive the ingestion pipelines — retroactive prunes, " +
 			"HWM maintenance, and other maintenance-mode actions. Each source (slack, ...) " +
-			"exposes its own subtree.",
+			"exposes its own subtree.\n\n" + ingestAdminHelpNote,
+		Annotations: map[string]string{requiresAdminAnnotation: ""},
 	}
 	cmd.AddCommand(newIngestSlackCmd(flags, stdout, stderr))
 	return cmd
@@ -83,7 +102,7 @@ func newIngestSlackForgetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.
 			"channel's backfill high-water mark so a subsequent re-add re-ingests from " +
 			"origin. Runs synchronously — the prompt returns only after the propagation " +
 			"is complete. No interactive confirmation. Exits non-zero when the channel " +
-			"yields zero items.",
+			"yields zero items. Acts on legacy Slack items only.\n\n" + ingestAdminHelpNote,
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -104,10 +123,11 @@ func newIngestSlackForgetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.
 			}
 			// SR-12.4 item 12: the forget enumeration takes an explicit
 			// visibility decision; the operator command passes open. It
-			// stays open on purpose: forget is an operator command over
-			// legacy Slack items only, which no connector caller owns, and
-			// it takes no caller declaration (making it admin-only is
-			// later work, Epic 14).
+			// stays open on purpose: the admin gate (admingate.go) has
+			// already let only admin through in a connector deployment or
+			// under a config error, and forget acts on legacy Slack items
+			// only (source "slack", the reserved instance name no
+			// connector item can carry), which no connector caller owns.
 			count, err := serve.ForgetSlackChannel(cmd.Context(), stateDir, channelID, core.OpenVisibility(), stderr)
 			if err != nil {
 				if errors.Is(err, serve.ErrForgetNoItems) {

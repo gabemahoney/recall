@@ -50,8 +50,9 @@ package testkit
 //
 // # Raw outcomes
 //
-// RunCLIQueryOutcome / RunCLIAnnotateOutcome return the CLI's exit
-// code, stdout and stderr; RunMCPQueryResult / RunMCPAnnotateResult and
+// RunCLIQueryOutcome / RunCLIAnnotateOutcome, and RunCLICommandOutcome
+// for any other command (`ingest …`), return the CLI's exit code, stdout
+// and stderr; RunMCPQueryResult / RunMCPAnnotateResult and
 // the MCPCallerSession methods return the raw tool result. A refusal is
 // an outcome, not an error; the error is only for a failure to run or
 // call. Annotate targets reuse RefusalAnnotate and its argument mappers
@@ -327,6 +328,22 @@ func RunCLIAnnotateOutcome(ctx context.Context, h *ServeHarness, a RefusalAnnota
 		return CLIOutcome{}, err
 	}
 	return runCLIOutcome(ctx, h, "annotate", buildCLIAnnotateArgs(h.StateDir, a, caller), caller)
+}
+
+// RunCLICommandOutcome runs `recall --state-dir <h.StateDir> <caller's
+// flags> <args...>` against h and returns the raw outcome: for a command
+// with no dedicated runner, such as `ingest slack forget`. args must not
+// carry a caller declaration or --state-dir; declare the caller with
+// caller.
+func RunCLICommandOutcome(ctx context.Context, h *ServeHarness, caller SurfaceCaller, args ...string) (CLIOutcome, error) {
+	if h == nil {
+		return CLIOutcome{}, errors.New("testkit.RunCLICommandOutcome: nil harness")
+	}
+	if len(args) == 0 {
+		return CLIOutcome{}, errors.New("testkit.RunCLICommandOutcome: no command")
+	}
+	full := withCallerArgs(append([]string{"--state-dir", h.StateDir}, args...), caller)
+	return runCLIOutcome(ctx, h, args[0], full, caller)
 }
 
 // callerRoundTripper sets the mcp.PrincipalHeader of the current

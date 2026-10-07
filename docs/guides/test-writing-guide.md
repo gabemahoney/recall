@@ -103,7 +103,8 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   (`RunCLIPosterCaller`, `RunMCPPosterCaller`). Tests that inspect a full
   outcome, accepted or refused, use the raw-outcome runners
   (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
-  `RunMCPAnnotateResult`); a session whose header changes between
+  `RunMCPAnnotateResult`, and `RunCLICommandOutcome` for a CLI command
+  with no dedicated runner, such as `ingest slack forget`); a session whose header changes between
   calls uses `DialMCPHTTPCaller` and `MCPCallerSession.SetCaller`. The
   mapping per surface and the redaction contract (runner errors show
   `CallerRedactionMarker`; raw outcomes are unredacted) are in the

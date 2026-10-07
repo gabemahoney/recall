@@ -1,7 +1,8 @@
 package acceptance
 
 // End-to-end acceptance for `recall ingest slack forget <channel-id>`
-// (E12 subtask t3.o7w.ve.7z.mc).
+// (E12 subtask t3.o7w.ve.7z.mc), in open mode and, run by admin, in a
+// connector deployment (SR-12.6, SR-2.3).
 //
 // # What this file pins
 //
@@ -14,6 +15,22 @@ package acceptance
 // re-ingests from origin (PM-required assertion, verbatim: "HWM clear
 // is part of the forget cascade so re-add re-ingests").
 //
+// In a connector deployment forget still acts on legacy Slack items
+// only (TestAcceptance_ForgetChannel_ConnectorDeploymentLegacyOnly): a
+// state directory holding legacy items for a channel and the JSONL
+// connector's items (one in-process cycle of the main fixture, as
+// instance `work`, with a conversation whose native ID is that same
+// channel ID) is made a connector deployment (connectors.yaml naming the
+// instance, an empty visibility.yaml), and admin runs forget, declaring
+// a run-time admin secret through `--principal-env`. Every legacy layer
+// for the channel goes and its HWM is cleared, as in open mode; every
+// connector item, chunk, embedding, FTS row, annotation and
+// connector_items row, and every poster, name, conversation, ingest
+// state and membership row, is counted before and after and survives.
+//
+// Not covered here: who the admin gate on `recall ingest …` lets
+// through, and its refusal (cmd/recall's ingest admin-gate test).
+//
 // # Harness shape
 //
 // The suite uses the testkit harness with fakes (fake embedder + fake
@@ -23,7 +40,10 @@ package acceptance
 // (built by requireRecallBin) against the harness-prepared state dir
 // — the CLI surface the ticket pins IS the assertion target, so
 // short-circuiting through serve.ForgetSlackChannel in-process would
-// miss the cobra wiring + exit-code contract on the operator side.
+// miss the cobra wiring + exit-code contract on the operator side. The
+// connector-deployment case loads through the JSONL path of the same
+// harness and runs forget through testkit.RunCLICommandOutcome, which
+// carries the admin declaration and the secrets file's pins.
 //
 // # No corpus literals (SR-10.1)
 //
@@ -36,6 +56,7 @@ package acceptance
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -350,6 +371,295 @@ func TestAcceptance_ForgetChannel_UnknownChannel(t *testing.T) {
 		t.Errorf("forget on unknown channel: output does not name the channel ID %q\n--- output ---\n%s",
 			forgetUnknownChannel, string(out))
 	}
+}
+
+// Test-owned identifiers of the connector-deployment case's legacy
+// items. The channel itself is testkit.JSONLChannelOne, a connector
+// conversation's native ID.
+const (
+	forgetConnLegacyOneExtID = "e14-forget-legacy-item-one"
+	forgetConnLegacyTwoExtID = "e14-forget-legacy-item-two"
+	forgetConnLegacyAuthor   = "e14-forget-legacy-author"
+	forgetConnLegacyOneText  = "standup notes thursday morning e14ForgetTokenLegacySentinelOne"
+	forgetConnLegacyTwoText  = "follow up on thursday sync e14ForgetTokenLegacySentinelTwo"
+	forgetConnLegacyRefOne   = "https://example.test/e14-forget-legacy-one"
+	forgetConnLegacyRefTwo   = "https://example.test/e14-forget-legacy-two"
+	forgetConnLegacyTag      = "e14-forget-legacy-annotation-tag"
+	forgetConnConnectorTag   = "e14-forget-connector-annotation-tag"
+	forgetConnRunTimeout     = 30 * time.Second
+)
+
+// TestAcceptance_ForgetChannel_ConnectorDeploymentLegacyOnly: in a
+// connector deployment, admin's forget of a channel removes every legacy
+// layer for it and clears its HWM, and leaves every connector record in
+// place, including the items of the connector conversation with the
+// same native ID (SR-12.6, SR-2.3).
+func TestAcceptance_ForgetChannel_ConnectorDeploymentLegacyOnly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	instance := testkit.ConnectorsInstanceWork
+	channel := testkit.JSONLChannelOne
+
+	// One in-process cycle of the main fixture as `work`, then the
+	// legacy items for the same channel ID through the same sink, and
+	// every queue drained with the fakes so each layer is populated.
+	stateDir := t.TempDir()
+	h := testkit.Load(t, testkit.Options{
+		StateDir:   stateDir,
+		JSONL:      &testkit.JSONLOptions{Instance: instance},
+		Visibility: ptr(testkit.VisibilityEmpty()),
+		Chunker: &testkit.ChunkerOptions{
+			Kind:        testkit.LLMFake,
+			FakeOptions: testkit.StandupSummaryFakeOptions(),
+		},
+	})
+	j := h.JSONL
+	baseTS := time.Unix(1_800_200_000, 0).UTC()
+	for i, it := range []struct{ extID, ref, text string }{
+		{forgetConnLegacyOneExtID, forgetConnLegacyRefOne, forgetConnLegacyOneText},
+		{forgetConnLegacyTwoExtID, forgetConnLegacyRefTwo, forgetConnLegacyTwoText},
+	} {
+		if err := h.Sink.Emit(ctx, ingest.Event{
+			Kind: ingest.KindNewItem,
+			NewItem: &ingest.NewItem{
+				Source:     slack.Source,
+				ExternalID: it.extID,
+				Scope:      channel,
+				Timestamp:  baseTS.Add(time.Duration(i) * 3 * time.Minute),
+				Author:     forgetConnLegacyAuthor,
+				SourceRef:  it.ref,
+				Text:       it.text,
+			},
+		}); err != nil {
+			t.Fatalf("Sink.Emit(%s): %v", it.extID, err)
+		}
+	}
+	j.DrainQueues(t)
+	testkit.DrainSummaryQueue(t, h)
+
+	for _, extID := range []string{forgetConnLegacyOneExtID, forgetConnLegacyTwoExtID} {
+		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
+			Ref:  core.ItemRefByExternal(slack.Source, extID),
+			Tags: []string{forgetConnLegacyTag},
+		}, testkit.OpenVisibility); err != nil {
+			t.Fatalf("core.Annotate(legacy %s): %v", extID, err)
+		}
+	}
+	for _, msg := range []string{testkit.JSONLMsgBotOneNoName, testkit.JSONLMsgHumanMention} {
+		it, ok := j.Item(t, channel, msg)
+		if !ok {
+			t.Fatalf("precondition: connector item %s is not stored", testkit.JSONLExternalID(channel, msg))
+		}
+		if _, err := core.Annotate(ctx, h.Store, core.AnnotateRequest{
+			Ref:  core.ItemRefByID(it.ID),
+			Tags: []string{forgetConnConnectorTag},
+		}, testkit.OpenVisibility); err != nil {
+			t.Fatalf("core.Annotate(connector %d): %v", it.ID, err)
+		}
+	}
+
+	legacyItemIDs := itemIDsForScope(t, ctx, h.Store, channel)
+	legacyChunkIDs := chunkIDsForScope(t, h.Store, channel)
+	if len(legacyItemIDs) != 2 || len(legacyChunkIDs) == 0 {
+		t.Fatalf("precondition: legacy items=%d chunks=%d for the channel; want 2 and at least 1",
+			len(legacyItemIDs), len(legacyChunkIDs))
+	}
+	if got := currentMembers(t, ctx, h.Store, instance, channel); len(got) == 0 {
+		t.Fatalf("precondition: connector conversation %s:%s has no current members", instance, channel)
+	}
+	connItemIDs := make([]int64, 0)
+	for _, it := range j.Items(t) {
+		connItemIDs = append(connItemIDs, it.ID)
+	}
+	connChunkIDs := chunkIDsForSource(t, h.Store, instance)
+	before := countConnectorData(t, h.Store, connItemIDs, connChunkIDs)
+	before.requireEveryLayer(t)
+
+	stagingRoot := filepath.Join(stateDir, backfill.StagingDirName)
+	marks, err := backfill.LoadMarks(stagingRoot)
+	if err != nil {
+		t.Fatalf("backfill.LoadMarks (seed): %v", err)
+	}
+	if err := marks.Set(channel, forgetHWMSentinelA); err != nil {
+		t.Fatalf("marks.Set: %v", err)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Handle.Close: %v", err)
+	}
+	testkit.ConnectorsSingle(j.Path).Write(t, stateDir)
+	d, err := core.ResolveDeploymentStateDirReadOnly(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("core.ResolveDeploymentStateDirReadOnly: %v", err)
+	}
+	if d.Kind != core.DeploymentConnector {
+		t.Fatalf("precondition: deployment kind %q; want %q", d.Kind, core.DeploymentConnector)
+	}
+
+	// Admin runs forget: the run-time secret is in the secrets file and
+	// declared only through a run-time-named variable.
+	secrets := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	cli, err := testkit.NewCLIOnlyHarness(stateDir, secrets.Env)
+	if err != nil {
+		t.Fatalf("testkit.NewCLIOnlyHarness: %v", err)
+	}
+	admin := testkit.CallerEnv(callerVarName(t), secrets.AdminSecret.Reveal())
+	runCtx, cancel := context.WithTimeout(ctx, forgetConnRunTimeout)
+	defer cancel()
+	out, err := testkit.RunCLICommandOutcome(runCtx, cli, admin, "ingest", "slack", "forget", channel)
+	if err != nil {
+		t.Fatalf("recall ingest slack forget %s: %v", channel, err)
+	}
+	all := []byte(out.Stdout + out.Stderr)
+	if testkit.CountSecretMatches(all, secrets.AdminSecret) > 0 {
+		testkit.AssertNoSecrets(t, "forget output", all, secrets.AdminSecret)
+		t.FailNow()
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("recall ingest slack forget %s as admin: exit %d; want 0\nstderr: %s", channel, out.ExitCode, out.Stderr)
+	}
+	// Only the legacy items are counted (format: cmd/recall/ingest.go).
+	if want := fmt.Sprintf("channel %s: forgot %d item(s)\n", channel, len(legacyItemIDs)); out.Stdout != want {
+		t.Errorf("forget stdout %q; want %q", out.Stdout, want)
+	}
+
+	s2 := openStore(t, stateDir)
+	defer func() { _ = s2.Close() }()
+
+	// Every legacy layer for the channel is gone.
+	if got := itemIDsForScope(t, ctx, s2, channel); len(got) != 0 {
+		t.Errorf("layer=items legacy: %d rows remain post-forget; want 0", len(got))
+	}
+	for _, id := range legacyItemIDs {
+		exists, err := s2.ItemExistsByID(ctx, id)
+		if err != nil {
+			t.Fatalf("ItemExistsByID(%d): %v", id, err)
+		}
+		if exists {
+			t.Errorf("layer=items legacy: item id=%d survived forget", id)
+		}
+	}
+	assertChunkRowsAbsent(t, s2, legacyChunkIDs)
+	assertNoEmbeddings(t, s2, store.EmbeddingKindItem, legacyItemIDs)
+	assertNoEmbeddings(t, s2, store.EmbeddingKindChunk, legacyChunkIDs)
+	assertNoFTSRows(t, s2, "item", legacyItemIDs)
+	assertNoFTSRows(t, s2, "chunk", legacyChunkIDs)
+	assertNoAnnotationsForItems(t, s2, legacyItemIDs)
+
+	marks2, err := backfill.LoadMarks(stagingRoot)
+	if err != nil {
+		t.Fatalf("backfill.LoadMarks (post-forget): %v", err)
+	}
+	if got := marks2.Get(channel); !got.IsZero() {
+		t.Errorf("HWM = %s post-forget; want zero", got.Format(time.RFC3339Nano))
+	}
+
+	// Every connector record survives.
+	if after := countConnectorData(t, s2, connItemIDs, connChunkIDs); after != before {
+		t.Errorf("connector data changed by forget:\n before %+v\n after  %+v", before, after)
+	}
+}
+
+// forgetConnectorCounts counts the connector instance's records across
+// every layer: its items, chunks, embeddings, FTS rows, annotations and
+// connector_items rows (over the item and chunk IDs captured before
+// forget), and every poster, poster name, conversation, ingest state and
+// membership row.
+type forgetConnectorCounts struct {
+	Items, Chunks                   int
+	ItemEmbeddings, ChunkEmbeddings int
+	ItemFTS, ChunkFTS               int
+	Annotations, ConnectorItems     int
+	Posters, PosterNames            int
+	Conversations, IngestStates     int
+	Memberships                     int
+}
+
+// requireEveryLayer fails t unless every layer holds something, so a
+// survival check over it is not vacuous.
+func (c forgetConnectorCounts) requireEveryLayer(t *testing.T) {
+	t.Helper()
+	for name, n := range map[string]int{
+		"items": c.Items, "chunks": c.Chunks,
+		"item embeddings": c.ItemEmbeddings, "chunk embeddings": c.ChunkEmbeddings,
+		"item fts": c.ItemFTS, "chunk fts": c.ChunkFTS,
+		"annotations": c.Annotations, "connector_items": c.ConnectorItems,
+		"posters": c.Posters, "poster_names": c.PosterNames,
+		"conversations": c.Conversations, "conversation_ingest_state": c.IngestStates,
+		"memberships": c.Memberships,
+	} {
+		if n == 0 {
+			t.Fatalf("precondition: connector layer %s is empty: %+v", name, c)
+		}
+	}
+}
+
+// countConnectorData returns the connector counts of s over itemIDs and
+// chunkIDs.
+func countConnectorData(t *testing.T, s *store.Store, itemIDs, chunkIDs []int64) forgetConnectorCounts {
+	t.Helper()
+	ctx := context.Background()
+	count := func(query string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := s.DB().QueryRow(query, args...).Scan(&n); err != nil {
+			t.Fatalf("count %q: %v", query, err)
+		}
+		return n
+	}
+	has := func(kind store.EmbeddingKind, id int64) int {
+		t.Helper()
+		ok, err := s.HasEmbedding(ctx, kind, id)
+		if err != nil {
+			t.Fatalf("HasEmbedding(kind=%s id=%d): %v", kind, id, err)
+		}
+		if ok {
+			return 1
+		}
+		return 0
+	}
+	var c forgetConnectorCounts
+	for _, id := range itemIDs {
+		c.Items += count(`SELECT COUNT(*) FROM items WHERE id = ?`, id)
+		c.ItemEmbeddings += has(store.EmbeddingKindItem, id)
+		c.ItemFTS += count(`SELECT COUNT(*) FROM search_fts WHERE kind = 'item' AND ref_id = ?`, id)
+		c.Annotations += count(`SELECT COUNT(*) FROM annotations WHERE item_id = ?`, id)
+		c.ConnectorItems += count(`SELECT COUNT(*) FROM connector_items WHERE item_id = ?`, id)
+	}
+	for _, id := range chunkIDs {
+		c.Chunks += count(`SELECT COUNT(*) FROM chunks WHERE id = ?`, id)
+		c.ChunkEmbeddings += has(store.EmbeddingKindChunk, id)
+		c.ChunkFTS += count(`SELECT COUNT(*) FROM search_fts WHERE kind = 'chunk' AND ref_id = ?`, id)
+	}
+	c.Posters = count(`SELECT COUNT(*) FROM posters`)
+	c.PosterNames = count(`SELECT COUNT(*) FROM poster_names`)
+	c.Conversations = count(`SELECT COUNT(*) FROM conversations`)
+	c.IngestStates = count(`SELECT COUNT(*) FROM conversation_ingest_state`)
+	c.Memberships = count(`SELECT COUNT(*) FROM memberships`)
+	return c
+}
+
+// chunkIDsForSource enumerates the chunk row IDs of source, ordered by
+// id.
+func chunkIDsForSource(t *testing.T, s *store.Store, source string) []int64 {
+	t.Helper()
+	rows, err := s.DB().Query(`SELECT id FROM chunks WHERE source = ? ORDER BY id ASC`, source)
+	if err != nil {
+		t.Fatalf("chunkIDsForSource(%s) query: %v", source, err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("chunkIDsForSource(%s) scan: %v", source, err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("chunkIDsForSource(%s) rows: %v", source, err)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------

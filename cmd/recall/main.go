@@ -345,8 +345,9 @@ type rootFlags struct {
 	// by validateCallerFlags before the command runs: the --principal
 	// value, or the value of the variable --principal-env names, and ""
 	// when nothing is declared. Its only readers are callerDeclaration
-	// (query, annotate) and the stdio bridge's header; it is never
-	// printed.
+	// (query, annotate, status, the membership reads and the admin gate
+	// on `ingest …`, admingate.go) and the stdio bridge's header; it is
+	// never printed.
 	declared string
 }
 
@@ -419,6 +420,9 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newSuperviseCmd(stdout, stderr))
 	root.AddCommand(newSecretsCmd(flags, stdout))
 	root.AddCommand(newInstallCmd(flags, stdout, stderr))
+	// The admin gate wraps first, so the caller-flag validation, which
+	// resolves the declaration the gate reads, runs before it.
+	installAdminGate(root, flags, stderr)
 	installCallerFlagValidation(root, flags)
 	return root, marker, flags
 }

@@ -19,17 +19,16 @@ package main
 //   - Connector deployment (Epic 10's connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json) and the membership reads `poster
-//     conversations` and `conversation members`, write
-//     exactly one line, `recall: <fixed message>`, ahead of their
-//     unchanged stderr, so the read comes before the access gate's
-//     refusal; every reader but status keeps its stdout and exit code. The rejection message
-//     names the path and the problem (and the line of a parse failure);
-//     the insecure one is config.AdminSecretInsecureMessage, never an
-//     echo. The non-readers, `poster list`, `poster get`,
-//     `poster lookup`, `mcp-stdio` start-up and `ingest slack forget`,
-//     give the no-file outcome byte for byte. `ingest …` stays a
-//     non-reader until Epic 14 adds its read with the admin gate; it then
-//     moves to the reader table.
+//     conversations` and `conversation members`, and `ingest slack
+//     forget` through its admin gate, write exactly one line,
+//     `recall: <fixed message>`, ahead of their unchanged stderr, so the
+//     read comes before the access gate's or the admin gate's refusal;
+//     every reader but status keeps its stdout and exit code. The
+//     rejection message names the path and the problem (and the line of
+//     a parse failure); the insecure one is
+//     config.AdminSecretInsecureMessage, never an echo. The non-readers,
+//     `poster list`, `poster get`, `poster lookup` and `mcp-stdio`
+//     start-up, give the no-file outcome byte for byte.
 //   - Config error (an invalid connectors.yaml): the readers still read
 //     the file, the membership reads included. `status` reports every admin-secret state (absent with
 //     no file and with no admin key, rejected, insecure, present): in
@@ -39,13 +38,17 @@ package main
 //     `missing`, and stderr is the fixed line for rejected and insecure
 //     and empty otherwise. `query`, `annotate` and the membership reads
 //     write the fixed line first, then their unchanged config-error
-//     refusal, with the refusal's exit code and empty stdout.
+//     refusal, with the refusal's exit code and empty stdout;
+//     `ingest slack forget` writes it ahead of its unchanged
+//     "admin caller required" refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
 //     and a valid one, every command's exit code, stdout and stderr are
 //     the no-file run's byte for byte, and no secrets message appears.
-//     The membership reads are among them: they resolve a caller only
-//     in a connector deployment, so in open mode they read nothing.
+//     The membership reads and `ingest slack forget` are among them:
+//     they resolve a caller (or the admin) only in a connector
+//     deployment or under a config error, so in open mode they read
+//     nothing.
 //
 // No output of any run holds a generated secret (testkit.AssertNoSecrets).
 // No caller is declared: declarations go through the surface runners,
@@ -73,6 +76,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -192,10 +196,10 @@ func secretsProbesSR() []secretsProbeSR {
 const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
-// exactly query, annotate, status, poster conversations and conversation
-// members react to a rejected or insecure secrets file, each with one
-// fixed line ahead of its unchanged output; poster list, poster get,
-// poster lookup, mcp-stdio start-up and ingest do not.
+// exactly query, annotate, status, poster conversations, conversation
+// members and ingest slack forget react to a rejected or insecure secrets
+// file, each with one fixed line ahead of its unchanged output; poster
+// list, poster get, poster lookup and mcp-stdio start-up do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
@@ -214,6 +218,8 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		// nothing.
 		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
 		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef}},
+		// Undeclared, so the admin gate's refusal.
+		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
 	}
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
@@ -223,8 +229,6 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		{"poster get", []string{"poster", "get", testkit.ContractPosterID}},
 		{"poster lookup", []string{"poster", "lookup", testkit.NameLookupQueryLadder}},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
-		// A reader from Epic 14 on (its admin gate); a non-reader here.
-		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
 	}
 	base := baselineSR(t, st.StateDir, append(append([]invocationSR(nil), readers...), nonReaders...))
 
@@ -282,10 +286,11 @@ func topLevelKeysInOrderSR(t *testing.T, js string) []string {
 }
 
 // TestSecretsReaders_ConfigError: under a config error query, annotate,
-// status and the membership reads still read the secrets file. status reports each
-// admin-secret state, its block right after config_problem in --json
-// and its line right after the config-problem line in the table; query,
-// annotate and the membership reads write the fixed line ahead of their
+// status, the membership reads and ingest slack forget still read the
+// secrets file. status reports each admin-secret state, its block right
+// after config_problem in --json and its line right after the
+// config-problem line in the table; query, annotate, the membership
+// reads and ingest slack forget write the fixed line ahead of their
 // unchanged refusal.
 func TestSecretsReaders_ConfigError(t *testing.T) {
 	isolateConnectorCLI(t)
@@ -300,12 +305,19 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
 		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 	}
-	base := baselineSR(t, stateDir, refused)
+	// Undeclared, so the admin gate's refusal rather than the config
+	// error's.
+	operator := invocationSR{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}}
+	base := baselineSR(t, stateDir, append(append([]invocationSR(nil), refused...), operator))
 	for _, inv := range refused {
 		if b := base[inv.name]; b.code == 0 || b.stdout != "" || !strings.HasPrefix(b.stderr, "recall: connectors config ") || strings.Count(b.stderr, "\n") != 1 {
 			t.Fatalf("test-setup: %s with no secrets file is not the one-line config-error refusal: %+v", inv.name, b)
 		}
 	}
+	if b := base[operator.name]; b.code == 0 || b.stdout != "" || b.stderr != "recall: "+core.RefusalAdminCallerRequired+"\n" {
+		t.Fatalf("test-setup: %s with no secrets file is not the admin gate's refusal: %+v", operator.name, b)
+	}
+	refused = append(refused, operator)
 
 	cases := []secretsProbeSR{
 		{

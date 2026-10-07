@@ -99,8 +99,16 @@ var ErrForgetNoItems = errors.New("serve.ForgetSlackChannel: no items for channe
 // opened, nothing is deleted and the HWM is untouched. A restricted
 // decision restricts the enumeration in its SQL, so a channel outside the
 // set behaves exactly like a nonexistent channel (ErrForgetNoItems). Open
-// behaves as before. This path has no access gate; adding one is not part
-// of this decision.
+// behaves as before. This function has no access gate of its own: the
+// CLI's admin gate on `recall ingest …` (cmd/recall/admingate.go) runs
+// before it.
+//
+// Only legacy items are ever touched: the enumeration selects source
+// "slack" (slack.Source), the reserved instance name no connector
+// instance may take (ident.ErrInstanceReserved), so no connector item
+// matches; the cascade deletes only the listed items and their chunks,
+// embeddings and annotations, never a poster, name or membership record;
+// and the HWM cleared is the legacy backfill's.
 func ForgetSlackChannel(ctx context.Context, stateDir, channelID string, vis core.Visibility, logSink io.Writer) (int, error) {
 	restr, err := vis.StoreRestriction()
 	if err != nil {

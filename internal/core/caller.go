@@ -29,13 +29,16 @@ package core
 // log or any other stored structure, so a cursor minted with and without
 // a declaration is byte-identical. Status takes it through
 // Deployment.StatusAudience, which classifies it with the same code the
-// gate uses; poster and ingest take no declaration.
+// gate uses. Operator commands (`recall ingest …`) take it through
+// Deployment.AuthorizeOperator (operator.go), which only compares it with
+// the admin secret; the poster reads take no declaration.
 //
 // # Who reads the raw value
 //
-// Only the caller classification in this package (the gate and the
-// status audience, audience.go) reads the raw value. Surfaces pass the
-// declaration through and never interpret it.
+// Only the caller classification in this package (the gate, the status
+// audience and the operator-command check, through audience.go) reads the
+// raw value. Surfaces pass the declaration through and never interpret
+// it.
 //
 // # Authentication seam
 //
