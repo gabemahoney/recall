@@ -127,7 +127,9 @@ type SlackOptions struct {
 	Clock *TestClock
 
 	// Settings are the runner's cycle settings. Nil means
-	// SlackDefaultSettings.
+	// SlackDefaultSettings. A zero MembershipMaxAge takes the effective
+	// membership_max_age of Options.Visibility, as serve does: its value,
+	// or config.DefaultMembershipMaxAge when unset or absent.
 	Settings *connector.Settings
 
 	// Client, when set, adjusts the Web API client's configuration
@@ -215,6 +217,7 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 	secrets := WriteSecretsFile(tb, SecretsFixture{Tokens: slackSecretsTokens(so.TokenKey, so.Token, fakeToken, so.NoToken)})
 
 	writeLoadVisibility(tb, stateDir, opt.Visibility)
+	settings = withMembershipMaxAge(settings, stateDir)
 	ensureDefaultFakeModelConfig(tb, stateDir)
 	s, err := store.Open(stateDir)
 	if err != nil {

@@ -8,7 +8,7 @@
 // Each cycle of one instance does, in this order:
 //
 //  1. StartCycle, then Conversations: the listed conversations become
-//     the instance's included set. Then, for every included
+//     the instance's included set (see "Selection"). Then, for every included
 //     conversation (ascending ID), a membership refresh; then a poster
 //     refresh: a full refresh (ingest.PosterRequest with All set and
 //     every poster recall knows for the instance) when the poster
@@ -31,6 +31,23 @@
 // A page whose cursor equals the one it was fetched from is no
 // progress, whatever it holds: its messages are stored, and that
 // conversation is fetched no further this cycle.
+//
+// # Selection
+//
+// A connector that implements ingest.ConversationSelector is handed,
+// each cycle between StartCycle and Conversations, the selection view
+// (ingest.SelectionView): core's read of the instance's fresh current
+// members and their stored bot flags, judged on the core clock under
+// Settings.MembershipMaxAge. A view that cannot be built fails the cycle
+// as a failed Conversations does.
+//
+// A successful listing is the instance's included set exactly
+// (core.ConnectorInstance.SyncConversations): a conversation it omits is
+// no longer included, so it gets no membership refresh, poll or
+// backfill, and nothing of it is deleted (items, posters, names,
+// membership rows, snapshot state, cursor, thread state); its snapshot
+// ages out. Listed again, it is included again and resumes from its
+// stored cursor. A failed listing changes no included flag.
 //
 // # Cursors and catch-up
 //
@@ -63,11 +80,14 @@
 // against that conversation and the others continue. A Membership
 // failure that comes with a partial report applies the report's rows
 // and records the snapshot attempt as failed (see ingest.Connector).
-// An instance-wide failure (StartCycle, Conversations, the poster
-// refresh, EndCycle) is recorded as the instance's health; the first
-// one in a cycle wins. A StartCycle or Conversations failure also
-// records a failed membership snapshot for every included
-// conversation, leaves membership rows unchanged and ends the cycle.
+// An instance-wide failure (StartCycle, the selection view's build,
+// Conversations, the poster refresh, EndCycle) is recorded as the
+// instance's health; the first one in a cycle wins. A StartCycle,
+// selection view or Conversations failure also records a failed
+// membership snapshot for every included conversation, leaves
+// membership rows and included flags unchanged and ends the cycle. A
+// selection view that cannot be built (core's read of it failed) is
+// class internal.
 // Instances are independent: each has its own Runner, and one
 // instance's failure never reaches another.
 //
@@ -182,6 +202,13 @@ type Settings struct {
 	// PosterRefreshPeriod is how often a full poster refresh runs.
 	// Zero means every cycle. Must not be negative.
 	PosterRefreshPeriod time.Duration
+	// MembershipMaxAge is the deployment's effective membership_max_age:
+	// how old a conversation's last successful membership snapshot may
+	// be, on the core clock, for the selection view
+	// (ingest.SelectionView) to count its members. It is used only for a
+	// connector that implements ingest.ConversationSelector. Zero means
+	// core.DefaultMembershipMaxAge. Must not be negative.
+	MembershipMaxAge time.Duration
 }
 
 // Option tunes NewRunner.
@@ -264,8 +291,11 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	if conn == nil {
 		return nil, errors.New("connector.NewRunner: nil connector")
 	}
-	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 {
-		return nil, errors.New("connector.NewRunner: backfill budget and poster refresh period must not be negative")
+	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 || s.MembershipMaxAge < 0 {
+		return nil, errors.New("connector.NewRunner: backfill budget, poster refresh period and membership maximum age must not be negative")
+	}
+	if s.MembershipMaxAge == 0 {
+		s.MembershipMaxAge = core.DefaultMembershipMaxAge
 	}
 	// The instance composes external IDs as the connector does, so the
 	// message path finds a reply's stored thread root (SR-4.5).
@@ -310,8 +340,10 @@ type CycleReport struct {
 	// cycle. It decides the recorded health state.
 	InstanceError error
 	// Aborted reports that the cycle ended early: an instance-wide
-	// failure of StartCycle or Conversations, an auth failure (or a
-	// cycle waiting to retry authentication), or the context ending.
+	// failure of StartCycle or Conversations, a selection view that
+	// could not be built (class internal; no included flag changes), an
+	// auth failure (or a cycle waiting to retry authentication), or the
+	// context ending.
 	Aborted bool
 	// Conversations are the included conversations' IDs, ascending.
 	Conversations []string
@@ -401,7 +433,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.abort(ctx, &rep, err)
 		return rep
 	}
-	convs, err := r.conn.Conversations(ctx)
+	convs, err := r.listConversations(ctx)
 	if err == nil {
 		err = r.ci.SyncConversations(ctx, convs)
 	}
@@ -475,6 +507,22 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	r.recordHealth(ctx, &rep, state)
 	return rep
+}
+
+// listConversations asks the connector for its included conversations.
+// A connector that implements ingest.ConversationSelector is first
+// handed this cycle's selection view, built at the core clock's now
+// under Settings.MembershipMaxAge; when the view cannot be built,
+// neither is called and the error is the listing's.
+func (r *Runner) listConversations(ctx context.Context) ([]ingest.Conversation, error) {
+	if sel, ok := r.conn.(ingest.ConversationSelector); ok {
+		view, err := r.ci.SelectionView(ctx, r.settings.MembershipMaxAge)
+		if err != nil {
+			return nil, err
+		}
+		sel.UseSelectionView(view)
+	}
+	return r.conn.Conversations(ctx)
 }
 
 // stopped reports that the cycle's work must stop: its context ended,

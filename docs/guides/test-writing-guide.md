@@ -228,7 +228,9 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   rate-limit report (`SetRateLimit`), a cycle condition
   (`SetCondition`) and request counts (`WithFakeRequestCounts`,
   `AddRequests`, read back with `CountedRequests`);
-  `testkit.NewFakeReauthConnector` adds the re-authentication hook, and
+  `testkit.NewFakeReauthConnector` adds the re-authentication hook,
+  `testkit.NewFakeSelectingConnector` (`testkit.FakeSelectingConnector`)
+  adds the selection view hook and records every view (`TakeViews`), and
   `SetCallHook` lets a test read state in the middle of a cycle (for
   example health while a rate limit is being waited out). The
   harness and its abilities are described in the `testkit` package

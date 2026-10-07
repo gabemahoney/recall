@@ -150,7 +150,9 @@
 // (SetRateLimit), a cycle condition (SetCondition) and request counts
 // (WithFakeRequestCounts, AddRequests; CountedRequests totals every
 // request counted, taken or not); FakeReauthConnector
-// (NewFakeReauthConnector) adds the re-authentication hook, and
+// (NewFakeReauthConnector) adds the re-authentication hook,
+// FakeSelectingConnector (NewFakeSelectingConnector) adds the selection
+// view hook (ingest.ConversationSelector) and records every view, and
 // SetCallHook lets a test read state in the middle of a cycle.
 //
 // # The connectors.yaml fixture family

@@ -249,6 +249,71 @@ type ThreadTracker interface {
 	UseThreadState(ThreadState)
 }
 
+// SelectionView is recall's own membership data for one connector
+// instance, as core holds it when a cycle starts listing (SR-5.3): for
+// each of the instance's conversations whose membership is fresh, its
+// current members and their stored bot flags. The cycle runner builds it
+// once per cycle, before Conversations, and hands it to a connector that
+// implements ConversationSelector, so the connector can decide what to
+// include from recall's records without reading the store.
+//
+// A conversation's membership is fresh when its last successful
+// membership snapshot is no older than MaxAge at At (an age exactly equal
+// to MaxAge is fresh; a failed snapshot attempt never refreshes it). Its
+// current members are the members the last applied membership report
+// listed: every member for a complete report, the listed ones for an
+// incomplete one; a former member is never one. Every conversation of
+// the instance counts, included or not: one the connector stopped
+// listing keeps its last snapshot until that ages out, since its
+// membership is no longer refreshed.
+//
+// The view reflects the membership refreshes of earlier cycles: the
+// runner builds it before this cycle's refresh. On an instance's first
+// cycle over a fresh state it holds nothing.
+type SelectionView struct {
+	// At is the time freshness was judged at, on the core clock.
+	At time.Time
+	// MaxAge is the membership maximum age freshness was judged under
+	// (the deployment's membership_max_age).
+	MaxAge time.Duration
+	// Conversations are the conversations with at least one fresh
+	// current member, in ascending ID order (bytewise). A conversation
+	// whose membership is not fresh, or that has no current member, is
+	// absent.
+	Conversations []SelectionConversation
+}
+
+// SelectionConversation is one conversation of a SelectionView.
+type SelectionConversation struct {
+	// ID is the native conversation ID.
+	ID string
+	// Members are the fresh current members, in ascending ID order
+	// (bytewise); never empty.
+	Members []SelectionMember
+}
+
+// SelectionMember is one fresh current member of a
+// SelectionConversation.
+type SelectionMember struct {
+	// ID is the member's native poster ID.
+	ID string
+	// IsBot is the poster's stored bot flag, as the last poster report
+	// that set it said; FlagUnknown when none did.
+	IsBot Flag
+}
+
+// ConversationSelector is an optional interface for a Connector that
+// decides which conversations it includes from recall's own membership
+// data (SelectionView). Each cycle, once StartCycle has succeeded, the
+// runner builds the view and calls UseSelectionView, then Conversations;
+// the view is the connector's to read until the next call replaces it.
+// When the view cannot be built (a store failure), the runner calls
+// neither: the cycle fails instance-wide as a failed Conversations does,
+// and no conversation's included flag changes.
+type ConversationSelector interface {
+	UseSelectionView(SelectionView)
+}
+
 // MessageRenderer is an optional interface for a Connector whose
 // searchable text is derived from the raw source text with the help of
 // the source (SR-4.2), for example by replacing references to posters
@@ -280,7 +345,8 @@ type MessageRenderer interface {
 // closed classes; any other error counts as ClassInternal.
 //
 // The runner calls a connector from one goroutine at a time, in this
-// order each cycle: StartCycle, Conversations, Membership for each
+// order each cycle: StartCycle, UseSelectionView (only for a connector
+// that implements ConversationSelector), Conversations, Membership for each
 // included conversation, ChangedPosters (only for a connector that
 // implements PosterChangeReporter, and only when the cycle's poster
 // refresh is not a full one), Posters, Fetch (polling, then backfill;
@@ -346,7 +412,10 @@ type Connector interface {
 
 	// Conversations lists the conversations the connector currently
 	// includes. A conversation it stops listing keeps its rows but is
-	// no longer included. An error is instance-wide, as for StartCycle.
+	// no longer included: it gets no membership refresh, poll or
+	// backfill, and if it is listed again it resumes from its stored
+	// cursor. An error is instance-wide, as for StartCycle, and changes
+	// no conversation's included flag.
 	Conversations(ctx context.Context) ([]Conversation, error)
 
 	// Membership reports one included conversation's current

@@ -157,6 +157,36 @@ older than a time; the runner records both with the page's cursor
 recall fetched, not the source's history, so the connector still
 keeps none.
 
+**Selection view (optional).** A connector that decides which
+conversations to include from `recall`'s own membership data may
+implement `ingest.ConversationSelector`. Each cycle, once `StartCycle`
+has succeeded, the runner builds an `ingest.SelectionView` and calls
+the one method, `UseSelectionView`, then `Conversations`
+([The cycle](#the-cycle)). The view carries:
+
+- `At` and `MaxAge`: the core clock's time it was judged at and the
+  deployment's `membership_max_age` it was judged under;
+- `Conversations`: every conversation of the instance, included or
+  not, that has at least one fresh current member, as
+  `ingest.SelectionConversation` values (native ID and members) in
+  ascending ID order;
+- for each member, an `ingest.SelectionMember`: the native poster ID
+  and the poster's stored bot flag (`IsBot`, `FlagUnknown` when no
+  poster report has set it).
+
+"Fresh current member" is the read path's own predicate
+([The visible set](read-path-visibility.md#the-visible-set)): core
+builds the view through `store.InstanceFreshMembers`, which shares
+one statement with `store.FreshCurrentMemberships`, so a connector's
+selection and a caller's visible set can never judge freshness
+differently. The view is built before the cycle's membership refresh,
+so it reflects the snapshots of earlier cycles; on an instance's first
+cycle over a fresh state it is empty. The connector reads it and never
+writes it, and it is replaced at the next call. It is handed over by
+core, rather than read by the connector, because no connector code may
+import the store (§1.6). A connector without it is never handed a view,
+and the runner builds none for it.
+
 **Render step (optional).** A connector whose searchable text is
 derived from the raw text with the source's help, for example by
 replacing references to posters with their current names, may
@@ -247,7 +277,9 @@ and the kind are required. The kind is one of the four
 name. The list `Conversations` returns is the instance's **included
 set**. A conversation the connector stops listing keeps its stored
 rows but is no longer included, and messages and membership reports
-for it are refused.
+for it are refused. Listed again, it is included again and resumes
+from its stored cursor; the full rule is in
+[Selection and deselection](#selection-and-deselection).
 
 **Membership reports** (`ingest.MembershipReport`), one per included
 conversation. A report holds the current members, a `Complete` flag,
@@ -739,7 +771,9 @@ the same way, whatever its source.
   [`internal/connector`](../../internal/connector/runner.go). One
   `connector.Runner` per instance, built by `connector.NewRunner` from
   the connector core, the instance name, the connector and its
-  `connector.Settings`: `BackfillBudget` and `PosterRefreshPeriod`.
+  `connector.Settings`: `BackfillBudget`, `PosterRefreshPeriod` and
+  `MembershipMaxAge` (the selection view's maximum age; zero means
+  `core.DefaultMembershipMaxAge`, 15 minutes).
   It owns the cycle order, the backfill budget, the choice of poster
   refresh, and failure isolation. `Runner.Run` runs cycles until its
   context ends, one every interval, measured start to start on the
@@ -757,8 +791,8 @@ the same way, whatever its source.
   refresh, and health. So the runner needs no store access.
 - **The clock.** `core.Clock` stamps every observation: name times,
   memberships, snapshots, ingest state and health. The runner measures
-  its backfill budget, poster refresh period and loop interval on the
-  same clock. Production uses `core.WallClock`; tests inject a clock
+  its backfill budget, poster refresh period and loop interval, and
+  core judges the selection view's freshness, on the same clock. Production uses `core.WallClock`; tests inject a clock
   with `core.WithConnectorClock`, which lets several observations share
   one second.
 - **The connector** reads its source and reports the present (§1.3).
@@ -768,8 +802,10 @@ the same way, whatever its source.
 
 Each cycle of one instance does the following, in this order:
 
-1. **Membership and posters.** `StartCycle`, then `Conversations`;
-   the listed conversations become the instance's included set. Then
+1. **Membership and posters.** `StartCycle`, then, for a connector
+   with the selection view (§1.1), `UseSelectionView`, then
+   `Conversations`; the listed conversations become the instance's
+   included set ([Selection and deselection](#selection-and-deselection)). Then
    a membership refresh for every included conversation, in ascending
    ID order; a partial report that comes with an error is applied and
    its attempt recorded as failed ([Membership](#membership)). Then a
@@ -829,6 +865,37 @@ Why this order:
   conversations that have caught up keep receiving new messages while
   a large history loads elsewhere. Backfill gets what remains of the
   cycle, within its bound.
+
+### Selection and deselection
+
+The `included` flag (§1c) is the latest successful listing, exactly.
+`ConnectorInstance.SyncConversations` records every listed
+conversation as included and clears the flag on every other
+conversation of the instance (`store.SyncIncludedConversations`).
+This is generic: a channel removed from an allowlist and a DM that
+stops meeting a connector's selection rules are deselected the same
+way, by not being listed.
+
+- **A deselected conversation is not read.** It gets no membership
+  refresh, no poll and no backfill, and it has no status row
+  ([Status rows are durable state](#status-rows-are-durable-state)).
+- **Nothing is deleted.** Its items, posters and names, membership
+  rows, snapshot state, cursor and per-root thread state all stay.
+- **Its items become admin-only once its membership is stale.** Its
+  last successful snapshot is no longer refreshed, so it ages past
+  `membership_max_age`, and from then on the read-path rule for stale
+  membership applies
+  ([Admin-only](read-path-visibility.md#admin-only)). Until then its
+  members still see its items. It also leaves the selection view once
+  stale (§1.1).
+- **A failed listing changes nothing.** When `Conversations` fails,
+  or the selection view cannot be built, the cycle fails instance-wide
+  before the sync, and no conversation's included flag changes
+  ([Errors and isolation](#errors-and-isolation)).
+- **Listing it again resumes it.** A relisted conversation is
+  included again and is fetched from its stored cursor, so nothing is
+  fetched twice and no item is duplicated. A conversation that was
+  never listed leaves no record.
 
 ### The backfill budget
 
@@ -939,7 +1006,7 @@ own runner, and `RunAll` runs them independently. Serve does not use
 | Failure                                                                    | What is recorded                                                                                                                         | Effect on the cycle                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Any call failing with `auth`, instance-wide or one conversation's          | The instance's health, `auth` with the connector's detail. A failed membership snapshot for every included conversation not yet refreshed this cycle, with membership rows unchanged. | The cycle stops: no further membership, poster refresh, polling or backfill. Later cycles wait to retry ([Authentication failures](#authentication-failures)). |
-| `StartCycle` or `Conversations` (including an invalid conversation list)   | The instance's health. A failed membership snapshot for every stored included conversation, with membership rows unchanged.               | The cycle stops. `EndCycle` still runs after a `Conversations` failure. |
+| `StartCycle`, building the selection view (`internal`), or `Conversations` (including an invalid conversation list) | The instance's health. A failed membership snapshot for every stored included conversation, with membership rows unchanged. No included flag changes. | The cycle stops. `EndCycle` still runs after a selection view or `Conversations` failure. |
 | The poster refresh (`Posters`, applying its reports, or listing the known posters for a full refresh) | The instance's health, set to the failure's class. None of the refresh's reports is applied. The observed-poster set is kept for the next cycle, and a failed full refresh is not counted, so a full refresh runs again next cycle. | The rest of the cycle runs; the cycle is not successful.              |
 | `EndCycle`                                                                 | The instance's health, with the error's detail (for example `line 12`).                                                                  | Work already done stands; the cycle is not successful.                |
 | A cycle condition (`CycleCondition`, §1.1)                                 | The instance's health state, the condition's class and detail, unless an instance-wide failure or `backfilling` outranks it (under `backfilling` its detail is still recorded). | None: the cycle is still successful.                                  |
@@ -1606,6 +1673,10 @@ The three global settings map onto the core cycle (§1d):
 `cycle_interval` is the runner's interval, measured start to start,
 and `backfill_budget` and `poster_refresh_period` become the runner's
 `connector.Settings`. The runner itself reads no configuration (§1.6).
+`Settings.MembershipMaxAge` is not a `connectors.yaml` setting: its
+caller passes the deployment's effective `membership_max_age` from
+`visibility.yaml`, serve through `serve.WithConnectorMembershipMaxAge`
+and the testkit harnesses the same way.
 
 They constrain each other:
 
@@ -1704,8 +1775,9 @@ and the ingest-path rules are in
 
 - **One loop per enabled instance**, from the configuration loaded at
   start (§1h, [read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). Each loop is the runner's own loop, with the
-  configured `cycle_interval`, and with `backfill_budget` and
-  `poster_refresh_period` as its settings. An edit to
+  configured `cycle_interval`, and with `backfill_budget`,
+  `poster_refresh_period` and the effective `membership_max_age` as
+  its settings. An edit to
   `connectors.yaml` reaches serve only after a restart.
 - **Disabled instances** are configured: they count toward the mode
   ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)) but are never run and never shown in health.
@@ -3056,3 +3128,5 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D64  | An unavailable allowlisted conversation is a cycle condition, not a failure: health shows `conversation_unavailable` and the cycle still succeeds (§1d, §1k). | A failure in one conversation never stops the others or makes the ingest path not operational. |
 | D65  | Requests are accounted per instance, per method and per UTC minute, never per conversation, in durable rows written at the end of every cycle and at shutdown; the 60-minute sum and busiest minute are computed at read; only a failed store write holds counts back (§1c, §1d). | Both status surfaces agree and survive a restart, figures age without writes, invalid counts never block valid ones, and no conversation's activity is exposed. |
 | D66  | Request counts are admin-only in status, removed in core's one admin-only selection; the rate-limited flag, thread horizon and re-read window reach every caller (§1j). | The counts serve the operator's budget measurement; the rest names no conversation and tells every caller how fresh and how complete ingest is. |
+| D67  | Deselection is generic: the `included` flag is the latest successful listing; a conversation it omits gets no membership refresh, poll or backfill, keeps every stored row, and resumes from its stored cursor when listed again; a failed listing changes no flag (§1d). | One rule covers a channel removed from an allowlist and a DM that stops qualifying; nothing is lost, and its items become admin-only through the read path's own staleness rule once membership ages out. |
+| D68  | A connector that selects from `recall`'s membership data receives a read-only selection view (`ingest.SelectionView`) from the runner each cycle, built by core with the read path's fresh-membership predicate under the effective `membership_max_age` (§1.1). | Connectors never import the store, and a connector's selection and a caller's visible set can never judge freshness differently. |

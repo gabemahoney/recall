@@ -680,21 +680,40 @@ func (s *Store) FreshCurrentMemberships(ctx context.Context, posterID string, no
 	return out, nil
 }
 
-// freshCurrentMemberships is FreshCurrentMemberships over q.
-func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
-	if maxAge <= 0 {
-		return nil, errors.New("maximum age must be positive")
-	}
-	rows, err := q.QueryContext(ctx, `
-		SELECT c.instance, c.native_id
+// freshCurrentMembershipsFrom is the one statement of the fresh current
+// membership predicate (FreshCurrentMemberships), shared by every read
+// that applies it: the membership rows m, each joined to its
+// conversation's snapshot ms and its conversation c, kept when the row
+// is current and the last successful snapshot is no older than the
+// cutoff. Its one placeholder is the cutoff (freshCutoffArg); a reader
+// appends its own conditions with AND.
+const freshCurrentMembershipsFrom = `
 		FROM memberships m
 		JOIN membership_snapshots ms ON ms.conversation_ref = m.conversation_ref
 		JOIN conversations c ON c.ref = m.conversation_ref
-		WHERE m.poster_id = ?
-		  AND m.is_current = 1
+		WHERE m.is_current = 1
 		  AND ms.last_successful_at IS NOT NULL
-		  AND ms.last_successful_at >= ?
-		ORDER BY m.conversation_ref ASC`, posterID, freshnessCutoff(now, maxAge))
+		  AND ms.last_successful_at >= ?`
+
+// freshCutoffArg is the cutoff argument of freshCurrentMembershipsFrom
+// for now and maxAge, which must be positive.
+func freshCutoffArg(now time.Time, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		return 0, errors.New("maximum age must be positive")
+	}
+	return freshnessCutoff(now, maxAge), nil
+}
+
+// freshCurrentMemberships is FreshCurrentMemberships over q.
+func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
+	cutoff, err := freshCutoffArg(now, maxAge)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.instance, c.native_id`+freshCurrentMembershipsFrom+`
+		  AND m.poster_id = ?
+		ORDER BY m.conversation_ref ASC`, cutoff, posterID)
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +728,94 @@ func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, no
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("rows: %w", err)
+	}
+	return out, nil
+}
+
+// FreshMember is one fresh current member of a conversation, with the
+// poster's stored bot flag.
+type FreshMember struct {
+	// PosterID is the poster ID `<instance>:<native-id>`.
+	PosterID string
+	// IsBot is the stored bot flag; nil while unknown.
+	IsBot *bool
+}
+
+// FreshConversationMembers is one conversation's fresh current members.
+type FreshConversationMembers struct {
+	// Ref is the conversation reference `<instance>:<native-id>`.
+	Ref      string
+	NativeID string
+	// Members are ordered by poster ID ascending (bytewise); never
+	// empty.
+	Members []FreshMember
+}
+
+// InstanceFreshMembers returns, for each conversation of instance whose
+// membership is fresh at now under maxAge, its fresh current members
+// with their stored bot flags (SR-5.3 condition 1 and 3 inputs). A
+// member counts exactly when FreshCurrentMemberships would return that
+// conversation for it: the same predicate (freshCurrentMembershipsFrom)
+// over the same rows, so a complete snapshot gives its current members,
+// an incomplete one the members it listed, and a leaver, a stale or
+// never-successful snapshot, and another instance's conversation give
+// none. Included or not, every conversation of the instance is read: a
+// conversation no longer included keeps its last snapshot, which ages
+// out because its membership is no longer refreshed.
+//
+// Conversations are ordered by reference ascending (bytewise), which
+// within one instance is native ID order; a conversation with no fresh
+// current member is absent. No qualifying conversation gives an empty,
+// non-nil result.
+//
+// The read is one bounded query in a read-only transaction: the
+// instance's conversations (through the conversations (instance,
+// native_id) unique index), each joined to its snapshot and its
+// membership rows, and each member's bot flag read from its poster row,
+// all by primary key. Nothing is cached or written.
+// maxAge must be positive.
+func (s *Store) InstanceFreshMembers(ctx context.Context, instance string, now time.Time, maxAge time.Duration) ([]FreshConversationMembers, error) {
+	cutoff, err := freshCutoffArg(now, maxAge)
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: begin read tx: %w", err)
+	}
+	// Read-only: rollback is the terminator whatever the outcome.
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT c.ref, c.native_id, m.poster_id,
+		       (SELECT p.is_bot FROM posters p WHERE p.id = m.poster_id)`+freshCurrentMembershipsFrom+`
+		  AND c.instance = ?
+		ORDER BY c.ref ASC, m.poster_id ASC`, cutoff, instance)
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: %w", err)
+	}
+	defer rows.Close()
+	out := make([]FreshConversationMembers, 0)
+	for rows.Next() {
+		var (
+			ref, native, pid string
+			isBot            sql.NullInt64
+		)
+		if err := rows.Scan(&ref, &native, &pid, &isBot); err != nil {
+			return nil, fmt.Errorf("store.InstanceFreshMembers: scan: %w", err)
+		}
+		if n := len(out); n == 0 || out[n-1].Ref != ref {
+			out = append(out, FreshConversationMembers{Ref: ref, NativeID: native})
+		}
+		m := FreshMember{PosterID: pid}
+		if isBot.Valid {
+			v := isBot.Int64 != 0
+			m.IsBot = &v
+		}
+		last := &out[len(out)-1]
+		last.Members = append(last.Members, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: rows: %w", err)
 	}
 	return out, nil
 }
