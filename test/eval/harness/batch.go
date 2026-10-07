@@ -160,7 +160,8 @@ func BuildBatchInput(queries []Query, m *corpusfmt.Manifest, stateDir, conceptsP
 	// output schema is array-typed.
 	in.Channels = make([]RosterEntry, 0, len(m.Channels))
 	in.Users = make([]RosterEntry, 0, len(m.Users))
-	// Roster: DMs are never ingested, so DMs are never offered to the
+	// Roster: the eval loads its corpus through the legacy Slack
+	// mapping, which refuses DMs, so DMs are never offered to the
 	// skill. This filter is RE-IMPLEMENTED here; the legacy planner
 	// prompt that originally owned it has been deleted.
 	for _, c := range m.Channels {

@@ -2053,7 +2053,7 @@ are checked by the same loader and error rules as every other key
   conversation ID (no `:`, so `channelID:ts` external IDs stay
   unambiguous). The allowlist is a set: a repeated ID counts once, in
   first-seen order. An empty or absent allowlist is valid and reads
-  nothing. Each `dm_bots_add` and `dm_bots_only` entry, a native user
+  no channel; DMs with `dm_bots_add` bots can still be read. Each `dm_bots_add` and `dm_bots_only` entry, a native user
   ID, passes the same rule, and each list is a set the same way.
 - **An absent DM list is not an empty one.** An absent `dm_bots_only`
   is unset and restricts nothing; `[]` is set and admits no bot. A DM
@@ -2258,8 +2258,9 @@ token owner's 1:1 DMs with qualifying bots
 ([`slackconn/dms.go`](../../internal/ingest/slack/slackconn/dms.go)).
 The connector implements `ingest.ConversationSelector` (§1.1), so each
 cycle it holds the runner's selection view, and `Conversations` lists
-the selected DMs after the allowlisted channels. The keys' syntax is
-in the operator guide ([Instances](../operator/setup.md#instances)).
+the selected DMs after the allowlisted channels. The keys and their
+use are in the operator guide
+([DMs with bots](../operator/setup.md#dms-with-bots)).
 
 - **Discovery is one listing per cycle.** `users.conversations` with
   `types=im`, paged to the end through the counted, paced client
@@ -2752,9 +2753,11 @@ The reasons, in order of weight:
 2. **Runs behind NAT / on a laptop.** Development boxes and on-box
    deployments have no reachable public URL. Socket Mode dials out
    and needs nothing but egress 443.
-3. **Read-only by construction.** The app carries no interactivity
-   block, no user scopes, no DM/MPDM scopes (see the manifest header
-   comments). Coupled with the outbound-only transport, there is no
+3. **Read-only by construction.** The legacy app carries no
+   interactivity block, no user scopes, no DM/MPDM scopes (see the
+   header comments of `slack-app-manifest.yml`), so the legacy tail
+   never sees a DM; the connector's DMs follow their own rule
+   ([Which DMs are included](#which-dms-are-included)). Coupled with the outbound-only transport, there is no
    surface Slack can reach to make `recall` write anything back.
 
 The Socket Mode session is driven by [`slack-go/slack`'s
@@ -2783,11 +2786,12 @@ credential Slack rejected.
 The tail receives raw `socketmode.Event` envelopes. `Classify` in
 [`event.go`](../../internal/ingest/slack/event.go) is a pure function
 of `(socketmode.Event, Permalinker)` that returns one of four
-outcomes:
+outcomes. The DM/MPDM drop below is the legacy tail's; the connector's
+DMs follow [Which DMs are included](#which-dms-are-included).
 
 | Class          | Meaning                                                  | Dispatch                                          |
 | -------------- | -------------------------------------------------------- | ------------------------------------------------- |
-| `ClassIgnore`  | Not a message; skipped subtype; DM/MPDM; empty content.  | Drop silently.                                    |
+| `ClassIgnore`  | Not a message; skipped subtype; DM/MPDM (legacy tail); empty content. | Drop silently.                                    |
 | `ClassNew`     | Fresh user or bot message.                               | `MapNewMessage` → `ingest.KindNewItem`.           |
 | `ClassEdit`    | `message_changed` envelope.                              | `MapEditedMessage` → `ingest.KindEdit`.           |
 | `ClassDelete`  | `message_deleted` envelope.                              | `MapDeletedMessage` → `ingest.KindDelete`.        |

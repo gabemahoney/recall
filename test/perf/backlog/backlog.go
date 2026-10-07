@@ -193,7 +193,9 @@ type Conversation struct {
 	// Name is the channel name recorded in each item's metadata.
 	Name string
 	// Kind is the channel kind; public by default. A DM kind is
-	// refused at write time, because recall never ingests DMs.
+	// refused at write time: the legacy shape writes through the
+	// legacy Slack mapping, which refuses DMs, and the connector shape
+	// writes channels only.
 	Kind slack.ChannelKind
 	// Authors is the pool this conversation's messages are attributed
 	// to. Must be non-empty.
@@ -387,7 +389,7 @@ func (pl *Plan) validateConversations() error {
 		case c.ID == "" || seenID[c.ID]:
 			return fmt.Errorf("backlog: conversation ID %q is empty or appears twice", c.ID)
 		case c.Kind.IsDM():
-			return fmt.Errorf("backlog: conversation %s is a DM; recall never ingests DMs", c.ID)
+			return fmt.Errorf("backlog: conversation %s is a DM; the backlog writes channels only", c.ID)
 		case c.Messages < 0:
 			return fmt.Errorf("backlog: conversation %s has a negative message count", c.ID)
 		case c.Messages > 0 && len(c.Authors) == 0:

@@ -200,8 +200,9 @@ func (r *Reconciler) Reconcile(
 	}
 	if ch.Kind.IsDM() {
 		// Belt-and-suspenders: gap repair is not supposed to be run on
-		// DM containers (the app manifest omits im:history), but if a
-		// misconfigured caller reaches us with one we refuse the pass.
+		// DM containers (the legacy Socket Mode app's manifest omits
+		// im:history), but if a misconfigured caller reaches us with one
+		// we refuse the pass.
 		return ReconcileStats{}, nil
 	}
 

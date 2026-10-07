@@ -28,8 +28,9 @@ package config
 //	                       rule; no ':', so channelID:ts stays unambiguous).
 //	                       A set: a repeated ID counts once, in first-seen
 //	                       order. Absent, null or [] is an empty allowlist,
-//	                       which is valid (the instance reads no
-//	                       conversation)
+//	                       which is valid: the instance reads no channel,
+//	                       though with dm_include on it can still read the
+//	                       token owner's 1:1 DMs with dm_bots_add bots
 //	    dm_include         slack only: boolean; default true. Whether the
 //	                       token owner's 1:1 DMs with bots are included at
 //	                       all (SR-5.3)
@@ -207,7 +208,8 @@ type SlackInstanceConfig struct {
 	// Channels is the channel allowlist: native conversation IDs, each
 	// valid under ident.ValidateComposableNative, without repeats, in
 	// first-seen order. Never nil for a slack instance; empty means the
-	// instance reads no conversation.
+	// instance reads no channel, though with DMInclude on it can still
+	// read the token owner's 1:1 DMs with DMBotsAdd bots.
 	Channels []string
 
 	// TokenKey is the secrets-file key holding the instance's user

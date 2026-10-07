@@ -35,7 +35,7 @@ distinct voices and one bot (`recall-bot`, Monday digests):
 | `#dev-help` | Chris's debugging threads (`TS2345`, the Sept deploy failure)         |
 | `#music`    | Eve's Friday playlists, the Khruangbin gig                            |
 | `#zine`     | Grace's standing rules for Frank and her later reversals of them      |
-| DM          | never ingested — proves DM content can't leak into results            |
+| DM          | refused by the legacy Slack mapping the eval loads through, proving DM content can't leak into results |
 
 Deliberate ambiguity is planted (three unrelated "pizza" conversations,
 dog-recall vs recall-bot, a cooking-metaphor message in #dev-help, a
@@ -85,8 +85,9 @@ loudly with the fix printed.
     go run ./test/eval/cmd/eval
 
 1. Ingests `corpus.jsonl` into a fresh temp state dir through the
-   production Slack mapping (`internal/ingest/slack.MapNewMessage` —
-   DMs and skip-list subtypes are refused exactly as in production),
+   legacy Slack mapping (`internal/ingest/slack.MapNewMessage`, which
+   refuses DMs and skip-list subtypes, so the DM fixtures never reach
+   results),
    then drains the embed queue and the chunk queue with the fake
    embedder (via `BuildState` in `harness/state.go`). Draining the
    chunk queue is a permanent part of corpus loading — every eval run
@@ -255,8 +256,9 @@ skill) carries:
   `-query` if that flag was set).
 - `channels` / `users` — the workspace roster as `{name, id}` pairs
   (name + ID only; personas/about are deliberately withheld). DMs are
-  excluded — they are never ingested, so they are never offered to the
-  skill.
+  excluded — the eval loads its corpus through the legacy Slack mapping,
+  which refuses DMs, so they never reach results and are never offered
+  to the skill.
 - `workspace`, `time_range`, and `today` (TODAY is pinned to the corpus
   **end** date so "last week"/"this month" resolve against corpus time,
   not the wall clock).

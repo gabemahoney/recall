@@ -296,8 +296,8 @@ The fields are in
   when `dm_bots_only` leaves out bots whose DM with the token owner would
   otherwise be included, with the number of such bots. It does not change
   the instance's state or the ingest path. Every caller sees the count; run status as
-  admin to see which bots (their poster IDs). The DM keys are under
-  [Instances](setup.md#instances). The warning updates
+  admin to see which bots (their poster IDs). The DM keys and the operator's
+  options are under [DMs with bots](setup.md#dms-with-bots). The warning updates
   after each cycle whose DM listing succeeds and clears when no bot is left
   out; a bot not on `dm_bots_add` that leaves every allowlisted channel
   stops counting two cycles later.
