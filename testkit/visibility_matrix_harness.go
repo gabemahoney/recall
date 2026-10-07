@@ -12,8 +12,10 @@ package testkit
 // legs), pagination and cursor replay, annotate by internal and by
 // external ID, poster reads, status, refusal texts, JSONL scripts
 // between queries, stale membership, and restarts after a config file
-// changed. Epic 14 extends it with status rows and membership reads; it
-// grows here, additively.
+// changed. Epic 14 extends it with status rows and membership reads
+// (the poster runners' PosterOpConversations and PosterOpMembers,
+// through Posters, PosterOn and PosterPages, with the expectations of
+// membership_expectations.go); it grows here, additively.
 //
 // # Setup
 //
@@ -38,7 +40,8 @@ package testkit
 //
 // Every child, serve or CLI, gets sanitisedServeEnv plus MatrixDeployment
 // .Env, so no child reads a developer's secrets file, supervisor config
-// or state directory.
+// or state directory. SetEnv adds entries (a down embedder or chunker
+// endpoint, say) while serve is stopped.
 //
 // A status deployment (StartStatusDeployment, status_fixture.go) is a
 // MatrixDeployment over a different prepared directory: the status
@@ -98,6 +101,9 @@ package testkit
 //
 // Query, Annotate, Posters and Status run on the CLI always and over MCP
 // while serve runs, keyed by StatusSurfaceCLI and StatusSurfaceMCP.
+// PosterOn runs a poster request on one named surface, and PosterPages
+// walks a paged poster read (a membership read's chain, say) by its
+// cursors, page after page on the surfaces given in turn.
 // MatrixOutcome keeps the raw CLI outcome and MCP result (unredacted, as
 // CLIOutcome is) beside the decoded page or the bare refusal text.
 // Harness failures (a child that cannot run, a page that does not
@@ -938,6 +944,69 @@ func (d *MatrixDeployment) Posters(tb testing.TB, ctx context.Context, req Poste
 		out[StatusSurfaceMCP] = mcp
 	}
 	return out
+}
+
+// PosterOn runs poster request req declaring c on surface
+// (StatusSurfaceCLI, or StatusSurfaceMCP while serve runs). A rejection
+// is a result.
+func (d *MatrixDeployment) PosterOn(tb testing.TB, ctx context.Context, surface string, req PosterRequest, c SurfaceCaller) PosterResult {
+	tb.Helper()
+	var (
+		r   PosterResult
+		err error
+	)
+	switch surface {
+	case StatusSurfaceCLI:
+		r, err = RunCLIPosterCaller(ctx, d.CLI, req, c)
+	case StatusSurfaceMCP:
+		r, err = RunMCPPosterCaller(ctx, d.running(tb, "PosterOn"), req, c)
+	default:
+		tb.Fatalf("testkit: visibility matrix: PosterOn: unknown surface %q", surface)
+	}
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: %s poster %s: %v", surface, req.Op, err)
+	}
+	return r
+}
+
+// PosterPages runs paged poster request req declaring c and replays each
+// page's cursor (with the same declaration, as a continuation of req.Op)
+// until a page carries no cursor or is rejected, or matrixMaxPages pages
+// came back (reaching the cap with a cursor to come fails tb). Page i
+// runs on surfaces[i % len(surfaces)]; no surface means the CLI. It
+// returns every result, in order.
+func (d *MatrixDeployment) PosterPages(tb testing.TB, ctx context.Context, req PosterRequest, c SurfaceCaller, surfaces ...string) []PosterResult {
+	tb.Helper()
+	if len(surfaces) == 0 {
+		surfaces = []string{StatusSurfaceCLI}
+	}
+	var out []PosterResult
+	for len(out) < matrixMaxPages {
+		r := d.PosterOn(tb, ctx, surfaces[len(out)%len(surfaces)], req, c)
+		out = append(out, r)
+		if r.Rejected() || r.NextCursor() == "" {
+			return out
+		}
+		req = PosterRequest{Op: req.Op, Cursor: r.NextCursor()}
+	}
+	tb.Fatalf("testkit: visibility matrix: PosterPages: more than %d pages", matrixMaxPages)
+	return out
+}
+
+// SetEnv adds entries to Env, for serve's next start and every CLI child
+// from now on (a later entry for a name wins over the harness's own). It
+// fails tb while serve runs.
+func (d *MatrixDeployment) SetEnv(tb testing.TB, entries ...string) {
+	tb.Helper()
+	if d.Serve != nil {
+		tb.Fatalf("testkit: visibility matrix: SetEnv: serve is running")
+	}
+	d.Env = append(slices.Clone(d.Env), entries...)
+	cli, err := NewCLIOnlyHarness(d.StateDir, d.Env)
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: SetEnv: %v", err)
+	}
+	d.CLI = cli
 }
 
 // Status reads status declaring c on the CLI (which must exit 0) and,

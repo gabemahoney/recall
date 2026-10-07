@@ -82,7 +82,7 @@ func callSchemaTool(t *testing.T, session *InProcessSession, name string, args a
 // single mcp_schema row it stamps. The recall_query shapes cover the three
 // validate raise sites: the generic jsonschema violation (unknown property,
 // wrong type), the reshaped violation (mode enum), and the arguments-decode
-// failure (non-object body). The poster cases pin that the three SR-8.1
+// failure (non-object body). The poster cases pin that the five SR-8.1
 // tools' validators are armed with the recorder too: a generic violation of
 // each (unknown property, wrong type, missing required poster_id) stamps one
 // row.
@@ -158,6 +158,26 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			name: "poster-lookup/wrong-type-exact",
 			tool: posterLookupToolName,
 			args: map[string]any{"name": mcpTestLookupName, "exact": "true"},
+		},
+		{
+			name: "poster-conversations/unknown-property",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID, "caller": mcpTestPosterIDOther},
+		},
+		{
+			name: "poster-conversations/wrong-type",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID, "k": "5"},
+		},
+		{
+			name: "conversation-members/unknown-property",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef, "bogus": true},
+		},
+		{
+			name: "conversation-members/wrong-type",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": 42},
 		},
 	}
 	for _, tc := range cases {

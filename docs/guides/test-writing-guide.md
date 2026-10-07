@@ -46,8 +46,16 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   runners, or `RunPoster` for both, with `CheckPosterEquivalence`, for
   every poster operation: `PosterOpList`, `PosterOpGet` and
   `PosterOpLookup`, whose request carries `Name` and `Exact` and whose
-  decoded page is `PosterResult.LookupPage`; `PosterResult.NextCursor()`
-  returns the resume cursor of a list or lookup page; the
+  decoded page is `PosterResult.LookupPage`, and the membership reads
+  `PosterOpConversations` (request `PosterID`, decoded page
+  `PosterResult.ConversationsPage`) and `PosterOpMembers` (request
+  `Conversation`, decoded page `PosterResult.MembersPage`), for which
+  `PosterOp.IsMembership` is true; declare the caller of a membership
+  read with the caller siblings `RunCLIPosterCaller`/`RunMCPPosterCaller`;
+  `PosterResult.NextCursor()` returns the resume cursor of a list,
+  lookup or membership page, and `PosterResult.MembershipKeys()` and
+  `PosterResult.MembershipPaging()` a membership page's entry keys and
+  its `has_more` and `more_beyond_budget`; the
   poster name tables `PosterParamSpellings` and `PosterOperations` map each
   CLI flag, positional and command to its MCP parameter and tool) so
   both surfaces are asserted equivalent, not through one surface only
@@ -236,7 +244,22 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   harness (`testkit/visibility_matrix_harness.go`):
   `testkit.StartVisibilityMatrix` with `testkit.MatrixRosterGroups`
   for one deployment per roster group, and the deployment's `Query`,
-  `QueryPages`, `Annotate`, `Posters` and `Status` runners.
+  `QueryPages`, `Annotate`, `Posters`, `PosterOn`, `PosterPages` and
+  `Status` runners. Membership expectations come from
+  `testkit/membership_expectations.go` (`testkit.MatrixMemberships` and
+  each roster entry's `MembershipScope`), never from hand-written
+  lists; in-process membership tests seed a store with
+  `testkit.SeedMemberships` (`testkit/membership_seed.go`).
+- **Every new visibility-sensitive read path joins the matrix.** Any
+  read whose answer depends on the caller's visible set (a message
+  read, a membership read, caller-scoped status, a future poster
+  filter) adds a leg to `test/acceptance/visibility_matrix_test.go`.
+  Each leg covers a zero-visible caller (an accepted caller with an
+  empty visible set, which must get empty results, never everything)
+  and, where the path names a conversation or item, compares the
+  caller's output for an invisible target with its output for a
+  nonexistent one, byte for byte (apart from a `request_id`) on both
+  surfaces.
 - **Secrets are generated at run time and never shown (SR-15.1,
   SR-15.2).** Every admin secret a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong

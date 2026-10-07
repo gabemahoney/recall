@@ -23,11 +23,13 @@ package acceptance
 //
 // Cursor binding (SR-8.8) is the operation × operation table of
 // TestCrossSurfaceCursor_OperationBinding: a cursor issued by one
-// operation (a query, a poster list, a poster lookup) and presented to
-// another, on both surfaces, is rejected with the codec's
+// operation (a query, a poster list, a poster lookup, and Epic 14's
+// membership reads, poster conversations and conversation members) and
+// presented to another, on both surfaces, is rejected with the codec's
 // malformed-cursor re-issue guidance and the same text apart from the
-// per-surface prefix, with no payload. Epic 14 adds its operations to
-// the table. TestCrossSurfaceCursor_LookupSurvivesRestart resumes a
+// per-surface prefix, with no payload: every ordered (issuer,
+// presenter) pair of the five operations, the fourteen involving a
+// membership read included. TestCrossSurfaceCursor_LookupSurvivesRestart resumes a
 // lookup cursor issued before a serve restart. The codec-level binding,
 // old query cursors and query and poster-list restart survival are
 // internal/core's (cursor_test.go); poster chains across surfaces are
@@ -518,16 +520,19 @@ type cursorBindingSurface struct {
 // TestCrossSurfaceCursor_OperationBinding presents each operation's
 // cursor to every other operation on both surfaces (SR-8.8). Every
 // cursor is presented in an open directory (the corpus, served with
-// connectorServeEnv's fake sidecars), where a query reaches its cursor
-// decode: a connector deployment refuses an undeclared query before it.
-// The poster-list cursor is issued by a serve of the poster-paging
-// fixture and the poster-lookup cursor by a serve of the name-lookup
-// fixture's twin set, so every cursor is a real surface-issued token.
+// connectorServeEnv's fake sidecars), where a query and a membership
+// read reach their cursor decode: a connector deployment refuses an
+// undeclared caller before it. The poster-list cursor is issued by a
+// serve of the poster-paging fixture, the poster-lookup cursor by a
+// serve of the name-lookup fixture's twin set, and the membership
+// cursors by the CLI of a visibility-matrix deployment, as admin, so
+// every cursor is a real surface-issued token.
 func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
+	// Cancelled at cleanup, once the parallel subtests are done.
 	ctx, cancel := context.WithTimeout(context.Background(), posterParityTimeout)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	corpus := testkit.Load(t)
 	if err := corpus.Close(); err != nil {
@@ -556,6 +561,17 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		t.Fatalf("poster list page 1 issued no cursor: %s%s", posterPage.Output, posterPage.ErrText)
 	}
 	lookupCursor := lookupParityCursor(t, ctx, lookupSrv)
+	membership := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true})
+	membershipCursor := func(req testkit.PosterRequest) string {
+		t.Helper()
+		r := membership.PosterOn(t, ctx, testkit.StatusSurfaceCLI, req, membership.Admin())
+		if r.NextCursor() == "" {
+			t.Fatalf("%s page 1 at k=1 issued no cursor: %s%s", req.Op, r.Output, r.ErrText)
+		}
+		return r.NextCursor()
+	}
+	conversationsCursor := membershipCursor(testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: testkit.JSONLPosterID(testkit.JSONLHuman), K: &k})
+	membersCursor := membershipCursor(testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: testkit.JSONLConversationRef(testkit.JSONLChannelOne), K: &k})
 
 	issuers := []struct {
 		op     string
@@ -564,7 +580,25 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		{"query", *queryPage.NextCursor},
 		{"poster list", *posterPage.Page.NextCursor},
 		{"poster lookup", lookupCursor},
+		{"poster conversations", conversationsCursor},
+		{"conversation members", membersCursor},
 	}
+	// posterTarget presents a cursor to the poster operation op on both
+	// surfaces of the open serve, declaring nothing.
+	posterTarget := func(op testkit.PosterOp) func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+		return func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+			results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: op, Cursor: cursor})
+			if err != nil {
+				t.Fatalf("poster %s: %v", op, err)
+			}
+			out := map[string]cursorBindingSurface{}
+			for surface, r := range results {
+				out[surface] = cursorBindingSurface{r.ErrText, r.Rejected(), len(r.Output) > 0}
+			}
+			return out
+		}
+	}
+
 	targets := []struct {
 		op   string
 		tool string
@@ -589,33 +623,23 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 		},
 		{
 			op: "poster list", tool: toolPosterList,
-			decode: func(c string) error { _, err := core.DecodePosterListCursor(c); return err },
-			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
-				results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: testkit.PosterOpList, Cursor: cursor})
-				if err != nil {
-					t.Fatalf("poster list: %v", err)
-				}
-				out := map[string]cursorBindingSurface{}
-				for surface, r := range results {
-					out[surface] = cursorBindingSurface{r.ErrText, r.Rejected(), len(r.Output) > 0}
-				}
-				return out
-			},
+			decode:  func(c string) error { _, err := core.DecodePosterListCursor(c); return err },
+			present: posterTarget(testkit.PosterOpList),
 		},
 		{
 			op: "poster lookup", tool: lookupOp.Tool,
-			decode: func(c string) error { _, err := core.DecodePosterLookupCursor(c); return err },
-			present: func(t *testing.T, cursor string) map[string]cursorBindingSurface {
-				results, err := testkit.RunPoster(ctx, open, testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: cursor})
-				if err != nil {
-					t.Fatalf("poster lookup: %v", err)
-				}
-				out := map[string]cursorBindingSurface{}
-				for surface, r := range results {
-					out[surface] = cursorBindingSurface{r.ErrText, r.Rejected(), len(r.Output) > 0}
-				}
-				return out
-			},
+			decode:  func(c string) error { _, err := core.DecodePosterLookupCursor(c); return err },
+			present: posterTarget(testkit.PosterOpLookup),
+		},
+		{
+			op: "poster conversations", tool: toolPosterConversations,
+			decode:  func(c string) error { _, err := core.DecodePosterConversationsCursor(c); return err },
+			present: posterTarget(testkit.PosterOpConversations),
+		},
+		{
+			op: "conversation members", tool: toolConversationMembers,
+			decode:  func(c string) error { _, err := core.DecodeConversationMembersCursor(c); return err },
+			present: posterTarget(testkit.PosterOpMembers),
 		},
 	}
 
@@ -625,6 +649,7 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 				continue
 			}
 			t.Run(issuer.op+" cursor presented to "+target.op, func(t *testing.T) {
+				t.Parallel()
 				derr := target.decode(issuer.cursor)
 				var cerr *core.CursorError
 				if !errors.Is(derr, core.ErrCursorOperation) || !errors.As(derr, &cerr) || !strings.Contains(cerr.Msg, "re-issue") {

@@ -37,7 +37,17 @@ package acceptance
 //     continuation, an exact lookup and a k=0 rejection on both
 //     surfaces, with no declaration and with every declaration of the
 //     test. Poster records are open, so every declared read must equal
-//     the undeclared one; the k=0 rejections write invocation_log rows.
+//     the undeclared one; the k=0 rejections write invocation_log rows;
+//   - membership reads (the status fixture's deployment, under its own
+//     run-time admin secret and wrong secret): `poster conversations`
+//     and `conversation members` k=1 chains and k=0 rejections on both
+//     surfaces, with no declaration, as the deployment's admin and an
+//     accepted bot (each chain delivers exactly the caller's scope),
+//     with the deployment's wrong secret and with every declaration of
+//     the test (each refused), and the admin's cursor presented
+//     declaring the unknown ID (refused); the k=0 rejections write
+//     invocation_log rows. This deployment's sweep also looks for its
+//     own two secrets.
 //
 // Swept for every value of the test (all three files' secrets, the wrong
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
@@ -110,7 +120,8 @@ import (
 
 const (
 	// neverExposedTimeout bounds the serve test: four serves and their
-	// surface calls.
+	// surface calls. The membership reads' serve bounds each of its steps
+	// with its own membershipStepCtx.
 	neverExposedTimeout = 5 * time.Minute
 
 	// neverExposedRejectionTimeout bounds one flag-rejection run, which
@@ -683,18 +694,18 @@ func neverExposedLookupReads() []posterOpenRead {
 	}
 }
 
-// sweepLookupReads runs neverExposedLookupReads on surface of srv
-// declaring caller, sweeping every output, error text and runner error
-// before anything can print it, and returns each result keyed "<read>
-// page <n>".
-func sweepLookupReads(t *testing.T, ctx context.Context, sw *neverExposedSweep, srv *testkit.ServeHarness, surface, label string, caller testkit.SurfaceCaller) map[string]testkit.PosterResult {
+// sweepPosterReads runs reads on surface of srv declaring caller,
+// following each read's cursor chain with the same declaration,
+// sweeping every output, error text and runner error before anything
+// can print it, and returns each result keyed "<read> page <n>".
+func sweepPosterReads(t *testing.T, ctx context.Context, sw *neverExposedSweep, srv *testkit.ServeHarness, reads []posterOpenRead, surface, label string, caller testkit.SurfaceCaller) map[string]testkit.PosterResult {
 	t.Helper()
 	run := testkit.RunCLIPosterCaller
 	if surface == testkit.StatusSurfaceMCP {
 		run = testkit.RunMCPPosterCaller
 	}
 	out := map[string]testkit.PosterResult{}
-	for _, rd := range neverExposedLookupReads() {
+	for _, rd := range reads {
 		req := rd.req
 		for page := 1; ; page++ {
 			key := fmt.Sprintf("%s page %d", rd.name, page)
@@ -717,7 +728,7 @@ func sweepLookupReads(t *testing.T, ctx context.Context, sw *neverExposedSweep, 
 			if r.NextCursor() == "" {
 				break
 			}
-			req = testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: r.NextCursor()}
+			req = testkit.PosterRequest{Op: rd.req.Op, Cursor: r.NextCursor()}
 		}
 	}
 	return out
@@ -738,7 +749,7 @@ func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 
 	baseline := map[string]map[string]testkit.PosterResult{}
 	for _, surface := range surfaces {
-		baseline[surface] = sweepLookupReads(t, ctx, sw, srv, surface, "no declaration", testkit.SurfaceCaller{})
+		baseline[surface] = sweepPosterReads(t, ctx, sw, srv, neverExposedLookupReads(), surface, "no declaration", testkit.SurfaceCaller{})
 		want := map[string][]string{
 			"lookup page 1":       {testkit.NameLookupMyccTargetID, testkit.NameLookupMyccTwinID},
 			"lookup chain page 1": {testkit.NameLookupMyccTargetID},
@@ -763,7 +774,7 @@ func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 			t.Run(c.name, func(t *testing.T) {
 				t.Parallel()
 				for _, surface := range surfaces {
-					got := sweepLookupReads(t, ctx, sw, srv, surface, c.name, c.caller)
+					got := sweepPosterReads(t, ctx, sw, srv, neverExposedLookupReads(), surface, c.name, c.caller)
 					if !slices.Equal(slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(baseline[surface]))) {
 						t.Errorf("%s (%s) reads %q; undeclared reads %q", surface, c.name,
 							slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(baseline[surface])))
@@ -787,6 +798,119 @@ func driveLookup(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 	// declaration; every other read succeeds and writes no row.
 	if got, want := invocationRows(t, ctx, srv.StateDir)-invBefore, len(surfaces)*(1+len(callers)); got != want {
 		t.Errorf("the lookup reads wrote %d invocation_log rows; want %d (one per k=0 rejection)", got, want)
+	}
+}
+
+// neverExposedMembershipReads are the membership reads of the sweep over
+// the status fixture: a k=1 chain of each (the continuations declaring
+// the same caller) and a k=0 rejection of each.
+func neverExposedMembershipReads() []posterOpenRead {
+	human, channelOne, one, zero := testkit.JSONLPosterID(testkit.JSONLHuman), testkit.JSONLConversationRef(testkit.JSONLChannelOne), 1, 0
+	return []posterOpenRead{
+		{"conversations chain", testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human, K: &one}},
+		{"conversations k=0", testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human, K: &zero}},
+		{"members chain", testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, K: &one}},
+		{"members k=0", testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, K: &zero}},
+	}
+}
+
+// driveMembership runs the membership reads on both surfaces of d with
+// no declaration, as d's admin and accepted bot, with d's wrong secret
+// and with every declaration of v. Membership is protected, so the
+// accepted callers' chains must deliver exactly their scope's entries
+// and every other declaration is refused on page 1 (caller identity
+// missing undeclared, caller not recognized otherwise). The admin's
+// first conversations cursor is also presented declaring v's unknown ID
+// (refused). Each k=0 rejection must write an invocation_log row, so the
+// table sweep sees each declared invocation's recorded input. Each
+// declaration and each invocation_log count bounds its reads with its
+// own membershipStepCtx.
+func driveMembership(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) {
+	t.Helper()
+	type membershipCaller struct {
+		neverExposedCaller
+		scope testkit.MembershipScope
+	}
+	callers := []membershipCaller{
+		{neverExposedCaller: neverExposedCaller{name: "no declaration"}},
+		{neverExposedCaller: neverExposedCaller{name: "deployment's wrong secret literal", caller: d.WrongSecret()}},
+	}
+	for _, c := range membershipParityCallers(d) {
+		callers = append(callers, membershipCaller{neverExposedCaller{name: c.name, caller: c.caller, accepted: true}, c.scope})
+	}
+	for _, c := range neverExposedCallers(v, v.admin, false) {
+		callers = append(callers, membershipCaller{neverExposedCaller: c})
+	}
+	surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+	reads := neverExposedMembershipReads()
+	m := testkit.StatusFixtureMemberships()
+	invBefore := invocationRows(t, membershipStepCtx(t), d.StateDir)
+
+	// The declarations run in parallel against the one serve; the group
+	// returns when every one has finished, before the invocation_log
+	// count.
+	t.Run("declarations", func(t *testing.T) {
+		for _, c := range callers {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := membershipStepCtx(t)
+				for _, surface := range surfaces {
+					got := sweepPosterReads(t, ctx, sw, d.Serve, reads, surface, c.name, c.caller)
+					for _, rd := range reads {
+						first := got[rd.name+" page 1"]
+						if rd.req.K != nil && *rd.req.K == 0 {
+							if !first.Rejected() {
+								t.Errorf("%s %s accepted; want a rejection", surface, rd.name)
+							}
+							continue
+						}
+						if !c.accepted {
+							want := core.RefusalCallerNotRecognized
+							if c.caller == (testkit.SurfaceCaller{}) {
+								want = core.RefusalCallerIdentityMissing
+							}
+							// Swept above, so the text holds no value of the test.
+							if !first.Rejected() || !strings.Contains(first.ErrText, want) {
+								t.Errorf("%s %s = %s%s; want refused with %q", surface, rd.name, first.Output, first.ErrText, want)
+							}
+							continue
+						}
+						var keys []string
+						for page := 1; ; page++ {
+							r, ok := got[fmt.Sprintf("%s page %d", rd.name, page)]
+							if !ok {
+								break
+							}
+							if r.Rejected() {
+								t.Fatalf("%s %s page %d rejected: %s", surface, rd.name, page, r.ErrText)
+							}
+							keys = append(keys, r.MembershipKeys()...)
+						}
+						if want := membershipKeysFor(m, rd.req, c.scope); len(want) < 2 || !slices.Equal(keys, want) {
+							t.Errorf("%s %s delivered %q; want %q (at least two, so the chain continues)", surface, rd.name, keys, want)
+						}
+					}
+					if c.name != "admin" {
+						continue
+					}
+					cursor := got["conversations chain page 1"].NextCursor()
+					if cursor == "" {
+						t.Fatalf("%s admin conversations page 1 issued no cursor", surface)
+					}
+					cont := []posterOpenRead{{"conversations continuation", testkit.PosterRequest{Op: testkit.PosterOpConversations, Cursor: cursor}}}
+					r := sweepPosterReads(t, ctx, sw, d.Serve, cont, surface, "unknown ID literal", testkit.CallerLiteral(v.unknown.Reveal()))["conversations continuation page 1"]
+					if !r.Rejected() || !strings.Contains(r.ErrText, core.RefusalCallerNotRecognized) {
+						t.Errorf("%s admin's cursor declaring the unknown ID = %s%s; want refused with %q", surface, r.Output, r.ErrText, core.RefusalCallerNotRecognized)
+					}
+				}
+			})
+		}
+	})
+
+	// One k=0 rejection per read, surface and declaration; every other
+	// read succeeds or is refused, and writes no row.
+	if got, want := invocationRows(t, membershipStepCtx(t), d.StateDir)-invBefore, 2*len(surfaces)*len(callers); got != want {
+		t.Errorf("the membership reads wrote %d invocation_log rows; want %d (one per k=0 rejection)", got, want)
 	}
 }
 
@@ -1043,6 +1167,25 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 			t.Errorf("poster lookup: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}
 		t.Logf("poster lookup: swept query_log %d rows, invocation_log %d rows", q, inv)
+	})
+
+	t.Run("membership reads", func(t *testing.T) {
+		t.Parallel()
+		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
+		// The deployment owns its run-time admin and wrong secrets; this
+		// sweep looks for them as well as for every value of the test.
+		msw := &neverExposedSweep{values: append(v.all(), d.Secrets.AdminSecret, d.WrongSecretValue())}
+		defer func() { sw.locations.Add(msw.locations.Load()) }()
+		driveMembership(t, msw, v, d)
+		positiveControl(t, "membership reads secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
+		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
+		msw.text(t, "membership reads serve output", d.Serve.Output.String())
+		msw.tree(t, "membership reads state directory", d.StateDir)
+		q, _, _, inv := msw.logTables(t, membershipStepCtx(t), d.StateDir)
+		if inv == 0 {
+			t.Errorf("membership reads: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
+		}
+		t.Logf("membership reads: swept query_log %d rows, invocation_log %d rows", q, inv)
 	})
 }
 

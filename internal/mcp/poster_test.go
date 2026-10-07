@@ -1,12 +1,16 @@
 package mcp
 
-// MCP recall_poster_list / recall_poster_get / recall_poster_lookup
-// binding tests (SR-8.1, SR-8.6), the poster counterpart of status_test.go.
+// MCP recall_poster_list / recall_poster_get / recall_poster_lookup and
+// membership-read recall_poster_conversations / recall_conversation_members
+// binding tests (SR-8.1, SR-8.6, SR-8.7), the poster counterpart of
+// status_test.go.
 //
 // The tools are thin bindings: they decode their arguments into the core
 // request, call the injected PosterListFunc / PosterGetFunc /
-// PosterLookupFunc, and render the shared *core.PosterPage /
-// core.PosterRecord / *core.PosterLookupPage as JSON. Every case drives the
+// PosterLookupFunc / PosterConversationsFunc / ConversationMembersFunc,
+// and render the shared *core.PosterPage / core.PosterRecord /
+// *core.PosterLookupPage / *core.PosterConversationsPage /
+// *core.ConversationMembersPage as JSON. Every case drives the
 // real registration path (NewInProcess through newSDKServer, over the
 // in-memory transport) with enforcement_test.go's enforcementDeps, whose
 // poster closures capture the request they receive and return an
@@ -20,7 +24,7 @@ package mcp
 //     with absence kept distinct from an explicit value (bot absent vs
 //     false vs true; include_gone absent, so the core default true
 //     applies, vs explicit; exact absent vs false vs true; an empty name
-//     still present), and poster_id and name pass verbatim;
+//     still present), and poster_id, name and conversation pass verbatim;
 //   - rendering: the TextContent is byte-equal to the indented JSON
 //     encoding of the closure's returned struct, and StructuredContent
 //     carries the same value;
@@ -30,12 +34,15 @@ package mcp
 // Deliberately elsewhere: the schema-boundary accept/reject decision
 // (enforcement_test.go); the exact text and recording of the pre-closure
 // rejections — cursor with fresh parameters (every offender named), a
-// lookup with no name, k / max_total bounds, empty source, malformed
-// poster_id — (handler_rejection_recording_test.go); the text of closure
-// errors — not-found naming the ID, the wrong-operation cursor, a lookup
-// name empty after normalization — and their zero-row rule (the
-// boundary-rule test in the same file); the SR-4.3 invariants (invariants_test.go); byte identity against
-// the real CLI (test/acceptance).
+// lookup with no name, a membership read with no positional, k /
+// max_total bounds, empty source, malformed poster_id or conversation —
+// (handler_rejection_recording_test.go); the text of closure errors —
+// not-found naming the ID, the wrong-operation cursor, a lookup name
+// empty after normalization, a membership read's caller refusal — and
+// their zero-row rule (the boundary-rule test in the same file); the
+// SR-4.3 invariants (invariants_test.go); the caller declaration reaching
+// the membership closures and byte identity against the real CLI
+// (test/acceptance).
 
 import (
 	"context"
@@ -63,6 +70,9 @@ const (
 	// mcpTestPosterIDColonNative has a native ID that itself contains the
 	// ':' separator.
 	mcpTestPosterIDColonNative = "work:C0MCPTEST01:thread"
+	// mcpTestConversationRef is a well-formed conversation reference
+	// <instance>:<native-conversation-id>, on the same terms as the IDs.
+	mcpTestConversationRef = "work:C0MCPTEST01"
 )
 
 // Package-local lookup names, on the same terms as the IDs above: the
@@ -98,8 +108,9 @@ func ptr[T any](v T) *T { return &v }
 // operation's parameters. Exact set equality is what proves the SR-8.3 rule
 // that no identity, caller or principal argument exists — any added
 // property fails here. recall_poster_get additionally requires poster_id;
-// recall_poster_lookup requires nothing in the schema (name is required
-// only on a fresh lookup, which the handler enforces); recall_poster_list
+// recall_poster_lookup and the membership reads require nothing in the
+// schema (name, poster_id and conversation are required only on a fresh
+// request, which the handler enforces); recall_poster_list
 // declares include_gone's default as true and recall_poster_lookup
 // declares exact's default as false.
 func TestPosterMCP_SchemaDeclarations(t *testing.T) {
@@ -133,6 +144,26 @@ func TestPosterMCP_SchemaDeclarations(t *testing.T) {
 			wantProps: []string{
 				string(core.PosterParamName),
 				string(core.PosterParamExact),
+				string(core.PosterParamK),
+				string(core.PosterParamMaxTotal),
+				string(core.PosterParamCursor),
+			},
+		},
+		{
+			name:   posterConversationsToolName,
+			schema: posterConversationsInputSchema,
+			wantProps: []string{
+				string(core.PosterParamPosterID),
+				string(core.PosterParamK),
+				string(core.PosterParamMaxTotal),
+				string(core.PosterParamCursor),
+			},
+		},
+		{
+			name:   conversationMembersToolName,
+			schema: conversationMembersInputSchema,
+			wantProps: []string{
+				string(core.PosterParamConversation),
 				string(core.PosterParamK),
 				string(core.PosterParamMaxTotal),
 				string(core.PosterParamCursor),
@@ -294,6 +325,79 @@ func TestPosterMCP_LookupArgumentsDecodeToCoreRequest(t *testing.T) {
 	}
 }
 
+// TestPosterMCP_MembershipArgumentsDecodeToCoreRequest pins that
+// recall_poster_conversations and recall_conversation_members hand the
+// core exactly the request their arguments describe. Every fresh
+// parameter is presence-tracked (an empty positional is still present,
+// for the handler to reject; a cursor alone carries none), the positional
+// passes verbatim — a native ID containing ':' included — and an empty
+// cursor is absent, as on recall_query. No caller is declared on the
+// in-process transport, so the request's declaration is the zero value.
+func TestPosterMCP_MembershipArgumentsDecodeToCoreRequest(t *testing.T) {
+	conversations := []struct {
+		name string
+		args map[string]any
+		want core.PosterConversationsRequest
+	}{
+		{name: "poster_id only", args: map[string]any{"poster_id": mcpTestPosterID}, want: core.PosterConversationsRequest{PosterID: ptr(mcpTestPosterID)}},
+		{name: "poster_id with colon in native id", args: map[string]any{"poster_id": mcpTestPosterIDColonNative}, want: core.PosterConversationsRequest{PosterID: ptr(mcpTestPosterIDColonNative)}},
+		{
+			name: "every fresh parameter",
+			args: map[string]any{"poster_id": mcpTestPosterID, "k": 1000, "max_total": 1},
+			want: core.PosterConversationsRequest{PosterID: ptr(mcpTestPosterID), K: ptr(1000), MaxTotal: ptr(1)},
+		},
+		{name: "cursor alone", args: map[string]any{"cursor": "opaque-token"}, want: core.PosterConversationsRequest{Cursor: "opaque-token"}},
+		{name: "empty cursor is absent", args: map[string]any{"cursor": "", "poster_id": mcpTestPosterID}, want: core.PosterConversationsRequest{PosterID: ptr(mcpTestPosterID)}},
+	}
+	for _, tc := range conversations {
+		t.Run(posterConversationsToolName+"/"+tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			if res := callTool(t, session, posterConversationsToolName, tc.args); res.IsError {
+				t.Fatalf("IsError=true; payload=%s", textOfResult(res))
+			}
+			if len(rec.posterConversationsReqs) != 1 {
+				t.Fatalf("PosterConversationsFunc received %d requests; want 1", len(rec.posterConversationsReqs))
+			}
+			if got := rec.posterConversationsReqs[0]; !reflect.DeepEqual(got, tc.want) {
+				gb, _ := json.Marshal(got)
+				wb, _ := json.Marshal(tc.want)
+				t.Errorf("core request = %s; want %s", gb, wb)
+			}
+		})
+	}
+
+	members := []struct {
+		name string
+		args map[string]any
+		want core.ConversationMembersRequest
+	}{
+		{name: "conversation only", args: map[string]any{"conversation": mcpTestConversationRef}, want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef)}},
+		{
+			name: "every fresh parameter",
+			args: map[string]any{"conversation": mcpTestConversationRef, "k": 1, "max_total": 300},
+			want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef), K: ptr(1), MaxTotal: ptr(300)},
+		},
+		{name: "cursor alone", args: map[string]any{"cursor": "opaque-token"}, want: core.ConversationMembersRequest{Cursor: "opaque-token"}},
+		{name: "empty cursor is absent", args: map[string]any{"cursor": "", "conversation": mcpTestConversationRef}, want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef)}},
+	}
+	for _, tc := range members {
+		t.Run(conversationMembersToolName+"/"+tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			if res := callTool(t, session, conversationMembersToolName, tc.args); res.IsError {
+				t.Fatalf("IsError=true; payload=%s", textOfResult(res))
+			}
+			if len(rec.conversationMembersReqs) != 1 {
+				t.Fatalf("ConversationMembersFunc received %d requests; want 1", len(rec.conversationMembersReqs))
+			}
+			if got := rec.conversationMembersReqs[0]; !reflect.DeepEqual(got, tc.want) {
+				gb, _ := json.Marshal(got)
+				wb, _ := json.Marshal(tc.want)
+				t.Errorf("core request = %s; want %s", gb, wb)
+			}
+		})
+	}
+}
+
 // TestPosterMCP_GetPassesPosterIDVerbatim pins that recall_poster_get hands
 // the core the poster_id argument unchanged, including a native ID that
 // itself contains the ':' separator.
@@ -318,9 +422,10 @@ func TestPosterMCP_GetPassesPosterIDVerbatim(t *testing.T) {
 // recall_query uses and `recall poster list|get|lookup --json` prints — and
 // StructuredContent carries the same value. The cases cover known and
 // unknown flags, a poster with no current name, a page with and without a
-// continuation cursor, an empty page (results is [], never null), and
-// lookup candidates with a known and an unknown current name and a score
-// that is not a short decimal.
+// continuation cursor, an empty page (results is [], never null), lookup
+// candidates with a known and an unknown current name and a score that is
+// not a short decimal, and membership entries with known and unknown
+// names and flags.
 func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 	first := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
 	last := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
@@ -355,6 +460,21 @@ func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 		Score:       151.0 / 180.0,
 		MatchKind:   "substring",
 	}
+	namedConv := core.PosterConversation{
+		Conversation: mcpTestConversationRef,
+		CurrentName:  ptr("example-channel"),
+		Kind:         "channel",
+		FirstSeen:    first,
+		LastSeen:     last,
+	}
+	unnamedConv := core.PosterConversation{
+		Conversation: mcpTestPosterIDColonNative,
+		Kind:         "channel",
+		FirstSeen:    first,
+		LastSeen:     first,
+	}
+	knownMember := core.ConversationMember{PosterID: mcpTestPosterID, CurrentName: ptr("example-name"), IsBot: ptr(true), Gone: ptr(false)}
+	unknownMember := core.ConversationMember{PosterID: mcpTestPosterIDOther}
 
 	cases := []struct {
 		name string
@@ -410,6 +530,30 @@ func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 			args: map[string]any{"name": mcpTestLookupName, "exact": true},
 			want: &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}},
 		},
+		{
+			name: "poster conversations page with cursor",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID, "k": 2},
+			want: &core.PosterConversationsPage{Results: []core.PosterConversation{namedConv, unnamedConv}, HasMore: true, NextCursor: ptr("next-token")},
+		},
+		{
+			name: "poster conversations empty page",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterIDOther},
+			want: &core.PosterConversationsPage{Results: []core.PosterConversation{}},
+		},
+		{
+			name: "conversation members terminal page beyond budget",
+			tool: conversationMembersToolName,
+			args: map[string]any{"cursor": "opaque"},
+			want: &core.ConversationMembersPage{Results: []core.ConversationMember{knownMember, unknownMember}, MoreBeyondBudget: true},
+		},
+		{
+			name: "conversation members empty page",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef},
+			want: &core.ConversationMembersPage{Results: []core.ConversationMember{}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -421,6 +565,14 @@ func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 				rec.posterGet = func(context.Context, string) (core.PosterRecord, error) { return v, nil }
 			case *core.PosterLookupPage:
 				rec.posterLookup = func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) { return v, nil }
+			case *core.PosterConversationsPage:
+				rec.posterConversations = func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+					return v, nil
+				}
+			case *core.ConversationMembersPage:
+				rec.conversationMembers = func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+					return v, nil
+				}
 			default:
 				t.Fatalf("unexpected want type %T", tc.want)
 			}

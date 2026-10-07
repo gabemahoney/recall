@@ -221,7 +221,8 @@ func (d Deployment) readsSecretsFile() bool {
 // Only the secrets file's readers call it: `recall serve` once at start
 // (always a connector or open deployment: serve refuses to start under
 // a config error), and the CLI commands that resolve a caller (query,
-// annotate, status) on every invocation. The binding writes
+// annotate, status, poster conversations, conversation members) on every
+// invocation. The binding writes
 // AdminSecret.Message, when non-empty, to its stderr; a rejected or
 // insecure secret leaves admin disabled and is never an error.
 func (d Deployment) LoadAdminSecret(stateDir string) Deployment {

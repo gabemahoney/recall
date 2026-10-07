@@ -411,6 +411,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newQueryCmd(flags, stdout, stderr))
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
 	root.AddCommand(newPosterCmd(flags, stdout, stderr))
+	root.AddCommand(newConversationCmd(flags, stdout, stderr))
 	root.AddCommand(newServeCmd(flags, stdout, stderr))
 	root.AddCommand(newIngestCmd(flags, stdout, stderr))
 	root.AddCommand(newStatusCmd(flags, stdout, stderr))

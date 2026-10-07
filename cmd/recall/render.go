@@ -126,8 +126,9 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 
 // renderPaginationTrailer writes the shared pagination trailer line of
 // every paged table (SR-5.4): `recall query`, `recall poster list`
-// (SR-8.4) and `recall poster lookup` (SR-8.6) print exactly these
-// strings. A non-final page shows the
+// (SR-8.4), `recall poster lookup` (SR-8.6), `recall poster
+// conversations` and `recall conversation members` (SR-8.7) print
+// exactly these strings. A non-final page shows the
 // resume cursor; the final page shows a terminal marker so an operator
 // can distinguish "done" from "output was truncated by their pager".
 // The cursor is entirely absent from the JSON path on a final page;
@@ -236,13 +237,16 @@ func renderAnnotateText(w io.Writer, res core.AnnotateResult) error {
 	return nil
 }
 
-// renderPosterJSON writes a poster result — the shared *core.PosterPage
-// of `recall poster list`, the core.PosterRecord of `recall poster get`
-// or the *core.PosterLookupPage of `recall poster lookup` — verbatim,
-// with the encoder settings of `recall query --json` (renderJSON). The
-// JSON tags on the core types are the contract (SR-8.1, SR-8.2, SR-8.6);
-// recall_poster_list / recall_poster_get / recall_poster_lookup carry
-// the same bytes.
+// renderPosterJSON writes a poster or membership result — the shared
+// *core.PosterPage of `recall poster list`, the core.PosterRecord of
+// `recall poster get`, the *core.PosterLookupPage of `recall poster
+// lookup`, the *core.PosterConversationsPage of `recall poster
+// conversations` or the *core.ConversationMembersPage of `recall
+// conversation members` — verbatim, with the encoder settings of `recall
+// query --json` (renderJSON). The JSON tags on the core types are the
+// contract (SR-8.1, SR-8.2, SR-8.6, SR-8.7); recall_poster_list /
+// recall_poster_get / recall_poster_lookup / recall_poster_conversations
+// / recall_conversation_members carry the same bytes.
 func renderPosterJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -300,6 +304,60 @@ func renderPosterLookupTable(w io.Writer, page *core.PosterLookupPage) error {
 			posterNameCell(c.CurrentName),
 			c.Score,
 			c.MatchKind,
+		); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget)
+}
+
+// renderPosterConversationsTable writes one row per conversation of a
+// `recall poster conversations` page (reference, current name, kind, and
+// the membership's first- and last-seen times in RFC 3339 UTC) followed
+// by the pagination trailer `recall query` prints
+// (renderPaginationTrailer). The page carries no request_id, so there is
+// no request-id footer.
+func renderPosterConversationsTable(w io.Writer, page *core.PosterConversationsPage) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONVERSATION\tCURRENT NAME\tKIND\tFIRST SEEN\tLAST SEEN"); err != nil {
+		return err
+	}
+	for _, c := range page.Results {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			c.Conversation,
+			posterNameCell(c.CurrentName),
+			nonEmpty(oneLine(c.Kind)),
+			c.FirstSeen.UTC().Format(time.RFC3339),
+			c.LastSeen.UTC().Format(time.RFC3339),
+		); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget)
+}
+
+// renderConversationMembersTable writes one row per member of a `recall
+// conversation members` page (poster ID, current name, bot and gone
+// flags) followed by the pagination trailer `recall query` prints
+// (renderPaginationTrailer). The page carries no request_id, so there is
+// no request-id footer.
+func renderConversationMembersTable(w io.Writer, page *core.ConversationMembersPage) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "ID\tCURRENT NAME\tBOT\tGONE"); err != nil {
+		return err
+	}
+	for _, m := range page.Results {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			m.PosterID,
+			posterNameCell(m.CurrentName),
+			triState(m.IsBot),
+			triState(m.Gone),
 		); err != nil {
 			return err
 		}

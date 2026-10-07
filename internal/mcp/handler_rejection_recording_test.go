@@ -9,7 +9,8 @@ package mcp
 // # The SR-5.3 discriminator: "closure invoked"
 //
 // The MCP no-record set is defined by whether the bound CORE CLOSURE
-// (Query / Annotate / Status / PosterList / PosterGet / PosterLookup) was INVOKED — NOT by whether a core call
+// (Query / Annotate / Status / PosterList / PosterGet / PosterLookup /
+// PosterConversations / ConversationMembers) was INVOKED — NOT by whether a core call
 // conceptually happened. This is the deliberate asymmetry with the CLI's
 // SR-3.3 rule (which keys on the core CALL). Concretely:
 //
@@ -20,8 +21,9 @@ package mcp
 //   - A post-closure error (the closure ran and returned a plain error, a
 //     QueryRefusalError, an IngestRefusalError, a CursorError that
 //     reshapeQueryError, handlePosterList or handlePosterLookup restates,
-//     a PosterNotFoundError, or poster lookup's empty-after-normalization
-//     PosterValidationError) surfaces a tool error to the client but
+//     a PosterNotFoundError, poster lookup's empty-after-normalization
+//     PosterValidationError, or a membership read's AccessRefusalError or
+//     CursorError) surfaces a tool error to the client but
 //     records ZERO rows, with the closure counter proving the closure WAS
 //     invoked: closure invoked => no row.
 //
@@ -30,8 +32,9 @@ package mcp
 // reachable pre-closure raise site; the boundary-rule test pins the
 // post-closure direction (zero rows, closure demonstrably invoked) for
 // failing closures, both refusal shapes, reshaped CursorErrors (query,
-// poster list and poster lookup), poster get's not-found and poster
-// lookup's empty-after-normalization name.
+// poster list, poster lookup and the membership reads), poster get's
+// not-found, poster lookup's empty-after-normalization name and the
+// membership reads' caller refusal.
 //
 // # Reachability notes (structurally-covered, not tested here)
 //
@@ -116,7 +119,12 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 // rejections the same way: a cursor with one or with every fresh
 // parameter (name and exact included, even when empty or false), a fresh
 // lookup with no name, the k / max_total bounds and an argument the
-// typed decode cannot hold.
+// typed decode cannot hold. The recall_poster_conversations and
+// recall_conversation_members cases pin the membership reads' pre-closure
+// rejections under the same conventions, with the positional (poster_id,
+// conversation) worded "<param>: <reason>": a cursor with one or with
+// every fresh parameter, a missing or malformed positional, the k /
+// max_total bounds and an argument the typed decode cannot hold.
 //
 // Only raise sites REACHABLE through the real registration path appear here.
 // The schema-shadowed sites (core.NewFilter, the recall_status probe, the
@@ -375,6 +383,85 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			raw:        json.RawMessage(`{"name":"` + mcpTestLookupName + `","k":99999999999999999999}`),
 			wantPrefix: "recall_poster_lookup: invalid arguments: ",
 		},
+		{
+			// Every fresh parameter, in non-canonical order and with an
+			// empty poster_id: each is present, so each is named, in
+			// canonical order.
+			name:         "poster-conversations/cursor-with-every-fresh-parameter",
+			tool:         posterConversationsToolName,
+			raw:          json.RawMessage(`{"max_total":1,"k":1,"poster_id":"","cursor":"opaque"}`),
+			wantMsg:      "recall_poster_conversations: cursor is exclusive with fresh-query parameters; remove: poster_id, k, max_total",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-conversations/missing-poster-id",
+			tool:         posterConversationsToolName,
+			raw:          json.RawMessage(`{"k":5}`),
+			wantMsg:      "recall_poster_conversations: poster_id: required on a fresh request",
+			pinExactText: true,
+		},
+		{
+			// internal/ident's reason follows the quoted ID: prefix only,
+			// as on recall_poster_get.
+			name:       "poster-conversations/malformed-poster-id",
+			tool:       posterConversationsToolName,
+			raw:        json.RawMessage(`{"poster_id":"no-separator"}`),
+			wantPrefix: `recall_poster_conversations: poster_id: malformed poster ID "no-separator": `,
+		},
+		{
+			name:         "poster-conversations/k-over-max",
+			tool:         posterConversationsToolName,
+			raw:          json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `","k":1001}`),
+			wantMsg:      "recall_poster_conversations: k must be <= 1000 (got 1001)",
+			pinExactText: true,
+		},
+		{
+			name:         "poster-conversations/max-total-non-positive",
+			tool:         posterConversationsToolName,
+			raw:          json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `","max_total":0}`),
+			wantMsg:      "recall_poster_conversations: max_total must be >= 1 (got 0)",
+			pinExactText: true,
+		},
+		{
+			name:       "poster-conversations/args-unmarshal-failure",
+			tool:       posterConversationsToolName,
+			raw:        json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `","k":99999999999999999999}`),
+			wantPrefix: "recall_poster_conversations: invalid arguments: ",
+		},
+		{
+			name:         "conversation-members/cursor-with-one-fresh-parameter",
+			tool:         conversationMembersToolName,
+			raw:          json.RawMessage(`{"cursor":"opaque","conversation":"` + mcpTestConversationRef + `"}`),
+			wantMsg:      "recall_conversation_members: cursor is exclusive with fresh-query parameters; remove: conversation",
+			pinExactText: true,
+		},
+		{
+			name:         "conversation-members/missing-conversation",
+			tool:         conversationMembersToolName,
+			raw:          json.RawMessage(`{}`),
+			wantMsg:      "recall_conversation_members: conversation: required on a fresh request",
+			pinExactText: true,
+		},
+		{
+			// internal/ident's reason follows the quoted reference.
+			name:       "conversation-members/malformed-conversation",
+			tool:       conversationMembersToolName,
+			raw:        json.RawMessage(`{"conversation":"no-separator"}`),
+			wantPrefix: `recall_conversation_members: conversation: malformed conversation reference "no-separator": `,
+		},
+		{
+			name:       "conversation-members/empty-conversation",
+			tool:       conversationMembersToolName,
+			raw:        json.RawMessage(`{"conversation":""}`),
+			wantPrefix: `recall_conversation_members: conversation: malformed conversation reference "": `,
+		},
+		{
+			name:         "conversation-members/k-non-positive",
+			tool:         conversationMembersToolName,
+			raw:          json.RawMessage(`{"conversation":"` + mcpTestConversationRef + `","k":0}`),
+			wantMsg:      "recall_conversation_members: k must be >= 1 (got 0)",
+			pinExactText: true,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -432,10 +519,11 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 }
 
 // boundaryDeps builds a capturing Deps whose Query, Annotate, PosterList,
-// PosterGet and PosterLookup closures are supplied per-case (so a case can
-// inject a closure that returns a plain error, a QueryRefusalError, an
-// IngestRefusalError, a reshaped CursorError, a PosterNotFoundError or
-// lookup's empty-name PosterValidationError) while COUNTING its own
+// PosterGet, PosterLookup, PosterConversations and ConversationMembers
+// closures are supplied per-case (so a case can inject a closure that
+// returns a plain error, a QueryRefusalError, an IngestRefusalError, a
+// reshaped CursorError, a PosterNotFoundError, lookup's empty-name
+// PosterValidationError or an AccessRefusalError) while COUNTING its own
 // invocation. A case sets only the closures its tool calls. The rejection recorder is
 // always wired, so "zero rows" is a positive assertion on captured state.
 // This is the post-closure fixture the shared enforcementDeps cannot provide:
@@ -450,11 +538,17 @@ type boundaryDeps struct {
 	posterGet    PosterGetFunc
 	posterLookup PosterLookupFunc
 
+	posterConversations PosterConversationsFunc
+	conversationMembers ConversationMembersFunc
+
 	queryCalls        int
 	annotateCalls     int
 	posterListCalls   int
 	posterGetCalls    int
 	posterLookupCalls int
+
+	posterConversationsCalls int
+	conversationMembersCalls int
 
 	rejections []rejectionRecord
 }
@@ -481,6 +575,14 @@ func (d *boundaryDeps) deps() Deps {
 			d.posterLookupCalls++
 			return d.posterLookup(ctx, req)
 		},
+		PosterConversations: func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+			d.posterConversationsCalls++
+			return d.posterConversations(ctx, req)
+		},
+		ConversationMembers: func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+			d.conversationMembersCalls++
+			return d.conversationMembers(ctx, req)
+		},
 		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
@@ -501,8 +603,9 @@ func (d *boundaryDeps) deps() Deps {
 // TestMCPHandlerBoundaryRule_ClosureInvokedNoRow is the post-closure direction
 // of the SR-5.3 discriminator: when the bound core closure IS invoked and then
 // fails — a plain error, a QueryRefusalError, an IngestRefusalError, a
-// CursorError the handler restates, poster get's PosterNotFoundError, or
-// poster lookup's empty-after-normalization name —
+// CursorError the handler restates, poster get's PosterNotFoundError,
+// poster lookup's empty-after-normalization name, or a membership read's
+// caller refusal —
 // the client sees a tool error
 // but ZERO rows are recorded, with the closure counter proving the closure
 // ran. This is the mirror of the recording table above: closure invoked => no
@@ -532,6 +635,25 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 	}
 	// What core.PosterLookup returns for a name empty after normalization.
 	nameEmptyErr := lookupNameEmptyErr(t)
+	// The real codec's rejections of another operation's cursor by the
+	// membership reads (SR-8.8): a query cursor handed to poster
+	// conversations, and a poster-conversations cursor handed to
+	// conversation members (the two membership reads do not share cursors).
+	_, convWrongOpErr := core.DecodePosterConversationsCursor(queryToken)
+	convToken, err := core.EncodePosterConversationsCursor(&core.PosterConversationsCursor{
+		PosterID: mcpTestPosterID, K: 1, MaxTotal: 2, Delivered: 1, After: mcpTestConversationRef,
+	})
+	if err != nil {
+		t.Fatalf("encode poster-conversations cursor: %v", err)
+	}
+	_, membersWrongOpErr := core.DecodeConversationMembersCursor(convToken)
+	for name, e := range map[string]error{"poster conversations": convWrongOpErr, "conversation members": membersWrongOpErr} {
+		if !errors.Is(e, core.ErrCursorOperation) {
+			t.Fatalf("%s decode of another operation's cursor: err = %v; want one wrapping core.ErrCursorOperation", name, e)
+		}
+	}
+	// The caller gate's refusal, as the membership closures return it.
+	refusal := &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller}
 
 	cases := []struct {
 		name    string
@@ -546,6 +668,9 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantPosterList   int
 		wantPosterGet    int
 		wantPosterLookup int
+
+		wantPosterConversations int
+		wantConversationMembers int
 	}{
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
@@ -723,6 +848,78 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantMsg:          "recall_poster_lookup: store closed",
 			wantPosterLookup: 1,
 		},
+		{
+			// A caller refusal is the bare fixed text: no tool-name
+			// prefix, no request_id line, as on recall_query.
+			name: "poster-conversations/caller-refused",
+			tool: posterConversationsToolName,
+			raw:  json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+						return nil, refusal
+					},
+				}
+			},
+			wantMsg:                 core.RefusalCallerNotRecognized,
+			wantPosterConversations: 1,
+		},
+		{
+			name: "poster-conversations/cursor-wrong-operation",
+			tool: posterConversationsToolName,
+			raw:  json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+						return nil, convWrongOpErr
+					},
+				}
+			},
+			wantMsg:                 "recall_poster_conversations: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantPosterConversations: 1,
+		},
+		{
+			name: "poster-conversations/plain-error",
+			tool: posterConversationsToolName,
+			raw:  json.RawMessage(`{"poster_id":"` + mcpTestPosterID + `"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					posterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+						return nil, errString("store closed")
+					},
+				}
+			},
+			wantMsg:                 "recall_poster_conversations: store closed",
+			wantPosterConversations: 1,
+		},
+		{
+			name: "conversation-members/caller-refused",
+			tool: conversationMembersToolName,
+			raw:  json.RawMessage(`{"conversation":"` + mcpTestConversationRef + `"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					conversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+						return nil, refusal
+					},
+				}
+			},
+			wantMsg:                 core.RefusalCallerNotRecognized,
+			wantConversationMembers: 1,
+		},
+		{
+			name: "conversation-members/cursor-wrong-operation",
+			tool: conversationMembersToolName,
+			raw:  json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					conversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+						return nil, membersWrongOpErr
+					},
+				}
+			},
+			wantMsg:                 "recall_conversation_members: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantConversationMembers: 1,
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -768,6 +965,12 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			if d.posterLookupCalls != tc.wantPosterLookup {
 				t.Fatalf("%s: posterLookupCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.posterLookupCalls, tc.wantPosterLookup)
+			}
+			if d.posterConversationsCalls != tc.wantPosterConversations {
+				t.Fatalf("%s: posterConversationsCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.posterConversationsCalls, tc.wantPosterConversations)
+			}
+			if d.conversationMembersCalls != tc.wantConversationMembers {
+				t.Fatalf("%s: conversationMembersCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.conversationMembersCalls, tc.wantConversationMembers)
 			}
 		})
 	}

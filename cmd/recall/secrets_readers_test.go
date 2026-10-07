@@ -17,11 +17,12 @@ package main
 // printed cursors normalised.
 //
 //   - Connector deployment (Epic 10's connector fixture over instance
-//     data): the readers, `query` (browse, --json, lexical), `annotate`
-//     and `status` (table and --json), write exactly one line,
-//     `recall: <fixed message>`, ahead of their unchanged stderr, so the
-//     read comes before the access gate's refusal; query and annotate
-//     keep their stdout and exit code. The rejection message
+//     data): the readers, `query` (browse, --json, lexical), `annotate`,
+//     `status` (table and --json) and the membership reads `poster
+//     conversations` and `conversation members`, write
+//     exactly one line, `recall: <fixed message>`, ahead of their
+//     unchanged stderr, so the read comes before the access gate's
+//     refusal; every reader but status keeps its stdout and exit code. The rejection message
 //     names the path and the problem (and the line of a parse failure);
 //     the insecure one is config.AdminSecretInsecureMessage, never an
 //     echo. The non-readers, `poster list`, `poster get`,
@@ -30,19 +31,21 @@ package main
 //     non-reader until Epic 14 adds its read with the admin gate; it then
 //     moves to the reader table.
 //   - Config error (an invalid connectors.yaml): the readers still read
-//     the file. `status` reports every admin-secret state (absent with
+//     the file, the membership reads included. `status` reports every admin-secret state (absent with
 //     no file and with no admin key, rejected, insecure, present): in
 //     --json the admin_secret block comes right after config_problem, in
 //     the table "admin secret: <state>" comes right after the
 //     config-problem line, the undeclared caller's block reads
 //     `missing`, and stderr is the fixed line for rejected and insecure
-//     and empty otherwise. `query` and `annotate` write the
-//     fixed line first, then their unchanged config-error refusal, with
-//     the refusal's exit code and empty stdout.
+//     and empty otherwise. `query`, `annotate` and the membership reads
+//     write the fixed line first, then their unchanged config-error
+//     refusal, with the refusal's exit code and empty stdout.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
 //     rejected file (default location and override), an insecure file
 //     and a valid one, every command's exit code, stdout and stderr are
 //     the no-file run's byte for byte, and no secrets message appears.
+//     The membership reads are among them: they resolve a caller only
+//     in a connector deployment, so in open mode they read nothing.
 //
 // No output of any run holds a generated secret (testkit.AssertNoSecrets).
 // No caller is declared: declarations go through the surface runners,
@@ -189,10 +192,10 @@ func secretsProbesSR() []secretsProbeSR {
 const annotateTagSR = "secrets-readers"
 
 // TestSecretsReaders_ConnectorDeployment: in a connector deployment
-// exactly query, annotate and status react to a rejected or insecure
-// secrets file, each with one fixed line ahead of its unchanged output;
-// poster list, poster get, poster lookup, mcp-stdio start-up and ingest
-// do not.
+// exactly query, annotate, status, poster conversations and conversation
+// members react to a rejected or insecure secrets file, each with one
+// fixed line ahead of its unchanged output; poster list, poster get,
+// poster lookup, mcp-stdio start-up and ingest do not.
 func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 	isolateConnectorCLI(t)
 	st := testkit.PrepareConnectorInstanceData(t)
@@ -207,6 +210,10 @@ func TestSecretsReaders_ConnectorDeployment(t *testing.T) {
 		{"annotate", []string{"annotate", "1", "--tag", annotateTagSR}},
 		{"status", []string{"status"}},
 		{"status json", []string{"status", "--json"}},
+		// Undeclared, so both are the caller refusal: --json would add
+		// nothing.
+		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
+		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef}},
 	}
 	// statusSR names the readers whose stdout reports the admin-secret
 	// state, so it legitimately changes with the file.
@@ -274,11 +281,12 @@ func topLevelKeysInOrderSR(t *testing.T, js string) []string {
 	return keys
 }
 
-// TestSecretsReaders_ConfigError: under a config error query, annotate
-// and status still read the secrets file. status reports each
+// TestSecretsReaders_ConfigError: under a config error query, annotate,
+// status and the membership reads still read the secrets file. status reports each
 // admin-secret state, its block right after config_problem in --json
-// and its line right after the config-problem line in the table; query
-// and annotate write the fixed line ahead of their unchanged refusal.
+// and its line right after the config-problem line in the table; query,
+// annotate and the membership reads write the fixed line ahead of their
+// unchanged refusal.
 func TestSecretsReaders_ConfigError(t *testing.T) {
 	isolateConnectorCLI(t)
 	stateDir := t.TempDir()
@@ -289,6 +297,8 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 		{"query json", []string{"query", "--json"}},
 		{"query lexical", []string{"query", configErrorQueryText, "--mode", "lexical"}},
 		{"annotate", []string{"annotate", "1", "--tag", annotateTagSR}},
+		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
+		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 	}
 	base := baselineSR(t, stateDir, refused)
 	for _, inv := range refused {
@@ -409,6 +419,10 @@ func TestSecretsReaders_OpenModeByteIdentical(t *testing.T) {
 		{"poster list", []string{"poster", "list"}},
 		{"poster get", []string{"poster", "get", testkit.ContractPosterID}},
 		{"poster lookup", []string{"poster", "lookup", testkit.NameLookupQueryLadder}},
+		{"poster conversations", []string{"poster", "conversations", testkit.ContractPosterID}},
+		{"poster conversations json", []string{"poster", "conversations", testkit.ContractPosterID, "--json"}},
+		{"conversation members", []string{"conversation", "members", testkit.ContractConversationRef}},
+		{"conversation members json", []string{"conversation", "members", testkit.ContractConversationRef, "--json"}},
 		{"ingest slack forget", []string{"ingest", "slack", "forget", testkit.NonexistentConversation}},
 		{"mcp-stdio start-up", []string{"mcp-stdio", "--mcp-port", fmt.Sprint(port)}},
 	}

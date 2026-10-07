@@ -27,6 +27,16 @@ package mcp
 //                       structured result is the shared
 //                       *core.PosterLookupPage, byte-identical to
 //                       `recall poster lookup --json`.
+//   - recall_poster_conversations / recall_conversation_members — thin
+//                       wrappers around core.PosterConversations /
+//                       core.ConversationMembers (SR-8.7); the structured
+//                       result is the shared *core.PosterConversationsPage
+//                       / *core.ConversationMembersPage, byte-identical to
+//                       `recall poster conversations --json` / `recall
+//                       conversation members --json`. Membership is
+//                       protected: the closures run core's caller gate
+//                       per request; this package only passes the
+//                       declaration through.
 //
 // # Binding discipline
 //
@@ -52,12 +62,14 @@ package mcp
 //
 // # Caller declaration
 //
-// recall_query, recall_annotate and recall_status read the caller's
-// declaration from the PrincipalHeader of the HTTP request carrying each
-// call (callerFrom) and pass it to core (on the request, or to the status
-// closure); core's caller classification is its only reader. No tool
-// schema has an identity argument, the poster tools read no declaration,
-// and no path in this package (handlers, the
+// recall_query, recall_annotate, recall_status and the two membership
+// tools (recall_poster_conversations, recall_conversation_members) read
+// the caller's declaration from the PrincipalHeader of the HTTP request
+// carrying each call (callerFrom) and pass it to core (on the request, or
+// to the status closure); core's caller classification is its only
+// reader. No tool schema has an identity argument, the poster record
+// tools (list, get, lookup) read no declaration, and no path in this
+// package (handlers, the
 // rejection recorder, the dispatch middleware, panic recovery) logs or
 // records a request header.
 //
@@ -125,6 +137,19 @@ type PosterGetFunc func(ctx context.Context, posterID string) (core.PosterRecord
 // (SR-8.6), under the same open-records rules as PosterListFunc.
 type PosterLookupFunc func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error)
 
+// PosterConversationsFunc is the core.PosterConversations closure the
+// assembler binds (SR-8.7). Membership is protected: req carries the
+// request's caller declaration (callerFrom), passed through
+// uninterpreted, and the closure hands core the deployment's gated
+// decision, so core runs the SR-11.3 caller gate per request. This
+// package does no visibility.
+type PosterConversationsFunc func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error)
+
+// ConversationMembersFunc is the core.ConversationMembers closure the
+// assembler binds (SR-8.7), under the same caller-gate rules as
+// PosterConversationsFunc.
+type ConversationMembersFunc func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error)
+
 // RejectionRecorderFunc is the pre-core rejection-capture closure the
 // resident-process assembler binds at construction (SR-5.1). Same seam
 // discipline as QueryFunc: a named function type kept free of
@@ -170,6 +195,14 @@ type Deps struct {
 	// PosterLookup invokes core.PosterLookup against the assembled
 	// store. Must not be nil.
 	PosterLookup PosterLookupFunc
+	// PosterConversations invokes core.PosterConversations against the
+	// assembled store under the deployment's caller gate. Must not be
+	// nil.
+	PosterConversations PosterConversationsFunc
+	// ConversationMembers invokes core.ConversationMembers against the
+	// assembled store under the deployment's caller gate. Must not be
+	// nil.
+	ConversationMembers ConversationMembersFunc
 	// RecordRejection captures a pre-core rejection for the invocation
 	// log (SR-5.1). Unlike the closures above, nil is PERMITTED and
 	// means NOT INSTALLED: newSDKServer does NOT panic on a nil
@@ -208,6 +241,10 @@ const (
 	posterListToolName   = "recall_poster_list"
 	posterGetToolName    = "recall_poster_get"
 	posterLookupToolName = "recall_poster_lookup"
+	// posterConversationsToolName and conversationMembersToolName are
+	// the SR-8.7 membership reads.
+	posterConversationsToolName = "recall_poster_conversations"
+	conversationMembersToolName = "recall_conversation_members"
 )
 
 // StatusToolName is statusToolName for callers outside this package: the
@@ -230,6 +267,8 @@ var toolNames = []string{
 	posterListToolName,
 	posterGetToolName,
 	posterLookupToolName,
+	posterConversationsToolName,
+	conversationMembersToolName,
 }
 
 // isRegisteredTool reports whether name is a member of the canonical
@@ -277,6 +316,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.PosterLookup == nil {
 		panic("mcp.newSDKServer: Deps.PosterLookup is nil")
 	}
+	if deps.PosterConversations == nil {
+		panic("mcp.newSDKServer: Deps.PosterConversations is nil")
+	}
+	if deps.ConversationMembers == nil {
+		panic("mcp.newSDKServer: Deps.ConversationMembers is nil")
+	}
 
 	// Resolve each hand-written schema ONCE at construction. The SDK's
 	// method-form AddTool (used below) does NOT validate arguments — its
@@ -292,6 +337,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterListValidator := mustResolveSchema(posterListToolName, posterListInputSchema)
 	posterGetValidator := mustResolveSchema(posterGetToolName, posterGetInputSchema)
 	posterLookupValidator := mustResolveSchema(posterLookupToolName, posterLookupInputSchema)
+	posterConversationsValidator := mustResolveSchema(posterConversationsToolName, posterConversationsInputSchema)
+	conversationMembersValidator := mustResolveSchema(conversationMembersToolName, conversationMembersInputSchema)
 
 	// recall_query gets a per-tool reshape hook so a mode-enum violation
 	// carries the established shared wording ("mode %q: not a valid
@@ -317,6 +364,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterListValidator.record = record
 	posterGetValidator.record = record
 	posterLookupValidator.record = record
+	posterConversationsValidator.record = record
+	conversationMembersValidator.record = record
 
 	s := sdk.NewServer(&sdk.Implementation{
 		Name:    implName,
@@ -412,6 +461,32 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return handlePosterLookup(ctx, req, deps.PosterLookup, record)
 			},
 		},
+		posterConversationsToolName: {
+			tool: &sdk.Tool{
+				Name:        posterConversationsToolName,
+				Description: posterConversationsToolDescription,
+				InputSchema: json.RawMessage(posterConversationsInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := posterConversationsValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handlePosterConversations(ctx, req, deps.PosterConversations, record)
+			},
+		},
+		conversationMembersToolName: {
+			tool: &sdk.Tool{
+				Name:        conversationMembersToolName,
+				Description: conversationMembersToolDescription,
+				InputSchema: json.RawMessage(conversationMembersInputSchema),
+			},
+			handler: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				if res := conversationMembersValidator.validate(req.Params.Arguments); res != nil {
+					return res, nil
+				}
+				return handleConversationMembers(ctx, req, deps.ConversationMembers, record)
+			},
+		},
 	}
 
 	// Register by iterating the canonical collection: membership in
@@ -423,7 +498,8 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// SR-4.3 invariant (1): every handler above returns its validation and
 	// execution failures as an IsError CallToolResult with a NIL Go error
 	// (see handleQuery/handleAnnotate/handleStatus/handlePosterList/
-	// handlePosterGet/handlePosterLookup and schemaValidator.validate — they call
+	// handlePosterGet/handlePosterLookup/handlePosterConversations/
+	// handleConversationMembers and schemaValidator.validate — they call
 	// toolError(...) and return (res, nil), never a non-nil error). Consequently no recall-made failure for a REGISTERED
 	// tool ever surfaces to the dispatch middleware as a Go error; the only
 	// Go errors it can observe for a registered name come from the SDK's own
@@ -1305,7 +1381,9 @@ type posterGetArgs struct {
 // parameter; "<param> <reason>" for a bound on a paged parameter, as
 // recall_query words "k must be >= 1 (got 0)"; and "<param>: <reason>"
 // for a missing or malformed value (poster_id, lookup's name), as
-// recall_query words "after: not a valid RFC3339 timestamp". The CLI restates the same core errors in its own
+// recall_query words "after: not a valid RFC3339 timestamp". The
+// positionals are poster_id, lookup's name and the membership reads'
+// conversation. The CLI restates the same core errors in its own
 // spelling (cmd/recall/poster.go).
 func posterValidationMessage(tool string, err error) string {
 	var conflict *core.PosterCursorConflictError
@@ -1318,7 +1396,7 @@ func posterValidationMessage(tool string, err error) string {
 	}
 	var verr *core.PosterValidationError
 	if errors.As(err, &verr) {
-		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName {
+		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName || verr.Param == core.PosterParamConversation {
 			return tool + ": " + string(verr.Param) + ": " + verr.Reason
 		}
 		return tool + ": " + string(verr.Param) + " " + verr.Reason
@@ -1480,4 +1558,162 @@ func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn Poster
 		return toolError(posterValidationMessage(posterLookupToolName, err)), nil
 	}
 	return renderPosterLookupPage(page)
+}
+
+// posterConversationsToolDescription and
+// conversationMembersToolDescription are the SR-8.7 membership tools'
+// manifest hints.
+const posterConversationsToolDescription = "List the conversations where a poster is a current member, limited to the conversations you can see " +
+	"(the same conversations your message reads see; admin: all). poster_id is <instance>:<native-id>. " +
+	"Each result is {conversation, current_name, kind, first_seen, last_seen}: the conversation reference, its current name " +
+	"(null when unknown), its kind, and when recall first and last observed the membership (RFC 3339 UTC). " +
+	"Sorted by conversation reference ascending (bytewise). A malformed poster_id is an error; an unknown poster gives an empty page. " +
+	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
+	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
+	"A returned cursor resumes the same listing, is exclusive with every other parameter and resumes only this tool. " +
+	"Conversation membership is protected: a caller that is not recognized is refused."
+
+const conversationMembersToolDescription = "List the current members of a conversation you can see " +
+	"(the same conversations your message reads see; admin: any). conversation is <instance>:<native-conversation-id>. " +
+	"Each result is {poster_id, current_name, is_bot, gone}; current_name, is_bot and gone are null when unknown. " +
+	"Sorted by poster_id ascending (bytewise). A malformed conversation is an error. A conversation you cannot see " +
+	"and one that does not exist give the same empty page. " +
+	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
+	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
+	"A returned cursor resumes the same listing, is exclusive with every other parameter and resumes only this tool. " +
+	"Conversation membership is protected: a caller that is not recognized is refused."
+
+// posterConversationsInputSchema mirrors `recall poster conversations
+// <poster-id>`'s surface (SR-8.1): the positional is the CLI form of
+// poster_id. poster_id is required only on a fresh request, which a flat
+// schema cannot express, so the handler enforces it. No identity
+// parameter: the caller is declared out of band (PrincipalHeader).
+const posterConversationsInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "poster_id": {"type": "string", "description": "poster ID <instance>:<native-id>, e.g. work:U0EXAMPLE01; required unless cursor is given"},
+    "k":         {"type": "integer", "description": "page size; absent → 25, max 1000"},
+    "max_total": {"type": "integer", "description": "delivery budget across the cursor chain; absent → 100"},
+    "cursor":    {"type": "string", "description": "opaque resume token from a prior recall_poster_conversations page; exclusive with every other parameter"}
+  }
+}`
+
+// conversationMembersInputSchema mirrors `recall conversation members
+// <conversation-ref>`'s surface (SR-8.1): the positional is the CLI form
+// of conversation, required only on a fresh request (enforced by the
+// handler). No identity parameter.
+const conversationMembersInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "conversation": {"type": "string", "description": "conversation reference <instance>:<native-conversation-id>, e.g. work:C0EXAMPLE01; required unless cursor is given"},
+    "k":            {"type": "integer", "description": "page size; absent → 25, max 1000"},
+    "max_total":    {"type": "integer", "description": "delivery budget across the cursor chain; absent → 100"},
+    "cursor":       {"type": "string", "description": "opaque resume token from a prior recall_conversation_members page; exclusive with every other parameter"}
+  }
+}`
+
+// posterConversationsArgs decodes recall_poster_conversations'
+// arguments. Every fresh parameter is a pointer so presence is tracked:
+// an explicit value (poster_id="", k=0) is distinct from absence. An
+// empty cursor is absent, as on recall_query.
+type posterConversationsArgs struct {
+	PosterID *string `json:"poster_id,omitempty"`
+	K        *int    `json:"k,omitempty"`
+	MaxTotal *int    `json:"max_total,omitempty"`
+	Cursor   string  `json:"cursor,omitempty"`
+}
+
+// conversationMembersArgs decodes recall_conversation_members'
+// arguments, under the same presence rules as posterConversationsArgs.
+type conversationMembersArgs struct {
+	Conversation *string `json:"conversation,omitempty"`
+	K            *int    `json:"k,omitempty"`
+	MaxTotal     *int    `json:"max_total,omitempty"`
+	Cursor       string  `json:"cursor,omitempty"`
+}
+
+// membershipClosureError renders an error returned FROM a membership
+// closure as a tool error (recording nothing: closure results are never
+// mcp_handler rejections). A caller refusal is its bare fixed text — no
+// tool-name prefix, no request_id line, never the declared value —
+// byte-identical to the CLI's text after its "recall: " prefix, as on
+// recall_query. A cursor the core cannot decode, another operation's
+// included (SR-8.8), carries the codec's re-issue guidance under
+// recall_query's "cursor: " convention.
+func membershipClosureError(tool string, err error) *sdk.CallToolResult {
+	var access *core.AccessRefusalError
+	if errors.As(err, &access) {
+		return toolError(access.Text)
+	}
+	var cerr *core.CursorError
+	if errors.As(err, &cerr) {
+		return toolError(tool + ": cursor: " + cerr.Error())
+	}
+	return toolError(posterValidationMessage(tool, err))
+}
+
+// handlePosterConversations decodes recall_poster_conversations
+// arguments, rejects an invalid request through the core's exposed
+// validation before the closure (recorded mcp_handler): cursor
+// exclusivity naming every offender, poster_id missing on a fresh request
+// or malformed, and the k and max_total bounds. It then calls the
+// injected PosterConversationsFunc with this request's caller declaration
+// and renders the shared page; closure errors go through
+// membershipClosureError.
+func handlePosterConversations(ctx context.Context, req *sdk.CallToolRequest, fn PosterConversationsFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args posterConversationsArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, posterConversationsToolName, rawArgs, posterConversationsToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	coreReq := core.PosterConversationsRequest{
+		PosterID: args.PosterID,
+		K:        args.K,
+		MaxTotal: args.MaxTotal,
+		Cursor:   args.Cursor,
+	}
+	if err := core.ValidatePosterConversationsRequest(coreReq); err != nil {
+		return handlerRejection(record, posterConversationsToolName, rawArgs, posterValidationMessage(posterConversationsToolName, err))
+	}
+	coreReq.Caller = callerFrom(req)
+
+	page, err := fn(ctx, coreReq)
+	if err != nil {
+		return membershipClosureError(posterConversationsToolName, err), nil
+	}
+	return renderPosterConversationsPage(page)
+}
+
+// handleConversationMembers is handlePosterConversations for
+// recall_conversation_members, with conversation in place of poster_id.
+func handleConversationMembers(ctx context.Context, req *sdk.CallToolRequest, fn ConversationMembersFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args conversationMembersArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, conversationMembersToolName, rawArgs, conversationMembersToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	coreReq := core.ConversationMembersRequest{
+		Conversation: args.Conversation,
+		K:            args.K,
+		MaxTotal:     args.MaxTotal,
+		Cursor:       args.Cursor,
+	}
+	if err := core.ValidateConversationMembersRequest(coreReq); err != nil {
+		return handlerRejection(record, conversationMembersToolName, rawArgs, posterValidationMessage(conversationMembersToolName, err))
+	}
+	coreReq.Caller = callerFrom(req)
+
+	page, err := fn(ctx, coreReq)
+	if err != nil {
+		return membershipClosureError(conversationMembersToolName, err), nil
+	}
+	return renderConversationMembersPage(page)
 }

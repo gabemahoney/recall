@@ -10,9 +10,11 @@ package mcp
 //     text — the fallback for MCP clients that do not consume
 //     structuredContent).
 //   - renderAnnotate, renderStatus, renderPosterPage,
-//     renderPosterRecord and renderPosterLookupPage do the same for
-//     core.AnnotateResult, availability.Status, *core.PosterPage,
-//     core.PosterRecord and *core.PosterLookupPage.
+//     renderPosterRecord, renderPosterLookupPage,
+//     renderPosterConversationsPage and renderConversationMembersPage
+//     do the same for core.AnnotateResult, availability.Status,
+//     *core.PosterPage, core.PosterRecord, *core.PosterLookupPage,
+//     *core.PosterConversationsPage and *core.ConversationMembersPage.
 //
 // The dual rendering is deliberate. Per SR-5.5, JSON tags on the
 // core structs are the single serialization source; the SDK's
@@ -144,6 +146,42 @@ func renderPosterLookupPage(page *core.PosterLookupPage) (*sdk.CallToolResult, e
 	buf, err := json.MarshalIndent(page, "", "  ")
 	if err != nil {
 		return toolError(fmt.Sprintf("recall_poster_lookup: encode result: %v", err)), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: page,
+	}, nil
+}
+
+// renderPosterConversationsPage builds a CallToolResult whose
+// StructuredContent is the shared *core.PosterConversationsPage and whose
+// Content mirrors the same JSON bytes — the bytes `recall poster
+// conversations --json` prints. Same marshal-once, dual-attach discipline
+// as renderPage.
+func renderPosterConversationsPage(page *core.PosterConversationsPage) (*sdk.CallToolResult, error) {
+	buf, err := json.MarshalIndent(page, "", "  ")
+	if err != nil {
+		return toolError(fmt.Sprintf("%s: encode result: %v", posterConversationsToolName, err)), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: page,
+	}, nil
+}
+
+// renderConversationMembersPage builds a CallToolResult whose
+// StructuredContent is the shared *core.ConversationMembersPage and whose
+// Content mirrors the same JSON bytes — the bytes `recall conversation
+// members --json` prints. Same marshal-once, dual-attach discipline as
+// renderPage.
+func renderConversationMembersPage(page *core.ConversationMembersPage) (*sdk.CallToolResult, error) {
+	buf, err := json.MarshalIndent(page, "", "  ")
+	if err != nil {
+		return toolError(fmt.Sprintf("%s: encode result: %v", conversationMembersToolName, err)), nil
 	}
 	return &sdk.CallToolResult{
 		Content: []sdk.Content{

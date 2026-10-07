@@ -249,6 +249,11 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllNameEvalIDLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.2: the membership seed (membership_seed.go). Its native IDs,
+	// bulk prefixes and name stem; never a generic instance name.
+	for _, s := range AllMembershipSeedLiterals {
+		set[s] = struct{}{}
+	}
 
 	// Text fragments are pulled from a LOADED corpus (not a
 	// separately-authored list). Load fatals via t on parse errors,

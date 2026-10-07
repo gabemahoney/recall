@@ -97,6 +97,13 @@ package core_test
 //     (test/acceptance/cross_surface_*, mcp_annotate_test.go and the
 //     status_* acceptance tests).
 //  12. The operator forget path: internal/serve/forget_visibility_test.go.
+//  13. New paths. The membership reads are not rows here: their
+//     restriction, empty pages and pagination are
+//     internal/core/membership_test.go's, each caller state's view the
+//     read path x caller state table's (caller_visibility_test.go), the
+//     store's empty-set restriction internal/store/memberships_read_test.go's
+//     and the end-to-end legs the matrix's
+//     (test/acceptance/visibility_matrix_test.go).
 //
 // runVisRowsV checks on EVERY row, including rows later Tasks add, that
 // no returned error text contains message text or an identifier of a
@@ -3062,11 +3069,12 @@ func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 // Coverage of SR-12.4
 // ---------------------------------------------------------------------------
 
-// visCoverageV is SR-12.4's path inventory, items 1 to 12, each with
+// visCoverageV is SR-12.4's path inventory, items 1 to 13, each with
 // where its rows live: in this file as "Test" or "Test/group" (a group of
 // that test's package-level list), and elsewhere as repo-relative path
 // globs. Items 1 to 10 are core paths and each has at least one named
-// group here; items 11 and 12 live elsewhere.
+// group here; items 11 to 13 live elsewhere. Item 13 is the new paths:
+// each one that lands adds its files to the entry.
 var visCoverageV = []struct {
 	item      int
 	path      string
@@ -3143,6 +3151,12 @@ var visCoverageV = []struct {
 	{12, "operator commands: recall ingest forget -> serve.ForgetSlackChannel", nil, []string{
 		"internal/serve/forget_visibility_test.go",
 	}},
+	{13, "new paths: membership queries (PosterConversations, ConversationMembers and their state-dir forms -> store.ListPosterConversations / store.ListConversationMembers)", nil, []string{
+		"internal/core/membership_test.go",
+		"internal/core/caller_visibility_test.go",
+		"internal/store/memberships_read_test.go",
+		"test/acceptance/visibility_matrix_test.go",
+	}},
 }
 
 // groupNamesV is the name of every group in gs.
@@ -3155,7 +3169,7 @@ func groupNamesV[F any](gs []visGroupV[F]) []string {
 }
 
 // TestVisibility_CoversEverySR124Path: visCoverageV lists SR-12.4 items 1
-// to 12 in order; every core path (1 to 10) names at least one row group
+// to 13 in order; every core path (1 to 10) names at least one row group
 // here; every name it gives resolves to a test in this file and, for a
 // group, to a group of that test; every row group serves some path; and
 // every path elsewhere names files that exist.
@@ -3182,8 +3196,8 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 		}
 	}
 
-	if len(visCoverageV) != 12 {
-		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 12", len(visCoverageV))
+	if len(visCoverageV) != 13 {
+		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 13", len(visCoverageV))
 	}
 	used := map[string]bool{}
 	for i, c := range visCoverageV {

@@ -1,8 +1,8 @@
 package core_test
 
 // Scope: the read path x caller state table (SR-18.5; SR-11.2, SR-11.3,
-// SR-12.2, SR-12.3): what each caller state sees on every core message
-// read path and annotate, through the caller gate's own decision
+// SR-12.2, SR-12.3, SR-8.7): what each caller state sees on every core
+// message read path, annotate and both membership reads, through the caller gate's own decision
 // (core.GatedVisibility, the one every surface passes), over the JSONL
 // main fixture with every admin-only population (testkit
 // jsonl_admin_only.go), in process, with membership freshness decided by
@@ -20,15 +20,21 @@ package core_test
 //     the fresh bot as their representatives, and open and disabled every
 //     roster state. Read paths: browse (with total_matching), lexical,
 //     semantic, hybrid, the chunk lexical leg, the chunk semantic leg,
-//     annotate by internal and by external ID, each through both of its
-//     entry points (QueryPage and QueryPageStateDir; Annotate and
-//     AnnotateStateDir). A row that proceeds delivers exactly the items of
-//     the state's visible tokens (testkit.CallerRosterEntry.VisibleTokens,
-//     computed from fixture constants); a refused row gets exactly its
-//     fixed text and kind, no page, no result, and no declared value in
-//     the error. The never-snapshotted conversation, the unscoped item and
-//     the legacy-tail and corpus-source items in a connector
-//     conversation's scope are admin-only for every state.
+//     annotate by internal and by external ID, poster conversations and
+//     conversation members, each through both of its entry points
+//     (QueryPage and QueryPageStateDir; Annotate and AnnotateStateDir;
+//     PosterConversations and PosterConversationsStateDir;
+//     ConversationMembers and ConversationMembersStateDir). A row that
+//     proceeds delivers exactly the items of the state's visible tokens
+//     (testkit.CallerRosterEntry.VisibleTokens, computed from fixture
+//     constants), and on the membership reads exactly the memberships of
+//     the connector conversations among them, for every fixture poster
+//     and conversation, a poster in nothing, an unknown poster and a
+//     nonexistent conversation; a refused row gets exactly its fixed text
+//     and kind, no page, no result, and no declared value in the error.
+//     The never-snapshotted conversation, the unscoped item and the
+//     legacy-tail and corpus-source items in a connector conversation's
+//     scope are admin-only for every state.
 //   - TestCallerVisibility_DeploymentRequired: a call never reaches open
 //     access by omitting the deployment: the zero Deployment, as the
 //     gated decision or through WithDeployment / WithWriteDeployment,
@@ -45,14 +51,17 @@ package core_test
 //
 // Not here: restriction mechanics (KNN paging, max_total, counts, cursor
 // replay, empty-set primitives) are Epic 8's internal/core/visibility_test.go
-// (read path x decision); every SR-11.2 resolution sub-cause is
+// (read path x decision); the membership reads' content, paging and
+// validation under explicit decisions are membership_test.go's, and their
+// store-level empty-set restriction internal/store's
+// memberships_read_test.go; every SR-11.2 resolution sub-cause is
 // access_precedence_test.go's; snapshot-state classification is
 // internal/store's fresh-membership tests; the real serve and CLI are
 // the end-to-end matrix's (test/acceptance/visibility_matrix_test.go).
 //
 // Helpers use the CV suffix. resolveCLID, configErrorTextA,
-// assertAccessRefusalA, annotationRowsV and assertNotFoundLikeV are shared
-// from their own files.
+// assertAccessRefusalA, annotationRowsV, assertNotFoundLikeV and intPtrMB
+// are shared from their own files.
 
 import (
 	"context"
@@ -592,6 +601,121 @@ func annotatePathCV(name string, ref func(it coretype.Item) core.ItemRef) readPa
 	}}
 }
 
+// membershipEntryCV is one entry point of each membership read.
+type membershipEntryCV struct {
+	name    string
+	convs   func(fx *callerFixtureCV, req core.PosterConversationsRequest, vis core.Visibility) (*core.PosterConversationsPage, error)
+	members func(fx *callerFixtureCV, req core.ConversationMembersRequest, vis core.Visibility) (*core.ConversationMembersPage, error)
+}
+
+var membershipEntriesCV = []membershipEntryCV{
+	{"store",
+		func(fx *callerFixtureCV, req core.PosterConversationsRequest, vis core.Visibility) (*core.PosterConversationsPage, error) {
+			return core.PosterConversations(context.Background(), fx.h.Store, req, vis)
+		},
+		func(fx *callerFixtureCV, req core.ConversationMembersRequest, vis core.Visibility) (*core.ConversationMembersPage, error) {
+			return core.ConversationMembers(context.Background(), fx.h.Store, req, vis)
+		}},
+	{"state dir",
+		func(fx *callerFixtureCV, req core.PosterConversationsRequest, vis core.Visibility) (*core.PosterConversationsPage, error) {
+			return core.PosterConversationsStateDir(context.Background(), fx.h.StateDir, req, vis)
+		},
+		func(fx *callerFixtureCV, req core.ConversationMembersRequest, vis core.Visibility) (*core.ConversationMembersPage, error) {
+			return core.ConversationMembersStateDir(context.Background(), fx.h.StateDir, req, vis)
+		}},
+}
+
+// membershipConvsCV are the fixture's conversations with current members:
+// the main fixture's and the never-snapshotted one.
+func membershipConvsCV() []testkit.JSONLConversationExpectation {
+	return append(slices.Clone(testkit.JSONLExpectedConversations), testkit.JSONLConversationExpectation{
+		ID: testkit.JSONLNeverSnapshottedConversation, Members: testkit.JSONLNeverSnapshottedMembers,
+	})
+}
+
+// visibleMembershipsCV is the conversations of membershipConvsCV whose
+// token is visible and that keep, when keep is set, as references.
+func visibleMembershipsCV(visible []string, keep func(c testkit.JSONLConversationExpectation) bool) []string {
+	var out []string
+	for _, c := range membershipConvsCV() {
+		if slices.Contains(visible, testkit.RosterConversationToken(c.ID)) && keep(c) {
+			out = append(out, testkit.JSONLConversationRef(c.ID))
+		}
+	}
+	return out
+}
+
+// posterConversationsPathCV asks every fixture poster's conversations,
+// plus a poster in none and an unknown one: each gets exactly its
+// memberships in the visible conversations, ascending bytewise.
+func posterConversationsPathCV() readPathCV {
+	return readPathCV{name: "poster conversations", run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
+		posters := []string{testkit.JSONLAuthorOnlyPoster, testkit.CallerUnknownPosterID}
+		for _, conv := range membershipConvsCV() {
+			for _, m := range conv.Members {
+				if !slices.Contains(posters, m) {
+					posters = append(posters, m)
+				}
+			}
+		}
+		for _, e := range membershipEntriesCV {
+			for _, native := range posters {
+				poster := native
+				if native != testkit.CallerUnknownPosterID {
+					poster = testkit.JSONLPosterID(native)
+				}
+				what := fmt.Sprintf("%s poster conversations of %s", e.name, poster)
+				p, err := e.convs(fx, core.PosterConversationsRequest{PosterID: &poster, K: intPtrMB(pageKCV), Caller: c.decl}, core.GatedVisibility(c.st.d))
+				if c.refusedCV(t, what, err, p != nil) {
+					continue
+				}
+				want := visibleMembershipsCV(c.st.tokens, func(conv testkit.JSONLConversationExpectation) bool { return slices.Contains(conv.Members, native) })
+				slices.Sort(want)
+				var got []string
+				for _, r := range p.Results {
+					got = append(got, r.Conversation)
+				}
+				if !slices.Equal(got, want) || p.HasMore || p.MoreBeyondBudget {
+					t.Errorf("%s: %v (has_more %v, more_beyond_budget %v), want %v", what, got, p.HasMore, p.MoreBeyondBudget, want)
+				}
+			}
+		}
+	}}
+}
+
+// conversationMembersPathCV asks every fixture conversation's members,
+// plus a nonexistent conversation's: a visible conversation gets exactly
+// its current members, ascending bytewise; any other the empty page.
+func conversationMembersPathCV() readPathCV {
+	return readPathCV{name: "conversation members", run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
+		convs := append(membershipConvsCV(), testkit.JSONLConversationExpectation{ID: testkit.NonexistentConversation})
+		for _, e := range membershipEntriesCV {
+			for _, conv := range convs {
+				ref := testkit.JSONLConversationRef(conv.ID)
+				what := fmt.Sprintf("%s conversation members of %s", e.name, ref)
+				p, err := e.members(fx, core.ConversationMembersRequest{Conversation: &ref, K: intPtrMB(pageKCV), Caller: c.decl}, core.GatedVisibility(c.st.d))
+				if c.refusedCV(t, what, err, p != nil) {
+					continue
+				}
+				var want []string
+				if conv.ID != testkit.NonexistentConversation && slices.Contains(c.st.tokens, testkit.RosterConversationToken(conv.ID)) {
+					for _, m := range conv.Members {
+						want = append(want, testkit.JSONLPosterID(m))
+					}
+				}
+				slices.Sort(want)
+				var got []string
+				for _, r := range p.Results {
+					got = append(got, r.PosterID)
+				}
+				if !slices.Equal(got, want) || p.HasMore || p.MoreBeyondBudget {
+					t.Errorf("%s: %v (has_more %v, more_beyond_budget %v), want %v", what, got, p.HasMore, p.MoreBeyondBudget, want)
+				}
+			}
+		}
+	}}
+}
+
 // annotateSeqCV numbers the annotate rows' tags.
 var annotateSeqCV seqCV
 
@@ -645,6 +769,8 @@ func readPathsCV() []readPathCV {
 		annotatePathCV("annotate by external ID", func(it coretype.Item) core.ItemRef {
 			return core.ItemRefByExternal(string(it.Source), it.ExternalID)
 		}),
+		posterConversationsPathCV(),
+		conversationMembersPathCV(),
 	}
 }
 

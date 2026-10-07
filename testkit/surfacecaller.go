@@ -278,14 +278,15 @@ type CLIOutcome struct {
 }
 
 // runCLIOutcome runs args and returns the outcome. A non-zero exit is an
-// outcome; the error (redacted) is for a failure to run.
+// outcome; the error (redacted) is for a failure to run, including a
+// child killed because ctx ended (cliRunErr).
 func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []string, c SurfaceCaller) (CLIOutcome, error) {
 	cmd := cliCommand(ctx, h, args, c)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	code := 0
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
 			return CLIOutcome{}, c.redactErr(fmt.Errorf("run recall %s: %w", what, err))
@@ -293,6 +294,17 @@ func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []str
 		code = ee.ExitCode()
 	}
 	return CLIOutcome{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+// cliRunErr returns err, the result of running a CLI child under ctx,
+// or ctx's error when the child failed after ctx ended: exec kills the
+// child then, and its *exec.ExitError (exit code -1, nothing on stderr)
+// would otherwise read as a rejection with empty text.
+func cliRunErr(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		return fmt.Errorf("%w (%v)", ctx.Err(), err)
+	}
+	return err
 }
 
 // RunCLIQueryOutcome runs `recall query --json` for req (declaration

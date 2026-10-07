@@ -1,9 +1,10 @@
 package acceptance
 
 // The hermetic visibility matrix (SR-18.6, SR-12.2 to SR-12.5, Epic 13
-// AC 1 to 5): a JSONL-only connector deployment with no network, served
-// by the real `recall serve` and read through the real CLI and MCP, over
-// every message read path. Every deployment comes from the testkit
+// AC 1 to 5, Epic 14 AC 1, 2 and 4): a JSONL-only connector deployment
+// with no network, served by the real `recall serve` and read through
+// the real CLI and MCP, over every message read path, the membership
+// reads (SR-8.7) and the status rows and counts (SR-14.2). Every deployment comes from the testkit
 // matrix harness (testkit/visibility_matrix_harness.go); expected
 // visibility comes from the testkit caller roster (testkit/
 // caller_roster.go), computed from fixture constants, never from recall
@@ -17,6 +18,11 @@ package acceptance
 // pagination and cursor replay, browse total_matching, annotate by
 // internal and by external ID, and the error texts. Each read runs on
 // both surfaces as its own subtest (.../<mode>/cli, .../<mode>/mcp).
+// The membership reads (`recall poster conversations`, `recall
+// conversation members` and their tools) and the status rows join as
+// two more legs of the same rows, with expectations from testkit's
+// membership expectations (testkit/membership_expectations.go) and the
+// roster.
 //
 // Groups, by top-level test:
 //
@@ -42,7 +48,23 @@ package acceptance
 //     value. Annotate by both forms writes a visible item, and gives
 //     an invisible item the nonexistent item's not-found text (the
 //     same bytes once the echoed reference is swapped) and writes
-//     nothing.
+//     nothing. Membership reads: every fixture poster's conversations
+//     and every conversation's members (the never-snapshotted one
+//     included) are exactly the caller's scope (admin: every current
+//     membership; a bot: only the overlap with its visible set, so a DM
+//     member's conversations asked by a third bot omit the DM), with the
+//     names, kinds and flags as loaded; poster conversations walk at k=1
+//     on alternating surfaces with has_more never counting an invisible
+//     entry, and a budget of exactly the visible count ends with
+//     more_beyond_budget false; a conversation the caller cannot see
+//     gives a members page byte-identical, on both surfaces, to a
+//     nonexistent conversation's (AC 2, its output logged for bot one).
+//     Status rows: the caller block's state, poster and
+//     visible-conversation count, equal to the row count, with the
+//     zero-visible warning exactly at 0; rows exactly the visible
+//     conversations (admin: every included one), each row's stored
+//     count that conversation's own items, lag on admin's rows only, the
+//     same block and rows on both surfaces.
 //   - Undeclared, unknown, malformed, unconfigured-instance, gone,
 //     bot-flag-unknown and non-allowlisted human callers, and a grant
 //     to an unknown or gone poster, get their fixed text on every
@@ -50,8 +72,11 @@ package acceptance
 //     surfaces: the CLI prints nothing on stdout and exactly
 //     "recall: <text>" on stderr, MCP one text block <text>, so the
 //     two match apart from the prefix and carry no request_id line or
-//     declared value. A wrong admin secret is byte-identical, outcome
-//     for outcome, to an unknown poster ID.
+//     declared value. Both membership reads, fresh and continuing an
+//     admin-issued cursor, get the same; their status shows no row and a
+//     caller block of state missing or not_recognized. A wrong admin
+//     secret is byte-identical, outcome for outcome, to an unknown
+//     poster ID.
 //   - After the rows, no declaration and no secret appears in
 //     query_log, invocation_log or the serve log.
 //   - TestVisibilityMatrix_Scenario: AC1 a member finds its
@@ -61,16 +86,23 @@ package acceptance
 //     (unscoped lexical); AC2 a join exposes older history and a leave
 //     removes access on the next query; AC3 a rename A->B, B->A and
 //     A->B->A in one append changes no access; a bot reported gone is
-//     refused on the next query.
+//     refused on the next query. At each step bot one's membership
+//     reads and status rows follow its member sets: the join adds
+//     channel two, the leave removes channel one (admin then lists
+//     channel one's remaining members), a rename changes only bot one's
+//     name in its member entries, and the gone bot's membership reads
+//     are refused while admin lists it gone.
 //   - TestVisibilityMatrix_CursorReplay: a cursor issued to one caller
 //     on either surface and replayed by another on either surface
-//     returns only the presenter's visible results; a cursor issued by
-//     one operation (query, poster list, poster lookup) is rejected by
-//     every other.
+//     returns only the presenter's visible results, membership cursors
+//     included; a cursor issued by one operation (query, poster list,
+//     poster lookup) is rejected by every other (the membership reads'
+//     binding is cross_surface_cursor_test.go's).
 //   - TestVisibilityMatrix_AC5_MissingVisibilityYAML (query log on):
-//     visibility.yaml deleted and serve restarted: non-admin reads and
-//     annotate are refused with "visibility config missing"; admin
-//     reads and annotate, poster reads and status keep working. Before
+//     visibility.yaml deleted and serve restarted: non-admin reads,
+//     annotate and membership reads are refused with "visibility config
+//     missing"; admin reads, annotate and membership reads, poster reads
+//     and status keep working. Before
 //     and after the restart, a gone-bot refusal and a "visibility
 //     config missing" refusal each write one refused query_log row per
 //     surface; TestVisibilityMatrix_RefusedQueryLogRows_LogOff shows
@@ -78,17 +110,25 @@ package acceptance
 //   - TestVisibilityMatrix_InvalidConfig: an invalid visibility.yaml,
 //     an invalid connectors.yaml, an invalid pair and a missing
 //     connectors.yaml over instance data each stop serve from starting
-//     (non-zero exit, output naming the file); CLI message reads and
-//     annotate fail byte-identically for every caller (admin, an
-//     accepted bot, nothing declared, an unknown poster ID, the wrong
-//     secret); CLI poster reads and status keep working.
+//     (non-zero exit, output naming the file); CLI message reads,
+//     annotate and membership reads fail byte-identically for every
+//     caller (admin, an accepted bot, nothing declared, an unknown
+//     poster ID, the wrong secret); CLI poster reads and status keep
+//     working.
 //   - TestVisibilityMatrix_ColonRecord: a JSONL record whose
 //     conversation ID or message ID contains ':' is refused as
 //     malformed with its line in status, and its content is reachable
 //     by no caller, admin included.
 //
-// Not covered here: status rows and membership reads (Epic 14), the
-// in-process read path x caller state table (internal/core), the
+//   - TestVisibilityMatrix_DisabledMode_MembershipReads: with enforce:
+//     false, every caller (admin, a bot, nothing declared, an unknown
+//     ID, a gone bot) reads every membership on both surfaces.
+//
+// Not covered here: the in-process read path x caller state table
+// (internal/core), status shapes per tier, wrong-secret status bytes,
+// disabled-mode status rows and status under config problems
+// (cross_surface_status_test.go), membership parity and paging
+// (poster_surface_parity_test.go), the
 // query_log rows of "caller identity missing" and of a wrong secret and
 // request_id placement (refusal_request_id_placement_test.go), and the
 // config refusal texts themselves (connector_config_refusal_test.go).
@@ -102,12 +142,14 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -577,15 +619,31 @@ type matrixRosterGroup struct {
 	// adminCursor an admin-issued cursor per mode.
 	adminCount  map[coretype.RetrievalMode]int
 	adminCursor map[coretype.RetrievalMode]string
+	// adminMembershipCursor is an admin-issued cursor per membership
+	// read.
+	adminMembershipCursor map[testkit.PosterOp]string
 }
 
 func newMatrixRosterGroup(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment) *matrixRosterGroup {
 	t.Helper()
 	g := &matrixRosterGroup{
-		d:           d,
-		targets:     newMatrixTargets(t, d),
-		adminCount:  map[coretype.RetrievalMode]int{},
-		adminCursor: map[coretype.RetrievalMode]string{},
+		d:                     d,
+		targets:               newMatrixTargets(t, d),
+		adminCount:            map[coretype.RetrievalMode]int{},
+		adminCursor:           map[coretype.RetrievalMode]string{},
+		adminMembershipCursor: map[testkit.PosterOp]string{},
+	}
+	k := 1
+	for _, req := range []testkit.PosterRequest{
+		conversationsOf(testkit.JSONLPosterID(testkit.JSONLHuman)),
+		membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)),
+	} {
+		req.K = &k
+		r := d.PosterOn(t, ctx, testkit.StatusSurfaceMCP, req, d.Admin())
+		if r.NextCursor() == "" {
+			t.Fatalf("admin %s page at k=1 issued no cursor: %s%s", req.Op, r.Output, r.ErrText)
+		}
+		g.adminMembershipCursor[req.Op] = r.NextCursor()
 	}
 	for _, mode := range testkit.MatrixModes {
 		g.adminCount[mode] = envelopeCount(matrixWalk(t, ctx, d, testkit.StatusSurfaceMCP, matrixRequest(mode, d.Admin())))
@@ -754,6 +812,31 @@ func runAcceptedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e t
 	})
 	if annotate {
 		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, ctx, g, e) })
+	}
+	t.Run("membership_reads", func(t *testing.T) { runMembershipRows(t, ctx, d, e, testkit.MatrixMemberships()) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, ctx, d, e) })
+	if e.Name == testkit.RosterBotFresh.Name {
+		t.Run("AC2_paste", func(t *testing.T) { logMembershipAC2(t, ctx, d, c) })
+	}
+}
+
+// logMembershipAC2 logs Epic 14 AC 2's demonstration as bot one: the
+// human's conversations (only the overlap with bot one's), and the
+// members of channel two, which bot one is not in, beside a nonexistent
+// conversation's (byte-identical; runMembershipRows asserts it).
+func logMembershipAC2(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c testkit.SurfaceCaller) {
+	t.Helper()
+	for _, rd := range []struct {
+		what string
+		req  testkit.PosterRequest
+	}{
+		{"recall poster conversations <human> as bot one", conversationsOf(testkit.JSONLPosterID(testkit.JSONLHuman))},
+		{"recall conversation members <channel two> as bot one", membersOf(testkit.JSONLConversationRef(testkit.MembershipBotOneNonMemberConversation))},
+		{"recall conversation members <nonexistent> as bot one", membersOf(testkit.MembershipNonexistentConversationRef)},
+	} {
+		for s, r := range d.Posters(t, ctx, rd.req, c) {
+			t.Logf("Epic 14 AC 2: %s (%s):\n%s%s", rd.what, s, r.Output, r.ErrText)
+		}
 	}
 }
 
@@ -1000,6 +1083,8 @@ func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e te
 			})
 		}
 	})
+	t.Run("membership_reads", func(t *testing.T) { runRefusedMembership(t, ctx, g, e) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, ctx, d, e) })
 }
 
 // assertNothingDeclaredLogged checks that no declared value and neither
@@ -1047,6 +1132,300 @@ func assertNothingDeclaredLogged(t *testing.T, ctx context.Context, d *testkit.M
 }
 
 // ---------------------------------------------------------------------
+// Membership reads and status rows (Epic 14)
+// ---------------------------------------------------------------------
+
+// conversationsOf is a poster-conversations read of posterID.
+func conversationsOf(posterID string) testkit.PosterRequest {
+	return testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: posterID}
+}
+
+// membersOf is a conversation-members read of the conversation ref.
+func membersOf(ref string) testkit.PosterRequest {
+	return testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: ref}
+}
+
+// membershipWalk reads req at k=1 (a continuation keeps its cursor's)
+// as c, the pages alternating surfaces from first, and returns every
+// page. Every page must be accepted and
+// hold one entry (a lone first page may be empty); every page but the
+// last reports has_more with a cursor, and the last neither: an
+// invisible entry counted toward has_more would leave an empty trailing
+// page or a has_more on the last.
+func membershipWalk(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, req testkit.PosterRequest, c testkit.SurfaceCaller, first string) []testkit.PosterResult {
+	t.Helper()
+	if req.Cursor == "" {
+		k := 1
+		req.K = &k
+	}
+	surfaces := slices.Clone(matrixSurfaces)
+	if first == testkit.StatusSurfaceMCP {
+		slices.Reverse(surfaces)
+	}
+	pages := d.PosterPages(t, ctx, req, c, surfaces...)
+	for i, p := range pages {
+		if p.Rejected() {
+			t.Fatalf("%s walk page %d on %s refused: %q", req.Op, i+1, p.Surface, p.ErrText)
+		}
+		last := i == len(pages)-1
+		hasMore, overrun, _ := p.MembershipPaging()
+		if n := len(p.MembershipKeys()); n != 1 && !(n == 0 && len(pages) == 1) {
+			t.Errorf("%s walk page %d on %s holds %d entries; want 1 (an invisible entry was counted)", req.Op, i+1, p.Surface, n)
+		}
+		if hasMore == last || (p.NextCursor() == "") != last || overrun {
+			t.Errorf("%s walk page %d of %d on %s: has_more %v, cursor %v, more_beyond_budget %v",
+				req.Op, i+1, len(pages), p.Surface, hasMore, p.NextCursor() != "", overrun)
+		}
+	}
+	return pages
+}
+
+// walkKeys returns the entry keys of pages, in order.
+func walkKeys(pages []testkit.PosterResult) []string {
+	out := []string{}
+	for _, p := range pages {
+		out = append(out, p.MembershipKeys()...)
+	}
+	return out
+}
+
+// runMembershipRows reads both membership operations as e (admin or an
+// accepted caller) on both surfaces, over every fixture poster and
+// conversation of m: exactly the entries of e's scope, with the names,
+// kinds and flags as loaded; poster conversations walked at k=1
+// (has_more never counts an invisible entry) and read at a budget of
+// exactly the visible count (more_beyond_budget false); conversation
+// members byte-identical across surfaces, and, for a conversation e
+// cannot see, byte-identical to a nonexistent conversation's page.
+func runMembershipRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry, m testkit.MembershipSet) {
+	c := d.Caller(e)
+	scope := e.MembershipScope()
+	t.Run("poster_conversations", func(t *testing.T) {
+		for i, poster := range testkit.MembershipPosters() {
+			first := matrixSurfaces[i%len(matrixSurfaces)]
+			t.Run(poster, func(t *testing.T) {
+				t.Parallel()
+				want := m.ExpectedPosterConversations(poster, scope)
+				pages := membershipWalk(t, ctx, d, conversationsOf(poster), c, first)
+				var got []testkit.MembershipConversation
+				for _, p := range pages {
+					got = append(got, testkit.PosterConversationEntries(p.ConversationsPage)...)
+				}
+				if !reflect.DeepEqual(got, want) && !(len(got) == 0 && len(want) == 0) {
+					t.Errorf("entries %+v; want %+v", got, want)
+				}
+				if n := len(want); n > 0 {
+					req := conversationsOf(poster)
+					req.K, req.MaxTotal = &n, &n
+					r := d.PosterOn(t, ctx, other(first), req, c)
+					if hasMore, overrun, _ := r.MembershipPaging(); r.Rejected() || hasMore || overrun || len(r.MembershipKeys()) != n {
+						t.Errorf("k=max_total=%d on %s: %s%s; want every visible entry, has_more and more_beyond_budget false", n, r.Surface, r.Output, r.ErrText)
+					}
+				}
+			})
+		}
+	})
+	t.Run("conversation_members", func(t *testing.T) {
+		nonexistent := d.Posters(t, ctx, membersOf(testkit.MembershipNonexistentConversationRef), c)
+		for _, conv := range m.Conversations() {
+			t.Run(conv, func(t *testing.T) {
+				t.Parallel()
+				res := d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(conv)), c)
+				if err := testkit.CheckPosterEquivalence(res); err != nil {
+					t.Error(err)
+				}
+				want := m.ExpectedConversationMembers(conv, scope)
+				for s, r := range res {
+					if r.Rejected() {
+						t.Fatalf("%s: refused %q", s, r.ErrText)
+					}
+					if got := testkit.ConversationMemberEntries(r.MembersPage); !reflect.DeepEqual(got, want) {
+						t.Errorf("%s entries %+v; want %+v", s, got, want)
+					}
+				}
+				if len(want) == 0 {
+					all := map[string]testkit.PosterResult{}
+					for s := range res {
+						all[s+" invisible"], all[s+" nonexistent"] = res[s], nonexistent[s]
+					}
+					if err := testkit.CheckPosterEquivalence(all); err != nil {
+						t.Errorf("an invisible conversation's page differs from a nonexistent one's: %v", err)
+					}
+				}
+			})
+		}
+	})
+}
+
+// other is the surface that is not s.
+func other(s string) string {
+	if s == testkit.StatusSurfaceCLI {
+		return testkit.StatusSurfaceMCP
+	}
+	return testkit.StatusSurfaceCLI
+}
+
+// assertPosterRefusal checks that r is the refusal want and nothing
+// else: the CLI exits non-zero with nothing on stdout and exactly
+// "recall: <want>" on stderr (no request_id line), MCP returns a tool
+// error whose text is exactly want. Neither carries declared (a
+// declared value, "" for none) or any of secrets.
+func assertPosterRefusal(t *testing.T, what string, r testkit.PosterResult, want, declared string, secrets ...testkit.TestSecret) {
+	t.Helper()
+	wantText := want
+	if r.Surface == testkit.StatusSurfaceCLI {
+		wantText = testkit.CLIRefusalPrefix + want
+	}
+	if !r.Rejected() || len(r.Output) != 0 || r.ErrText != wantText {
+		t.Errorf("%s on %s: rejected %v, output %q, error text %q; want only %q",
+			what, r.Surface, r.Rejected(), redactSecrets(string(r.Output), secrets...), redactSecrets(r.ErrText, secrets...), wantText)
+	}
+	if declared != "" && strings.Contains(r.ErrText, declared) {
+		t.Errorf("%s on %s: the refusal shows the declared value", what, r.Surface)
+	}
+	testkit.AssertNoSecrets(t, what+" on "+r.Surface, []byte(string(r.Output)+r.ErrText), secrets...)
+}
+
+// statusRowRef is the part of a status row the matrix compares across
+// surfaces: everything but the times serve's cycles move.
+type statusRowRef struct {
+	ref, kind string
+	name      *string
+	stored    int64
+}
+
+// stableRows returns st's rows without their moving times.
+func stableRows(st availability.Status) []statusRowRef {
+	out := []statusRowRef{}
+	for _, r := range st.Conversations {
+		out = append(out, statusRowRef{r.Ref, r.Kind, r.Name, r.StoredCount})
+	}
+	return out
+}
+
+// matrixRowRefs are the references of the status rows of conversations
+// natives, sorted bytewise as status rows are.
+func matrixRowRefs(natives []string) []string {
+	out := make([]string, 0, len(natives))
+	for _, n := range natives {
+		out = append(out, testkit.JSONLConversationRef(n))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// mainFixtureConversations are the main fixture's conversation native
+// IDs: the conversations serve includes, so admin's rows.
+func mainFixtureConversations() []string {
+	var out []string
+	for _, c := range testkit.JSONLExpectedConversations {
+		out = append(out, c.ID)
+	}
+	return out
+}
+
+// assertStatusRows reads status as c on both surfaces and checks its
+// caller block and rows: state, the poster and its visible-conversation
+// count equal to the row count (with the zero-visible warning exactly
+// when it is 0) for an accepted caller, rows exactly wantRows (none for
+// a refused caller), each row's stored count that conversation's own
+// prepared items (never another's), lag on admin's rows only; and the
+// caller block and rows (their times aside) the same on both surfaces.
+func assertStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c testkit.SurfaceCaller, state availability.CallerState, poster string, wantRows []string) {
+	t.Helper()
+	sts := d.Status(t, ctx, c)
+	for s, st := range sts {
+		if st.Caller == nil || st.Caller.State != state {
+			t.Fatalf("%s caller block %+v; want state %q", s, st.Caller, state)
+		}
+		switch {
+		case state == availability.CallerAccepted:
+			cp := st.Caller.CallerPoster
+			if cp == nil || cp.PosterID != poster || cp.VisibleConversations != len(st.Conversations) || cp.VisibleConversations != len(wantRows) {
+				t.Errorf("%s caller block %+v with %d rows; want poster %q seeing %d conversations, one row each", s, cp, len(st.Conversations), poster, len(wantRows))
+			}
+			if cp != nil && (cp.Warning == availability.ZeroVisibleConversationsWarning) != (len(wantRows) == 0) {
+				t.Errorf("%s caller warning %q with %d visible conversations; want the zero-visible warning exactly when 0", s, cp.Warning, cp.VisibleConversations)
+			}
+		case st.Caller.CallerPoster != nil:
+			t.Errorf("%s caller block %+v names a poster; want state only", s, st.Caller)
+		}
+		got := []string{}
+		for _, r := range st.Conversations {
+			got = append(got, r.Ref)
+			native := strings.TrimPrefix(r.Ref, testkit.JSONLInstance+":")
+			if want := int64(len(d.ConversationItems(native))); r.StoredCount != want {
+				t.Errorf("%s row %s stored_count %d; want its own %d items", s, r.Ref, r.StoredCount, want)
+			}
+			if (r.Lag != nil) != (state == availability.CallerAdmin) {
+				t.Errorf("%s row %s lag present %v; want it on admin's rows only", s, r.Ref, r.Lag != nil)
+			}
+		}
+		if !slices.Equal(got, wantRows) {
+			t.Errorf("%s rows %q; want %q", s, got, wantRows)
+		}
+	}
+	if cli, mcp := sts[testkit.StatusSurfaceCLI], sts[testkit.StatusSurfaceMCP]; len(sts) == 2 &&
+		(!reflect.DeepEqual(cli.Caller, mcp.Caller) || !reflect.DeepEqual(stableRows(cli), stableRows(mcp))) {
+		t.Errorf("caller block or rows differ across surfaces: cli %+v %+v, mcp %+v %+v", cli.Caller, stableRows(cli), mcp.Caller, stableRows(mcp))
+	}
+}
+
+// runStatusRows checks e's status (assertStatusRows): admin's rows are
+// every included conversation, an accepted caller's its visible
+// conversations, a refused caller's none, its block missing (nothing
+// declared) or not_recognized.
+func runStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry) {
+	t.Helper()
+	switch {
+	case e.Admin():
+		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerAdmin, "", matrixRowRefs(mainFixtureConversations()))
+	case e.Accepted():
+		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerAccepted, e.Poster, matrixRowRefs(e.VisibleConversations()))
+	case e.Declares == testkit.RosterDeclaresNothing:
+		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerMissing, "", []string{})
+	default:
+		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerNotRecognized, "", []string{})
+	}
+}
+
+// runRefusedMembership reads both membership operations, fresh and
+// continuing an admin-issued cursor, as the refused entry e on both
+// surfaces: each gets e.Refusal and nothing else, and a wrong secret's
+// every result is byte-identical to an unknown poster ID's.
+func runRefusedMembership(t *testing.T, ctx context.Context, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
+	d := g.d
+	c := d.Caller(e)
+	declared := ""
+	if e.Declares == testkit.RosterDeclaresPoster {
+		declared = e.Poster
+	}
+	secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
+	unknown := testkit.CallerLiteral(testkit.CallerUnknownPosterID)
+	reads := []struct {
+		name string
+		req  testkit.PosterRequest
+	}{
+		{"poster_conversations", conversationsOf(testkit.JSONLPosterID(testkit.JSONLHuman))},
+		{"conversation_members", membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne))},
+		{"poster_conversations_admin-issued_cursor", testkit.PosterRequest{Op: testkit.PosterOpConversations, Cursor: g.adminMembershipCursor[testkit.PosterOpConversations]}},
+		{"conversation_members_admin-issued_cursor", testkit.PosterRequest{Op: testkit.PosterOpMembers, Cursor: g.adminMembershipCursor[testkit.PosterOpMembers]}},
+	}
+	for _, rd := range reads {
+		t.Run(rd.name, func(t *testing.T) {
+			t.Parallel()
+			res := d.Posters(t, ctx, rd.req, c)
+			for _, s := range matrixSurfaces {
+				assertPosterRefusal(t, rd.name, res[s], e.Refusal, declared, secrets...)
+			}
+			if e.Declares == testkit.RosterDeclaresWrongSecret && !reflect.DeepEqual(res, d.Posters(t, ctx, rd.req, unknown)) {
+				t.Errorf("the wrong secret's results differ from an unknown poster ID's")
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
 // Join, leave, rename, gone
 // ---------------------------------------------------------------------
 
@@ -1074,6 +1453,54 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 	members := map[string][]string{}
 	for _, c := range testkit.JSONLExpectedConversations {
 		members[c.ID] = c.Members
+	}
+	bot1ID, bot2ID, humanID := testkit.JSONLPosterID(testkit.JSONLBotOne), testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLHuman)
+	// botOneMembership checks bot one's membership reads and status rows
+	// against the current member sets: its own and the human's
+	// conversations and every conversation's members reach exactly bot
+	// one's member conversations, and its status rows are those
+	// conversations.
+	botOneMembership := func(t *testing.T) {
+		t.Helper()
+		m := testkit.MatrixMemberships()
+		var visible []string
+		for c, ms := range members {
+			m = m.With(c, ms)
+			if slices.Contains(ms, testkit.JSONLBotOne) {
+				visible = append(visible, c)
+			}
+		}
+		scope := testkit.MembershipScopeOf(visible...)
+		// Each read is a parallel subtest; the caller's t.Run returns
+		// only once they all ran, before the next script is appended.
+		for _, poster := range []string{bot1ID, humanID} {
+			t.Run("conversations_of_"+poster, func(t *testing.T) {
+				t.Parallel()
+				for s, r := range d.Posters(t, ctx, conversationsOf(poster), bot1) {
+					if got, want := r.MembershipKeys(), m.PosterConversations(poster, scope); r.Rejected() || !slices.Equal(got, want) {
+						t.Errorf("%s: the conversations of %s as bot one: %q %s; want %q", s, poster, got, r.ErrText, want)
+					}
+				}
+			})
+		}
+		for _, conv := range mainFixtureConversations() {
+			t.Run("members_of_"+conv, func(t *testing.T) {
+				t.Parallel()
+				res := d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(conv)), bot1)
+				if err := testkit.CheckPosterEquivalence(res); err != nil {
+					t.Error(err)
+				}
+				for s, r := range res {
+					if got, want := r.MembershipKeys(), m.ConversationMembers(conv, scope); r.Rejected() || !slices.Equal(got, want) {
+						t.Errorf("%s: the members of %s as bot one: %q %s; want %q", s, conv, got, r.ErrText, want)
+					}
+				}
+			})
+		}
+		t.Run("status_rows", func(t *testing.T) {
+			t.Parallel()
+			assertStatusRows(t, ctx, d, bot1, availability.CallerAccepted, bot1ID, matrixRowRefs(visible))
+		})
 	}
 	// bot one's reads reach exactly the conversations it is a member of.
 	botOneReads := func(t *testing.T, mode coretype.RetrievalMode, surface string) {
@@ -1140,8 +1567,11 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		})
 	})
 
+	t.Run("membership_reads_and_status_rows_before_the_scripts", botOneMembership)
+
 	d.AppendScript(t, ctx, testkit.JSONLScriptJoin)
 	members[testkit.JSONLChannelTwo] = testkit.JSONLChannelTwoMembersAfterJoin
+	t.Run("AC2_join_exposes_the_conversation_to_membership_reads_and_status_rows", botOneMembership)
 	t.Run("AC2_join_exposes_older_history_on_the_next_query", func(t *testing.T) {
 		older := itemIDs(d.ConversationItems(testkit.JSONLChannelTwo)...)
 		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
@@ -1155,6 +1585,15 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 
 	d.AppendScript(t, ctx, testkit.JSONLScriptLeave)
 	members[testkit.JSONLChannelOne] = testkit.JSONLChannelOneMembersAfterLeave
+	t.Run("AC2_leave_removes_the_conversation_from_membership_reads_and_status_rows", func(t *testing.T) {
+		botOneMembership(t)
+		want := testkit.MatrixMemberships().With(testkit.JSONLChannelOne, testkit.JSONLChannelOneMembersAfterLeave).ConversationMembers(testkit.JSONLChannelOne, testkit.MembershipScopeAll())
+		for s, r := range d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)), d.Admin()) {
+			if got := r.MembershipKeys(); r.Rejected() || !slices.Equal(got, want) {
+				t.Errorf("%s: admin's members of channel one after the leave %q %s; want %q", s, got, r.ErrText, want)
+			}
+		}
+	})
 	t.Run("AC2_leave_removes_access_on_the_next_query", func(t *testing.T) {
 		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
 			botOneReads(t, mode, surface)
@@ -1180,6 +1619,19 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 					}
 				}
 				forEachRead(t, botOneReads)
+				t.Run("membership_reads_and_status_rows", func(t *testing.T) {
+					botOneMembership(t)
+					for s, r := range d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(testkit.JSONLDM)), bot1) {
+						if r.MembersPage == nil {
+							t.Fatalf("%s: the DM's members as bot one refused: %s", s, r.ErrText)
+						}
+						for _, mb := range r.MembersPage.Results {
+							if mb.PosterID == bot1ID && (mb.CurrentName == nil || *mb.CurrentName != step.want) {
+								t.Errorf("%s: bot one's member entry %+v; want current name %q", s, mb, step.want)
+							}
+						}
+					}
+				})
 			})
 		}
 	})
@@ -1195,6 +1647,25 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 			o := matrixQuery(t, ctx, d, surface, matrixRequest(mode, bot2))
 			assertMatrixRefusal(t, string(mode)+" read", o, core.RefusalCallerNotRecognized, testkit.JSONLPosterID(testkit.JSONLBotTwo), d.Secrets.AdminSecret)
 		})
+		t.Run("membership_reads_and_status_rows", func(t *testing.T) {
+			for _, req := range []testkit.PosterRequest{conversationsOf(bot2ID), membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelTwo))} {
+				for _, s := range matrixSurfaces {
+					assertPosterRefusal(t, string(req.Op), d.PosterOn(t, ctx, s, req, bot2), core.RefusalCallerNotRecognized, bot2ID, d.Secrets.AdminSecret)
+				}
+			}
+			assertStatusRows(t, ctx, d, bot2, availability.CallerNotRecognized, "", []string{})
+			for s, r := range d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelTwo)), d.Admin()) {
+				found := false
+				for _, mb := range testkit.ConversationMemberEntries(r.MembersPage) {
+					if mb.PosterID == bot2ID {
+						found = mb.Gone != nil && *mb.Gone
+					}
+				}
+				if !found {
+					t.Errorf("%s: admin's members of channel two %s%s; want bot two listed gone", s, r.Output, r.ErrText)
+				}
+			}
+		})
 	})
 }
 
@@ -1205,8 +1676,11 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 // TestVisibilityMatrix_CursorReplay replays cursors issued to admin and
 // to the allowlisted human, on either surface, as bot one on either
 // surface: every continuation holds only bot one's visible results
-// (SR-12.5). Then a cursor issued by each operation is presented to
-// every other on both surfaces (SR-8.8 under enforcement).
+// (SR-12.5), for queries and for the membership reads (exactly bot
+// one's entries after the cursor's position, none from a conversation
+// it cannot see, has_more never counting an invisible entry). Then a
+// cursor issued by each operation is presented to every other on both
+// surfaces (SR-8.8 under enforcement).
 func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 	t.Parallel()
 	ctx := matrixContext(t)
@@ -1268,6 +1742,49 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("replayed_membership_cursor_returns_only_the_presenter's_entries", func(t *testing.T) {
+		m := testkit.MatrixMemberships()
+		scope := presenter.MembershipScope()
+		human := testkit.JSONLPosterID(testkit.JSONLHuman)
+		reads := []struct {
+			name string
+			req  testkit.PosterRequest
+			want []string // the presenter's whole view of the read
+		}{
+			{"conversations_of_the_human", conversationsOf(human), m.PosterConversations(human, scope)},
+			{"members_of_a_visible_conversation", membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)), m.ConversationMembers(testkit.JSONLChannelOne, scope)},
+			{"members_of_an_invisible_conversation", membersOf(testkit.JSONLConversationRef(testkit.MembershipBotOneNonMemberConversation)), m.ConversationMembers(testkit.MembershipBotOneNonMemberConversation, scope)},
+		}
+		for _, is := range issuers {
+			for _, rd := range reads {
+				for _, issuedOn := range matrixSurfaces {
+					presentedOn := other(issuedOn)
+					t.Run(is.name+"/"+rd.name+"/issued_on_"+issuedOn+"_replayed_on_"+presentedOn, func(t *testing.T) {
+						t.Parallel()
+						k := 1
+						req := rd.req
+						req.K = &k
+						p1 := d.PosterOn(t, ctx, issuedOn, req, is.caller)
+						if p1.NextCursor() == "" || len(p1.MembershipKeys()) != 1 {
+							t.Fatalf("premise: %s's page 1 at k=1 on %s: %s%s; want one entry and a cursor", is.name, issuedOn, p1.Output, p1.ErrText)
+						}
+						after := p1.MembershipKeys()[0]
+						want := []string{}
+						for _, key := range rd.want {
+							if key > after {
+								want = append(want, key)
+							}
+						}
+						pages := membershipWalk(t, ctx, d, testkit.PosterRequest{Op: req.Op, Cursor: p1.NextCursor()}, bot1, presentedOn)
+						if got := walkKeys(pages); !slices.Equal(got, want) {
+							t.Errorf("the replay delivered %q; want only bot one's entries after %q: %q", got, after, want)
+						}
+					})
+				}
+			}
 		}
 	})
 
@@ -1407,7 +1924,8 @@ func restartWithoutVisibility(t *testing.T, d *testkit.MatrixDeployment) {
 
 // TestVisibilityMatrix_AC5_MissingVisibilityYAML deletes visibility.yaml
 // from a running connector deployment and restarts serve (AC5), the
-// query log on throughout.
+// query log on throughout: non-admin message reads, annotates and
+// membership reads are refused, and admin's keep working.
 func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 	t.Parallel()
 	ctx := matrixContext(t)
@@ -1477,6 +1995,31 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 					t.Errorf("admin annotate wrote no %q", testkit.RefusalAnnotateTag)
 				}
 			})
+		}
+	})
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	membershipReads := []testkit.PosterRequest{conversationsOf(human), membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne))}
+	t.Run("AC5_non-admin_membership_reads_refused", func(t *testing.T) {
+		for _, e := range nonAdmin {
+			t.Run(e.Name, func(t *testing.T) {
+				t.Parallel()
+				for _, req := range membershipReads {
+					for s, r := range d.Posters(t, ctx, req, d.Caller(e)) {
+						assertPosterRefusal(t, string(req.Op)+" on "+s, r, core.RefusalVisibilityConfigMissing, e.Poster, d.Secrets.AdminSecret)
+					}
+				}
+			})
+		}
+	})
+	t.Run("AC5_admin_membership_reads_keep_working", func(t *testing.T) {
+		m := testkit.MatrixMemberships()
+		for _, req := range membershipReads {
+			want := membershipKeysFor(m, req, testkit.MembershipScopeAll())
+			for s, r := range d.Posters(t, ctx, req, d.Admin()) {
+				if got := r.MembershipKeys(); r.Rejected() || !slices.Equal(got, want) {
+					t.Errorf("%s: admin's %s %q %s; want %q", s, req.Op, got, r.ErrText, want)
+				}
+			}
 		}
 	})
 	callers := []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterNothingDeclared}
@@ -1550,8 +2093,8 @@ func rosterEntryDeclaring(t *testing.T, declares testkit.RosterDeclares) testkit
 
 // TestVisibilityMatrix_InvalidConfig puts each config serve refuses
 // into a prepared deployment: serve does not start, every caller's CLI
-// message reads and annotate fail byte-identically, and CLI poster
-// reads and status keep working.
+// message reads, annotate and membership reads fail byte-identically,
+// and CLI poster reads and status keep working.
 func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 	t.Parallel()
 	ctx := matrixContext(t)
@@ -1664,6 +2207,32 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 						t.Errorf("a refused annotate wrote %q", testkit.RefusalAnnotateTag)
 					}
 				})
+			})
+			t.Run("CLI_membership_reads_fail_for_every_caller", func(t *testing.T) {
+				for _, req := range []testkit.PosterRequest{
+					conversationsOf(testkit.JSONLPosterID(testkit.JSONLHuman)),
+					membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)),
+				} {
+					t.Run(string(req.Op)+"/cli", func(t *testing.T) {
+						t.Parallel()
+						var first testkit.PosterResult
+						for i, e := range callers {
+							r := d.PosterOn(t, ctx, testkit.StatusSurfaceCLI, req, d.Caller(e))
+							if !r.Rejected() || len(r.Output) != 0 {
+								t.Errorf("%s: exit %d, stdout %q; want a refusal", e.Name, r.ExitCode, r.Output)
+							}
+							names(t, e.Name+" stderr", r.ErrText)
+							if e.Declares == testkit.RosterDeclaresPoster && strings.Contains(r.ErrText, e.Poster) {
+								t.Errorf("%s: the refusal shows the declared value", e.Name)
+							}
+							if i == 0 {
+								first = r
+							} else if !reflect.DeepEqual(r, first) {
+								t.Errorf("%s's outcome differs from %s's", e.Name, callers[0].Name)
+							}
+						}
+					})
+				}
 			})
 			t.Run("CLI_poster_reads_keep_working", func(t *testing.T) {
 				for _, e := range callers {
@@ -1795,6 +2364,61 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 				})
 			})
 			d.RepairSource(t, ctx)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Disabled mode
+// ---------------------------------------------------------------------
+
+// TestVisibilityMatrix_DisabledMode_MembershipReads serves a deployment
+// whose visibility.yaml says enforce: false: every caller, admin, an
+// accepted bot, nothing declared, an unknown poster ID and a gone bot,
+// reads every membership of every fixture poster and conversation on
+// both surfaces (SR-12.2, SR-13.1), the CLI after its disabled-mode
+// warning line.
+func TestVisibilityMatrix_DisabledMode_MembershipReads(t *testing.T) {
+	t.Parallel()
+	ctx := matrixContext(t)
+	disabled := testkit.VisibilityDisabled()
+	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{Visibility: &disabled})
+	m := testkit.MatrixMemberships()
+	all := testkit.MembershipScopeAll()
+	var reads []testkit.PosterRequest
+	for _, p := range testkit.MembershipPosters() {
+		reads = append(reads, conversationsOf(p))
+	}
+	for _, c := range append(m.Conversations(), testkit.NonexistentConversation) {
+		reads = append(reads, membersOf(testkit.JSONLConversationRef(c)))
+	}
+	callers := []testkit.CallerRosterEntry{
+		testkit.RosterAdmin,
+		testkit.RosterBotFresh,
+		testkit.RosterNothingDeclared,
+		testkit.RosterUnknownPoster,
+		{Name: "gone bot", Poster: testkit.JSONLPosterID(testkit.JSONLGoneBot)},
+	}
+	for _, e := range callers {
+		t.Run(e.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, req := range reads {
+				res := d.Posters(t, ctx, req, d.Caller(e))
+				want := membershipKeysFor(m, req, all)
+				for s, r := range res {
+					if got := r.MembershipKeys(); r.Rejected() || !slices.Equal(got, want) {
+						t.Errorf("%s %s%s: %q %s; want %q", s, req.Op, req.PosterID+req.Conversation, got, r.ErrText, want)
+					}
+					if s == testkit.StatusSurfaceCLI && r.ErrText != testkit.PosterDisabledModeWarning {
+						t.Errorf("cli %s stderr %q; want the disabled-mode warning", req.Op, r.ErrText)
+					}
+				}
+				if req.Op == testkit.PosterOpMembers {
+					if err := testkit.CheckPosterEquivalence(res); err != nil {
+						t.Error(err)
+					}
+				}
+			}
 		})
 	}
 }

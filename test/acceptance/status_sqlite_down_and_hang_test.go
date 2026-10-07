@@ -230,6 +230,14 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.PosterLookup invoked from a status-only test")
 			return nil, errStatusOnlyStubInvoked
 		},
+		PosterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+			t.Errorf("Deps.PosterConversations invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
+		ConversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+			t.Errorf("Deps.ConversationMembers invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

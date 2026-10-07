@@ -32,23 +32,25 @@ import (
 // appended to stderr after the "recall: <err>" line ONLY for unknown-command
 // rejections (usageAugmentPrefix). Pinned verbatim so a change to the command
 // tree, flag set, or usage template is caught as a byte-identity regression.
-// The global --principal / --principal-env flags (SR-11.1) are the extended
-// --help SR-17 allows.
+// The global --principal / --principal-env flags (SR-11.1) and the
+// `conversation` command group (SR-8.1, whose name widens the command
+// column) are the extended --help SR-17 allows.
 const rootUsageBlock = "Usage:\n" +
 	"  recall [command]\n" +
 	"\n" +
 	"Available Commands:\n" +
-	"  annotate    Attach tags and key/value entries to an item\n" +
-	"  completion  Generate the autocompletion script for the specified shell\n" +
-	"  help        Help about any command\n" +
-	"  ingest      Operator commands for ingestion pipelines\n" +
-	"  mcp-stdio   Bridge a stdio MCP client to a running recall serve MCP surface\n" +
-	"  poster      List and read poster records\n" +
-	"  query       Browse or search items in the recall index\n" +
-	"  secrets     Operator checks on recall's secrets file (CLI-only)\n" +
-	"  serve       Run the recall service as a resident process\n" +
-	"  status      Report the query and ingest path availability\n" +
-	"  supervise   Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
+	"  annotate     Attach tags and key/value entries to an item\n" +
+	"  completion   Generate the autocompletion script for the specified shell\n" +
+	"  conversation Read conversation membership, within the caller's visible conversations\n" +
+	"  help         Help about any command\n" +
+	"  ingest       Operator commands for ingestion pipelines\n" +
+	"  mcp-stdio    Bridge a stdio MCP client to a running recall serve MCP surface\n" +
+	"  poster       List and read poster records\n" +
+	"  query        Browse or search items in the recall index\n" +
+	"  secrets      Operator checks on recall's secrets file (CLI-only)\n" +
+	"  serve        Run the recall service as a resident process\n" +
+	"  status       Report the query and ingest path availability\n" +
+	"  supervise    Keep recall serve and its sidecars running under recall's supervisor (CLI-only)\n" +
 	"\n" +
 	"Flags:\n" +
 	"      --principal string       declare the caller's poster ID (<instance>:<native-id>); exclusive with --principal-env\n" +

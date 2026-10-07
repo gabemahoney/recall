@@ -19,8 +19,9 @@ package mcp
 //     A recorder that panics at the schema or handler hook site leaves the
 //     caller's rejection response exactly as it is with a quiet recorder,
 //     and the session keeps serving.
-//   - The tool guard around the SR-8.1 poster tools through the REAL
-//     server. A panicking poster closure is answered with the generic
+//   - The tool guard around the SR-8.1 poster tools (the record reads and
+//     the membership reads) through the REAL server. A panicking poster
+//     closure is answered with the generic
 //     internal-error tool result under that tool's name, and the same
 //     session keeps serving the next call.
 //
@@ -389,6 +390,32 @@ func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
 						raisePanic(explode)
 					}
 					return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
+				}
+			},
+		},
+		{
+			name: "poster conversations",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.posterConversations = func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+					if rec.posterConversationsCalls == 1 {
+						raisePanic(explode)
+					}
+					return &core.PosterConversationsPage{Results: []core.PosterConversation{}}, nil
+				}
+			},
+		},
+		{
+			name: "conversation members",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.conversationMembers = func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+					if rec.conversationMembersCalls == 1 {
+						raisePanic(explode)
+					}
+					return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
 				}
 			},
 		},
