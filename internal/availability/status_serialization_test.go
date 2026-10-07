@@ -53,6 +53,15 @@ package availability_test
 //     status without the blocks (open mode); the json tags and wire
 //     values match the testkit constants. Which audience gets which
 //     block is core's status tests' concern.
+//   - Served-modes element (SR-14.4, SR-14.2): a degraded connector
+//     deployment's `query_modes_served` key per caller tier, with the
+//     testkit degraded key sets and browse and lexical in that order,
+//     each status round-tripping; no key (byte-identical JSON, an empty
+//     element included) in a status without it; the embedder-only fact
+//     never serialized; the json tag, the mode wire values and the
+//     degraded list match the testkit constants and core's rule. Which
+//     deployment and outage get the element is core's status tests'
+//     concern.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -71,6 +80,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
@@ -1792,5 +1802,144 @@ func TestStatusJSON_ScopedJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	}
 	if len(testkit.StatusCallerStates) != 4 {
 		t.Fatalf("testkit.StatusCallerStates lists %d states, want the 4 above", len(testkit.StatusCallerStates))
+	}
+}
+
+// Served-modes element (SR-14.4, SR-14.2). The cases below carry the
+// `query_modes_served` element a degraded connector deployment shows
+// every caller; every case above carries none, and their unchanged
+// expectations pin that a status without it serializes exactly as before.
+// Which deployment and outage get the element is core's status tests'
+// concern.
+
+// servedEmbedderDown is both paths down with the embedder reason, as in
+// an embedder-only outage.
+var servedEmbedderDown = availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown}
+
+// servedDegraded returns s in an embedder-only outage, carrying the
+// element with the degraded modes.
+func servedDegraded(s availability.Status) availability.Status {
+	s.Query, s.Ingest = servedEmbedderDown, servedEmbedderDown
+	s.QueryModesServed = append([]string(nil), testkit.StatusQueryModesServedDegraded...)
+	return s
+}
+
+// TestStatusJSON_QueryModesServedShape pins the element per caller tier
+// of a degraded deployment: the top-level key set is the testkit degraded
+// set, the element lists exactly browse and lexical in that order, and the
+// status round-trips.
+func TestStatusJSON_QueryModesServedShape(t *testing.T) {
+	name := testkit.JSONLBotOneName
+	disabled := func(c *availability.CallerStatus, rows ...availability.ConversationStatus) availability.Status {
+		s := scopedStatus(c, rows...)
+		s.Mode, s.ModeWarnings = availability.ModeDisabled, []string{core.DisabledModeWarning}
+		return s
+	}
+	cases := []struct {
+		name     string
+		in       availability.Status
+		wantKeys []string
+	}{
+		{"refused", servedDegraded(scopedStatus(&availability.CallerStatus{State: availability.CallerNotRecognized})), testkit.StatusTopLevelKeysDegradedEveryCaller},
+		{"accepted", servedDegraded(scopedStatus(acceptedCaller(&name, 1), scopedRow(nil))), testkit.StatusTopLevelKeysDegradedAccepted},
+		{"admin", servedDegraded(scopedStatus(&availability.CallerStatus{State: availability.CallerAdmin}, scopedRow(&availability.ConversationLag{}))), testkit.StatusTopLevelKeysDegradedAccepted},
+		{"disabled_no_rows", servedDegraded(disabled(&availability.CallerStatus{State: availability.CallerMissing})), testkit.StatusTopLevelKeysDegradedDisabledEveryCaller},
+		{"disabled_rows", servedDegraded(disabled(&availability.CallerStatus{State: availability.CallerMissing}, scopedRow(nil))), testkit.StatusTopLevelKeysDegradedDisabledRows},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, m := decode(t, tc.in)
+			assertKeySet(t, "Status", m, tc.wantKeys)
+			modes := mustList(t, "Status", m, testkit.StatusFieldQueryModesServed)
+			got := make([]string, 0, len(modes))
+			for _, v := range modes {
+				s, ok := v.(string)
+				if !ok {
+					t.Fatalf("Status.%s entry is %T, want a string", testkit.StatusFieldQueryModesServed, v)
+				}
+				got = append(got, s)
+			}
+			if !reflect.DeepEqual(got, testkit.StatusQueryModesServedDegraded) {
+				t.Fatalf("Status.%s = %q, want %q", testkit.StatusFieldQueryModesServed, got, testkit.StatusQueryModesServedDegraded)
+			}
+			assertPathDown(t, "Status."+testkit.StatusFieldQuery, mustPath(t, "Status", m, testkit.StatusFieldQuery), availability.ReasonEmbedderDown)
+			assertStatusRoundTrips(t, tc.in, raw)
+		})
+	}
+}
+
+// TestStatusJSON_QueryModesServedAbsentWhenUnset pins SR-17 for the
+// element: a status without it (open mode's embedder outage, a connector
+// deployment that is not degraded) emits no key, an empty non-nil element
+// serializes byte-identically to none, and the in-process embedder-only
+// fact is never serialized.
+func TestStatusJSON_QueryModesServedAbsentWhenUnset(t *testing.T) {
+	for name, s := range map[string]availability.Status{
+		"open_embedder_down":      {Query: servedEmbedderDown, Ingest: servedEmbedderDown},
+		"connector_deployment_up": scopedStatus(&availability.CallerStatus{State: availability.CallerMissing}),
+		"connector_deployment_db_down": func() availability.Status {
+			s := scopedStatus(&availability.CallerStatus{State: availability.CallerMissing})
+			down := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable}
+			s.Query, s.Ingest = down, down
+			return s
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, m := decode(t, s)
+			if _, ok := m[testkit.StatusFieldQueryModesServed]; ok {
+				t.Fatalf("a status without the element emits %q: raw=%s", testkit.StatusFieldQueryModesServed, raw)
+			}
+			empty := s
+			empty.QueryModesServed = []string{}
+			if got, _ := decode(t, empty); got != raw {
+				t.Fatalf("an empty element changed the JSON\nwithout: %s\n  empty: %s", raw, got)
+			}
+			fact := s
+			fact.EmbedderOnlyOutage = true
+			if got, _ := decode(t, fact); got != raw {
+				t.Fatalf("the embedder-only fact changed the JSON\nwithout: %s\n   with: %s", raw, got)
+			}
+		})
+	}
+}
+
+// TestStatusJSON_QueryModesServedTagAndValuesMatchTestkit guards the
+// testkit spellings against the production ones: the element's json key
+// is the testkit key, the embedder-only fact has no json key, the testkit
+// mode values are the retrieval modes' wire strings, and the testkit
+// degraded list is what core's rule serves a connector deployment whose
+// embedder alone is down.
+func TestStatusJSON_QueryModesServedTagAndValuesMatchTestkit(t *testing.T) {
+	for field, want := range map[string]string{"QueryModesServed": testkit.StatusFieldQueryModesServed, "EmbedderOnlyOutage": "-"} {
+		f, ok := reflect.TypeOf(availability.Status{}).FieldByName(field)
+		if !ok {
+			t.Fatalf("availability.Status has no %s field", field)
+		}
+		if got := strings.Split(f.Tag.Get("json"), ",")[0]; got != want {
+			t.Fatalf("Status.%s json key = %q, want %q", field, got, want)
+		}
+	}
+	for _, c := range []struct {
+		mode coretype.RetrievalMode
+		want string
+	}{
+		{coretype.RetrievalModeBrowse, testkit.StatusQueryModeBrowse},
+		{coretype.RetrievalModeLexical, testkit.StatusQueryModeLexical},
+		{coretype.RetrievalModeSemantic, testkit.StatusQueryModeSemantic},
+		{coretype.RetrievalModeHybrid, testkit.StatusQueryModeHybrid},
+	} {
+		if string(c.mode) != c.want {
+			t.Fatalf("retrieval mode %q, testkit %q", c.mode, c.want)
+		}
+	}
+	verdict := availability.QueryVerdictOf(availability.Aggregate(
+		availability.ProbeResult{Up: true}, availability.ProbeResult{Reason: availability.ReasonEmbedderDown},
+		availability.ProbeResult{Up: true}, availability.ProbeResult{Up: true}, availability.UpgradeProbeResult{}))
+	var served []string
+	for _, m := range core.ServedQueryModes(core.DeploymentConnector, verdict) {
+		served = append(served, string(m))
+	}
+	if !reflect.DeepEqual(served, testkit.StatusQueryModesServedDegraded) {
+		t.Fatalf("core serves %q in a degraded connector deployment, testkit %q", served, testkit.StatusQueryModesServedDegraded)
 	}
 }

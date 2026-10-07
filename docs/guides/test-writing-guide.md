@@ -30,6 +30,12 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   embedder (`testkit.EmbedderFake`), and real filesystem state directories.
   To prove an operation sends the embedder nothing (as name lookup must),
   read `FakeTEIServer.EmbedRequests()` before and after it.
+  A full embedder outage is `SetHealthy(false)` (the `/info` probe) plus
+  `SetEmbedOutage(true)` (`/embed` answers 503); the two are independent.
+  `testkit.StartDegradedDeployment` (`testkit/degraded_deployment.go`)
+  starts serve in a connector deployment with the embedder's `/info` probe
+  off (add `SetEmbedOutage(true)` for a full outage); its accepted caller is
+  `testkit.DegradedAcceptedBot`.
   If a test needs heavy mocking, it is probably written at the wrong level —
   move it up to an acceptance test.
 - **Table-driven tests.** 3+ cases differing only in inputs become one

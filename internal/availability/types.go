@@ -5,8 +5,13 @@
 // (CLI /status, MCP recall_status, and the query-refusal
 // gate at core query entry) share this package's aggregator so
 // "operational" means the same thing in every surface, and so a
-// degraded query path refuses ALL modes — semantic, lexical, hybrid,
-// browse — with byte-identical text.
+// refused query carries byte-identical text in every mode that refuses.
+// Which modes a degraded query path still serves is core's one
+// served-modes rule (core.ServedQueryModes): in open mode, which
+// includes every legacy-only install, a down query path refuses ALL
+// modes — semantic, lexical, hybrid, browse — together; in a connector
+// deployment an embedder-only outage (Status.EmbedderOnlyOutage) still
+// serves browse and lexical (SR-14.4).
 //
 // # Package layout
 //
@@ -28,7 +33,8 @@
 //   - aggregator.go    — pure function mapping probe results to Status
 //     per the SR-8 matrix, honouring D5 precedence
 //     (upgrade > DB > embedder), plus the
-//     QueryRefusalReason helper the core gate calls.
+//     QueryRefusalReason and QueryVerdictOf
+//     projections the core gate reads.
 //
 // # No I/O in the aggregator
 //
@@ -180,18 +186,39 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // Neither carries a value read from a config file, the secrets file or a
 // declaration: an accepted caller's poster ID and name come from its
 // stored poster record.
+//
+// QueryModesServed is the served-modes element (SR-14.4, SR-14.2): the
+// retrieval modes a degraded query path still serves, as mode wire
+// strings in the fixed order browse, lexical, semantic, hybrid. Core's
+// status scoping sets it, for every caller, only in a connector
+// deployment while the query path is not operational and the
+// served-modes rule (core.ServedQueryModes) still serves a mode, that
+// is, during an embedder-only outage. It is absent in open mode, while
+// the query path is operational, when the database is down or an
+// upgrade is in progress, and when the mode is undetermined, so open-mode
+// status stays byte-identical (SR-14.1).
+//
+// EmbedderOnlyOutage is the structured fact behind the served-modes rule:
+// the query path is down because of the embedder alone (the database is
+// up and no upgrade is in progress). Aggregate sets it, for the plain and
+// the probe-timeout embedder reason alike; it is never serialized, and
+// core.Status consumes it and returns it cleared, so a scoped status
+// equals its own JSON round trip.
 type Status struct {
-	Query         PathStatus           `json:"query"`
-	Ingest        PathStatus           `json:"ingest"`
-	Upgrade       *UpgradeProgress     `json:"upgrade,omitempty"`
-	Supervisor    *SupervisorStatus    `json:"supervisor,omitempty"`
-	Mode          DeploymentMode       `json:"mode,omitempty"`
-	ModeWarnings  []string             `json:"mode_warnings,omitempty"`
-	ConfigProblem *ConfigProblem       `json:"config_problem,omitempty"`
-	AdminSecret   *AdminSecretStatus   `json:"admin_secret,omitempty"`
-	Connectors    []ConnectorStatus    `json:"connectors,omitempty"`
-	Caller        *CallerStatus        `json:"caller,omitempty"`
-	Conversations []ConversationStatus `json:"conversations,omitempty"`
+	Query            PathStatus           `json:"query"`
+	Ingest           PathStatus           `json:"ingest"`
+	QueryModesServed []string             `json:"query_modes_served,omitempty"`
+	Upgrade          *UpgradeProgress     `json:"upgrade,omitempty"`
+	Supervisor       *SupervisorStatus    `json:"supervisor,omitempty"`
+	Mode             DeploymentMode       `json:"mode,omitempty"`
+	ModeWarnings     []string             `json:"mode_warnings,omitempty"`
+	ConfigProblem    *ConfigProblem       `json:"config_problem,omitempty"`
+	AdminSecret      *AdminSecretStatus   `json:"admin_secret,omitempty"`
+	Connectors       []ConnectorStatus    `json:"connectors,omitempty"`
+	Caller           *CallerStatus        `json:"caller,omitempty"`
+	Conversations    []ConversationStatus `json:"conversations,omitempty"`
+
+	EmbedderOnlyOutage bool `json:"-"`
 }
 
 // CallerState is the caller block's state on the wire (SR-14.2).
@@ -663,8 +690,8 @@ type SupervisorChildBackoff struct {
 
 // Exported reason-string constants (D4). Bindings and tests reference
 // these constants — never inline literals — so a wording change is one
-// diff and the query-refusal identity property ("every mode fails with
-// the same string") holds by construction.
+// diff and the query-refusal identity property ("every mode that refuses
+// fails with the same string") holds by construction.
 const (
 	// ReasonDatabaseUnavailable names the DB probe as the failing
 	// dependency. Chosen when the SQLite handle is nil, the ping errors,
@@ -673,10 +700,13 @@ const (
 
 	// ReasonEmbedderDown names the TEI embedder as the failing
 	// dependency. Semantic and hybrid retrieval require the embedder;
-	// SR-8 collapses the loss of it into "query path down" so that
-	// lexical and browse ALSO refuse (SR-8's no-partial-degradation
-	// rule — a partial query surface would silently drop the semantic
-	// half of a hybrid intent).
+	// SR-8 collapses the loss of it into "query path down". In open mode,
+	// which includes every legacy-only install, lexical and browse ALSO
+	// refuse with it (SR-8's no-partial-degradation rule, kept by SR-14.4
+	// and SR-17). In a connector deployment, when the embedder is the
+	// only outage (Status.EmbedderOnlyOutage), browse and lexical are
+	// still served and only semantic and hybrid refuse with it (SR-14.4,
+	// core.ServedQueryModes); a hybrid query is never run as lexical.
 	ReasonEmbedderDown = "embedding backend unavailable"
 
 	// ReasonChunkerDown names the llama-server chunker as the failing

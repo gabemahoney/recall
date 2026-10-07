@@ -209,10 +209,15 @@ plan a full table rebuild before attempting the upgrade.
 - `operational` — the path is fully functional.
 - `not_operational` — one or more required dependencies are unavailable.
 
-When the query path is `not_operational`, every query mode (semantic, lexical,
-hybrid, browse) fails with the same reason. There is no partial-degradation
-state in which some modes serve while others fail. This simplification ensures
-status and behavior are always consistent.
+The path state is always one of the two. When the query path is
+`not_operational`, every mode it refuses fails with the path's reason. In open
+mode (which includes a legacy-only install) that is every mode. In a connector
+deployment whose embedder alone is down, browse and lexical keep serving
+(see [Query modes while the query path is down](#query-modes-while-the-query-path-is-down)).
+The query path still reports `not_operational` with the embedder's reason
+then; the served modes are listed in status as additional information
+(`query_modes_served`, see [JSON shape](#json-shape)), not as a third state.
+Status and behavior come from the same rule, so they always agree.
 
 ### Status is always responsive
 
@@ -299,18 +304,75 @@ differ in one way: they pass the caller check of a connector deployment, so
 a refused caller is refused in any state, and under a config problem every
 caller is refused. See
 [Membership availability and logging](../reference/surfaces.md#membership-availability-and-logging).
+In a connector deployment whose embedder alone is down, poster and
+membership reads answer alongside browse and lexical (see
+[Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
 
-### All query modes fail together
+### Query modes while the query path is down
 
-When the query path is down, every retrieval mode returns the same refusal
-reason. An agent or caller cannot selectively keep lexical retrieval serving
-while semantic is broken.
+Which retrieval modes a `not_operational` query path still serves depends on
+the deployment kind and on why the path is down.
+
+#### Open and legacy-only installs: all modes fail together
+
+In open mode, which includes a legacy-only install (no connector instance
+configured), every retrieval mode (browse, lexical, semantic, hybrid) returns
+the same refusal reason whenever the query path is down, whatever the reason.
+A caller cannot keep lexical retrieval serving while semantic is broken.
+
+#### Connector deployments: degraded query modes
+
+In a [connector deployment](../reference/surfaces.md#connector-deployments),
+enforced or disabled, the query path is degraded rather than fully refused
+while all of these hold: the embedder is down, the database is available and
+no upgrade is in progress. Then:
+
+- **Browse and lexical are served** on both surfaces (CLI, MCP), fresh and
+  continued, chunk legs included. A browse or lexical cursor chain continues,
+  including one started before the outage.
+- **Semantic and hybrid are refused** with `embedding backend unavailable`
+  (or its probe-timeout form, `embedding backend unavailable: timeout after
+  <duration>`), with the same bytes and `request_id` placement as any other
+  availability refusal
+  ([Query-refusal request id](../reference/surfaces.md#query-refusal-request-id)).
+  A query with text and no mode is a semantic query and is refused. A
+  semantic or hybrid continuation is refused like a fresh query, carrying
+  its cursor's `request_id`. Hybrid never runs as lexical: an unserved mode
+  is refused, never substituted.
+- **Everything else keeps working**: poster reads, membership reads,
+  annotate, status and ingestion. Connector cycles keep storing messages
+  and refreshing membership and posters. Messages stored during the outage
+  are reachable through browse and lexical at once; their chunking and
+  embedding are queued and catch up after the embedder recovers, with no
+  `recall serve` restart. The ingest path stays `not_operational` with the
+  embedder reason until then.
+- **Caller checks still run first.** A refused caller gets its caller
+  refusal, not the availability refusal
+  ([Caller refusals](../reference/surfaces.md#caller-refusals)).
+- **Status lists the served modes** in `query_modes_served`
+  ([JSON shape](#json-shape)).
+
+A connector deployment without `visibility.yaml` is still a connector
+deployment, so the rule applies to it: admin reads get browse and lexical,
+every other read is refused first with `visibility config missing`, and
+status shows `query_modes_served` next to its `config_problem` block.
+
+Outside those preconditions nothing changes: a database outage or an upgrade
+in progress refuses every mode in every deployment, and under a config
+error (an invalid config file, the pair breaking the cross-file rule, or a
+missing `connectors.yaml` over instance data) every query is refused by the
+caller checks. A chunker outage never
+makes the query path `not_operational`, so it never affects queries.
+
+`recall serve` resolves the deployment kind when it starts, so an install that
+becomes a connector deployment gets this rule on the MCP surface at the next
+serve start; a one-shot `recall query` resolves the kind on each invocation.
 
 ### Failure matrix (SR-8)
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|
-| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. |
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Affects both paths: query needs TEI for semantic/hybrid; ingest needs TEI to embed new items. Open and legacy-only installs refuse every query mode. A connector deployment (database available, no upgrade) serves browse and lexical, refuses semantic and hybrid, and lists `query_modes_served` in status ([Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)). |
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. Does not apply when at least one connector instance is configured (enabled or not) and the legacy Slack tail is [not configured](#when-the-legacy-slack-tail-is-configured). |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
@@ -415,7 +477,41 @@ gets the bare reason and the `upgrade` block without counts:
 }
 ```
 
-(The connector-deployment fields that follow are left out of both
+In a connector deployment whose embedder alone is down
+([degraded query modes](#connector-deployments-degraded-query-modes)), status
+adds `query_modes_served` after `ingest`, listing the modes still served:
+
+```json
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  },
+  "query_modes_served": ["browse", "lexical"]
+}
+```
+
+The status table shows it as one line right after the path table, before any
+upgrade line:
+
+```
+PATH    STATE            REASON
+query   not_operational  embedding backend unavailable
+ingest  not_operational  embedding backend unavailable
+query modes served: browse, lexical
+```
+
+`query_modes_served` is present only while that rule applies, and every
+caller sees it. It is absent when the query path is `operational`, when the
+database is down or an upgrade is in progress, under a config error (an
+invalid config file, the pair breaking the cross-file rule, or a missing
+`connectors.yaml` over instance data), and always in open mode: open-mode status never contains it.
+
+(The connector-deployment fields that follow are left out of these
 examples.) `reason` is omitted from the JSON when the path is `operational`
 (JSON `omitempty`). `upgrade` is omitted when no upgrade is in progress.
 `supervisor` is present only when a supervisor has written its state to the

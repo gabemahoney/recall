@@ -64,7 +64,9 @@ package core_test
 //     admin and open mode keep the done and total counts, in the upgrade
 //     block and the path reasons; nothing else changes but the
 //     deployment's elements and the caller block; the provider's status
-//     is never mutated. Which conversation rows each caller state sees is
+//     is never mutated. Under an embedder-only outage (Epic 15, SR-14.4)
+//     the zero audience gets no served-modes element and the
+//     embedder-only fact cleared. Which conversation rows each caller state sees is
 //     internal/core/status_scoping_test.go's, over the JSONL fixture, and
 //     the row read's restriction is internal/store's
 //     (conversation_status_test.go).
@@ -2807,6 +2809,11 @@ func (p *visStatusProviderV) QueryRefusalReason(context.Context) (string, bool) 
 	return p.st.Query.Reason, p.st.Query.State != availability.StateOperational
 }
 
+func (p *visStatusProviderV) QueryVerdict(ctx context.Context) availability.QueryVerdict {
+	reason, refuse := p.QueryRefusalReason(ctx)
+	return availability.QueryVerdict{Reason: reason, Refuse: refuse}
+}
+
 func (p *visStatusProviderV) IngestRefusalReason(context.Context) (string, bool) {
 	return p.st.Ingest.Reason, p.st.Ingest.State != availability.StateOperational
 }
@@ -2955,6 +2962,7 @@ var statusGroupsV = []visGroupV[*visStatusFixtureV]{
 	{"upgrade reason without an upgrade block", statusReasonOnlyRowsV},
 	{"non-upgrade reasons", statusOtherReasonRowsV},
 	{"nil provider", statusNilProviderRowsV},
+	{"embedder-only outage, no deployment", e15finalStatusZeroAudienceRowsV},
 }
 
 // TestVisibility_StatusTable: status always answers, and only admin and
@@ -3065,6 +3073,48 @@ func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 	return rows
 }
 
+// e15finalStatusZeroAudienceRowsV (Epic 15, SR-14.4): the zero audience,
+// which has no deployment and so no deployment kind, under a provider
+// reporting the embedder alone down (as availability.Aggregate builds
+// it). The served-modes rule never infers a connector deployment from a
+// missing kind, so the status carries no served-modes element; the
+// provider's unserialized embedder-only fact comes back cleared and the
+// provider's own status keeps it. Every deployment audience under the
+// same outage is internal/core/status_scoping_test.go's
+// (TestStatusScoping_CallerByStateTable).
+func e15finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, a := range fx.audiences {
+		if a.dep != nil {
+			continue
+		}
+		rows = append(rows, visRowV{name: a.name, decision: openDecisionV, run: func(t *testing.T) error {
+			ok := availability.ProbeResult{Up: true}
+			prov := &visStatusProviderV{st: visStatusBlocksV(availability.Aggregate(
+				ok, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, ok, ok, availability.UpgradeProbeResult{}))}
+			if !prov.st.EmbedderOnlyOutage {
+				t.Fatalf("premise: the provider's status does not report an embedder-only outage: %s", statusJSONV(t, prov.st))
+			}
+			snapshot := statusJSONV(t, prov.st)
+			got := core.Status(context.Background(), prov, a.aud)
+			if got.QueryModesServed != nil {
+				t.Errorf("status under %q carries served modes %q, want none", a.name, got.QueryModesServed)
+			}
+			if got.EmbedderOnlyOutage {
+				t.Errorf("status under %q returned the embedder-only fact set, want it cleared", a.name)
+			}
+			if !prov.st.EmbedderOnlyOutage {
+				t.Errorf("Status cleared the provider's own embedder-only fact")
+			}
+			want := a.base(prov.st)
+			want.EmbedderOnlyOutage = false
+			assertStatusV(t, a, got, want, prov, snapshot)
+			return nil
+		}})
+	}
+	return rows
+}
+
 // ---------------------------------------------------------------------------
 // Coverage of SR-12.4
 // ---------------------------------------------------------------------------
@@ -3139,6 +3189,7 @@ var visCoverageV = []struct {
 		"TestVisibility_StatusTable/upgrade reason without an upgrade block",
 		"TestVisibility_StatusTable/non-upgrade reasons",
 		"TestVisibility_StatusTable/nil provider",
+		"TestVisibility_StatusTable/embedder-only outage, no deployment",
 	}, []string{
 		"internal/core/status_scoping_test.go",
 		"internal/store/conversation_status_test.go",

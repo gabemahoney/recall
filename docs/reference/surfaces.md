@@ -360,6 +360,17 @@ Mode is ignored when `text` is empty.
 Items not yet embedded are absent from the semantic leg until embedded;
 `hybrid` can still return them via its lexical leg.
 
+**While the embedder is down.** A [connector deployment](#connector-deployments)
+whose database is available and which is not upgrading keeps serving
+`browse` and `lexical`, and refuses `semantic` and `hybrid` (and text with no
+mode, which is semantic) with `embedding backend unavailable`. A `hybrid`
+query is never downgraded to `lexical`. Open mode, legacy-only installs
+included, refuses every mode. Cursor chains follow the same split
+([Cursors while the embedder is down](#cursors-while-the-embedder-is-down)),
+and status lists the served modes
+([`recall status`](#recall-status)). The full rule is in
+[Connector deployments: degraded query modes](../operator/upgrade-and-availability.md#connector-deployments-degraded-query-modes).
+
 #### Filter flags
 
 All filter flags are conjunctive (AND). All are mutually exclusive with
@@ -646,7 +657,10 @@ per the surface's shape:
   reason text in the same `TextContent` (not a second content block).
 
 On every surface the id is omitted entirely when it is empty, leaving the
-refusal payload byte-identical to the pre-id shape. The
+refusal payload byte-identical to the pre-id shape. A `semantic` or `hybrid`
+query refused while a connector deployment's embedder is down
+([Retrieval mode](#retrieval-mode)) carries the same reason bytes and
+`request_id` placement on both surfaces. The
 [caller refusals and config-problem refusals](#caller-refusals) of a connector
 deployment never carry a `request_id` line, on either surface. Refusal reason strings and
 the availability failure matrix are canonical in
@@ -910,6 +924,19 @@ in status and in query and annotate refusals (see
 [Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)). The line also reads
 `upgrade: in progress` while the total is still 0.
 
+In a [connector deployment](#connector-deployments) whose embedder alone is
+down (the database available, no upgrade in progress), the query path reads
+`not_operational` with `embedding backend unavailable`, and one more line
+follows the path table, before any upgrade line:
+
+```
+query modes served: browse, lexical
+```
+
+Every caller sees it. It is absent whenever that condition does not hold, and
+open-mode output never contains it
+([Connector deployments: degraded query modes](../operator/upgrade-and-availability.md#connector-deployments-degraded-query-modes)).
+
 | Flag | Notes |
 |------|-------|
 | `--json` | Emit the `availability.Status` struct as JSON. |
@@ -929,6 +956,11 @@ The `upgrade` field is omitted when no upgrade is in progress. For a caller
 the counts are withheld from, it carries `in_progress` alone, with no `done`
 or `total` key (see
 [Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)).
+
+`query_modes_served`, placed after `ingest`, is the JSON form of the served
+modes line: an array of mode names, `["browse", "lexical"]`, present under the
+same condition and omitted otherwise (see
+[JSON shape](../operator/upgrade-and-availability.md#json-shape)).
 
 A one-shot `recall status` invocation has no live Slack tail, so where the
 tail signal applies the ingest path reports `not_operational` /
@@ -1140,7 +1172,8 @@ problem, what status shows depends on the
 [declared caller](#caller-declaration): the `--principal` or
 `--principal-env` flag on the CLI, the `X-Recall-Principal` header on MCP.
 Every caller sees the service-level health: the path states and reasons,
-whether an upgrade is in progress, the
+any [`query_modes_served`](#recall-status) element, whether an upgrade is
+in progress, the
 [supervisor block](#supervisor-block), and the five elements of
 [Connector deployment status](#connector-deployment-status). Status then
 adds a caller block for every caller, and conversation rows for some:
@@ -2056,7 +2089,7 @@ Search or browse the index. Returns the shared paginated page envelope.
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|
 | `text` | string | (absent = browse) | Query payload. |
-| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. Mode semantics as in CLI [Retrieval mode](#retrieval-mode). |
+| `mode` | enum | `semantic` | `browse`, `lexical`, `semantic`, `hybrid`. Ignored when text absent. Mode semantics as in CLI [Retrieval mode](#retrieval-mode). While the embedder is down, a connector deployment serves `browse` and `lexical` and refuses `semantic` and `hybrid` (never downgraded to `lexical`); open mode, legacy-only installs included, refuses every mode (see [Retrieval mode](#retrieval-mode)). |
 | `source` | string | — | Filter by source. |
 | `scope` | string | — | Filter by scope. |
 | `author` | string | — | Filter by author. |
@@ -2123,7 +2156,9 @@ gets the same not-found as a nonexistent one, exactly as with
 
 Takes no arguments. Returns the `availability.Status` JSON struct — the same
 struct `recall status --json` emits, including the
-[supervisor block](#supervisor-block) under the same presence rule, and the
+[supervisor block](#supervisor-block) under the same presence rule, the
+`query_modes_served` element under the same presence rule
+([`recall status`](#recall-status)), and the
 mode, mode warnings, config problem and connector health of
 [Connector deployment status](#connector-deployment-status). `recall
 serve` reads the block and the connector health from its own state directory,
@@ -3171,6 +3206,17 @@ recall_poster_list: cursor: cursor: issued by a different operation; re-issue th
 
 Every query cursor, whenever it was issued, resumes on `recall query` and
 `recall_query`. No cursor carries visibility or caller identity.
+
+### Cursors while the embedder is down
+
+A query cursor resumes in the mode it was issued with. While a
+[connector deployment](#connector-deployments)'s embedder is down
+([Retrieval mode](#retrieval-mode)), a `browse` or `lexical` chain continues
+normally, including one started before the outage. A `semantic` or `hybrid`
+continuation is refused like a fresh query, with the
+[refusal request id](#query-refusal-request-id) of its chain, and resumes
+once the embedder is back. In open mode, legacy-only installs included, every
+continuation is refused while the query path is down.
 
 ### has-more and final-page cursor
 

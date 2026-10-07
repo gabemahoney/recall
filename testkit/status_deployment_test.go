@@ -2,7 +2,8 @@ package testkit
 
 // Self-test for CheckStatusEquivalence's deployment fields (SR-14.2,
 // SR-3.4), admin-secret block (SR-15.1) and connector health block
-// (SR-14.3): the diff walker names `mode`, each `config_problem` field,
+// (SR-14.3), and the served-modes element (SR-14.4): the diff walker
+// names `query_modes_served`, `mode`, each `config_problem` field,
 // `admin_secret.state` and each connector entry's field by its JSON
 // path, and reports a config problem, an admin-secret block or a
 // connector block present on one surface only as a presence divergence. The walker's
@@ -48,6 +49,12 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 			mutate:   func(s *availability.Status) { s.Mode = availability.ModeEnforced },
 			wantPath: StatusFieldMode,
 			wantVals: []string{`"` + StatusModeUndetermined + `"`, `"` + StatusModeEnforced + `"`},
+		},
+		{
+			name:     "query modes served on one surface only",
+			mutate:   func(s *availability.Status) { s.QueryModesServed = StatusQueryModesServedDegraded },
+			wantPath: StatusFieldQueryModesServed,
+			wantVals: []string{"nil", `["` + strings.Join(StatusQueryModesServedDegraded, `" "`) + `"]`},
 		},
 		{
 			name:     "mode absent on one surface",

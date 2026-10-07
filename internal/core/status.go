@@ -3,22 +3,27 @@ package core
 // Query-refusal gate seam (SR-8, E14 t3.o7w.kh.r3.on).
 //
 // The core owns the single-point query-refusal decision so every mode
-// — semantic, lexical, hybrid, and browse — refuses with byte-identical
-// text when the query path is down. The gate sits in Query itself
-// (query.go), BEFORE mode dispatch, so a caller that skips QueryPage
+// that refuses — semantic, lexical, hybrid or browse — refuses with
+// byte-identical text when the query path is down. Which modes refuse
+// is the one served-modes rule (served_modes.go, ServedQueryModes): in
+// open mode, which includes every legacy-only install, all four refuse
+// together; in a connector deployment (enforced or disabled) an
+// embedder-only outage still serves browse and lexical and refuses
+// semantic and hybrid (SR-14.4). The gate sits in Query itself
+// (query.go), before mode dispatch, so a caller that skips QueryPage
 // (a one-shot CLI, an integration test) still inherits the refusal
 // discipline in any process that opens the store (SR-4.2).
 //
 // # Why an interface, not a package import
 //
 // The availability package holds the status types and probe fan-out.
-// Wiring core to that package directly would push the whole HTTP-and-
+// Wiring core to the probes directly would push the whole HTTP-and-
 // SQL probe surface into a header the core imports transitively. The
-// gate needs only ONE fact — refuse yes/no and the reason string — so
-// this file names a two-method interface (AvailabilityChecker) and
-// leaves the availability package free to satisfy it with whatever it
-// wants (Probes.Status fan-out, a canned test provider, a future
-// cached wrapper).
+// gate needs only ONE projection — refuse yes/no, the reason string and
+// the embedder-only fact (availability.QueryVerdict) — so this file
+// names a one-method interface (AvailabilityChecker) and leaves the
+// availability package free to satisfy it with whatever it wants
+// (Probes fan-out, a canned test provider, a future cached wrapper).
 //
 // # Provider absence
 //
@@ -32,6 +37,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -60,7 +66,8 @@ type StatusProvider interface {
 // timeouts, aggregation) is owned by the availability package; this
 // function owns the scoping, in one place, for every audience:
 //
-//   - every caller: the path states and reasons, the supervisor block,
+//   - every caller: the path states and reasons, the served-modes
+//     element while a connector deployment is degraded, the supervisor block,
 //     the mode, its warnings and any config problem (including
 //     "visibility config missing"), the admin-secret state, per-instance
 //     connector health (which carries no conversation identity) and the
@@ -81,10 +88,18 @@ type StatusProvider interface {
 // so no upgrade count reaches it in any field or reason. Lag and the
 // snapshot age are measured on the deployment's clock (Deployment.Clock).
 //
+// Every caller of a connector deployment also gets the served-modes
+// element (availability.Status.QueryModesServed) while the deployment is
+// degraded: the query path down because of the embedder alone. It comes
+// from the same rule as the query gate (ServedQueryModes) and is absent
+// otherwise, and always in open mode (SR-14.4, SR-14.2, SR-14.1).
+//
 // Status always answers (SR-14.1): it never errors and never refuses.
 // The zero StatusAudience has no deployment; it is never read as open, and
 // gets the provider's status with every admin-only field withheld and
-// nothing added.
+// nothing added. The provider's unserialized embedder-only fact
+// (availability.Status.EmbedderOnlyOutage) is consumed here and returned
+// cleared for every audience, so the status equals its JSON round trip.
 func Status(ctx context.Context, prov StatusProvider, aud StatusAudience) availability.Status {
 	var st availability.Status
 	if prov == nil {
@@ -99,7 +114,9 @@ func Status(ctx context.Context, prov StatusProvider, aud StatusAudience) availa
 	} else {
 		st = prov.Status(ctx)
 	}
-	return aud.scope(st)
+	out := aud.scope(st)
+	out.EmbedderOnlyOutage = false
+	return out
 }
 
 // scope applies the audience's view to the provider's status st (see
@@ -113,6 +130,9 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 	if aud.caller.kind == audienceOpen {
 		return st
 	}
+	// Every caller: the served-modes element, from the gate's own rule
+	// (SR-14.4). Outside withholdAdminOnly, which never touches it.
+	st.QueryModesServed = statusQueryModesServed(d.Kind, st)
 	st.Mode = d.Mode()
 	st.ModeWarnings = d.StatusModeWarnings()
 	st.ConfigProblem = d.StatusConfigProblem()
@@ -170,37 +190,56 @@ func withholdUpgradeReason(reason string) string {
 }
 
 // AvailabilityChecker is the narrow interface the query-refusal gate
-// depends on. availability.Probes satisfies it via QueryRefusalReason.
-// The interface takes ctx so a probe fan-out under the gate can be
+// depends on. availability.Probes satisfies it via QueryVerdict. The
+// interface takes ctx so a probe fan-out under the gate can be
 // cancelled if the caller's context is already done — a cancelled
 // caller gets a cheap refusal, not a stalled probe.
 type AvailabilityChecker interface {
-	// QueryRefusalReason returns (reason, true) when the query path is
-	// down and every mode must refuse with reason as the operator-facing
-	// text; (empty, false) when the query path is up and the caller may
-	// proceed to mode dispatch. Implementations should be safe to call
-	// concurrently and must not mutate shared state.
-	QueryRefusalReason(ctx context.Context) (reason string, refuse bool)
+	// QueryVerdict returns the query path's availability from one status
+	// snapshot: Refuse true with Reason as the operator-facing text when
+	// the query path is down, plus whether the embedder alone is the
+	// outage (EmbedderOnlyOutage); the zero QueryVerdict when the query
+	// path is up and the caller may proceed to mode dispatch. Which modes
+	// a down query path still serves is ServedQueryModes' decision, not
+	// the checker's. Implementations should be safe to call concurrently
+	// and must not mutate shared state.
+	QueryVerdict(ctx context.Context) availability.QueryVerdict
 }
 
 // WithAvailability installs the availability provider for the query-
 // refusal gate. When set, Query calls the checker BEFORE mode dispatch
-// (query.go) and, when the checker returns refuse=true, returns
-// *QueryRefusalError WITHOUT touching the store, the embedder, or any
-// mode-specific pipeline. Unset preserves the pre-gate behaviour so
-// existing unit tests that dial Query directly stay green.
+// (query.go) and, when the query path is down and the served-modes
+// rule (ServedQueryModes) does not serve the query's effective mode,
+// returns *QueryRefusalError WITHOUT touching the store, the embedder,
+// or any mode-specific pipeline. Unset preserves the pre-gate behaviour
+// so existing unit tests that dial Query directly stay green.
 func WithAvailability(a AvailabilityChecker) QueryOption {
 	return func(c *queryConfig) { c.availability = a }
 }
 
-// QueryRefusalError is the typed error every mode returns when the
-// query-refusal gate trips. Reason is the availability-provider's
+// WithDeploymentKind tells the query-refusal gate the kind of deployment
+// the query runs in, as the surface resolved it (serve once at start,
+// the one-shot CLI on every invocation). The gate passes it to the
+// served-modes rule (ServedQueryModes): in a connector deployment
+// (DeploymentConnector, enforced or disabled alike) an embedder-only
+// outage still serves browse and lexical. Without this option, or with
+// any other kind, the query is treated as open: every mode refuses
+// together while the query path is down. The kind is never inferred from
+// the visibility decision, a deployment option or a nil value. It only
+// shapes the availability gate; the caller gate (access.go) is
+// unaffected, and it survives withoutAccessGate.
+func WithDeploymentKind(k DeploymentKind) QueryOption {
+	return func(c *queryConfig) { c.deploymentKind = k }
+}
+
+// QueryRefusalError is the typed error every refused mode returns when
+// the query-refusal gate trips. Reason is the availability-provider's
 // operator-facing string (from availability.ReasonXxx constants,
 // possibly formatted with progress). Bindings unwrap this to surface
 // the refusal shape appropriate to their protocol (MCP → structured
-// error; CLI → non-zero exit with Reason on stderr). Both modes return
-// this exact error type with the exact same Reason for a given status
-// snapshot — that identity is the SR-8 property.
+// error; CLI → non-zero exit with Reason on stderr). Every refused mode
+// returns this exact error type with the exact same Reason for a given
+// status snapshot — that identity is the SR-8 property.
 type QueryRefusalError struct {
 	Reason string
 	// RequestID is the SR-2.3 request-id, ADJACENT metadata stamped by
@@ -301,20 +340,33 @@ func checkCallerIngestGate(ctx context.Context, c IngestChecker, withhold bool) 
 
 // checkAvailabilityGate is the single point of gate enforcement. When
 // no checker is configured the gate is a no-op; otherwise it consults
-// the checker and, on refusal, returns *QueryRefusalError with the
-// verbatim reason string, except that when withhold is set (the caller's
-// audience may not see the upgrade counts, SR-14.2) an upgrade reason is
-// the bare availability.ReasonUpgradeInProgress. Every mode (browse,
-// lexical, semantic, hybrid) inherits the same call site inside Query so
-// the "identical reason across modes" property holds by construction.
-func checkAvailabilityGate(ctx context.Context, cfg queryConfig, withhold bool) error {
+// the checker once. With the query path up every request proceeds. With
+// it down, the request proceeds only when the served-modes rule
+// (ServedQueryModes, for the WithDeploymentKind kind) serves its
+// effective mode: the mode dispatch would run (QueryRequest.resolveMode:
+// empty text is browse whatever Mode says, text with no Mode is
+// semantic, a continuation carries its cursor's frozen mode). An unknown
+// Mode has no effective mode and is refused, in every deployment kind,
+// keeping the gate-before-validation order. A refusal is
+// *QueryRefusalError with the verbatim reason string, except that when
+// withhold is set (the caller's audience may not see the upgrade counts,
+// SR-14.2) an upgrade reason is the bare
+// availability.ReasonUpgradeInProgress. Every mode (browse, lexical,
+// semantic, hybrid) inherits the same call site inside Query so the
+// "identical reason across refused modes" property holds by
+// construction.
+func checkAvailabilityGate(ctx context.Context, cfg queryConfig, req QueryRequest, withhold bool) error {
 	if cfg.availability == nil {
 		return nil
 	}
-	reason, refuse := cfg.availability.QueryRefusalReason(ctx)
-	if !refuse {
+	v := cfg.availability.QueryVerdict(ctx)
+	if !v.Refuse {
 		return nil
 	}
+	if mode, err := req.resolveMode(); err == nil && slices.Contains(ServedQueryModes(cfg.deploymentKind, v), mode) {
+		return nil
+	}
+	reason := v.Reason
 	if withhold {
 		reason = withholdUpgradeReason(reason)
 	}

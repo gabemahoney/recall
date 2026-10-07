@@ -533,7 +533,7 @@ read other states:
 | `supervisor: not_running, ... stopped at <time>` | Stopped on purpose (`recall supervise stop`, or a signal to the supervisor) |
 | `supervisor: not_running, last heartbeat <time>` with no stop time | The heartbeat is stale: the supervisor died. The respawn loop relaunches it within 2 minutes. If it stays stale longer, read `loop.log` (see [Logs](#logs)) for why, and run the start command in case no loop is running |
 | serve `not_started`, `DETAIL` `waiting for the sidecars to become ready` | serve is held until both sidecars are ready or `readiness_bound` expires |
-| serve `DETAIL` `started degraded, not ready: <sidecar>[, <sidecar>]` | serve's current process was launched while the named sidecars were not ready. It serves what it can and recovers on its own once they are back |
+| serve `DETAIL` `started degraded, not ready: <sidecar>[, <sidecar>]` | serve's current process was launched while the named sidecars were not ready. It serves what it can (with the embedder down, see [Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down)) and recovers on its own once they are back |
 | A child `backoff`, `DETAIL` `backoff <delay>, next attempt at <time>` | The child exited and waits to be relaunched (see [Relaunch and adoption](#relaunch-and-adoption)) |
 | A sidecar `port_conflict`, `DETAIL` `port <n> is held by a process this supervisor did not start; backoff ...` | Another program holds the sidecar's port (see [Port conflicts](#port-conflicts)) |
 | A child `not_started`, `DETAIL` `launch failed` | Its executable could not be started; `supervisor.log` has the error |
@@ -1031,7 +1031,8 @@ to the database.
 
 If the embedder is simply unreachable at startup (connection refused, 5xx,
 timeout), the process accepts the config and comes up with the embedder
-reported as down on the availability surface. Faults (iii) and (iv) only fire
+reported as down on the availability surface; which query modes it serves
+meanwhile is in [Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down). Faults (iii) and (iv) only fire
 when the embedder responds definitively.
 
 ---
@@ -2067,7 +2068,8 @@ on the device the [device rule](#device-rule) picks at each launch: one MIG
 device of a GPU partitioned into MIG devices, or a whole GPU when the host
 lists no MIG device. There is no CPU fallback. When the embedder cannot be
 started, status shows why (see [Health check](#health-check)), the
-supervisor retries under the restart backoff, and serve runs degraded.
+supervisor retries under the restart backoff, and serve runs degraded (see
+[Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down)).
 
 The embedder loads its model offline from the recall-owned hub cache at
 `embedder.model`; starting it downloads nothing.
@@ -2103,7 +2105,7 @@ Non-loopback endpoints are refused at construction.
 |-------------------------|------|-------------|
 | unset or `tei` | Real TEI (default) | Connects to the loopback TEI sidecar. Production path. |
 | `fake` | Deterministic fake | In-process concept-basis fake embedder. Offline / test use only. |
-| Any other value | Unknown | Embedder reports down; every semantic/hybrid query is refused. |
+| Any other value | Unknown | `recall serve` and `recall query` exit non-zero with an error containing `RECALL_EMBEDDER="<value>": unknown tier (want "tei" or "fake")` and run nothing. A one-shot `recall status` reports the embedder down. |
 
 **Default:** When `RECALL_EMBEDDER` is unset or empty, the real TEI tier is used.
 
@@ -2119,21 +2121,22 @@ export RECALL_FAKE_CONCEPT_TABLE=/path/to/concepts.json
 ```
 
 If `RECALL_EMBEDDER=fake` but `RECALL_FAKE_CONCEPT_TABLE` is unset or the file is
-missing or malformed, the behavior differs by path:
+missing or malformed, the behavior differs by command:
 
-- **Ingest / serve path:** the embedder reports down and the embedder health seam is
-  disabled — same effect as an unreachable TEI sidecar.
-- **CLI query path (`recall query`):** `resolveEmbedder` in `cmd/recall/query.go`
-  treats this as a hard construction error and exits non-zero immediately.
-  If `RECALL_FAKE_CONCEPT_TABLE` is unset, the error names both env vars:
+- **`recall serve` and `recall query`:** `resolveEmbedder` in `cmd/recall/query.go`
+  treats this as a hard construction error; the command exits non-zero and runs
+  nothing (`recall serve` prefixes the error with
+  `resolve embedder for model_config probe: `).
+  If `RECALL_FAKE_CONCEPT_TABLE` is unset, the error contains both env vars:
 
   ```
   RECALL_EMBEDDER=fake requires RECALL_FAKE_CONCEPT_TABLE to point at a JSON concept-table file
   ```
 
   If the path is set but the file is missing or malformed, `fake.LoadConceptTable`
-  returns the underlying I/O or JSON parse error. In either case the query does not
-  run.
+  returns the underlying I/O or JSON parse error.
+- **One-shot `recall status`:** the embedder health seam is disabled and status
+  reports the embedder down, the same as an unreachable TEI sidecar.
 
 The fake tier is the main input to the eval suite (`test/eval`), which uses it to run
 offline without a GPU. It is not intended for production deployments.

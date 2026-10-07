@@ -53,8 +53,12 @@ type FaultMode string
 const (
 	// FaultModeEmbedderDown — the TEI embedding backend is unavailable.
 	// SR-8: both query AND ingest paths report not_operational with
-	// availability.ReasonEmbedderDown. Every query mode refuses with
-	// that reason (SR-8 no-partial-degradation rule).
+	// availability.ReasonEmbedderDown. In open mode, which includes every
+	// legacy-only install and every entry this matrix runs, every query
+	// mode refuses with that reason (SR-8 no-partial-degradation rule).
+	// In a connector deployment browse and lexical are still served and
+	// only semantic and hybrid refuse with it (SR-14.4,
+	// core.ServedQueryModes).
 	FaultModeEmbedderDown FaultMode = "embedder_down"
 
 	// FaultModeChunkerDown — the llama-server chunker is unavailable.

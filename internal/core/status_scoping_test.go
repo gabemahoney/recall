@@ -27,6 +27,16 @@ package core_test
 //     at zero; admin every row with lag and the counts; disabled-mode
 //     non-admin every row without lag or counts, with the identity
 //     enforced mode would give; open mode the provider's status exactly.
+//     The provider axis also carries the Epic 15 outages (SR-14.4): the
+//     embedder down (plain and probe-timeout reason), the database down,
+//     and the database or an upgrade with the embedder down, each
+//     aggregated by availability.Aggregate. Every row checks the
+//     served-modes element: exactly browse and lexical, for every caller
+//     class, in a connector deployment (enforced, disabled, or without
+//     visibility.yaml) whose embedder alone is down, and absent in every
+//     other row (open mode under every outage, the config error, all up,
+//     the database down, an upgrade); and that the provider's unserialized
+//     embedder-only fact comes back cleared.
 //   - TestStatusScoping_AdminRowsAndAges: each admin row's columns against
 //     the durable state read through the store's own primitives (an
 //     included conversation with an ingest error and one with a failed
@@ -422,6 +432,13 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 			})
 		}},
 		{"upgrade in progress", visUpgradeStatusV},
+		// Epic 15 (SR-14.4): the outages around the embedder-only one.
+		{"embedder down", e15statusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
+		{"embedder probe timeout", e15statusAggregatedSS(true,
+			availability.ProbeResult{Reason: availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout)}, false)},
+		{"database down", e15statusAggregatedSS(false, availability.ProbeResult{Up: true}, false)},
+		{"database and embedder down", e15statusAggregatedSS(false, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
+		{"upgrade and embedder down", e15statusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, true)},
 	}
 
 	for _, st := range states {
@@ -436,6 +453,17 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
 					want := fx.expectSS(st, c)
 					testkit.AssertNoSecrets(t, "status", []byte(statusJSONV(t, got)), sec.all()...)
+					// Epic 15 (SR-14.4): the served-modes element, then the
+					// provider's embedder-only fact, which Status consumes and
+					// returns cleared; the comparisons below are against the
+					// provider's status without it.
+					if wantServed := e15statusWantServedSS(st.name, prov.st); !slices.Equal(got.QueryModesServed, wantServed) {
+						t.Errorf("served modes %q, want %q", got.QueryModesServed, wantServed)
+					}
+					if got.EmbedderOnlyOutage {
+						t.Errorf("Status returned the embedder-only fact set, want it cleared")
+					}
+					prov.st.EmbedderOnlyOutage = false
 					if want.open {
 						if !reflect.DeepEqual(got, prov.st) {
 							t.Errorf("open-mode status differs from the provider's\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, prov.st))
@@ -554,6 +582,40 @@ func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 	if got.Query.Reason != wantQ || got.Ingest.Reason != wantI {
 		t.Errorf("reasons {%q, %q}, want {%q, %q}", got.Query.Reason, got.Ingest.Reason, wantQ, wantI)
 	}
+}
+
+// e15statusAggregatedSS is a provider status Aggregate computes, with
+// the supervisor and connector blocks: the database up or down as given,
+// the embedder as given, the chunker and tail up, and an upgrade with
+// counts in progress when upgrading.
+func e15statusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool) func() availability.Status {
+	return func() availability.Status {
+		db := availability.ProbeResult{Up: true}
+		if !dbUp {
+			db.Reason = availability.ReasonDatabaseUnavailable
+			db.Up = false
+		}
+		var up availability.UpgradeProbeResult
+		if upgrading {
+			up.Row = availability.UpgradeStateRow{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV}
+		}
+		ok := availability.ProbeResult{Up: true}
+		return visStatusBlocksV(availability.Aggregate(db, embedder, ok, ok, up))
+	}
+}
+
+// e15statusWantServedSS is the served-modes element state stName must
+// show over the provider's status prov: browse and lexical in a connector
+// deployment (enforced, disabled, or without visibility.yaml) while the
+// provider reports the embedder alone down; nil (absent) otherwise.
+func e15statusWantServedSS(stName string, prov availability.Status) []string {
+	switch stName {
+	case stEnforcedSS, stDisabledSS, stMissingSS:
+		if prov.EmbedderOnlyOutage {
+			return testkit.StatusQueryModesServedDegraded
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------

@@ -11,13 +11,21 @@ import (
 //
 // # SR-8 matrix (source of truth)
 //
-//	                          query state    ingest state    reason
-//	upgrade in progress    →  not_op         not_op          "upgrade in progress: re-embedded X of Y"
-//	database unavailable   →  not_op         not_op          ReasonDatabaseUnavailable
-//	embedder down          →  not_op         not_op          ReasonEmbedderDown
-//	chunker down           →  operational    not_op          ReasonChunkerDown
-//	tail down or gap gap   →  operational    not_op          ReasonTailDown
-//	all up                 →  operational    operational     (empty)
+//	                          query state    ingest state    reason                                      embedder-only
+//	upgrade in progress    →  not_op         not_op          "upgrade in progress: re-embedded X of Y"   false
+//	database unavailable   →  not_op         not_op          ReasonDatabaseUnavailable                   false
+//	embedder down          →  not_op         not_op          ReasonEmbedderDown                          true
+//	chunker down           →  operational    not_op          ReasonChunkerDown                           false
+//	tail down or gap gap   →  operational    not_op          ReasonTailDown                              false
+//	all up                 →  operational    operational     (empty)                                     false
+//
+// The embedder-only column is Status.EmbedderOnlyOutage: true exactly
+// when the embedder row decides, whatever the embedder's reason text
+// (the plain ReasonEmbedderDown or its probe-timeout form), so neither
+// the core gate nor status ever tells the outages apart by string. It
+// is what lets a connector deployment keep serving browse and lexical
+// (SR-14.4, core.ServedQueryModes); open mode refuses every mode on
+// every not_op query row alike.
 //
 // # D5 precedence
 //
@@ -61,8 +69,9 @@ func Aggregate(db, embedder, chunker, tail ProbeResult, upgrade UpgradeProbeResu
 	}
 	if !embedder.Up {
 		return Status{
-			Query:  PathStatus{State: StateNotOperational, Reason: embedder.Reason},
-			Ingest: PathStatus{State: StateNotOperational, Reason: embedder.Reason},
+			Query:              PathStatus{State: StateNotOperational, Reason: embedder.Reason},
+			Ingest:             PathStatus{State: StateNotOperational, Reason: embedder.Reason},
+			EmbedderOnlyOutage: true,
 		}
 	}
 	// Query path is up. Ingest path has two independent dependencies —
@@ -164,19 +173,46 @@ func connectorIngestReason(rec ConnectorHealthRecord, now time.Time) string {
 	return ""
 }
 
-// QueryRefusalReason inspects a Status and reports whether the caller
-// should refuse the query, along with the identical reason string every
+// QueryRefusalReason inspects a Status and reports whether the query
+// path is down, along with the identical reason string every refusing
 // mode must return. Kept as a helper so bindings and the core gate
 // agree on the wording (byte-identical refusals are the SR-8 property
-// this file exists to preserve).
+// this file exists to preserve). Which modes refuse is core's
+// served-modes rule (core.ServedQueryModes), fed by QueryVerdictOf.
 //
 // Refuse is true when Status.Query.State == StateNotOperational.
 // Reason mirrors Status.Query.Reason.
 func QueryRefusalReason(s Status) (reason string, refuse bool) {
-	if s.Query.State == StateNotOperational {
-		return s.Query.Reason, true
+	v := QueryVerdictOf(s)
+	return v.Reason, v.Refuse
+}
+
+// QueryVerdict is the query path's availability as the core query gate
+// reads it: QueryRefusalReason's (reason, refuse) pair plus the
+// structured embedder-only fact (Status.EmbedderOnlyOutage) the
+// served-modes rule needs. It is one projection of one Status, so the
+// gate decides from a single snapshot.
+type QueryVerdict struct {
+	// Reason is the query path's reason when it is down, verbatim
+	// (Status.Query.Reason); empty otherwise.
+	Reason string
+
+	// Refuse is true when the query path is not operational.
+	Refuse bool
+
+	// EmbedderOnlyOutage is true when the query path is down because of
+	// the embedder alone: the database is up and no upgrade is in
+	// progress. Always false when Refuse is false.
+	EmbedderOnlyOutage bool
+}
+
+// QueryVerdictOf projects a Status to the query gate's QueryVerdict. It
+// is pure, like Aggregate.
+func QueryVerdictOf(s Status) QueryVerdict {
+	if s.Query.State != StateNotOperational {
+		return QueryVerdict{}
 	}
-	return "", false
+	return QueryVerdict{Reason: s.Query.Reason, Refuse: true, EmbedderOnlyOutage: s.EmbedderOnlyOutage}
 }
 
 // IngestRefusalReason is the ingest-side sibling of QueryRefusalReason
@@ -223,10 +259,11 @@ type Provider interface {
 	Status(ctx context.Context) Status
 }
 
-// QueryGate is the even-narrower interface the core gate depends on.
-// Any Provider satisfies it (see providerGate below); the split lets
-// core avoid importing the Status struct at all — the gate needs only
-// the refusal decision and reason string.
+// QueryGate is a narrow (reason, refuse) view of the query path,
+// satisfied by Probes.QueryRefusalReason. The core query gate no longer
+// depends on it — it consumes core.AvailabilityChecker (QueryVerdict,
+// projected via QueryVerdictOf) so the served-modes rule also sees the
+// embedder-only outage; QueryGate is kept for existing callers and tests.
 type QueryGate interface {
 	QueryRefusalReason(ctx context.Context) (reason string, refuse bool)
 }
@@ -303,9 +340,20 @@ func (p Probes) status(ctx context.Context, full bool) Status {
 
 // QueryRefusalReason is Probes' QueryGate implementation. It runs the
 // status fan-out (without the supervisor block, which no gate reads) and
-// projects to the (reason, refuse) pair the core gate consumes.
+// projects to the (reason, refuse) pair. The core query gate reads
+// QueryVerdict instead; this projection is kept for existing callers
+// and tests.
 func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 	return QueryRefusalReason(p.status(ctx, false))
+}
+
+// QueryVerdict is Probes' implementation of the core query gate's
+// checker (core.AvailabilityChecker): the same fan-out as
+// QueryRefusalReason, projected to the QueryVerdict the served-modes
+// rule reads, so the refusal decision, its reason and the embedder-only
+// fact all come from one Status snapshot per call.
+func (p Probes) QueryVerdict(ctx context.Context) QueryVerdict {
+	return QueryVerdictOf(p.status(ctx, false))
 }
 
 // IngestRefusalReason is Probes' IngestGate implementation. Runs the

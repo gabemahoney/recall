@@ -943,6 +943,70 @@ var (
 	StatusTopLevelKeysOpenMode = StatusTopLevelKeysNoUpgrade
 )
 
+// Served-modes element (SR-14.4, SR-14.2). The `query_modes_served`
+// top-level field lists the retrieval modes a degraded query path still
+// serves, as mode wire strings in the order browse, lexical, semantic,
+// hybrid. It is present, for every caller identically, only in a
+// connector deployment (enforced or disabled) whose query path is not
+// operational because of the embedder alone; it is absent in open mode,
+// while the query path is operational, when the database is down or an
+// upgrade is in progress, and under a config error (the deployment kind
+// is undetermined). A missing visibility.yaml is still a connector
+// deployment, so the element appears there. Its spelling
+// matches the json tag on internal/availability.Status. Tests outside
+// testkit name the key, the mode values and the table line only through
+// these constants.
+const (
+	StatusFieldQueryModesServed = "query_modes_served"
+
+	StatusQueryModeBrowse   = "browse"
+	StatusQueryModeLexical  = "lexical"
+	StatusQueryModeSemantic = "semantic"
+	StatusQueryModeHybrid   = "hybrid"
+
+	// Table rendering (`recall status` without --json): right after the
+	// path table and before any upgrade line, one line
+	// StatusTableQueryModesServedPrefix + the modes joined by
+	// StatusTableQueryModesServedSeparator, only when the element is
+	// present. Open mode prints no such line.
+	StatusTableQueryModesServedPrefix    = "query modes served: "
+	StatusTableQueryModesServedSeparator = ", "
+)
+
+// StatusQueryModesServedDegraded is the element's value in a degraded
+// connector deployment: browse and lexical, in that order.
+var StatusQueryModesServedDegraded = []string{StatusQueryModeBrowse, StatusQueryModeLexical}
+
+// StatusTableQueryModesServedDegradedLine is the table line a degraded
+// connector deployment prints (without its trailing newline).
+var StatusTableQueryModesServedDegradedLine = StatusTableQueryModesServedPrefix +
+	strings.Join(StatusQueryModesServedDegraded, StatusTableQueryModesServedSeparator)
+
+// Degraded connector-deployment top-level key sets: each per-tier set
+// above plus the served-modes element, which every caller sees. Compose
+// the rest with StatusKeysWith (StatusFieldConnectors,
+// StatusFieldSupervisor); an upgrade never coexists with the element.
+var (
+	// StatusTopLevelKeysDegradedEveryCaller is StatusTopLevelKeysEveryCaller
+	// plus the served-modes element: what a refused or undeclared caller
+	// (and an accepted caller seeing no conversation) of a degraded
+	// enforced deployment sees.
+	StatusTopLevelKeysDegradedEveryCaller = StatusKeysWith(StatusTopLevelKeysEveryCaller, StatusFieldQueryModesServed)
+
+	// StatusTopLevelKeysDegradedAccepted is StatusTopLevelKeysAccepted
+	// plus the served-modes element (admin's set with a conversation is
+	// the same keys).
+	StatusTopLevelKeysDegradedAccepted = StatusKeysWith(StatusTopLevelKeysAccepted, StatusFieldQueryModesServed)
+
+	// StatusTopLevelKeysDegradedDisabledEveryCaller is
+	// StatusTopLevelKeysDisabledEveryCaller plus the served-modes element.
+	StatusTopLevelKeysDegradedDisabledEveryCaller = StatusKeysWith(StatusTopLevelKeysDisabledEveryCaller, StatusFieldQueryModesServed)
+
+	// StatusTopLevelKeysDegradedDisabledRows is
+	// StatusTopLevelKeysDisabledRows plus the served-modes element.
+	StatusTopLevelKeysDegradedDisabledRows = StatusKeysWith(StatusTopLevelKeysDisabledRows, StatusFieldQueryModesServed)
+)
+
 // StatusScopedKeys lists every key the caller-scoped work added to the
 // status (the caller and conversations blocks): none may appear in open
 // mode.

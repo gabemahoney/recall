@@ -746,10 +746,15 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		}
 		// SR-4.2 pre-dispatch refusal gate. Passed at every query
 		// call site so no mode (semantic, lexical, hybrid, browse)
-		// can bypass the gate when the query path is down.
+		// can bypass the gate when the query path is down. The
+		// deployment kind is the one serve resolved at start (a config
+		// edit reaches it only at the next start); core's served-modes
+		// rule decides from it which modes a degraded query path still
+		// serves (SR-14.4). The binding only forwards it.
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
+		opts = append(opts, core.WithDeploymentKind(rt.Deployment.Kind))
 		// SR-11.3 caller gate and SR-12.1 visibility decision: this is the
 		// MCP query's one seam for them. The decision is the gate's outcome
 		// on the deployment serve resolved at start, with the admin secret
