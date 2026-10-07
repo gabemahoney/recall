@@ -16,8 +16,8 @@ grades the results.
 The planner is the eval-planner skill and nothing else — there is no
 backend selection, availability probe, or fallback, and nothing reads
 any `ANTHROPIC_*` environment variable. The skill runs headlessly via
-`claude -p` and the signed-in Enterprise Claude login is the sole
-credential path.
+`claude -p` on a pinned model, and the signed-in Enterprise Claude login
+is the sole credential path.
 
 ## What the corpus is
 
@@ -95,7 +95,8 @@ loudly with the fix printed.
 2. Builds `cmd/recall` once.
 3. **Plans the whole batch in one skill invocation.** The harness writes
    ONE input JSON file describing every question plus the workspace
-   context, runs the `eval-planner` skill once via `claude -p`, and reads
+   context, runs the `eval-planner` skill once via `claude -p`, checks
+   that the planner run was healthy (see "Planner guard" below), and reads
    back ONE output JSON file that designates exactly one `recall query`
    command string per question ID (see "The batch planner" below). Each
    designated command string is parsed into a plan, executed as
@@ -259,8 +260,11 @@ skill) carries:
 - `workspace`, `time_range`, and `today` (TODAY is pinned to the corpus
   **end** date so "last week"/"this month" resolve against corpus time,
   not the wall clock).
-- `state_dir` and `env` (the fake-tier `RECALL_EMBEDDER` /
-  `RECALL_FAKE_CONCEPT_TABLE` values already exported for the skill).
+- `state_dir` and `env` — informational only. `env` holds the fake-tier
+  `RECALL_EMBEDDER` / `RECALL_FAKE_CONCEPT_TABLE` values; the `recall`
+  wrapper (below) already applies them and the eval state dir to every
+  `recall` the skill runs, so the skill never exports, sets or passes
+  any of them (an `export` is outside the permission grant).
 - `output_file` and `output_contract` — where to write and a prose-only
   description of the output shape (no flag references or example
   commands: the skill authors the argv from the roster and the
@@ -300,12 +304,21 @@ The skill runs headlessly as:
     claude -p "/eval-planner input=<abs> output=<abs>" \
         --permission-mode acceptEdits \
         --setting-sources project \
-        --allowedTools "Bash(recall:*)"
+        --allowedTools "Bash(recall:*)" \
+        --model <PlannerModel> \
+        --output-format stream-json \
+        --verbose
 
 - `--allowedTools "Bash(recall:*)"` grants the **bare** `recall` command
   (never an absolute path — the allow rule matches the literal text the
   agent typed, before PATH resolution to the wrapper). Unrelated
-  commands (e.g. `ls /`) are denied.
+  commands (e.g. `ls /`) are denied, and so is a compound command that
+  wraps `recall`, such as an `export X=…;` prefix or a `for` loop: the
+  CLI checks each part, and the parts that are not `recall` fall outside
+  the grant. The skill's "Tool rules" section therefore requires exactly
+  one plain `recall …` command per Bash call, and tells it the fake-tier
+  env is already applied. The grant is deliberately not widened to fit
+  other shapes.
 - `--permission-mode acceptEdits` (NOT default mode) lets the skill
   **read the input** and **write the output**: in-cwd Read needs no
   grant, and in-cwd Write is auto-accepted under `acceptEdits`. That is
@@ -317,10 +330,92 @@ The skill runs headlessly as:
 - `--setting-sources project` scopes to repo-local `.claude/settings*`
   only, so no user- or machine-level settings leak in and change the
   effective permission set.
+- `--model` pins the planner model to the `PlannerModel` constant
+  (`harness/invoker.go`). Without it the planner would run on whatever
+  the CLI defaults to for the signed-in account (`--setting-sources
+  project` drops any user-level model setting and the skill declares no
+  model), which varies by account, host and CLI release and can be a
+  model the installed CLI does not recognize. `PlannerModel` is the
+  newest Sonnet ID that the CLI release it was checked against
+  recognizes (its comment names that release). That is not necessarily
+  the newest Sonnet: a newer ID the CLI does not know makes it log
+  `[claude-code:unrecognized_model]`, which the planner guard fails.
+  Re-check the pin whenever the CLI is upgraded. The pin keeps live
+  grades comparable; changing `PlannerModel` changes them, so record a
+  fresh live baseline when you do, and update
+  `TestInvoker_ArgvExactShape`, which pins the model ID as a literal.
+- `--output-format stream-json --verbose` makes stdout a JSON event
+  stream that the planner guard reads after the run (`claude -p`
+  requires `--verbose` for stream-json).
 
-The invoker never reads any `ANTHROPIC_*` env var; `make eval-live`
-unsets `ANTHROPIC_API_KEY` outright so the run exercises the Enterprise
-Claude login path deterministically.
+The invoker never reads any `ANTHROPIC_*` env var, and `--model` takes
+precedence over an inherited `ANTHROPIC_MODEL`. `make eval-live` unsets
+`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` so the
+run exercises the Enterprise Claude login path against the default
+endpoint deterministically.
+
+### Planner guard
+
+`claude -p` exits 0 even when the planner ran degraded, and a degraded
+planner can still write a well-formed output file: with its
+exploration denied it can fall back to guessing designations. So the
+invoker checks the run itself (`harness/invoker_guard.go`). It
+captures the stream-json stdout and the CLI's stderr (stderr still
+reaches the terminal live) and, after a clean exit, fails the run when
+any of these holds:
+
+- the stream has no init event, or the init event's model is not
+  `PlannerModel`;
+- the CLI wrote its `[claude-code:unrecognized_model]` marker, i.e. it
+  does not recognize the model it called;
+- the stream has no result event (the run was cut short), or the
+  result is an error. The CLI gives an error result's reason in the
+  result event's `errors` field and may give no result text at all, so
+  the failure reads `the planner run ended in error (subtype …, errors
+  […], result "…")`, quoting whichever of the three the event carries,
+  or `(the result event gives no reason)` when it carries none;
+- the permission model denied any tool call (a `permission_denied`
+  event or an entry in the result's `permission_denials`). The skill
+  only ever needs granted tools, so any denial means the planner strayed
+  or could not explore.
+
+The failure is an error wrapping `ErrPlannerDegraded` that names every
+problem found, lists each denied call, and gives the CLI session ID,
+under which the CLI keeps the run's full transcript. The batch seam
+surfaces it as a whole-batch `ErrBatchInvokerFailed` abort; the seam
+formats the invoker error into its message rather than wrapping it, so
+`errors.Is` matches `ErrBatchInvokerFailed` there, not
+`ErrPlannerDegraded`. A healthy run prints the planner's closing answer
+and then one line:
+
+    eval-planner: model <PlannerModel>, CLI session <id>, no tool calls denied
+
+A nonzero CLI exit is a CLI failure, not a guard verdict: the invoker
+returns the exit error (still an `*exec.ExitError`, never
+`ErrPlannerDegraded`), and the seam surfaces it as the same
+`ErrBatchInvokerFailed` abort. The CLI reports login, entitlement and
+execution failures in its result event's `errors` field, so the
+invoker annotates the exit error with what the run's output says:
+
+- the CLI session ID;
+- the result event's subtype, `errors` and result text, or, when the
+  CLI wrote no result event, a note saying so that points at the CLI's
+  stderr (already on the terminal);
+- any unrecognized-model marker lines.
+
+A launch failure, or a CLI killed before it wrote anything, leaves
+nothing to add, so the invoker returns the bare error.
+
+A CLI that exits 0 but leaves a child process holding its stdout or
+stderr open does not hang the run or fail it. The invoker drains the
+pipes for at most 30 s after the CLI exits (a drain bound, not a run
+timeout; the seam owns the batch deadline), then prints a warning,
+ignores any later output, and treats the run as a clean exit, so the
+guard judges what was captured.
+
+The event stream is a health check only. The batch result still comes
+solely from the output file: the harness reads no designations, and
+nothing it grades, from the stream.
 
 ### Failure semantics
 
@@ -336,14 +431,18 @@ There are two failure tiers:
   executed and graded on its results, so there is no separate "used a
   real flag we don't score" class.
 - **Whole-batch aborts** stop the run with a distinct sentinel error and
-  no report — invoker error, timeout (the ~15-min whole-batch deadline),
-  output file missing, output unparseable, or **zero designated
-  invocations across all IDs**. The zero-designation abort is THE
-  misconfiguration signal: a headless `claude -p` can exit 0 even when
-  the permission set denied every meaningful tool call (it just emits a
-  text answer saying it couldn't do the work), so a clean exit alone
-  proves nothing — a missing/empty output file is what surfaces a broken
-  permission model, skill wiring, or wrapper PATH.
+  no report — invoker error (a CLI that failed to launch or exited
+  nonzero, such as a login failure, or a degraded planner run caught by
+  the planner guard), timeout (the ~15-min whole-batch deadline), output
+  file missing, output unparseable, or **zero designated invocations
+  across all IDs**. A headless `claude -p` can exit 0 even when the
+  permission set denied every meaningful tool call, so a clean exit
+  alone proves nothing. The two kinds of signal are complementary: the
+  planner guard catches a planner that ran on the wrong model, had any
+  tool call denied, or ended in error, even when it still wrote a valid
+  output file; the output-missing and zero-designation aborts catch a
+  planner that produced no usable output (broken skill wiring or
+  wrapper PATH).
 
 ### Designations must be self-contained
 
@@ -382,7 +481,9 @@ the subtotal of the seven pre-existing categories taken from
 `category_rollup` — `find-conversation`, `exact-token`,
 `cross-channel-topic`, `recency`, `filter-by-author-and-topic`,
 `describe-author`, `semantic-topic` — never with the all-queries
-`rollup`, which also counts `current-decision` queries. A new storyline
+`rollup`, which also counts `current-decision` queries. Compare live
+rollups only across runs on the same planner model (`PlannerModel`,
+see "Permission model"). A new storyline
 can shift a legacy grade in a live run even when the recorded-plan
 tests pass (see "Adding a storyline without re-baselining"), so compare
 legacy categories across live runs on this subtotal too.
@@ -780,8 +881,19 @@ real CLI) with a **stub batch invoker** that supplies fixed
 pinned (econnrefused = A, dana-latest = A, crate-training = A,
 deploy-failure = A, ts2345 = B) with chunks enabled. Hermetic seam
 correlation and failure classes live in `batch_test.go`; the invoker's
-command-shape (pinned flag list) is asserted in `invoker_test.go`
-without launching `claude`.
+command shape is asserted in `invoker_test.go` without launching
+`claude`, and `TestInvoker_ArgvExactShape` pins the exact argv,
+including the `--model` ID and the stream-json flags.
+`invoker_guard_test.go` covers the planner guard on canned stream-json
+transcripts (wrong or unrecognized model, missing or error result,
+denials), how an error result's `errors` field is rendered
+(`TestResultErrors`), how a failed CLI's exit error is annotated
+(`TestPlannerRunError`) and which run errors count as a pipe-drain
+overrun (`TestPipeDrainOverrun`). `TestInvoke_PlannerGuard` runs
+`Invoke` end to end against a stand-in shell script in place of the
+CLI: a degraded run, a healthy run, a nonzero exit, a login failure
+whose exit error carries the CLI's reason, and a child left holding the
+pipes after a healthy or a degraded exit 0. None of it dials Claude.
 
 Six tracked reports under `results/` are test fixtures; which tests
 read them, and the rule that they are never edited, is in
@@ -906,15 +1018,21 @@ reachable only through the make target:
     make eval-live
 
 which probes for `claude` on PATH, builds `./cmd/recall`, then runs the
-`eval_live`-tagged smoke with `ANTHROPIC_API_KEY` unset (`env -u`) so the
-Enterprise Claude login path is exercised deterministically. It runs the
-full batch under the ~15-minute budget (default `go test -timeout 30m`,
-override via `EVAL_LIVE_TEST_TIMEOUT`), retains its batch input/output
-and state-dir artifacts for inspection, and asserts coverage (every
-question graded exactly once) plus a liveness floor of at least one
-non-F grade. The `claude` CLI must be interactively authenticated first;
-there is no cheap headless auth check, so a login failure surfaces at run
-time as the whole-batch abort.
+`eval_live`-tagged smoke with `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`
+and `ANTHROPIC_MODEL` unset (`env -u`) so the Enterprise Claude login
+path is exercised deterministically. It runs the full batch under the
+~15-minute budget (default `go test -timeout 30m`, override via
+`EVAL_LIVE_TEST_TIMEOUT`), retains its batch input/output and state-dir
+artifacts for inspection, and asserts coverage (every question graded
+exactly once) plus a liveness floor of at least one non-F grade. A
+degraded planner run fails the smoke before any grading (see "Planner
+guard"), so a passing `make eval-live` also means the planner ran on
+`PlannerModel` with no tool call denied; the healthy-run line in the
+log names the model and the CLI session. The `claude` CLI must be
+interactively authenticated first; there is no cheap headless auth
+check, so a login failure surfaces at run time as the whole-batch
+`batch: invoker failed` abort, whose message quotes the reason the CLI
+gives in its result event (see "Planner guard").
 
 > Removed: earlier revisions selected a planner backend via a `-planner
 > auto|anthropic|llama` flag (Anthropic Messages API vs a local

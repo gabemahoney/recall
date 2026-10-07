@@ -21,6 +21,15 @@ Parse the arguments as follows:
 
 Do NOT read positional arguments such as `$1` or `$2`. Only use the arguments received above and parse them as described.
 
+## Tool rules
+
+You run with a narrow permission grant. The only Bash commands you are allowed to run are commands that start with the bare word `recall`. Every other tool call is denied, and a single denied call fails the whole eval run. So:
+
+- Run exactly one plain `recall ...` command per Bash call, typed as the bare word `recall` (never an absolute or relative path to it).
+- Do NOT set, export, or prefix environment variables (no `export X=...`, no `X=... recall ...`). The fake-tier environment and the eval state directory are already applied to every `recall` command you run.
+- Do NOT use pipes, redirections, `;`, `&&`, `||`, loops (`for`, `while`), subshells, command substitution, `cd`, or any other command (`ls`, `cat`, `head`, `cut`, `grep`, `jq`, and so on). To see fewer results, lower `--k`; do not trim the output.
+- Use the Read tool only on the input file and the Write tool only on the output file. Use no other tool.
+
 ## Step 1: Discover the CLI
 
 Before doing anything else, run these two commands via the Bash tool, in order, to learn the CLI surface you will be planning against:
@@ -40,8 +49,8 @@ Read the file whose absolute path is the `input` value from the arguments. It is
 - `workspace`: string. The workspace label.
 - `time_range`: `{start, end}`. Corpus bounds as `YYYY-MM-DD` strings.
 - `today`: string `YYYY-MM-DD`. Treat this as the current date when planning any time-relative wording in a question (for example, "last week" is relative to `today`, not to your wall clock).
-- `state_dir`: string. Informational only — where the evaluation data lives. NEVER place it (or any other storage-location or environment argument) in an invocation; the environment handles storage isolation on your behalf.
-- `env`: object with fake-tier environment values that are already exported for you.
+- `state_dir`: string. Informational only — where the evaluation data lives. NEVER place it (or any other storage-location or environment argument) in an invocation, and never export it as an environment variable; the environment handles storage isolation on your behalf.
+- `env`: object. Informational only — the fake-tier environment values that are already applied to every `recall` command you run. Never export, set, or prefix them yourself (see Tool rules).
 - `output_file`: string. The absolute path you must write to. It matches the `output` value in the arguments; use the `output` value from the arguments as authoritative.
 - `output_contract`: string. A prose description of the output shape. What you read here must match Step 4 below.
 
@@ -116,4 +125,4 @@ Write ONLY this output file. Do not write any other file on disk.
 
 ## Failure mode
 
-If argument parsing fails (Step 1) or the input file cannot be read, do NOT write any output file. Report the error and stop. The harness treats the absence of the output file as a hard configuration failure.
+If argument parsing fails (see Arguments) or the input file cannot be read, do NOT write any output file. Report the error and stop. The harness treats the absence of the output file as a hard configuration failure.

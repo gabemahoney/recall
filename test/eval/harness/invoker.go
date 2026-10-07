@@ -5,12 +5,16 @@ package harness
 // entire batch through the Epic t1.ou8.6v PATH-shadowing wrapper.
 //
 // Amended permission model (probed on CLI 2.1.187 — binding; see Epic
-// t1.ou8.y2 body's "Amended permission model"):
+// t1.ou8.y2 body's "Amended permission model"), plus the model pin and
+// stream-json guard added by Bug b.s3d (probed on CLI 2.1.280):
 //
 //   claude -p "/eval-planner input=<abs> output=<abs>" \
 //       --permission-mode acceptEdits \
 //       --setting-sources project \
-//       --allowedTools "Bash(recall:*)"
+//       --allowedTools "Bash(recall:*)" \
+//       --model claude-sonnet-5 \
+//       --output-format stream-json \
+//       --verbose
 //
 // with:
 //   - cwd = repo root (module root, via findModuleRoot in exec.go);
@@ -55,17 +59,49 @@ package harness
 //     settings only, so no user- or machine-level `.claude/settings*`
 //     leak in and change the effective permission set.
 //
+//   - `--model` pins the planner model (PlannerModel). Without it the
+//     model is whatever the CLI defaults to for the signed-in account:
+//     `--setting-sources project` drops any user-level `model` setting,
+//     `make eval-live` unsets ANTHROPIC_MODEL, and the skill declares no
+//     `model:`. On CLI 2.1.280 that default resolved to
+//     `claude-sonnet-5-5[1m]`, a model missing from the CLI's own model
+//     table (it logs `[claude-code:unrecognized_model]`), and it can
+//     change between runs, hosts and CLI releases without notice, so
+//     live grades were not comparable. See PlannerModel for the choice.
+//
+//   - `--output-format stream-json --verbose` makes stdout a JSON event
+//     stream the invoker parses after the run (see invoker_guard.go):
+//     the init event names the model the CLI resolved, and the
+//     permission_denied events and the result event's
+//     permission_denials name every tool call the permission model
+//     refused. The invoker prints the planner's closing text answer to
+//     stdout, as the default text output did.
+//
 // Exit-status semantics (probed): `claude -p` can exit 0 even when the
 // permission set denied every meaningful tool call — the CLI just runs
 // the model and emits a text answer that says it could not do the
-// work. The zero-designation abort (ErrBatchZeroDesignations) or the
-// output-missing abort (ErrBatchOutputMissing) are the misconfiguration
-// signals; exit 0 by itself is NOT. Nonzero exits are still surfaced as
-// invoker errors.
+// work. Exit 0 by itself is NOT a success signal. Nonzero exits are
+// surfaced as invoker errors, annotated with the result event's
+// subtype, errors and result text when the CLI wrote one (CLI 2.1.280
+// reports login, entitlement and execution failures in its errors
+// field; see plannerRunError). After a clean exit the invoker runs the
+// planner guard (CheckPlannerTranscript): a run whose model is not the
+// pinned one, whose model the CLI does not recognize, that ended in
+// error, or that had ANY tool call denied is returned as an error
+// wrapping ErrPlannerDegraded, which the seam surfaces as
+// ErrBatchInvokerFailed. A degraded planner can still write a valid
+// output file (Bug b.s3d: every exploration call was denied, the
+// planner guessed all 26 designations, and eval-live passed), so the
+// seam's output-missing and zero-designation aborts alone do not catch
+// it.
 //
 // Timeout ownership: the batch seam owns the SR-11.1 deadline via the
 // ctx it hands to Invoke. This invoker MUST NOT add a second timeout
-// layer. It honors ctx cancellation through exec.CommandContext.
+// layer. It honors ctx cancellation through exec.CommandContext. (Its
+// cmd.WaitDelay only bounds how long Wait drains the captured stdout
+// and stderr pipes after the CLI has exited or been killed; it never
+// limits the run itself. A drain overrun after the CLI exited 0 counts
+// as a clean exit; see pipeDrainOverrun.)
 //
 // Env: the invoker copies the process env and prefixes PATH with the
 // wrapper dir (via the pathEnv value returned by MaterializeWrapper).
@@ -74,12 +110,37 @@ package harness
 // (SR-2.3).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+// PlannerModel is the Claude model the eval planner runs on, passed as
+// `--model` so the planner never depends on the CLI's account default
+// (see the file header).
+//
+// Why this ID: the eval has always planned on a Sonnet (the deleted
+// Anthropic planner backend defaulted to claude-sonnet-4-6, and the
+// unpinned CLI default this pin replaces was also a Sonnet), and
+// claude-sonnet-5 is the newest Sonnet ID that CLI 2.1.280 recognizes.
+// It is not the newest Sonnet: the unpinned default,
+// claude-sonnet-5-5[1m], is newer and the API served it (as
+// claude-sonnet-5-5), but CLI 2.1.280 logs
+// `[claude-code:unrecognized_model]` for it, which the planner guard
+// fails. Re-check this pin whenever the CLI is upgraded. Changing it
+// changes live grades: record a fresh eval-live baseline when you do.
+const PlannerModel = "claude-sonnet-5"
+
+// plannerPipeDrain is cmd.WaitDelay for the planner process: how long
+// Wait keeps draining the captured stdout/stderr pipes after the CLI
+// exits or ctx kills it, in case a leftover child still holds them
+// open. It is not a run timeout (the seam owns that).
+const plannerPipeDrain = 30 * time.Second
 
 // ClaudeInvoker is the production BatchInvoker: it runs `claude -p` on
 // the repo-local eval-planner skill for the entire batch under the
@@ -100,6 +161,10 @@ type ClaudeInvoker struct {
 	// value MaterializeWrapper returned, i.e. wrapperDir first followed
 	// by the inherited PATH. See wrapper.go.
 	pathEnv string
+	// pipeDrain is cmd.WaitDelay for the planner process.
+	// NewClaudeInvoker sets plannerPipeDrain; tests may shorten it to
+	// exercise a drain overrun without waiting 30s.
+	pipeDrain time.Duration
 }
 
 // NewClaudeInvoker constructs a ClaudeInvoker for the given wrapper-
@@ -122,6 +187,7 @@ func NewClaudeInvoker(pathEnv string) (*ClaudeInvoker, error) {
 		claudeBin: "claude",
 		repoRoot:  root,
 		pathEnv:   pathEnv,
+		pipeDrain: plannerPipeDrain,
 	}, nil
 }
 
@@ -172,6 +238,9 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 		"--permission-mode", "acceptEdits",
 		"--setting-sources", "project",
 		"--allowedTools", "Bash(recall:*)",
+		"--model", PlannerModel,
+		"--output-format", "stream-json",
+		"--verbose",
 	}
 
 	// Env: inherit process env, then overwrite PATH with the wrapper-
@@ -184,7 +253,8 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 	// We deliberately do NOT read or set the Anthropic API key, base
 	// URL, or model env vars. Whatever the outer process env has for
 	// those is passed through unchanged (typically unset on the smoke
-	// host — see Epic body SR-2.3).
+	// host — see Epic body SR-2.3). The model comes from the --model
+	// flag above, which the CLI ranks above an inherited model env var.
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
@@ -204,12 +274,17 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 }
 
 // Invoke runs `claude -p` for the eval-planner skill once, honoring
-// ctx cancellation. Launch failures and nonzero exits are returned as
-// errors (surfaced by the batch seam as ErrBatchInvokerFailed). A
-// clean exit with a missing or bad output file is NOT this method's
-// concern — the batch seam classifies that via SR-7
-// (ErrBatchOutputMissing / ErrBatchOutputUnparseable /
-// ErrBatchZeroDesignations). See file header on exit 0 semantics.
+// ctx cancellation. Launch failures and nonzero exits (annotated with
+// the CLI's own account of the failure by plannerRunError) and a
+// degraded planner run (CheckPlannerTranscript; error wraps
+// ErrPlannerDegraded) are returned as errors, surfaced by the batch
+// seam as ErrBatchInvokerFailed. A CLI that exited 0 but left its
+// pipes held open past the drain delay counts as a clean exit
+// (pipeDrainOverrun) and goes to the guard. A clean, healthy run with
+// a missing or bad output file is NOT this method's concern — the
+// batch seam classifies that via SR-7 (ErrBatchOutputMissing /
+// ErrBatchOutputUnparseable / ErrBatchZeroDesignations). See file
+// header on exit 0 semantics.
 func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string) error {
 	spec := c.BuildCommand(inputPath, outputPath)
 
@@ -219,14 +294,39 @@ func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string
 	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
-	// Pass stdout/stderr through so the operator can see the CLI's
-	// transcript in real time during the live smoke run. The output
-	// file is the only structured contract; stdio is human-facing.
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// Stdout is the stream-json event stream: capture it for the guard
+	// and print the planner's closing answer afterwards. Stderr still
+	// reaches the operator in real time, and is captured too because
+	// the CLI writes its unrecognized-model marker there.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	cmd.WaitDelay = c.pipeDrain
 
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	// A process the CLI started can outlive it and hold the inherited
+	// pipes open, so Wait gives up draining them after WaitDelay with
+	// exec.ErrWaitDelay even though the CLI exited 0. The CLI finished
+	// on its own, so that is a clean exit and the guard decides. (A CLI
+	// that ctx killed did not exit 0, and the seam classifies a fired
+	// deadline as ErrBatchTimeout whatever Invoke returns.)
+	if pipeDrainOverrun(runErr, cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+		fmt.Fprintf(os.Stderr,
+			"eval-planner: warning: the claude CLI exited 0, but a process it left running still held its output open %s later; ignoring any later output and checking what was captured\n",
+			cmd.WaitDelay)
+		runErr = nil
+	}
+	tr := ParsePlannerTranscript(stdout.Bytes(), stderr.Bytes())
+	if tr.Result != "" {
+		fmt.Fprintln(os.Stdout, tr.Result)
+	}
+	if runErr != nil {
+		return fmt.Errorf("harness: claude -p eval-planner: %w", plannerRunError(runErr, tr))
+	}
+	if err := CheckPlannerTranscript(tr, PlannerModel); err != nil {
 		return fmt.Errorf("harness: claude -p eval-planner: %w", err)
 	}
+	fmt.Fprintf(os.Stdout, "eval-planner: model %s, CLI session %s, no tool calls denied\n",
+		tr.InitModels[0], tr.SessionID)
 	return nil
 }
