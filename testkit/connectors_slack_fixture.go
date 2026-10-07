@@ -35,8 +35,29 @@ package testkit
 //     longer than thread_horizon
 //     (config.ConnectorsConfigRereadWindowOverHorizon).
 //
+// The DM keys (dm_include, dm_bots_add, dm_bots_only) have one invalid
+// variant per validation class, all listed by
+// AllConnectorsInvalidSlackDMFixtures:
+//
+//   - ConnectorsInvalidSlackDMBotsAddUserID: a dm_bots_add entry with a
+//     ':' (config.ConnectorsConfigMalformedUserID);
+//   - ConnectorsInvalidSlackDMBotsOnlyUserID: the same in dm_bots_only;
+//   - ConnectorsInvalidSlackDMIncludeNotBool: a dm_include that is not
+//     a boolean (config.ConnectorsConfigWrongType);
+//   - ConnectorsInvalidSlackDMBotsNotList: a dm_bots_only that is a
+//     scalar, not a list (config.ConnectorsConfigWrongType);
+//   - ConnectorsInvalidSlackDMBotsEntryNotString: a dm_bots_add entry
+//     that is a list, not a string (config.ConnectorsConfigWrongType);
+//   - ConnectorsInvalidSlackDMBotsOnlyNull: dm_bots_only present with
+//     no value (config.ConnectorsConfigEmptyValue): null is read
+//     neither as unset nor as the empty list;
+//   - ConnectorsInvalidJSONLDMKey: a DM key on a jsonl entry
+//     (config.ConnectorsConfigUnknownKey).
+//
 // Each plants the allowlisted channel IDs too, so a "never echoed"
-// check covers them. All of them are in AllConnectorsInvalidFixtures.
+// check covers them. The Slack-key variants, and of the DM variants
+// only ConnectorsInvalidSlackDMBotsAddUserID (the one variant of its
+// kind), are in AllConnectorsInvalidFixtures.
 
 import (
 	"strconv"
@@ -53,6 +74,9 @@ const (
 	connectorsKeyTokenKey           = "token_key"
 	connectorsKeyThreadHorizon      = "thread_horizon"
 	connectorsKeyThreadRereadWindow = "thread_reread_window"
+	connectorsKeyDMInclude          = "dm_include"
+	connectorsKeyDMBotsAdd          = "dm_bots_add"
+	connectorsKeyDMBotsOnly         = "dm_bots_only"
 )
 
 // ConnectorsSlackChannels returns the default allowlist of the Slack
@@ -78,10 +102,26 @@ type SlackInstanceSpec struct {
 	// duration strings, or a planted malformed value).
 	ThreadHorizon      string
 	ThreadRereadWindow string
+	// DMInclude renders dm_include when non-nil.
+	DMInclude *bool
+	// DMBotsAdd and DMBotsOnly are rendered as lists: nil omits the
+	// key, and an empty, non-nil list renders `[]` (for dm_bots_only:
+	// set, admitting no bot).
+	DMBotsAdd  []string
+	DMBotsOnly []string
 	// Extra are further raw lines of the entry, after the others: the
-	// seam for keys a later Epic adds (DM lists, rescan settings) and
-	// for unknown-key cases.
+	// seam for keys a later Epic adds (rescan settings) and for
+	// unknown-key and malformed-value cases.
 	Extra []ConnectorsField
+}
+
+// connectorsYAMLList renders ids as a flow list of quoted strings.
+func connectorsYAMLList(ids []string) string {
+	quoted := make([]string, len(ids))
+	for i, id := range ids {
+		quoted[i] = strconv.Quote(id)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // Entry renders the spec as a connectors.yaml entry.
@@ -94,11 +134,7 @@ func (s SlackInstanceSpec) Entry() ConnectorsInstanceSpec {
 	case s.EmptyChannels:
 		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyChannels, Value: "[]"})
 	case s.Channels != nil:
-		quoted := make([]string, len(s.Channels))
-		for i, c := range s.Channels {
-			quoted[i] = strconv.Quote(c)
-		}
-		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyChannels, Value: "[" + strings.Join(quoted, ", ") + "]"})
+		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyChannels, Value: connectorsYAMLList(s.Channels)})
 	}
 	add := func(key, value string) {
 		if value != "" {
@@ -108,6 +144,15 @@ func (s SlackInstanceSpec) Entry() ConnectorsInstanceSpec {
 	add(connectorsKeyTokenKey, s.TokenKey)
 	add(connectorsKeyThreadHorizon, s.ThreadHorizon)
 	add(connectorsKeyThreadRereadWindow, s.ThreadRereadWindow)
+	if s.DMInclude != nil {
+		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyDMInclude, Value: strconv.FormatBool(*s.DMInclude)})
+	}
+	if s.DMBotsAdd != nil {
+		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyDMBotsAdd, Value: connectorsYAMLList(s.DMBotsAdd)})
+	}
+	if s.DMBotsOnly != nil {
+		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyDMBotsOnly, Value: connectorsYAMLList(s.DMBotsOnly)})
+	}
 	in.Extra = append(in.Extra, s.Extra...)
 	return in
 }
@@ -145,6 +190,26 @@ func SlackThreadHorizon(d time.Duration) SlackInstanceOption {
 // SlackThreadRereadWindow sets thread_reread_window (D).
 func SlackThreadRereadWindow(d time.Duration) SlackInstanceOption {
 	return func(b *connectorsSlackBuild) { b.spec.ThreadRereadWindow = d.String() }
+}
+
+// SlackDMInclude sets dm_include. Without this option the key is
+// absent (default true).
+func SlackDMInclude(include bool) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) { b.spec.DMInclude = &include }
+}
+
+// SlackDMBotsAdd sets dm_bots_add to ids (native user IDs the caller
+// passes in, for example the fake's constants); none given renders
+// `dm_bots_add: []`. Without this option the key is absent.
+func SlackDMBotsAdd(ids ...string) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) { b.spec.DMBotsAdd = append([]string{}, ids...) }
+}
+
+// SlackDMBotsOnly sets dm_bots_only to ids; none given renders
+// `dm_bots_only: []`, which is set and admits no bot. Without this
+// option the key is absent (unset: no restriction).
+func SlackDMBotsOnly(ids ...string) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) { b.spec.DMBotsOnly = append([]string{}, ids...) }
 }
 
 // SlackDisabled renders the instance with enabled: false.
@@ -262,4 +327,85 @@ func ConnectorsInvalidSlackRereadOverHorizon() ConnectorsFixture {
 	in.ThreadRereadWindow = ConnectorsPlantSlackRereadOverHorizon
 	return connectorsSlackInvalid("slack-reread-over-horizon", config.ConnectorsConfigRereadWindowOverHorizon,
 		connectorsEntryKey(0, connectorsKeyThreadRereadWindow), in, ConnectorsPlantSlackHorizon, ConnectorsPlantSlackRereadOverHorizon)
+}
+
+// ConnectorsInvalidSlackDMBotsAddUserID has a dm_bots_add whose second
+// entry holds a ':'.
+func ConnectorsInvalidSlackDMBotsAddUserID() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.DMBotsAdd = []string{fakeslack.UserBot, ConnectorsPlantSlackUserID}
+	return connectorsSlackInvalid("slack-dm-bots-add-user-id", config.ConnectorsConfigMalformedUserID,
+		connectorsEntryKey(0, connectorsKeyDMBotsAdd+"[1]"), in, ConnectorsPlantSlackUserID)
+}
+
+// ConnectorsInvalidSlackDMBotsOnlyUserID has a dm_bots_only whose only
+// entry holds a ':'.
+func ConnectorsInvalidSlackDMBotsOnlyUserID() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.DMBotsOnly = []string{ConnectorsPlantSlackUserID}
+	return connectorsSlackInvalid("slack-dm-bots-only-user-id", config.ConnectorsConfigMalformedUserID,
+		connectorsEntryKey(0, connectorsKeyDMBotsOnly+"[0]"), in, ConnectorsPlantSlackUserID)
+}
+
+// ConnectorsInvalidSlackDMIncludeNotBool has a dm_include that is not a
+// boolean.
+func ConnectorsInvalidSlackDMIncludeNotBool() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.Extra = []ConnectorsField{{Key: connectorsKeyDMInclude, Value: strconv.Quote(ConnectorsPlantNotBool)}}
+	return connectorsSlackInvalid("slack-dm-include-not-bool", config.ConnectorsConfigWrongType,
+		connectorsEntryKey(0, connectorsKeyDMInclude), in, ConnectorsPlantNotBool)
+}
+
+// ConnectorsInvalidSlackDMBotsNotList has a dm_bots_only that is one
+// string, not a list.
+func ConnectorsInvalidSlackDMBotsNotList() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.Extra = []ConnectorsField{{Key: connectorsKeyDMBotsOnly, Value: strconv.Quote(ConnectorsPlantSlackUserScalar)}}
+	return connectorsSlackInvalid("slack-dm-bots-not-list", config.ConnectorsConfigWrongType,
+		connectorsEntryKey(0, connectorsKeyDMBotsOnly), in, ConnectorsPlantSlackUserScalar)
+}
+
+// ConnectorsInvalidSlackDMBotsEntryNotString has a dm_bots_add whose
+// only entry is a nested list, not a string.
+func ConnectorsInvalidSlackDMBotsEntryNotString() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.Extra = []ConnectorsField{{Key: connectorsKeyDMBotsAdd, Value: "[" + connectorsYAMLList([]string{ConnectorsPlantSlackUserScalar}) + "]"}}
+	return connectorsSlackInvalid("slack-dm-bots-entry-not-string", config.ConnectorsConfigWrongType,
+		connectorsEntryKey(0, connectorsKeyDMBotsAdd+"[0]"), in, ConnectorsPlantSlackUserScalar)
+}
+
+// ConnectorsInvalidSlackDMBotsOnlyNull has dm_bots_only present with
+// no value: an empty value, reported at the key.
+func ConnectorsInvalidSlackDMBotsOnlyNull() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.Extra = []ConnectorsField{{Key: connectorsKeyDMBotsOnly}}
+	return connectorsSlackInvalid("slack-dm-bots-only-null", config.ConnectorsConfigEmptyValue,
+		connectorsEntryKey(0, connectorsKeyDMBotsOnly), in)
+}
+
+// ConnectorsInvalidJSONLDMKey has dm_bots_add on a jsonl entry, where
+// it is an unknown key, reported at the entry.
+func ConnectorsInvalidJSONLDMKey() ConnectorsFixture {
+	in := ConnectorsInstanceSpec{
+		Name:  ConnectorsInstanceWork,
+		Kind:  config.ConnectorKindJSONL,
+		Path:  ConnectorsPlantSourcePath,
+		Extra: []ConnectorsField{{Key: connectorsKeyDMBotsAdd, Value: connectorsYAMLList([]string{ConnectorsPlantSlackUserScalar})}},
+	}
+	return connectorsInvalid("jsonl-dm-key", config.ConnectorsConfigUnknownKey, connectorsEntryKey(0, ""),
+		ConnectorsSpec{Instances: []ConnectorsInstanceSpec{in}}, ConnectorsPlantSourcePath, ConnectorsPlantSlackUserScalar)
+}
+
+// AllConnectorsInvalidSlackDMFixtures returns every DM-key invalid
+// variant, one per validation class.
+func AllConnectorsInvalidSlackDMFixtures() []ConnectorsFixture {
+	return []ConnectorsFixture{
+		ConnectorsInvalidSlackDMBotsAddUserID(),
+		ConnectorsInvalidSlackDMBotsOnlyUserID(),
+		ConnectorsInvalidSlackDMIncludeNotBool(),
+		ConnectorsInvalidSlackDMBotsNotList(),
+		ConnectorsInvalidSlackDMBotsEntryNotString(),
+		ConnectorsInvalidSlackDMBotsOnlyNull(),
+		ConnectorsInvalidJSONLDMKey(),
+	}
 }

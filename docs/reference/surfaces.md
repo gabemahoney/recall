@@ -1207,6 +1207,7 @@ and the JSON excerpt:
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
 | `malformed_channel_id` | `malformed conversation ID` (a `channels` entry of a `kind: slack` instance) |
+| `malformed_user_id` | `malformed user ID` (a `dm_bots_add` or `dm_bots_only` entry of a `kind: slack` instance) |
 | `malformed_token_key` | `token_key not a valid secrets-file key name` |
 | `token_key_is_admin_key` | `token_key names the admin secret's key` |
 | `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |

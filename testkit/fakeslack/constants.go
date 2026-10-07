@@ -219,6 +219,120 @@ const (
 	BotLookupFailingName = "vexmoor-vanished"
 )
 
+// DMListScenario's DM family (Epic 20, SR-18.4; not in DefaultScenario).
+// Its IDs are in the 9x block (C0EXAMPLE90 is testkit's and unused
+// here). Each partner below except UserDMBotRoster has a 1:1 DM with the
+// token owner (UserOwner) holding one message, authored by the partner,
+// whose text carries the DM's own token. "Allowlisted channels" means
+// ChannelPublic and ChannelPrivate; tests leave ChannelOffAllowlist off.
+// Every bot user's bot flag is true unless a comment says otherwise.
+// UserDMPartner (DefaultScenario's human in no channel) and its DMOwner
+// are the family's human DM partner and human DM: a human, never a
+// member, author or mention of any conversation a connector can include.
+const (
+	// UserDMBotPublic is a bot in ChannelPublic, with DMBotPublic.
+	UserDMBotPublic = "U0EXAMPLE91"
+	// UserDMBotPrivate is a bot in ChannelPrivate, with DMBotPrivate.
+	UserDMBotPrivate = "U0EXAMPLE92"
+	// UserDMBotOffAllowlist is a bot only in ChannelOffAllowlist, with
+	// DMBotOffAllowlist.
+	UserDMBotOffAllowlist = "U0EXAMPLE93"
+	// UserDMBotUnknownFlag is a bot in ChannelPublic whose users.info
+	// record has no `is_bot` (User.BotFlagAbsent): its bot flag is
+	// unknown. With DMBotUnknownFlag.
+	UserDMBotUnknownFlag = "U0EXAMPLE94"
+	// UserDMBotIntegration is an integration-style bot (an app's bot
+	// user, its profile naming BotDMIntegration) in no channel, meant
+	// for no list. Its DM message is bot-ID-only (subtype
+	// SubtypeBotMessage). With DMBotIntegration.
+	UserDMBotIntegration = "U0EXAMPLE95"
+	// UserDMBotAdd is a bot in no channel, meant for dm_bots_add. With
+	// DMBotAdd.
+	UserDMBotAdd = "U0EXAMPLE96"
+	// UserDMNonBot is a human (bot flag false) in no channel, meant for
+	// a list (dm_bots_add or dm_bots_only). With DMNonBot.
+	UserDMNonBot = "U0EXAMPLE97"
+	// UserDMBotOnlyExcluded is an otherwise-qualifying bot in
+	// ChannelPublic, meant to be left out of a set dm_bots_only. With
+	// DMBotOnlyExcluded.
+	UserDMBotOnlyExcluded = "U0EXAMPLE98"
+	// UserDMBotRoster is a bot in ChannelPublic with no DM at all, for a
+	// visibility caller roster.
+	UserDMBotRoster = "U0EXAMPLE99"
+)
+
+// DMListScenario's bot record: bots.info for BotDMIntegration reports
+// UserDMBotIntegration.
+const (
+	BotDMIntegration     = "B0EXAMPLE95"
+	BotDMIntegrationName = "vexmoor-dmintegration"
+)
+
+// DMListScenario's user names, each carrying Stem.
+const (
+	DMBotPublicUsername       = "vexmoor.dmbotpublic"
+	DMBotPublicDisplayName    = "Vexmoor Dmbotpublic"
+	DMBotPrivateUsername      = "vexmoor.dmbotprivate"
+	DMBotPrivateDisplayName   = "Vexmoor Dmbotprivate"
+	DMBotOffAllowlistUsername = "vexmoor.dmbotofflist"
+	DMBotOffAllowlistDisplay  = "Vexmoor Dmbotofflist"
+	DMBotUnknownFlagUsername  = "vexmoor.dmbotunknownflag"
+	DMBotUnknownFlagDisplay   = "Vexmoor Dmbotunknownflag"
+	DMBotIntegrationUsername  = "vexmoor.dmbotintegration"
+	DMBotIntegrationDisplay   = "Vexmoor Dmbotintegration"
+	DMBotAddUsername          = "vexmoor.dmbotadd"
+	DMBotAddDisplayName       = "Vexmoor Dmbotadd"
+	DMNonBotUsername          = "vexmoor.dmnonbot"
+	DMNonBotDisplayName       = "Vexmoor Dmnonbot"
+	DMBotOnlyExcludedUsername = "vexmoor.dmbotonlyexcluded"
+	DMBotOnlyExcludedDisplay  = "Vexmoor Dmbotonlyexcluded"
+	DMBotRosterUsername       = "vexmoor.dmbotroster"
+	DMBotRosterDisplayName    = "Vexmoor Dmbotroster"
+	GroupDMBotsName           = "mpdm-vexmoor.owner--vexmoor.dmbotpublic--vexmoor.dmbotprivate-1"
+)
+
+// DMListScenario's conversations. DM<partner> is the token owner's 1:1
+// DM with User<partner> (members: exactly UserOwner and the partner).
+const (
+	DMBotPublic       = "D0EXAMPLE91"
+	DMBotPrivate      = "D0EXAMPLE92"
+	DMBotOffAllowlist = "D0EXAMPLE93"
+	DMBotUnknownFlag  = "D0EXAMPLE94"
+	DMBotIntegration  = "D0EXAMPLE95"
+	DMBotAdd          = "D0EXAMPLE96"
+	DMNonBot          = "D0EXAMPLE97"
+	DMBotOnlyExcluded = "D0EXAMPLE98"
+	// DMSelf is the token owner's self-DM: a 1:1 DM whose two parties
+	// are both UserOwner (Conversation.Members lists UserOwner twice);
+	// conversations.members answers UserOwner alone and the `user` of
+	// its conversation object is UserOwner.
+	DMSelf = "D0EXAMPLE90"
+	// DMBotToBot is a 1:1 DM between UserDMBotPublic and
+	// UserDMBotPrivate. The token owner is not a party, so it is absent
+	// from the owner's users.conversations and every channel method
+	// answers ErrChannelNotFound for it.
+	DMBotToBot = "D0EXAMPLE99"
+	// GroupDMBots is a group DM of the token owner with UserDMBotPublic
+	// and UserDMBotPrivate, two bots that otherwise qualify.
+	GroupDMBots = "G0EXAMPLE91"
+)
+
+// DMListScenario's per-conversation tokens, one per DM, each carrying
+// Stem.
+const (
+	TokenDMBotPublic       = "vexmoordmbotpublic"
+	TokenDMBotPrivate      = "vexmoordmbotprivate"
+	TokenDMBotOffAllowlist = "vexmoordmbotofflist"
+	TokenDMBotUnknownFlag  = "vexmoordmbotunknownflag"
+	TokenDMBotIntegration  = "vexmoordmbotintegration"
+	TokenDMBotAdd          = "vexmoordmbotadd"
+	TokenDMNonBot          = "vexmoordmnonbot"
+	TokenDMBotOnlyExcluded = "vexmoordmbotonlyexcluded"
+	TokenDMSelf            = "vexmoordmself"
+	TokenDMBotToBot        = "vexmoordmbottobot"
+	TokenGroupDMBots       = "vexmoorgroupdmbots"
+)
+
 // LegacyPrivatePrefix is the ID prefix of a private channel created
 // before March 2021. Such a channel renders `is_channel` false and
 // `is_group` true; any other private channel renders `is_channel`
@@ -371,6 +485,23 @@ const (
 	MsgDMPartner    MessageKey = "dm-partner"
 	MsgDMOwner      MessageKey = "dm-owner"
 	MsgGroupDM      MessageKey = "groupdm-plain"
+
+	// DMListScenario's messages, one per DM conversation, each authored
+	// by the DM's partner (DMSelf's by UserOwner, DMBotToBot's by
+	// UserDMBotPublic, GroupDMBots' by UserDMBotPublic) and carrying the
+	// conversation's token. MsgDMBotIntegration is bot-ID-only
+	// (BotDMIntegration, subtype SubtypeBotMessage).
+	MsgDMBotPublic       MessageKey = "dmlist-bot-public"
+	MsgDMBotPrivate      MessageKey = "dmlist-bot-private"
+	MsgDMBotOffAllowlist MessageKey = "dmlist-bot-offlist"
+	MsgDMBotUnknownFlag  MessageKey = "dmlist-bot-unknown-flag"
+	MsgDMBotIntegration  MessageKey = "dmlist-bot-integration"
+	MsgDMBotAdd          MessageKey = "dmlist-bot-add"
+	MsgDMNonBot          MessageKey = "dmlist-non-bot"
+	MsgDMBotOnlyExcluded MessageKey = "dmlist-bot-only-excluded"
+	MsgDMSelf            MessageKey = "dmlist-self"
+	MsgDMBotToBot        MessageKey = "dmlist-bot-to-bot"
+	MsgGroupDMBots       MessageKey = "dmlist-groupdm-bots"
 )
 
 // FillerCount is the number of old filler messages in ChannelPublic,
@@ -417,6 +548,12 @@ var AllIDLiterals = []string{
 	ChannelPublic, ChannelPrivate, ChannelOffAllowlist, DMOwner,
 	GroupDMOwner, ChannelUnknown,
 	FileOnlyFileID,
+	// DMListScenario.
+	UserDMBotPublic, UserDMBotPrivate, UserDMBotOffAllowlist, UserDMBotUnknownFlag,
+	UserDMBotIntegration, UserDMBotAdd, UserDMNonBot, UserDMBotOnlyExcluded,
+	UserDMBotRoster, BotDMIntegration,
+	DMBotPublic, DMBotPrivate, DMBotOffAllowlist, DMBotUnknownFlag, DMBotIntegration,
+	DMBotAdd, DMNonBot, DMBotOnlyExcluded, DMSelf, DMBotToBot, GroupDMBots,
 }
 
 // AllTextLiterals enumerates the stem every fixture name, conversation

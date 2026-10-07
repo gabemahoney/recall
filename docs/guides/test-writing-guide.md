@@ -298,6 +298,17 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     `SlackOptions` or `SlackServeOptions` field, a
     `SlackInstanceOption`, a variant fake scenario), never a second
     harness.
+  - Slack DM tests reuse the fake's DM family
+    (`testkit.SlackDMListFake()`, `fakeslack.DMListScenario`), the DM
+    key options and the DM caller roster (`testkit.SlackDMRoster`)
+    rather than building ad hoc DM fakes; `testkit/doc.go` and the
+    fake's package comment name them. A "never looked up" assertion
+    reads the fake's `users.info` record (`UsersInfoIDs`,
+    `UsersInfoAsked`) next to a premise that some lookup did happen.
+    DM visibility is asserted through Epic 13's per-path runners, with
+    stale membership prepared on the injected clock
+    (`testkit.SlackPrepareClock`, then `SlackHarness.ServeState`),
+    never by waiting.
 
   Where the fake's behaviour mirrors a
   documented Slack detail a connector test depends on (the package

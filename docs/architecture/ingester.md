@@ -792,9 +792,10 @@ the same way, whatever its source.
 - **The clock.** `core.Clock` stamps every observation: name times,
   memberships, snapshots, ingest state and health. The runner measures
   its backfill budget, poster refresh period and loop interval, and
-  core judges the selection view's freshness, on the same clock. Production uses `core.WallClock`; tests inject a clock
-  with `core.WithConnectorClock`, which lets several observations share
-  one second.
+  core judges the selection view's freshness, on the same clock.
+  Production uses `core.WallClock`; tests inject a clock with
+  `core.WithConnectorClock`, which lets several observations share one
+  second.
 - **The connector** reads its source and reports the present (§1.3).
   Nothing else.
 
@@ -805,8 +806,9 @@ Each cycle of one instance does the following, in this order:
 1. **Membership and posters.** `StartCycle`, then, for a connector
    with the selection view (§1.1), `UseSelectionView`, then
    `Conversations`; the listed conversations become the instance's
-   included set ([Selection and deselection](#selection-and-deselection)). Then
-   a membership refresh for every included conversation, in ascending
+   included set
+   ([Selection and deselection](#selection-and-deselection)). Then a
+   membership refresh for every included conversation, in ascending
    ID order; a partial report that comes with an error is applied and
    its attempt recorded as failed ([Membership](#membership)). Then a
    poster refresh:
@@ -1282,7 +1284,8 @@ the next poster refresh reports them.
 
 **A failed read with no report leaves rows unchanged.** When
 `Membership` fails with the zero report, its report is invalid, or the
-cycle fails at `StartCycle` or `Conversations`, the conversation's
+cycle fails at `StartCycle`, at building the selection view or at
+`Conversations`, the conversation's
 membership rows are not touched. The snapshot records a failed attempt
 with its time and error class, and the time of the last successful
 snapshot does not advance. Stale membership therefore shows as stale
@@ -1983,7 +1986,10 @@ on the other. The legacy tail's token variables
 (`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`,
 `RECALL_SLACK_TOKEN`) play no part in the connector.
 
-The connector lists conversations, reads their history and threads
+The connector lists the allowlisted channels and the token owner's
+1:1 DMs with qualifying bots
+([Which DMs are included](#which-dms-are-included)), reads their
+history and threads
 ([Channel history](#channel-history-the-walk)), reports posters from
 `users.info` and `bots.info` ([Posters and the
 directory](#posters-and-the-directory)), reads membership from
@@ -1995,15 +2001,21 @@ renders user mentions through the contract's render step
 ### Configuration
 
 The `slack` kind's keys (`channels`, `token_key`, `thread_horizon`,
-`thread_reread_window`) are checked by the same loader and error rules
-as every other key (§1h). Their invariants:
+`thread_reread_window`, `dm_include`, `dm_bots_add`, `dm_bots_only`)
+are checked by the same loader and error rules as every other key
+(§1h). Their invariants:
 
 - **One native-ID rule.** Each `channels` entry must pass
   `ident.ValidateComposableNative`, the one definition of a native
   conversation ID (no `:`, so `channelID:ts` external IDs stay
   unambiguous). The allowlist is a set: a repeated ID counts once, in
   first-seen order. An empty or absent allowlist is valid and reads
-  nothing.
+  nothing. Each `dm_bots_add` and `dm_bots_only` entry, a native user
+  ID, passes the same rule, and each list is a set the same way.
+- **An absent DM list is not an empty one.** An absent `dm_bots_only`
+  is unset and restricts nothing; `[]` is set and admits no bot. A DM
+  list key present with no value (null) is refused as `empty_value`
+  rather than read as either. `dm_include` is a boolean, default true.
 - **`token_key` names a key, never a token.** It is required, must be a
   valid secrets-file key name, and must not be the admin key
   (`admin_secret`), so a connector can never be handed the admin
@@ -2013,14 +2025,19 @@ as every other key (§1h). Their invariants:
   positive; the window defaults to the effective horizon.
 
 Each rule is reported with its problem kind and key, and none echoes a
-value (§1h). Four kinds are specific to these rules: a malformed
-`channels` entry is `malformed_channel_id`, an invalid `token_key` name
-is `malformed_token_key`, a `token_key` naming the admin key is
-`token_key_is_admin_key`, and a window longer than the horizon is
-`reread_window_over_horizon`. The rest use the generic kinds: an absent
-or empty `token_key` is `required_key_missing`, and a bad
-`thread_horizon` or `thread_reread_window` is `malformed_duration` or
-`non_positive_duration`.
+value (§1h). Five kinds are specific to these rules: a malformed
+`channels` entry is `malformed_channel_id`, a malformed (or null)
+`dm_bots_add` or `dm_bots_only` entry is `malformed_user_id`, an
+invalid `token_key` name is `malformed_token_key`, a `token_key`
+naming the admin key is `token_key_is_admin_key`, and a window longer
+than the horizon is `reread_window_over_horizon`. The rest use the
+generic kinds: an absent or empty `token_key` is
+`required_key_missing`; a bad `thread_horizon` or
+`thread_reread_window` is `malformed_duration` or
+`non_positive_duration`; a DM key with no value is `empty_value`; and
+a `dm_include` that is not a boolean, a DM list that is not a list or
+an entry that is not a string is `wrong_type`. The DM keys in a
+`jsonl` entry are `unknown_key`.
 
 ### The connector app
 
@@ -2158,17 +2175,21 @@ The full code list is `slackconn.ErrorCodeClasses`.
 
 ### Which conversations
 
-- **Exactly the allowlist.** The included conversations are the
-  `channels` allowlist and nothing else; the connector discovers no
-  channel.
+- **Exactly the allowlist.** The included channels are the `channels`
+  allowlist and nothing else; the connector discovers no channel. DMs
+  enter only through the DM rule
+  ([Which DMs are included](#which-dms-are-included)), never through
+  the allowlist.
 - **Descriptors come from `conversations.info`.** Each allowlisted ID
   is described every cycle, in allowlist order: its current name and
   its kind. The kind is read only from Slack's kind flags, never from
   the ID's prefix, because a private channel may carry a `G` ID and a
   group DM a `C` ID.
-- **A DM-kind ID is never read.** An allowlisted ID that Slack reports
-  as a 1:1 DM or a group DM is not listed and nothing else is called
-  for it.
+- **A DM-kind ID is never read through the allowlist.** An allowlisted
+  ID that Slack reports as a 1:1 DM or a group DM is not listed as an
+  allowlisted conversation. DMs enter only through the DM rule, so an
+  allowlisted ID that is the owner's 1:1 DM with a qualifying bot is
+  still included, as a DM.
 - **An unavailable conversation keeps its place.** If one Slack reports
   as unavailable was listed earlier in the process, it stays listed
   with its last descriptor, so its own reads fail and its membership
@@ -2186,6 +2207,94 @@ The full code list is `slackconn.ErrorCodeClasses`.
   `team_access_not_granted`, stops the whole instance like any `auth`
   failure ([Authentication failures](#authentication-failures)); it is
   cleared by removing that channel from the allowlist.
+
+### Which DMs are included
+
+With `dm_include` on (the default), the connector also includes the
+token owner's 1:1 DMs with qualifying bots
+([`slackconn/dms.go`](../../internal/ingest/slack/slackconn/dms.go)).
+The connector implements `ingest.ConversationSelector` (§1.1), so each
+cycle it holds the runner's selection view, and `Conversations` lists
+the selected DMs after the allowlisted channels. The keys' syntax is
+in the operator guide ([Instances](../operator/setup.md#instances)).
+
+- **Discovery is one listing per cycle.** `users.conversations` with
+  `types=im`, paged to the end through the counted, paced client
+  ([One client, counted and paced](#one-client-counted-and-paced)).
+  Group DMs are never asked for. A failed page or a repeated paging
+  cursor fails the listing, and so the cycle, instance-wide (§1d).
+- **The rule.** A DM with partner P is included only when P meets, in
+  this order:
+  1. **membership**: P is a fresh current member of an allowlisted
+     channel in the selection view, or P is on `dm_bots_add`. Only
+     allowlisted channels count, never a DM's own membership, so an
+     included DM cannot keep itself included;
+  2. **`dm_bots_only`**: it is unset, or P is on it. A set, empty list
+     admits no one;
+  3. **bot flag**: P's bot flag is true. An unknown flag is not a
+     bot.
+
+  The eligible set is therefore (the bots in an allowlisted channel
+  plus `dm_bots_add`) intersected with `dm_bots_only` when it is set,
+  each with a true bot flag.
+- **The bot flag comes from recall first.** The stored flag in the
+  selection view is used when it is known. Otherwise `users.info` is
+  asked, and only about a partner that passed condition 1, whatever
+  condition 2 says; the answer's `is_bot` is read tri-state, so an
+  answer without it leaves the flag unknown. Selection asks about a
+  partner once after each full poster refresh, so a partner with no
+  stored flag can be asked in the first cycle and again in the second,
+  because the start-up full refresh begins a new period. A lookup that
+  fails about the partner keeps the last known flag: the poster
+  directory's last good answer, else selection's own last answer, else
+  unknown. A lookup that gets no answer at all (the second
+  kind under [Posters and the directory](#posters-and-the-directory))
+  fails the listing, so no included flag changes that cycle.
+- **Why the lookup is restricted.** Condition 1 is judged from
+  recall's own data and config before anything is asked about P, so a
+  human the owner DMs, who is in no allowlisted channel and on no
+  list, is never looked up and leaves no trace. Selection's lookups go
+  through the poster directory, so one answer also serves the cycle's
+  later lookups, but they never create a poster: a poster report is
+  made only for an ID the runner requests in `Posters`. Mention
+  resolution and the poster refresh are unaffected.
+- **Never included, and no record.** The owner's self-DM, group DMs,
+  bot-to-bot DMs (the owner is not a party, so they are never listed),
+  DMs with humans, and every other DM the rule does not select are not
+  listed. They get no conversation, membership or poster record, and
+  nothing is read from them.
+- **An included DM follows the channel path.** It is listed as kind
+  `dm` with no name. Its membership is exactly its two parties, the
+  token owner and P, reported complete without a request. History,
+  backfill, threads, the newest D, skipped messages, the fetched
+  count, mentions and external IDs are those of a channel.
+- **The rule is applied every cycle.** A DM whose partner stops
+  qualifying (no longer in an allowlisted channel, its flag no longer
+  true, dropped from a list) is no longer listed and falls under the
+  generic deselection
+  ([Selection and deselection](#selection-and-deselection)): it is no
+  longer read, nothing is deleted, and its items become admin-only
+  once its membership is stale. `dm_include: false` lists no DM and
+  makes no DM-selection request; both lists then have no effect.
+
+**Timing.** The selection view is built before the cycle's membership
+refresh (§1.1), so it reflects earlier cycles. On a fresh state, a DM
+that qualifies through channel membership is first included in the
+second cycle, the first whose view holds the channel's first
+membership snapshot. After serve has been down
+longer than `membership_max_age`, the first cycle sees no fresh
+channel membership, so such DMs are deselected for that one cycle and
+included again on the next. This is accepted: nothing is deleted,
+condition 1 is judged strictly from fresh data, and the DM's own
+membership is stale after such an outage anyway, so its items are
+admin-only until it is refreshed. The DM's status row can be absent
+for that one cycle interval. A failed selection lookup keeps the last
+known bot flag (the poster directory's last good answer, else
+selection's own, else unknown), so after a restart, before the new
+process's poster refresh has looked the partner up, a `dm_bots_add`
+bot with no fresh channel membership whose lookup fails has an unknown
+flag and its DM is left out until a lookup answers. This is accepted:
+nothing is deleted.
 
 ### Messages: mapping and the fetched count
 
@@ -2492,7 +2601,8 @@ Each included channel's membership is read every cycle with
   with its class and leaves the rows unchanged; a partial member list
   is never reported, complete or not.
 - **Cost.** One request per 200 members of each included channel per
-  cycle.
+  cycle. An included DM costs none: its members are its two parties
+  ([Which DMs are included](#which-dms-are-included)).
 
 ### Mentions
 
@@ -3106,7 +3216,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D42  | Disabled mode needs a present, valid `visibility.yaml` saying `enforce: false` in a connector deployment; it writes a fixed warning to stderr at every serve start and every CLI read, and status reports mode `disabled` and `mode_warnings` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Enforcement is turned off only explicitly, never by a missing or invalid file, and the operator is always told it is off. |
 | D43  | The Slack connector polls the Web API with a user token from the secrets-file key `token_key` names, re-read at each authentication; the owner comes from `auth.test`; it uses no Socket Mode, no Events API and none of the legacy tail's tokens (§1k). | The pull-driven core and durable cursors give catch-up without a second path, and polling needs only outbound HTTPS and one token. |
 | D44  | Every Slack request goes through one client that calls only the tier table's methods, counts every request per method, paces each method to at most its tier floor in any one-minute window and honours `Retry-After` per method; the half-floor steady-state target is measured, not enforced; the tier table in code is the one source of rates (§1k). | Request accounting is exact by construction, and a burst or a 429 on one method waits instead of exceeding Slack's limits or stalling the other methods. |
-| D45  | The included conversations are exactly the `channels` allowlist, described by `conversations.info` and classified by its kind flags only; an allowlisted DM or group DM is never read (§1k). | Nothing outside the allowlist is read, and an ID prefix can never misclassify a conversation. |
+| D45  | The included channels are exactly the `channels` allowlist, described by `conversations.info` and classified by its kind flags only; an allowlisted DM or group DM is never read through the allowlist, and DMs are included only by the DM rule (D69, §1k). | No channel outside the allowlist is read, and an ID prefix can never misclassify a conversation. |
 | D46  | `RECALL_CONNECTOR_BASE_URL` is read once by serve, must be a loopback-IP `http` URL or serve refuses to start, is never passed by the supervisor and is stripped from inherited test environments (§1k). | A test can point a served instance at a fake while no deployed process can be redirected off-host. |
 | D47  | Connector items are indexed by (source, scope, thread key) with a partial index derived from the metadata (valid JSON with a thread key only), not a dedicated column (§1c, §1g). | Finding a root's stored replies is one index search, not a scan of the conversation, so a newest-first backfill is not quadratic; non-JSON metadata still inserts and the key has one write path. |
 | D48  | The Slack connector reads history as a walk: one `Fetch` is one history page with explicit timestamp bounds or one whole thread; the stored cursor is versioned JSON holding the high-water mark, the walk's bounds and the queued threads, never a Slack paging cursor (§1k). | A restart resumes with no gap and no duplicate; a backfill cycle overruns its budget by at most one thread. |
@@ -3130,3 +3240,4 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D66  | Request counts are admin-only in status, removed in core's one admin-only selection; the rate-limited flag, thread horizon and re-read window reach every caller (§1j). | The counts serve the operator's budget measurement; the rest names no conversation and tells every caller how fresh and how complete ingest is. |
 | D67  | Deselection is generic: the `included` flag is the latest successful listing; a conversation it omits gets no membership refresh, poll or backfill, keeps every stored row, and resumes from its stored cursor when listed again; a failed listing changes no flag (§1d). | One rule covers a channel removed from an allowlist and a DM that stops qualifying; nothing is lost, and its items become admin-only through the read path's own staleness rule once membership ages out. |
 | D68  | A connector that selects from `recall`'s membership data receives a read-only selection view (`ingest.SelectionView`) from the runner each cycle, built by core with the read path's fresh-membership predicate under the effective `membership_max_age` (§1.1). | Connectors never import the store, and a connector's selection and a caller's visible set can never judge freshness differently. |
+| D69  | The Slack connector includes a 1:1 DM of the token owner only when its partner is a fresh member of an allowlisted channel or on `dm_bots_add`, then on `dm_bots_only` when set, then has a true bot flag (unknown is not a bot); `users.info` is asked only about partners past the first condition, the stored flag first, once after each full poster refresh, and a selection lookup never creates a poster; any other DM is never listed and leaves no record (§1k). | Bots get their DMs with the owner indexed and visible to the two parties, while a human partner is never looked up and no human, group or bot-to-bot DM is read or recorded. |

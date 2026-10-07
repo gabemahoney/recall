@@ -352,6 +352,9 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 			Channels:           sc.Channels,
 			ThreadHorizon:      sc.ThreadHorizon,
 			ThreadRereadWindow: sc.ThreadRereadWindow,
+			DMInclude:          sc.DMInclude,
+			DMBotsAdd:          sc.DMBotsAdd,
+			DMBotsOnly:         sc.DMBotsOnly,
 			Client: slackconn.ClientConfig{
 				BaseURL:  s.BaseURL,
 				TokenKey: sc.TokenKey,

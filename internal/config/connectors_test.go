@@ -40,8 +40,22 @@ package config_test
 //     or nothing in it, a non-list channels, a malformed, empty or
 //     non-positive horizon or D, D longer than the horizon (default or
 //     explicit; the text names both keys; reported for the right entry
-//     of several), and the DM and rescan keys of later Epics, a slack
-//     key on a jsonl entry and path on a slack entry, all unknown keys.
+//     of several), and the rescan keys of a later Epic, a slack key on a
+//     jsonl entry and path on a slack entry, all unknown keys.
+//   - The slack DM keys (SR-3.2, SR-5.3: dm_include, dm_bots_add,
+//     dm_bots_only), valid: none given (dm_include true, both lists
+//     unset, which is nil and told apart from an empty list), dm_include
+//     true and false, each list alone and both, an empty list of each
+//     (an empty dm_bots_only is set and admits no bot), repeated IDs
+//     counted once in first-seen order, and lists beside dm_include
+//     false. Invalid: a user ID with whitespace, a control or format
+//     character, a ':' or nothing in it, in each list; a wrong type for
+//     each key (a non-boolean dm_include, including 1 and an unquoted
+//     yes, a scalar for either list, a non-string entry); a key with no
+//     value (for dm_bots_only, null is neither unset nor []); and each
+//     DM key on a jsonl entry, an unknown key there. The malformed user
+//     ID kind's precedence (after a malformed channel ID, before a
+//     malformed token_key) has FindingOrder rows.
 //   - Which problem a file with several reports (ParseConnectorsConfig):
 //     the highest-precedence kind, then the lowest line, then the lowest
 //     column, then the first found; an absent required key placed at
@@ -103,11 +117,14 @@ const (
 	keyTokenKey           = "token_key"
 	keyThreadHorizon      = "thread_horizon"
 	keyThreadRereadWindow = "thread_reread_window"
+	keyDMInclude          = "dm_include"
+	keyDMBotsAdd          = "dm_bots_add"
+	keyDMBotsOnly         = "dm_bots_only"
 )
 
-// laterEpicSlackKeys are the slack keys SR-3.2 names that later Epics
-// add (the DM lists, the rescan settings): unknown keys until then.
-var laterEpicSlackKeys = []string{"dm_include", "dm_bots_add", "dm_bots_only", "rescan_window", "rescan_period"}
+// laterEpicSlackKeys are the slack keys SR-3.2 names that a later Epic
+// adds (the rescan settings): unknown keys until then.
+var laterEpicSlackKeys = []string{"rescan_window", "rescan_period"}
 
 // documentedBudget is the documented default backfill_budget: half the
 // effective cycle interval.
@@ -329,13 +346,15 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	horizon := testkit.ConnectorsSlackThreadHorizon
 	// settings is the minimal instance's decoded settings changed by
 	// edit: the default allowlist and token key, the documented
-	// 30-day horizon and D equal to it.
+	// 30-day horizon and D equal to it, dm_include true and both DM
+	// lists unset (nil).
 	settings := func(edit func(*config.SlackInstanceConfig)) *config.SlackInstanceConfig {
 		s := config.SlackInstanceConfig{
 			Channels:           []string{pub, priv},
 			TokenKey:           testkit.SecretsTokenKey,
 			ThreadHorizon:      documentedSlackThreadHorizon,
 			ThreadRereadWindow: documentedSlackThreadHorizon,
+			DMInclude:          true,
 		}
 		if edit != nil {
 			edit(&s)
@@ -348,6 +367,12 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	noChannels := func(s *config.SlackInstanceConfig) { s.Channels = []string{} }
 	withTokenKey := func(key string) func(*config.SlackInstanceConfig) {
 		return func(s *config.SlackInstanceConfig) { s.TokenKey = key }
+	}
+	// botA and botB are bot user IDs for the DM lists.
+	botA, botB := fakeslack.UserDMBotAdd, fakeslack.UserDMBotPublic
+	// withDM sets the decoded DM settings.
+	withDM := func(include bool, add, only []string) func(*config.SlackInstanceConfig) {
+		return func(s *config.SlackInstanceConfig) { s.DMInclude, s.DMBotsAdd, s.DMBotsOnly = include, add, only }
 	}
 	src := filepath.Join(t.TempDir(), "source.jsonl")
 	noChannelsEntry := slackEntry(work)
@@ -362,9 +387,56 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 		wantEnabled   []string
 	}{
 		{
-			name:          "minimal instance takes the 30-day horizon and D equal to it",
+			name:          "minimal instance takes the 30-day horizon, D equal to it, dm_include true and no DM list",
 			fixture:       testkit.ConnectorsSlack(),
 			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
+		},
+		{
+			name:          "dm_include true is the default",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMInclude(true)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
+		},
+		{
+			name:          "dm_include false is kept",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMInclude(false)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(false, nil, nil)))},
+		},
+		{
+			name:          "dm_bots_add alone leaves dm_bots_only unset",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botA)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{botA}, nil)))},
+		},
+		{
+			name:          "dm_bots_only alone leaves dm_bots_add unset",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsOnly(botB)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, nil, []string{botB})))},
+		},
+		{
+			name:          "both DM lists are kept",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botA), testkit.SlackDMBotsOnly(botB, botA)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{botA}, []string{botB, botA})))},
+		},
+		{
+			name:          "an empty dm_bots_only is set (non-nil) and admits no bot",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsOnly()),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, nil, []string{})))},
+		},
+		{
+			name:          "an empty dm_bots_add is present (non-nil) and adds no bot",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd()),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{}, nil)))},
+		},
+		{
+			name:    "a repeated user ID counts once, in first-seen order, in each DM list",
+			fixture: testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botB, botA, botB, botA), testkit.SlackDMBotsOnly(botA, botA, botB)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true,
+				[]string{botB, botA}, []string{botA, botB})))},
+		},
+		{
+			name: "DM lists beside dm_include false are valid and kept",
+			fixture: testkit.ConnectorsSlack(testkit.SlackDMInclude(false),
+				testkit.SlackDMBotsAdd(botA), testkit.SlackDMBotsOnly()),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(false, []string{botA}, []string{})))},
 		},
 		{
 			name:    "D shorter than the horizon is kept",
@@ -476,13 +548,14 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 }
 
 // describeInstances renders instances with their slack settings shown
-// (%+v alone prints the pointer).
+// (%+v alone prints the pointer). The slack settings use %#v, which
+// tells a nil DM list from an empty one.
 func describeInstances(ins []config.ConnectorInstanceConfig) string {
 	parts := make([]string, len(ins))
 	for i, in := range ins {
 		parts[i] = fmt.Sprintf("%+v", in)
 		if in.Slack != nil {
-			parts[i] += fmt.Sprintf(" slack=%+v", *in.Slack)
+			parts[i] += fmt.Sprintf(" slack=%#v", *in.Slack)
 		}
 	}
 	return "[" + strings.Join(parts, "; ") + "]"
@@ -513,6 +586,16 @@ func connectorsInvalidCases() []testkit.ConnectorsFixture {
 		// must not name it either.
 		if f.Problem == config.ConnectorsConfigTokenKeyIsAdminKey {
 			fixtures[i].Planted = append(append([]string(nil), f.Planted...), config.AdminSecretKey)
+		}
+	}
+	// The DM-key variants, less any already listed above.
+	listed := map[string]bool{}
+	for _, f := range fixtures {
+		listed[f.Name] = true
+	}
+	for _, f := range testkit.AllConnectorsInvalidSlackDMFixtures() {
+		if !listed[f.Name] {
+			fixtures = append(fixtures, f)
 		}
 	}
 	return append(append(fixtures,
@@ -649,13 +732,93 @@ func slackInvalidCases() []testkit.ConnectorsFixture {
 			Planted: []string{tokenKey, testkit.ConnectorsPlantSourcePath},
 		},
 	}
-	// The DM and rescan keys of later Epics are unknown keys; the key
-	// name is not echoed, as for any unknown key.
+	cases = append(cases, slackDMInvalidCases(invalid, entry)...)
+	// The rescan keys of a later Epic are unknown keys; the key name is
+	// not echoed, as for any unknown key.
 	for _, key := range laterEpicSlackKeys {
 		cases = append(cases, invalid("slack-later-key-"+key, config.ConnectorsConfigUnknownKey, keyInstances+"[0]",
 			entry(func(e *testkit.SlackInstanceSpec) {
 				e.Extra = []testkit.ConnectorsField{quotedField(key, fakeslack.UserBot)}
 			}), key, fakeslack.UserBot))
+	}
+	return cases
+}
+
+// slackDMInvalidCases are the DM-key rows the testkit variants do not
+// cover, built with slackInvalidCases' invalid and entry helpers. The
+// ':' form of a malformed user ID is the testkit variants' (one per
+// list).
+func slackDMInvalidCases(
+	invalid func(string, config.ConnectorsConfigProblem, string, []testkit.SlackInstanceSpec, ...string) testkit.ConnectorsFixture,
+	entry func(func(*testkit.SlackInstanceSpec)) []testkit.SlackInstanceSpec,
+) []testkit.ConnectorsFixture {
+	botA, botB := fakeslack.UserDMBotAdd, fakeslack.UserDMBotPublic
+	raw := func(field testkit.ConnectorsField) []testkit.SlackInstanceSpec {
+		return entry(func(e *testkit.SlackInstanceSpec) { e.Extra = []testkit.ConnectorsField{field} })
+	}
+	var cases []testkit.ConnectorsFixture
+
+	// A malformed user ID, second in each list after a valid one. The
+	// valid ID is planted too: no user ID is echoed.
+	malformed := []struct{ form, id string }{
+		{"space", botA + " " + botB},
+		{"tab", botB + "\t"},
+		{"newline", botB + "\n"},
+		{"control", botB + "\x01"},
+		{"format-char", botB + "​"},
+		{"empty", ""},
+	}
+	for _, list := range []string{keyDMBotsAdd, keyDMBotsOnly} {
+		for _, m := range malformed {
+			ids := []string{botA, m.id}
+			planted := []string{botA}
+			if m.id != "" {
+				planted = append(planted, m.id)
+			}
+			cases = append(cases, invalid("slack-"+strings.ReplaceAll(list, "_", "-")+"-user-id-"+m.form,
+				config.ConnectorsConfigMalformedUserID, entryKey(0, list+"[1]"),
+				entry(func(e *testkit.SlackInstanceSpec) {
+					if list == keyDMBotsAdd {
+						e.DMBotsAdd = ids
+					} else {
+						e.DMBotsOnly = ids
+					}
+				}), planted...))
+		}
+	}
+
+	cases = append(cases,
+		// dm_include follows enabled's rules: a YAML boolean only.
+		invalid("slack-dm-include-int", config.ConnectorsConfigWrongType, entryKey(0, keyDMInclude),
+			raw(testkit.ConnectorsField{Key: keyDMInclude, Value: "1"})),
+		invalid("slack-dm-include-yes", config.ConnectorsConfigWrongType, entryKey(0, keyDMInclude),
+			raw(testkit.ConnectorsField{Key: keyDMInclude, Value: "yes"})),
+		invalid("slack-dm-include-empty", config.ConnectorsConfigEmptyValue, entryKey(0, keyDMInclude),
+			raw(testkit.ConnectorsField{Key: keyDMInclude})),
+		// The list keys' other shapes (the testkit variants cover a
+		// scalar dm_bots_only, a nested-list dm_bots_add entry and a null
+		// dm_bots_only).
+		invalid("slack-dm-bots-add-not-list", config.ConnectorsConfigWrongType, entryKey(0, keyDMBotsAdd),
+			raw(quotedField(keyDMBotsAdd, botA)), botA),
+		invalid("slack-dm-bots-add-null", config.ConnectorsConfigEmptyValue, entryKey(0, keyDMBotsAdd),
+			raw(testkit.ConnectorsField{Key: keyDMBotsAdd})),
+	)
+
+	// Each DM key on a jsonl entry is an unknown key, reported at the
+	// entry (the testkit variant covers dm_bots_add).
+	for _, field := range []testkit.ConnectorsField{
+		{Key: keyDMInclude, Value: strconv.FormatBool(false)},
+		quotedField(keyDMBotsOnly, botA),
+	} {
+		cases = append(cases, testkit.ConnectorsFixture{
+			Name: "jsonl-" + strings.ReplaceAll(field.Key, "_", "-") + "-key",
+			Data: testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{{
+				Name: testkit.ConnectorsInstanceWork, Kind: config.ConnectorKindJSONL, Path: testkit.ConnectorsPlantSourcePath,
+				Extra: []testkit.ConnectorsField{field},
+			}}}.Render(),
+			Problem: config.ConnectorsConfigUnknownKey, Key: keyInstances + "[0]",
+			Planted: []string{field.Key, botA, testkit.ConnectorsPlantSourcePath},
+		})
 	}
 	return cases
 }
@@ -735,11 +898,36 @@ var connectorsLineMarkers = map[string]string{
 	"slack-reread-over-horizon-second-entry": keyThreadRereadWindow, // the second entry's D
 	"slack-path-key":                         keyPath + ":",
 	"slack-key-on-jsonl-entry":               keyTokenKey + ":",
-	"slack-later-key-dm_include":             "dm_include",
-	"slack-later-key-dm_bots_add":            "dm_bots_add",
-	"slack-later-key-dm_bots_only":           "dm_bots_only",
 	"slack-later-key-rescan_window":          "rescan_window",
 	"slack-later-key-rescan_period":          "rescan_period",
+
+	// DM-key rows: the testkit variants, then slackDMInvalidCases.
+	"slack-dm-bots-add-user-id":              testkit.ConnectorsPlantSlackUserID,
+	"slack-dm-bots-only-user-id":             testkit.ConnectorsPlantSlackUserID,
+	"slack-dm-include-not-bool":              keyDMInclude + ":",
+	"slack-dm-bots-not-list":                 keyDMBotsOnly + ":",
+	"slack-dm-bots-entry-not-string":         keyDMBotsAdd + ":",
+	"slack-dm-bots-only-null":                keyDMBotsOnly + ":",
+	"jsonl-dm-key":                           keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-space":        keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-tab":          keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-newline":      keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-control":      keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-format-char":  keyDMBotsAdd + ":",
+	"slack-dm-bots-add-user-id-empty":        keyDMBotsAdd + ":",
+	"slack-dm-bots-only-user-id-space":       keyDMBotsOnly + ":",
+	"slack-dm-bots-only-user-id-tab":         keyDMBotsOnly + ":",
+	"slack-dm-bots-only-user-id-newline":     keyDMBotsOnly + ":",
+	"slack-dm-bots-only-user-id-control":     keyDMBotsOnly + ":",
+	"slack-dm-bots-only-user-id-format-char": keyDMBotsOnly + ":",
+	"slack-dm-bots-only-user-id-empty":       keyDMBotsOnly + ":",
+	"slack-dm-include-int":                   keyDMInclude + ":",
+	"slack-dm-include-yes":                   keyDMInclude + ":",
+	"slack-dm-include-empty":                 keyDMInclude + ":",
+	"slack-dm-bots-add-not-list":             keyDMBotsAdd + ":",
+	"slack-dm-bots-add-null":                 keyDMBotsAdd + ":",
+	"jsonl-dm-include-key":                   keyDMInclude + ":",
+	"jsonl-dm-bots-only-key":                 keyDMBotsOnly + ":",
 }
 
 // lastLineContaining returns the 1-based number of the last line of
@@ -916,6 +1104,28 @@ func TestConnectorsConfigFindingOrder(t *testing.T) {
 			wantProblem: config.ConnectorsConfigMalformedChannelID,
 			wantKey:     entryKey(0, keyChannels+"[0]"),
 			lineMarker:  keyChannels + ":",
+		},
+		{
+			name: "precedence beats position: a later malformed user ID over an earlier malformed token_key",
+			spec: testkit.ConnectorsSpec{Instances: entries(testkit.SlackInstanceSpec{
+				Name:      testkit.ConnectorsInstanceWork,
+				TokenKey:  testkit.ConnectorsPlantSlackTokenKey,
+				DMBotsAdd: []string{testkit.ConnectorsPlantSlackUserID},
+			}.Entry())},
+			wantProblem: config.ConnectorsConfigMalformedUserID,
+			wantKey:     entryKey(0, keyDMBotsAdd+"[0]"),
+			lineMarker:  keyDMBotsAdd + ":",
+		},
+		{
+			name: "precedence beats position: a malformed channel ID in a later entry over a malformed user ID in an earlier one",
+			spec: testkit.ConnectorsSpec{Instances: entries(
+				testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceWork, TokenKey: testkit.SecretsTokenKey,
+					DMBotsOnly: []string{testkit.ConnectorsPlantSlackUserID}}.Entry(),
+				testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceHome, TokenKey: testkit.SecretsTokenKey,
+					Channels: []string{testkit.ConnectorsPlantSlackChannelID}}.Entry())},
+			wantProblem: config.ConnectorsConfigMalformedChannelID,
+			wantKey:     entryKey(1, keyChannels+"[0]"),
+			lineMarker:  testkit.ConnectorsPlantSlackChannelID,
 		},
 		{
 			name: "precedence beats position: a later admin token_key over an earlier malformed duration",

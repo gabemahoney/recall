@@ -113,6 +113,13 @@ const (
 	// ConnectorsPlantSlackChannelID is a slack channels entry holding a
 	// ':', so it is not a composable native ID.
 	ConnectorsPlantSlackChannelID = connectorsPlantStem + ":channel"
+	// ConnectorsPlantSlackUserID is a dm_bots_add or dm_bots_only entry
+	// holding a ':', so it is not a composable native ID.
+	ConnectorsPlantSlackUserID = connectorsPlantStem + ":user"
+	// ConnectorsPlantSlackUserScalar is a well-formed user ID planted
+	// where the shape is wrong (a scalar for a list, a nested list for
+	// an entry, a DM key on a jsonl entry).
+	ConnectorsPlantSlackUserScalar = connectorsPlantStem + "-user"
 	// ConnectorsPlantSlackTokenKey is a token_key outside the
 	// secrets-file key grammar (it holds '-').
 	ConnectorsPlantSlackTokenKey = connectorsPlantStem + "-token-key"

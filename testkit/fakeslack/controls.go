@@ -118,6 +118,21 @@ func (s *Server) RenameUser(tb testing.TB, id, displayName string) {
 	s.user(tb, id).DisplayName = displayName
 }
 
+// SetBotFlag sets the bot flag users.info reports for a user:
+// BotFlagTrue or BotFlagFalse sends `is_bot` with that value,
+// BotFlagAbsent omits it (an unknown flag). It fails tb for an unknown
+// user or flag.
+func (s *Server) SetBotFlag(tb testing.TB, id string, flag BotFlag) {
+	tb.Helper()
+	if flag != BotFlagTrue && flag != BotFlagFalse && flag != BotFlagAbsent {
+		tb.Fatalf("fakeslack.SetBotFlag: unknown bot flag %d", int(flag))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.user(tb, id)
+	u.IsBot, u.BotFlagAbsent = flag == BotFlagTrue, flag == BotFlagAbsent
+}
+
 // SetUserLookupError makes users.info answer code for id (for example
 // ErrUserNotFound), whether or not id is a scenario user.
 func (s *Server) SetUserLookupError(tb testing.TB, id, code string) {

@@ -27,7 +27,13 @@ const membersPageLimit = 200
 // leaves the membership rows unchanged. A partial member list is never
 // reported, complete or not. Each member is reported once, in Slack's
 // order.
+//
+// An included DM (dms.go) is not read: its members are exactly its two
+// parties, the token owner and the partner, reported complete.
 func (c *Connector) Membership(ctx context.Context, conversationID string) (ingest.MembershipReport, error) {
+	if rep, ok := c.dmMembership(conversationID); ok {
+		return rep, nil
+	}
 	params := url.Values{
 		"channel": {conversationID},
 		"limit":   {strconv.Itoa(membersPageLimit)},

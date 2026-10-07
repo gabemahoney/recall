@@ -1225,9 +1225,10 @@ instances:
 defaults. A `thread_reread_window` longer than `thread_horizon` is refused
 (`reread_window_over_horizon`), as is a `token_key` that is not a valid key
 name (`malformed_token_key`) or names the admin secret's key
-(`token_key_is_admin_key`), and a `channels` entry that is not a valid ID
-(`malformed_channel_id`). The app and the token come first:
-[The Slack connector](#3f-the-slack-connector).
+(`token_key_is_admin_key`), a `channels` entry that is not a valid ID
+(`malformed_channel_id`), and a `dm_bots_add` or `dm_bots_only` entry
+that is not a valid user ID (`malformed_user_id`). The app and the token
+come first: [The Slack connector](#3f-the-slack-connector).
 
 ### Instance names are permanent
 

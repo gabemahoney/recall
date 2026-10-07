@@ -15,7 +15,7 @@
 // value of another shape is an `auth` failure whose detail names the key
 // and never the value. Client.Authenticate then calls auth.test, and the
 // owner's user ID it reports is kept in memory (Client.Owner,
-// Connector.Owner) for the DM rule of a later Epic. No user ID is ever
+// Connector.Owner) for the DM rule (see DMs). No user ID is ever
 // configured or hard-coded. The token value appears in no error, log,
 // health or status text.
 //
@@ -85,7 +85,52 @@
 // with a fixed detail that names no conversation, recorded as the
 // instance's health state without failing the cycle, so the other
 // conversations' ingest and the ingest path are unaffected. EndCycle
-// reports nothing.
+// reports nothing. DMs enter only through the DM rule below, never
+// through the allowlist.
+//
+// # DMs (SR-5.3, SR-5.5, SR-7.1)
+//
+// With dm_include on (Config.DMInclude), Conversations lists, after the
+// allowlisted channels, the token owner's 1:1 DMs that the DM rule
+// selects (dms.go). Discovery is one users.conversations listing per
+// cycle, asking for the 1:1 DM type only (never group DMs), through the
+// Client like every request. A DM is included only when its other
+// party P meets, in this order:
+//
+//  1. membership, from recall's own data and config, before any lookup
+//     about P: P is a fresh current member of an allowlisted channel in
+//     the runner's selection view (ingest.ConversationSelector; only
+//     allowlisted conversations described as channels count, never a
+//     DM's own membership), or P is on dm_bots_add;
+//  2. dm_bots_only is unset, or P is on it (an empty list admits no
+//     one);
+//  3. P's bot flag is true; an unknown flag is not a bot.
+//
+// The bot flag is the stored one from the view when known; otherwise
+// users.info is asked, and only for a P past condition 1, whatever
+// condition 2 says (so DMBotsOnlyExcluded can name an otherwise
+// qualifying bot that dm_bots_only leaves out). Selection asks about
+// each partner at most once per full poster refresh period, through the
+// directory of names (so one answer also serves the cycle's later
+// lookups); a failed lookup keeps the last known flag (unknown when
+// none). A selection lookup never becomes a poster report by itself:
+// Posters reports only the IDs the runner requests. A lookup that says nothing about P (abortsLookup) fails
+// Conversations, so no included flag changes that cycle. users.info
+// answers is_bot tri-state (UserInfo.BotFlag): an absent is_bot is
+// unknown, never false.
+//
+// The owner's self-DM, group DMs, DMs without the owner and every DM
+// the rule does not select are never listed, so they get no
+// descriptor, membership, message or poster report. An included DM is
+// described as kind dm with no name; its membership is exactly its two
+// parties, reported complete without a request; history, backfill,
+// threads, D, skipped messages, the fetched count, mentions and
+// external IDs follow the channel path. The rule is applied afresh
+// every cycle, so a DM whose partner stops qualifying is no longer
+// listed, and the runner's deselection applies (nothing is deleted).
+// Because the view is built before the cycle's membership refresh, a
+// channel member's DM is first listed from the cycle after the
+// channel's first membership snapshot.
 //
 // # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
 //
@@ -197,6 +242,6 @@
 //
 // The package imports nothing from internal/store (SR-4.1) and reads no
 // file and no environment variable: its token provider, base URL and
-// clock are passed in. Later Slack work (DM discovery, rescans) lives
-// here too, and calls Slack only through Client.
+// clock are passed in. Later Slack work (rescans) lives here too, and
+// calls Slack only through Client.
 package slackconn
