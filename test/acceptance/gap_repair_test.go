@@ -52,20 +52,22 @@ package acceptance
 // SlackGapRepair* constant in testkit/slack_ingest_fixtures.go — this
 // file has zero corpus-family literals.
 //
-// # Determinism
+// # Synchronization
 //
-// No wall-clock sleeps anywhere. The fake history API's `gate` channel
-// is the deterministic sync point that keeps the repair goroutine
-// blocked while we assert the "unhealthy during repair" transition; the
-// post-release wait uses runtime.Gosched to yield to the goroutine
-// without any time.Sleep. Both fetcher and repairer use a pinned clock
-// so the amended-D3 lower-bound math is exact and repeatable.
+// The fake history API's `gate` channel is the deterministic sync point
+// that keeps the repair goroutine blocked while we assert the
+// "unhealthy during repair" transition. After the gate opens, the test
+// polls GapRepairComplete (the repairer exposes no completion channel)
+// with a short sleep between checks, bounded by a real wall-clock
+// deadline (gapRepairWait); no assertion depends on how long the repair
+// takes. Both fetcher and repairer use a pinned clock so the amended-D3
+// lower-bound math is exact and repeatable; the wait's deadline never
+// reads that clock.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -166,10 +168,12 @@ func (t *gapAcceptTail) TailConnected() bool { return t.connected.Load() }
 // directly in the -run selector.
 // -----------------------------------------------------------------------
 
-// TestAcceptance_SlackGapRepair is serial: it waits for the repair with
-// a fixed number of scheduler yields, which parallel load can use up
-// before the repair finishes.
+// TestAcceptance_SlackGapRepair runs in parallel: its one wait on the
+// repair goroutine (waitForGapRepairComplete) is bounded by wall-clock
+// time, not by a count of scheduler yields, so parallel load can slow
+// the repair but cannot use up the wait.
 func TestAcceptance_SlackGapRepair(t *testing.T) {
+	t.Parallel()
 	// -----------------------------------------------------------------
 	// Harness — real Store / Sink / Embedder / worker fleet.
 	// -----------------------------------------------------------------
@@ -353,6 +357,10 @@ func TestAcceptance_SlackGapRepair(t *testing.T) {
 	// something to enumerate for each side of the AC.
 	// -----------------------------------------------------------------
 	channelLister := slackingest.StaticChannelLister{Channels: []slackingest.Channel{hwmChannel, noHWMChannel}}
+	// repairLog captures the repairer's per-channel diagnostics so a
+	// repair that fails (and so never flips GapRepairComplete) names its
+	// cause in the wait's failure message.
+	repairLog := &testkit.SafeBuffer{}
 	repairer, err := slackingest.NewGapRepairer(slackingest.GapRepairerConfig{
 		Fetcher:    fetcher,
 		Reconciler: reconciler,
@@ -360,6 +368,7 @@ func TestAcceptance_SlackGapRepair(t *testing.T) {
 		Lister:     channelLister,
 		Dispatcher: dispatcher,
 		Clock:      clock,
+		LogSink:    repairLog,
 	})
 	if err != nil {
 		t.Fatalf("NewGapRepairer: %v", err)
@@ -408,11 +417,11 @@ func TestAcceptance_SlackGapRepair(t *testing.T) {
 	})
 
 	// Release the gate — the repair goroutine now proceeds through
-	// fetch → reconcile → HWM advance for each channel. Wait for the
-	// gapComplete flip using runtime.Gosched so the wait is deterministic
-	// (yielding is not a wall-clock sleep).
+	// fetch → reconcile → HWM advance for each channel. Poll for the
+	// gapComplete flip under a wall-clock deadline: how long the repair
+	// takes depends on host load, so only the flip itself is asserted.
 	close(gate)
-	waitForGapRepairComplete(t, repairer)
+	waitForGapRepairComplete(t, repairer, repairLog)
 
 	t.Run("post_repair_signal_healthy", func(t *testing.T) {
 		if !repairer.GapRepairComplete() {
@@ -621,14 +630,6 @@ func TestAcceptance_SlackGapRepair(t *testing.T) {
 			})
 		}
 	})
-
-	// -----------------------------------------------------------------
-	// Deterministic-completion sanity: the whole scenario ran without
-	// any wall-clock sleep — the gate + runtime.Gosched pattern is the
-	// only synchronization. Nothing further to assert; the absence of a
-	// time.Sleep call anywhere in this file (grep-audited on review) is
-	// the standing trip wire.
-	// -----------------------------------------------------------------
 }
 
 // -----------------------------------------------------------------------
@@ -720,25 +721,33 @@ func drainGapRepairQueues(t *testing.T, ctx context.Context, h *testkit.Handle) 
 	testkit.DrainSummaryQueue(t, h)
 }
 
-// waitForGapRepairComplete yields the goroutine until the repair
-// pass flips gapComplete to true. runtime.Gosched is NOT a wall-clock
-// sleep — the scheduler simply hands off to the repair goroutine —
-// which is what makes this loop deterministic under the ticket's "no
-// wall-clock sleeps" rule.
-//
-// A very defensive iteration cap catches a runaway (e.g. a repair
-// implementation regression that never flips the flag) and turns it
-// into a t.Fatalf with a legible message instead of an infinite hang.
-// The cap is orders of magnitude above the expected steady-state
-// iteration count so it never trips on scheduling variance.
-func waitForGapRepairComplete(t *testing.T, r *slackingest.GapRepairer) {
+const (
+	// gapRepairWait bounds, in real wall-clock time, the wait for the
+	// repair goroutine to flip GapRepairComplete once the gate opens. An
+	// idle host finishes the repair in a few milliseconds; only a repair
+	// that never completes (or fails) pays the full budget.
+	gapRepairWait = 30 * time.Second
+
+	// gapRepairPoll is the pause between GapRepairComplete checks.
+	gapRepairPoll = 5 * time.Millisecond
+)
+
+// waitForGapRepairComplete polls GapRepairComplete until the repair
+// pass flips it true, and fails the test if gapRepairWait of wall-clock
+// time (time.Now, never the pinned clock the fetcher and repairer read)
+// passes first. The repairer exposes no completion channel, so the flag
+// is the observable condition. A count of scheduler yields is no
+// substitute: each yield costs about 100ns on an idle host, so a yield
+// budget is an unstated wall-clock budget that host load uses up. The
+// failure message carries the repairer's log, which names the cause
+// when the repair failed rather than ran slow.
+func waitForGapRepairComplete(t *testing.T, r *slackingest.GapRepairer, repairLog *testkit.SafeBuffer) {
 	t.Helper()
-	const maxYields = 1_000_000
-	for i := 0; i < maxYields; i++ {
-		if r.GapRepairComplete() {
-			return
+	deadline := time.Now().Add(gapRepairWait)
+	for !r.GapRepairComplete() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("gap repair did not complete within %s\n--- repairer log ---\n%s", gapRepairWait, repairLog.String())
 		}
-		runtime.Gosched()
+		time.Sleep(gapRepairPoll)
 	}
-	t.Fatalf("gap repair did not complete after %d yields", maxYields)
 }

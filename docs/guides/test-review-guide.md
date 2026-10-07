@@ -65,6 +65,10 @@ meaningful. Coverage comes from cases, not test count.
       listener it then dials); see
       [test-writing-guide.md](test-writing-guide.md). The `TestMain` cap
       on the default `-parallel` stays in place.
+- [ ] **Waits are bounded by wall-clock time.** A wait blocks on a
+      signal or polls an observable condition under a `time.Now`
+      deadline; no fixed sleep, yield count or retry count stands in for
+      it; see [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
 - [ ] **Stale tests updated, not appended around.** When behavior changes,

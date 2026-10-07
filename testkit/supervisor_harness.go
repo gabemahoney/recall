@@ -88,6 +88,14 @@ const (
 	// find no live fake before cleanup stops scanning: a fake the
 	// supervisor launched just before it was killed may not have written
 	// its record yet.
+	//
+	// This scan count is exempt from the rule that a wait polls an
+	// observable condition under a wall-clock deadline: the sweep is
+	// best-effort cleanup, no assertion depends on it (a fake it misses is
+	// never in reap's killed set), and nothing observable signals "no more
+	// fakes", so a wall-clock quiet period would be just as much a guess.
+	// A fake the sweep misses exits on its own after
+	// supervisorfake.MaxLifetime.
 	supervisorReapQuietPasses = 3
 
 	// supervisorReapScanInterval separates cleanup scans.

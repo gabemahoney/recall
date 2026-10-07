@@ -213,20 +213,30 @@ func TestChunkHarness_DrainSynchronous_NoBackgroundGoroutines(t *testing.T) {
 		Chunker:  &testkit.ChunkerOptions{Kind: testkit.LLMFake},
 	})
 
+	const (
+		goroutineSlack  = 2
+		goroutineSettle = 5 * time.Second
+	)
 	before := runtime.NumGoroutine()
 	testkit.DrainChunkQueue(t, h)
-	// Give the scheduler a beat to reap any transient goroutine (the
-	// runtime occasionally spins short-lived helpers around a system
-	// call). We do NOT need to wait "long enough for the drain to
-	// finish" — the DrainChunkQueue call above is synchronous.
-	runtime.Gosched()
-
+	// A transient goroutine (the runtime occasionally spins short-lived
+	// helpers around a system call) may still be exiting when the drain
+	// returns, so poll until the count is back within the slack, bounded
+	// by wall-clock time; one scheduler yield guarantees nothing on a
+	// loaded host. A pool goroutine never exits on its own, so it still
+	// fails the check at the deadline. We do NOT need to wait "long
+	// enough for the drain to finish" — the DrainChunkQueue call above
+	// is synchronous.
 	after := runtime.NumGoroutine()
+	for deadline := time.Now().Add(goroutineSettle); after-before > goroutineSlack && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+		after = runtime.NumGoroutine()
+	}
 	// Threshold is generous: any positive drift beyond a small
 	// constant is a signal that the harness started a pool goroutine
 	// (which it must not — the SR-9 tier-2 promise + the drain-only
 	// contract on DrainChunkQueue both forbid it).
-	if after-before > 2 {
+	if after-before > goroutineSlack {
 		t.Errorf("goroutine count grew by %d across DrainChunkQueue (before=%d, after=%d) — synchronous drain contract broken?",
 			after-before, before, after)
 	}

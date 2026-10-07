@@ -38,6 +38,14 @@ sidecar ports, where a developer's real sidecars may be listening (see the
 - **Coverage through cases, not count.** Cover positive, negative
   (expected-error), and edge/empty cases. Don't multiply near-identical
   happy-path tests.
+- **Wait on an observable condition under a wall-clock deadline.** A test
+  that waits for a goroutine, a process or a file blocks on a signal the
+  code exposes, or else polls the condition it needs (a flag, a count, a
+  snapshot) and fails at a `time.Now` deadline with a message that says
+  what it waited for. Never wait by a fixed `time.Sleep`, a fixed count of
+  `runtime.Gosched` yields or a fixed number of retries: each is an
+  unstated time budget that host load uses up. The deadline never reads a
+  test clock, and no assertion depends on how long the wait took.
 - **Surface parity is testable.** A capability change that touches CLI
   or MCP behavior should be exercised through the shared runners
   (`testkit`'s `RunCLI`/`RunMCP` query runners with `CheckEquivalence`,
@@ -284,8 +292,7 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   - a port it picked or freed must stay unbound or refuse connections, and
     a parallel test could bind it;
   - it has a tight timing window (a latency bound, catching a snapshot
-    inside a batch, a fixed number of scheduler yields) that parallel load
-    can miss;
+    inside a batch) that parallel load can miss;
   - it closes an in-process listener and then dials it: a parallel test's
     forked child can hold the listener's descriptor until it execs, so the
     dial connects.
