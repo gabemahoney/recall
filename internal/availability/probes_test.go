@@ -23,8 +23,8 @@ package availability_test
 //                        Err, panicking source → Err and a log entry.
 //   - Connector fan-out — Status applies the connector rules (and the
 //                        tail rule with no tail wired); the query and
-//                        ingest refusal gates never read connector
-//                        health.
+//                        ingest refusal gates (and QueryVerdict) never
+//                        read connector health.
 //   - Panic recovery   — (b.f74) a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
@@ -820,9 +820,34 @@ func TestRefusalGates_SkipConnectorHealthRead(t *testing.T) {
 	if n := src.reads.Load(); n != 0 {
 		t.Fatalf("refusal gates read connector health %d times, want 0", n)
 	}
+	if v := p.QueryVerdict(ctx); v != (availability.QueryVerdict{}) {
+		t.Errorf("QueryVerdict = %+v, want the zero verdict", v)
+	}
+	if n := src.reads.Load(); n != 0 {
+		t.Fatalf("QueryVerdict read connector health %d times, want 0", n)
+	}
 	_ = p.Status(ctx)
 	if n := src.reads.Load(); n != 1 {
 		t.Fatalf("Status read connector health %d times, want 1", n)
+	}
+}
+
+// TestProbes_QueryVerdict pins Probes.QueryVerdict, the core query
+// gate's checker (SR-14.4), on the one case its own wiring decides: an
+// embedder outage reported by the real probe fan-out reaches the verdict
+// as a refusal with the embedder's reason and the embedder-only fact.
+// The verdict's other rows (timeout reason, precedence, operational) are
+// QueryVerdictOf's, pinned in aggregator_test.go.
+func TestProbes_QueryVerdict(t *testing.T) {
+	t.Parallel()
+	ok := hcFunc(func(context.Context) error { return nil })
+	down := hcFunc(func(context.Context) error { return errors.New("upstream fake failure") })
+	p := availability.Probes{DB: openMemDB(t), Embedder: down, Chunker: ok, TailNotApplicable: true}
+	ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+	defer cancel()
+	want := availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
+	if got := p.QueryVerdict(ctx); got != want {
+		t.Fatalf("QueryVerdict = %+v, want %+v", got, want)
 	}
 }
 

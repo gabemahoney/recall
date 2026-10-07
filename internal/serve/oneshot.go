@@ -68,7 +68,8 @@ import (
 // after Close returns.
 type OneshotAvailability struct {
 	// Provider is the SR-8 fan-out provider. Satisfies
-	// core.StatusProvider (Status + QueryRefusalReason) so a caller
+	// core.StatusProvider (Status + QueryVerdict + IngestRefusalReason;
+	// the core query gate reads QueryVerdict) so a caller
 	// can pass it to either core.Status or core.WithAvailability
 	// without repeating the interface dance.
 	Provider core.StatusProvider
@@ -210,11 +211,12 @@ func (o *OneshotAvailability) Close() error {
 // usable?" — is the SR-8 answer to the same question those two ask.
 // A drift here re-introduces the pre-fix bug: a fake-tier deployment
 // (unit-tier CLI seam / test harness) whose TEI endpoint is
-// unreachable would see its probe report the embedder down and every
-// query — semantic, lexical, hybrid, browse — would refuse under
-// SR-8's no-partial-degradation rule (browse and lexical don't touch
-// the embedder, but SR-8 collapses embedder-down onto the whole query
-// path).
+// unreachable would see its probe report the embedder down, and in open
+// mode every query — semantic, lexical, hybrid, browse — would refuse
+// under SR-8's no-partial-degradation rule (browse and lexical don't
+// touch the embedder, but in open mode SR-8 collapses embedder-down onto
+// the whole query path; a connector deployment would still serve browse
+// and lexical, SR-14.4, core.ServedQueryModes).
 //
 // Tier semantics:
 //

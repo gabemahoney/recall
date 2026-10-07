@@ -9,6 +9,14 @@ package availability_test
 // precedence rules for multi-fault combinations, plus the
 // QueryRefusalReason helper's projection.
 //
+// It also pins the embedder-only fact (SR-14.4, Status.EmbedderOnlyOutage):
+// true exactly when the embedder row decides, for the plain and the
+// probe-timeout reason alike, false whenever the database or an upgrade
+// decides, kept through AggregateConnectors, and never altering the
+// aggregated states and reasons; and the QueryVerdictOf projection the
+// core gate reads, which QueryRefusalReason agrees with. Which modes a
+// verdict serves is core's rule (internal/core/served_modes_test.go).
+//
 // It also pins AggregateConnectors, SR-14.3's connector rules applied
 // on top of Aggregate's result, on a fixed clock: the 5-minute rule on
 // both sides of its boundary, the never-succeeded case (no startup
@@ -348,6 +356,131 @@ func TestQueryRefusalReason_ProjectsQueryPath(t *testing.T) {
 			}
 			if reason != tc.wantReason {
 				t.Fatalf("reason = %q, want %q", reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestAggregate_EmbedderOnlyOutage pins the embedder-only fact across
+// every outage combination: true for the plain and the probe-timeout
+// embedder reason (with an ingest-only outage on top too), false when
+// everything is up, when only an ingest dependency is down, and whenever
+// the database or an upgrade decides, even with the embedder down. Each
+// row also pins the aggregated states and reasons, which the fact never
+// changes.
+func TestAggregate_EmbedderOnlyOutage(t *testing.T) {
+	t.Parallel()
+	embedderTimeout := availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout)
+	upgrade := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: 2, Total: 9})
+	down := func(reason string) availability.PathStatus {
+		return availability.PathStatus{State: availability.StateNotOperational, Reason: reason}
+	}
+	up := availability.PathStatus{State: availability.StateOperational}
+
+	cases := []struct {
+		name                   string
+		db, embedder           availability.ProbeResult
+		chunker, tail          availability.ProbeResult
+		upgrade                availability.UpgradeProbeResult
+		wantQuery, wantIngest  availability.PathStatus
+		wantEmbedderOnlyOutage bool
+	}{
+		{"all_up", upResult(), upResult(), upResult(), upResult(), noUpgrade(), up, up, false},
+		{"embedder_down", upResult(), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade(),
+			down(availability.ReasonEmbedderDown), down(availability.ReasonEmbedderDown), true},
+		{"embedder_probe_timeout", upResult(), downResult(embedderTimeout), upResult(), upResult(), noUpgrade(),
+			down(embedderTimeout), down(embedderTimeout), true},
+		{"embedder_and_chunker_down", upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(),
+			down(availability.ReasonEmbedderDown), down(availability.ReasonEmbedderDown), true},
+		{"embedder_and_tail_down", upResult(), downResult(availability.ReasonEmbedderDown), upResult(), downResult(availability.ReasonTailDown), noUpgrade(),
+			down(availability.ReasonEmbedderDown), down(availability.ReasonEmbedderDown), true},
+		{"chunker_down", upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(),
+			up, down(availability.ReasonChunkerDown), false},
+		{"tail_down", upResult(), upResult(), upResult(), downResult(availability.ReasonTailDown), noUpgrade(),
+			up, down(availability.ReasonTailDown), false},
+		{"db_down", downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), noUpgrade(),
+			down(availability.ReasonDatabaseUnavailable), down(availability.ReasonDatabaseUnavailable), false},
+		{"db_and_embedder_down", downResult(availability.ReasonDatabaseUnavailable), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade(),
+			down(availability.ReasonDatabaseUnavailable), down(availability.ReasonDatabaseUnavailable), false},
+		{"upgrade", upResult(), upResult(), upResult(), upResult(), upgradeInProgress(2, 9),
+			down(upgrade), down(upgrade), false},
+		{"upgrade_and_embedder_down", upResult(), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), upgradeInProgress(2, 9),
+			down(upgrade), down(upgrade), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.tail, tc.upgrade)
+			if got.EmbedderOnlyOutage != tc.wantEmbedderOnlyOutage {
+				t.Errorf("EmbedderOnlyOutage = %v, want %v", got.EmbedderOnlyOutage, tc.wantEmbedderOnlyOutage)
+			}
+			if got.Query != tc.wantQuery || got.Ingest != tc.wantIngest {
+				t.Errorf("paths {%+v, %+v}, want {%+v, %+v}", got.Query, got.Ingest, tc.wantQuery, tc.wantIngest)
+			}
+			// AggregateConnectors keeps the fact: a connector fault on top
+			// changes neither it nor the query path.
+			conn := availability.AggregateConnectors(got, connResult(unrecordedRec(instWork)))
+			if conn.EmbedderOnlyOutage != tc.wantEmbedderOnlyOutage || conn.Query != tc.wantQuery {
+				t.Errorf("after AggregateConnectors: EmbedderOnlyOutage %v and query %+v, want %v and %+v",
+					conn.EmbedderOnlyOutage, conn.Query, tc.wantEmbedderOnlyOutage, tc.wantQuery)
+			}
+		})
+	}
+}
+
+// TestQueryVerdictOf_ProjectsQueryPathAndFact pins the core gate's
+// projection: the zero verdict while the query path is operational (the
+// fact included, even if a status carried it), otherwise refuse with the
+// query reason verbatim and the status's embedder-only fact. Every row
+// also pins that QueryRefusalReason returns the same reason and refusal.
+func TestQueryVerdictOf_ProjectsQueryPathAndFact(t *testing.T) {
+	t.Parallel()
+	embedderTimeout := availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout)
+	cases := []struct {
+		name   string
+		status availability.Status
+		want   availability.QueryVerdict
+	}{
+		{"all_up_zero_verdict", healthyStatus(), availability.QueryVerdict{}},
+		{"ingest_only_down_zero_verdict",
+			availability.Aggregate(upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade()),
+			availability.QueryVerdict{}},
+		{"embedder_down_refuses_with_fact",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade()),
+			availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}},
+		{"embedder_timeout_refuses_with_fact",
+			availability.Aggregate(upResult(), downResult(embedderTimeout), upResult(), upResult(), noUpgrade()),
+			availability.QueryVerdict{Reason: embedderTimeout, Refuse: true, EmbedderOnlyOutage: true}},
+		{"db_and_embedder_down_refuses_without_fact",
+			availability.Aggregate(downResult(availability.ReasonDatabaseUnavailable), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), noUpgrade()),
+			availability.QueryVerdict{Reason: availability.ReasonDatabaseUnavailable, Refuse: true}},
+		{"upgrade_and_embedder_down_refuses_without_fact",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), upResult(), upResult(), upgradeInProgress(0, 0)),
+			availability.QueryVerdict{Reason: availability.ReasonUpgradeInProgress, Refuse: true}},
+		{"embedder_reason_without_fact_refuses_without_fact",
+			availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+			},
+			availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true}},
+		{"fact_on_operational_query_path_ignored",
+			availability.Status{
+				Query:              availability.PathStatus{State: availability.StateOperational},
+				Ingest:             availability.PathStatus{State: availability.StateOperational},
+				EmbedderOnlyOutage: true,
+			},
+			availability.QueryVerdict{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := availability.QueryVerdictOf(tc.status)
+			if got != tc.want {
+				t.Fatalf("QueryVerdictOf = %+v, want %+v", got, tc.want)
+			}
+			reason, refuse := availability.QueryRefusalReason(tc.status)
+			if reason != got.Reason || refuse != got.Refuse {
+				t.Fatalf("QueryRefusalReason = (%q, %v), want QueryVerdictOf's (%q, %v)", reason, refuse, got.Reason, got.Refuse)
 			}
 		})
 	}

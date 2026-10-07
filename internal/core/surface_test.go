@@ -19,6 +19,8 @@ package core
 import (
 	"context"
 	"testing"
+
+	"github.com/gabemahoney/recall/internal/availability"
 )
 
 // applyOpts folds a QueryOption slice down onto a fresh queryConfig,
@@ -53,6 +55,10 @@ type surfaceStubChecker struct{}
 
 func (surfaceStubChecker) QueryRefusalReason(context.Context) (string, bool) {
 	return "", false
+}
+
+func (surfaceStubChecker) QueryVerdict(context.Context) availability.QueryVerdict {
+	return availability.QueryVerdict{}
 }
 
 // TestResolveSurfaceDefaultsToDirectWhenOmitted pins that a caller that

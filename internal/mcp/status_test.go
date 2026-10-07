@@ -25,6 +25,13 @@ package mcp
 //     object surfaces as IsError=true (the schema is the first line
 //     of defense; this pins the handler's defense-in-depth branch).
 //
+// One variant is a degraded connector deployment (SR-14.4): the
+// embedder alone down, carrying the served-modes element, which both
+// renderings must carry verbatim. Its mode values are the coretype
+// retrieval-mode wire strings (this package cannot import testkit; the
+// element's key and values are pinned against testkit in
+// internal/availability's serialization tests).
+//
 // Structural render-only invariant: the imports name only
 // availability shared types + reason constants (no Probe*, no
 // Aggregate*, no StatusProvider) — a future refactor pulling those
@@ -50,6 +57,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/supervise"
 )
 
@@ -101,6 +109,19 @@ func mcpStatusCases() []mcpStatusCase {
 				Query:   availability.PathStatus{State: availability.StateNotOperational, Reason: progReason},
 				Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: progReason},
 				Upgrade: &prog,
+			},
+		},
+		{
+			// SR-14.4: a degraded connector deployment (the embedder alone
+			// down) lists the modes it still serves, for every caller.
+			name: "connector_deployment_embedder_down_served_modes",
+			in: availability.Status{
+				Query:            availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest:           availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				QueryModesServed: []string{string(coretype.RetrievalModeBrowse), string(coretype.RetrievalModeLexical)},
+				Mode:             availability.ModeEnforced,
+				AdminSecret:      &availability.AdminSecretStatus{State: availability.AdminSecretPresent},
+				Caller:           &availability.CallerStatus{State: availability.CallerNotRecognized},
 			},
 		},
 	}

@@ -44,9 +44,12 @@ import (
 //  1. Upgrade in progress (durable DB row) — refuses with the standard
 //     FormatUpgradeReason string, HIGHEST precedence.
 //  2. Embedder down (TEI health probe via the proxy URL) — refuses with
-//     ReasonEmbedderDown. Tested at the point where RunEntry dispatches
-//     core.Query, so mode=browse queries that hit the embedder_down
-//     fault are correctly refused (SR-8 no-partial-degradation).
+//     ReasonEmbedderDown, reporting the embedder-only fact. Tested at
+//     the point where RunEntry dispatches core.Query, which passes no
+//     deployment kind, so the query is open mode's: mode=browse queries
+//     that hit the embedder_down fault are correctly refused (SR-8
+//     no-partial-degradation, which SR-14.4 keeps for open mode; a
+//     connector deployment would still serve browse and lexical).
 //
 // Chunker and tail are NOT checked: chunker-down leaves the query path
 // up (SR-8 D5 ingest-only signal), and tail-down is the NATURAL state
@@ -61,14 +64,14 @@ type releaseQueryAvailability struct {
 	teiHealth     availability.HealthChecker
 }
 
-// QueryRefusalReason implements core.AvailabilityChecker following SR-8
+// QueryVerdict implements core.AvailabilityChecker following SR-8
 // precedence (upgrade > embedder) for the signals this checker covers.
-func (c *releaseQueryAvailability) QueryRefusalReason(ctx context.Context) (string, bool) {
+func (c *releaseQueryAvailability) QueryVerdict(ctx context.Context) availability.QueryVerdict {
 	// 1. Upgrade in progress — highest precedence.
 	if c.upgradeReader != nil {
 		row, err := c.upgradeReader.Read(ctx)
 		if err == nil && row.InProgress {
-			return availability.FormatUpgradeReason(row.AsProgress()), true
+			return availability.QueryVerdict{Reason: availability.FormatUpgradeReason(row.AsProgress()), Refuse: true}
 		}
 	}
 	// 2. Embedder down — next precedence for the query path.
@@ -76,10 +79,10 @@ func (c *releaseQueryAvailability) QueryRefusalReason(ctx context.Context) (stri
 		probeCtx, cancel := context.WithTimeout(ctx, availability.DefaultProbeTimeout)
 		defer cancel()
 		if err := c.teiHealth.Health(probeCtx); err != nil {
-			return availability.ReasonEmbedderDown, true
+			return availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
 		}
 	}
-	return "", false
+	return availability.QueryVerdict{}
 }
 
 // OpenReleaseQueryHandle opens a read-only store handle against

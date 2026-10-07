@@ -8,6 +8,11 @@ package testkit_test
 //   - FakeTEIServer.SetHealthy flips ProbeEmbedder up/down.
 //   - FakeTEIServer.SetHang blocks longer than DefaultProbeTimeout
 //     without wedging /embed.
+//   - FakeTEIServer.SetEmbedOutage: on, /embed answers a 5xx the
+//     production TEI client classifies as unreachable (never rejected
+//     input) while /info stays up; off, vectors again; EmbedRequests
+//     counts refused and answered requests alike. SetHealthy(false)
+//     alone leaves /embed answering.
 //   - FakeLlamaServer.SetHealthy flips ProbeChunker up/down.
 //   - FakeLlamaServer.SetHang blocks longer than DefaultProbeTimeout.
 //   - FakeLlamaServer /completion: answers the boundary-decision and
@@ -36,6 +41,8 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/embed/tei"
 	"github.com/gabemahoney/recall/internal/llm"
 	"github.com/gabemahoney/recall/internal/store"
 )
@@ -108,6 +115,87 @@ func TestFakeTEIServer_SetHang_ExceedsProbeTimeout_ButEmbedStillWorks(t *testing
 	// The probe above is not an embed request; the POST is.
 	if got := f.EmbedRequests(); got != 1 {
 		t.Errorf("EmbedRequests = %d after one POST /embed and one /info probe; want 1", got)
+	}
+}
+
+// teiClient is the production TEI client pointed at f.
+func teiClient(t *testing.T, f *testkit.FakeTEIServer) *tei.Client {
+	t.Helper()
+	c, err := tei.New(tei.Options{BaseURL: f.URL})
+	if err != nil {
+		t.Fatalf("tei.New(%s): %v", f.URL, err)
+	}
+	return c
+}
+
+// embedInputs is what the /embed tests send.
+var embedInputs = []string{"alpha bravo", "charlie delta"}
+
+// assertEmbedAnswers embeds embedInputs through c and fails t unless one
+// vector of the store's dimension comes back per input.
+func assertEmbedAnswers(t *testing.T, ctx context.Context, c *tei.Client, when string) {
+	t.Helper()
+	vecs, err := c.Embed(ctx, embedInputs)
+	if err != nil {
+		t.Fatalf("%s: Embed: %v; want vectors", when, err)
+	}
+	if len(vecs) != len(embedInputs) {
+		t.Fatalf("%s: Embed returned %d vectors for %d inputs", when, len(vecs), len(embedInputs))
+	}
+	for i, v := range vecs {
+		if len(v) != store.EmbeddingDim {
+			t.Fatalf("%s: vector %d has dimension %d; want %d", when, i, len(v), store.EmbeddingDim)
+		}
+	}
+}
+
+func TestFakeTEIServer_SetEmbedOutage_FailsEmbedUntilCleared(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeTEIServer(t)
+	c := teiClient(t, f)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	assertEmbedAnswers(t, ctx, c, "default")
+
+	f.SetEmbedOutage(true)
+	_, err := c.Embed(ctx, embedInputs)
+	if !core.IsBackendUnreachable(err) || core.IsBackendRejectedInput(err) {
+		t.Fatalf("Embed during the outage: err = %v; want a backend-unreachable error, not rejected input", err)
+	}
+	body, _ := json.Marshal(map[string]any{"inputs": embedInputs})
+	resp, err := http.Post(f.URL+"/embed", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /embed during the outage: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < http.StatusInternalServerError {
+		t.Fatalf("POST /embed during the outage: status %d; want a 5xx", resp.StatusCode)
+	}
+	// The outage leaves the health switch alone.
+	if got := (&availability.Probes{Embedder: f.HealthChecker()}).ProbeEmbedder(ctx); !got.Up {
+		t.Fatalf("ProbeEmbedder during the embed outage alone = %+v; want up", got)
+	}
+
+	f.SetEmbedOutage(false)
+	assertEmbedAnswers(t, ctx, c, "after the outage cleared")
+
+	// One answered, two refused, one answered; the /info probe is not counted.
+	if got := f.EmbedRequests(); got != 4 {
+		t.Fatalf("EmbedRequests = %d; want 4", got)
+	}
+}
+
+func TestFakeTEIServer_SetHealthyFalse_LeavesEmbedAnswering(t *testing.T) {
+	t.Parallel()
+	f := testkit.StartFakeTEIServer(t)
+	f.SetHealthy(false)
+	ctx, cancel := probeCtx(t)
+	defer cancel()
+
+	assertEmbedAnswers(t, ctx, teiClient(t, f), "health switch off")
+	if got := f.EmbedRequests(); got != 1 {
+		t.Fatalf("EmbedRequests = %d; want 1", got)
 	}
 }
 

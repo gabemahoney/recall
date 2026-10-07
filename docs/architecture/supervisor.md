@@ -454,9 +454,10 @@ allowlist contents are in the operator guide's
   immediate. Rationale: serve without its sidecars still answers status, a
   chunker outage never affects queries, and serve's own availability probes
   report a sidecar down and pick it back up when it returns, with no serve
-  restart. An embedder outage does refuse queries (every query mode
-  together, per serve's availability rules); holding serve would only add an
-  outage of status on top. A broken model, GPU or port must never take
+  restart. An embedder outage does refuse queries (every mode in open mode,
+  semantic and hybrid in a connector deployment, per serve's
+  [availability rules](../operator/upgrade-and-availability.md#query-modes-while-the-query-path-is-down));
+  holding serve would only add an outage of status on top. A broken model, GPU or port must never take
   status offline or need a serve restart to recover. The
   bound exists only so a normal cold start does not launch serve degraded
   for nothing.

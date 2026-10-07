@@ -399,6 +399,11 @@ func (p *panicSwitchProvider) QueryRefusalReason(context.Context) (string, bool)
 	return "", false
 }
 
+func (p *panicSwitchProvider) QueryVerdict(context.Context) availability.QueryVerdict {
+	p.tripIfArmed()
+	return availability.QueryVerdict{}
+}
+
 func (p *panicSwitchProvider) IngestRefusalReason(context.Context) (string, bool) {
 	p.tripIfArmed()
 	return "", false

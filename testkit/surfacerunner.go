@@ -1111,8 +1111,10 @@ func sortStrings(s []string) {
 //     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
 //     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
 //     the default TEI tier, dials the loopback default, probe reports
-//     down, and the query-refusal gate refuses EVERY query — including
-//     browse — under SR-8's no-partial-degradation rule. Priming the
+//     down, and the query-refusal gate refuses EVERY query of an open
+//     install — including browse — under SR-8's no-partial-degradation
+//     rule (a connector deployment would still serve browse and
+//     lexical, SR-14.4). Priming the
 //     env to the fake tier here matches SR-10.2's "unit-tier CLI seam"
 //     convention so every harness run defaults to a self-contained,
 //     network-free embedder.

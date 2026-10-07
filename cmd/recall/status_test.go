@@ -83,6 +83,16 @@ package main
 // `recall status` per caller is covered in
 // test/acceptance/cross_surface_status_test.go.
 //
+// Served-modes element (SR-14.4): a degraded connector-deployment status
+// (the embedder alone down, plain or probe-timeout reason) carrying the
+// element, for a refused, an accepted, an admin and a disabled-mode
+// caller, round-trips through --json with the element intact and exactly
+// the testkit degraded key sets; the table shows the query row
+// not_operational with its reason and adds only the one
+// "query modes served: browse, lexical" line, right after the path
+// table. An open-mode embedder-down status has no served-modes line and
+// names no mode.
+//
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress,
 // ConnectorStatus and their constants) that the wire contract requires,
@@ -2149,6 +2159,176 @@ func TestStatusCLI_ScopedTable(t *testing.T) {
 					}
 				} else if !slices.Contains(lines, counts) {
 					t.Fatalf("counts shown: want the %q line:\n%s", strings.TrimSuffix(counts, "\n"), out)
+				}
+			}
+		})
+	}
+}
+
+// Served-modes element (SR-14.4). The cases below are degraded connector
+// deployments (the embedder alone down) carrying the element, for each
+// caller tier; every case above carries none and renders exactly as
+// before. Which deployment and outage get the element is core's concern.
+
+// servedModesStatusCase is one degraded status and the top-level key set
+// --json must emit for it.
+type servedModesStatusCase struct {
+	name     string
+	in       availability.Status
+	wantKeys []string
+}
+
+func servedModesStatusCases() []servedModesStatusCase {
+	down := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown}
+	timeout := availability.PathStatus{State: availability.StateNotOperational,
+		Reason: availability.FormatTimeoutReason(availability.ReasonEmbedderDown, time.Second)}
+	present := &availability.AdminSecretStatus{State: availability.AdminSecretPresent}
+	served := func() []string { return append([]string(nil), testkit.StatusQueryModesServedDegraded...) }
+	beat := supervisorBlockTime
+	last := connectorCycleAt
+	lagSecs := int64(120)
+	botName := testkit.JSONLBotOneName
+	return []servedModesStatusCase{
+		{
+			name: "enforced_refused",
+			in: availability.Status{Query: down, Ingest: down, QueryModesServed: served(), Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerNotRecognized}},
+			wantKeys: testkit.StatusTopLevelKeysDegradedEveryCaller,
+		},
+		{
+			name: "enforced_accepted_probe_timeout",
+			in: availability.Status{Query: timeout, Ingest: timeout, QueryModesServed: served(), Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerAccepted, CallerPoster: &availability.CallerPoster{
+					PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne), Name: &botName, VisibleConversations: 1}},
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLDM, false, nil)}},
+			wantKeys: testkit.StatusTopLevelKeysDegradedAccepted,
+		},
+		{
+			// Admin with an enabled instance and a supervisor: every later
+			// block still follows the served-modes line.
+			name: "admin_connectors_and_supervisor",
+			in: availability.Status{Query: down, Ingest: down, QueryModesServed: served(), Mode: availability.ModeEnforced, AdminSecret: present,
+				Supervisor: &availability.SupervisorStatus{Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat,
+					Children: []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}}},
+				Connectors:    []availability.ConnectorStatus{{Name: testkit.ConnectorsInstanceWork, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last}},
+				Caller:        &availability.CallerStatus{State: availability.CallerAdmin},
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLChannelOne, true, &availability.ConversationLag{Seconds: &lagSecs})}},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysDegradedAccepted, testkit.StatusFieldConnectors, testkit.StatusFieldSupervisor),
+		},
+		{
+			name: "disabled_undeclared_rows",
+			in: availability.Status{Query: down, Ingest: down, QueryModesServed: served(), Mode: availability.ModeDisabled,
+				ModeWarnings: []string{core.DisabledModeWarning}, AdminSecret: present, Caller: &availability.CallerStatus{State: availability.CallerMissing},
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLChannelOne, true, nil)}},
+			wantKeys: testkit.StatusTopLevelKeysDegradedDisabledRows,
+		},
+	}
+}
+
+// withoutServedModes returns s without the served-modes element.
+func withoutServedModes(s availability.Status) availability.Status {
+	s.QueryModesServed = nil
+	return s
+}
+
+// TestStatusCLI_ServedModesJSONRoundTripsWithTestkitKeys proves --json
+// carries the element verbatim (round-trip DeepEqual), browse and
+// lexical in that order, with exactly the testkit degraded top-level key
+// set.
+func TestStatusCLI_ServedModesJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range servedModesStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			if !reflect.DeepEqual(got.QueryModesServed, testkit.StatusQueryModesServedDegraded) {
+				t.Fatalf("--json %s = %q, want %q", testkit.StatusFieldQueryModesServed, got.QueryModesServed, testkit.StatusQueryModesServedDegraded)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+		})
+	}
+}
+
+// TestStatusCLI_ServedModesTable pins the table's served-modes line: the
+// query row shows not_operational with its reason, and the one line
+// "query modes served: browse, lexical" follows the path table directly;
+// cutting it out leaves exactly the table without the element.
+func TestStatusCLI_ServedModesTable(t *testing.T) {
+	for _, tc := range servedModesStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			out := buf.String()
+			lines := strings.SplitAfter(out, "\n")
+			if len(lines) < 4 {
+				t.Fatalf("table has %d lines, want the path table and the served-modes line:\n%s", len(lines), out)
+			}
+			query := lines[1]
+			if f := strings.Fields(query); len(f) < 3 || f[0] != testkit.StatusFieldQuery || f[1] != testkit.StatusStateNotOperational ||
+				!strings.Contains(query, tc.in.Query.Reason) {
+				t.Fatalf("query row %q, want %s %s with reason %q:\n%s", query, testkit.StatusFieldQuery, testkit.StatusStateNotOperational, tc.in.Query.Reason, out)
+			}
+			if lines[3] != testkit.StatusTableQueryModesServedDegradedLine+"\n" {
+				t.Fatalf("line after the path table = %q, want %q:\n%s", lines[3], testkit.StatusTableQueryModesServedDegradedLine, out)
+			}
+			if n := strings.Count(out, testkit.StatusTableQueryModesServedPrefix); n != 1 {
+				t.Fatalf("table carries %d served-modes lines, want 1:\n%s", n, out)
+			}
+			var plain bytes.Buffer
+			if err := renderStatusTable(&plain, withoutServedModes(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(without element): %v", err)
+			}
+			if cut := strings.Join(lines[:3], "") + strings.Join(lines[4:], ""); cut != plain.String() {
+				t.Fatalf("table differs beyond the served-modes line\n--- cut ---\n%s\n--- without element ---\n%s", cut, plain.String())
+			}
+		})
+	}
+}
+
+// TestStatusCLI_OpenModeEmbedderDownNoServedModes pins SR-17 for the
+// table: an open-mode status with the embedder down (plain or
+// probe-timeout reason, with or without a supervisor block) carries no
+// served-modes line and names no served mode.
+func TestStatusCLI_OpenModeEmbedderDownNoServedModes(t *testing.T) {
+	down := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown}
+	timeout := availability.PathStatus{State: availability.StateNotOperational,
+		Reason: availability.FormatTimeoutReason(availability.ReasonEmbedderDown, time.Second)}
+	beat := supervisorBlockTime
+	for name, s := range map[string]availability.Status{
+		"embedder_down":          {Query: down, Ingest: down},
+		"embedder_probe_timeout": {Query: timeout, Ingest: timeout},
+		"embedder_down_supervisor": {Query: down, Ingest: down, Supervisor: &availability.SupervisorStatus{
+			Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat,
+			Children: []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, s); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			out := buf.String()
+			if strings.Contains(out, testkit.StatusTableQueryModesServedPrefix) {
+				t.Fatalf("open-mode table carries a served-modes line:\n%s", out)
+			}
+			for _, mode := range []string{testkit.StatusQueryModeBrowse, testkit.StatusQueryModeLexical, testkit.StatusQueryModeSemantic, testkit.StatusQueryModeHybrid} {
+				if wordRE(mode).MatchString(out) {
+					t.Fatalf("open-mode table names mode %q:\n%s", mode, out)
 				}
 			}
 		})

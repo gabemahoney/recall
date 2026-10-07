@@ -151,8 +151,14 @@ type queryConfig struct {
 	// availability, when non-nil, is the query-refusal gate consulted
 	// BEFORE mode dispatch in Query (SR-8 + SR-4.2). See
 	// core/status.go for the wiring rationale and the QueryRefusalError
-	// shape every mode returns identically when the gate trips.
+	// shape every refused mode returns identically when the gate trips.
 	availability AvailabilityChecker
+	// deploymentKind is the deployment kind the surface resolved, set
+	// only by WithDeploymentKind. The availability gate hands it to the
+	// served-modes rule (ServedQueryModes); the zero value is read as
+	// open (every mode refuses together while the query path is down).
+	// withoutAccessGate leaves it in place.
+	deploymentKind DeploymentKind
 	// surface names the logical binding this query entered through
 	// (SR-3.1). Its sole consumer is the query-log capture stage (SR-3,
 	// Task 2), which records it alongside the request id; no dispatch,
@@ -353,13 +359,17 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 // decay and dedup, all under restr. aud is the caller audience the access
 // gate classified, for the availability refusal's wording (SR-14.2).
 func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, aud CallerAudience, cfg queryConfig) ([]coretype.Envelope, error) {
-	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
-	// modes — semantic, lexical, hybrid, browse — refuse with byte-
-	// identical text when the query path is down (see
-	// core/status.go). No-op when WithAvailability is not set (test
-	// entry points). An audience that may not see the upgrade counts
-	// gets the bare upgrade reason (SR-14.2).
-	if err := checkAvailabilityGate(ctx, cfg, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
+	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so every mode
+	// the served-modes rule does not serve refuses with byte-identical
+	// text when the query path is down (see core/status.go and
+	// served_modes.go): all four modes in open mode (and with no
+	// deployment kind supplied); semantic and hybrid only in a connector
+	// deployment whose embedder alone is down, where browse and lexical
+	// go on to their normal pipelines, chunk legs included, and never
+	// call the embedder (SR-14.4). No-op when WithAvailability is not set
+	// (test entry points). An audience that may not see the upgrade
+	// counts gets the bare upgrade reason (SR-14.2).
+	if err := checkAvailabilityGate(ctx, cfg, req, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return nil, err
 	}
 	// SR-9.1 poster filter: a single-shot caller hands in the filter as

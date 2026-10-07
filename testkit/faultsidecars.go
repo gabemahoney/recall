@@ -22,10 +22,13 @@ package testkit
 //     hand-written HealthChecker would elide the transport layer that
 //     SR-9's "hung dependency uses the 500ms budget" acceptance
 //     criterion is written against.
-//   - Non-health endpoints keep working. Hang mode blocks the health
-//     endpoint ONLY; /embed on TEI and other endpoints on llama-server
-//     stay responsive so a hang-mode test does not accidentally wedge
-//     the query/ingest paths on top of what it wanted to fault.
+//   - Non-health endpoints keep working unless the embed-outage control
+//     is set. SetHealthy and SetHang act on the health endpoint ONLY;
+//     /embed on TEI and the other endpoints on llama-server stay
+//     responsive so a health-fault test does not accidentally wedge the
+//     query/ingest paths on top of what it wanted to fault. A test that
+//     needs a real embedder outage (one that also stops embed work) sets
+//     FakeTEIServer.SetEmbedOutage(true) beside SetHealthy(false).
 //
 // # Hang semantics
 //
@@ -145,10 +148,11 @@ func (s *fakeHealthState) waitHang(ctx context.Context, release chan struct{}) {
 }
 
 // FakeTEIServer is an httptest-backed TEI fake with SetHealthy / SetHang
-// fault controls. /info is the health endpoint availability probes
-// via tei.Client.Probe; /embed is a happy-path stub so a caller
-// wiring the fake as the actual query embedder does not crash when a
-// query runs alongside a status probe.
+// fault controls on its health endpoint and an opt-in SetEmbedOutage
+// control on /embed. /info is the health endpoint availability probes
+// via tei.Client.Probe; /embed is a happy-path stub, unless the outage
+// control is set, so a caller wiring the fake as the actual query
+// embedder does not crash when a query runs alongside a status probe.
 type FakeTEIServer struct {
 	// URL is the loopback base URL callers pass to tei.NewClient or set
 	// as RECALL_TEI_ENDPOINT on a subprocess.
@@ -158,6 +162,8 @@ type FakeTEIServer struct {
 	srv   *httptest.Server
 	// embeds counts /embed requests (EmbedRequests).
 	embeds atomic.Int64
+	// embedOutage fails every /embed request while set (SetEmbedOutage).
+	embedOutage atomic.Bool
 }
 
 // modelIDFakeTEI is the deterministic model identity /info returns on
@@ -191,6 +197,19 @@ func (f *FakeTEIServer) SetHealthy(healthy bool) { f.state.setHealthy(healthy) }
 // is called. /embed is NOT hung by SetHang — the fault is scoped to
 // the health endpoint per the availability suite's requirement.
 func (f *FakeTEIServer) SetHang(hang bool) { f.state.setHang(hang) }
+
+// SetEmbedOutage switches the embed outage on or off. While it is on,
+// every /embed request answers 503 with TEI's error envelope, which
+// tei.Client.Embed classifies as a retryable *core.BackendUnreachableError,
+// never as rejected input, so the embed worker backs off and retries
+// rather than failing the item. Off (the default) answers vectors again.
+//
+// The control is independent of SetHealthy and SetHang, whose /info-only
+// semantics are unchanged: a real embedder outage fails both endpoints,
+// so a test modelling one sets SetHealthy(false) and SetEmbedOutage(true),
+// and undoes both for recovery. Requests refused by the outage still
+// count in EmbedRequests.
+func (f *FakeTEIServer) SetEmbedOutage(on bool) { f.embedOutage.Store(on) }
 
 // Close shuts down the underlying httptest.Server. Registered via
 // t.Cleanup by StartFakeTEIServer, so ordinary callers never need to
@@ -248,10 +267,14 @@ func (f *FakeTEIServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleEmbed is a minimal /embed responder returning zero vectors of
-// the store's canonical dimension per input. Not fault-controlled — a
-// hung /info must not wedge /embed.
+// the store's canonical dimension per input. Only SetEmbedOutage faults
+// it — a down or hung /info must not wedge /embed.
 func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
 	f.embeds.Add(1)
+	if f.embedOutage.Load() {
+		http.Error(w, `{"error":"fake TEI embed outage","error_type":"unhealthy"}`, http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -273,9 +296,9 @@ func (f *FakeTEIServer) handleEmbed(w http.ResponseWriter, r *http.Request) {
 }
 
 // EmbedRequests returns the number of requests /embed has received,
-// whatever their method or body, so a test can prove an operation sends
-// the embedder nothing by reading it before and after. /info probes are
-// not counted.
+// whatever their method or body and whether or not SetEmbedOutage
+// refused them, so a test can prove an operation sends the embedder
+// nothing by reading it before and after. /info probes are not counted.
 func (f *FakeTEIServer) EmbedRequests() int64 { return f.embeds.Load() }
 
 // ModelID returns the model identity /info reports on the happy path.

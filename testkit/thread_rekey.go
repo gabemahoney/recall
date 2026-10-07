@@ -99,28 +99,37 @@ func SeedItemEmbedding(tb testing.TB, s *store.Store, it coretype.Item) {
 // whose payload names (source, externalID).
 func PendingRowsFor(tb testing.TB, s *store.Store, kind coretype.PendingKind, source, externalID string) int {
 	tb.Helper()
+	return len(pendingWorkStatusesFor(tb, "testkit.PendingRowsFor", s, kind, source, externalID))
+}
+
+// pendingWorkStatusesFor is the one walk of the pending-work rows of kind
+// behind PendingRowsFor and PendingWorkStatuses: the status of every row
+// whose payload names (source, externalID), in enqueue order. caller
+// prefixes a failure.
+func pendingWorkStatusesFor(tb testing.TB, caller string, s *store.Store, kind coretype.PendingKind, source, externalID string) []string {
+	tb.Helper()
 	rows, err := s.DB().QueryContext(context.Background(),
-		`SELECT payload_json FROM pending_work WHERE kind = ?`, string(kind))
+		`SELECT payload_json, status FROM pending_work WHERE kind = ? ORDER BY id`, string(kind))
 	if err != nil {
-		tb.Fatalf("testkit.PendingRowsFor: %v", err)
+		tb.Fatalf("%s: %v", caller, err)
 	}
 	defer rows.Close()
-	n := 0
+	var out []string
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			tb.Fatalf("testkit.PendingRowsFor: scan: %v", err)
+		var raw, status string
+		if err := rows.Scan(&raw, &status); err != nil {
+			tb.Fatalf("%s: scan: %v", caller, err)
 		}
 		var p struct {
 			Source     string `json:"source"`
 			ExternalID string `json:"external_id"`
 		}
 		if json.Unmarshal([]byte(raw), &p) == nil && p.Source == source && p.ExternalID == externalID {
-			n++
+			out = append(out, status)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		tb.Fatalf("testkit.PendingRowsFor: rows: %v", err)
+		tb.Fatalf("%s: rows: %v", caller, err)
 	}
-	return n
+	return out
 }

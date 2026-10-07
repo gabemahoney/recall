@@ -370,8 +370,12 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// SR-4.2 availability gate: every process that runs a
 			// query must consult the SR-8 provider before mode
-			// dispatch so a down query path refuses ALL modes with
-			// byte-identical text. In a one-shot CLI the provider is
+			// dispatch so a down query path refuses, with
+			// byte-identical text, every mode core's served-modes rule
+			// does not serve for this invocation's deployment kind
+			// (all four in open mode; semantic and hybrid only in a
+			// connector deployment whose embedder alone is down,
+			// SR-14.4). In a one-shot CLI the provider is
 			// built from the store handle + sidecar health seams;
 			// tail signals are absent by design (see
 			// serve.OpenOneshotAvailability's file header). The
@@ -384,9 +388,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			}
 			defer func() { _ = av.Close() }()
 
+			// The deployment kind resolved above, on this invocation,
+			// rides beside the provider: core's served-modes rule reads
+			// it (SR-14.4). The binding only forwards it.
 			queryOpts := append(append([]core.QueryOption(nil), gateOpts...),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
+				core.WithDeploymentKind(deployment.Kind),
 			)
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, vis, queryOpts...)
 			if err != nil {
