@@ -4,20 +4,26 @@ package testkit
 // SR-18.3): a TestSecret never renders its value; each generator yields
 // the shape it names; WriteSecretsFile writes each variant at the
 // default or override location with the matching pins, inside test-owned
-// directories its owner removes; StartServe's secrets guard refuses a
-// file inside the state directory and a conflicting pin in
-// ServeOptions.Env; AssertNoSecrets reports only a location and a count.
+// directories its owner removes; token entries (SecretsFixture.Tokens)
+// load back under their keys without moving a variant's bad line, and
+// RotateToken rewrites or adds one in place at the file's mode;
+// StartServe's secrets guard refuses a file inside the state directory
+// and a conflicting pin in ServeOptions.Env; AssertNoSecrets reports
+// only a location and a count, and never counts an empty or
+// whitespace-only value.
 //
 // Not here: how recall classifies these values and loads these files
 // (internal/config), and serve, CLI and status reading them
 // (cmd/recall, test/acceptance). sanitisedServeEnv's own pins are in
-// serve_env_test.go.
+// serve_env_test.go. The token generators are in slack_tokens_test.go.
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -361,5 +367,248 @@ func TestAssertNoSecrets_ReportsLocationAndCountOnly(t *testing.T) {
 				t.Errorf("report shows a secret value: %d match(es)", n)
 			}
 		})
+	}
+}
+
+// loadSecrets loads path with recall's own loader, failing tb on any
+// problem.
+func loadSecrets(tb testing.TB, path string) *config.SecretsFile {
+	tb.Helper()
+	f, err := config.LoadSecretsFile(path, config.SecretsLoadOptions{})
+	if err != nil || f == nil {
+		tb.Fatalf("LoadSecretsFile: file %v, err %v", f != nil, err)
+	}
+	return f
+}
+
+// assertTokenLoads fails tb unless key loads back as want ("" for a
+// value the parser reads as empty).
+func assertTokenLoads(tb testing.TB, f *config.SecretsFile, key, want string) {
+	tb.Helper()
+	got, ok := f.Lookup(key)
+	if !ok || got.Reveal() != want {
+		tb.Errorf("Lookup(%s): found=%v, value matches=%v; want found and matching", key, ok, got.Reveal() == want)
+	}
+}
+
+// onlyEntry fails tb unless dir holds exactly name (no leftover
+// temporary file).
+func onlyEntry(tb testing.TB, dir, name string) {
+	tb.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		tb.Fatalf("read %s: %v", dir, err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		tb.Errorf("%s holds %v, want only %s", dir, names, name)
+	}
+}
+
+// fatalTB records a Fatalf and ends the goroutine, as the real Fatalf
+// does, so a helper's refusal can be observed.
+type fatalTB struct {
+	testing.TB
+	fatal bool
+}
+
+func (f *fatalTB) Helper() {}
+
+func (f *fatalTB) Fatalf(string, ...any) {
+	f.fatal = true
+	runtime.Goexit()
+}
+
+func TestWriteSecretsFile_Tokens(t *testing.T) {
+	t.Parallel()
+	t.Run("tokens load back under their keys beside the admin secret", func(t *testing.T) {
+		t.Parallel()
+		user, other := NewSlackUserToken(t), NewSlackUserToken(t)
+		w := WriteSecretsFile(t, SecretsFixture{Tokens: []SecretsToken{{SecretsTokenKey, user}, {SecretsTokenKeyOther, other}}})
+		f := loadSecrets(t, w.Path)
+		assertTokenLoads(t, f, SecretsTokenKey, user.Reveal())
+		assertTokenLoads(t, f, SecretsTokenKeyOther, other.Reveal())
+		assertTokenLoads(t, f, config.AdminSecretKey, w.AdminSecret.Reveal())
+		if w.Token(t, SecretsTokenKey).Reveal() != user.Reveal() || w.Token(t, SecretsTokenKeyOther).Reveal() != other.Reveal() || len(w.Tokens) != 2 {
+			t.Errorf("WrittenSecrets.Tokens does not record the two tokens written")
+		}
+		info, err := os.Stat(w.Path)
+		if err != nil || info.Mode().Perm() != SecretsFileMode {
+			t.Errorf("mode: %v (err %v), want %v", info.Mode().Perm(), err, SecretsFileMode)
+		}
+	})
+	t.Run("no tokens is the missing token key", func(t *testing.T) {
+		t.Parallel()
+		w := WriteSecretsFile(t, SecretsFixture{})
+		if _, ok := loadSecrets(t, w.Path).Lookup(SecretsTokenKey); ok || len(w.Tokens) != 0 {
+			t.Errorf("a file written without Tokens has a token key")
+		}
+	})
+	t.Run("a whitespace-only token reads back empty", func(t *testing.T) {
+		t.Parallel()
+		w := WriteSecretsFile(t, SecretsFixture{Tokens: []SecretsToken{{SecretsTokenKey, NewSlackWrongShapeToken(t, SlackTokenWhitespace)}}})
+		assertTokenLoads(t, loadSecrets(t, w.Path), SecretsTokenKey, "")
+	})
+	for _, v := range []SecretsVariant{SecretsParseFailure, SecretsDuplicateKey} {
+		t.Run(v.String()+" keeps its bad line", func(t *testing.T) {
+			t.Parallel()
+			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackUserToken(t)}}})
+			_, err := config.LoadSecretsFile(w.Path, config.SecretsLoadOptions{})
+			var fe *config.SecretsFileError
+			if !errors.As(err, &fe) || fe.Line != SecretsBadLine || w.BadLine != SecretsBadLine {
+				t.Errorf("load err %v, BadLine %d; want a failure at line %d", err, w.BadLine, SecretsBadLine)
+			}
+		})
+	}
+	for _, v := range []SecretsVariant{SecretsAbsent, SecretsDirectory} {
+		t.Run(v.String()+" writes no file and records no tokens", func(t *testing.T) {
+			t.Parallel()
+			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackUserToken(t)}}})
+			if w.Tokens != nil {
+				t.Errorf("WrittenSecrets.Tokens = %d entr(ies), want nil: no file holds them", len(w.Tokens))
+			}
+			// RotateToken has no file to rewrite, so it fails the test.
+			rec := &fatalTB{TB: t}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				w.RotateToken(rec, SecretsTokenKey, NewSlackUserToken(t))
+			}()
+			<-done
+			if !rec.fatal {
+				t.Errorf("RotateToken on %s did not fail the test", v)
+			}
+		})
+	}
+	t.Run("symlink variant writes tokens to the target", func(t *testing.T) {
+		t.Parallel()
+		tok := NewSlackUserToken(t)
+		w := WriteSecretsFile(t, SecretsFixture{Variant: SecretsSymlink, Tokens: []SecretsToken{{SecretsTokenKey, tok}}})
+		data, err := os.ReadFile(w.Path)
+		if err != nil || CountSecretMatches(data, tok) != 1 {
+			t.Errorf("the link's target holds the token %d time(s) (err %v), want 1", CountSecretMatches(data, tok), err)
+		}
+	})
+	t.Run("invalid token keys are refused", func(t *testing.T) {
+		t.Parallel()
+		tok := NewSlackUserToken(t)
+		for _, tc := range []struct {
+			name   string
+			tokens []SecretsToken
+		}{
+			{"the admin key", []SecretsToken{{config.AdminSecretKey, tok}}},
+			{"a key outside the grammar", []SecretsToken{{"0" + SecretsTokenKey, tok}}},
+			{"an empty key", []SecretsToken{{"", tok}}},
+			{"a key given twice", []SecretsToken{{SecretsTokenKey, tok}, {SecretsTokenKey, NewSlackUserToken(t)}}},
+		} {
+			if _, err := writeSecretsFile(t, SecretsFixture{Tokens: tc.tokens}); err == nil {
+				t.Errorf("%s: written, want refused", tc.name)
+			} else if CountSecretMatches([]byte(err.Error()), tok) != 0 {
+				t.Errorf("%s: the error shows the token", tc.name)
+			}
+		}
+	})
+}
+
+func TestWrittenSecrets_RotateToken(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		variant  SecretsVariant
+		initial  bool        // write SecretsTokenKey before rotating
+		chmod    os.FileMode // when set, chmod Path to it before rotating
+		wantMode os.FileMode
+	}{
+		{name: "replaces an existing token", variant: SecretsValid, initial: true, wantMode: SecretsFileMode},
+		{name: "adds a missing token key", variant: SecretsValid, wantMode: SecretsFileMode},
+		{name: "keeps a permission variant's mode", variant: SecretsGroupBits, initial: true, wantMode: SecretsGroupBitsMode},
+		{name: "rewrites a symlink's target", variant: SecretsSymlink, initial: true, wantMode: SecretsFileMode},
+		// chmod is applied through Path after the write, as a test
+		// making the file "rejected" does; for a symlink it reaches the
+		// target.
+		{name: "keeps a mode set after the write", variant: SecretsValid, initial: true, chmod: SecretsOtherBitsMode, wantMode: SecretsOtherBitsMode},
+		{name: "keeps a symlink target's mode set after the write", variant: SecretsSymlink, initial: true, chmod: SecretsGroupBitsMode, wantMode: SecretsGroupBitsMode},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			old, next := NewSlackUserToken(t), NewSlackUserToken(t)
+			fx := SecretsFixture{Variant: tc.variant}
+			if tc.initial {
+				fx.Tokens = []SecretsToken{{SecretsTokenKey, old}}
+			}
+			w := WriteSecretsFile(t, fx)
+			if tc.chmod != 0 {
+				if err := os.Chmod(w.Path, tc.chmod); err != nil {
+					t.Fatalf("chmod: %v", err)
+				}
+			}
+			w.RotateToken(t, SecretsTokenKey, next)
+
+			if w.Token(t, SecretsTokenKey).Reveal() != next.Reveal() {
+				t.Errorf("WrittenSecrets.Token does not return the rotated value")
+			}
+			data, err := os.ReadFile(w.Path)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if CountSecretMatches(data, next) != 1 || CountSecretMatches(data, old) != 0 || CountSecretMatches(data, w.AdminSecret) != 1 {
+				t.Errorf("after rotation the file holds new %d, old %d, admin %d time(s); want 1, 0, 1",
+					CountSecretMatches(data, next), CountSecretMatches(data, old), CountSecretMatches(data, w.AdminSecret))
+			}
+			info, err := os.Stat(w.Path)
+			if err != nil || info.Mode().Perm() != tc.wantMode {
+				t.Errorf("mode after rotation %v (err %v), want %v", info.Mode().Perm(), err, tc.wantMode)
+			}
+			target := w.Path
+			if tc.variant == SecretsSymlink {
+				if li, err := os.Lstat(w.Path); err != nil || li.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("the path is no longer a symlink (err %v)", err)
+				}
+				if target, err = filepath.EvalSymlinks(w.Path); err != nil {
+					t.Fatalf("resolve link: %v", err)
+				}
+			}
+			onlyEntry(t, filepath.Dir(target), filepath.Base(target))
+			if tc.variant == SecretsValid && tc.chmod == 0 { // a widened mode is not loadable
+				f := loadSecrets(t, w.Path)
+				assertTokenLoads(t, f, SecretsTokenKey, next.Reveal())
+				assertTokenLoads(t, f, config.AdminSecretKey, w.AdminSecret.Reveal())
+			}
+		})
+	}
+	t.Run("a parse variant keeps its bad line", func(t *testing.T) {
+		t.Parallel()
+		w := WriteSecretsFile(t, SecretsFixture{Variant: SecretsParseFailure})
+		w.RotateToken(t, SecretsTokenKeyOther, NewSlackUserToken(t))
+		_, err := config.LoadSecretsFile(w.Path, config.SecretsLoadOptions{})
+		var fe *config.SecretsFileError
+		if !errors.As(err, &fe) || fe.Line != SecretsBadLine {
+			t.Errorf("load err %v, want a failure at line %d", err, SecretsBadLine)
+		}
+	})
+}
+
+func TestCountSecretMatches_SkipsBlankValues(t *testing.T) {
+	t.Parallel()
+	empty := NewSlackWrongShapeToken(t, SlackTokenEmpty)
+	blank := NewSlackWrongShapeToken(t, SlackTokenWhitespace)
+	user := NewSlackUserToken(t)
+	// The data holds the whitespace value verbatim and is full of the
+	// empty string, so only the skip keeps the count at zero.
+	data := []byte("ordinary output" + blank.Reveal() + "with spaces\n")
+	if n := CountSecretMatches(data, empty, blank); n != 0 {
+		t.Errorf("empty and whitespace-only values counted %d time(s), want 0", n)
+	}
+	if n := CountSecretMatches(append(data, user.Reveal()...), empty, blank, user); n != 1 {
+		t.Errorf("count with a real token %d, want 1", n)
+	}
+	rec := &recordingTB{TB: t}
+	AssertNoSecrets(rec, "stdout", data, empty, blank)
+	if len(rec.errs) != 0 {
+		t.Errorf("AssertNoSecrets reported blank values: %d error(s)", len(rec.errs))
 	}
 }

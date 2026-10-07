@@ -250,6 +250,10 @@ fields and rendering are in the
   when set and non-empty, so supervised serve and the operator's CLI
   resolve the same file. Both name a path, never a secret, and the
   supervisor never opens the file.
+- `RECALL_CONNECTOR_BASE_URL`, the connectors' loopback-only base-URL
+  test seam, is not on serve's allowlist, so supervised serve always
+  calls the connectors' production URLs (see
+  [ingester.md §1k](ingester.md#the-base-url-override)).
 - The operator's `recall secrets check-exposure` searches the respawn
   loop's, the supervisor's and each child's argv and environment for the
   secrets file's values. It finds them only through recall-owned state

@@ -1,0 +1,202 @@
+// Package slackconn is the Slack connector (SR-5): an ingest.Connector
+// for one `kind: slack` instance of connectors.yaml, reading Slack only
+// through the Web API with a user token. It is separate from the legacy
+// Socket Mode tail (package slack, its parent directory): it shares no
+// code path, token or variable with it, and RECALL_SLACK_APP_TOKEN,
+// RECALL_SLACK_BOT_TOKEN and RECALL_SLACK_TOKEN play no part in it.
+//
+// # Access (SR-5.1)
+//
+// The token comes from the secrets-file key the instance's token_key
+// names, through a TokenProvider the caller (serve) supplies; this
+// package reads no file and no environment variable. Before any request
+// the token is checked structurally (CheckUserToken: the UserTokenPrefix
+// `xoxp-` and nothing but visible ASCII after it); a missing key or a
+// value of another shape is an `auth` failure whose detail names the key
+// and never the value. Client.Authenticate then calls auth.test, and the
+// owner's user ID it reports is kept in memory (Client.Owner,
+// Connector.Owner) for the DM rule of a later Epic. No user ID is ever
+// configured or hard-coded. The token value appears in no error, log,
+// health or status text.
+//
+// # The one path to Slack (SR-5.2)
+//
+// Every Slack request goes through one Client, which is what makes the
+// request accounting exact by construction:
+//
+//   - Methods: the client calls only the methods of the tier table
+//     (Tiers): auth.test, conversations.history, conversations.replies,
+//     conversations.members, conversations.info, users.info, bots.info
+//     and users.conversations. Any other method is refused before a
+//     request is sent. Polling only: no Socket Mode, no Events API.
+//   - Counting: every HTTP request is counted per method at the
+//     transport, whatever the answer (ok, a Slack error, a 429, a 5xx or
+//     a network failure), retries included (Client.Counts,
+//     ClientConfig.OnRequest). Nothing is counted per conversation. The
+//     client also holds the counts per method and per UTC minute until
+//     they are taken (Client.TakeRequestCounts); the connector hands them
+//     to the cycle runner (ingest.RequestCounter), which records them
+//     durably at least once per cycle and at shutdown.
+//   - Authentication: the token is read through the token provider
+//     (serve's re-reads the secrets file at each read), checked
+//     structurally and confirmed with auth.test at the first cycle, and
+//     again only through Reauthenticate (ingest.Reauthenticator), which
+//     the cycle runner calls at most once every 5 minutes after an auth
+//     failure (SR-4.3). No error or health detail carries the token.
+//   - Pacing: each method is paced to at most its tier floor
+//     (Tier.Floor) in any one-minute window [t, t+1m) on the injectable
+//     clock. A burst waits rather than exceeds the floor, so a cycle may
+//     stretch; cycles never overlap. The steady-state target of half the
+//     floor (Tier.SteadyTarget) is a measured budget, not something the
+//     pacer enforces.
+//   - Retry-After: an HTTP 429 holds that method, and only that method,
+//     until its Retry-After has elapsed on the clock; the limited call is
+//     then retried, never skipped. Each 429 is reported to
+//     ClientConfig.OnRateLimited as an *ingest.Error of class
+//     rate_limited carrying the retry hint, and through the connector to
+//     the cycle runner (ingest.RateLimitObserver), which shows the
+//     instance as rate limited at once. A context that ends while a call
+//     waits returns that error.
+//   - Errors: every failure is an *ingest.Error of Epic 9's closed
+//     classes (ErrorCodeClasses documents the mapping): invalid,
+//     revoked, expired or missing-auth tokens, missing scopes and
+//     inactive accounts are auth; a conversation that is not found, not
+//     joined or not accessible is conversation_unavailable; network
+//     failures and 5xx answers are source_unavailable; an answer that
+//     does not decode is malformed_source; anything else is internal.
+//     The detail names the method and Slack's error code, never source
+//     data.
+//
+// The tier table is the one place a rate is written down; see Tiers for
+// the verification date.
+//
+// # Conversations (SR-5.3, channels)
+//
+// The included conversations are exactly the instance's channels
+// allowlist. Each allowlisted ID is described by conversations.info:
+// its current name and its kind, read only from the conversation's kind
+// flags (is_im, is_mpim, is_private, is_channel, is_group), never from
+// its ID prefix. An allowlisted ID that Slack reports as a 1:1 DM or a
+// group DM is never listed and never read further; nor is one Slack
+// reports as unavailable unless it was listed earlier in the process
+// (then it stays listed with its last descriptor, so its own reads
+// fail and its membership ages out). Either is the cycle's condition
+// (CycleCondition, ingest.ConditionReporter): conversation_unavailable
+// with a fixed detail that names no conversation, recorded as the
+// instance's health state without failing the cycle, so the other
+// conversations' ingest and the ingest path are unaffected. EndCycle
+// reports nothing.
+//
+// # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
+//
+// Messages map to contract messages as mapping.go describes: the ID is
+// the ts, the external ID channelID:ts (the legacy mapping's
+// slack.ExternalID), a reply's thread root its thread_ts, a root's its
+// own ts. Skipped messages (slack.IsSkippedMessage: the closed skip
+// list and the no-content rule) are never emitted, so they are the only
+// messages left out of the fetched count.
+//
+// Each Fetch is one step of a walk over history (history.go): one
+// conversations.history page, bounded by explicit oldest and latest
+// timestamps, newest first; or every conversations.replies page of one
+// queued thread. The cursor holds the walk, so a restart resumes it
+// with no gap, and never holds a Slack paging cursor.
+//
+//   - Backfill (a conversation with no cursor): the walk reads the full
+//     history and queues every thread parent it finds, whatever its age,
+//     for all its replies. Roots inside the thread horizon get a thread
+//     mark. The newest history ts it read becomes the conversation's
+//     high-water mark, and CaughtUp ends the backfill.
+//   - Every later cycle (a steady-state pass): the walk re-reads the
+//     newest D (thread_reread_window), extended back to the high-water
+//     mark when that is older (catch-up after downtime). It emits only
+//     messages recall has not fetched: top-level messages newer than
+//     the high-water mark, with all their replies; replies newer than a
+//     root's mark, fetched only for a parent inside D whose
+//     latest_reply moved past the mark (or that has replies and no
+//     mark, as a message that gains its first reply: core re-keys it
+//     as a root, which is not an edit); and a reply also sent to the
+//     channel whose root lies before D, unless the root's mark covers
+//     it. It never re-delivers a message recall fetched, so an edit or
+//     delete is not seen here: that is a later rescan's (SR-5.4). A
+//     parent older than D is not followed, and the marks of roots older
+//     than the horizon are pruned: replies to them are not tracked after
+//     backfill, the documented horizon gap.
+//
+// A root's mark is the newest reply fetched in its thread, skipped
+// replies included (a thread whose newest reply is a skip-list or
+// file-only message would otherwise be fetched again every cycle). When
+// a whole-thread fetch finds no reply as new as the parent's
+// latest_reply (those replies were deleted) or Slack no longer has the
+// thread (thread_not_found), the mark is that latest_reply, for the
+// same reason; no reply up to it exists to store. It is returned with
+// the page that emits the replies before it, and the runner records it
+// only after that page is stored, so it never passes a reply recall
+// could store and has not. Thread state is read through
+// core (ingest.ThreadTracker, ingest.ThreadState); this package never
+// sees the store.
+//
+// # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
+//
+// Poster reports come from users.info for a user ID and bots.info for a
+// bot ID (B…) (posters.go). A user's name follows the precedence
+// display name, then real name, then username, skipping empty and
+// whitespace-only values (none is an unknown name); is_bot gives the bot
+// flag and deleted gives gone. A bot ID is reported with the bot's name,
+// the bot flag true and gone from its deleted flag. A failed user
+// lookup reports nothing for that ID: never a made-up name or flag. A
+// failed bot lookup still reports the bot ID with the bot flag true
+// (the B prefix is Slack's own type tag), no name and gone unknown. A
+// name embedded in a message (its user_profile, a mention's label) is
+// never used.
+//
+// The answers form an in-memory directory of current names, which the
+// author and mention steps read. An ID is looked up only when the
+// directory has no answer for it (once per ID while the process runs)
+// or at a full poster refresh, which looks every requested ID up again
+// so a rename shows from that refresh on. A failed lookup is not
+// repeated within the cycle. Steady state therefore costs a users.info
+// or bots.info request only for an ID new to the directory, and one per
+// known poster per poster refresh period.
+//
+// A message's author (mapping.go): its `user` when set, even with a
+// `bot_id` too; for a message with only a `bot_id`, the bot's user when
+// bots.info reports one, else the bot ID itself (poster
+// `<instance>:B…`, reported with the bot flag true); for a message
+// with neither, which is not skipped and so is fetched and stored like
+// any other, UnattributedAuthor. Its author name at ingest is the
+// author's current name in the directory when the connector emits it,
+// so a backfilled message carries the name at backfill time, never an
+// embedded profile; a failed lookup leaves it absent, never a raw ID.
+//
+// Mentions (mentions.go): the connector is an ingest.MessageRenderer.
+// Core calls RenderMessage only for a message that is new to recall or
+// whose raw text changed, and keeps hashing the raw text; the step
+// renders each `<@U…>` or `<@U…|label>` as `@<current name>`, looking up
+// an unknown user through users.info first, and leaves the raw mention
+// only when the user has no name (a failed lookup). The mentioned IDs
+// travel in ingest.Message.MentionIDs. A renamed mentioned poster
+// therefore causes no edit, no re-render and no lookup.
+//
+// A lookup that fails for a reason that says nothing about the ID (the
+// token refused, Slack or the network failing, rate limited, the call
+// cut short) fails the page that carries the message instead, so it is
+// fetched again in a later cycle: an author or a rendered text, once
+// stored, is not revisited. In a poster refresh it fails the whole
+// Posters call with its class, so the runner keeps the observed posters
+// and retries the refresh (a full one included) next cycle.
+//
+// # Membership (SR-5.5)
+//
+// Membership is read with conversations.members, following its paging
+// cursor to the last page, and reported complete (membership.go). A
+// failure on any page reports nothing: the runner records a failed
+// snapshot attempt with its class and leaves the rows unchanged.
+//
+// # Package rules
+//
+// The package imports nothing from internal/store (SR-4.1) and reads no
+// file and no environment variable: its token provider, base URL and
+// clock are passed in. Later Slack work (DM discovery, rescans) lives
+// here too, and calls Slack only through Client.
+package slackconn

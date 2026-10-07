@@ -110,11 +110,48 @@
 //   - Gate closes and opens the ingest gate; Item and Items read the
 //     stored items.
 //
+// # The Slack harness
+//
+// slack_harness.go is the one setup of every Slack connector test,
+// against the fake Slack Web API (testkit/fakeslack). Load with
+// Options.Slack (a SlackOptions) builds one slack instance from
+// ConnectorsSlack (SlackOptions.Instance adds SlackInstanceOption
+// values), starts the fake with a run-time user token on the harness
+// TestClock, writes the token (or SlackOptions.Token, or none with
+// NoToken) to a test-owned secrets file under the token key, runs
+// SlackOptions.Cycles in-process cycles through the cycle runner and the
+// real core sink, and sets Handle.Slack to the SlackHarness: Cycle,
+// Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
+// reads Health, Conversations, IngestState, StoredCount, Items,
+// Lexical (under OpenVisibility), Status(tb, caller) (core's status
+// scoping over serve's own availability probes, on the harness clock,
+// for any caller declaration), AdminStatus (Status for the run-time
+// admin secret) and RequestCounts (the instance's recorded per-method
+// request figures over the last 60 minutes, as admin status reads
+// them); Fake, Connector (its Client's counts and Owner) and Clock are
+// exposed. SlackOptions.Client adjusts the Web API client's
+// configuration, and SlackOptions.RequestClockStep makes each request
+// advance the clock, so the backfill budget can end a cycle.
+// StartSlackServe runs the same instance in a real serve pointed at the
+// fake through ServeOptions.ConnectorBaseURL, the only way a
+// test-spawned serve gets the connector base-URL override
+// (sanitisedServeEnv strips an inherited one); SlackServe.Restart(tb)
+// stops that serve and starts a new one over the same state directory,
+// fake and secrets file. Both take additive options for later Epics.
+//
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
 // connector contract over Go values, and ConnectorRig wires the
 // connector core over an empty store with a TestClock and a switchable
-// ingest gate.
+// ingest gate. FakeRenderer is a scripted render step
+// (ingest.MessageRenderer) that logs each call, for core.WithRenderer;
+// FakeRenderingConnector is a FakeConnector with one, for the runner.
+// The fake also scripts the runner's optional hooks: rate-limit reports
+// (SetRateLimit), a cycle condition (SetCondition) and request counts
+// (WithFakeRequestCounts, AddRequests; CountedRequests totals every
+// request counted, taken or not); FakeReauthConnector
+// (NewFakeReauthConnector) adds the re-authentication hook, and
+// SetCallHook lets a test read state in the middle of a cycle.
 //
 // # The connectors.yaml fixture family
 //
@@ -127,9 +164,19 @@
 // ConnectorsWithSettings, ConnectorsWithCycleOnly, ConnectorsSingleCycle
 // and ConnectorsMultiCycle (a chosen cycle_interval, such as
 // ConnectorsServeCycleInterval) and ConnectorsRenamed.
+// connectors_slack_fixture.go adds the Slack kind: ConnectorsSlack is
+// one slack instance (ConnectorsInstanceWork, the fake Slack Web API's
+// public and private channels, SecretsTokenKey) changed by additive
+// SlackInstanceOption values (SlackChannels, SlackTokenKey,
+// SlackThreadHorizon, SlackThreadRereadWindow, SlackDisabled,
+// SlackCycleInterval, and SlackExtra for keys a later Epic adds), and
+// SlackInstanceSpec renders any other slack entry.
 // Every invalid variant is available by name as a ConnectorsInvalid*
 // builder, one per file-level config.ConnectorsConfigProblem kind plus
-// an unknown key inside an entry and a slack-kind entry, and all of
+// an unknown key inside an entry and one per slack-key rule (no
+// token_key, a malformed channel ID, a malformed or admin token_key, a
+// malformed thread_horizon, a non-positive thread_reread_window, and
+// thread_reread_window longer than thread_horizon), and all of
 // them are listed by AllConnectorsInvalidFixtures. Each records the
 // Problem and schema Key config reports for it and the Planted values
 // no error or status text may contain (registered in the SR-10.1
@@ -308,6 +355,35 @@
 // AllPosterFilterIDLiterals and AllPosterFilterTextLiterals. Parity runs
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
+//
+// # The fake Slack Web API and run-time tokens
+//
+// The fake Slack Web API (SR-18.4) is the leaf package
+// testkit/fakeslack, which imports only the standard library so the
+// Slack packages' own tests, which cannot import testkit, can use it
+// too. Every Slack connector test talks to it; an untagged test never
+// dials real Slack or the network (SR-18.1). fakeslack.Start(tb,
+// fakeslack.Options{Token, Now, PageSize, Scenario}) starts it and
+// registers its Close; Now is the test's TestClock.Now, from which
+// every message ts, phase reveal and request-log time is read. The
+// fake's package comment is the reference for its served methods,
+// scenario families, controls, fault injection (429 with Retry-After,
+// 5xx, token revocation, per-conversation errors), observation points
+// (per-method counters, request log, users.info asked IDs) and how to
+// extend it. Its fixture literals are registered in the SR-10.1
+// deny-set (fakeslack.AllIDLiterals and fakeslack.AllTextLiterals), so
+// tests outside testkit name them only through the fake's constants.
+//
+// Token-shaped values exist only at run time (slack_tokens.go):
+// NewSlackUserToken returns a fresh user token, and
+// NewSlackWrongShapeToken one of the shapes in SlackWrongShapes that
+// the connector's structural check rejects; both are TestSecret values.
+// A secrets file carries them through SecretsFixture.Tokens (keys
+// SecretsTokenKey and SecretsTokenKeyOther); WrittenSecrets.Token reads
+// one back and WrittenSecrets.RotateToken replaces one in place, keeping
+// the file's mode. The fake holds no token constant: a test hands it
+// the run-time value with Reveal, and AcceptToken and RevokeToken change
+// what it accepts.
 //
 // # Parallel isolation
 //

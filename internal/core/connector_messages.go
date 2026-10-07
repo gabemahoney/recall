@@ -28,6 +28,21 @@ package core
 // A deleted item leaves no trace (no tombstone), so a message whose
 // item was deleted is new again when re-delivered, exactly once.
 //
+// # Rendering (SR-4.2, SR-5.5)
+//
+// The text an item stores (and an edit's new text) is the message's
+// SearchText, or its raw Text when SearchText is empty, unless the
+// instance has a render step (WithRenderer, the connector's
+// ingest.MessageRenderer): then it is the step's text. The step runs
+// only where a store write follows: for a new message with an unknown
+// ID, and for a new message or edit of a known ID whose raw-text hash
+// differs from the stored one, after the ingest gate admitted the
+// message and before the transaction. An unchanged re-delivery, an
+// edit or delete of an unknown ID and a delete never invoke it. The
+// hash is always of the raw Text, so a change the step alone would see
+// (a referenced poster's rename) is never an edit. A step error writes
+// nothing and is returned as is.
+//
 // # Item metadata (SR-4.5)
 //
 // A new connector item's metadata_json holds the source-neutral keys
@@ -139,6 +154,8 @@ func RawTextHash(rawText string) string {
 //     required field or carrying an invalid ID;
 //   - ErrConversationNotIncluded for a conversation that is unknown or
 //     not included: nothing was written and no poster created;
+//   - the instance's render step's error (WithRenderer), as it
+//     returned it: nothing was written;
 //   - any other error is a store failure.
 func (ci *ConnectorInstance) ApplyMessage(ctx context.Context, externalID string, m ingest.Message) (MessageOutcome, error) {
 	return ci.cc.sink.emitConnectorMessage(ctx, ci, externalID, m)
@@ -203,6 +220,11 @@ func (c *IngestSink) createConnectorItem(ctx context.Context, ci *ConnectorInsta
 		return "", err
 	}
 
+	text, err := ci.render(ctx, m)
+	if err != nil {
+		return "", err
+	}
+
 	payload := mustJSON(newItemPayload{Source: fields.Source, ExternalID: externalID})
 	_, err = c.s.InsertConnectorItem(ctx, store.ConnectorItemInsert{
 		Item: coretype.Item{
@@ -212,7 +234,7 @@ func (c *IngestSink) createConnectorItem(ctx context.Context, ci *ConnectorInsta
 			Timestamp:    m.Timestamp,
 			Author:       fields.Author,
 			SourceRef:    m.SourceRef,
-			Text:         searchText(m),
+			Text:         text,
 			MetadataJSON: connectorMetadata(conv, thread.key, mentions, m.AuthorName),
 		},
 		ConversationRef: conv.Ref,
@@ -244,7 +266,10 @@ func (c *IngestSink) editConnectorItem(ctx context.Context, ci *ConnectorInstanc
 	if err != nil {
 		return "", err
 	}
-	text := searchText(m)
+	text, err := ci.render(ctx, m)
+	if err != nil {
+		return "", err
+	}
 	edit := store.ConnectorEdit{ItemID: existing.ItemID, RawTextHash: hash, Posters: mentions}
 	outcome := MessageEdited
 	if existing.RawTextHash == "" && existing.Text == text {
@@ -416,11 +441,31 @@ func validateMentions(ci *ConnectorInstance, ids []string) error {
 	return nil
 }
 
-// searchText is the text an item stores: SearchText, or the raw text
-// when the connector gives none.
+// searchText is the text an item stores without a render step:
+// SearchText, or the raw text when the connector gives none.
 func searchText(m ingest.Message) string {
 	if m.SearchText != "" {
 		return m.SearchText
 	}
 	return m.Text
+}
+
+// render returns the text a new or changed message stores (see
+// "Rendering" in the file comment): the instance's render step's text
+// when it has one and the step returns non-empty text, else
+// searchText. Callers invoke it only for a message the gate admitted
+// that is new or whose raw-text hash changed. A render error is
+// returned as is, so its class reaches the runner; nothing is stored.
+func (ci *ConnectorInstance) render(ctx context.Context, m ingest.Message) (string, error) {
+	if ci.renderer == nil {
+		return searchText(m), nil
+	}
+	text, err := ci.renderer.RenderMessage(ctx, m)
+	if err != nil {
+		return "", err
+	}
+	if text == "" {
+		return searchText(m), nil
+	}
+	return text, nil
 }

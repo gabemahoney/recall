@@ -14,9 +14,12 @@ package testkit
 // and the renamed variant (the same source under
 // another name) for the name-permanence case.
 //
+// The Slack-kind variants (a valid slack instance and one invalid
+// variant per slack-key rule) are in connectors_slack_fixture.go.
+//
 // Invalid variants: one builder per file-level problem kind of
-// config.ConnectorsConfigProblem (plus an unknown key inside an entry
-// and a slack-kind entry). A cycle_interval not below membership_max_age
+// config.ConnectorsConfigProblem (plus an unknown key inside an entry).
+// A cycle_interval not below membership_max_age
 // is not a problem of this file alone but of the pair with
 // visibility.yaml: its fixtures are the cross-file pairs
 // (AllConfigPairInvalidFixtures, visibility_config_fixture.go). Each fixture records the problem kind and
@@ -434,17 +437,6 @@ func ConnectorsInvalidUnknownKind() ConnectorsFixture {
 	}, ConnectorsPlantUnknownKind, ConnectorsPlantSourcePath)
 }
 
-// ConnectorsInvalidSlackKind has an entry of kind slack, an unknown
-// kind until the Slack connector exists.
-func ConnectorsInvalidSlackKind() ConnectorsFixture {
-	return connectorsInvalid("slack-kind", config.ConnectorsConfigUnknownKind, connectorsEntryKey(0, connectorsKeyKind), ConnectorsSpec{
-		Instances: []ConnectorsInstanceSpec{{Name: ConnectorsPlantSlackKindName, Kind: connectorsSlackKind}},
-	}, ConnectorsPlantSlackKindName)
-}
-
-// connectorsSlackKind is the kind the Slack connector will have.
-const connectorsSlackKind = "slack"
-
 // ConnectorsInvalidRelativePath has a jsonl entry with a relative path.
 func ConnectorsInvalidRelativePath() ConnectorsFixture {
 	in := connectorsPlantedEntry(ConnectorsInstanceWork)
@@ -528,16 +520,22 @@ func AllConnectorsInvalidFixtures() []ConnectorsFixture {
 		ConnectorsInvalidWrongType(),
 		ConnectorsInvalidEmptyValue(),
 		ConnectorsInvalidRequiredKeyMissing(),
+		ConnectorsInvalidSlackTokenKeyMissing(),
 		ConnectorsInvalidUnknownKind(),
-		ConnectorsInvalidSlackKind(),
 		ConnectorsInvalidRelativePath(),
 		ConnectorsInvalidMalformedName(),
 		ConnectorsInvalidReservedName(),
 		ConnectorsInvalidDuplicateName(),
+		ConnectorsInvalidSlackChannelID(),
+		ConnectorsInvalidSlackTokenKeyMalformed(),
+		ConnectorsInvalidSlackTokenKeyAdmin(),
 		ConnectorsInvalidMalformedDuration(),
+		ConnectorsInvalidSlackHorizonMalformed(),
 		ConnectorsInvalidNonPositiveDuration(),
+		ConnectorsInvalidSlackRereadNonPositive(),
 		ConnectorsInvalidCycleBelowMinimum(),
 		ConnectorsInvalidBudgetNotBelowCycle(),
+		ConnectorsInvalidSlackRereadOverHorizon(),
 	}
 }
 

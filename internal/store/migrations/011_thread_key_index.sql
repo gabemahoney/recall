@@ -1,0 +1,65 @@
+-- 011_thread_key_index.sql — find the items of a conversation that carry
+-- a given thread key without reading the conversation (SR-4.5, SR-2.1).
+--
+-- One new partial expression index on items. No existing table, index
+-- or trigger is changed; every existing row keeps its bytes.
+--
+--   items_by_thread_key  connector items that carry a thread key, by
+--                        (source, scope, thread key).
+--
+-- # Why
+--
+-- The connector message path asks, for every new message that names no
+-- thread root, whether a stored item of the same (source, scope) already
+-- carries the message's ID as its thread key (store.ThreadKeyHasReply),
+-- and a root stored after its replies dissolves the chunks of exactly
+-- those items (store.regroupThreadTx). Before this migration both
+-- statements searched the (source, scope) prefix of an items index and
+-- read the metadata of every item in the conversation: O(items in the
+-- conversation) per new message, so O(n²) for a conversation's backfill.
+-- With the index each is one index search on (source, scope, key),
+-- whatever the size of the conversation.
+--
+-- The key is json_extract(metadata_json, '$.thread_key'), the source-
+-- neutral thread key the connector path writes (coretype.MetaThreadKey).
+-- The index is partial: only rows whose metadata is valid JSON and
+-- carries a thread key have an entry, so
+--
+--   • an item whose metadata is not JSON (tolerated: items.metadata_json
+--     has no CHECK) is never passed to json_extract, which would raise
+--     an error and fail the insert; the WHERE is evaluated first and
+--     json_valid() comes first in it;
+--   • legacy items and unthreaded connector items add no entries.
+--
+-- A dedicated column was not chosen: the key would then be written in
+-- two places (the column and metadata_json), on insert and on the
+-- late-root re-key, and could drift; the expression index derives from
+-- the one stored value and needs no write path of its own.
+--
+-- # DELIBERATELY UNENFORCED CONSTRAINTS (application-enforced)
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: SQLite uses an expression index
+-- only for a statement whose expression is identical to the indexed one,
+-- and a partial index only for a statement whose WHERE implies the
+-- index's WHERE. Every statement that looks items up by thread key
+-- (thread_keys.go) therefore spells the JSON path as the literal
+-- '$.thread_key', never a bound parameter, and keeps the term
+-- json_valid(metadata_json) verbatim. A statement that drifts from this
+-- still answers correctly but scans the conversation again; the store's
+-- EXPLAIN QUERY PLAN test pins both statements to this index.
+--
+-- DELIBERATELY UNENFORCED CONSTRAINT: items rows are never written with
+-- INSERT OR REPLACE (or any REPLACE conflict resolution), as 010
+-- records. This index adds nothing to that rule and relies on nothing
+-- beyond it: SQLite maintains index entries on every write.
+--
+-- # Re-running
+--
+-- The index is created IF NOT EXISTS, so running this migration again
+-- over its own objects (a database whose user_version was set back below
+-- 11) leaves the same schema.
+
+CREATE INDEX IF NOT EXISTS items_by_thread_key
+    ON items(source, scope, json_extract(metadata_json, '$.thread_key'))
+    WHERE json_valid(metadata_json)
+      AND json_extract(metadata_json, '$.thread_key') IS NOT NULL;

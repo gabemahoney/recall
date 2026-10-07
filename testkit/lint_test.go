@@ -31,6 +31,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // textFragmentPrefixLen is the number of leading runes taken from
@@ -262,6 +264,16 @@ func buildDenySet(t *testing.T) []string {
 	// SR-18.2: the membership seed (membership_seed.go). Its native IDs,
 	// bulk prefixes and name stem; never a generic instance name.
 	for _, s := range AllMembershipSeedLiterals {
+		set[s] = struct{}{}
+	}
+	// SR-18.4: the fake Slack Web API's fixture (testkit/fakeslack
+	// constants.go). Its placeholder IDs, and the stem every user, bot,
+	// conversation and team name and every message text carries, in
+	// both cases; never the instance or a protocol constant.
+	for _, s := range fakeslack.AllIDLiterals {
+		set[s] = struct{}{}
+	}
+	for _, s := range fakeslack.AllTextLiterals {
 		set[s] = struct{}{}
 	}
 

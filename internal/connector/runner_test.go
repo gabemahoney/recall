@@ -7,10 +7,13 @@ package connector_test
 // changed-poster report merged in), the backfill budget, shared
 // cursors and catch-up across a restart, a page that leaves the
 // cursor unchanged, per-conversation and per-instance error isolation
-// over every error class, failed and partial membership reads, a read
+// over every error class but auth (which stops the cycle:
+// runner_recovery_test.go), failed and partial membership reads, a read
 // that fails part-way, the ingest gate, ingest with no sidecar, the
 // connector's own external-ID composition reaching the late-root re-key,
-// and the loop entry points.
+// a thread-tracking connector's read side and page marks (recorded
+// only once every message of the page is stored), and the loop entry
+// points.
 //
 // Not here: what a message does to the store (internal/core/
 // connector_messages_test.go) and the poster and membership rules
@@ -440,10 +443,14 @@ func TestCycle_CatchUpAfterRestart(t *testing.T) {
 }
 
 // TestCycle_ErrorsAreIsolatedForEveryClass is the SR-4.3 table: every
-// error class, raised by every contract method, is recorded as that
-// conversation's or that instance's last error, and never stops the
-// other conversation or the other instance. A failed backfill page is
-// not counted in the report's BackfillPages.
+// error class but auth, raised by every contract method, is recorded as
+// that conversation's or that instance's last error, and never stops the
+// other conversation or the other instance (a conversation's
+// rate_limited failure also marks its own instance rate limited, never
+// the other instance). A failed backfill page is
+// not counted in the report's BackfillPages. An auth failure of any
+// method stops the instance's cycle instead
+// (TestCycle_AuthFailureStopsTheRestOfTheCycle).
 func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 	type scope int
 	const (
@@ -464,6 +471,9 @@ func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 	}
 	for _, op := range ops {
 		for _, class := range ingest.ErrorClasses() {
+			if class == ingest.ClassAuth {
+				continue
+			}
 			t.Run(string(op.op)+"/"+string(class), func(t *testing.T) {
 				ctx := context.Background()
 				rig := testkit.NewConnectorRig(t)
@@ -499,7 +509,16 @@ func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 				h := health(t, ci)
 				switch op.scope {
 				case perConversation:
-					if h.State == string(class) {
+					if class == ingest.ClassRateLimited {
+						// A source limits the instance, not one
+						// conversation: the failure stays A's (below) and
+						// also marks this instance, never the other one
+						// (runner_recovery_test.go pins the mark).
+						if !h.RateLimited || !reps[0].RateLimited || reps[0].InstanceError != nil || reps[1].RateLimited {
+							t.Fatalf("health %+v, reports limited %v / other %v, instance error %v; want this instance marked, the other not, no instance error",
+								h, reps[0].RateLimited, reps[1].RateLimited, reps[0].InstanceError)
+						}
+					} else if h.State == string(class) {
 						t.Fatalf("instance health = %q: a conversation failure became instance-wide", h.State)
 					}
 					if op.op == testkit.FakeOpFetch {
@@ -693,7 +712,9 @@ func TestCycle_MembershipFailureWithAndWithoutAPartialReport(t *testing.T) {
 			succeeded := rig.Clock.Now()
 
 			rig.Clock.Advance(time.Minute)
-			cause := ingest.NewError(ingest.ClassRateLimited, "")
+			// A class that does not mark the instance (a rate_limited
+			// failure would; runner_recovery_test.go).
+			cause := ingest.NewError(ingest.ClassSourceUnavailable, "")
 			fake.SetMembershipFailure(convA, tc.partial, cause)
 			fake.TakeCalls()
 			rep := r.Cycle(ctx)
@@ -708,7 +729,7 @@ func TestCycle_MembershipFailureWithAndWithoutAPartialReport(t *testing.T) {
 			snap, _, err := ci.MembershipSnapshot(ctx, convA)
 			want := core.MembershipSnapshot{
 				ConversationRef: testkit.ContractConversationRef, LastSuccessfulAt: succeeded, Complete: true,
-				LastAttemptAt: rig.Clock.Now(), LastErrorClass: string(ingest.ClassRateLimited),
+				LastAttemptAt: rig.Clock.Now(), LastErrorClass: string(ingest.ClassSourceUnavailable),
 			}
 			if err != nil || !reflect.DeepEqual(snap, want) {
 				t.Fatalf("snapshot of A = %+v (err %v), want %+v", snap, err, want)
@@ -891,6 +912,162 @@ func TestCycle_ReplyFindsItsRootThroughTheConnectorsExternalIDs(t *testing.T) {
 	}
 	if got := meta[coretype.MetaThreadKey]; got != root.ID {
 		t.Fatalf("root thread key = %v, want its own ID %s after its reply", got, root.ID)
+	}
+}
+
+// threadTrackingFake is the scripted fake with the optional
+// ingest.ThreadTracker: it keeps the read side the runner hands it,
+// counting the hand-overs, and returns with each page the marks
+// scripted for the cursor the page was fetched from.
+type threadTrackingFake struct {
+	*testkit.FakeConnector
+	state     ingest.ThreadState
+	handovers int
+	marks     map[string][]ingest.ThreadMark
+}
+
+func (f *threadTrackingFake) UseThreadState(s ingest.ThreadState) {
+	f.state = s
+	f.handovers++
+}
+
+func (f *threadTrackingFake) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
+	res, err := f.FakeConnector.Fetch(ctx, conversationID, cursor)
+	if err == nil {
+		res.ThreadMarks = f.marks[cursor]
+	}
+	return res, err
+}
+
+// trackedRoots reads, through the read side the runner handed the
+// connector, the root IDs of conv's marks.
+func trackedRoots(t *testing.T, f *threadTrackingFake, conv string) []string {
+	t.Helper()
+	ms, err := f.state.ThreadMarks(context.Background(), conv, time.Unix(0, 0), testkit.ContractEpoch.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ThreadMarks(%s): %v", conv, err)
+	}
+	roots := []string{}
+	for _, m := range ms {
+		roots = append(roots, m.RootID)
+	}
+	return roots
+}
+
+// TestCycle_PageMarksAreRecordedOnlyOnceThePageIsStored: the runner
+// hands a thread-tracking connector core's read side once, when it is
+// built (again after a restart), and records a page's thread marks with
+// its cursor only once every message of the page is stored. A page cut
+// short after its first message is stored (the gate closing, a message
+// the core cannot take), a failed fetch, and a page whose marks core
+// refuses each record no mark and leave the cursor; the next clean
+// cycle records every page's marks, which the read side then returns,
+// also after a restart.
+func TestCycle_PageMarksAreRecordedOnlyOnceThePageIsStored(t *testing.T) {
+	ctx := context.Background()
+	id := testkit.ContractMessageID
+	mark := func(root, reply int) ingest.ThreadMark {
+		return ingest.ThreadMark{
+			RootID: id(root), RootTime: testkit.ContractEpoch.Add(time.Duration(root) * time.Second),
+			LatestReplyID: id(reply), LatestReplyTime: testkit.ContractEpoch.Add(time.Duration(reply) * time.Second),
+		}
+	}
+	rig := testkit.NewConnectorRig(t)
+	// cutAt, when set, is the message whose external ID cuts its page
+	// short: by closing the gate, or by failing.
+	var cutAt string
+	var cutByGate bool
+	externalIDs := func(conv, msg string) (string, error) {
+		if msg == cutAt {
+			if cutByGate {
+				rig.Gate.Close()
+			} else {
+				return "", ingest.NewError(ingest.ClassMalformedSource, "test: message refused")
+			}
+		}
+		return testkit.FakeExternalID(conv, msg), nil
+	}
+	fake := &threadTrackingFake{
+		FakeConnector: testkit.NewFakeConnector(testkit.WithFakeExternalIDs(externalIDs)),
+		marks: map[string][]ingest.ThreadMark{
+			"":                    {mark(1, 2)},
+			testkit.FakeCursor(2): {mark(3, 4)},
+		},
+	}
+	fake.SetConversations(testkit.FakeConversation(convA))
+	appendMessages(fake.FakeConnector, convA, userA, 1, 4) // two pages
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	if fake.handovers != 1 || fake.state == nil {
+		t.Fatalf("read side handed over %d times before any cycle, want once", fake.handovers)
+	}
+	if got := trackedRoots(t, fake, convA); len(got) != 0 {
+		t.Fatalf("marks before any cycle = %v, want none", got)
+	}
+
+	refused := []struct {
+		name   string
+		before func()
+		after  func()
+		stored int64             // items stored once the step's cycle ends
+		class  ingest.ErrorClass // the conversation's error; none when gated
+	}{
+		{"the gate closes before the page's second message",
+			func() { cutAt, cutByGate = id(2), true },
+			func() { cutAt = ""; rig.Gate.Open() }, 1, ""},
+		{"core refuses the page's second message",
+			func() { cutAt, cutByGate = id(2), false },
+			func() { cutAt = "" }, 1, ingest.ClassMalformedSource},
+		{"the fetch fails",
+			func() {
+				fake.SetError(testkit.FakeOpFetch, convA, ingest.NewError(ingest.ClassSourceUnavailable, "test: fetch failed"))
+			},
+			func() { fake.SetError(testkit.FakeOpFetch, convA, nil) }, 1, ingest.ClassSourceUnavailable},
+		{"core refuses the page's marks",
+			func() { fake.marks[""] = []ingest.ThreadMark{mark(1, 2), {RootID: id(5)}} },
+			func() { fake.marks[""] = []ingest.ThreadMark{mark(1, 2)} }, 2, ingest.ClassMalformedSource},
+	}
+	for _, step := range refused {
+		t.Run(step.name, func(t *testing.T) {
+			step.before()
+			rep := r.Cycle(ctx)
+			step.after()
+			if rep.Gated != (step.class == "") {
+				t.Fatalf("report Gated = %v, want %v", rep.Gated, step.class == "")
+			}
+			if got := ingest.ClassOf(rep.ConversationErrors[convA]); got != step.class {
+				t.Fatalf("conversation error class %q (%v), want %q", got, rep.ConversationErrors[convA], step.class)
+			}
+			if n := countItems(t, rig, testkit.ContractInstance); n != step.stored {
+				t.Fatalf("stored items = %d, want %d", n, step.stored)
+			}
+			if got := trackedRoots(t, fake, convA); len(got) != 0 {
+				t.Fatalf("marks = %v, want none: the page was not stored whole", got)
+			}
+			if st := ingestState(t, r.Instance(), convA); st.Cursor != "" {
+				t.Fatalf("cursor = %q, want none: the page was not stored whole", st.Cursor)
+			}
+		})
+	}
+
+	rep := r.Cycle(ctx)
+	if len(rep.ConversationErrors) != 0 || rep.Gated {
+		t.Fatalf("clean cycle: errors %v, gated %v", rep.ConversationErrors, rep.Gated)
+	}
+	want := []string{id(1), id(3)}
+	if got := trackedRoots(t, fake, convA); !reflect.DeepEqual(got, want) {
+		t.Fatalf("marks after a clean cycle = %v, want %v", got, want)
+	}
+	if st := ingestState(t, r.Instance(), convA); st.Cursor != testkit.FakeCursor(4) || !st.BackfillComplete {
+		t.Fatalf("ingest state after a clean cycle = %+v, want caught up at %q", st, testkit.FakeCursor(4))
+	}
+
+	rig.Restart(t)
+	newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	if fake.handovers != 2 {
+		t.Fatalf("read side handed over %d times after a restart, want 2", fake.handovers)
+	}
+	if got := trackedRoots(t, fake, convA); !reflect.DeepEqual(got, want) {
+		t.Fatalf("marks after a restart = %v, want %v", got, want)
 	}
 }
 

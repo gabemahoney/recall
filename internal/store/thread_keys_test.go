@@ -21,7 +21,16 @@ package store_test
 //     replies' metadata, FTS rows and item vectors are kept; no pending
 //     row is written; a failure while dissolving rolls back the root's
 //     insert and every chunk already dissolved;
-//   - ThreadKeyHasReply tolerating stored metadata that is not JSON.
+//   - ThreadKeyHasReply tolerating stored metadata that is not JSON;
+//   - migration 011's thread-key index (items_by_thread_key): both
+//     thread-key lookups, read from thread_keys.go itself, are one
+//     search of the index on (source, scope, key), also after ANALYZE
+//     over a populated conversation; ThreadKeyHasReply answers as the
+//     pre-011 statement (bound JSON path, no index) does, for a reply,
+//     an item with no thread key, metadata that is not JSON or not an
+//     object, and another conversation or instance; and items whose
+//     metadata is not JSON (outside the partial index) are inserted,
+//     updated in and out of it and deleted, with the index consistent.
 //
 // Not here (internal/core/connector_threads_test.go, through
 // ApplyMessage): the thread keys the message path decides, with
@@ -38,7 +47,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -422,5 +435,280 @@ func TestThreadKeyHasReply_IgnoresMetadataThatIsNotJSON(t *testing.T) {
 		testkit.ContractMessageID(1))
 	if err != nil || got {
 		t.Fatalf("ThreadKeyHasReply = %v, %v; want false, nil", got, err)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 011: the thread-key index (items_by_thread_key).
+// ---------------------------------------------------------------------
+
+// tkIndex is the partial expression index migration 011 adds.
+const tkIndex = "items_by_thread_key"
+
+// tkStatements returns the SQL text of the two thread-key lookups as
+// thread_keys.go spells them, read from the source file so the plan
+// test pins the statements the store runs, not a copy that could
+// drift: ThreadKeyHasReply's QueryRowContext statement and
+// regroupThreadTx's QueryContext statement. Each must be a constant
+// expression of string literals, package constants of thread_keys.go
+// and coretype.MetaThreadKey; anything else fails the test, naming the
+// expression.
+func tkStatements(t *testing.T) map[string]string {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "thread_keys.go", nil, parser.SkipObjectResolution)
+	must(t, err, "parse thread_keys.go")
+	consts := map[string]ast.Expr{}
+	for _, d := range f.Decls {
+		if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.CONST {
+			for _, sp := range g.Specs {
+				vs := sp.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if i < len(vs.Values) {
+						consts[n.Name] = vs.Values[i]
+					}
+				}
+			}
+		}
+	}
+	selectors := map[string]string{"coretype.MetaThreadKey": coretype.MetaThreadKey}
+	var eval func(e ast.Expr) (string, error)
+	eval = func(e ast.Expr) (string, error) {
+		switch x := e.(type) {
+		case *ast.BasicLit:
+			if x.Kind == token.STRING {
+				return strconv.Unquote(x.Value)
+			}
+		case *ast.ParenExpr:
+			return eval(x.X)
+		case *ast.BinaryExpr:
+			if x.Op == token.ADD {
+				l, err := eval(x.X)
+				if err != nil {
+					return "", err
+				}
+				r, err := eval(x.Y)
+				return l + r, err
+			}
+		case *ast.Ident:
+			if v, ok := consts[x.Name]; ok {
+				return eval(v)
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := x.X.(*ast.Ident); ok {
+				if v, ok := selectors[pkg.Name+"."+x.Sel.Name]; ok {
+					return v, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("not a constant string expression at %s", fset.Position(e.Pos()))
+	}
+	want := map[string]string{"ThreadKeyHasReply": "QueryRowContext", "regroupThreadTx": "QueryContext"}
+	out := map[string]string{}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || want[fn.Name.Name] == "" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 2 {
+				return true
+			}
+			if sel, ok := call.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != want[fn.Name.Name] {
+				return true
+			}
+			if _, done := out[fn.Name.Name]; done {
+				t.Fatalf("%s makes more than one %s call; tkStatements cannot tell which is the thread-key lookup", fn.Name.Name, want[fn.Name.Name])
+			}
+			q, err := eval(call.Args[1])
+			if err != nil {
+				t.Fatalf("%s statement: %v", fn.Name.Name, err)
+			}
+			out[fn.Name.Name] = q
+			return true
+		})
+	}
+	for name, method := range want {
+		if out[name] == "" {
+			t.Fatalf("thread_keys.go: no %s call found in %s", method, name)
+		}
+	}
+	return out
+}
+
+// tkPlan returns the EXPLAIN QUERY PLAN detail lines of query, with a
+// placeholder value bound to each parameter.
+func tkPlan(t *testing.T, s *store.Store, query string) []string {
+	t.Helper()
+	args := make([]any, strings.Count(query, "?"))
+	for i := range args {
+		args[i] = testkit.ContractMessageNative
+	}
+	rows, err := s.DB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+query, args...)
+	must(t, err, "EXPLAIN QUERY PLAN")
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		must(t, rows.Scan(&id, &parent, &notUsed, &detail), "scan plan row")
+		plan = append(plan, detail)
+	}
+	must(t, rows.Err(), "plan rows")
+	return plan
+}
+
+// tkPopulate stores n items in the primary conversation: every fifth a
+// reply keyed with message 1's ID, every seventh metadata that is not
+// JSON, the rest unkeyed connector items.
+func tkPopulate(t *testing.T, s *store.Store, n int) {
+	t.Helper()
+	for i := 1; i <= n; i++ {
+		meta := connectorMeta(t)
+		switch {
+		case i%5 == 0:
+			meta = keyedMeta(t, testkit.ContractMessageID(1))
+		case i%7 == 0:
+			meta = testkit.ContractMessageText
+		}
+		rkItem(t, s, i+1, meta, testkit.ContractMessageTextOther)
+	}
+}
+
+// TestThreadKeyLookups_SearchTheThreadKeyIndex pins both thread-key
+// lookups to migration 011's index (the 011 header's unenforced
+// constraint): each statement's plan is exactly one search of
+// items_by_thread_key with source, scope and the key all bound, and
+// items is never scanned. A statement that binds the JSON path or
+// drops the json_valid guard still answers, but searches only the
+// (source, scope) prefix of another index and reads every item of the
+// conversation. Checked on a fresh store and after ANALYZE over a
+// populated conversation, so statistics do not move the plan.
+func TestThreadKeyLookups_SearchTheThreadKeyIndex(t *testing.T) {
+	stmts := tkStatements(t)
+	stores := []struct {
+		name  string
+		setup func(t *testing.T, s *store.Store)
+	}{
+		{"fresh store", func(*testing.T, *store.Store) {}},
+		{"after ANALYZE over a populated conversation", func(t *testing.T, s *store.Store) {
+			tkPopulate(t, s, 60)
+			_, err := s.DB().ExecContext(context.Background(), "ANALYZE")
+			must(t, err, "ANALYZE")
+		}},
+	}
+	want := "SEARCH items USING INDEX " + tkIndex + " (source=? AND scope=? AND <expr>=?)"
+	wantCovering := "SEARCH items USING COVERING INDEX " + tkIndex + " (source=? AND scope=? AND <expr>=?)"
+	for _, st := range stores {
+		s := testkit.OpenEmptyStore(t).Store
+		st.setup(t, s)
+		for _, name := range []string{"ThreadKeyHasReply", "regroupThreadTx"} {
+			t.Run(st.name+"/"+name, func(t *testing.T) {
+				plan := tkPlan(t, s, stmts[name])
+				if len(plan) != 1 || (plan[0] != want && plan[0] != wantCovering) {
+					t.Fatalf("plan of %s = %q, want exactly [%q]\nstatement: %s", name, plan, want, stmts[name])
+				}
+			})
+		}
+	}
+}
+
+// TestThreadKeyHasReply_AnswersAsBeforeTheIndex: over one store holding
+// every kind of item a conversation can hold, ThreadKeyHasReply gives
+// the expected answer for each key, and the same answer as the pre-011
+// statement (the JSON path bound as a parameter, the index not used).
+func TestThreadKeyHasReply_AnswersAsBeforeTheIndex(t *testing.T) {
+	ctx := context.Background()
+	s := testkit.OpenEmptyStore(t).Store
+	inst, conv := testkit.ContractInstance, testkit.ContractConversationNative
+	key := testkit.ContractMessageID
+	// Message n's metadata; message 1 is the root the reply names.
+	rkItem(t, s, 2, keyedMeta(t, key(1)), testkit.ContractMessageTextOther)        // a reply of root 1
+	rkItem(t, s, 3, connectorMeta(t), testkit.ContractMessageTextOther)            // no thread key
+	rkItem(t, s, 4, testkit.ContractMessageText, testkit.ContractMessageTextOther) // not JSON
+	rkItem(t, s, 5, rkMeta(t, []string{key(6)}), testkit.ContractMessageTextOther) // a JSON list
+	rkItem(t, s, 7, rkMeta(t, key(8)), testkit.ContractMessageTextOther)           // a JSON string
+	rkItemIn(t, s, inst, testkit.ContractConversationNativeOther, 10, keyedMeta(t, key(9)), testkit.ContractMessageTextOther)
+	rkItemIn(t, s, testkit.ContractInstanceOther, conv, 12, keyedMeta(t, key(11)), testkit.ContractMessageTextOther)
+
+	cases := []struct {
+		name string
+		key  string
+		want bool
+	}{
+		{"a stored reply carries the key", key(1), true},
+		{"an item with no thread key is no reply of itself", key(3), false},
+		{"metadata that is not JSON matches nothing", key(4), false},
+		{"a JSON list naming the key is no thread key", key(6), false},
+		{"a JSON string equal to the key is no thread key", key(8), false},
+		{"a reply in another conversation does not count", key(9), false},
+		{"a reply in another instance does not count", key(11), false},
+		{"a key no item carries", key(13), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.ThreadKeyHasReply(ctx, inst, conv, tc.key)
+			must(t, err, "ThreadKeyHasReply")
+			var one int
+			err = s.DB().QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM items NOT INDEXED
+				WHERE source = ? AND scope = ?
+				  AND json_valid(metadata_json)
+				  AND json_extract(metadata_json, ?) = ?`,
+				inst, conv, "$."+coretype.MetaThreadKey, tc.key).Scan(&one)
+			must(t, err, "pre-011 statement")
+			if got != tc.want || got != (one > 0) {
+				t.Fatalf("ThreadKeyHasReply(%s) = %v; want %v, and the pre-011 statement finds %d items", tc.key, got, tc.want, one)
+			}
+		})
+	}
+}
+
+// TestThreadKeyIndex_MetadataThatIsNotJSONStaysOutOfIt: an item whose
+// metadata is not JSON is outside the partial index, and every write
+// that crosses the index's WHERE succeeds and keeps it consistent:
+// insert, update to a keyed object (now found), update back to text
+// that is not JSON (no longer found), and delete. PRAGMA
+// integrity_check, which compares every index entry with its row, stays
+// ok after each step.
+func TestThreadKeyIndex_MetadataThatIsNotJSONStaysOutOfIt(t *testing.T) {
+	ctx := context.Background()
+	s := testkit.OpenEmptyStore(t).Store
+	inst, conv, key := testkit.ContractInstance, testkit.ContractConversationNative, testkit.ContractMessageID(1)
+	var id int64
+	steps := []struct {
+		name  string
+		do    func(t *testing.T)
+		found bool
+	}{
+		{"insert with metadata that is not JSON", func(t *testing.T) {
+			id = rkItem(t, s, 2, testkit.ContractMessageText, testkit.ContractMessageTextOther).ID
+		}, false},
+		{"update to a keyed object", func(t *testing.T) {
+			_, err := s.DB().ExecContext(ctx, `UPDATE items SET metadata_json = ? WHERE id = ?`, keyedMeta(t, key), id)
+			must(t, err, "UPDATE to keyed metadata")
+		}, true},
+		{"update back to text that is not JSON", func(t *testing.T) {
+			_, err := s.DB().ExecContext(ctx, `UPDATE items SET metadata_json = ? WHERE id = ?`, testkit.ContractMessageText, id)
+			must(t, err, "UPDATE to text")
+		}, false},
+		{"delete", func(t *testing.T) {
+			must(t, s.PropagateDelete(ctx, store.DeletePropagation{ItemID: id}), "PropagateDelete")
+		}, false},
+	}
+	for _, st := range steps {
+		t.Run(st.name, func(t *testing.T) {
+			st.do(t)
+			got, err := s.ThreadKeyHasReply(ctx, inst, conv, key)
+			if err != nil || got != st.found {
+				t.Fatalf("ThreadKeyHasReply = %v, %v; want %v, nil", got, err, st.found)
+			}
+			var check string
+			must(t, s.DB().QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&check), "integrity_check")
+			if check != "ok" {
+				t.Fatalf("integrity_check = %q, want ok", check)
+			}
+		})
 	}
 }

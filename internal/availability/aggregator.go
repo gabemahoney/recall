@@ -136,13 +136,25 @@ func AggregateConnectors(s Status, r ConnectorProbeResult) Status {
 }
 
 // connectorStatusOf maps one record to its status entry. The line is
-// shown only for a malformed_source state.
+// shown only for a malformed_source state. The thread windows and the
+// request counts are shown whether or not health is recorded; the
+// request counts are admin-only, which core's status scoping applies.
 func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	cs := ConnectorStatus{Name: rec.Name}
+	if rec.ThreadHorizon > 0 {
+		cs.ThreadHorizon = rec.ThreadHorizon.String()
+	}
+	if rec.ThreadRereadWindow > 0 {
+		cs.ThreadRereadWindow = rec.ThreadRereadWindow.String()
+	}
+	if rec.RequestCounts != nil && len(*rec.RequestCounts) > 0 {
+		cs.RequestCounts = append([]ConnectorRequestCount(nil), *rec.RequestCounts...)
+	}
 	if !rec.Recorded {
 		return cs
 	}
 	cs.State = rec.State
+	cs.RateLimited = rec.RateLimited
 	if rec.State == connectorStateMalformedSource && rec.Line > 0 {
 		cs.Line = rec.Line
 	}

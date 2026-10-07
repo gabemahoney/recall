@@ -180,6 +180,18 @@ func IsSkippedSubtype(subtype string) bool {
 	return ok
 }
 
+// IsSkippedMessage reports whether a message is one recall never
+// ingests: its subtype is on the closed skip list (IsSkippedSubtype),
+// or it has no content (neither text nor blocks, as in a file-only
+// post). It is the one definition of a skipped message, shared by the
+// legacy mappers and the Slack connector (internal/ingest/slack/
+// slackconn), whose fetched count leaves out exactly these messages
+// (SR-5.4, SR-2.2). The DM guard is not part of it: that is a property
+// of the channel, not of the message.
+func IsSkippedMessage(m Message) bool {
+	return IsSkippedSubtype(m.Subtype) || !m.hasContent()
+}
+
 // ExternalID composes the recall-side external identifier from a
 // channel ID and a Slack ts. Kept a named helper so backfill, tail,
 // and any future edit/delete lookup all format the key identically —
@@ -187,6 +199,11 @@ func IsSkippedSubtype(subtype string) bool {
 func ExternalID(channelID, ts string) string {
 	return channelID + ":" + ts
 }
+
+// ParseTS converts a Slack "1699999999.123456" timestamp string to a
+// time.Time in UTC, as every mapper here does. A ts that does not parse
+// is an error.
+func ParseTS(ts string) (time.Time, error) { return parseTs(ts) }
 
 // parseTs converts a Slack "1699999999.123456" timestamp string to a
 // time.Time in UTC. Slack timestamps are seconds since the Unix epoch
@@ -267,10 +284,7 @@ func MapNewMessage(ch Channel, m Message) (ingest.Event, bool, error) {
 	if ch.Kind.IsDM() {
 		return ingest.Event{}, false, nil
 	}
-	if IsSkippedSubtype(m.Subtype) {
-		return ingest.Event{}, false, nil
-	}
-	if !m.hasContent() {
+	if IsSkippedMessage(m) {
 		return ingest.Event{}, false, nil
 	}
 	ts, err := parseTs(m.Ts)

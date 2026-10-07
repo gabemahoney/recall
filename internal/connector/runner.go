@@ -39,6 +39,17 @@
 // stored cursors; re-delivery is idempotent in core, so nothing is
 // duplicated.
 //
+// # Thread state
+//
+// A connector that implements ingest.ThreadTracker is handed, when the
+// runner is built, core's read side of its per-root thread state
+// (ingest.ThreadState). The marks it returns with a page
+// (FetchResult.ThreadMarks) and the page's pruning
+// (FetchResult.PruneThreadsBefore) are recorded in the same transaction
+// as the page's cursor, after every message of the page is stored: a
+// mark never passes a reply that is not stored, and a page that fails
+// or that the ingest gate refuses moves no mark.
+//
 // # Ingest gate
 //
 // Message emission passes through core.IngestSink's gate. While it
@@ -60,6 +71,73 @@
 // Instances are independent: each has its own Runner, and one
 // instance's failure never reaches another.
 //
+// A connector that implements ingest.ConditionReporter may end a cycle
+// with a condition that is not a failure of it (for example a
+// configured conversation the source reports unavailable): it is
+// recorded as the instance's health state, below any instance-wide
+// failure and below backfilling (see "Health state"), and the cycle
+// still counts as successful, so it never makes the ingest path not
+// operational (SR-4.3: a failure in one conversation never stops the
+// others).
+//
+// # Health state
+//
+// The state recorded at the end of a cycle is, in this order of
+// precedence: the cycle's instance-wide failure (its class); then, for
+// a successful cycle, backfilling while any included conversation is
+// still backfilling (SR-14.3: while any of an instance's conversations
+// is backfilling, the instance reports backfilling); the connector's
+// cycle condition (its class); rate_limited when the cycle met a rate
+// limit; and ok. Under backfilling, the cycle condition's detail is
+// still recorded as the health detail, so the condition is kept and is
+// reported as the state by the first cycle in which no conversation is
+// backfilling. The health's rate-limited flag is recorded separately,
+// so a rate limit stays visible under a state that outranks it.
+//
+// # Authentication failures (SR-4.3)
+//
+// Any call of a cycle that fails with ingest.ClassAuth makes the
+// instance's health auth (the row is the instance's, and the ingest
+// path's reason names it; the detail is the connector's, which names
+// where the credentials come from and never a value) and ends the
+// cycle's work: no further membership, poster refresh, polling or
+// backfill. From then on the runner calls none of the connector's cycle
+// methods. Each cycle while it waits records a failed membership
+// snapshot attempt for every included conversation (rows unchanged, so
+// membership ages out) and the instance's health again, and nothing
+// else. Once AuthRetryInterval has passed on the core clock since the
+// last attempt, the cycle retries authentication: through
+// ingest.Reauthenticator when the connector implements it, else by
+// running a full cycle. A retry that succeeds runs the cycle at once,
+// from the stored cursors, so nothing is missed or duplicated; one that
+// fails waits another AuthRetryInterval. Indexed data stays queryable
+// throughout: nothing stored is touched.
+//
+// # Rate limits (SR-4.3, SR-5.2)
+//
+// A connector that implements ingest.RateLimitObserver reports every
+// rate limit it meets and waits out itself. The first report of a cycle
+// sets the instance's rate-limited flag at once (and a state of ok
+// becomes rate_limited), so status shows the limit while the connector
+// waits. A call that fails with ingest.ClassRateLimited counts the same,
+// whatever the connector: an instance-wide failure, and also one
+// conversation's failure, which marks the instance at once (the same
+// mid-cycle mark) while staying that conversation's error, because a
+// source limits the instance and request counts are never per
+// conversation (SR-5.2). The cycle's health keeps the flag, and the
+// first cycle that meets no rate limit clears it. A page that fails is not recorded, so
+// no cursor or thread mark moves past data that was not fetched.
+//
+// # Request accounting (SR-5.2)
+//
+// A connector that implements ingest.RequestCounter has its request
+// counts taken at the end of every cycle, whatever its outcome, and once
+// more when Run returns, and recorded durably through core (per
+// instance, per method, per minute; never per conversation). When the
+// context has ended (shutdown) the record is written on a detached
+// context bounded by shutdownFlushTimeout. Counts the store could not
+// record are kept and recorded with the next ones.
+//
 // # Package rules
 //
 // The package imports internal/ingest and internal/core and nothing
@@ -73,12 +151,22 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 )
+
+// AuthRetryInterval is the least time between two attempts to
+// authenticate an instance whose credentials the source refused
+// (SR-4.3), on the core clock.
+const AuthRetryInterval = 5 * time.Minute
+
+// shutdownFlushTimeout bounds the request-count record written after
+// the cycle's context has ended.
+const shutdownFlushTimeout = 5 * time.Second
 
 // Settings are one instance's cycle settings, supplied by the caller
 // (connector configuration is not read here).
@@ -128,6 +216,43 @@ type Runner struct {
 	// on the core clock. Zero after a start, so the first cycle does a
 	// full refresh.
 	lastFullRefresh time.Time
+
+	// authBlocked reports that the instance waits to retry
+	// authentication; authErr is the failure it waits on (the last
+	// attempt's), and lastAuthAttempt when that attempt was made, on the
+	// core clock.
+	authBlocked     bool
+	authErr         error
+	lastAuthAttempt time.Time
+
+	// pendingCounts are request counts taken from the connector that
+	// the store has not recorded yet.
+	pendingCounts []ingest.RequestCount
+
+	// limitMu guards the cycle's rate-limit state, which the connector's
+	// rate-limit reports (onRateLimited) write.
+	limitMu sync.Mutex
+	// cycleCtx is the running cycle's context, nil between cycles.
+	cycleCtx context.Context
+	// limited reports that the running cycle met a rate limit, and
+	// limit is the last one reported (nil when only a failed call said
+	// so).
+	limited bool
+	limit   *ingest.Error
+	// markDue reports that the running cycle's rate limit was reported
+	// (onRateLimited) but not yet recorded in health: the first report's
+	// write failed, so a later report of the cycle tries again.
+	markDue bool
+	// cycleSeq numbers the cycles, so a mark finished after its cycle
+	// ended does not settle the next cycle's.
+	cycleSeq uint64
+	// markMu serialises the mid-cycle health writes of rate-limit
+	// reports, so a cycle records at most one successfully.
+	markMu sync.Mutex
+
+	// warnedBadCounts reports that request counts the store would refuse
+	// have been dropped and logged once.
+	warnedBadCounts bool
 }
 
 // NewRunner builds the runner of one instance. instance must be a
@@ -144,13 +269,29 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	}
 	// The instance composes external IDs as the connector does, so the
 	// message path finds a reply's stored thread root (SR-4.5).
-	ci, err := cc.Instance(instance, core.WithExternalIDs(conn.ExternalID))
+	// A connector with a render step has core render each message it
+	// stores, only when the message is new or its raw text changed.
+	instOpts := []core.InstanceOption{core.WithExternalIDs(conn.ExternalID)}
+	if mr, ok := conn.(ingest.MessageRenderer); ok {
+		instOpts = append(instOpts, core.WithRenderer(mr))
+	}
+	ci, err := cc.Instance(instance, instOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("connector.NewRunner: %w", err)
 	}
 	r := &Runner{cc: cc, ci: ci, conn: conn, settings: s}
 	for _, o := range opts {
 		o(r)
+	}
+	// A connector that tracks threads reads its per-root thread state
+	// through core; it writes marks only with a page (see page).
+	if tt, ok := conn.(ingest.ThreadTracker); ok {
+		tt.UseThreadState(ci)
+	}
+	// A connector that waits out its source's rate limits reports each
+	// one, so health shows the limit at once.
+	if ro, ok := conn.(ingest.RateLimitObserver); ok {
+		ro.ObserveRateLimits(r.onRateLimited)
 	}
 	return r, nil
 }
@@ -164,10 +305,13 @@ type CycleReport struct {
 	// Started is the cycle's start on the core clock.
 	Started time.Time
 	// InstanceError is the first instance-wide failure of the cycle, or
-	// nil. It decides the recorded health state.
+	// nil, except that a ClassAuth failure of any call (instance-wide or
+	// one conversation's) replaces it: refused credentials stop the
+	// cycle. It decides the recorded health state.
 	InstanceError error
 	// Aborted reports that the cycle ended early: an instance-wide
-	// failure of StartCycle or Conversations, or the context ending.
+	// failure of StartCycle or Conversations, an auth failure (or a
+	// cycle waiting to retry authentication), or the context ending.
 	Aborted bool
 	// Conversations are the included conversations' IDs, ascending.
 	Conversations []string
@@ -192,6 +336,18 @@ type CycleReport struct {
 	Messages map[core.MessageOutcome]int
 	// ConversationErrors are per-conversation failures, by ID.
 	ConversationErrors map[string]error
+	// Condition is the connector's cycle condition
+	// (ingest.ConditionReporter), or nil. It does not fail the cycle.
+	Condition error
+	// RateLimited reports that the cycle met a rate limit.
+	RateLimited bool
+	// AuthWaiting reports that the cycle did not reach the connector's
+	// cycle methods: the instance waits to retry authentication
+	// (InstanceError is the failure it waits on).
+	AuthWaiting bool
+	// AuthRetried reports that the cycle retried authentication after an
+	// earlier auth failure.
+	AuthRetried bool
 	// State is the recorded health state.
 	State string
 }
@@ -212,11 +368,34 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		Messages:           make(map[core.MessageOutcome]int),
 		ConversationErrors: make(map[string]error),
 	}
+	r.beginLimits(ctx)
 	defer func() {
+		r.endLimits()
+		r.flushRequestCounts(ctx)
 		if r.hook != nil {
 			r.hook(rep)
 		}
 	}()
+
+	if r.authBlocked {
+		if clk.Now().Sub(r.lastAuthAttempt) < AuthRetryInterval {
+			r.waitAuth(ctx, &rep)
+			return rep
+		}
+		rep.AuthRetried = true
+		r.lastAuthAttempt = clk.Now()
+		if ra, ok := r.conn.(ingest.Reauthenticator); ok {
+			if err := ra.Reauthenticate(ctx); err != nil {
+				r.authErr = err
+				r.waitAuth(ctx, &rep)
+				return rep
+			}
+		}
+		// Authenticated again (or, without a Reauthenticator, the full
+		// cycle below is the retry): run the cycle from the stored
+		// cursors.
+		r.authBlocked, r.authErr = false, nil
+	}
 
 	if err := r.conn.StartCycle(ctx); err != nil {
 		r.abort(ctx, &rep, err)
@@ -239,13 +418,18 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	rep.Conversations = ids
 
 	// Step 1: membership, then posters. Not gated.
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	for i, id := range ids {
+		if r.stopped(ctx, &rep) {
+			// Credentials refused: the conversations not reached this
+			// cycle get a failed snapshot attempt, rows unchanged.
+			if ctx.Err() == nil {
+				r.failSnapshots(ctx, ids[i:], ingest.ClassOf(rep.InstanceError))
+			}
 			break
 		}
 		r.refreshMembership(ctx, &rep, id)
 	}
-	if ctx.Err() == nil {
+	if !r.stopped(ctx, &rep) {
 		r.refreshPosters(ctx, &rep)
 	}
 
@@ -261,15 +445,15 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		backfillDone[id] = st.BackfillComplete
 		cursors[id] = st.Cursor
 	}
-	if ctx.Err() == nil {
+	if !r.stopped(ctx, &rep) {
 		if err := r.cc.MessageGate(ctx); err != nil {
 			rep.Gated = true
 		}
 	}
-	if !rep.Gated && ctx.Err() == nil {
+	if !rep.Gated && !r.stopped(ctx, &rep) {
 		r.poll(ctx, &rep, ids, backfillDone, cursors)
 	}
-	if !rep.Gated && ctx.Err() == nil {
+	if !rep.Gated && !r.stopped(ctx, &rep) {
 		r.backfill(ctx, &rep, ids, backfillDone, cursors)
 	}
 
@@ -277,6 +461,10 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	if ctx.Err() != nil {
 		rep.Aborted = true
 		return rep
+	}
+	if rep.InstanceError != nil && ingest.ClassOf(rep.InstanceError) == ingest.ClassAuth {
+		rep.Aborted = true
+		r.blockAuth(rep.InstanceError)
 	}
 	state := core.ConnectorStateOK
 	for _, id := range ids {
@@ -287,6 +475,98 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	r.recordHealth(ctx, &rep, state)
 	return rep
+}
+
+// stopped reports that the cycle's work must stop: its context ended,
+// or a call failed with ClassAuth (the credentials were refused).
+func (r *Runner) stopped(ctx context.Context, rep *CycleReport) bool {
+	return ctx.Err() != nil || (rep.InstanceError != nil && ingest.ClassOf(rep.InstanceError) == ingest.ClassAuth)
+}
+
+// noteError records what any failed call says about the instance as a
+// whole: a ClassAuth failure (of an instance-wide call or of one
+// conversation's) becomes the cycle's instance-wide failure, replacing
+// any earlier one, because refused credentials are why the cycle stops.
+// Any other failure of one conversation stays that conversation's (a
+// ClassRateLimited one also marks the instance rate limited; see
+// noteConversationError).
+func (r *Runner) noteError(rep *CycleReport, err error) {
+	if ingest.ClassOf(err) != ingest.ClassAuth {
+		return
+	}
+	if rep.InstanceError == nil || ingest.ClassOf(rep.InstanceError) != ingest.ClassAuth {
+		rep.InstanceError = err
+	}
+}
+
+// noteConversationError records what one conversation's failure says
+// about the instance as a whole (the failure itself stays that
+// conversation's): ClassAuth as for noteError, and ClassRateLimited
+// marks the instance rate limited at once, through the same mid-cycle
+// mark as a connector's rate-limit report (onRateLimited), because a
+// source limits the instance, not one conversation (SR-5.2).
+func (r *Runner) noteConversationError(rep *CycleReport, err error) {
+	r.noteError(rep, err)
+	if ingest.ClassOf(err) == ingest.ClassRateLimited {
+		var ie *ingest.Error
+		errors.As(err, &ie)
+		r.onRateLimited(ie)
+	}
+}
+
+// instanceError records an instance-wide failure: the first one of the
+// cycle, unless a later one is ClassAuth (noteError). An instance-wide
+// ClassRateLimited failure also marks the cycle rate limited.
+func (r *Runner) instanceError(rep *CycleReport, err error) {
+	if rep.InstanceError == nil {
+		rep.InstanceError = err
+	}
+	r.noteError(rep, err)
+	if ingest.ClassOf(err) == ingest.ClassRateLimited {
+		var ie *ingest.Error
+		errors.As(err, &ie)
+		r.noteLimited(ie)
+	}
+}
+
+// blockAuth starts (or continues) waiting to retry authentication after
+// err, a ClassAuth failure met now.
+func (r *Runner) blockAuth(err error) {
+	r.authBlocked = true
+	r.authErr = err
+	r.lastAuthAttempt = r.cc.Clock().Now()
+}
+
+// waitAuth is a cycle of an instance that waits to retry
+// authentication (or whose retry just failed): it calls none of the
+// connector's cycle methods, records a failed membership snapshot
+// attempt for every included conversation (rows unchanged, so
+// membership ages out) and records the instance's health with the
+// failure it waits on.
+func (r *Runner) waitAuth(ctx context.Context, rep *CycleReport) {
+	rep.AuthWaiting = true
+	rep.Aborted = true
+	rep.InstanceError = r.authErr
+	if ctx.Err() != nil {
+		return
+	}
+	if convs, err := r.ci.IncludedConversations(ctx); err == nil {
+		ids := make([]string, 0, len(convs))
+		for _, c := range convs {
+			ids = append(ids, c.NativeID)
+		}
+		r.failSnapshots(ctx, ids, ingest.ClassOf(r.authErr))
+	}
+	r.recordHealth(ctx, rep, "")
+}
+
+// failSnapshots records a failed membership snapshot attempt with class
+// for every conversation in ids, leaving their rows unchanged. Best
+// effort: the cycle has already failed.
+func (r *Runner) failSnapshots(ctx context.Context, ids []string, class ingest.ErrorClass) {
+	for _, id := range ids {
+		_ = r.ci.RecordMembershipFailure(ctx, id, class)
+	}
 }
 
 // Run runs cycles until ctx ends, starting one every interval on the
@@ -304,6 +584,9 @@ func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 			clk.Sleep(ctx, wait)
 		}
 	}
+	// Shutdown: record any request counts still held (every cycle
+	// records its own, so this is usually nothing).
+	r.flushRequestCounts(ctx)
 	return nil
 }
 
@@ -343,13 +626,14 @@ func CycleAll(ctx context.Context, runners ...*Runner) []CycleReport {
 // failed membership snapshot (rows unchanged).
 func (r *Runner) abort(ctx context.Context, rep *CycleReport, err error) {
 	rep.Aborted = true
-	if rep.InstanceError == nil {
-		rep.InstanceError = err
-	}
+	r.instanceError(rep, err)
 	if ctx.Err() != nil {
 		return
 	}
-	class := ingest.ClassOf(err)
+	if ingest.ClassOf(rep.InstanceError) == ingest.ClassAuth {
+		r.blockAuth(rep.InstanceError)
+	}
+	class := ingest.ClassOf(rep.InstanceError)
 	if convs, lerr := r.ci.IncludedConversations(ctx); lerr == nil {
 		for _, c := range convs {
 			// Recording is best effort: the cycle has already failed.
@@ -359,31 +643,250 @@ func (r *Runner) abort(ctx context.Context, rep *CycleReport, err error) {
 	r.recordHealth(ctx, rep, "")
 }
 
-// endCycle calls EndCycle and records its failure as instance-wide.
+// endCycle calls EndCycle and records its failure as instance-wide,
+// then takes the connector's cycle condition (ingest.ConditionReporter).
 func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
-	if err := r.conn.EndCycle(ctx); err != nil && rep.InstanceError == nil {
-		rep.InstanceError = err
+	if err := r.conn.EndCycle(ctx); err != nil {
+		r.instanceError(rep, err)
+	}
+	if cr, ok := r.conn.(ingest.ConditionReporter); ok {
+		if c := cr.CycleCondition(); c != nil {
+			rep.Condition = c
+			r.noteError(rep, c)
+		}
 	}
 }
 
-// recordHealth writes the instance's health: the first instance-wide
-// failure's class and detail if any, otherwise state. A cycle with no
-// instance-wide failure is a successful cycle.
+// recordHealth writes the instance's health (see "Health state" in the
+// package comment): the instance-wide failure's class and detail if
+// any; else backfilling when state is backfilling, with the cycle
+// condition's detail when there is one; else the cycle condition's
+// class and detail; else state, or rate_limited in place of ok when the
+// cycle met a rate limit. A cycle with no instance-wide failure is a
+// successful cycle. The rate-limited flag is the cycle's, whatever the
+// state.
 func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state string) {
-	h := core.HealthReport{State: state, FullPosterRefresh: rep.PosterRefresh == PosterRefreshFull}
-	if rep.InstanceError != nil {
+	limited, limit := r.limitState()
+	rep.RateLimited = limited
+	h := core.HealthReport{State: state, FullPosterRefresh: rep.PosterRefresh == PosterRefreshFull, RateLimited: limited}
+	switch {
+	case rep.InstanceError != nil:
 		h.State = string(ingest.ClassOf(rep.InstanceError))
 		h.Detail = ingest.HealthDetailOf(rep.InstanceError)
-	} else {
+	case state == core.ConnectorStateBackfilling:
+		// SR-14.3: backfilling outranks the cycle condition, whose detail
+		// is kept so the condition stays recorded.
 		h.CycleSucceeded = true
+		if rep.Condition != nil {
+			h.Detail = ingest.HealthDetailOf(rep.Condition)
+		}
+	case rep.Condition != nil:
+		h.State = string(ingest.ClassOf(rep.Condition))
+		h.Detail = ingest.HealthDetailOf(rep.Condition)
+		h.CycleSucceeded = true
+	default:
+		h.CycleSucceeded = true
+		if limited && state == core.ConnectorStateOK {
+			h.State = string(ingest.ClassRateLimited)
+			if limit != nil {
+				h.Detail = limit.HealthDetail()
+			}
+		}
 	}
 	rep.State = h.State
 	// A health write failure is a store failure; the next cycle writes
 	// health again. It is logged when a log is installed (WithLog).
-	if err := r.ci.RecordHealth(ctx, h); err != nil && r.log != nil {
-		// One Write per line; a failed write has nowhere else to go.
-		_, _ = fmt.Fprintf(r.log, "recall connector: instance %q: %v\n", r.ci.Name(), err)
+	if err := r.ci.RecordHealth(ctx, h); err != nil {
+		r.logf("%v", err)
 	}
+}
+
+// logf writes one line to the runner's log, when one is installed
+// (WithLog). One Write per line; a failed write has nowhere else to go.
+func (r *Runner) logf(format string, args ...any) {
+	if r.log == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(r.log, "recall connector: instance %q: "+format+"\n", append([]any{r.ci.Name()}, args...)...)
+}
+
+// beginLimits starts a cycle's rate-limit state: not limited, with ctx
+// as the context a mid-cycle mark is written under.
+func (r *Runner) beginLimits(ctx context.Context) {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	r.cycleSeq++
+	r.cycleCtx, r.limited, r.limit, r.markDue = ctx, false, nil, false
+}
+
+// endLimits ends the cycle's rate-limit state: a report arriving
+// between cycles is ignored.
+func (r *Runner) endLimits() {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	r.cycleCtx = nil
+}
+
+// limitState returns whether the running cycle met a rate limit, and
+// the last one reported.
+func (r *Runner) limitState() (bool, *ingest.Error) {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	return r.limited, r.limit
+}
+
+// noteLimited marks the running cycle rate limited; limit may be nil.
+// Between cycles it does nothing.
+func (r *Runner) noteLimited(limit *ingest.Error) {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	r.noteLimitedLocked(limit)
+}
+
+// noteLimitedLocked is noteLimited with limitMu held. It reports whether
+// a cycle is running and this is its first rate limit.
+func (r *Runner) noteLimitedLocked(limit *ingest.Error) (first bool) {
+	if r.cycleCtx == nil {
+		return false
+	}
+	first = !r.limited
+	r.limited = true
+	if limit != nil {
+		r.limit = limit
+	}
+	return first
+}
+
+// reportLimited notes a rate-limit report (noteLimited) and reports
+// whether health still owes the running cycle's mark: true for the
+// cycle's first rate limit and, while that mark's write has not
+// succeeded, for every later report of the cycle. ctx and seq identify
+// the cycle (ctx nil between cycles, when nothing is owed).
+func (r *Runner) reportLimited(limit *ingest.Error) (due bool, ctx context.Context, seq uint64) {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	if r.noteLimitedLocked(limit) {
+		r.markDue = true
+	}
+	if r.cycleCtx == nil {
+		return false, nil, 0
+	}
+	return r.markDue, r.cycleCtx, r.cycleSeq
+}
+
+// markedLimited records that the mark owed by cycle seq is in health;
+// it does nothing once that cycle has ended.
+func (r *Runner) markedLimited(seq uint64) {
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	if r.cycleCtx != nil && r.cycleSeq == seq {
+		r.markDue = false
+	}
+}
+
+// onRateLimited is the rate-limit report handed to an
+// ingest.RateLimitObserver connector. The cycle's first report records
+// the limit in health at once (core.ConnectorInstance.MarkRateLimited),
+// so status shows it while the connector waits. When that write fails,
+// the cycle's next report tries again; a cycle writes the mark
+// successfully at most once.
+func (r *Runner) onRateLimited(limit *ingest.Error) {
+	r.markMu.Lock()
+	defer r.markMu.Unlock()
+	due, ctx, seq := r.reportLimited(limit)
+	if !due || ctx.Err() != nil {
+		return
+	}
+	if err := r.ci.MarkRateLimited(ctx, limit); err != nil {
+		r.logf("%v", err)
+		return
+	}
+	r.markedLimited(seq)
+}
+
+// flushRequestCounts takes the connector's request counts
+// (ingest.RequestCounter) and records them with any still held. After
+// ctx has ended (shutdown) the record is written on a detached context
+// bounded by shutdownFlushTimeout. Counts the store refuses to record
+// are kept for the next flush, apart from minutes already outside the
+// accounting window. Counts the store refuses whatever its state (an
+// empty method, no minute, a count below 1) are dropped before the
+// write, logged once per runner, so they never hold back valid ones.
+func (r *Runner) flushRequestCounts(ctx context.Context) {
+	rc, ok := r.conn.(ingest.RequestCounter)
+	if !ok {
+		return
+	}
+	taken, dropped := validRequestCounts(rc.TakeRequestCounts())
+	if dropped > 0 && !r.warnedBadCounts {
+		// The values are not echoed: a method name is the connector's.
+		r.warnedBadCounts = true
+		r.logf("dropped %d request count(s) with an empty method, no minute or a count below 1; further ones are dropped silently", dropped)
+	}
+	r.pendingCounts = mergeRequestCounts(r.pendingCounts, taken)
+	if len(r.pendingCounts) == 0 {
+		return
+	}
+	wctx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		wctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), shutdownFlushTimeout)
+		defer cancel()
+	}
+	if err := r.ci.RecordRequestCounts(wctx, r.pendingCounts); err != nil {
+		r.logf("%v", err)
+		start := core.RequestWindowStart(r.cc.Clock().Now())
+		kept := r.pendingCounts[:0]
+		for _, c := range r.pendingCounts {
+			if !c.Minute.Before(start) {
+				kept = append(kept, c)
+			}
+		}
+		r.pendingCounts = kept
+		return
+	}
+	r.pendingCounts = nil
+}
+
+// validRequestCounts returns the counts the store accepts
+// (store.AddRequestCounts: a method that is not blank, a minute, a count
+// of at least 1), and how many it dropped.
+func validRequestCounts(counts []ingest.RequestCount) ([]ingest.RequestCount, int) {
+	valid := make([]ingest.RequestCount, 0, len(counts))
+	for _, c := range counts {
+		if strings.TrimSpace(c.Method) == "" || c.Minute.IsZero() || c.Count < 1 {
+			continue
+		}
+		valid = append(valid, c)
+	}
+	return valid, len(counts) - len(valid)
+}
+
+// mergeRequestCounts adds more to held, summing the counts of the same
+// method and minute, so held counts stay one entry per method and
+// minute.
+func mergeRequestCounts(held, more []ingest.RequestCount) []ingest.RequestCount {
+	if len(more) == 0 {
+		return held
+	}
+	type key struct {
+		method string
+		minute int64
+	}
+	at := make(map[key]int, len(held)+len(more))
+	for i, c := range held {
+		at[key{c.Method, c.Minute.Unix()}] = i
+	}
+	for _, c := range more {
+		k := key{c.Method, c.Minute.Unix()}
+		if i, ok := at[k]; ok {
+			held[i].Count += c.Count
+			continue
+		}
+		at[k] = len(held)
+		held = append(held, c)
+	}
+	return held
 }
 
 // refreshMembership applies one conversation's membership report. A
@@ -397,6 +900,7 @@ func (r *Runner) refreshMembership(ctx context.Context, rep *CycleReport, id str
 	case !report.IsZero():
 		if _, perr := r.ci.ApplyPartialMembership(ctx, id, report, ingest.ClassOf(err)); perr == nil {
 			rep.ConversationErrors[id] = err
+			r.noteConversationError(rep, err)
 			return
 		}
 		// The partial report could not be applied: record the failed
@@ -404,6 +908,7 @@ func (r *Runner) refreshMembership(ctx context.Context, rep *CycleReport, id str
 	}
 	if err != nil {
 		rep.ConversationErrors[id] = err
+		r.noteConversationError(rep, err)
 		// Best effort: a store failure here is reported through the
 		// conversation error already recorded in the report.
 		_ = r.ci.RecordMembershipFailure(ctx, id, ingest.ClassOf(err))
@@ -420,9 +925,7 @@ func (r *Runner) refreshPosters(ctx context.Context, rep *CycleReport) {
 	if full {
 		known, err := r.ci.KnownPosters(ctx)
 		if err != nil {
-			if rep.InstanceError == nil {
-				rep.InstanceError = err
-			}
+			r.instanceError(rep, err)
 			return
 		}
 		req = ingest.PosterRequest{All: true, IDs: known}
@@ -439,9 +942,7 @@ func (r *Runner) refreshPosters(ctx context.Context, rep *CycleReport) {
 		err = r.ci.ApplyPosterReports(ctx, reports)
 	}
 	if err != nil {
-		if rep.InstanceError == nil {
-			rep.InstanceError = err
-		}
+		r.instanceError(rep, err)
 		return
 	}
 	r.ci.ForgetObservedPosters(observed)
@@ -488,9 +989,12 @@ func (r *Runner) poll(ctx context.Context, rep *CycleReport, ids []string, done 
 		if d, ok := done[id]; !ok || !d {
 			continue
 		}
+		if r.stopped(ctx, rep) {
+			return
+		}
 		rep.Polled = append(rep.Polled, id)
 		for {
-			if ctx.Err() != nil || rep.Gated {
+			if r.stopped(ctx, rep) || rep.Gated {
 				return
 			}
 			before := cursors[id]
@@ -523,7 +1027,7 @@ func (r *Runner) backfill(ctx context.Context, rep *CycleReport, ids []string, d
 	for len(pending) > 0 {
 		var next []string
 		for _, id := range pending {
-			if ctx.Err() != nil || rep.Gated || clk.Now().Sub(start) >= r.settings.BackfillBudget {
+			if r.stopped(ctx, rep) || rep.Gated || clk.Now().Sub(start) >= r.settings.BackfillBudget {
 				return
 			}
 			before := cursors[id]
@@ -547,8 +1051,8 @@ func (r *Runner) backfill(ctx context.Context, rep *CycleReport, ids []string, d
 }
 
 // page fetches and stores one page of a conversation. ok is false when
-// the page failed or the gate refused; the cursor is then not
-// advanced.
+// the page failed or the gate refused; the cursor and the page's
+// thread marks are then not recorded.
 func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) (ingest.FetchResult, bool) {
 	res, err := r.conn.Fetch(ctx, id, cursor)
 	if err != nil {
@@ -576,7 +1080,9 @@ func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) 
 		}
 		rep.Messages[outcome]++
 	}
-	if err := r.ci.RecordProgress(ctx, id, res.Cursor, res.CaughtUp); err != nil {
+	// The cursor, the page's thread marks and its thread-state pruning
+	// are recorded together, only now that every message is stored.
+	if err := r.ci.RecordPageProgress(ctx, id, res); err != nil {
 		r.conversationError(ctx, rep, id, err)
 		return ingest.FetchResult{}, false
 	}
@@ -586,6 +1092,7 @@ func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) 
 // conversationError records a per-conversation failure.
 func (r *Runner) conversationError(ctx context.Context, rep *CycleReport, id string, err error) {
 	rep.ConversationErrors[id] = err
+	r.noteConversationError(rep, err)
 	if ctx.Err() != nil {
 		return
 	}

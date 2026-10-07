@@ -24,8 +24,10 @@ package config
 // first found. A problem with no known line comes after every problem
 // with one. An absent required key is placed at its entry's position.
 // Unreadable and unparsable files stop at that kind. The
-// cross-value checks (cycle against its minimum, budget against cycle)
-// run only when the walk found nothing, and the name-permanence check
+// cross-value checks (cycle against its minimum, budget against cycle,
+// then each slack entry's thread_reread_window against its
+// thread_horizon) run only when the walk found nothing, and the
+// name-permanence check
 // only on an otherwise valid file. The bound of cycle_interval by
 // visibility.yaml's membership_max_age is not a connectors.yaml problem:
 // it is the cross-file rule (ConfigPairError). New kinds are
@@ -60,10 +62,11 @@ const (
 	ConnectorsConfigWrongType
 	// ConnectorsConfigEmptyValue: an optional key present with no value.
 	ConnectorsConfigEmptyValue
-	// ConnectorsConfigRequiredKeyMissing: an instance's name, kind or
-	// (for jsonl) path is absent or empty.
+	// ConnectorsConfigRequiredKeyMissing: an instance's name, kind,
+	// (for jsonl) path or (for slack) token_key is absent or empty.
 	ConnectorsConfigRequiredKeyMissing
-	// ConnectorsConfigUnknownKind: an instance kind other than jsonl.
+	// ConnectorsConfigUnknownKind: an instance kind other than jsonl and
+	// slack.
 	ConnectorsConfigUnknownKind
 	// ConnectorsConfigPathNotAbsolute: a jsonl path that is relative.
 	ConnectorsConfigPathNotAbsolute
@@ -91,6 +94,19 @@ const (
 	// ConnectorsConfigInstanceOmitted: the file has no entry for an
 	// instance that holds instance data (SR-1.1).
 	ConnectorsConfigInstanceOmitted
+	// ConnectorsConfigMalformedChannelID: a slack channels entry that is
+	// not a well-formed native conversation ID
+	// (ident.ValidateComposableNative).
+	ConnectorsConfigMalformedChannelID
+	// ConnectorsConfigMalformedTokenKey: a slack token_key that is not a
+	// valid secrets-file key name (ValidSecretsKey).
+	ConnectorsConfigMalformedTokenKey
+	// ConnectorsConfigTokenKeyIsAdminKey: a slack token_key naming the
+	// admin secret's key (AdminSecretKey).
+	ConnectorsConfigTokenKeyIsAdminKey
+	// ConnectorsConfigRereadWindowOverHorizon: a slack
+	// thread_reread_window longer than the effective thread_horizon.
+	ConnectorsConfigRereadWindowOverHorizon
 )
 
 // connectorsProblemInfo is a kind's stable code and fixed label.
@@ -117,6 +133,10 @@ var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
 	ConnectorsConfigBudgetNotBelowCycle:     {"budget_not_below_cycle", "backfill_budget not less than cycle_interval"},
 	ConnectorsConfigMissingWithInstanceData: {"missing_with_instance_data", "file missing while the database holds instance data"},
 	ConnectorsConfigInstanceOmitted:         {"instance_omitted", "no entry for an instance that holds instance data"},
+	ConnectorsConfigMalformedChannelID:      {"malformed_channel_id", "malformed conversation ID"},
+	ConnectorsConfigMalformedTokenKey:       {"malformed_token_key", "token_key not a valid secrets-file key name"},
+	ConnectorsConfigTokenKeyIsAdminKey:      {"token_key_is_admin_key", "token_key names the admin secret's key"},
+	ConnectorsConfigRereadWindowOverHorizon: {"reread_window_over_horizon", "thread_reread_window longer than thread_horizon"},
 }
 
 // connectorsConfigPrecedence ranks the kinds: when a file has several
@@ -133,10 +153,14 @@ var connectorsConfigPrecedence = []ConnectorsConfigProblem{
 	ConnectorsConfigMalformedName,
 	ConnectorsConfigReservedName,
 	ConnectorsConfigDuplicateName,
+	ConnectorsConfigMalformedChannelID,
+	ConnectorsConfigMalformedTokenKey,
+	ConnectorsConfigTokenKeyIsAdminKey,
 	ConnectorsConfigMalformedDuration,
 	ConnectorsConfigNonPositiveDuration,
 	ConnectorsConfigCycleBelowMinimum,
 	ConnectorsConfigBudgetNotBelowCycle,
+	ConnectorsConfigRereadWindowOverHorizon,
 	ConnectorsConfigMissingWithInstanceData,
 	ConnectorsConfigInstanceOmitted,
 }

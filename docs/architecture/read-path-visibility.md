@@ -981,7 +981,8 @@ and under a **config error**:
   stored messages.
 - **Per-instance health carries no conversation identity**
   ([ingester.md §1j](ingester.md#health-is-durable-state)), so it is
-  the same for every caller and takes no scoping.
+  the same for every caller apart from its per-method request counts,
+  which are admin-only (below).
 
 ### Conversation rows
 
@@ -1019,7 +1020,10 @@ read with an empty set returns no row, never every row.
     `in_progress`, and the two keys are absent);
   - a query or ingest path reason derived from the upgrade, which
     falls back to the bare `upgrade in progress`;
-  - each conversation row's `lag`.
+  - each conversation row's `lag`;
+  - each connector instance's per-method request counts
+    (`request_counts`); its state, rate-limited flag and thread windows
+    stay.
   The zero audience (no deployment) is never read as open: it gets the
   same withholding and nothing added.
 - **Count redaction covers every caller-facing text.** Status JSON,
@@ -1180,7 +1184,7 @@ either: every page filters by it under the presenter's decision.
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
 | `Status` conversation rows (`Deployment.StatusAudience` → `store.ConversationStatusRows`) | The caller's store restriction in the row read's WHERE; no read for a refused caller | Enforced |
-| `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
+| `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`, connector `request_counts`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
 | Poster conversations (`PosterConversations` / `PosterConversationsStateDir` → `store.ListPosterConversations`) | The caller's store restriction on the conversation's (instance, native ID) in the read's WHERE, before the keyset `LIMIT` | Enforced |
 | Conversation members (`ConversationMembers` / `ConversationMembersStateDir` → `store.ListConversationMembers`) | The same restriction in the member read's WHERE, before the keyset `LIMIT`; one statement for invisible and nonexistent, no existence probe | Enforced |
 | Query and annotate refusal texts, upgrade counts | The read gate's audience, passed to the availability and ingest refusals | Enforced |

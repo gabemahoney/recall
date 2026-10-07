@@ -272,7 +272,16 @@ func (s *Store) RecordIngestProgress(ctx context.Context, ref, cursor string, ba
 	if at.IsZero() {
 		at = s.now()
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	if err := recordIngestProgressTx(ctx, s.db, ref, cursor, backfillComplete, at); err != nil {
+		return fmt.Errorf("store.RecordIngestProgress: %w", err)
+	}
+	return nil
+}
+
+// recordIngestProgressTx is RecordIngestProgress's statement, on a
+// handle or inside a caller's transaction (RecordIngestPage).
+func recordIngestProgressTx(ctx context.Context, x sqlExecutor, ref, cursor string, backfillComplete bool, at time.Time) error {
+	_, err := x.ExecContext(ctx, `
 		INSERT INTO conversation_ingest_state
 			(conversation_ref, cursor, backfill_complete, last_successful_sync_at, last_error_class)
 		VALUES (?, ?, ?, ?, NULL)
@@ -282,10 +291,8 @@ func (s *Store) RecordIngestProgress(ctx context.Context, ref, cursor string, ba
 			last_successful_sync_at = excluded.last_successful_sync_at,
 			last_error_class = NULL`,
 		ref, nullString(cursor), boolInt(backfillComplete), at.Unix(),
-	); err != nil {
-		return fmt.Errorf("store.RecordIngestProgress: %w", err)
-	}
-	return nil
+	)
+	return err
 }
 
 // RecordIngestError records a failed sync step for a conversation:
@@ -755,13 +762,17 @@ type ConnectorHealth struct {
 	// State is ok, backfilling or an SR-4.3 error class.
 	State string
 	// ErrorDetail is the detail of an error state (for example
-	// "line 12"); empty for none.
+	// "line 12"), or under backfilling the detail of a condition that
+	// backfilling outranks; empty for none.
 	ErrorDetail string
 	// LastSuccessfulCycleAt is zero when no cycle ever succeeded.
 	LastSuccessfulCycleAt time.Time
 	// LastFullPosterRefreshAt is zero when no full poster refresh ever
 	// succeeded.
 	LastFullPosterRefreshAt time.Time
+	// RateLimited reports that the instance is being rate limited (it
+	// has a 013 connector_rate_limits row).
+	RateLimited bool
 }
 
 // HealthUpdate is one write of an instance's health.
@@ -776,6 +787,21 @@ type HealthUpdate struct {
 	// LastFullPosterRefreshAt, when non-zero, replaces the stored time;
 	// zero keeps it.
 	LastFullPosterRefreshAt time.Time
+	// RateLimited replaces the stored rate-limited mark: true keeps (or
+	// starts, at At) the instance's connector_rate_limits row, false
+	// deletes it.
+	RateLimited bool
+	// At is when the update is made, recorded as the start of a rate
+	// limit that begins with it; zero means the wall clock.
+	At time.Time
+}
+
+// Now returns u.At, or the wall clock when it is zero.
+func (u HealthUpdate) Now() time.Time {
+	if u.At.IsZero() {
+		return time.Now()
+	}
+	return u.At
 }
 
 // UpdateConnectorHealth writes an instance's health.
@@ -786,7 +812,12 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 	if err := ident.ValidateInstanceName(instance); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store.UpdateConnectorHealth: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO connector_health
 			(instance, state, error_detail, last_successful_cycle_at, last_full_poster_refresh_at)
 		VALUES (?, ?, ?, ?, ?)
@@ -800,6 +831,21 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 	); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
 	}
+	// The rate-limited mark (013): a row while limited, kept with its
+	// first time; none otherwise.
+	if u.RateLimited {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)
+			ON CONFLICT(instance) DO NOTHING`, instance, u.Now().Unix())
+	} else {
+		_, err = tx.ExecContext(ctx, `DELETE FROM connector_rate_limits WHERE instance = ?`, instance)
+	}
+	if err != nil {
+		return fmt.Errorf("store.UpdateConnectorHealth: rate limit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store.UpdateConnectorHealth: commit: %w", err)
+	}
 	return nil
 }
 
@@ -807,8 +853,10 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 // instance has none yet.
 func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (ConnectorHealth, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT instance, state, error_detail, last_successful_cycle_at, last_full_poster_refresh_at
-		FROM connector_health WHERE instance = ?`, instance)
+		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
+			r.instance IS NOT NULL
+		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
+		WHERE h.instance = ?`, instance)
 	h, err := scanHealth(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ConnectorHealth{}, ErrNotFound
@@ -823,8 +871,10 @@ func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (Connec
 // instance name.
 func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT instance, state, error_detail, last_successful_cycle_at, last_full_poster_refresh_at
-		FROM connector_health ORDER BY instance ASC`)
+		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
+			r.instance IS NOT NULL
+		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
+		ORDER BY h.instance ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store.ListConnectorHealth: %w", err)
 	}
@@ -848,10 +898,12 @@ func scanHealth(r rowScanner) (ConnectorHealth, error) {
 		h                 ConnectorHealth
 		detail            sql.NullString
 		cycleAt, posterAt sql.NullInt64
+		limited           int64
 	)
-	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt); err != nil {
+	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt, &limited); err != nil {
 		return ConnectorHealth{}, err
 	}
+	h.RateLimited = limited != 0
 	h.ErrorDetail = detail.String
 	if cycleAt.Valid {
 		h.LastSuccessfulCycleAt = time.Unix(cycleAt.Int64, 0).UTC()

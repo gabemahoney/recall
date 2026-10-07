@@ -162,7 +162,8 @@ type Message struct {
 	// empty only when the source text is empty).
 	Text string
 	// SearchText is the searchable text recall stores. Optional:
-	// empty means Text.
+	// empty means Text. A connector that implements MessageRenderer
+	// has its rendered text stored instead.
 	SearchText string
 	// SourceRef is an optional source reference (for example a link).
 	SourceRef string
@@ -190,6 +191,85 @@ type FetchResult struct {
 	// CaughtUp reports that there is nothing more to fetch right now:
 	// a backfilling conversation has reached the present.
 	CaughtUp bool
+	// ThreadMarks are per-root thread marks to advance (see
+	// ThreadMark). The runner records them, with Cursor, only once
+	// every message in the page is stored, so a mark never passes a
+	// reply recall has not stored; a page that fails or that the
+	// ingest gate refuses records none. A mark only moves forward: one
+	// whose LatestReplyTime is not after the stored mark's changes
+	// nothing. Only a connector that implements ThreadTracker sets it.
+	ThreadMarks []ThreadMark
+	// PruneThreadsBefore, when not zero, drops the thread state of the
+	// conversation's roots whose RootTime is before it (roots that
+	// have left the connector's tracking horizon), with Cursor. Thread
+	// state only: no item is touched.
+	PruneThreadsBefore time.Time
+}
+
+// ThreadMark is the thread state of one thread root (SR-2.2): the
+// latest reply recall has fetched in that thread. Source-neutral: IDs
+// are native message IDs of one conversation, and only the times are
+// compared.
+type ThreadMark struct {
+	// RootID is the root's native message ID. Required.
+	RootID string
+	// RootTime is the root's timestamp. Required. Thread state is read
+	// by root time (ThreadState) and pruned by it
+	// (FetchResult.PruneThreadsBefore).
+	RootTime time.Time
+	// LatestReplyID is the native message ID of the latest reply
+	// fetched in the thread, which may be a reply the connector skips
+	// and so never emits: what was fetched, not what was stored.
+	// Required.
+	LatestReplyID string
+	// LatestReplyTime is that reply's timestamp, the mark's order: a
+	// mark moves only to a later LatestReplyTime. Required.
+	LatestReplyTime time.Time
+}
+
+// ThreadState reads the per-root thread state recall holds for one
+// connector instance. Core implements it over the store and the cycle
+// runner hands it to a connector that implements ThreadTracker; the
+// connector never writes it directly (it returns marks in
+// FetchResult.ThreadMarks), so marks advance only after the replies up
+// to them are stored.
+type ThreadState interface {
+	// ThreadMarks returns the stored marks of conversationID's roots
+	// whose RootTime is within [from, to], compared at whole seconds
+	// (a root in the same second as either bound is included), in no
+	// particular order. A conversation with none returns none.
+	ThreadMarks(ctx context.Context, conversationID string, from, to time.Time) ([]ThreadMark, error)
+}
+
+// ThreadTracker is an optional interface for a Connector that keeps
+// per-root thread state (SR-2.2), for example to fetch only the
+// replies of threads that moved since recall last fetched them. The
+// runner calls UseThreadState once, when it is built, before any cycle.
+type ThreadTracker interface {
+	UseThreadState(ThreadState)
+}
+
+// MessageRenderer is an optional interface for a Connector whose
+// searchable text is derived from the raw source text with the help of
+// the source (SR-4.2), for example by replacing references to posters
+// with their current names. Core, not the connector, decides when it
+// runs: the runner hands it to core when it is built, and core calls
+// RenderMessage for a MessageNew or MessageEdit only after the ingest
+// gate admitted the message, and only when the message is new to
+// recall or its raw-text hash differs from the stored one. An
+// unchanged re-delivery never reaches it, so a change at the source
+// that leaves the raw text as it was (a rename of a referenced poster)
+// is never an edit and never re-renders. Edits are always decided on
+// the hash of Text, never on the rendered text.
+type MessageRenderer interface {
+	// RenderMessage returns the searchable text recall stores for m (and
+	// sends as an edit's new text) in place of m.SearchText, or of m.Text
+	// when m.SearchText is empty. An empty result keeps that default. An
+	// error stores nothing for the message: core returns it to the
+	// runner as a failure of the message's conversation (it should be an
+	// *Error, as for every Connector method), so the page is fetched
+	// and the message rendered again in a later cycle.
+	RenderMessage(ctx context.Context, m Message) (string, error)
 }
 
 // Connector is the source-agnostic connector contract (SR-4.1). The
@@ -203,8 +283,18 @@ type FetchResult struct {
 // order each cycle: StartCycle, Conversations, Membership for each
 // included conversation, ChangedPosters (only for a connector that
 // implements PosterChangeReporter, and only when the cycle's poster
-// refresh is not a full one), Posters, Fetch (polling, then backfill),
-// and EndCycle.
+// refresh is not a full one), Posters, Fetch (polling, then backfill;
+// for a connector that implements MessageRenderer, core calls
+// RenderMessage while it stores each page's messages), and EndCycle
+// (then CycleCondition and TakeRequestCounts, for a connector that
+// implements ConditionReporter or RequestCounter). A ClassAuth failure
+// ends the cycle's remaining work (no further Membership, Posters or
+// Fetch), but that cycle still calls EndCycle and CycleCondition, unless
+// the failure was StartCycle's. From the next cycle on, the runner calls
+// none of StartCycle through EndCycle (nor CycleCondition) for the
+// instance, retries authentication at most once per auth retry interval
+// (see Reauthenticator) and resumes once a retry succeeds; it still
+// takes the request counts every cycle.
 //
 // # A read that fails part-way
 //
@@ -276,18 +366,24 @@ type Connector interface {
 
 	// Posters reports the requested posters (see PosterRequest) as they
 	// are now, in the order the connector observed them. Posters the
-	// connector cannot report are omitted. A connector whose source
-	// recorded several successive states of one poster since it last
-	// reported that poster (for example a rename and a rename back,
-	// each restated in a file) may report the poster once per state,
-	// in the order the states were recorded: the runner applies the
-	// reports in order, so every name reported accrues and the last
-	// report is the current state. An error, like a failure
-	// listing the known posters for a full refresh, is instance-wide:
-	// the runner sets the instance's health to the error's class (the
+	// connector cannot report (for example, the source says the poster
+	// does not exist) are omitted. A connector that could not get an
+	// answer about a poster at all (the source unavailable or rate
+	// limited, the credentials refused) returns that error instead of
+	// omitting the poster, so the refresh is not counted as done and is
+	// retried. A connector whose source recorded several successive
+	// states of one poster since it last reported that poster (for
+	// example a rename and a rename back, each restated in a file) may
+	// report the poster once per state, in the order the states were
+	// recorded: the runner applies the reports in order, so every name
+	// reported accrues and the last report is the current state. An
+	// error, like a failure listing the known posters for a full
+	// refresh, is instance-wide: the runner applies none of the
+	// reports, sets the instance's health to the error's class (the
 	// cycle's first instance-wide failure wins) and does not mark the
 	// cycle successful; the observed-poster set is kept for the next
-	// refresh, and the rest of the cycle still runs.
+	// refresh, a full refresh runs again next cycle, and the rest of
+	// the cycle still runs.
 	Posters(ctx context.Context, req PosterRequest) ([]PosterReport, error)
 
 	// Fetch returns the next page of messages for one included
@@ -313,6 +409,86 @@ type Connector interface {
 	// ExternalID composes the item external ID of a message
 	// (SR-1.3). It is stable and unique within the instance.
 	ExternalID(conversationID, messageID string) (string, error)
+}
+
+// RequestCount is the number of requests a connector sent to its
+// source with one method during one minute (SR-5.2 request
+// accounting). It is per instance and per method only: it never names
+// a conversation.
+type RequestCount struct {
+	// Method is the source's name for the request kind (for a web API,
+	// the method called). Required.
+	Method string
+	// Minute is the start of the UTC minute the requests were sent in,
+	// on the connector's clock (a whole minute: no seconds).
+	Minute time.Time
+	// Count is the number of requests, at least 1.
+	Count int
+}
+
+// RequestCounter is an optional interface for a Connector that counts
+// the requests it sends to its source. The runner takes the counts at
+// the end of every cycle (whatever the cycle's outcome) and once more
+// when its loop stops, and records them durably through core; a count
+// the store could not record is kept by the runner and recorded with
+// the next ones. Every request counts, whatever its answer.
+type RequestCounter interface {
+	// TakeRequestCounts returns the requests sent since the previous
+	// call, by method and minute, and forgets them. It does not fail.
+	TakeRequestCounts() []RequestCount
+}
+
+// Reauthenticator is an optional interface for a Connector whose source
+// can refuse its credentials (SR-4.3). Once any call of a cycle fails
+// with ClassAuth, from the next cycle on the runner calls none of the
+// connector's cycle methods for the instance (see Connector for what the
+// failing cycle still calls), and at most once per the runner's auth
+// retry interval it calls Reauthenticate instead; when that succeeds the
+// runner runs a full cycle at once, which resumes from the stored
+// cursors. A connector without this interface gets a full cycle as its
+// retry, at the same pace.
+type Reauthenticator interface {
+	// Reauthenticate obtains the credentials afresh (for example by
+	// reading them again from where they are configured) and checks them
+	// with the source. A failure should be an *Error: ClassAuth when the
+	// credentials are missing or refused. Its detail must never carry a
+	// credential value.
+	Reauthenticate(ctx context.Context) error
+}
+
+// RateLimitObserver is an optional interface for a Connector that waits
+// out its source's rate limits itself (honouring the source's retry
+// instruction) rather than failing the call. The runner calls
+// ObserveRateLimits once, when it is built, before any cycle; the
+// connector then calls report every time the source asks it to slow
+// down, from the goroutine running the connector method that met the
+// limit, before it waits. report records the instance as rate limited
+// at once (SR-4.3: status shows that it is being limited), and the
+// cycle's health keeps it until a cycle completes unlimited. Whether or
+// not a connector implements this interface, a call that fails with
+// ClassRateLimited, even one conversation's, marks the instance the same
+// way (a source limits the instance, never one conversation), while
+// staying that call's error.
+type RateLimitObserver interface {
+	ObserveRateLimits(report func(*Error))
+}
+
+// ConditionReporter is an optional interface for a Connector whose cycle
+// can find a condition worth showing in the instance's health that is
+// not a failure of the cycle: for example a configured conversation that
+// the source reports unavailable while every other conversation was read
+// (SR-4.3: a failure in one conversation never stops the others). The
+// runner calls CycleCondition once per cycle, after EndCycle. The
+// condition is recorded as the instance's health state without failing
+// the cycle, so it never stops the cycle counting as successful. It
+// ranks below an instance-wide failure of the same cycle and below
+// backfilling (SR-14.3: while any conversation is backfilling, the
+// instance reports backfilling); when backfilling outranks it, its
+// health detail is still recorded.
+type ConditionReporter interface {
+	// CycleCondition returns the condition of the cycle that just ended,
+	// or nil. Its detail must never carry a conversation identity.
+	CycleCondition() *Error
 }
 
 // PosterChangeReporter is an optional interface for a Connector whose

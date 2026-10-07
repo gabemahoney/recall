@@ -476,6 +476,46 @@ type ConnectorStatus struct {
 	// cycle as recorded (UTC, to the second). Absent when no cycle has
 	// succeeded.
 	LastSuccessfulCycleAt *time.Time `json:"last_successful_cycle_at,omitempty"`
+
+	// RateLimited reports that the instance is being rate limited
+	// (SR-4.3): from the first rate limit a cycle meets, at once, until a
+	// cycle completes without one, whatever State shows (a state that
+	// outranks rate_limited, such as backfilling or an error class,
+	// keeps the limit visible here). Absent when false.
+	RateLimited bool `json:"rate_limited,omitempty"`
+
+	// ThreadHorizon is the instance's thread-reply horizon: replies to a
+	// thread whose root is older are not tracked after backfill
+	// (SR-5.4). ThreadRereadWindow is its per-cycle thread re-read
+	// window, D. Both are durations in Go's form (time.Duration.String,
+	// for example "720h0m0s"), from the instance's configuration. Absent
+	// for an instance whose kind has none (a JSONL instance).
+	ThreadHorizon      string `json:"thread_horizon,omitempty"`
+	ThreadRereadWindow string `json:"thread_reread_window,omitempty"`
+
+	// RequestCounts are the instance's requests to its source per
+	// method (SR-5.2): the requests in the last 60 minutes and the
+	// busiest single minute among them, one entry per method with at
+	// least one request in that window, ordered by method. Admin-only
+	// (SR-14.2): core's status scoping removes it for every other
+	// audience. Absent when the instance sent no request in the window,
+	// or its connector does not count requests.
+	RequestCounts []ConnectorRequestCount `json:"request_counts,omitempty"`
+}
+
+// ConnectorRequestCount is one instance's request figures for one source
+// method over the last 60 minutes (SR-5.2): the current minute and the
+// 59 before it, on whole UTC minutes.
+type ConnectorRequestCount struct {
+	// Method is the source method (for a web API, the method called).
+	Method string `json:"method"`
+
+	// Last60Minutes is the number of requests in the window.
+	Last60Minutes int `json:"last_60_minutes"`
+
+	// BusiestMinute is the largest number of requests in any single
+	// minute of the window.
+	BusiestMinute int `json:"busiest_minute"`
 }
 
 // Connector health states besides the error classes (SR-14.3). They

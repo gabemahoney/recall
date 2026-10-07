@@ -12,7 +12,10 @@ package core
 //     upgrade window (SR-4.4);
 //   - connector state (this file): conversations and their included
 //     flag, per-conversation ingest state and cursors, the posters
-//     observed since the last refresh, and instance health.
+//     observed since the last refresh, and instance health;
+//   - per-root thread state (connector_thread_state.go): the read side
+//     handed to a thread-tracking connector, and the page write that
+//     records a page's thread marks with its cursor.
 //
 // Every timestamp comes from the injected Clock (WithConnectorClock).
 
@@ -130,6 +133,20 @@ func WithExternalIDs(f ExternalIDFunc) InstanceOption {
 	}
 }
 
+// WithRenderer sets the instance's render step (ingest.MessageRenderer):
+// the message path calls it for a new message, or one whose raw-text
+// hash changed, once the ingest gate admitted it, and stores its text.
+// The cycle runner passes its connector when the connector implements
+// the interface. Nil keeps the default: no render step, so the stored
+// text is the message's SearchText, else its Text.
+func WithRenderer(r ingest.MessageRenderer) InstanceOption {
+	return func(ci *ConnectorInstance) {
+		if r != nil {
+			ci.renderer = r
+		}
+	}
+}
+
 // Instance returns the handle for one connector instance. The name
 // must be valid (SR-1.1). The handle keeps, in memory, the set of
 // posters observed since the last poster refresh; use one handle per
@@ -152,6 +169,8 @@ type ConnectorInstance struct {
 	name string
 	// externalID composes a message's external ID (WithExternalIDs).
 	externalID ExternalIDFunc
+	// renderer is the connector's render step (WithRenderer), or nil.
+	renderer ingest.MessageRenderer
 
 	mu       sync.Mutex
 	observed map[string]struct{}
@@ -409,8 +428,9 @@ type HealthReport struct {
 	// State is ConnectorStateOK, ConnectorStateBackfilling or an
 	// ingest.ErrorClass value.
 	State string
-	// Detail is an error state's detail (ingest.Error.HealthDetail);
-	// empty for none.
+	// Detail is an error state's detail (ingest.Error.HealthDetail), or,
+	// under backfilling, the detail of a cycle condition that
+	// backfilling outranks; empty for none.
 	Detail string
 	// CycleSucceeded stamps the last successful cycle with the clock's
 	// time.
@@ -418,6 +438,9 @@ type HealthReport struct {
 	// FullPosterRefresh stamps the last full poster refresh with the
 	// clock's time.
 	FullPosterRefresh bool
+	// RateLimited records that the instance is being rate limited
+	// (SR-4.3); false clears it.
+	RateLimited bool
 }
 
 // RecordHealth writes the instance's health.
@@ -426,7 +449,7 @@ func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) e
 		return fmt.Errorf("core: record health: unknown state %q", h.State)
 	}
 	now := ci.cc.clock.Now()
-	u := store.HealthUpdate{State: h.State, ErrorDetail: h.Detail}
+	u := store.HealthUpdate{State: h.State, ErrorDetail: h.Detail, RateLimited: h.RateLimited, At: now}
 	if h.CycleSucceeded {
 		u.LastSuccessfulCycleAt = now
 	}

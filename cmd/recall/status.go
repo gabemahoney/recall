@@ -67,7 +67,9 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"In a connector deployment, and whenever a recall config file is invalid, what status shows depends on the caller " +
 			"(--principal or --principal-env): every caller sees service-level health and a caller block; an accepted caller also sees " +
 			"one row per conversation it can see (in disabled mode, every row); admin sees every row with its lag, and the upgrade progress counts. " +
-			"Status always exits 0, whoever the caller is.",
+			"Status always exits 0, whoever the caller is. " +
+			"For a connector instance that tracks thread replies within a horizon, every caller sees that thread-reply horizon, its per-cycle re-read window " +
+			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -310,14 +312,32 @@ func secondsOrDash(n *int64) string {
 // after the deployment lines and before the supervisor block: a
 // tab-aligned table with one row per enabled instance, in the block's
 // (name) order. Absent values (no recorded state, no line, no
-// successful cycle) render as "-". An empty block writes nothing, so
-// open mode's table is unchanged.
+// successful cycle) render as "-". When any entry carries thread
+// windows or the rate-limited flag (an instance whose kind tracks
+// threads, or one being rate limited), three columns follow:
+// THREAD_HORIZON and REREAD_WINDOW (the durations as status carries
+// them, "-" when absent) and RATE_LIMITED ("true" or "false"); a block
+// with none of them keeps the four columns, so a JSONL-only table is
+// unchanged. Then, when any entry carries request counts (admin), the
+// request table (renderConnectorRequestTable). An empty block writes
+// nothing, so open mode's table is unchanged.
 func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) error {
 	if len(conns) == 0 {
 		return nil
 	}
+	extended := false
+	for _, c := range conns {
+		if c.ThreadHorizon != "" || c.ThreadRereadWindow != "" || c.RateLimited {
+			extended = true
+			break
+		}
+	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "CONNECTOR\tSTATE\tLINE\tLAST_SUCCESSFUL_CYCLE"); err != nil {
+	header := "CONNECTOR\tSTATE\tLINE\tLAST_SUCCESSFUL_CYCLE"
+	if extended {
+		header += "\tTHREAD_HORIZON\tREREAD_WINDOW\tRATE_LIMITED"
+	}
+	if _, err := fmt.Fprintln(tw, header); err != nil {
 		return err
 	}
 	for _, c := range conns {
@@ -329,8 +349,46 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 		if c.LastSuccessfulCycleAt != nil {
 			last = c.LastSuccessfulCycleAt.Format(time.RFC3339)
 		}
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", c.Name, dashIfEmpty(c.State), line, last); err != nil {
+		row := fmt.Sprintf("%s\t%s\t%s\t%s", c.Name, dashIfEmpty(c.State), line, last)
+		if extended {
+			row += fmt.Sprintf("\t%s\t%s\t%t", dashIfEmpty(c.ThreadHorizon), dashIfEmpty(c.ThreadRereadWindow), c.RateLimited)
+		}
+		if _, err := fmt.Fprintln(tw, row); err != nil {
 			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return renderConnectorRequestTable(w, conns)
+}
+
+// renderConnectorRequestTable appends the per-method request counts
+// (SR-5.2), which only admin's status carries, after the connector
+// table: a tab-aligned table with one row per instance and method, in
+// the block's (instance name, then method) order, giving the requests in
+// the last 60 minutes and the busiest single minute among them. No
+// counts write nothing.
+func renderConnectorRequestTable(w io.Writer, conns []availability.ConnectorStatus) error {
+	hasCounts := false
+	for _, c := range conns {
+		if len(c.RequestCounts) > 0 {
+			hasCounts = true
+			break
+		}
+	}
+	if !hasCounts {
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tMETHOD\tREQUESTS_LAST_60_MINUTES\tBUSIEST_MINUTE"); err != nil {
+		return err
+	}
+	for _, c := range conns {
+		for _, rc := range c.RequestCounts {
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%d\t%d\n", c.Name, rc.Method, rc.Last60Minutes, rc.BusiestMinute); err != nil {
+				return err
+			}
 		}
 	}
 	return tw.Flush()

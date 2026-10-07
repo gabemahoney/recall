@@ -22,7 +22,8 @@ package availability_test
 // both sides of its boundary, the never-succeeded case (no startup
 // grace), auth, the error classes and backfilling that leave the ingest
 // path operational, two instances, precedence against the existing
-// conditions, the legacy tail reason, the health block's content, and
+// conditions, the legacy tail reason, the health block's content (the
+// rate-limited flag, thread windows and request counts included), and
 // the reason text. Which instances reach the aggregator (enabled only)
 // and when the tail signal does not apply are decided in internal/serve
 // (connector_health_test.go); the block's wire shape is pinned in
@@ -32,6 +33,7 @@ package availability_test
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -767,6 +769,53 @@ func TestAggregateConnectors_BlockEntries(t *testing.T) {
 	}
 	if loc := got.Connectors[1].LastSuccessfulCycleAt.Location(); loc != time.UTC {
 		t.Errorf("LastSuccessfulCycleAt location = %v, want UTC", loc)
+	}
+}
+
+// TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts pins
+// the request-accounting fields of the block (SR-4.3, SR-5.2): the
+// rate-limited flag as recorded; the thread windows as Go durations, and
+// none for a kind without them; the request counts copied (a later
+// change to the record's slice does not reach the block), and none when
+// the record's are empty. Windows and counts do not depend on recorded
+// health. The flag alone never makes the ingest path not operational.
+func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T) {
+	t.Parallel()
+	lastOK := connNow.Add(-time.Minute)
+	counts := []availability.ConnectorRequestCount{
+		{Method: "test.history", Last60Minutes: 40, BusiestMinute: 6},
+		{Method: "test.members", Last60Minutes: 2, BusiestMinute: 1},
+	}
+	empty := []availability.ConnectorRequestCount{}
+
+	limited := connRec(instWork, stateRateLimited, time.Minute)
+	limited.RateLimited = true
+	limited.ThreadHorizon, limited.ThreadRereadWindow = 90*24*time.Hour, 30*24*time.Hour
+	limited.RequestCounts = &counts
+	plain := connRec(instHome, availability.ConnectorStateOK, time.Minute)
+	plain.RequestCounts = &empty
+	unrecorded := unrecordedRec(instRenamed)
+	unrecorded.ThreadHorizon, unrecorded.ThreadRereadWindow = 2*time.Hour, 30*time.Minute
+	unrecorded.RequestCounts = &counts
+
+	got := availability.AggregateConnectors(healthyStatus(), connResult(plain, limited, unrecorded))
+	want := []availability.ConnectorStatus{
+		{Name: instHome, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: &lastOK},
+		{Name: instWork, State: stateRateLimited, LastSuccessfulCycleAt: &lastOK, RateLimited: true,
+			ThreadHorizon: "2160h0m0s", ThreadRereadWindow: "720h0m0s", RequestCounts: slices.Clone(counts)},
+		{Name: instRenamed, ThreadHorizon: "2h0m0s", ThreadRereadWindow: "30m0s", RequestCounts: slices.Clone(counts)},
+	}
+	if !reflect.DeepEqual(got.Connectors, want) {
+		t.Fatalf("Connectors =\n %+v\nwant\n %+v", got.Connectors, want)
+	}
+	counts[0].Last60Minutes = 999
+	if got.Connectors[1].RequestCounts[0].Last60Minutes != 40 || got.Connectors[2].RequestCounts[0].Last60Minutes != 40 {
+		t.Fatalf("the block's request counts alias the record's: %+v", got.Connectors)
+	}
+
+	// The flag on a recorded, fresh instance leaves the path operational.
+	if got := availability.AggregateConnectors(healthyStatus(), connResult(limited)).Ingest; got != operational {
+		t.Errorf("rate limited, fresh: Ingest = %+v, want operational", got)
 	}
 }
 

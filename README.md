@@ -84,8 +84,9 @@ recall supervise stop
 The legacy Slack tail streams messages in real time while `recall serve`
 runs, with a one-shot backfill on first start; both require Slack
 credentials. Connector instances declared in `connectors.yaml` at the root of
-the state directory (the `jsonl` kind reads a file in recall's JSONL format)
-run inside `recall serve` on a fixed cycle. Once any instance has been
+the state directory (the `jsonl` kind reads a file in recall's JSONL format;
+the `slack` kind polls a Slack workspace's allowlisted channels with a user
+token from recall's secrets file) run inside `recall serve` on a fixed cycle. Once any instance has been
 configured, the state directory is a connector deployment: every query,
 annotate and membership read (`recall poster conversations`,
 `recall conversation members`) is scoped to the declared caller by
@@ -175,6 +176,13 @@ may have changed.
 Query hits show the author name recorded when each message was ingested; for
 backfilled messages that is the name at backfill time, not the name in use
 when the message was posted.
+
+For a Slack connector instance, replies to threads older than the thread-reply
+horizon (`thread_horizon`, 30 days by default) are not tracked: the backfill
+fetches every thread's replies once, and after that each cycle picks up new
+replies only in threads inside the re-read window (`thread_reread_window`, at
+most the horizon and equal to it by default), unless a reply is also sent to
+the channel.
 
 ## Release validation
 

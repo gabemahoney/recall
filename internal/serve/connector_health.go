@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/core"
@@ -19,12 +20,17 @@ import (
 )
 
 // connectorHealthSource reads the durable connector_health rows and
-// keeps those of the enabled instances.
+// request counts, and keeps those of the enabled instances.
 type connectorHealthSource struct {
 	store *store.Store
 	// enabled are the enabled instance names, sorted.
 	enabled []string
+	// windows are the configured thread windows of the enabled instances
+	// whose kind has them, by name.
+	windows map[string][2]time.Duration
 }
+
+var _ availability.ConnectorHealthAtSource = connectorHealthSource{}
 
 // newConnectorHealthSource returns the health source of a resolved
 // deployment, or nil when it has none: open mode and a config error
@@ -37,11 +43,15 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 	}
 	enabled := dep.Config.Connectors.Enabled()
 	names := make([]string, 0, len(enabled))
+	windows := make(map[string][2]time.Duration, len(enabled))
 	for _, in := range enabled {
 		names = append(names, in.Name)
+		if horizon, reread, ok := in.ThreadWindows(); ok {
+			windows[in.Name] = [2]time.Duration{horizon, reread}
+		}
 	}
 	sort.Strings(names)
-	return connectorHealthSource{store: s, enabled: names}
+	return connectorHealthSource{store: s, enabled: names, windows: windows}
 }
 
 // ConnectorHealth implements availability.ConnectorHealthSource: one
@@ -49,8 +59,20 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 // unconfigured instances are ignored, and an enabled instance with no
 // row is returned unrecorded. The line of a malformed_source state is
 // parsed from the stored detail (ingest.HealthDetailLine); the detail's
-// text itself is not passed on.
+// text itself is not passed on. Each record also carries the instance's
+// configured thread windows, when its kind has them
+// (config.ConnectorInstanceConfig.ThreadWindows), and its per-method
+// request figures over the last 60 minutes at now, from the durable
+// counts (store.RequestCountSummaries) judged on the wall clock (see
+// ConnectorHealthAt); status scoping keeps those for admin.
 func (c connectorHealthSource) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
+	return c.ConnectorHealthAt(ctx, time.Now())
+}
+
+// ConnectorHealthAt implements availability.ConnectorHealthAtSource:
+// ConnectorHealth with the request counts' 60-minute window judged at
+// now (the probes' clock).
+func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.Time) ([]availability.ConnectorHealthRecord, error) {
 	if len(c.enabled) == 0 {
 		return nil, nil
 	}
@@ -58,17 +80,36 @@ func (c connectorHealthSource) ConnectorHealth(ctx context.Context) ([]availabil
 	if err != nil {
 		return nil, fmt.Errorf("serve: connector health: %w", err)
 	}
+	sums, err := c.store.RequestCountSummaries(ctx, now)
+	if err != nil {
+		return nil, fmt.Errorf("serve: connector health: %w", err)
+	}
 	byName := make(map[string]store.ConnectorHealth, len(rows))
 	for _, r := range rows {
 		byName[r.Instance] = r
 	}
+	counts := make(map[string][]availability.ConnectorRequestCount)
+	for _, sum := range sums {
+		counts[sum.Instance] = append(counts[sum.Instance], availability.ConnectorRequestCount{
+			Method:        sum.Method,
+			Last60Minutes: sum.Last60Minutes,
+			BusiestMinute: sum.BusiestMinute,
+		})
+	}
 	out := make([]availability.ConnectorHealthRecord, 0, len(c.enabled))
 	for _, name := range c.enabled {
 		rec := availability.ConnectorHealthRecord{Name: name}
+		if cs, ok := counts[name]; ok {
+			rec.RequestCounts = &cs
+		}
+		if w, ok := c.windows[name]; ok {
+			rec.ThreadHorizon, rec.ThreadRereadWindow = w[0], w[1]
+		}
 		if r, ok := byName[name]; ok {
 			rec.Recorded = true
 			rec.State = r.State
 			rec.LastSuccessfulCycleAt = r.LastSuccessfulCycleAt
+			rec.RateLimited = r.RateLimited
 			if r.State == string(ingest.ClassMalformedSource) {
 				rec.Line = ingest.HealthDetailLine(r.ErrorDetail)
 			}

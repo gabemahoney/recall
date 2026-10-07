@@ -81,6 +81,17 @@ type ConnectorHealthSource interface {
 	ConnectorHealth(ctx context.Context) ([]ConnectorHealthRecord, error)
 }
 
+// ConnectorHealthAtSource is an optional extension of
+// ConnectorHealthSource for a source whose records depend on the time
+// they are read at (the per-method request counts of the last 60
+// minutes, SR-5.2). ProbeConnectors calls ConnectorHealthAt with the
+// probes' clock (Probes.Now), the same time the connector rules are
+// judged on, instead of ConnectorHealth.
+type ConnectorHealthAtSource interface {
+	ConnectorHealthSource
+	ConnectorHealthAt(ctx context.Context, now time.Time) ([]ConnectorHealthRecord, error)
+}
+
 // ConnectorHealthRecord is one enabled instance's durable health as the
 // source reads it.
 type ConnectorHealthRecord struct {
@@ -88,7 +99,7 @@ type ConnectorHealthRecord struct {
 	Name string
 
 	// Recorded reports whether the instance has recorded health. When
-	// false, State, Line and LastSuccessfulCycleAt are zero.
+	// false, State, Line, LastSuccessfulCycleAt and RateLimited are zero.
 	Recorded bool
 
 	// State is the recorded state: ConnectorStateOK,
@@ -100,6 +111,21 @@ type ConnectorHealthRecord struct {
 
 	// LastSuccessfulCycleAt is zero when no cycle has succeeded.
 	LastSuccessfulCycleAt time.Time
+
+	// RateLimited is the recorded rate-limited flag.
+	RateLimited bool
+
+	// ThreadHorizon and ThreadRereadWindow are the instance's configured
+	// thread-reply horizon and re-read window D, or zero when its kind
+	// has none. They do not depend on Recorded.
+	ThreadHorizon      time.Duration
+	ThreadRereadWindow time.Duration
+
+	// RequestCounts are the instance's per-method request figures over
+	// the last 60 minutes, ordered by method; nil (or empty) when it sent
+	// no request in that window. They do not depend on Recorded. A
+	// pointer, so the record stays comparable with ==.
+	RequestCounts *[]ConnectorRequestCount
 }
 
 // ConnectorProbeResult is the connector-health probe's outcome: the
@@ -406,19 +432,28 @@ func (p Probes) ProbeConnectors(ctx context.Context) ConnectorProbeResult {
 		records []ConnectorHealthRecord
 		err     error
 	}
+	now := p.now()
 	ch := make(chan outcome, 1)
 	go func() {
 		defer p.recoverProbe("connector health", func() {
 			ch <- outcome{err: errors.New("connector health probe: recovered panic")}
 		})
-		records, err := p.Connectors.ConnectorHealth(probeCtx)
+		var (
+			records []ConnectorHealthRecord
+			err     error
+		)
+		if at, ok := p.Connectors.(ConnectorHealthAtSource); ok {
+			records, err = at.ConnectorHealthAt(probeCtx, now)
+		} else {
+			records, err = p.Connectors.ConnectorHealth(probeCtx)
+		}
 		ch <- outcome{records: records, err: err}
 	}()
 
 	select {
 	case o := <-ch:
-		return ConnectorProbeResult{Records: o.records, Now: p.now(), Err: o.err}
+		return ConnectorProbeResult{Records: o.records, Now: now, Err: o.err}
 	case <-probeCtx.Done():
-		return ConnectorProbeResult{Now: p.now(), Err: errors.New("connector health probe: timeout")}
+		return ConnectorProbeResult{Now: now, Err: errors.New("connector health probe: timeout")}
 	}
 }

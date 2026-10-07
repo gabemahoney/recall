@@ -349,8 +349,11 @@ when set and non-empty. Both variables name a path, never a secret;
 the supervisor passes both to serve and never opens the file
 ([supervisor.md §10](supervisor.md#10-least-privilege)).
 
-**Readers.** In a connector deployment: `recall serve` once at start
-(a change takes effect at the next start), and `recall query`,
+**Readers.** In a connector deployment: `recall serve` at start (the
+admin secret; a change takes effect at the next start) and again at
+every authentication of a Slack connector instance, which reads its
+`token_key` from the file as it is then, with every load check (see
+[ingester.md §1k](ingester.md#1k-the-slack-connector)), and `recall query`,
 `recall annotate`, `recall status`, the membership reads
 `recall poster conversations` and `recall conversation members`, and
 every `recall ingest …` command (through its admin gate) on every
@@ -397,8 +400,10 @@ characters, and not parseable as a poster ID, so it can never equal a
 declared poster ID.
 
 **Never exposed.** A loaded value renders as `[redacted]` in every
-format; only the caller comparison and the exposure check's status call
-read it (`config.Secret.Reveal`). A caller supplies it only
+format; only three places read it (`config.Secret.Reveal`): the caller
+comparison, the exposure check's status call, and serve's connector
+token provider, which hands a connector instance's token to that
+connector's client for its requests' `Authorization` header. A caller supplies it only
 through a named environment variable (`--principal-env`), never argv.
 
 **Tests** generate every secret at run time and never print one; see

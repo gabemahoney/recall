@@ -977,7 +977,8 @@ problem (an invalid `connectors.yaml` or `visibility.yaml`, a missing
 breaks the cross-file rule), status adds up to five service-level elements.
 In open mode none of them appears and the output is exactly as described
 above. They carry no conversation, poster or member identity and no secret,
-so every caller sees the same. Status also adds a caller block and the
+so every caller sees the same, apart from the connector request counts,
+which only admin sees. Status also adds a caller block and the
 conversation rows that caller may see, described in
 [Caller-scoped status](#caller-scoped-status). Status never writes the
 disabled-mode warning on stderr; it carries it in its output.
@@ -1002,16 +1003,23 @@ disabled-mode warning on stderr; it carries it in its output.
   means and how to fix it is in the
   [operator setup guide](../operator/setup.md#secrets-file-states).
 - **Connector health.** One entry per enabled instance, sorted by name: its
-  state, the line of a `malformed_source` state and its last successful
-  cycle. Present only in a connector deployment with at least one enabled
-  instance; omitted under a config problem and when the health cannot be
-  read. Table: a `CONNECTOR` table after the mode line and before the
-  supervisor block, with `-` for an absent value.
+  state, the line of a `malformed_source` state, its last successful
+  cycle, whether it is being rate limited and, for a `kind: slack`
+  instance, its thread-reply horizon (`thread_horizon`) and per-cycle
+  re-read window, D (`thread_reread_window`). Every caller sees these.
+  Admin also sees each instance's request counts per source method: the
+  requests in the last 60 minutes and the busiest single minute among
+  them, per instance and method, never per conversation. Present only in
+  a connector deployment with at least one enabled instance; omitted under
+  a config problem and when the health cannot be read. Table: a
+  `CONNECTOR` table after the mode line and before the supervisor block,
+  with `-` for an absent value, followed for admin by the request table.
 
 In a connector deployment the ingest path is also `not_operational` when an
 enabled instance is in `auth` error, when it has had no successful cycle
 within 5 minutes, or when the health cannot be read; a backfilling instance
-with a recent successful cycle is healthy. The exact texts are in
+with a recent successful cycle is healthy, and so is one that is rate limited
+or reports `conversation_unavailable` for one of its conversations. The exact texts are in
 [Reason strings](../operator/upgrade-and-availability.md#reason-strings).
 
 Table mode, for instance `work` stopped at a malformed line 8 for more than 5
@@ -1056,6 +1064,53 @@ The same status in JSON:
     "state": "missing"
   }
 }
+```
+
+For a `kind: slack` instance `work` with a 30-day horizon and a 7-day re-read
+window, being rate limited after a recent successful cycle, the connector table
+gains three columns. They appear whenever an instance has thread windows or is
+rate limited, so a table of JSONL instances only keeps the four columns above:
+
+```
+CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED
+work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       true
+```
+
+and its JSON entry is:
+
+```json
+{
+  "name": "work",
+  "state": "rate_limited",
+  "last_successful_cycle_at": "2026-10-05T11:59:30Z",
+  "rate_limited": true,
+  "thread_horizon": "720h0m0s",
+  "thread_reread_window": "168h0m0s"
+}
+```
+
+Admin's view of the same instance adds, after the connector table and before
+the caller line, one row per instance and method:
+
+```
+CONNECTOR  METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
+work       conversations.history  64                        6
+work       conversations.info     60                        2
+work       conversations.members  60                        2
+work       conversations.replies  18                        7
+work       users.info             9                         4
+```
+
+and, in the entry, after `thread_reread_window`:
+
+```json
+"request_counts": [
+  {"method": "conversations.history", "last_60_minutes": 64, "busiest_minute": 6},
+  {"method": "conversations.info", "last_60_minutes": 60, "busiest_minute": 2},
+  {"method": "conversations.members", "last_60_minutes": 60, "busiest_minute": 2},
+  {"method": "conversations.replies", "last_60_minutes": 18, "busiest_minute": 7},
+  {"method": "users.info", "last_60_minutes": 9, "busiest_minute": 4}
+]
 ```
 
 In disabled mode the table adds:
@@ -1120,9 +1175,16 @@ and the JSON excerpt:
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
 | `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. Followed only by `caller` and `conversations` ([Caller-scoped status](#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
-| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes. |
+| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes, or its first rate limit. `auth`: the source refused the instance's credentials; the instance stops reading and retries at most every 5 minutes, recovering on its own once the credentials are fixed ([Connector health and backfilling](../operator/upgrade-and-availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle still succeeds. While any of the instance's conversations is backfilling, `backfilling` is shown instead of `conversation_unavailable` or `rate_limited`; only a failure of the whole instance (such as `auth`) outranks it. |
 | `connectors[].line` | For `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when no cycle has succeeded. |
+| `connectors[].rate_limited` | `true` while the instance is being rate limited: from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none. Shown whatever `state` is, since `backfilling`, `conversation_unavailable` or another error class outranks `rate_limited` there. Absent when not rate limited. Table: `RATE_LIMITED`, `true` or `false`. |
+| `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon`, as a Go duration (`720h0m0s` for 30 days): thread state is kept only for roots newer than it, and replies to threads older than it are not tracked ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `THREAD_HORIZON`. |
+| `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. After backfill, a new reply to a thread whose root is older than D reaches recall only if it is also sent to the channel ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `REREAD_WINDOW`. |
+| `connectors[].request_counts` | Admin only: one entry per source method the instance called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method. Never per conversation. Absent for every other caller, and when the instance sent no request in the window. The counts are recorded at the end of each cycle, so during a cycle they do not yet include that cycle's requests. Table: the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. |
+| `connectors[].request_counts[].method` | The source method, for `kind: slack` the Web API method. |
+| `connectors[].request_counts[].last_60_minutes` | The method's requests in the window, every request counted whatever its answer. |
+| `connectors[].request_counts[].busiest_minute` | The largest number of the method's requests in any single minute of the window. |
 
 | `problem` code | Problem text in `message` |
 |----------------|---------------------------|
@@ -1144,6 +1206,10 @@ and the JSON excerpt:
 | `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
+| `malformed_channel_id` | `malformed conversation ID` (a `channels` entry of a `kind: slack` instance) |
+| `malformed_token_key` | `token_key not a valid secrets-file key name` |
+| `token_key_is_admin_key` | `token_key names the admin secret's key` |
+| `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |
 | `malformed_poster_id` | `malformed poster ID` (`visibility.yaml`) |
 | `malformed_conversation_ref` | `malformed conversation reference` (`visibility.yaml`) |
 | `visibility_config_missing` | `visibility config missing` (the whole message; not an invalid config, the mode stays `enforced`) |
@@ -1183,7 +1249,7 @@ adds a caller block for every caller, and conversation rows for some:
 | Declares nothing | `missing` | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | Withheld |
 | An [accepted caller](#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Withheld |
-| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag` and the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) |
+| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` |
 
 - **Refused or undeclared callers see service-level health only.** A
   declaration reads `not_recognized` when it is not an accepted caller
@@ -2163,13 +2229,17 @@ mode, mode warnings, config problem and connector health of
 [Connector deployment status](#connector-deployment-status). `recall
 serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
-same health. Its `admin_secret.state` is the state `recall serve` read from
+same health. The connector entries' `thread_horizon` and
+`thread_reread_window`, like the set of enabled instances, come from each
+process's own `connectors.yaml`, so after an edit to it without a serve
+restart the one-shot `recall status` shows the new values while serve still
+runs with, and reports, the old ones. `recall_status`'s `admin_secret.state` is the state `recall serve` read from
 the secrets file at start, so after a change to the file the two surfaces can
 differ until serve restarts.
 
 In a connector deployment the struct is scoped to the caller exactly as
 `recall status` is: the same caller block, conversation rows, admin-only
-`lag` and upgrade-count redaction
+`lag`, admin-only connector `request_counts` and upgrade-count redaction
 ([Caller-scoped status](#caller-scoped-status)). The caller is declared
 through the `X-Recall-Principal` header, never a tool argument (see
 [MCP tools](#mcp-tools)); `recall_status` takes no arguments, never
@@ -2604,6 +2674,17 @@ backfilled message it is the author's name at backfill time, not the name in
 use when the message was posted: an old message backfilled after its author
 was renamed shows the new name. `current_name` shows the poster's name now.
 
+### Replies to old threads are not tracked
+
+For a `kind: slack` connector instance, replies to threads older than the
+thread-reply horizon (`thread_horizon`, 30 days by default) are not tracked.
+The backfill fetches every thread's replies once, whatever the thread's age;
+after that each cycle picks up new replies only in threads whose parent lies
+inside the re-read window D (`thread_reread_window`, never longer than the
+horizon and equal to it by default). A later reply to an older thread is
+found only if it was also sent to the channel. Status shows both windows per
+instance ([`connectors[].thread_horizon`](#connector-deployment-status)).
+
 ---
 
 ## Poster records
@@ -2663,6 +2744,13 @@ no message counts and no text.
   ]
 }
 ```
+
+For a `kind: slack` instance, a native ID is a Slack user ID or, for a
+message posted by a bot with no user behind it, the bot's `B…` ID (with
+`is_bot` `true`). A message with neither a user nor a bot ID is attributed
+to the native ID `unattributed`, so `recall poster list` can show a poster
+such as `work:unattributed`. It is not a Slack user: it collects those
+messages, has no name, and its `is_bot` and `gone` are `null`.
 
 ### Poster list semantics
 

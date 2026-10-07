@@ -52,6 +52,13 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `runtime.Gosched` yields or a fixed number of retries: each is an
   unstated time budget that host load uses up. The deadline never reads a
   test clock, and no assertion depends on how long the wait took.
+  When the order of goroutines is what is under test and the code
+  exposes no signal to wait on (a pass that returns without telling
+  anyone, a drain cut short that leaves no trace), run the test in a
+  `testing/synctest` bubble and step with `synctest.Wait`, which
+  returns once every other goroutine in the bubble is blocked or has
+  exited, so no step depends on time or host load
+  (`internal/ingest/slack/gaprepair_test.go` does this).
 - **Surface parity is testable.** A capability change that touches CLI
   or MCP behavior should be exercised through the shared runners
   (`testkit`'s `RunCLI`/`RunMCP` query runners with `CheckEquivalence`,
@@ -214,13 +221,116 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   rewrites, `Restart`, `DrainQueues`), never a `recall serve` process
   or the wall clock. Time moves only through the harness's
   `testkit.TestClock`. Contract and runner tests that need a scripted
-  source use `testkit.FakeConnector` and `testkit.ConnectorRig`. The
+  source use `testkit.FakeConnector` and `testkit.ConnectorRig`; tests
+  of the optional render step use `testkit.FakeRenderer` (with
+  `core.WithRenderer`) or `testkit.FakeRenderingConnector` (through the
+  runner). The fake also scripts the runner's optional hooks: a
+  rate-limit report (`SetRateLimit`), a cycle condition
+  (`SetCondition`) and request counts (`WithFakeRequestCounts`,
+  `AddRequests`, read back with `CountedRequests`);
+  `testkit.NewFakeReauthConnector` adds the re-authentication hook, and
+  `SetCallHook` lets a test read state in the middle of a cycle (for
+  example health while a rate limit is being waited out). The
   harness and its abilities are described in the `testkit` package
   comment (`testkit/doc.go`). The one exception is an acceptance test
   of serve's connector wiring (the scheduler, config refusals,
   status): it runs real serve through `testkit.StartServe` with a short
   `cycle_interval`, and waits by bounded polling on observable state
   only, never by sleeping a fixed time.
+- **Slack connector tests use the fake Slack Web API (SR-18.4).**
+  Every test of the Slack connector, in process or through serve,
+  talks to `testkit/fakeslack`, never to real Slack or the network
+  (SR-18.1). Start it with `fakeslack.Start(t, fakeslack.Options{...})`,
+  passing a run-time token (`Token`) and the test clock's `Now`;
+  `PageSize` and `Scenario` are optional. The fake's package comment
+  (`testkit/fakeslack/doc.go`) is the reference for its methods,
+  scenario, controls, fault injection, observation and how to extend
+  it; extend it there rather than writing a second fake. Its IDs,
+  names and texts are in the SR-10.1 deny-set
+  (`fakeslack.AllIDLiterals`, `fakeslack.AllTextLiterals`), so a test
+  outside `testkit/` names them only through the fake's constants
+  (`MessageKey` values with `TS`/`MustTS` for a message's ts). Token
+  values follow the run-time secrets rule below:
+  `testkit.NewSlackUserToken`, `testkit.NewSlackWrongShapeToken` with
+  `testkit.SlackWrongShapes`, and for a secrets file
+  `SecretsFixture.Tokens`, `WrittenSecrets.Token` and
+  `WrittenSecrets.RotateToken`. Set up a Slack connector test through
+  the Slack harness (`testkit/slack_harness.go`; `testkit/doc.go` has
+  the reference) rather than wiring the fake, secrets file and
+  connector by hand:
+  - In process: `testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{...}})`
+    builds one slack instance (`ConnectorsSlack` plus
+    `SlackInstanceOption` values), starts the fake on the harness
+    `TestClock`, writes the token to a 0600 test-owned secrets file
+    (re-read at each authentication, as serve does) and returns
+    `Handle.Slack`, which drives cycles (`Cycle`, `Cycles`, `Restart`,
+    `RotateToken`) and reads health, conversations and items, status
+    (`Status(t, caller)`: core's status scoping over serve's own
+    availability probes, on the harness clock, for any caller
+    declaration; `AdminStatus` is `Status` for the run-time admin
+    secret in the harness's secrets file) and the recorded per-method
+    request figures (`RequestCounts`, as admin status reads them).
+    Advancing the clock more than 60 minutes ages recorded counts out
+    of the window.
+  - The harness clock moves only when the test moves it, so by default
+    a cycle takes no clock time and the backfill budget never ends a
+    backfill cycle early. A test of a backfill spread over several
+    cycles sets `SlackOptions.RequestClockStep`: each Web API request
+    then advances the clock by that step as it is sent, so the budget
+    (`Settings.BackfillBudget`) bites. Use it rather than a hand-written
+    clock-advancing `Transport`.
+  - Served: `testkit.StartSlackServe(t, testkit.SlackServeOptions{...})`
+    runs the same instance in a real serve pointed at the fake. A
+    served test reaches the fake only through
+    `ServeOptions.ConnectorBaseURL`, which sets
+    `RECALL_CONNECTOR_BASE_URL` (`config.ConnectorBaseURLEnvVar`) to the
+    fake's loopback URL for that serve. testkit's serve environment
+    (`sanitisedServeEnv`) and the acceptance suite's mirror of it strip
+    the variable from the inherited environment, so no other
+    test-spawned serve ever carries it; a new serve-launching helper
+    strips it too. `SlackServe.Restart(t)` stops that serve and starts
+    a new one over the same state directory, fake and secrets file (read
+    the stopped serve's output first: the new harness's output starts
+    empty).
+  - Later Slack work extends the harness with additive options (a
+    `SlackOptions` or `SlackServeOptions` field, a
+    `SlackInstanceOption`, a variant fake scenario), never a second
+    harness.
+
+  Where the fake's behaviour mirrors a
+  documented Slack detail a connector test depends on (the package
+  comment has the full rules):
+  - `conversations.replies` accepts the ts of the root or of any reply
+    in the thread and returns that thread; the root heads every page,
+    and `limit` counts replies only. A missing, malformed or unknown ts
+    answers `thread_not_found`.
+  - `conversations.history` with only `oldest` pages forward; with
+    `latest`, or no bound, it pages backward. A cursor from one
+    direction is `invalid_cursor` in the other. Connector code always
+    sends explicit bounds and never depends on the page order of
+    history or replies; the fake's order is chosen to catch code that
+    does.
+  - Classify a conversation by the `conversations.info` flags
+    (`is_channel`, `is_group`, `is_im`, `is_mpim`, `is_private`), never
+    by its ID prefix: the default scenario's private channel is
+    G-prefixed and its group DM C-prefixed.
+  - `users.conversations` for a user other than the token owner lists
+    a non-public conversation only when the token owner is a member
+    too.
+  - New data for a later Epic goes in a variant scenario built from
+    `fakeslack.DefaultScenario()` and passed as `Options.Scenario`;
+    the default scenario gains only what no existing assertion
+    enumerates (see "Extending" in the package comment).
+  - A request is answered in this order: an unknown method, an armed
+    429, an armed 5xx, the token check, a per-conversation error, the
+    method. A 429 or 5xx armed for the next N calls therefore hits
+    exactly those N, even with a revoked token.
+  - `RevokeToken` is permanent: a revoked token is never accepted
+    again, and recovery needs a new run-time token passed to
+    `AcceptToken`.
+  - The per-method counters and the request log count every request,
+    including injected 429, 5xx and error answers, so an accounting
+    test compares the connector's recorded counts with them directly.
 - **Derive expected corpus IDs from the loaded fixture, never pin them
   (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
   loaded manifest — the named-constant rule of SR-10.1 does not apply here,

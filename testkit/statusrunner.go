@@ -31,7 +31,9 @@ package testkit
 // supervisor.children[0].backoff.delay; then mode, config_problem
 // presence and fields, such as config_problem.line, admin_secret
 // presence and admin_secret.state, and the connector health block down
-// to one entry's field, such as connectors[0].state; then the caller
+// to one entry's field, such as connectors[0].state, and one request
+// count, such as connectors[0].request_counts[method=auth.test].last_60_minutes;
+// then the caller
 // block, such as caller.visible_conversations, and the conversation rows
 // down to one row's column, named by its reference, such as
 // conversations[ref=work:C0EXAMPLE01].snapshot.age_seconds)
@@ -459,7 +461,9 @@ func (w *statusDiffWalker) configProblem(path string, a, b *availability.ConfigP
 
 // connectors walks the connector health block: its length, then each
 // entry's fields, so a divergence names the entry and field (for
-// example "connectors[0].line").
+// example "connectors[0].line"), down to one request-count entry's
+// figure, named by its method (for example
+// "connectors[0].request_counts[method=conversations.history].busiest_minute").
 func (w *statusDiffWalker) connectors(path string, a, b []availability.ConnectorStatus) {
 	w.str(path+".length", fmt.Sprint(len(a)), fmt.Sprint(len(b)))
 	if w.found != nil {
@@ -471,6 +475,29 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.quoted(p+ConnectorFieldState, a[i].State, b[i].State)
 		w.str(p+ConnectorFieldLine, fmt.Sprint(a[i].Line), fmt.Sprint(b[i].Line))
 		w.timePtr(p+ConnectorFieldLastSuccessfulCycleAt, a[i].LastSuccessfulCycleAt, b[i].LastSuccessfulCycleAt)
+		w.str(p+ConnectorFieldRateLimited, fmt.Sprint(a[i].RateLimited), fmt.Sprint(b[i].RateLimited))
+		w.quoted(p+ConnectorFieldThreadHorizon, a[i].ThreadHorizon, b[i].ThreadHorizon)
+		w.quoted(p+ConnectorFieldThreadRereadWindow, a[i].ThreadRereadWindow, b[i].ThreadRereadWindow)
+		w.requestCounts(p+ConnectorFieldRequestCounts, a[i].RequestCounts, b[i].RequestCounts)
+	}
+}
+
+// requestCounts walks one entry's request block: its presence and
+// length, then each entry's method by position and its figures, named
+// by the method.
+func (w *statusDiffWalker) requestCounts(path string, a, b []availability.ConnectorRequestCount) {
+	if !w.presence(path, a != nil, b != nil) {
+		return
+	}
+	w.str(path+".length", fmt.Sprint(len(a)), fmt.Sprint(len(b)))
+	for i := range a {
+		if w.found != nil {
+			return
+		}
+		w.quoted(fmt.Sprintf("%s[%d].%s", path, i, RequestCountFieldMethod), a[i].Method, b[i].Method)
+		p := fmt.Sprintf("%s[%s=%s].", path, RequestCountFieldMethod, a[i].Method)
+		w.str(p+RequestCountFieldLast60Minutes, fmt.Sprint(a[i].Last60Minutes), fmt.Sprint(b[i].Last60Minutes))
+		w.str(p+RequestCountFieldBusiestMinute, fmt.Sprint(a[i].BusiestMinute), fmt.Sprint(b[i].BusiestMinute))
 	}
 }
 

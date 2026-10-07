@@ -251,12 +251,8 @@ func (r *Reconciler) Reconcile(
 
 		// Skip the same subtypes and empty-content messages the
 		// classifier would drop. Reuse mapping.go's authoritative
-		// filters so tail and reconciler agree.
-		if IsSkippedSubtype(msg.SubType) {
-			stats.Skipped++
-			continue
-		}
-		if !internal.hasContent() {
+		// predicate so tail and reconciler agree.
+		if IsSkippedMessage(internal) {
 			stats.Skipped++
 			continue
 		}

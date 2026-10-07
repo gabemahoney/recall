@@ -63,6 +63,20 @@ package acceptance
 // both surfaces while serve runs, and after serve stops the one-shot CLI
 // reports the same rows.
 //
+// Slack health (SR-14.2, SR-14.3, SR-5.2; Epic 19): a served Slack
+// instance pointed at the fake (testkit.StartSlackServe), held still in
+// two states while it is read, rate limited (a cycle waiting out a long
+// Retry-After, enforced mode) and auth (a revoked token found by a
+// restarted serve's first cycle, disabled mode). Admin, the bot member
+// (accepted), an undeclared caller and an unknown ID each get the
+// instance's state, rate-limited flag and thread windows on CLI --json,
+// MCP and the CLI table, equal across surfaces; the per-method request
+// block reaches admin alone and equals the fake's counters (but for the
+// waiting cycle's one 429, recorded when the cycle ends). In the auth
+// state the ingest path is not operational with the fixed reason naming
+// the instance. The JSONL-only and open-mode outputs above are unchanged
+// (their goldens and key sets carry none of these fields).
+//
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is Task 3's cross-surface runner responsibility —
 // this file only proves the epic's parity criterion with two
@@ -82,17 +96,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // startFakeLlamaServer returns a loopback httptest.Server that
@@ -777,4 +796,244 @@ func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
 		t.Fatalf("CLI rows with serve stopped differ from the rows serve reported: %v", err)
 	}
 	t.Logf("%d rows written by serve, equal on both surfaces and after serve stopped", len(rows))
+}
+
+// Slack health on the status surfaces (TestStatus_CrossSurfaceSlackHealth).
+const (
+	// slackStatusHorizon and slackStatusReread are the served instance's
+	// thread windows, distinct so each is told apart in status.
+	slackStatusHorizon = 10 * 24 * time.Hour
+	slackStatusReread  = 2 * 24 * time.Hour
+
+	// slackStatusRetryAfter holds the limited cycle in its Retry-After
+	// wait for the whole test, so nothing moves while status is read.
+	slackStatusRetryAfter = 3600
+)
+
+// slackStatusCaller is one caller of the Slack health cases.
+type slackStatusCaller struct {
+	name     string
+	caller   testkit.SurfaceCaller
+	admin    bool
+	accepted bool
+}
+
+// slackStatusCallers are admin, the bot member of the public channel
+// (accepted in enforced mode), an undeclared caller and an unknown ID.
+func slackStatusCallers(t *testing.T, srv *testkit.SlackServe) []slackStatusCaller {
+	t.Helper()
+	bot, err := ident.PosterID(testkit.ConnectorsInstanceWork, fakeslack.UserBot)
+	if err != nil {
+		t.Fatalf("ident.PosterID: %v", err)
+	}
+	return []slackStatusCaller{
+		{name: "admin", caller: testkit.CallerEnv(callerVarName(t), srv.Secrets.AdminSecret.Reveal()), admin: true},
+		{name: "bot member", caller: testkit.CallerLiteral(bot), accepted: true},
+		{name: "undeclared"},
+		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID)},
+	}
+}
+
+// startSlackStatusServe serves the Slack instance with the test's thread
+// windows under visibility v.
+func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixture, extra ...testkit.SlackInstanceOption) *testkit.SlackServe {
+	t.Helper()
+	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{
+		Serve: testkit.ServeOptions{Env: env, Visibility: &v},
+		Instance: append([]testkit.SlackInstanceOption{
+			testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread),
+		}, extra...),
+	})
+	if err != nil {
+		t.Fatalf("testkit.StartSlackServe: %v", err)
+	}
+	return srv
+}
+
+// waitSlackEntry polls admin's CLI status until the instance's entry
+// satisfies ok.
+func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool) {
+	t.Helper()
+	deadline := time.Now().Add(connectorWaitTimeout)
+	for {
+		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
+		e, found := connectorEntry(st, testkit.ConnectorsInstanceWork)
+		if err == nil && found && ok(e) {
+			return
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("waiting for %s: not reached within %s; last entry %+v (err %v)\n--- serve output ---\n%s",
+				what, connectorWaitTimeout, e, err, srv.Output.String())
+		}
+		time.Sleep(connectorPollInterval)
+	}
+}
+
+// slackStatusView is what one caller must see of the instance.
+type slackStatusView struct {
+	state       string
+	rateLimited bool
+	keys        []string
+}
+
+// assertSlackStatus reads status declaring c on both surfaces (CLI
+// --json, MCP) and the CLI table, requires the surfaces to agree, and
+// checks the instance's entry against v on each: its key set (the
+// request block admin's alone), state, rate-limited flag and thread
+// windows; and the table's columns, with the request table for admin
+// only. It returns the CLI status.
+func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
+	t.Helper()
+	raw := map[string][]byte{}
+	cli, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, c.caller)
+	if err != nil {
+		t.Fatalf("recall status --json (%s): %v", c.name, err)
+	}
+	raw[testkit.StatusSurfaceCLI] = cli
+	text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
+	if err != nil {
+		t.Fatalf("recall_status (%s): %v", c.name, err)
+	}
+	raw[testkit.StatusSurfaceMCP] = []byte(text)
+	statuses := map[string]availability.Status{}
+	for surface, b := range raw {
+		what := fmt.Sprintf("%s status (%s)", surface, c.name)
+		var st availability.Status
+		if err := json.Unmarshal(b, &st); err != nil {
+			t.Fatalf("%s: decode: %v\n%s", what, err, b)
+		}
+		statuses[surface] = st
+		var top struct {
+			Connectors []json.RawMessage `json:"connectors"`
+		}
+		if err := json.Unmarshal(b, &top); err != nil || len(top.Connectors) != 1 {
+			t.Fatalf("%s: connector block %s; want one entry (err %v)", what, b, err)
+		}
+		assertJSONKeys(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], "", v.keys)
+		if c.accepted && (st.Caller == nil || st.Caller.State != availability.CallerAccepted) {
+			t.Errorf("%s: caller block %+v; want accepted", what, st.Caller)
+		}
+		e := st.Connectors[0]
+		if e.Name != testkit.ConnectorsInstanceWork || e.State != v.state || e.RateLimited != v.rateLimited ||
+			e.ThreadHorizon != slackStatusHorizon.String() || e.ThreadRereadWindow != slackStatusReread.String() {
+			t.Errorf("%s: entry %+v; want %s in state %q, rate limited %v, horizon %s, D %s",
+				what, e, testkit.ConnectorsInstanceWork, v.state, v.rateLimited, slackStatusHorizon, slackStatusReread)
+		}
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Errorf("caller %s: %v", c.name, err)
+	}
+
+	table, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, false, c.caller)
+	if err != nil {
+		t.Fatalf("recall status (%s): %v", c.name, err)
+	}
+	var header, requests int
+	for _, line := range strings.Split(string(table), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case slices.Equal(f, testkit.ConnectorTableColumnsThreadWindows):
+			header++
+		case slices.Equal(f, testkit.ConnectorRequestTableColumns):
+			requests++
+		case len(f) == len(testkit.ConnectorTableColumnsThreadWindows) && f[0] == testkit.ConnectorsInstanceWork:
+			if f[1] != v.state || f[4] != slackStatusHorizon.String() || f[5] != slackStatusReread.String() || f[6] != fmt.Sprint(v.rateLimited) {
+				t.Errorf("CLI status table (%s): instance row %q; want state %s, windows %s %s, rate limited %v",
+					c.name, line, v.state, slackStatusHorizon, slackStatusReread, v.rateLimited)
+			}
+		}
+	}
+	if wantRequests := map[bool]int{true: 1, false: 0}[c.admin]; header != 1 || requests != wantRequests {
+		t.Errorf("CLI status table (%s): %d connector headers %v, %d request tables; want 1 and %d:\n%s",
+			c.name, header, testkit.ConnectorTableColumnsThreadWindows, requests, wantRequests, table)
+	}
+	return statuses[testkit.StatusSurfaceCLI]
+}
+
+// TestStatus_CrossSurfaceSlackHealth reads a served Slack instance's
+// health as every caller (SR-14.2, SR-14.3; Epic 19 AC 4 and 5 at the
+// status surfaces), in two states that hold still while status is read:
+//
+//   - rate limited (enforced mode): a 429 with a long Retry-After holds a
+//     cycle in its wait; every caller sees state rate_limited with the
+//     flag and the thread windows, and admin alone the request block,
+//     which holds every request but the waiting cycle's one 429 (counts
+//     are recorded when a cycle ends);
+//   - auth (disabled mode): the token revoked and serve restarted, so its
+//     first cycle is refused and the next is minutes away; every caller
+//     sees state auth with the windows, the ingest path not operational
+//     with the fixed reason naming the instance and no conversation, and
+//     admin alone the request block, equal to the fake's counters.
+//
+// Each read is equal on CLI --json and MCP, the request block's key is
+// absent for every non-admin caller on both surfaces and in the CLI
+// table, which shows the windows' columns to everyone.
+func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
+	t.Parallel()
+	env := connectorServeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+	t.Cleanup(cancel)
+
+	t.Run("rate limited, enforced", func(t *testing.T) {
+		t.Parallel()
+		srv := startSlackStatusServe(t, env, testkit.VisibilityEmpty(), testkit.SlackCycleInterval(config.MinConnectorCycleInterval))
+		callers := slackStatusCallers(t, srv)
+		admin := callers[0].caller
+		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
+		// The next cycle's first request is conversations.info.
+		srv.Fake.RateLimitNext(t, fakeslack.MethodConversationsInfo, 1, slackStatusRetryAfter)
+		waitSlackEntry(t, ctx, srv, admin, "state rate_limited", func(e availability.ConnectorStatus) bool {
+			return e.State == string(ingest.ClassRateLimited) && e.RateLimited
+		})
+
+		for _, c := range callers {
+			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited}
+			if c.admin {
+				v.keys = testkit.ConnectorKeysSlackRateLimitedAdmin
+			}
+			st := assertSlackStatus(t, ctx, srv, c, v)
+			if !c.admin {
+				continue
+			}
+			want := srv.Fake.Counts()
+			want[fakeslack.MethodConversationsInfo]--
+			if got := requestCountsOf(st, testkit.ConnectorsInstanceWork); !maps.Equal(got, want) {
+				t.Errorf("admin request counts %v; want the fake's counters but the waiting 429, %v", got, want)
+			}
+		}
+	})
+
+	t.Run("auth after a revocation, disabled", func(t *testing.T) {
+		t.Parallel()
+		srv := startSlackStatusServe(t, env, testkit.VisibilityDisabled())
+		callers := slackStatusCallers(t, srv)
+		admin := callers[0].caller
+		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
+		srv.Fake.RevokeToken(t)
+		if err := srv.Restart(t); err != nil {
+			t.Fatalf("restart serve: %v", err)
+		}
+		// The restarted serve authenticates at its first cycle; its
+		// counts are recorded when that cycle ends.
+		waitSlackEntry(t, ctx, srv, admin, "state auth with every request recorded", func(e availability.ConnectorStatus) bool {
+			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name), srv.Fake.Counts())
+		})
+
+		for _, c := range callers {
+			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded}
+			if c.admin {
+				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
+			}
+			st := assertSlackStatus(t, ctx, srv, c, v)
+			if st.Ingest.State != availability.StateNotOperational || st.Ingest.Reason != testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork) {
+				t.Errorf("%s: ingest path %+v; want not operational with %q", c.name, st.Ingest, testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork))
+			}
+			assertNoneOf(t, c.name+" ingest reason", st.Ingest.Reason, []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate})
+			if c.admin {
+				if got, want := requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts(); !maps.Equal(got, want) {
+					t.Errorf("admin request counts %v; want the fake's counters %v", got, want)
+				}
+			}
+		}
+	})
 }

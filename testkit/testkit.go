@@ -200,6 +200,16 @@ type Options struct {
 	// the corpus path unchanged.
 	JSONL *JSONLOptions
 
+	// Slack, when non-nil, loads no corpus: Load builds one slack
+	// connector instance over the fake Slack Web API and runs its cycles
+	// in-process through the cycle runner and the real core sink
+	// (slack_harness.go). Handle.Slack then drives further cycles,
+	// restarts, token rotation and queue draining. JSONL, Channels and
+	// IncludeOptionalChannels must be unset. Embedder, Drain and Chunker
+	// apply as for JSONL. nil (the default) leaves the other paths
+	// unchanged.
+	Slack *SlackOptions
+
 	// Visibility, when non-nil, is the visibility.yaml fixture (see
 	// visibility_config_fixture.go) Load writes into the state
 	// directory, on the corpus and the JSONL path alike, before it opens
@@ -324,6 +334,10 @@ type Handle struct {
 	// Options.JSONL; nil otherwise.
 	JSONL *JSONLHarness
 
+	// Slack is the Slack connector harness when Load was given
+	// Options.Slack; nil otherwise.
+	Slack *SlackHarness
+
 	// AdminOnly holds the stored items of each admin-only population
 	// added (Options.AdminOnly, AddAdminOnlyPopulation); nil when none
 	// was.
@@ -391,6 +405,9 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 	var opt Options
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if opt.Slack != nil {
+		return loadSlack(tb, opt)
 	}
 	if opt.JSONL != nil {
 		return loadJSONL(tb, opt)

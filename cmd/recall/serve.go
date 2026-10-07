@@ -203,6 +203,17 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
+			// Connector base-URL override (a test seam), read ONCE here
+			// beside the other startup knobs and before the store opens.
+			// Unset or empty means every connector calls its production
+			// URL; any value other than a loopback http URL refuses to
+			// start with a fixed message naming the variable, never the
+			// value. The supervisor never passes it.
+			connectorBaseURL, err := config.ResolveConnectorBaseURL()
+			if err != nil {
+				return err
+			}
+
 			// SR-3.4 config gate (connectors.yaml, visibility.yaml and
 			// the cross-file rule between them), BEFORE the store is
 			// opened or migrated, before startup routing and before any
@@ -526,7 +537,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// membership and poster refresh continue, SR-4.4). Open
 			// mode starts nothing. The scheduler is a runtime worker,
 			// so rt.Close stops it first, within the shutdown grace.
-			if err := rt.StartConnectors(runCtx, stderr); err != nil {
+			if err := rt.StartConnectors(runCtx, stderr, serve.WithConnectorBaseURL(connectorBaseURL)); err != nil {
 				return err
 			}
 
