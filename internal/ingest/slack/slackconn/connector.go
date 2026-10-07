@@ -20,9 +20,6 @@ const (
 	// conversation as unavailable (not found, or not accessible to the
 	// token owner).
 	DetailAllowlistedUnavailable = "an allowlisted conversation is unavailable"
-	// detailNotRead is the placeholder failure of the reads later Tasks
-	// implement.
-	detailNotRead = "not read yet"
 )
 
 // Config configures New.
@@ -62,11 +59,15 @@ type Connector struct {
 	// threads is core's read side of the per-root thread state
 	// (UseThreadState), or nil before the runner hands it over.
 	threads ingest.ThreadState
+
+	// dir is the directory of current names (posters.go).
+	dir *directory
 }
 
 var (
-	_ ingest.Connector     = (*Connector)(nil)
-	_ ingest.ThreadTracker = (*Connector)(nil)
+	_ ingest.Connector       = (*Connector)(nil)
+	_ ingest.ThreadTracker   = (*Connector)(nil)
+	_ ingest.MessageRenderer = (*Connector)(nil)
 )
 
 // New builds a connector. It sends nothing; the first StartCycle
@@ -85,6 +86,7 @@ func New(cfg Config) (*Connector, error) {
 		horizon:  cfg.ThreadHorizon,
 		reread:   cfg.ThreadRereadWindow,
 		listed:   map[string]ingest.Conversation{},
+		dir:      newDirectory(),
 	}
 	cc := cfg.Client
 	observer := cc.OnRateLimited
@@ -118,7 +120,8 @@ func (c *Connector) ThreadHorizon() time.Duration { return c.horizon }
 // ThreadRereadWindow returns thread_reread_window (D).
 func (c *Connector) ThreadRereadWindow() time.Duration { return c.reread }
 
-// StartCycle clears the previous cycle's reports and authenticates when
+// StartCycle clears the previous cycle's reports and failed lookups
+// (posters.go) and authenticates when
 // the client holds no accepted token (at the first cycle, and after a
 // refused one): auth.test is then the cycle's first request. A missing
 // or wrong-shaped token, or one Slack refuses, fails as auth naming the
@@ -127,6 +130,7 @@ func (c *Connector) StartCycle(ctx context.Context) error {
 	c.mu.Lock()
 	c.unavailable, c.limited = nil, nil
 	c.mu.Unlock()
+	c.dir.startCycle()
 	if c.client.Authenticated() {
 		return nil
 	}
@@ -181,17 +185,6 @@ func (c *Connector) markUnavailable(detail string, cause error) {
 	if c.unavailable == nil {
 		c.unavailable = &ingest.Error{Class: ingest.ClassConversationUnavailable, Detail: detail, Err: cause}
 	}
-}
-
-// Membership is not read yet: it fails with class internal, so the
-// runner leaves the membership rows unchanged.
-func (c *Connector) Membership(_ context.Context, _ string) (ingest.MembershipReport, error) {
-	return ingest.MembershipReport{}, &ingest.Error{Class: ingest.ClassInternal, Detail: "membership " + detailNotRead}
-}
-
-// Posters reports nothing yet.
-func (c *Connector) Posters(_ context.Context, _ ingest.PosterRequest) ([]ingest.PosterReport, error) {
-	return nil, nil
 }
 
 // EndCycle reports the cycle's last rate limit, if any (rate_limited

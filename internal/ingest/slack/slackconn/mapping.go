@@ -12,8 +12,9 @@ package slackconn
 //     the channel's native ID, whose timestamp is parsed from the ts and
 //     whose Text is the raw source text. The item's external ID is
 //     channelID:ts, composed by slack.ExternalID (Connector.ExternalID).
-//     The author is the user ID, else the bot ID (T5 refines bot
-//     attribution);
+//     The author and the author name at ingest are resolved through
+//     the directory (Connector.attribute, below); the mentioned user
+//     IDs are parsed from the raw text (mentionIDs, mentions.go);
 //   - the thread root is thread_ts when it differs from the ts (a
 //     reply). A message whose thread_ts equals its ts is a root, keyed
 //     by its own ts (ThreadRootID = ts), including a parent Slack marks
@@ -30,6 +31,7 @@ package slackconn
 // value.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -127,9 +129,63 @@ func malformedTS(method string) *ingest.Error {
 }
 
 // mapMessage maps one message of conversation channelID from method's
-// answer. ok is false for a skipped message. A malformed ts or
-// thread_ts, or a message with neither a user nor a bot ID, is a
-// malformed_source error.
+// answer, with its author and author name at ingest (attribute). ok is
+// false for a skipped message. A malformed ts or thread_ts is a
+// malformed_source error; an error of a lookup that says nothing about
+// the author (abortsLookup) is returned as is, so the page is fetched
+// again later rather than stored with a guessed author.
+func (c *Connector) mapMessage(ctx context.Context, method, channelID string, m apiMessage) (ingest.Message, bool, error) {
+	msg, ok, err := mapMessage(method, channelID, m)
+	if err != nil || !ok {
+		return msg, ok, err
+	}
+	if msg.AuthorID, msg.AuthorName, err = c.attribute(ctx, m); err != nil {
+		return ingest.Message{}, false, err
+	}
+	return msg, true, nil
+}
+
+// attribute resolves a message's author and its author name at ingest
+// (SR-5.5, SR-9.2): the connector's current name for the author now,
+// from the directory, looked up when the directory has none, and never
+// a name embedded in the message. "" means none (no name, or a failed
+// lookup); the name is never a raw ID.
+//
+//   - `user` set: the author is that user, whether or not `bot_id` is
+//     set too (an app posting for a user);
+//   - only `bot_id`: bots.info, once per bot ID while the directory
+//     holds it. When it reports a user, the author is that user, with
+//     the user's name; otherwise (no user, or a failed lookup) the
+//     author is the bot ID, with the bot's name when bots.info answered;
+//   - neither: the author is UnattributedAuthor, with no name. The
+//     message is not on the skip list, so it is fetched and stored
+//     like any other (SR-5.4), and never fails its conversation
+//     (SR-4.3).
+func (c *Connector) attribute(ctx context.Context, m apiMessage) (authorID, authorName string, err error) {
+	switch {
+	case m.User != "":
+		name, err := c.userName(ctx, m.User)
+		return m.User, name, err
+	case m.BotID != "":
+		b, ok, err := c.bot(ctx, m.BotID, false)
+		if err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return m.BotID, "", nil
+		}
+		if b.UserID != "" {
+			name, err := c.userName(ctx, b.UserID)
+			return b.UserID, name, err
+		}
+		return m.BotID, b.Name, nil
+	}
+	return UnattributedAuthor, "", nil
+}
+
+// mapMessage maps one message without its author (see the method of
+// the same name): ID, conversation, timestamp, raw text, thread root
+// and mentioned IDs. ok is false for a skipped message.
 func mapMessage(method, channelID string, m apiMessage) (msg ingest.Message, ok bool, err error) {
 	ts, valid := parseSlackTS(m.TS)
 	if !valid {
@@ -143,20 +199,13 @@ func mapMessage(method, channelID string, m apiMessage) (msg ingest.Message, ok 
 	if m.skipped() {
 		return ingest.Message{}, false, nil
 	}
-	author := m.User
-	if author == "" {
-		author = m.BotID
-	}
-	if author == "" {
-		return ingest.Message{}, false, &ingest.Error{Class: ingest.ClassMalformedSource, Detail: method + ": message has neither a user nor a bot ID"}
-	}
 	msg = ingest.Message{
 		Kind:           ingest.MessageNew,
 		ConversationID: channelID,
 		ID:             m.TS,
-		AuthorID:       author,
 		Timestamp:      ts.time(),
 		Text:           m.Text,
+		MentionIDs:     mentionIDs(m.Text),
 	}
 	switch {
 	case m.isReply():

@@ -116,6 +116,12 @@
 // exactly one message. AllIDLiterals and AllTextLiterals feed the
 // no-corpus-literals deny-set.
 //
+// AttributionScenario is the attribution variant (Epic 19): the default
+// scenario plus a deleted bot, a bot whose bots.info fails, a
+// bot-ID-only message of each, and a message with neither `user` nor
+// `bot_id`. A scenario message must name a user or a bot unless it sets
+// Message.Unattributed, so no message loses its author by mistake.
+//
 // # Controls
 //
 // Each control takes the test's tb and fails it on an unknown key, user,
@@ -130,6 +136,8 @@
 //   - RenameUser: change a user's display name.
 //   - SetUserLookupError, ClearUserLookupError: make users.info fail or
 //     succeed for an ID.
+//   - SetBotLookupError, ClearBotLookupError: the same for bots.info
+//     (Scenario.BotLookupErrors sets them from Start).
 //   - SetOwner: change the token owner auth.test reports.
 //   - AddMember, RemoveMember: change a conversation's members.
 //

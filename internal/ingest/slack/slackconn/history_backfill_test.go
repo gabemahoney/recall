@@ -31,7 +31,7 @@ package slackconn_test
 //
 // Not here: the per-cycle thread tracking, the emission rule and the
 // horizon gap (history_threads_test.go); Epic 9's generic budget and
-// cursor rules; bot attribution (a later Task); store-level thread
+// cursor rules; bot attribution (posters_test.go); store-level thread
 // state and the thread-key index (internal/store).
 
 import (
@@ -265,7 +265,7 @@ func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 						m.Key, it.Source, it.Scope, it.ExternalID, testkit.ConnectorsInstanceWork, ch, id)
 				}
 				if m.User == "" {
-					continue // bot attribution is a later Task's
+					continue // bot attribution: posters_test.go
 				}
 				poster, err := ident.PosterID(testkit.ConnectorsInstanceWork, m.User)
 				if err != nil {

@@ -133,6 +133,20 @@ func WithExternalIDs(f ExternalIDFunc) InstanceOption {
 	}
 }
 
+// WithRenderer sets the instance's render step (ingest.MessageRenderer):
+// the message path calls it for a new message, or one whose raw-text
+// hash changed, once the ingest gate admitted it, and stores its text.
+// The cycle runner passes its connector when the connector implements
+// the interface. Nil keeps the default: no render step, so the stored
+// text is the message's SearchText, else its Text.
+func WithRenderer(r ingest.MessageRenderer) InstanceOption {
+	return func(ci *ConnectorInstance) {
+		if r != nil {
+			ci.renderer = r
+		}
+	}
+}
+
 // Instance returns the handle for one connector instance. The name
 // must be valid (SR-1.1). The handle keeps, in memory, the set of
 // posters observed since the last poster refresh; use one handle per
@@ -155,6 +169,8 @@ type ConnectorInstance struct {
 	name string
 	// externalID composes a message's external ID (WithExternalIDs).
 	externalID ExternalIDFunc
+	// renderer is the connector's render step (WithRenderer), or nil.
+	renderer ingest.MessageRenderer
 
 	mu       sync.Mutex
 	observed map[string]struct{}

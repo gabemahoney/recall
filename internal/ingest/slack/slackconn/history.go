@@ -303,7 +303,7 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 				}
 			}
 			if emit {
-				msg, ok, err := mapMessage(MethodConversationsHistory, conversationID, m)
+				msg, ok, err := c.mapMessage(ctx, MethodConversationsHistory, conversationID, m)
 				if err != nil {
 					return nil, err
 				}
@@ -314,7 +314,7 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 			continue
 		}
 		if isNew {
-			msg, ok, err := mapMessage(MethodConversationsHistory, conversationID, m)
+			msg, ok, err := c.mapMessage(ctx, MethodConversationsHistory, conversationID, m)
 			if err != nil {
 				return nil, err
 			}
@@ -429,7 +429,7 @@ func (c *Connector) fetchThread(ctx context.Context, conversationID string, w *w
 			if m.ThreadTS == "" || m.ThreadTS == m.TS {
 				m.ThreadTS = p.Root
 			}
-			msg, ok, err := mapMessage(MethodConversationsReplies, conversationID, m)
+			msg, ok, err := c.mapMessage(ctx, MethodConversationsReplies, conversationID, m)
 			if err != nil {
 				return nil, nil, err
 			}

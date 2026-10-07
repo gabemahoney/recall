@@ -1,0 +1,354 @@
+package slackconn_test
+
+// Scope: mention rendering and lookups at ingest end to end (SR-5.5,
+// SR-4.2; Epic 19 AC 3, second half), in-process through the testkit
+// Slack harness, core and the store, against the fake's mention
+// scenario:
+//
+//   - each mention form is stored as `@<current name>` and is found by
+//     that name; a failed lookup leaves the raw ID; every mentioned
+//     poster ID is recorded, and the mentions filter key selects the
+//     item by it;
+//   - a known user is not looked up again while the backfill renders;
+//     a user first seen in a mention is looked up before its message is
+//     stored;
+//   - renaming a mentioned poster is no edit: the stored text, the raw
+//     text hash and the edit-propagation queue are unchanged across the
+//     full refresh that picks the rename up and later cycles, with no
+//     new lookup;
+//   - a lookup that says nothing about the user (a 5xx, an auth error)
+//     fails the page: nothing is stored with a raw ID or a guessed
+//     author, and a later cycle stores it right; a 429 is waited out
+//     within the cycle.
+//
+// Not here: the render step's own table (mentions_render_test.go);
+// posters, attribution and membership (posters_test.go); core's
+// render-on-new-or-changed seam and the re-render on a raw-text change
+// (internal/core; the Slack edit path is a later rescan (SR-5.4)).
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
+)
+
+// mentions is the mentioned poster IDs recorded on an item.
+func mentions(t *testing.T, it coretype.Item) []string {
+	t.Helper()
+	var out []string
+	list, _ := meta(t, it)[coretype.MetaMentions].([]any)
+	for _, v := range list {
+		s, _ := v.(string)
+		out = append(out, s)
+	}
+	return out
+}
+
+// mentioning returns the external IDs of the instance's items that the
+// mentions filter key selects for posterID, among the public channel's
+// messages.
+func mentioning(t *testing.T, h *testkit.Handle, posterID string) []string {
+	t.Helper()
+	s := h.Slack
+	f, err := core.NewFilter(core.FilterSpec{Source: s.InstanceName,
+		Pairs: []core.KV{{Key: coretype.MetaMentions, Value: posterID, ValueSet: true}}})
+	if err != nil {
+		t.Fatalf("filter: %v", err)
+	}
+	envs, err := core.Query(context.Background(), h.Store, core.QueryRequest{Filter: f, K: 1000,
+		Text: fakeslack.TokenPublic, Mode: coretype.RetrievalModeLexical}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	byID := map[int64]string{}
+	for ext, it := range s.Items(t) {
+		byID[it.ID] = ext
+	}
+	var out []string
+	for _, env := range envs {
+		for _, c := range env.Constituents {
+			out = append(out, byID[c.ItemID])
+		}
+	}
+	return out
+}
+
+// connectorItem reads an item's stored text and raw-text hash.
+func connectorItem(t *testing.T, h *testkit.Handle, channel string, key fakeslack.MessageKey) store.ConnectorItem {
+	t.Helper()
+	ci, err := h.Store.LookupConnectorItem(context.Background(), h.Slack.InstanceName, extID(channel, h.Slack.Fake.MustTS(t, key)))
+	if err != nil {
+		t.Fatalf("LookupConnectorItem(%s): %v", key, err)
+	}
+	return ci
+}
+
+func TestMentions_RenderedResolvedAndRecorded(t *testing.T) {
+	t.Parallel()
+	ht := &hookTransport{}
+	h := loadHandle(t, testkit.SlackOptions{Client: ht.install})
+	s := h.Slack
+
+	// Record, at the moment users.info is asked about the user first
+	// seen in a mention, whether its message is stored yet.
+	resolved := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, fakeslack.MsgMentionResolved))
+	var asked, storedFirst int
+	ht.set(func(method string, form url.Values) *http.Response {
+		if method == slackconn.MethodUsersInfo && form.Get(fakeslack.ParamUser) == fakeslack.UserMentionResolved {
+			asked++
+			if _, err := h.Store.LookupConnectorItem(context.Background(), s.InstanceName, resolved); !errors.Is(err, store.ErrNotFound) {
+				storedFirst++
+			}
+		}
+		return nil
+	})
+	_, reqs := cycleRequests(t, s)
+	ht.set(nil)
+
+	cases := []struct {
+		key       fakeslack.MessageKey
+		mentioned string
+		form      string // the mention as written
+		name      string // "" means the raw form stays
+	}{
+		{fakeslack.MsgMentionKnown, fakeslack.UserDisplay, fakeslack.Mention(fakeslack.UserDisplay), fakeslack.DisplayUserDisplayName},
+		{fakeslack.MsgMentionKnownLabel, fakeslack.UserUsernameOnly,
+			fakeslack.MentionWithLabel(fakeslack.UserUsernameOnly, fakeslack.MentionLabel), fakeslack.UsernameOnlyUsername},
+		{fakeslack.MsgMentionResolved, fakeslack.UserMentionResolved, fakeslack.Mention(fakeslack.UserMentionResolved), fakeslack.MentionResolvedDisplayName},
+		{fakeslack.MsgMentionFailing, fakeslack.UserMentionFailing, fakeslack.Mention(fakeslack.UserMentionFailing), ""},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.key), func(t *testing.T) {
+			it := item(t, s, fakeslack.ChannelPublic, tc.key)
+			raw := s.Fake.Text(t, tc.key)
+			want := raw
+			if tc.name != "" {
+				want = strings.Replace(raw, tc.form, "@"+tc.name, 1)
+			}
+			if it.Text != want || !strings.Contains(raw, tc.form) {
+				t.Errorf("stored text %q; want %q (raw %q)", it.Text, want, raw)
+			}
+			if strings.Contains(it.Text, fakeslack.MentionLabel) {
+				t.Errorf("stored text %q carries the mention's label", it.Text)
+			}
+			if got := mentions(t, it); !slices.Equal(got, []string{pid(t, tc.mentioned)}) {
+				t.Errorf("mentions %v; want [%s]", got, pid(t, tc.mentioned))
+			}
+			if got := mentioning(t, h, pid(t, tc.mentioned)); !slices.Equal(got, []string{it.ExternalID}) {
+				t.Errorf("mentions filter for %s selects %v; want [%s]", pid(t, tc.mentioned), got, it.ExternalID)
+			}
+			if tc.name != "" {
+				if got := lexicalIDs(t, s, tc.name); len(got) == 0 || got[0] != it.ExternalID {
+					t.Errorf("lexical %q = %v; want %s first", tc.name, got, it.ExternalID)
+				}
+			}
+		})
+	}
+
+	// A user the directory already knows (from the full refresh before
+	// the backfill) is not looked up again while the backfill renders.
+	first := slices.IndexFunc(reqs, func(q fakeslack.Request) bool { return q.Method == fakeslack.MethodConversationsHistory })
+	if first < 0 {
+		t.Fatalf("premise: no history request in the cycle")
+	}
+	for _, q := range reqs[first:] {
+		if q.Method == fakeslack.MethodUsersInfo && (q.User == fakeslack.UserDisplay || q.User == fakeslack.UserUsernameOnly) {
+			t.Errorf("users.info asked about known user %s during the backfill", q.User)
+		}
+	}
+	// The user first seen in a mention is looked up once, before its
+	// message is stored.
+	if asked != 1 || storedFirst != 0 {
+		t.Errorf("users.info for %s: asked %d times, %d of them after its message was stored; want once, before",
+			fakeslack.UserMentionResolved, asked, storedFirst)
+	}
+}
+
+func TestMentions_RenameOfAMentionedPosterIsNoEdit(t *testing.T) {
+	t.Parallel()
+	h := loadHandle(t, testkit.SlackOptions{Cycles: 1})
+	s := h.Slack
+	before := connectorItem(t, h, fakeslack.ChannelPublic, fakeslack.MsgMentionKnown)
+	pending := func() store.PendingCounts {
+		c, err := h.Store.CountPending(context.Background(), coretype.PendingEditPropagate)
+		if err != nil {
+			t.Fatalf("CountPending: %v", err)
+		}
+		return c
+	}
+	queued := pending()
+	if want := "@" + fakeslack.DisplayUserDisplayName; !strings.Contains(before.Text, want) || before.RawTextHash != core.RawTextHash(s.Fake.Text(t, fakeslack.MsgMentionKnown)) {
+		t.Fatalf("premise: stored text %q with %s, hash of the raw text %v", before.Text, want,
+			before.RawTextHash == core.RawTextHash(s.Fake.Text(t, fakeslack.MsgMentionKnown)))
+	}
+
+	// The full refresh after the period picks the rename up.
+	s.Fake.RenameUser(t, fakeslack.UserDisplay, fakeslack.RenamedDisplayName)
+	s.Clock.Advance(s.Settings.PosterRefreshPeriod)
+	s.Cycle(t)
+	if p, _ := poster(t, s, fakeslack.UserDisplay); p.CurrentName != fakeslack.RenamedDisplayName {
+		t.Fatalf("premise: current name %q after the full refresh, want %q", p.CurrentName, fakeslack.RenamedDisplayName)
+	}
+	_, reqs := cycleRequests(t, s)
+
+	after := connectorItem(t, h, fakeslack.ChannelPublic, fakeslack.MsgMentionKnown)
+	if after.Text != before.Text || after.RawTextHash != before.RawTextHash {
+		t.Errorf("after the rename: text %q hash %q; want unchanged %q, %q", after.Text, after.RawTextHash, before.Text, before.RawTextHash)
+	}
+	if got := pending(); got != queued {
+		t.Errorf("edit-propagate work %+v after the rename; want unchanged %+v", got, queued)
+	}
+	for i, rep := range s.Reports[1:] {
+		if n := rep.Messages[core.MessageEdited]; n != 0 {
+			t.Errorf("cycle %d after the rename: %d edits; want none", i+2, n)
+		}
+	}
+	if users, _ := lookups(reqs); len(users) != 0 {
+		t.Errorf("users.info %v in a later cycle; a rename re-renders nothing and looks nothing up", users)
+	}
+}
+
+func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
+	t.Parallel()
+	const (
+		postedByNewUser   fakeslack.MessageKey = "public-posted-by-new-user"
+		postedMentionsNew fakeslack.MessageKey = "public-posted-mentions-new"
+	)
+	// The posted messages name UserDMPartner, a user in no allowlisted
+	// channel and so unknown to the directory until one of them is
+	// ingested.
+	byNewUser := func(t *testing.T, s *testkit.SlackHarness) fakeslack.MessageKey {
+		s.Fake.Post(t, fakeslack.Message{Key: postedByNewUser, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDMPartner,
+			Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(postedByNewUser)})
+		return postedByNewUser
+	}
+	mentionsNew := func(t *testing.T, s *testkit.SlackHarness) fakeslack.MessageKey {
+		s.Fake.Post(t, fakeslack.Message{Key: postedMentionsNew, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay,
+			Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(postedMentionsNew) + " " + fakeslack.Mention(fakeslack.UserDMPartner)})
+		return postedMentionsNew
+	}
+	serverError := func(t *testing.T, s *testkit.SlackHarness, _ *hookTransport) {
+		s.Fake.FailNext(t, fakeslack.MethodUsersInfo, 1, http.StatusBadGateway)
+	}
+	authError := func(t *testing.T, s *testkit.SlackHarness, ht *hookTransport) {
+		fired := false // the cycle's requests are sent one at a time
+		ht.set(func(method string, _ url.Values) *http.Response {
+			if method == slackconn.MethodUsersInfo && !fired {
+				fired = true
+				return slackAnswer(http.StatusOK, fakeslack.ErrInvalidAuth)
+			}
+			return nil
+		})
+	}
+	rateLimited := func(t *testing.T, s *testkit.SlackHarness, _ *hookTransport) {
+		s.Fake.RateLimitNext(t, fakeslack.MethodUsersInfo, 1, 1)
+	}
+	cases := []struct {
+		name  string
+		post  func(*testing.T, *testkit.SlackHarness) fakeslack.MessageKey
+		arm   func(*testing.T, *testkit.SlackHarness, *hookTransport)
+		class ingest.ErrorClass // "" means the cycle waits it out and stores the message
+	}{
+		{"author lookup, server error", byNewUser, serverError, ingest.ClassSourceUnavailable},
+		{"author lookup, auth error", byNewUser, authError, ingest.ClassAuth},
+		{"author lookup, rate limited", byNewUser, rateLimited, ""},
+		{"mention lookup, server error", mentionsNew, serverError, ingest.ClassSourceUnavailable},
+		{"mention lookup, auth error", mentionsNew, authError, ingest.ClassAuth},
+		{"mention lookup, rate limited", mentionsNew, rateLimited, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ht := &hookTransport{}
+			// Three cycles reach the steady state: the next cycle's only
+			// lookup is the one the posted message needs.
+			s := loadSlack(t, testkit.SlackOptions{Client: ht.install, Cycles: 3})
+			s.Clock.Advance(time.Minute)
+			key := tc.post(t, s)
+			ext := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, key))
+			tc.arm(t, s, ht)
+			rep := s.Cycle(t)
+			ht.set(nil)
+
+			if tc.class != "" {
+				got := errClass(rep.ConversationErrors[fakeslack.ChannelPublic])
+				if got == "" {
+					got = errClass(rep.InstanceError)
+				}
+				if got != tc.class {
+					t.Errorf("cycle error class %q (conversation %v, instance %v); want %q",
+						got, rep.ConversationErrors[fakeslack.ChannelPublic], rep.InstanceError, tc.class)
+				}
+				if _, stored := s.Items(t)[ext]; stored {
+					t.Errorf("%s stored while its lookup failed", key)
+				}
+				if _, ok := poster(t, s, fakeslack.UserDMPartner); ok {
+					t.Errorf("poster %s created while its lookup failed", pid(t, fakeslack.UserDMPartner))
+				}
+				for id, it := range s.Items(t) {
+					if strings.Contains(it.Text, fakeslack.Mention(fakeslack.UserDMPartner)) {
+						t.Errorf("item %s stored with the raw mention", id)
+					}
+				}
+				s.Cycle(t) // nothing armed: the page is fetched again
+			}
+
+			it := item(t, s, fakeslack.ChannelPublic, key)
+			if key == postedByNewUser {
+				if it.Author != pid(t, fakeslack.UserDMPartner) || authorName(t, it) != fakeslack.DMPartnerDisplayName {
+					t.Errorf("author %q, name %q; want %q, %q", it.Author, authorName(t, it), pid(t, fakeslack.UserDMPartner), fakeslack.DMPartnerDisplayName)
+				}
+			} else {
+				want := strings.Replace(s.Fake.Text(t, key), fakeslack.Mention(fakeslack.UserDMPartner), "@"+fakeslack.DMPartnerDisplayName, 1)
+				if it.Text != want || !slices.Contains(mentions(t, it), pid(t, fakeslack.UserDMPartner)) {
+					t.Errorf("text %q, mentions %v; want %q mentioning %s", it.Text, mentions(t, it), want, pid(t, fakeslack.UserDMPartner))
+				}
+			}
+		})
+	}
+}
+
+func TestMentions_BotLookupThatSaysNothingFailsThePage(t *testing.T) {
+	t.Parallel()
+	ht := &hookTransport{}
+	s := loadSlack(t, testkit.SlackOptions{Client: ht.install})
+	// bots.info fails for the bot whose user its message belongs to:
+	// the message is not stored under the bot ID instead.
+	ht.set(func(method string, form url.Values) *http.Response {
+		if method == slackconn.MethodBotsInfo && form.Get(fakeslack.ParamBot) == fakeslack.BotWithUser {
+			return slackAnswer(http.StatusServiceUnavailable, fakeslack.ErrInternal)
+		}
+		return nil
+	})
+	rep := s.Cycle(t)
+	ht.set(nil)
+
+	ext := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, fakeslack.MsgBotWithUser))
+	if c := errClass(rep.ConversationErrors[fakeslack.ChannelPublic]); c != ingest.ClassSourceUnavailable {
+		t.Errorf("public channel cycle error class %q; want %q", c, ingest.ClassSourceUnavailable)
+	}
+	if _, stored := s.Items(t)[ext]; stored {
+		t.Errorf("%s stored while bots.info failed", fakeslack.MsgBotWithUser)
+	}
+	if _, ok := poster(t, s, fakeslack.BotWithUser); ok {
+		t.Errorf("poster %s created while bots.info failed", pid(t, fakeslack.BotWithUser))
+	}
+
+	s.Cycle(t)
+	if it := item(t, s, fakeslack.ChannelPublic, fakeslack.MsgBotWithUser); it.Author != pid(t, fakeslack.UserBot) {
+		t.Errorf("author %q after recovery; want %q", it.Author, pid(t, fakeslack.UserBot))
+	}
+}

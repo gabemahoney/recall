@@ -139,6 +139,27 @@ func (s *Server) ClearUserLookupError(tb testing.TB, id string) {
 	delete(s.st.lookupErr, id)
 }
 
+// SetBotLookupError makes bots.info answer code for id (for example
+// ErrBotNotFound), whether or not id is a scenario bot.
+func (s *Server) SetBotLookupError(tb testing.TB, id, code string) {
+	tb.Helper()
+	if id == "" || code == "" {
+		tb.Fatalf("fakeslack.SetBotLookupError: empty bot ID or error code")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.botLookupErr[id] = code
+}
+
+// ClearBotLookupError lets bots.info answer id normally again: the bot
+// for a scenario bot, ErrBotNotFound otherwise.
+func (s *Server) ClearBotLookupError(tb testing.TB, id string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.st.botLookupErr, id)
+}
+
 // SetOwner changes the token owner auth.test reports. Which private
 // conversations the token can see follows the new owner.
 func (s *Server) SetOwner(tb testing.TB, id string) {

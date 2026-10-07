@@ -173,3 +173,34 @@ func DefaultScenario() Scenario {
 		UserLookupErrors: map[string]string{UserMentionFailing: ErrUserNotFound},
 	}
 }
+
+// AttributionScenario returns DefaultScenario extended with the
+// attribution family (Epic 19, SR-5.5), for tests of how a message's
+// author is resolved when it is not a plain user post:
+//
+//   - bots: BotDeleted (deleted, no user) and BotLookupFailing, whose
+//     bots.info answers ErrBotNotFound (BotLookupErrors);
+//   - ChannelPublic, phase 0: MsgUnattributed, a message with neither
+//     `user` nor `bot_id` (Message.Unattributed), and the bot-ID-only
+//     messages MsgBotDeleted and MsgBotLookupFailing.
+//
+// No member, conversation or later phase is added.
+func AttributionScenario() Scenario {
+	sc := DefaultScenario()
+	sc.Bots = append(sc.Bots,
+		Bot{ID: BotDeleted, Name: BotDeletedName, Deleted: true},
+		Bot{ID: BotLookupFailing, Name: BotLookupFailingName},
+	)
+	sc.BotLookupErrors = map[string]string{BotLookupFailing: ErrBotNotFound}
+	bot := func(key MessageKey, off time.Duration, botID string) Message {
+		return Message{Key: key, Channel: ChannelPublic, Offset: off, BotID: botID,
+			Subtype: SubtypeBotMessage, Text: text(TokenPublic, key)}
+	}
+	sc.Messages = append(sc.Messages,
+		Message{Key: MsgUnattributed, Channel: ChannelPublic, Offset: -3*hour - 30*minute, Unattributed: true,
+			Text: text(TokenPublic, MsgUnattributed)},
+		bot(MsgBotDeleted, -3*hour-20*minute, BotDeleted),
+		bot(MsgBotLookupFailing, -3*hour-10*minute, BotLookupFailing),
+	)
+	return sc
+}

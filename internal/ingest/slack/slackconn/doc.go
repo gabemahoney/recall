@@ -104,9 +104,9 @@
 //     as a root, which is not an edit); and a reply also sent to the
 //     channel whose root lies before D, unless the root's mark covers
 //     it. It never re-delivers a message recall fetched, so an edit or
-//     delete is not seen here: that is the rescan's (Epic 21). A parent
-//     older than D is not followed, and the marks of roots older than
-//     the horizon are pruned: replies to them are not tracked after
+//     delete is not seen here: that is a later rescan's (SR-5.4). A
+//     parent older than D is not followed, and the marks of roots older
+//     than the horizon are pruned: replies to them are not tracked after
 //     backfill, the documented horizon gap.
 //
 // A root's mark is the newest reply fetched in its thread, skipped
@@ -122,8 +122,62 @@
 // core (ingest.ThreadTracker, ingest.ThreadState); this package never
 // sees the store.
 //
-// Membership and posters are not read yet (later Tasks of Epic 19):
-// Membership fails with class internal, and Posters reports nothing.
+// # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
+//
+// Poster reports come from users.info for a user ID and bots.info for a
+// bot ID (B…) (posters.go). A user's name follows the precedence
+// display name, then real name, then username, skipping empty and
+// whitespace-only values (none is an unknown name); is_bot gives the bot
+// flag and deleted gives gone. A bot ID is reported with the bot's name,
+// the bot flag true and gone from its deleted flag. A failed user
+// lookup reports nothing for that ID: never a made-up name or flag. A
+// failed bot lookup still reports the bot ID with the bot flag true
+// (the B prefix is Slack's own type tag), no name and gone unknown. A
+// name embedded in a message (its user_profile, a mention's label) is
+// never used.
+//
+// The answers form an in-memory directory of current names, which the
+// author and mention steps read. An ID is looked up only when the
+// directory has no answer for it (once per ID while the process runs)
+// or at a full poster refresh, which looks every requested ID up again
+// so a rename shows from that refresh on. A failed lookup is not
+// repeated within the cycle. Steady state therefore costs a users.info
+// or bots.info request only for an ID new to the directory, and one per
+// known poster per poster refresh period.
+//
+// A message's author (mapping.go): its `user` when set, even with a
+// `bot_id` too; for a message with only a `bot_id`, the bot's user when
+// bots.info reports one, else the bot ID itself (poster
+// `<instance>:B…`, reported with the bot flag true); for a message
+// with neither, which is not skipped and so is fetched and stored like
+// any other, UnattributedAuthor. Its author name at ingest is the
+// author's current name in the directory when the connector emits it,
+// so a backfilled message carries the name at backfill time, never an
+// embedded profile; a failed lookup leaves it absent, never a raw ID.
+//
+// Mentions (mentions.go): the connector is an ingest.MessageRenderer.
+// Core calls RenderMessage only for a message that is new to recall or
+// whose raw text changed, and keeps hashing the raw text; the step
+// renders each `<@U…>` or `<@U…|label>` as `@<current name>`, looking up
+// an unknown user through users.info first, and leaves the raw mention
+// only when the user has no name (a failed lookup). The mentioned IDs
+// travel in ingest.Message.MentionIDs. A renamed mentioned poster
+// therefore causes no edit, no re-render and no lookup.
+//
+// A lookup that fails for a reason that says nothing about the ID (the
+// token refused, Slack or the network failing, rate limited, the call
+// cut short) fails the page that carries the message instead, so it is
+// fetched again in a later cycle: an author or a rendered text, once
+// stored, is not revisited. In a poster refresh it fails the whole
+// Posters call with its class, so the runner keeps the observed posters
+// and retries the refresh (a full one included) next cycle.
+//
+// # Membership (SR-5.5)
+//
+// Membership is read with conversations.members, following its paging
+// cursor to the last page, and reported complete (membership.go). A
+// failure on any page reports nothing: the runner records a failed
+// snapshot attempt with its class and leaves the rows unchanged.
 //
 // # Package rules
 //

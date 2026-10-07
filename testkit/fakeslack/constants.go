@@ -207,6 +207,18 @@ const (
 	BotUnknown = "B0EXAMPLE59"
 )
 
+// Bots of AttributionScenario (not in DefaultScenario).
+const (
+	// BotDeleted is a deleted bot whose bots.info reports no user.
+	BotDeleted     = "B0EXAMPLE73"
+	BotDeletedName = "vexmoor-retired"
+	// BotLookupFailing is a scenario bot whose bots.info answers
+	// ErrBotNotFound (Scenario.BotLookupErrors) until
+	// ClearBotLookupError.
+	BotLookupFailing     = "B0EXAMPLE74"
+	BotLookupFailingName = "vexmoor-vanished"
+)
+
 // LegacyPrivatePrefix is the ID prefix of a private channel created
 // before March 2021. Such a channel renders `is_channel` false and
 // `is_group` true; any other private channel renders `is_channel`
@@ -339,6 +351,14 @@ const (
 	// UserBot instead, and calls bots.info for it.
 	MsgUserAndBotID MessageKey = "public-user-and-bot-id"
 
+	// AttributionScenario's ChannelPublic messages (not in
+	// DefaultScenario): one with neither `user` nor `bot_id`
+	// (Message.Unattributed), and bot-ID-only messages (subtype
+	// SubtypeBotMessage) of BotDeleted and of BotLookupFailing.
+	MsgUnattributed     MessageKey = "public-unattributed"
+	MsgBotDeleted       MessageKey = "public-bot-deleted"
+	MsgBotLookupFailing MessageKey = "public-bot-lookup-failing"
+
 	// ChannelPrivate.
 	MsgPrivateParent      MessageKey = "private-parent"
 	MsgPrivateReply       MessageKey = "private-reply"
@@ -393,7 +413,7 @@ var AllIDLiterals = []string{
 	UserOwner, UserDisplay, UserRealOnly, UserUsernameOnly, UserNoName,
 	UserDeleted, UserBot, UserMentionResolved, UserMentionFailing,
 	UserDMPartner, UserUnknown,
-	BotWithUser, BotNoUser, BotUnknown,
+	BotWithUser, BotNoUser, BotUnknown, BotDeleted, BotLookupFailing,
 	ChannelPublic, ChannelPrivate, ChannelOffAllowlist, DMOwner,
 	GroupDMOwner, ChannelUnknown,
 	FileOnlyFileID,

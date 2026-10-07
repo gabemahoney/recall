@@ -155,7 +155,13 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	}
 	// The instance composes external IDs as the connector does, so the
 	// message path finds a reply's stored thread root (SR-4.5).
-	ci, err := cc.Instance(instance, core.WithExternalIDs(conn.ExternalID))
+	// A connector with a render step has core render each message it
+	// stores, only when the message is new or its raw text changed.
+	instOpts := []core.InstanceOption{core.WithExternalIDs(conn.ExternalID)}
+	if mr, ok := conn.(ingest.MessageRenderer); ok {
+		instOpts = append(instOpts, core.WithRenderer(mr))
+	}
+	ci, err := cc.Instance(instance, instOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("connector.NewRunner: %w", err)
 	}

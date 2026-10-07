@@ -28,6 +28,12 @@ package testkit
 //   - WithFakeExternalIDs swaps the external-ID composition, so a test
 //     can tell the connector's composition from the core's default.
 //
+// FakeConnector has no render step (ingest.MessageRenderer), so the
+// runner stores its messages' default text. FakeRenderer is a scripted
+// render step that logs every call; pass it to core.WithRenderer, or
+// wrap a FakeConnector with it in a FakeRenderingConnector, which the
+// runner wires as a connector with a render step.
+//
 // ConnectorRig bundles the store, the test clock, a switchable ingest
 // gate and the connector core over them, so tests share one setup.
 //
@@ -371,6 +377,92 @@ func parseFakeCursor(c string) (int, error) {
 		return 0, fmt.Errorf("fake connector: cursor %q", c)
 	}
 	return strconv.Atoi(strings.TrimPrefix(c, fakeCursorPrefix))
+}
+
+// ---------------------------------------------------------------------
+// Render step
+// ---------------------------------------------------------------------
+
+// FakeRenderFunc is what a FakeRenderer returns for a message.
+type FakeRenderFunc func(m ingest.Message) (string, error)
+
+// FakeRenderer is a scripted ingest.MessageRenderer: it logs every
+// message it is asked to render, then returns what its render function
+// returns for it. Safe for concurrent use. Construct with
+// NewFakeRenderer.
+type FakeRenderer struct {
+	mu      sync.Mutex
+	render  FakeRenderFunc
+	renders []ingest.Message
+}
+
+var _ ingest.MessageRenderer = (*FakeRenderer)(nil)
+
+// NewFakeRenderer returns a render step that renders with f. A nil f
+// renders every message as "" (the default text).
+func NewFakeRenderer(f FakeRenderFunc) *FakeRenderer {
+	return &FakeRenderer{render: f}
+}
+
+// SetRender replaces the render function, as a source change that the
+// render step would see (a referenced poster's rename) does. Nil
+// renders every message as "".
+func (r *FakeRenderer) SetRender(f FakeRenderFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.render = f
+}
+
+// RenderMessage logs m and returns the render function's result.
+func (r *FakeRenderer) RenderMessage(_ context.Context, m ingest.Message) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.renders = append(r.renders, m)
+	if r.render == nil {
+		return "", nil
+	}
+	return r.render(m)
+}
+
+// TakeRenders returns the messages rendered since the last
+// TakeRenders, in call order, and clears the log.
+func (r *FakeRenderer) TakeRenders() []ingest.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.renders
+	r.renders = nil
+	return out
+}
+
+// FakeRenderMention returns a render function that appends a mention
+// of the poster named name to the raw text (FakeRenderedText).
+// SetRender(FakeRenderMention(other)) is then a rename of the mentioned
+// poster that only the render step sees: the raw text stays as it was.
+func FakeRenderMention(name string) FakeRenderFunc {
+	return func(m ingest.Message) (string, error) {
+		return FakeRenderedText(m.Text, name), nil
+	}
+}
+
+// FakeRenderedText is the text FakeRenderMention renders for raw text
+// mentioning the poster named name.
+func FakeRenderedText(raw, name string) string {
+	return raw + " @" + name
+}
+
+// FakeRenderingConnector is a FakeConnector with a render step: the
+// scripted connector plus the FakeRenderer the runner hands to core.
+type FakeRenderingConnector struct {
+	*FakeConnector
+	*FakeRenderer
+}
+
+var _ ingest.MessageRenderer = (*FakeRenderingConnector)(nil)
+
+// NewFakeRenderingConnector returns a FakeConnector built with opts
+// whose render step is r.
+func NewFakeRenderingConnector(r *FakeRenderer, opts ...FakeConnectorOption) *FakeRenderingConnector {
+	return &FakeRenderingConnector{FakeConnector: NewFakeConnector(opts...), FakeRenderer: r}
 }
 
 // ---------------------------------------------------------------------

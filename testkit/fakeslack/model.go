@@ -138,6 +138,11 @@ type Message struct {
 	// ProfileName, when set, is the display name embedded in the
 	// message's `user_profile`, as Slack records it at post time.
 	ProfileName string
+	// Unattributed marks a message that deliberately carries neither
+	// `user` nor `bot_id` (User and BotID both empty). Without it a
+	// message with neither is refused, so a scenario never loses its
+	// author by mistake.
+	Unattributed bool
 }
 
 // Scenario is the whole data set a fake serves. DefaultScenario returns
@@ -155,6 +160,9 @@ type Scenario struct {
 	// code for a user ID from Start on (Server.ClearUserLookupError
 	// lifts it).
 	UserLookupErrors map[string]string
+	// BotLookupErrors makes bots.info answer the given Slack error code
+	// for a bot ID from Start on (Server.ClearBotLookupError lifts it).
+	BotLookupErrors map[string]string
 }
 
 // clone returns a deep copy, so a server never shares slices with its
@@ -176,6 +184,10 @@ func (sc Scenario) clone() Scenario {
 	out.UserLookupErrors = make(map[string]string, len(sc.UserLookupErrors))
 	for k, v := range sc.UserLookupErrors {
 		out.UserLookupErrors[k] = v
+	}
+	out.BotLookupErrors = make(map[string]string, len(sc.BotLookupErrors))
+	for k, v := range sc.BotLookupErrors {
+		out.BotLookupErrors[k] = v
 	}
 	return out
 }
@@ -214,6 +226,8 @@ type state struct {
 	msgs      map[MessageKey]*msgState
 	phase     int
 	lookupErr map[string]string
+	// botLookupErr is lookupErr for bots.info.
+	botLookupErr map[string]string
 }
 
 // newState validates sc and builds the run-time state, revealing the
@@ -227,6 +241,8 @@ func newState(sc Scenario, anchor time.Time) (*state, error) {
 		convs:     map[string]*convState{},
 		msgs:      map[MessageKey]*msgState{},
 		lookupErr: map[string]string{},
+
+		botLookupErr: map[string]string{},
 	}
 	for i := range sc.Users {
 		u := sc.Users[i]
@@ -273,6 +289,12 @@ func newState(sc Scenario, anchor time.Time) (*state, error) {
 		}
 		st.lookupErr[id] = code
 	}
+	for id, code := range sc.BotLookupErrors {
+		if id == "" || code == "" {
+			return nil, fmt.Errorf("bot lookup error %q=%q: empty bot ID or error code", id, code)
+		}
+		st.botLookupErr[id] = code
+	}
 	for i := range sc.Messages {
 		if err := st.addMessage(sc.Messages[i]); err != nil {
 			return nil, err
@@ -294,8 +316,11 @@ func (st *state) addMessage(m Message) error {
 	if m.Phase < 0 {
 		return fmt.Errorf("message %q: negative phase %d", m.Key, m.Phase)
 	}
-	if m.User == "" && m.BotID == "" {
+	if m.User == "" && m.BotID == "" && !m.Unattributed {
 		return fmt.Errorf("message %q: neither a user nor a bot ID", m.Key)
+	}
+	if m.Unattributed && (m.User != "" || m.BotID != "") {
+		return fmt.Errorf("message %q: marked unattributed but carries a user or a bot ID", m.Key)
 	}
 	if m.User != "" && st.users[m.User] == nil {
 		return fmt.Errorf("message %q: user %q is not a scenario user", m.Key, m.User)

@@ -17,7 +17,8 @@ package slackconn_test
 //     descriptor; both report conversation_unavailable.
 //
 // Not here: the served instance (test/acceptance/slack_serve_test.go);
-// messages, membership and posters (later Tasks); the client
+// messages (history_*_test.go), membership and posters
+// (posters_test.go); the client
 // (client_test.go) and access (access_test.go).
 
 import (

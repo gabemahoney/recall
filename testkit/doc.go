@@ -137,7 +137,9 @@
 // than a file, FakeConnector (connector_fake.go) implements the
 // connector contract over Go values, and ConnectorRig wires the
 // connector core over an empty store with a TestClock and a switchable
-// ingest gate.
+// ingest gate. FakeRenderer is a scripted render step
+// (ingest.MessageRenderer) that logs each call, for core.WithRenderer;
+// FakeRenderingConnector is a FakeConnector with one, for the runner.
 //
 // # The connectors.yaml fixture family
 //

@@ -215,7 +215,10 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   rewrites, `Restart`, `DrainQueues`), never a `recall serve` process
   or the wall clock. Time moves only through the harness's
   `testkit.TestClock`. Contract and runner tests that need a scripted
-  source use `testkit.FakeConnector` and `testkit.ConnectorRig`. The
+  source use `testkit.FakeConnector` and `testkit.ConnectorRig`; tests
+  of the optional render step use `testkit.FakeRenderer` (with
+  `core.WithRenderer`) or `testkit.FakeRenderingConnector` (through the
+  runner). The
   harness and its abilities are described in the `testkit` package
   comment (`testkit/doc.go`). The one exception is an acceptance test
   of serve's connector wiring (the scheduler, config refusals,

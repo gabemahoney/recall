@@ -11,8 +11,9 @@ package fakeslack_test
 // revocation, 429/5xx injection, per-conversation errors, the
 // observation points (counters, request log, users.info record, unknown
 // methods), the scenario controls, the response shapes of the eight
-// methods, the controls' failure on misuse, and that the package imports
-// only the standard library.
+// methods, the attribution variant (a message with neither user nor bot
+// ID, a deleted bot, a bot whose bots.info fails), the controls' failure
+// on misuse, and that the package imports only the standard library.
 //
 // The fake is harness code complex enough to have its own bugs (test
 // review guide exception): every later Slack test compares recall
@@ -100,9 +101,10 @@ type apiUser struct {
 }
 
 type apiBot struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	UserID string `json:"user_id"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	UserID  string `json:"user_id"`
+	Deleted bool   `json:"deleted"`
 }
 
 type apiResp struct {
@@ -1185,6 +1187,7 @@ func TestObservation_ConcurrentRequestsAreAllCounted(t *testing.T) {
 func TestControls_VisibleOnTheNextCall(t *testing.T) {
 	t.Parallel()
 	usersInfo := func(c client, id string) answer { return c.call(fakeslack.MethodUsersInfo, fakeslack.ParamUser, id) }
+	botsInfo := func(c client, id string) answer { return c.call(fakeslack.MethodBotsInfo, fakeslack.ParamBot, id) }
 	members := func(c client, ch string) []string {
 		return walk(c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, ch).items
 	}
@@ -1247,6 +1250,17 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 				t.Errorf("cleared scenario failure: display %q, want %q", u.Profile.DisplayName, fakeslack.MentionFailingDisplayName)
 			}
 		}},
+		{"make bots.info fail and succeed", func(t *testing.T, r *rig) {
+			r.fake.SetBotLookupError(t, fakeslack.BotNoUser, fakeslack.ErrBotNotFound)
+			if a := botsInfo(r.c, fakeslack.BotNoUser); a.Error != fakeslack.ErrBotNotFound {
+				t.Errorf("after SetBotLookupError: error %q", a.Error)
+			}
+			r.c.mustOK(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotWithUser)
+			r.fake.ClearBotLookupError(t, fakeslack.BotNoUser)
+			if b := botsInfo(r.c, fakeslack.BotNoUser).Bot; b == nil || b.Name != fakeslack.BotNoUserName {
+				t.Errorf("after ClearBotLookupError: bot %+v, want %s", b, fakeslack.BotNoUserName)
+			}
+		}},
 		{"change the token owner", func(t *testing.T, r *rig) {
 			r.fake.SetOwner(t, fakeslack.UserDMPartner)
 			if a := r.c.mustOK(fakeslack.MethodAuthTest); a.UserID != fakeslack.UserDMPartner {
@@ -1278,6 +1292,45 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 			t.Parallel()
 			tc.check(t, newRig(t, fakeslack.Options{}))
 		})
+	}
+}
+
+func TestAttributionScenario_ServesTheAttributionFamily(t *testing.T) {
+	t.Parallel()
+	sc := fakeslack.AttributionScenario()
+	r := newRig(t, fakeslack.Options{Scenario: &sc})
+
+	// Each added message is served in ChannelPublic's history with the
+	// author fields its family names.
+	want := map[fakeslack.MessageKey][2]string{
+		fakeslack.MsgUnattributed:     {"", ""},
+		fakeslack.MsgBotDeleted:       {"", fakeslack.BotDeleted},
+		fakeslack.MsgBotLookupFailing: {"", fakeslack.BotLookupFailing},
+	}
+	for key, author := range want {
+		ts := r.fake.MustTS(t, key)
+		msgs := r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPublic,
+			fakeslack.ParamOldest, ts, fakeslack.ParamLatest, ts, fakeslack.ParamInclusive, "true").Messages
+		if len(msgs) != 1 || msgs[0].User != author[0] || msgs[0].BotID != author[1] || !strings.Contains(msgs[0].Text, fakeslack.MessageToken(key)) {
+			t.Errorf("%s: history %+v, want one message with user %q, bot_id %q and its token", key, msgs, author[0], author[1])
+		}
+	}
+	if b := r.c.mustOK(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotDeleted).Bot; b == nil || !b.Deleted || b.Name != fakeslack.BotDeletedName || b.UserID != "" {
+		t.Errorf("bots.info %s = %+v, want deleted, named, no user", fakeslack.BotDeleted, b)
+	}
+	if a := r.c.call(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotLookupFailing); a.Error != fakeslack.ErrBotNotFound {
+		t.Errorf("bots.info %s: error %q, want %q", fakeslack.BotLookupFailing, a.Error, fakeslack.ErrBotNotFound)
+	}
+	r.fake.ClearBotLookupError(t, fakeslack.BotLookupFailing)
+	if b := r.c.mustOK(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotLookupFailing).Bot; b == nil || b.Name != fakeslack.BotLookupFailingName {
+		t.Errorf("bots.info %s after the error cleared = %+v", fakeslack.BotLookupFailing, b)
+	}
+
+	// The default scenario is untouched by the variant.
+	def := fakeslack.DefaultScenario()
+	if len(sc.Messages) != len(def.Messages)+len(want) || len(def.BotLookupErrors) != 0 {
+		t.Errorf("variant adds %d messages to the default's %d (default bot lookup errors %v); want %d added, none in the default",
+			len(sc.Messages)-len(def.Messages), len(def.Messages), def.BotLookupErrors, len(want))
 	}
 }
 
@@ -1712,6 +1765,13 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 		{"HideReply of an unknown key", func(tb testing.TB) { r.fake.HideReply(tb, "selftest-no-such-key") }},
 		{"HideReply of a top-level message", func(tb testing.TB) { r.fake.HideReply(tb, fakeslack.MsgThreadRecent) }},
 		{"HideReply of an unrevealed reply", func(tb testing.TB) { r.fake.HideReply(tb, fakeslack.MsgThreadRecentLateReply) }},
+		{"Post with neither a user nor a bot ID", func(tb testing.TB) {
+			r.fake.Post(tb, fakeslack.Message{Key: "selftest-authorless", Channel: fakeslack.ChannelPublic, Text: fakeslack.TokenPublic})
+		}},
+		{"Post an unattributed message with a user", func(tb testing.TB) {
+			r.fake.Post(tb, fakeslack.Message{Key: "selftest-unattributed-user", Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay, Unattributed: true})
+		}},
+		{"SetBotLookupError without a code", func(tb testing.TB) { r.fake.SetBotLookupError(tb, fakeslack.BotNoUser, "") }},
 		{"Post with an existing key", func(tb testing.TB) {
 			r.fake.Post(tb, fakeslack.Message{Key: fakeslack.MsgLateRoot, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay})
 		}},

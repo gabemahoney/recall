@@ -38,8 +38,8 @@ package slackconn_test
 //
 // Not here: the backfill and fetched count (history_backfill_test.go);
 // the mark when a thread's fetch finds no reply up to its latest_reply
-// (history_thread_marks_test.go); the rescan and the Q32 re-read (Epic 21); store-level thread state
-// (internal/store).
+// (history_thread_marks_test.go); the rescan and the Q32 re-read
+// (a later rescan (SR-5.4)); store-level thread state (internal/store).
 
 import (
 	"encoding/json"

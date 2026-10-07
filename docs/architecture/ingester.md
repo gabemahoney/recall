@@ -16,7 +16,8 @@ exist:
   refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
   health decides the ingest path in status (§1j), the Slack
   connector's access, Web API client, pacing, conversation listing,
-  channel history, backfill and thread tracking and the connectors'
+  channel history, backfill and thread tracking, posters, attribution,
+  membership and mention rendering, and the connectors'
   base-URL override (§1k), and connector ingest
   during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
@@ -33,7 +34,8 @@ loud:
 - for connectors: the four outputs a connector reports and why it
   reports only the present; the cycle order and why it is that order;
   what the backfill budget bounds; why re-delivering a message is
-  harmless; how a connector edit is detected; what each error class
+  harmless; how a connector edit is detected and why the optional
+  render step never turns a rename into one; what each error class
   means and how far a failure reaches; what thread key a message gets
   and why a root stored before its replies is re-keyed without being
   edited; where `connectors.yaml` lives and when it is read, how its
@@ -53,7 +55,10 @@ loud:
   which conversations it lists, how it backfills a channel and follows
   its threads, what each later cycle emits and why it never
   re-delivers a fetched message, which replies it does not track (the
-  horizon gap) and why, and how a test points a served instance at a
+  horizon gap) and why, where poster names come from and what a full
+  poster refresh costs, who authors a bot's message or one with no
+  author, how membership is read, how a mention is rendered and when
+  it is rendered again, and how a test points a served instance at a
   fake;
 - for the legacy tail: (a) when gap repair fires, (b) how a downtime
   edit is detected, and (c) how a downtime delete is detected.
@@ -92,7 +97,7 @@ and keeps no history. Its methods, in the order a cycle calls them:
 | `StartCycle`    | Nothing. It prepares the cycle, for example by re-reading the source.                                                                                                           | the instance             |
 | `Conversations` | A conversation descriptor for every conversation the connector currently includes.                                                                                              | the instance             |
 | `Membership`    | The membership report of one included conversation. A read that fails part-way returns the partial report together with its error: the rows are applied and the snapshot attempt is recorded as failed with the error's class, leaving the last successful snapshot time and its completeness unchanged. The zero report with an error means nothing was read, and nothing is applied ([Membership](#membership)); a conversation kept listed though a part-way read did not reach it gets this. | that conversation        |
-| `Posters`       | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` already knows for the instance, so a connector that cannot or should not list its whole source can still refresh the known posters; one that can list everything may ignore `IDs`. Otherwise `IDs` lists exactly the posters wanted. Posters it cannot report are omitted. Reports come in the order the connector observed them. A connector whose source recorded several successive states of one poster since it last reported it (a rename and a rename back, say) may report that poster once per state, in the recorded order; the last report is the current state. | the instance             |
+| `Posters`       | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` already knows for the instance, so a connector that cannot or should not list its whole source can still refresh the known posters; one that can list everything may ignore `IDs`. Otherwise `IDs` lists exactly the posters wanted. Posters it cannot report, for example because the source says the poster does not exist, are omitted. A connector that could not get an answer about a poster at all (the source unavailable or rate limited, the credentials refused) returns that error instead: the runner then applies none of the reports, and the refresh is not counted as done, so it is retried next cycle ([Errors and isolation](#errors-and-isolation)). Reports come in the order the connector observed them. A connector whose source recorded several successive states of one poster since it last reported it (a rename and a rename back, say) may report that poster once per state, in the recorded order; the last report is the current state. | the instance             |
 | `Fetch`         | One page of messages for one conversation, read from an opaque cursor (an empty cursor means the start of its history). A `FetchResult` holds the messages in source order, the cursor after them, and `CaughtUp`, which says there is nothing more to fetch right now. | that conversation        |
 | `EndCycle`      | Nothing. A failure here reports an instance-wide problem found during the cycle that did not stop it, for example a malformed record after which nothing more was served. This is the error recorded as the instance's health, for example `malformed_source` with the detail `line 12`. | the instance             |
 | `ExternalID`    | The item external ID composed from a conversation ID and a message ID ([Connector external IDs](#connector-external-ids)).                                                      | that conversation        |
@@ -139,6 +144,36 @@ older than a time; the runner records both with the page's cursor
 recall fetched, not the source's history, so the connector still
 keeps none.
 
+**Render step (optional).** A connector whose searchable text is
+derived from the raw text with the source's help, for example by
+replacing references to posters with their current names, may
+implement `ingest.MessageRenderer`. The runner hands it to core when
+it is built (`core.WithRenderer`), and core, not the connector,
+decides when its one method, `RenderMessage`, runs:
+
+- **Only where a store write follows.** Core calls it for a new or
+  edit message only after the ingest gate has admitted the message,
+  and only when the message is new to `recall` or its raw-text hash
+  differs from the stored one. An unchanged re-delivery, an edit or
+  delete of a message `recall` does not hold, and a delete never reach
+  it.
+- **The hash stays on the raw text.** Edits are decided on `Text`
+  alone ([Connector edit detection](#connector-edit-detection)), so a
+  change only the render step would see, such as a referenced poster's
+  rename, is never an edit and never re-renders a stored message. A
+  message is rendered again only when its raw text changes.
+- **Its text replaces the default.** The rendered text is stored, and
+  sent as an edit's new text, through the same path as `SearchText`.
+  An empty result keeps the default: `SearchText`, else `Text`.
+- **An error stores nothing.** Core returns the error as is, and the
+  runner treats it as a failure of the message's conversation
+  ([Errors and isolation](#errors-and-isolation)): the cursor does not
+  move, so the page is fetched and the message rendered again in a
+  later cycle.
+
+For a connector without it, such as the JSONL connector, core stores
+`SearchText`, else `Text`.
+
 ### 1.2 The four outputs
 
 A connector reports four kinds of fact. The required and optional
@@ -154,7 +189,8 @@ reference.
   author's native ID (exactly one author), the time it was posted, and
   `Text`, the raw source text. `Text` may be empty only when the
   source text is. Optional fields are `SearchText`, the searchable text
-  `recall` stores (empty means `Text`); `SourceRef`, a source reference
+  `recall` stores (empty means `Text`; a connector with a render step
+  has the step's text stored instead, §1.1); `SourceRef`, a source reference
   such as a link; `ThreadRootID`, the native ID of the root it replies
   to, or its own ID for a root ([Thread keys](#thread-keys)); `MentionIDs`, the native IDs of the posters it mentions; and
   `AuthorName`, the author's current name as the connector knows it
@@ -802,6 +838,14 @@ Why the raw text and not the searchable text: the searchable text is
 derived by the connector, and that derivation can change when the
 message has not. The raw text changes only when the message does.
 
+The optional render step (§1.1) follows the same rule. It runs only
+for a message that is new or whose raw-text hash differed, after the
+gate has admitted it and before the transaction; the stored hash is
+always the raw text's. A rename of a poster the message mentions
+therefore never creates an edit, an edit-propagate row or a
+re-render, and a later raw-text change renders the message again
+with the source's state at that time.
+
 Why the hash is persisted: the comparison runs on every re-delivery,
 and `recall` stores only the searchable text, not the raw text, so the
 raw text's hash must be kept. The legacy gap-repair path compares
@@ -818,11 +862,11 @@ own runner, and `RunAll` runs them independently. Serve does not use
 | Failure                                                                    | What is recorded                                                                                                                         | Effect on the cycle                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `StartCycle` or `Conversations` (including an invalid conversation list)   | The instance's health. A failed membership snapshot for every stored included conversation, with membership rows unchanged.               | The cycle stops. `EndCycle` still runs after a `Conversations` failure. |
-| The poster refresh (`Posters`, applying its reports, or listing the known posters for a full refresh) | The instance's health, set to the failure's class. The observed-poster set is kept for the next cycle.                    | The rest of the cycle runs; the cycle is not successful.              |
+| The poster refresh (`Posters`, applying its reports, or listing the known posters for a full refresh) | The instance's health, set to the failure's class. None of the refresh's reports is applied. The observed-poster set is kept for the next cycle, and a failed full refresh is not counted, so a full refresh runs again next cycle. | The rest of the cycle runs; the cycle is not successful.              |
 | `EndCycle`                                                                 | The instance's health, with the error's detail (for example `line 12`).                                                                  | Work already done stands; the cycle is not successful.                |
 | `Membership` with no report, or an invalid membership report               | That conversation's snapshot: a failed attempt with its class. Membership rows unchanged.                                                | Other conversations continue.                                         |
 | `Membership` with a partial report                                         | The report's rows, as for a successful report. That conversation's snapshot: a failed attempt with its class; the last successful snapshot time and completeness unchanged. | Other conversations continue.                                         |
-| `Fetch`, an invalid message, or a store failure while storing a page       | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
+| `Fetch`, an invalid message, a render-step error, or a store failure while storing a page | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
 
 A message whose conversation ID differs from the conversation being
 fetched is `malformed_source`.
@@ -1638,10 +1682,14 @@ on the other. The legacy tail's token variables
 (`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`,
 `RECALL_SLACK_TOKEN`) play no part in the connector.
 
-The connector lists conversations and reads their history and threads
-([Channel history](#channel-history-the-walk)). It does not yet read
-membership or posters: `Membership` fails as `internal` (so the runner
-leaves membership rows unchanged), and `Posters` reports nothing.
+The connector lists conversations, reads their history and threads
+([Channel history](#channel-history-the-walk)), reports posters from
+`users.info` and `bots.info` ([Posters and the
+directory](#posters-and-the-directory)), reads membership from
+`conversations.members` ([Membership from
+conversations.members](#membership-from-conversationsmembers)) and
+renders user mentions through the contract's render step
+([Mentions](#mentions)).
 
 ### Configuration
 
@@ -1796,8 +1844,11 @@ Each Slack message maps to one contract message
   so a message fetched before that has no root; when its first reply
   is stored, core re-keys it as a late root, which is not an edit
   ([Thread keys](#thread-keys)).
-- **Author.** The user ID, or the bot ID when there is no user.
+- **Author.** Resolved through the directory
+  ([Attribution and the author name](#attribution-and-the-author-name)).
 - **Text.** The raw source text, from which core decides edits (§1d).
+- **Mentions.** The user IDs the raw text mentions, each once, in
+  order of first mention ([Mentions](#mentions)).
 
 **One definition of "skipped".** The closed skip list of subtypes and
 the no-content rule (a message with no text, such as a file-only post)
@@ -1809,9 +1860,11 @@ and never counted. It is the only exclusion from the fetched count
 (§1c): every other message the connector fetches is emitted, so
 fetched equals stored when nothing is lost.
 
-A `ts` or `thread_ts` that does not parse, and a message with neither
-a user nor a bot ID, fail the conversation's step as
-`malformed_source`; the detail names the method, never the value.
+A `ts` or `thread_ts` that does not parse fails the conversation's
+step as `malformed_source`; the detail names the method, never the
+value. A message with neither a user nor a bot ID is not skipped, so
+it is emitted and counted like any other
+([Attribution and the author name](#attribution-and-the-author-name)).
 
 A reply also sent to the channel appears both in history and in its
 thread with the same `ts`, so it maps to the same message either way;
@@ -1954,6 +2007,172 @@ entry, so following every old thread would mean re-reading the whole
 history every cycle, a request cost that grows without bound. The
 horizon bounds each cycle's reads to the newest D, and backfill still
 fetches every thread's replies once, whatever the parent's age.
+
+### Posters and the directory
+
+Poster reports come from `users.info` and `bots.info`
+([`slackconn/posters.go`](../../internal/ingest/slack/slackconn/posters.go)).
+A native ID starting with `B` is a bot ID and is looked up through
+`bots.info`; any other ID is a user ID (`U…`, or `W…` for an
+Enterprise Grid user) and is looked up through `users.info`.
+
+- **A user's name follows a fixed precedence:** the profile's display
+  name, then the profile's real name, then the top-level real name,
+  then the username, skipping empty and whitespace-only values. None
+  left means an unknown name. `is_bot` gives the bot flag and
+  `deleted` gives gone.
+- **A bot ID is reported with the bot's name**, the bot flag true and
+  gone from the bot's `deleted`.
+- **Only these answers name a poster.** A name embedded in a message
+  (its `user_profile`, a mention's label) is never used, because it is
+  the name at posting time, not the current one.
+
+**The directory.** The connector keeps, in memory, what `users.info`
+and `bots.info` last answered for each ID. The author step and the
+render step read it, and look an ID up only when it has no answer for
+it. Nothing is persisted: the first cycle after a restart is a full
+poster refresh (§1d), which fills it again.
+
+**Refreshes and their cost.** Slack has no method in the connector's
+scope that lists a workspace's posters, so a full refresh reports the
+posters `recall` already knows (the request's `IDs`, §1.1).
+
+- A **full refresh**, once per `poster_refresh_period` (30 minutes by
+  default, §1h), looks every requested ID up again: one `users.info`
+  per known user poster and one `bots.info` per known `B…` poster. It
+  is the only path by which a rename reaches `recall`, and a rename
+  shows from that refresh on. Its lookups are paced at the methods'
+  tier floors ([One client, counted and paced](#one-client-counted-and-paced)),
+  so a large refresh stretches its cycle rather than exceeding them.
+- An **observed refresh** answers from the directory and looks up only
+  the IDs it has no answer for. At steady state a lookup is therefore
+  made only for an ID new to the directory.
+
+**Failed lookups.** Two kinds of failure are told apart:
+
+- **The source says nothing about this ID**: `user_not_found`,
+  `bot_not_found`, or an answer that does not decode or names another
+  ID. The lookup has failed. A user ID is omitted from the reports,
+  never given a made-up name or flag. A bot ID (`B…`) is still
+  reported, with the bot flag true, no name and gone unknown: the `B`
+  prefix is Slack's own type tag, so the bot flag comes from the
+  source, and an empty name and unknown gone leave the stored values
+  as they were. Any earlier directory answer stays for the author and
+  render steps. It is not looked up again in the
+  same cycle, so a failing ID costs at most one request per cycle; the
+  next cycle may try again.
+- **The lookup got no answer at all**: the token refused (`auth`),
+  Slack or the network failing (`source_unavailable`), Slack's
+  `ratelimited` code in an otherwise successful answer
+  (`rate_limited`), or the call cut short by cancellation. The whole
+  `Posters` call fails with that error at the first such lookup,
+  without trying the rest, which would fail the same way and spend
+  budget. The runner applies none of the reports, keeps the observed
+  posters and does not count the refresh, so the refresh, a full one
+  included, runs again next cycle ([Errors and
+  isolation](#errors-and-isolation)). Answers received before the
+  failure stay in the directory, so the author and render steps use
+  them at once.
+
+An HTTP 429 is not a failed lookup: the client waits out its
+`Retry-After` and retries, so the lookup succeeds and the refresh
+counts, though the cycle still reports `rate_limited`
+([One client, counted and paced](#one-client-counted-and-paced)).
+
+### Attribution and the author name
+
+Each message's author is resolved when the message is mapped
+([`slackconn/mapping.go`](../../internal/ingest/slack/slackconn/mapping.go)):
+
+- **`user` set:** the author is that user, even when `bot_id` is set
+  too (an app posting for a user). `bots.info` is not called.
+- **Only `bot_id`:** the bot is looked up through `bots.info`, once
+  per bot ID while the directory holds it. When Slack reports a user
+  for the bot, the author is that user. Otherwise the author is the
+  bot ID itself, poster `<instance>:B…`, which a poster report gives
+  the bot flag true. When the bot lookup fails (`bot_not_found`), the
+  author is still the bot ID, with no name; its poster report still
+  gives the bot flag true, and gone stays unknown until `bots.info`
+  answers.
+- **Neither:** the author is the fixed native ID `unattributed`
+  (`slackconn.UnattributedAuthor`), poster `<instance>:unattributed`.
+  Such a message is not on the skip list, so it is emitted, stored and
+  counted in the fetched count like any other, and it never fails its
+  conversation. That poster is never looked up and never reported, so
+  it has no name and unknown flags. Slack IDs are upper case, so it
+  cannot collide with a real user or bot. Visibility is decided by
+  membership, not authorship, so it grants no access.
+
+**The author name at ingest** is the author's current name in the
+directory when the connector emits the message, looked up first when
+the directory has no answer. A backfilled message therefore carries
+the name at backfill time, never the profile embedded in the old
+message ([Honest limits](#honest-limits)). When the lookup fails, the
+name is absent, never a raw ID. Like every author name, it accrues
+but never sets the current name (§1e).
+
+A lookup that gets no answer at all (the second kind above) fails the
+conversation's step instead: the cursor does not move and the page is
+fetched again in a later cycle. A stored author never changes, and a
+stored rendering changes only with the raw text, so storing a guessed
+author or a raw ID because of an outage would last.
+
+### Membership from conversations.members
+
+Each included channel's membership is read every cycle with
+`conversations.members`
+([`slackconn/membership.go`](../../internal/ingest/slack/slackconn/membership.go)):
+
+- **Paged to the end, reported complete.** The connector asks for 200
+  members a page and follows Slack's paging cursor until it is empty.
+  The paging cursor is used only within that read and never stored.
+  Each member is reported once, in Slack's order, and the report is
+  complete: anyone not listed is not a member ([Membership](#membership)).
+- **A failure on any page reports nothing.** A failed page, or a
+  paging cursor that repeats (`malformed_source`), returns the zero
+  report with the error. The runner records a failed snapshot attempt
+  with its class and leaves the rows unchanged; a partial member list
+  is never reported, complete or not.
+- **Cost.** One request per 200 members of each included channel per
+  cycle.
+
+### Mentions
+
+Slack writes a user mention as `<@U…>` or `<@U…|label>` (`W…` IDs
+too), where the label is the name Slack showed when the message was
+written
+([`slackconn/mentions.go`](../../internal/ingest/slack/slackconn/mentions.go)).
+
+- **Mentioned IDs are recorded from the raw text.** They are parsed
+  when the message is mapped and travel in `MentionIDs`, so core
+  records each mentioned poster on the item ([Item
+  metadata](#item-metadata)) whether or not its mention renders.
+- **Rendered before storage.** The connector implements the
+  contract's render step (§1.1). It replaces each user mention with
+  `@<current name>` from the directory, looking up a user the
+  directory has no answer for through `users.info` before it returns,
+  so a first-seen user's name is in the text when it is stored.
+- **Only a failed lookup leaves the raw ID.** A mention whose user has
+  no name (a failed lookup, or no name at all) keeps its raw text,
+  label included. The label is a historical name and is never used.
+  A lookup that gets no answer at all fails the message's conversation
+  step instead, as for the author.
+- **Everything else is left as it is:** channel links (`<#C…>`),
+  special mentions (`<!here>`, `<!subteam^…>`), bot mentions
+  (`<@B…>`) and the rest of the text. A message with no user mention
+  renders to nothing, and core stores its raw text.
+- **A rename is never an edit.** The render step runs only for a
+  message that is new or whose raw text changed, and edits are
+  decided on the raw text's hash
+  ([Connector edit detection](#connector-edit-detection)). Renaming a
+  mentioned poster therefore causes no edit, no re-render and no
+  lookup; the stored text keeps the name at rendering time, while the
+  poster's names accrue as usual (§1e).
+- **Re-rendered only when the raw text changes.** A later source edit
+  renders the message again, with the names current then, and retries
+  any mention left raw. The per-cycle path never re-delivers a fetched
+  message ([Each later cycle](#each-later-cycle-the-newest-d)), so such
+  an edit reaches the render step only through a later rescan.
 
 ### The base-URL override
 
@@ -2538,3 +2757,8 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D52  | `thread_reread_window` (D) defaults to the effective `thread_horizon` (30 days by default) and never exceeds it (§1k). | At the defaults every thread inside the horizon is followed every cycle; a longer window would read threads whose state is pruned. |
 | D53  | After backfill, a new reply to an already-fetched parent older than D is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history every cycle; the horizon bounds each cycle's reads. |
 | D54  | The only exclusion from the fetched count is the shared skip predicate in the legacy `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition for both Slack paths, so fetched equals stored when nothing is lost. |
+| D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries (a rescan included) can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
+| D56  | Slack mentions are resolved before the message is stored: an unknown user is looked up through `users.info` inside the render step; only a failed lookup leaves the raw mention; a lookup with no answer at all fails the conversation's step so the page is fetched again (§1k). | A stored rendering changes only with the raw text, so an unresolved mention would otherwise stay unsearchable by name; an outage is retried instead of stored. |
+| D57  | Slack posters come from `users.info` and `bots.info` into an in-memory directory; a full refresh looks every known poster up again once per `poster_refresh_period` and is the only path for renames; any other lookup is made only for an ID new to the directory; a failed lookup is not repeated within a cycle, and a lookup with no answer at all fails the whole refresh so it is retried next cycle (§1k). | Steady-state cost is bounded by new IDs plus one lookup per known poster per period; an outage never drops posters or counts a refresh that did not happen. |
+| D58  | A Slack message's author is its `user` when set, else its bot's user when `bots.info` reports one, else the bot ID; a message with neither is authored by the fixed native ID `unattributed`, stored and counted, never looked up; the author name at ingest is the directory's current name at emission (§1k). | Every non-skipped message is stored and none blocks its conversation; names never come from historical profiles embedded in messages. |
+| D59  | Slack membership pages `conversations.members` to the end and reports it complete; a failure on any page reports nothing (§1k). | A complete report is only ever a whole one; a failed read is a failed snapshot attempt and never clears members. |

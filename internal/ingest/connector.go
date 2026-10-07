@@ -162,7 +162,8 @@ type Message struct {
 	// empty only when the source text is empty).
 	Text string
 	// SearchText is the searchable text recall stores. Optional:
-	// empty means Text.
+	// empty means Text. A connector that implements MessageRenderer
+	// has its rendered text stored instead.
 	SearchText string
 	// SourceRef is an optional source reference (for example a link).
 	SourceRef string
@@ -248,6 +249,29 @@ type ThreadTracker interface {
 	UseThreadState(ThreadState)
 }
 
+// MessageRenderer is an optional interface for a Connector whose
+// searchable text is derived from the raw source text with the help of
+// the source (SR-4.2), for example by replacing references to posters
+// with their current names. Core, not the connector, decides when it
+// runs: the runner hands it to core when it is built, and core calls
+// RenderMessage for a MessageNew or MessageEdit only after the ingest
+// gate admitted the message, and only when the message is new to
+// recall or its raw-text hash differs from the stored one. An
+// unchanged re-delivery never reaches it, so a change at the source
+// that leaves the raw text as it was (a rename of a referenced poster)
+// is never an edit and never re-renders. Edits are always decided on
+// the hash of Text, never on the rendered text.
+type MessageRenderer interface {
+	// RenderMessage returns the searchable text recall stores for m (and
+	// sends as an edit's new text) in place of m.SearchText, or of m.Text
+	// when m.SearchText is empty. An empty result keeps that default. An
+	// error stores nothing for the message: core returns it to the
+	// runner as a failure of the message's conversation (it should be an
+	// *Error, as for every Connector method), so the page is fetched
+	// and the message rendered again in a later cycle.
+	RenderMessage(ctx context.Context, m Message) (string, error)
+}
+
 // Connector is the source-agnostic connector contract (SR-4.1). The
 // core cycle runner (internal/connector) drives it; a connector never
 // sees the store, the sink or the clock, and keeps no history.
@@ -259,8 +283,9 @@ type ThreadTracker interface {
 // order each cycle: StartCycle, Conversations, Membership for each
 // included conversation, ChangedPosters (only for a connector that
 // implements PosterChangeReporter, and only when the cycle's poster
-// refresh is not a full one), Posters, Fetch (polling, then backfill),
-// and EndCycle.
+// refresh is not a full one), Posters, Fetch (polling, then backfill;
+// for a connector that implements MessageRenderer, core calls
+// RenderMessage while it stores each page's messages), and EndCycle.
 //
 // # A read that fails part-way
 //
@@ -332,18 +357,24 @@ type Connector interface {
 
 	// Posters reports the requested posters (see PosterRequest) as they
 	// are now, in the order the connector observed them. Posters the
-	// connector cannot report are omitted. A connector whose source
-	// recorded several successive states of one poster since it last
-	// reported that poster (for example a rename and a rename back,
-	// each restated in a file) may report the poster once per state,
-	// in the order the states were recorded: the runner applies the
-	// reports in order, so every name reported accrues and the last
-	// report is the current state. An error, like a failure
-	// listing the known posters for a full refresh, is instance-wide:
-	// the runner sets the instance's health to the error's class (the
+	// connector cannot report (for example, the source says the poster
+	// does not exist) are omitted. A connector that could not get an
+	// answer about a poster at all (the source unavailable or rate
+	// limited, the credentials refused) returns that error instead of
+	// omitting the poster, so the refresh is not counted as done and is
+	// retried. A connector whose source recorded several successive
+	// states of one poster since it last reported that poster (for
+	// example a rename and a rename back, each restated in a file) may
+	// report the poster once per state, in the order the states were
+	// recorded: the runner applies the reports in order, so every name
+	// reported accrues and the last report is the current state. An
+	// error, like a failure listing the known posters for a full
+	// refresh, is instance-wide: the runner applies none of the
+	// reports, sets the instance's health to the error's class (the
 	// cycle's first instance-wide failure wins) and does not mark the
 	// cycle successful; the observed-poster set is kept for the next
-	// refresh, and the rest of the cycle still runs.
+	// refresh, a full refresh runs again next cycle, and the rest of
+	// the cycle still runs.
 	Posters(ctx context.Context, req PosterRequest) ([]PosterReport, error)
 
 	// Fetch returns the next page of messages for one included

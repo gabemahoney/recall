@@ -427,9 +427,13 @@ func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
 	}}, ""
 }
 
-// botsInfo answers bots.info.
+// botsInfo answers bots.info, or the error set for the ID.
 func (s *Server) botsInfo(r *http.Request) (map[string]any, string) {
-	b := s.st.bots[r.Form.Get(ParamBot)]
+	id := r.Form.Get(ParamBot)
+	if code := s.st.botLookupErr[id]; code != "" {
+		return nil, code
+	}
+	b := s.st.bots[id]
 	if b == nil {
 		return nil, ErrBotNotFound
 	}
