@@ -378,6 +378,41 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 	}
 }
 
+// TestSchema_MigrationAnotherConnectionAppliedIsSkipped covers two
+// processes opening a new database at once (b.2az): both read
+// user_version before either migrated, so each goes on to apply every
+// migration, one after the other under the write lock. The second
+// connection's apply of a migration the first already applied must
+// skip it: no error on the tables it created, no change to the schema,
+// and user_version left at the latest version, not set back.
+func TestSchema_MigrationAnotherConnectionAppliedIsSkipped(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	latest := latestMigrationVersion(t)
+	first := rawOpenMigratedTo(t, dir, latest)
+	second := rawOpenMigratedTo(t, dir, 0)
+	schema := func() [][]any {
+		return csDumpRows(t, first, "SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+	}
+	before := schema()
+
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	for _, m := range ms {
+		if err := applyMigration(ctx, second, m); err != nil {
+			t.Fatalf("applyMigration %03d after another connection applied it: %v", m.version, err)
+		}
+		if v := csUserVersion(t, second); v != latest {
+			t.Fatalf("user_version after applying %03d again = %d, want %d", m.version, v, latest)
+		}
+	}
+	if after := schema(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("schema changed by applying the applied migrations again")
+	}
+}
+
 // ---------------------------------------------------------------------
 // Migration 005 (query_log / query_results) — SR-1.1.
 //
@@ -421,9 +456,9 @@ func rawOpenMigratedTo(t *testing.T, dir string, stopVersion int) *sql.DB {
 	t.Helper()
 	dbPath := config.DBPath(dir)
 	q := url.Values{}
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
-	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Set("_txlock", "immediate")
 	db, err := sql.Open(DriverName, "file:"+dbPath+"?"+q.Encode())

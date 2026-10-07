@@ -949,8 +949,8 @@ const installMigrationsDir = "internal/store/migrations"
 // version: the store's own migration files, read from the module root
 // at run time, applied in order through version, each in one
 // transaction that also sets user_version, as store.Migrate applies
-// them. The connection takes store.Open's journal and foreign-key
-// pragmas. It fails tb unless the result is exactly at version and a
+// them. The connection takes store.Open's busy-timeout, journal and
+// foreign-key pragmas. It fails tb unless the result is exactly at version and a
 // later migration exists (the state is older than the latest schema).
 func seedInstallDatabaseAtVersion(tb testing.TB, stateDir string, version int) {
 	tb.Helper()
@@ -984,7 +984,11 @@ func seedInstallDatabaseAtVersion(tb testing.TB, stateDir string, version int) {
 		tb.Fatalf("install fixture: no migration after version %d in %s", version, dir)
 	}
 
+	// busy_timeout first, as in store.Open: the pragmas after it read
+	// the database, and without it they fail at once on a lock another
+	// connection holds.
 	q := url.Values{}
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", store.BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	db, err := sql.Open(store.DriverName, "file:"+config.DBPath(stateDir)+"?"+q.Encode())

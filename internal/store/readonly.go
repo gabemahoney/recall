@@ -25,6 +25,21 @@ package store
 // has the database open), a read-only open creates them empty, as any
 // reader does. They hold no data, the main file is untouched, and the
 // next Open uses them as it would its own.
+//
+// # Reads that are retried
+//
+// The driver maps the -shm (the WAL index) read-only for a read-only
+// connection. Such a connection cannot wait for, or do, a rebuild of
+// the index the way a read-write one does: when it starts a read while
+// another process is building the index or writing its header (any
+// commit), the read fails at once (SQLITE_READONLY_RECOVERY,
+// SQLITE_IOERR_LOCK) rather than waiting out busy_timeout. So every
+// read-only handle, this file's and OpenReadOnly's (exposure.go), is
+// opened by openReadOnlyDB (readonly_retry.go), whose connections retry
+// lock contention at the start of each statement's read, before it has
+// returned a row: every read on them waits out contention, for as long
+// as busy_timeout, but for one whose failure ended the transaction it
+// read in, and no row is ever delivered twice.
 
 import (
 	"context"
@@ -74,7 +89,7 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 	// Only per-connection pragmas are set: busy_timeout so a probe
 	// waits out a writer's lock like every other reader, and
 	// query_only as a second guard against any write.
-	db, err := sql.Open(DriverName, readOnlyDSN(dbPath))
+	db, err := openReadOnlyDB(dbPath)
 	if err != nil {
 		return true, fmt.Errorf("open %q read-only: %w", dbPath, err)
 	}
@@ -88,6 +103,7 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 }
 
 // readOnlyDSN is the read-only open's data source name for dbPath.
+// busy_timeout is the first pragma, so it applies to everything after.
 func readOnlyDSN(dbPath string) string {
 	q := url.Values{}
 	q.Set("mode", "ro")

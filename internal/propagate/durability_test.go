@@ -94,7 +94,9 @@ func countPendingByKind(t *testing.T, db *sql.DB, kind coretype.PendingKind) sto
 // keeps the WAL held open and breaks the subsequent Restart.
 func openFreshConnection(t *testing.T, h *testkit.Handle) *sql.DB {
 	t.Helper()
-	dsn := "file:" + h.Store.Path() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	// busy_timeout first, as in store.Open: journal_mode reads the
+	// database, and before busy_timeout it fails at once on a lock.
+	dsn := "file:" + h.Store.Path() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	db, err := sql.Open(store.DriverName, dsn)
 	if err != nil {
 		t.Fatalf("open fresh connection: %v", err)

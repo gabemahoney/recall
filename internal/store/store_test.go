@@ -7,6 +7,9 @@ package store
 // writers, concurrent writers serialize instead of erroring immediately,
 // and reopen preserves data + re-applies per-connection pragmas.
 //
+// Not here: Open contending with other connections and processes
+// opening the same database (contention_test.go).
+//
 // All helpers here are file-local and suffixed with `A6` to avoid
 // colliding with the parallel test-writer-b's fixtures in the same
 // package.

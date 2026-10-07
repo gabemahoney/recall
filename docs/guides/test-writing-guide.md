@@ -284,6 +284,15 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
   A `go test` timeout exits without running `t.Cleanup`, so without it the
   child keeps running after the test binary is gone.
+- **A database opened by hand sets `busy_timeout` first.** Test code
+  that opens recall's database with its own DSN rather than `store.Open`
+  (such as `rawOpenMigratedTo` in `internal/store/schema_test.go` or
+  `seedInstallDatabaseAtVersion` in `testkit/install_fixture.go`) adds
+  `busy_timeout` as its first `_pragma`, before `journal_mode` or any
+  other, as `store.Open` and the read-only open do. The pragmas run in
+  DSN order on every new connection, and one that reads the database
+  before `busy_timeout` is set fails at once on a lock another
+  connection or process holds, instead of waiting for it.
 - **Acceptance tests run in parallel.** Every untagged top-level test in
   `test/acceptance/` calls `t.Parallel()` first. Each test runs its own
   serve, CLI children and state directory, so tests overlap safely. A test

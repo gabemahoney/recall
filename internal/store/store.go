@@ -36,6 +36,8 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/ncruces/go-sqlite3"
+
 	// The blank import registers a database/sql driver named "sqlite3"
 	// and provides the WASM host wired to wazero.
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -120,8 +122,10 @@ func (s *Store) Close() error {
 //
 // The connection is configured for the SR-1.1 concurrency model: WAL
 // journal so readers never block on writers, foreign keys on, and a
-// process-wide busy timeout so competing writers queue instead of erroring.
-// Then we verify that sqlite-vec loaded (vec_version()) and that FTS5 is
+// process-wide busy timeout so competing writers queue instead of erroring
+// (an open that loses a lock race to another process opening the same
+// database is retried for as long, see retryLocked). Then we verify
+// that sqlite-vec loaded (vec_version()) and that FTS5 is
 // compiled in — either failure returns a loud operator-facing error so a
 // deploy misconfiguration cannot silently degrade recall to a plain SQL
 // store. Finally the migration runner brings the schema up to date.
@@ -132,13 +136,15 @@ func Open(stateDir string) (*Store, error) {
 	dbPath := config.DBPath(stateDir)
 
 	// PRAGMAs applied via the driver's _pragma DSN parameter run on every
-	// new connection in the pool, which matters because SQLite PRAGMA
-	// settings are per-connection (except journal_mode, which is
-	// persistent once switched on the WAL journal file).
+	// new connection in the pool, in order, which matters because SQLite
+	// PRAGMA settings are per-connection (except journal_mode, which is
+	// persistent once switched on the WAL journal file). busy_timeout
+	// comes first: the pragmas after it read the database, and before it
+	// a connection fails at once on any lock another process holds.
 	q := url.Values{}
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
-	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Set("_txlock", "immediate")
 	dsn := "file:" + dbPath + "?" + q.Encode()
@@ -148,20 +154,90 @@ func Open(stateDir string) (*Store, error) {
 		return nil, fmt.Errorf("store.Open: open %q: %w", dbPath, err)
 	}
 
-	if err := verifyExtensions(db); err != nil {
-		_ = db.Close()
+	// Other processes may be opening, creating or migrating the same
+	// database at the same moment, and some of the lock races that brings
+	// fail at once instead of waiting out busy_timeout (two connections
+	// switching a new file to WAL together). Every step is idempotent
+	// (Migrate re-checks each migration under the write lock), so the
+	// whole sequence is retried on lock contention (retryLocked).
+	ctx := context.Background()
+	err = retryLocked(ctx, isLockContention, func() error {
+		// The first connection, and so the DSN pragmas, is made here, so
+		// that a failure to open the file is not reported as a missing
+		// extension.
+		if err := db.PingContext(ctx); err != nil {
+			return fmt.Errorf("store.Open: open %q: %w", dbPath, err)
+		}
+		if err := verifyExtensions(db); err != nil {
+			return err
+		}
+		if err := verifyWAL(db); err != nil {
+			return err
+		}
+		if err := Migrate(ctx, db); err != nil {
+			return fmt.Errorf("store.Open: migrate: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		_ = db.Close() // the open already failed; its error is the one returned
 		return nil, err
-	}
-	if err := verifyWAL(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := Migrate(context.Background(), db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("store.Open: migrate: %w", err)
 	}
 
 	return &Store{db: db, dbPath: dbPath}, nil
+}
+
+// lockContentionCodes are the SQLite result codes of lock contention,
+// another connection holding a lock this one needs: the busy and locked
+// codes, whatever their extended code. They are what Open retries; a
+// read-only handle's reads retry more (readOnlyContentionCodes).
+var lockContentionCodes = []error{sqlite3.BUSY, sqlite3.LOCKED}
+
+// isLockContention reports whether err is lock contention
+// (lockContentionCodes): transient, so the operation can be tried again.
+func isLockContention(err error) bool {
+	return hasCode(err, lockContentionCodes)
+}
+
+// hasCode reports whether err carries any of the SQLite result codes in
+// codes.
+func hasCode(err error, codes []error) bool {
+	for _, code := range codes {
+		if errors.Is(err, code) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryLocked runs op until it succeeds or fails with an error retryable
+// does not accept, and returns that result. A failure retryable accepts
+// is retried, with a short growing pause between tries, until
+// BusyTimeout has passed since the first try, or ctx is done; the last
+// error is then returned. So an open (isLockContention), or the start
+// of a read on a read-only handle (retryRead), fails on lock contention
+// no sooner than a statement waiting out busy_timeout would (or ctx
+// ends it), and any other failure (a missing or corrupt file,
+// permission denied) is returned at once. retryable is called right
+// after op fails, and op must be safe to run again after a failure
+// retryable accepts.
+func retryLocked(ctx context.Context, retryable func(error) bool, op func() error) error {
+	deadline := time.Now().Add(BusyTimeout)
+	pause := time.Millisecond
+	for {
+		err := op()
+		if err == nil || !retryable(err) || !time.Now().Before(deadline) {
+			return err
+		}
+		t := time.NewTimer(min(pause, time.Until(deadline)))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+		pause = min(2*pause, 50*time.Millisecond)
+	}
 }
 
 // verifyExtensions probes for the two SQLite capabilities recall depends
@@ -183,7 +259,9 @@ func verifyExtensions(db *sql.DB) error {
 
 	// A throwaway FTS5 table is the cheapest end-to-end probe: the FTS5
 	// module is only registered when SQLite was built with -DSQLITE_ENABLE_FTS5.
-	if _, err := db.ExecContext(ctx, "CREATE VIRTUAL TABLE temp._recall_fts_probe USING fts5(x)"); err != nil {
+	// IF NOT EXISTS keeps the probe safe to run again on a connection
+	// whose drop below failed (Open retries it on lock contention).
+	if _, err := db.ExecContext(ctx, "CREATE VIRTUAL TABLE IF NOT EXISTS temp._recall_fts_probe USING fts5(x)"); err != nil {
 		return fmt.Errorf("store.Open: FTS5 unavailable (%w). The bundled SQLite build must include -DSQLITE_ENABLE_FTS5", err)
 	}
 	if _, err := db.ExecContext(ctx, "DROP TABLE temp._recall_fts_probe"); err != nil {
