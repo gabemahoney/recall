@@ -83,10 +83,15 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # SR-2.3 enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY,
 # ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL in the child env (env -u style)
 # so the smoke exercises the OAuth / subscription auth path against the
-# default Anthropic endpoint and model deterministically, regardless of
-# the caller's shell. The live smoke contract pins all three: a set
-# BASE_URL or MODEL would silently redirect the run off the sanctioned
-# path just as a re-injected key would. env -u tolerates any of them
+# default Anthropic endpoint deterministically, regardless of the
+# caller's shell. The planner model is not left to the CLI default: the
+# invoker pins it with --model (PlannerModel in
+# test/eval/harness/invoker.go) and fails the run when the planner ran
+# on another model or an unrecognized one, ended in error, or had any
+# tool call denied.
+# The live smoke contract still unsets all three: a set BASE_URL would
+# silently redirect the run off the sanctioned path just as a
+# re-injected key would. env -u tolerates any of them
 # being already unset. This is a hermetic guarantee, not a fail-loud
 # check on the operator — silently re-injecting any of these would defeat
 # SR-2.3 and is out of scope here.
@@ -95,9 +100,10 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # logged in (or the session is expired), the probe cannot cheaply tell
 # — there is no headless "am I authed?" subcommand that both exits fast
 # and does not consume tokens. Login failures therefore surface at run
-# time as the smoke's whole-batch abort (the harness reports "claude
-# invocation failed" and fails the test). Run `claude` interactively
-# once to authenticate before invoking this target on a fresh box.
+# time as the smoke's whole-batch abort (the harness reports "batch:
+# invoker failed", quoting the reason the CLI gives, and fails the
+# test). Run `claude` interactively once to authenticate before
+# invoking this target on a fresh box.
 
 # Test timeout for the eval_live smoke. The batch budget in the harness
 # is ~15 minutes (state build + per-query execute + LLM-judge grade);
@@ -320,8 +326,9 @@ eval-live-build:
 # `eval_live` gates the live-Claude smoke; untagged `go test` never
 # dials Claude. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and
 # ANTHROPIC_MODEL are UNSET in the child env via `env -u` so SR-2.3
-# (subscription auth path, default endpoint + model) is exercised
-# deterministically regardless of the caller's shell state. -count=1
+# (subscription auth path, default endpoint) is exercised
+# deterministically regardless of the caller's shell state; the planner
+# model is pinned by the invoker's --model, not left to a default. -count=1
 # defeats go test result caching: without it a repeat run with no
 # source changes silently replays the previous run's log instead of
 # dialing Claude, which makes variance/baseline reruns meaningless.

@@ -104,9 +104,12 @@ type BatchTimeRange struct {
 	End   string `json:"end"`
 }
 
-// BatchEnv is the fake-tier environment the invocations MUST run
-// under. The values are baked into the input so the skill can echo
-// them literally into the argv it authors.
+// BatchEnv is the fake-tier environment the invocations run under.
+// Informational only: the PATH-shadowing wrapper already force-exports
+// these values for every `recall` the skill runs, so the skill must
+// never echo them into an invocation or export them itself (an
+// `export` is outside the Bash(recall:*) grant and is denied, which
+// the planner guard turns into a failed run; Bug b.s3d).
 type BatchEnv struct {
 	RecallEmbedder         string `json:"RECALL_EMBEDDER"`
 	RecallFakeConceptTable string `json:"RECALL_FAKE_CONCEPT_TABLE"`

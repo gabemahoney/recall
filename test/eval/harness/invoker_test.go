@@ -5,11 +5,14 @@ package harness
 // assert on the InvokerCommand shape BuildCommand returns.
 //
 // Failure messages cite the pinned contract from Epic t1.ou8.y2's
-// "Amended permission model" section so a refactor that changes any
-// flag fails loudly with the contract that must be preserved.
+// "Amended permission model" section, as amended by Bug b.s3d (model
+// pin and stream-json guard), so a refactor that changes any flag
+// fails loudly with the contract that must be preserved.
 //
 // No overlap with batch_test.go (which covers the seam semantics
-// around the invoker, not the constructed argv/env/cwd).
+// around the invoker, not the constructed argv/env/cwd) or with
+// invoker_guard_test.go (which covers the planner guard and Invoke
+// against a stub CLI).
 
 import (
 	"os"
@@ -21,12 +24,17 @@ import (
 
 // pinnedContract is embedded verbatim in every failure message so
 // reviewers see the source of the pin, not just the diff.
-const pinnedContract = `Epic t1.ou8.y2 pinned contract (amended permission model, CLI 2.1.187):
+const pinnedContract = `Epic t1.ou8.y2 pinned contract (amended permission model, CLI 2.1.187),
+plus the Bug b.s3d model pin and stream-json guard (CLI 2.1.280):
   claude -p "/eval-planner input=<abs> output=<abs>" \
       --permission-mode acceptEdits \
       --setting-sources project \
-      --allowedTools "Bash(recall:*)"
+      --allowedTools "Bash(recall:*)" \
+      --model claude-sonnet-5 \
+      --output-format stream-json \
+      --verbose
   cwd = repo root; PATH wrapper-dir-first; no ANTHROPIC_* introduced.
+  --model is PlannerModel: never the CLI's account default.
   Bash(recall:*) is the BARE command name — NEVER an absolute path.
   No bare Read/Write grant (in-cwd Read is free; in-cwd Write is
   auto-accepted under acceptEdits).`
@@ -69,7 +77,13 @@ func findFlagValue(argv []string, flag string) (string, bool) {
 }
 
 // TestInvoker_ArgvExactShape pins every flag and value in the exact
-// order the production invoker constructs them.
+// order the production invoker constructs them. It is also the Bug
+// b.s3d regression for the argv: unpinned, the CLI ran the planner on
+// its account default, a model it did not recognize, and without
+// stream-json (which `claude -p` takes only with --verbose) the planner
+// guard has nothing to parse. The model is a literal, not PlannerModel,
+// so changing the pinned planner model (which changes live grades) also
+// has to change this test.
 func TestInvoker_ArgvExactShape(t *testing.T) {
 	inv := newTestInvoker(t, "/tmp/wrapper-dir:/usr/bin")
 	in := absUnderRepo(t, inv.repoRoot, "in-abc123.json")
@@ -83,6 +97,9 @@ func TestInvoker_ArgvExactShape(t *testing.T) {
 		"--permission-mode", "acceptEdits",
 		"--setting-sources", "project",
 		"--allowedTools", "Bash(recall:*)",
+		"--model", "claude-sonnet-5",
+		"--output-format", "stream-json",
+		"--verbose",
 	}
 	if !reflect.DeepEqual(spec.Argv, want) {
 		t.Fatalf("argv mismatch\n got: %#v\nwant: %#v\n\n%s", spec.Argv, want, pinnedContract)
