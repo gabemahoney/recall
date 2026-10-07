@@ -12,8 +12,10 @@ package testkit
 // legs), pagination and cursor replay, annotate by internal and by
 // external ID, poster reads, status, refusal texts, JSONL scripts
 // between queries, stale membership, and restarts after a config file
-// changed. Epic 14 extends it with status rows and membership reads; it
-// grows here, additively.
+// changed. Epic 14 extends it with status rows and membership reads
+// (the poster runners' PosterOpConversations and PosterOpMembers,
+// through Posters, PosterOn and PosterPages, with the expectations of
+// membership_expectations.go); it grows here, additively.
 //
 // # Setup
 //
@@ -38,7 +40,14 @@ package testkit
 //
 // Every child, serve or CLI, gets sanitisedServeEnv plus MatrixDeployment
 // .Env, so no child reads a developer's secrets file, supervisor config
-// or state directory.
+// or state directory. SetEnv adds entries (a down embedder or chunker
+// endpoint, say) while serve is stopped.
+//
+// A status deployment (StartStatusDeployment, status_fixture.go) is a
+// MatrixDeployment over a different prepared directory: the status
+// fixture's conversation states, its instance disabled so serve runs no
+// cycle (Connectors and Start follow that). Everything below applies to it
+// unless it says otherwise.
 //
 // # Membership freshness
 //
@@ -92,6 +101,9 @@ package testkit
 //
 // Query, Annotate, Posters and Status run on the CLI always and over MCP
 // while serve runs, keyed by StatusSurfaceCLI and StatusSurfaceMCP.
+// PosterOn runs a poster request on one named surface, and PosterPages
+// walks a paged poster read (a membership read's chain, say) by its
+// cursors, page after page on the surfaces given in turn.
 // MatrixOutcome keeps the raw CLI outcome and MCP result (unredacted, as
 // CLIOutcome is) beside the decoded page or the bare refusal text.
 // Harness failures (a child that cannot run, a page that does not
@@ -255,6 +267,7 @@ type MatrixDeployment struct {
 	AdminOnly map[AdminOnlyPopulation][]coretype.Item
 
 	tb          testing.TB
+	static      bool // a status deployment (StartStatusDeployment): its instance is disabled
 	adminVar    string
 	wrongSecret TestSecret
 	source      []byte // the source file's content while present
@@ -380,23 +393,42 @@ func writeTree(root string, files map[string]matrixFile) error {
 // Start does. Everything it creates is owned by tb.
 func StartVisibilityMatrix(tb testing.TB, opts MatrixOptions) *MatrixDeployment {
 	tb.Helper()
-	tmpl := preparedMatrixTemplate(tb)
+	d := newMatrixDeployment(tb, preparedMatrixTemplate(tb), opts.QueryLog, opts.Membership == MatrixMembershipStale)
+	d.Connectors().Write(tb, d.StateDir)
+	vis := VisibilityMatrixScenario()
+	if opts.Visibility != nil {
+		vis = *opts.Visibility
+	}
+	vis.Write(tb, d.StateDir)
+	if !opts.NoStart {
+		d.Start(tb)
+	}
+	return d
+}
+
+// newMatrixDeployment copies tmpl into a new state directory and gives
+// it the files every deployment owns (the source unless sourceGone, the
+// secrets file, the fake llama-server, the CLI harness), with the query
+// log on when queryLog is set. It writes no config file and starts
+// nothing.
+func newMatrixDeployment(tb testing.TB, tmpl *matrixTemplate, queryLog, sourceGone bool) *MatrixDeployment {
+	tb.Helper()
 	stateDir := tb.TempDir()
 	if err := writeTree(stateDir, tmpl.files); err != nil {
 		tb.Fatalf("testkit: visibility matrix: copy prepared state directory: %v", err)
 	}
 	llama := StartFakeLlamaServer(tb)
 	secrets := WriteSecretsFile(tb, SecretsFixture{})
-	queryLog := config.QueryLogOff
-	if opts.QueryLog {
-		queryLog = config.QueryLogOn
+	queryLogValue := config.QueryLogOff
+	if queryLog {
+		queryLogValue = config.QueryLogOn
 	}
 	env := []string{
 		config.LLMEndpointEnvVar + "=" + llama.URL,
 		slack.AppTokenEnvVar + "=",
 		slack.BotTokenEnvVar + "=",
 		slack.BackfillTokenEnvVar + "=",
-		config.QueryLogEnvVar + "=" + queryLog,
+		config.QueryLogEnvVar + "=" + queryLogValue,
 	}
 	env = append(env, secrets.Env...)
 	cli, err := NewCLIOnlyHarness(stateDir, env)
@@ -424,19 +456,10 @@ func StartVisibilityMatrix(tb testing.TB, opts MatrixOptions) *MatrixDeployment 
 	for p, its := range tmpl.adminOnly {
 		d.AdminOnly[p] = append([]coretype.Item(nil), its...)
 	}
-	if opts.Membership == MatrixMembershipStale {
+	if sourceGone {
 		d.sourceGone = true
 	} else {
 		d.writeSource(tb)
-	}
-	d.Connectors().Write(tb, stateDir)
-	vis := VisibilityMatrixScenario()
-	if opts.Visibility != nil {
-		vis = *opts.Visibility
-	}
-	vis.Write(tb, stateDir)
-	if !opts.NoStart {
-		d.Start(tb)
 	}
 	return d
 }
@@ -453,9 +476,13 @@ func matrixCallerVar(tb testing.TB) string {
 
 // Connectors is the deployment's valid connectors.yaml: one enabled
 // jsonl instance ConnectorsInstanceWork over SourcePath at
-// ConnectorsServeCycleInterval. Write it back with SetConnectors after
-// a test replaced it.
+// ConnectorsServeCycleInterval, or, for a status deployment
+// (StartStatusDeployment), that instance disabled. Write it back with
+// SetConnectors after a test replaced it.
 func (d *MatrixDeployment) Connectors() ConnectorsFixture {
+	if d.static {
+		return ConnectorsSingleDisabled(d.SourcePath)
+	}
 	return ConnectorsSingleCycle(d.SourcePath, ConnectorsServeCycleInterval)
 }
 
@@ -482,9 +509,14 @@ func (d *MatrixDeployment) SetConnectors(tb testing.TB, f ConnectorsFixture) {
 // fresh); with the source removed, for status to report the instance
 // source_unavailable. It fails tb when serve does not become ready (use
 // StartExpectingRefusal for a config serve refuses) or the wait times
-// out.
+// out. A status deployment (StartStatusDeployment) runs no cycle, so
+// Start waits only for serve to be ready, as StartWithoutWait does.
 func (d *MatrixDeployment) Start(tb testing.TB) {
 	tb.Helper()
+	if d.static {
+		d.StartWithoutWait(tb)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout+DefaultReadinessTimeout)
 	defer cancel()
 	var before *time.Time
@@ -912,6 +944,69 @@ func (d *MatrixDeployment) Posters(tb testing.TB, ctx context.Context, req Poste
 		out[StatusSurfaceMCP] = mcp
 	}
 	return out
+}
+
+// PosterOn runs poster request req declaring c on surface
+// (StatusSurfaceCLI, or StatusSurfaceMCP while serve runs). A rejection
+// is a result.
+func (d *MatrixDeployment) PosterOn(tb testing.TB, ctx context.Context, surface string, req PosterRequest, c SurfaceCaller) PosterResult {
+	tb.Helper()
+	var (
+		r   PosterResult
+		err error
+	)
+	switch surface {
+	case StatusSurfaceCLI:
+		r, err = RunCLIPosterCaller(ctx, d.CLI, req, c)
+	case StatusSurfaceMCP:
+		r, err = RunMCPPosterCaller(ctx, d.running(tb, "PosterOn"), req, c)
+	default:
+		tb.Fatalf("testkit: visibility matrix: PosterOn: unknown surface %q", surface)
+	}
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: %s poster %s: %v", surface, req.Op, err)
+	}
+	return r
+}
+
+// PosterPages runs paged poster request req declaring c and replays each
+// page's cursor (with the same declaration, as a continuation of req.Op)
+// until a page carries no cursor or is rejected, or matrixMaxPages pages
+// came back (reaching the cap with a cursor to come fails tb). Page i
+// runs on surfaces[i % len(surfaces)]; no surface means the CLI. It
+// returns every result, in order.
+func (d *MatrixDeployment) PosterPages(tb testing.TB, ctx context.Context, req PosterRequest, c SurfaceCaller, surfaces ...string) []PosterResult {
+	tb.Helper()
+	if len(surfaces) == 0 {
+		surfaces = []string{StatusSurfaceCLI}
+	}
+	var out []PosterResult
+	for len(out) < matrixMaxPages {
+		r := d.PosterOn(tb, ctx, surfaces[len(out)%len(surfaces)], req, c)
+		out = append(out, r)
+		if r.Rejected() || r.NextCursor() == "" {
+			return out
+		}
+		req = PosterRequest{Op: req.Op, Cursor: r.NextCursor()}
+	}
+	tb.Fatalf("testkit: visibility matrix: PosterPages: more than %d pages", matrixMaxPages)
+	return out
+}
+
+// SetEnv adds entries to Env, for serve's next start and every CLI child
+// from now on (a later entry for a name wins over the harness's own). It
+// fails tb while serve runs.
+func (d *MatrixDeployment) SetEnv(tb testing.TB, entries ...string) {
+	tb.Helper()
+	if d.Serve != nil {
+		tb.Fatalf("testkit: visibility matrix: SetEnv: serve is running")
+	}
+	d.Env = append(slices.Clone(d.Env), entries...)
+	cli, err := NewCLIOnlyHarness(d.StateDir, d.Env)
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: SetEnv: %v", err)
+	}
+	d.CLI = cli
 }
 
 // Status reads status declaring c on the CLI (which must exit 0) and,

@@ -192,6 +192,11 @@ type queryConfig struct {
 	// gate (access.go) checks before anything else the query does. Nil
 	// is open mode's no-op. Set via WithDeployment by every surface.
 	deployment *Deployment
+	// withholdUpgradeCounts records that an access gate already taken
+	// classified a caller whose availability refusal may not carry the
+	// upgrade done and total counts (SR-14.2). Set only by
+	// withoutAccessGate.
+	withholdUpgradeCounts bool
 }
 
 // queryLoggingEnabled reports whether the SR-3 capture stage should run
@@ -324,7 +329,7 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 	// any embedder access, mode resolution and any other store read. A
 	// gated decision becomes the gate's outcome; a deployment option
 	// narrows the decision. No-op in open mode.
-	vis, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
+	vis, aud, err := accessDecision(ctx, storeRecords(s), req.Caller, vis, cfg.deployment)
 	if err != nil {
 		return nil, store.ConversationRestriction{}, err
 	}
@@ -335,7 +340,7 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 	if err != nil {
 		return nil, store.ConversationRestriction{}, err
 	}
-	envs, err := runQueryPipeline(ctx, s, req, restr, cfg)
+	envs, err := runQueryPipeline(ctx, s, req, restr, aud, cfg)
 	if err != nil {
 		return nil, store.ConversationRestriction{}, err
 	}
@@ -345,14 +350,16 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 // runQueryPipeline is the body of Query after the access gate and the
 // missing-decision check: the availability gate, poster-filter
 // resolution, mode dispatch, chunk folding, both direct chunk legs,
-// decay and dedup, all under restr.
-func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, cfg queryConfig) ([]coretype.Envelope, error) {
+// decay and dedup, all under restr. aud is the caller audience the access
+// gate classified, for the availability refusal's wording (SR-14.2).
+func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, aud CallerAudience, cfg queryConfig) ([]coretype.Envelope, error) {
 	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so all four
 	// modes — semantic, lexical, hybrid, browse — refuse with byte-
 	// identical text when the query path is down (see
 	// core/status.go). No-op when WithAvailability is not set (test
-	// entry points).
-	if err := checkAvailabilityGate(ctx, cfg); err != nil {
+	// entry points). An audience that may not see the upgrade counts
+	// gets the bare upgrade reason (SR-14.2).
+	if err := checkAvailabilityGate(ctx, cfg, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return nil, err
 	}
 	// SR-9.1 poster filter: a single-shot caller hands in the filter as

@@ -60,8 +60,10 @@ package acceptance
 //     echoed, stdout stays empty and nothing is dialled;
 //   - a bridge with no declaration in a connector deployment (Epic 10's
 //     connector fixture, Epic 11's poster-paging state) starts normally:
-//     recall_query (fresh and cursor) and recall_annotate give
-//     core.RefusalCallerIdentityMissing, and the poster tools and
+//     recall_query (fresh and cursor), recall_annotate and the
+//     membership reads (recall_poster_conversations,
+//     recall_conversation_members) give
+//     core.RefusalCallerIdentityMissing, and the poster record tools and
 //     recall_status succeed.
 //
 // Not covered here: the CLI flag surface (cmd/recall), serve's
@@ -1114,9 +1116,9 @@ const noDeclarationAnnotateTag = "bridge-no-declaration"
 // bridge: in a connector deployment (the poster-paging state served
 // with both fixture instances, connectorServeEnv's fake sidecars) a
 // bridge with no declaration starts normally. recall_query, fresh and
-// continuing a real cursor, and recall_annotate return
-// core.RefusalCallerIdentityMissing as a tool error; recall_poster_list,
-// recall_poster_get and recall_status succeed.
+// continuing a real cursor, recall_annotate and both membership reads
+// return core.RefusalCallerIdentityMissing as a tool error;
+// recall_poster_list, recall_poster_get and recall_status succeed.
 //
 // The poster-paging directory holds instance data from the start, so it
 // is never open and cannot mint a query cursor itself. The cursor comes
@@ -1152,6 +1154,12 @@ func TestMCPStdio_NoDeclarationConnectorDeployment(t *testing.T) {
 			"source":      testkit.PosterPagingInstanceWork,
 			"external_id": testkit.PosterPagingMsgWorkBot,
 			"tags":        []string{noDeclarationAnnotateTag},
+		}},
+		{"recall_poster_conversations", toolPosterConversations, map[string]any{
+			string(core.PosterParamPosterID): testkit.PosterPagingWorkBotID,
+		}},
+		{"recall_conversation_members", toolConversationMembers, map[string]any{
+			string(core.PosterParamConversation): testkit.PosterPagingInstanceWork + ":" + testkit.PosterPagingWorkChannel,
 		}},
 	}
 	for _, c := range refused {

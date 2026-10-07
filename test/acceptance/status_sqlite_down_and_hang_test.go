@@ -204,7 +204,7 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	// One statusFn every surface reads. The DB pointer is updated by
 	// rewiring Probes.DB on every Status call so a mid-test SetDown
 	// affects the very next fan-out.
-	statusFn := func(ctx context.Context) availability.Status {
+	statusFn := func(ctx context.Context, _ core.CallerDeclaration) availability.Status {
 		probes.DB = dbFault.DB()
 		return probes.Status(ctx)
 	}
@@ -228,6 +228,14 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 		},
 		PosterLookup: func(context.Context, core.PosterLookupRequest) (*core.PosterLookupPage, error) {
 			t.Errorf("Deps.PosterLookup invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
+		PosterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+			t.Errorf("Deps.PosterConversations invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
+		ConversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+			t.Errorf("Deps.ConversationMembers invoked from a status-only test")
 			return nil, errStatusOnlyStubInvoked
 		},
 	}

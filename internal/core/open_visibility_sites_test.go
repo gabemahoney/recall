@@ -21,8 +21,8 @@ package core_test
 //     and inside core the function's own declaration and a field or
 //     method of that name are not.
 //
-// Not here: what each site does with the decision (the status and
-// forget tests own that), and the behaviour of a call that passes no
+// Not here: what each site does with the decision (the caller gate,
+// status scoping and forget tests own that), and the behaviour of a call that passes no
 // decision (caller_visibility_test.go, TestCallerVisibility_DeploymentRequired).
 //
 // Helpers use the OS suffix. receiverTypeName is shared from
@@ -52,14 +52,10 @@ const coreImportPathOS = "github.com/gabemahoney/recall/internal/core"
 // declaration>" to its reference count, each with the reason it may take
 // the open decision.
 var openVisibilitySitesOS = map[string]int{
-	// The caller gate itself: open mode, disabled enforcement and admin
-	// get the open decision.
-	"internal/core/access.go (Deployment).gateSteps": 3,
-	// serve's status closure: status is not a message read (SR-14 scopes
-	// it separately), and it reads under the open decision.
-	"cmd/recall/serve.go buildStatusClosure": 1,
-	// The CLI status command, likewise.
-	"cmd/recall/status.go buildStatus": 1,
+	// The caller classification the gate and caller-scoped status share:
+	// open mode, disabled enforcement and admin get the open decision.
+	// Status takes no decision; it is scoped by the caller's audience.
+	"internal/core/audience.go (Deployment).classifySteps": 3,
 	// The operator forget command (recall ingest slack forget): an
 	// operator action on the state directory, not a caller's read.
 	"cmd/recall/ingest.go newIngestSlackForgetCmd": 1,

@@ -351,11 +351,15 @@ the supervisor passes both to serve and never opens the file
 
 **Readers.** In a connector deployment: `recall serve` once at start
 (a change takes effect at the next start), and `recall query`,
-`recall annotate` and `recall status` on every invocation. Under a
-deployment config error the same three CLI commands still read it
-(serve refuses to start then). In open mode, and before the deployment
-resolves, nothing reads it, so open-mode output is unchanged. No other
-command reads it, with one documented exception: the operator's
+`recall annotate`, `recall status`, the membership reads
+`recall poster conversations` and `recall conversation members`, and
+every `recall ingest …` command (through its admin gate) on every
+invocation. Under a deployment config error the same CLI commands
+still read it (serve refuses to start then). `recall poster list`,
+`get` and `lookup` and `recall mcp-stdio` never read it. In open mode,
+and before the deployment resolves, nothing reads it, so open-mode
+output is unchanged. No other command reads it, with one documented
+exception: the operator's
 `recall secrets check-exposure` (CLI-only, never an MCP tool) reads the
 whole file in any deployment, with the same load checks, to count where its
 values appear. It only counts (`config.SecretMatcher`) and never renders a

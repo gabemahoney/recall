@@ -41,6 +41,18 @@ package availability_test
 //     the json tags and wire values match the testkit constants. Which
 //     records make the ingest path not operational is the aggregator
 //     tests' concern.
+//   - Caller-scoped blocks (SR-14.2): the `caller` block's key set per
+//     state (the state alone, or an accepted caller's poster part, with
+//     the warning only at zero visible conversations and a null name when
+//     it has none); the `conversations` rows' key sets (every non-lag
+//     column always present, null when unknown, and the admin-only `lag`
+//     absent from non-admin rows, present with a value or present and
+//     null for admin), each surviving a JSON round trip; the redacted
+//     upgrade object (the in-progress flag alone, no done or total key)
+//     beside the full one, zeros included; no caller-scoped key in a
+//     status without the blocks (open mode); the json tags and wire
+//     values match the testkit constants. Which audience gets which
+//     block is core's status tests' concern.
 //
 // No inline JSON literals appear in test bodies — every expected field
 // name, enum value, and key set is a testkit constant. If the wire
@@ -1424,5 +1436,361 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		if c.got != c.want {
 			t.Fatalf("reason %s = %q, testkit %q", c.name, c.got, c.want)
 		}
+	}
+}
+
+// Caller-scoped blocks (SR-14.2). The cases below carry a caller block,
+// conversation rows or a redacted upgrade object; every case above
+// carries none, and their unchanged expectations pin that a status
+// without them serializes exactly as before.
+
+// scopedAt is the fixed instant the caller-scoped cases use.
+var scopedAt = time.Date(2026, 10, 6, 8, 15, 30, 0, time.UTC)
+
+// scopedRow returns a conversation row with every nullable column set:
+// a failed last snapshot after an earlier complete success, a completed
+// backfill with a sync error, and lag as given (nil: a non-admin row).
+func scopedRow(lag *availability.ConversationLag) availability.ConversationStatus {
+	name, class, snapClass := testkit.JSONLChannelOneName, string(ingest.ClassMalformedSource), string(ingest.ClassSourceUnavailable)
+	complete := true
+	age := int64(90)
+	at := scopedAt
+	return availability.ConversationStatus{
+		Ref: testkit.JSONLConversationRef(testkit.JSONLChannelOne), Name: &name, Kind: string(ingest.ConversationPublicChannel),
+		Snapshot: availability.ConversationSnapshot{
+			Result: availability.SnapshotFailed, ErrorClass: &snapClass, LastAttemptAt: &at,
+			LastSuccessfulAt: &at, Complete: &complete, AgeSeconds: &age,
+		},
+		Backfill: availability.BackfillComplete, LastSyncAt: &at, ErrorClass: &class,
+		FetchedCount: 12, StoredCount: 11, Lag: lag,
+	}
+}
+
+// scopedNullRow returns a never-snapshotted, never-synced row: every
+// nullable column null.
+func scopedNullRow(lag *availability.ConversationLag) availability.ConversationStatus {
+	return availability.ConversationStatus{
+		Ref: testkit.JSONLConversationRef(testkit.JSONLDM), Kind: string(ingest.ConversationDM),
+		Snapshot: availability.ConversationSnapshot{Result: availability.SnapshotNever},
+		Backfill: availability.BackfillInProgress, Lag: lag,
+	}
+}
+
+// scopedStatus returns an enforced connector deployment's status with
+// the admin-secret block, caller block c and rows.
+func scopedStatus(c *availability.CallerStatus, rows ...availability.ConversationStatus) availability.Status {
+	up := availability.PathStatus{State: availability.StateOperational}
+	return availability.Status{
+		Query: up, Ingest: up, Mode: availability.ModeEnforced,
+		AdminSecret:   &availability.AdminSecretStatus{State: availability.AdminSecretPresent},
+		Caller:        c,
+		Conversations: rows,
+	}
+}
+
+// acceptedCaller returns an accepted caller block seeing n
+// conversations, named name (nil: no name), with the warning at zero.
+func acceptedCaller(name *string, n int) *availability.CallerStatus {
+	p := &availability.CallerPoster{PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne), Name: name, VisibleConversations: n}
+	if n == 0 {
+		p.Warning = availability.ZeroVisibleConversationsWarning
+	}
+	return &availability.CallerStatus{State: availability.CallerAccepted, CallerPoster: p}
+}
+
+// TestStatusJSON_CallerBlockShape pins the caller block per state: the
+// state alone for missing, not_recognized and admin; the poster part for
+// an accepted caller, its name key present (null when it has none) and
+// the warning only when it sees no conversation. The top-level set is
+// the testkit tier set, and the status round-trips.
+func TestStatusJSON_CallerBlockShape(t *testing.T) {
+	name := testkit.JSONLBotOneName
+	cases := []struct {
+		name      string
+		in        availability.Status
+		wantTop   []string
+		wantBlock []string
+		wantState string
+		wantName  any // the decoded name: string, or nil for null
+	}{
+		{
+			name: "missing", in: scopedStatus(&availability.CallerStatus{State: availability.CallerMissing}),
+			wantTop: testkit.StatusTopLevelKeysRefused, wantBlock: testkit.CallerKeysStateOnly, wantState: testkit.StatusCallerMissing,
+		},
+		{
+			name: "not_recognized", in: scopedStatus(&availability.CallerStatus{State: availability.CallerNotRecognized}),
+			wantTop: testkit.StatusTopLevelKeysRefused, wantBlock: testkit.CallerKeysStateOnly, wantState: testkit.StatusCallerNotRecognized,
+		},
+		{
+			name: "admin", in: scopedStatus(&availability.CallerStatus{State: availability.CallerAdmin}, scopedRow(&availability.ConversationLag{})),
+			wantTop: testkit.StatusTopLevelKeysAdmin, wantBlock: testkit.CallerKeysStateOnly, wantState: testkit.StatusCallerAdmin,
+		},
+		{
+			name: "accepted", in: scopedStatus(acceptedCaller(&name, 1), scopedRow(nil)),
+			wantTop: testkit.StatusTopLevelKeysAccepted, wantBlock: testkit.CallerKeysAccepted, wantState: testkit.StatusCallerAccepted,
+			wantName: name,
+		},
+		{
+			name: "accepted_no_name", in: scopedStatus(acceptedCaller(nil, 1), scopedRow(nil)),
+			wantTop: testkit.StatusTopLevelKeysAccepted, wantBlock: testkit.CallerKeysAccepted, wantState: testkit.StatusCallerAccepted,
+		},
+		{
+			name: "accepted_zero_visible", in: scopedStatus(acceptedCaller(&name, 0)),
+			wantTop: testkit.StatusTopLevelKeysEveryCaller, wantBlock: testkit.CallerKeysAcceptedZeroVisible, wantState: testkit.StatusCallerAccepted,
+			wantName: name,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, m := decode(t, tc.in)
+			assertKeySet(t, "Status", m, tc.wantTop)
+			c := mustPath(t, "Status", m, testkit.StatusFieldCaller)
+			assertKeySet(t, "Status."+testkit.StatusFieldCaller, c, tc.wantBlock)
+			if got := mustString(t, "Status."+testkit.StatusFieldCaller, c, testkit.CallerFieldState); got != tc.wantState {
+				t.Fatalf("caller.%s = %q, want %q", testkit.CallerFieldState, got, tc.wantState)
+			}
+			if p := tc.in.Caller.CallerPoster; p != nil {
+				if got := mustString(t, "caller", c, testkit.CallerFieldPosterID); got != p.PosterID {
+					t.Fatalf("caller.%s = %q, want %q", testkit.CallerFieldPosterID, got, p.PosterID)
+				}
+				if got := c[testkit.CallerFieldName]; got != tc.wantName {
+					t.Fatalf("caller.%s = %v, want %v", testkit.CallerFieldName, got, tc.wantName)
+				}
+				if got, _ := c[testkit.CallerFieldVisibleConversations].(float64); int(got) != p.VisibleConversations {
+					t.Fatalf("caller.%s = %v, want %d", testkit.CallerFieldVisibleConversations, c[testkit.CallerFieldVisibleConversations], p.VisibleConversations)
+				}
+				if p.VisibleConversations == 0 {
+					if got := mustString(t, "caller", c, testkit.CallerFieldWarning); got != testkit.StatusCallerZeroVisibleWarning {
+						t.Fatalf("caller.%s = %q, want %q", testkit.CallerFieldWarning, got, testkit.StatusCallerZeroVisibleWarning)
+					}
+				}
+			}
+			assertStatusRoundTrips(t, tc.in, raw)
+		})
+	}
+}
+
+// TestStatusJSON_ConversationRowShape pins the row key sets: a
+// non-admin row has every column but lag, nullable ones present as null
+// when unknown; an admin row adds lag, a number of seconds or null when
+// the conversation stores nothing. The snapshot object always has every
+// key. Each status round-trips, a present null lag included.
+func TestStatusJSON_ConversationRowShape(t *testing.T) {
+	lag := int64(4_000_000_000)
+	cases := []struct {
+		name     string
+		row      availability.ConversationStatus
+		wantKeys []string
+		wantLag  any // decoded lag when present: float64 seconds, or nil for null
+	}{
+		{name: "accepted_every_column_set", row: scopedRow(nil), wantKeys: testkit.ConversationKeysAccepted},
+		{name: "accepted_every_nullable_null", row: scopedNullRow(nil), wantKeys: testkit.ConversationKeysAccepted},
+		{
+			name: "admin_lag_value_uncapped", row: scopedRow(&availability.ConversationLag{Seconds: &lag}),
+			wantKeys: testkit.ConversationKeysAdmin, wantLag: float64(lag),
+		},
+		{name: "admin_lag_null_nothing_stored", row: scopedNullRow(&availability.ConversationLag{}), wantKeys: testkit.ConversationKeysAdmin},
+	}
+	nullable := []string{testkit.ConversationFieldName, testkit.ConversationFieldLastSyncAt, testkit.ConversationFieldErrorClass}
+	snapNullable := []string{testkit.SnapshotFieldErrorClass, testkit.SnapshotFieldLastAttemptAt, testkit.SnapshotFieldLastSuccessfulAt,
+		testkit.SnapshotFieldComplete, testkit.SnapshotFieldAgeSeconds}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := scopedStatus(&availability.CallerStatus{State: availability.CallerAdmin}, tc.row)
+			raw, m := decode(t, in)
+			rows := mustList(t, "Status", m, testkit.StatusFieldConversations)
+			if len(rows) != 1 {
+				t.Fatalf("%s: %d rows, want 1", testkit.StatusFieldConversations, len(rows))
+			}
+			row, ok := rows[0].(map[string]any)
+			if !ok {
+				t.Fatalf("%s[0] is %T, want an object", testkit.StatusFieldConversations, rows[0])
+			}
+			label := testkit.StatusFieldConversations + "[0]"
+			assertKeySet(t, label, row, tc.wantKeys)
+			snap := mustPath(t, label, row, testkit.ConversationFieldSnapshot)
+			assertKeySet(t, label+"."+testkit.ConversationFieldSnapshot, snap, testkit.ConversationSnapshotKeys)
+			if got := mustString(t, label, row, testkit.ConversationFieldRef); got != tc.row.Ref {
+				t.Fatalf("%s.%s = %q, want %q", label, testkit.ConversationFieldRef, got, tc.row.Ref)
+			}
+			if got := mustString(t, label, snap, testkit.SnapshotFieldResult); got != tc.row.Snapshot.Result {
+				t.Fatalf("%s.snapshot.%s = %q, want %q", label, testkit.SnapshotFieldResult, got, tc.row.Snapshot.Result)
+			}
+			if got := mustString(t, label, row, testkit.ConversationFieldBackfill); got != tc.row.Backfill {
+				t.Fatalf("%s.%s = %q, want %q", label, testkit.ConversationFieldBackfill, got, tc.row.Backfill)
+			}
+			if got, _ := row[testkit.ConversationFieldStoredCount].(float64); int64(got) != tc.row.StoredCount {
+				t.Fatalf("%s.%s = %v, want %d", label, testkit.ConversationFieldStoredCount, row[testkit.ConversationFieldStoredCount], tc.row.StoredCount)
+			}
+			if tc.row.Name == nil {
+				for _, k := range nullable {
+					if row[k] != nil {
+						t.Fatalf("%s.%s = %v, want null", label, k, row[k])
+					}
+				}
+				for _, k := range snapNullable {
+					if snap[k] != nil {
+						t.Fatalf("%s.snapshot.%s = %v, want null", label, k, snap[k])
+					}
+				}
+			} else {
+				if got, _ := snap[testkit.SnapshotFieldAgeSeconds].(float64); int64(got) != *tc.row.Snapshot.AgeSeconds {
+					t.Fatalf("%s.snapshot.%s = %v, want %d", label, testkit.SnapshotFieldAgeSeconds, snap[testkit.SnapshotFieldAgeSeconds], *tc.row.Snapshot.AgeSeconds)
+				}
+				if got := mustString(t, label, row, testkit.ConversationFieldLastSyncAt); got != scopedAt.Format(time.RFC3339) {
+					t.Fatalf("%s.%s = %q, want %q", label, testkit.ConversationFieldLastSyncAt, got, scopedAt.Format(time.RFC3339))
+				}
+			}
+			if tc.row.Lag != nil {
+				if got := row[testkit.ConversationFieldLag]; got != tc.wantLag {
+					t.Fatalf("%s.%s = %v, want %v", label, testkit.ConversationFieldLag, got, tc.wantLag)
+				}
+			} else if strings.Contains(raw, `"`+testkit.ConversationFieldLag+`"`) {
+				t.Fatalf("a non-admin row emits %q: raw=%s", testkit.ConversationFieldLag, raw)
+			}
+			assertStatusRoundTrips(t, in, raw)
+		})
+	}
+}
+
+// TestStatusJSON_UpgradeRedacted pins the upgrade object's two shapes:
+// withheld counts serialize the in-progress flag alone (no done or total
+// key, whatever the in-process values) and decode back as withheld; the
+// full object keeps all three keys, zeros included, so open mode's shape
+// is unchanged.
+func TestStatusJSON_UpgradeRedacted(t *testing.T) {
+	reason := availability.ReasonUpgradeInProgress
+	down := availability.PathStatus{State: availability.StateNotOperational, Reason: reason}
+	cases := []struct {
+		name     string
+		prog     availability.UpgradeProgress
+		wantKeys []string
+	}{
+		{name: "withheld", prog: availability.UpgradeProgress{InProgress: true, CountsWithheld: true}, wantKeys: testkit.UpgradeProgressKeysRedacted},
+		{name: "full_with_counts", prog: availability.UpgradeProgress{InProgress: true, Done: 5, Total: 8}, wantKeys: testkit.UpgradeProgressKeys},
+		{name: "full_zero_counts", prog: availability.UpgradeProgress{InProgress: true}, wantKeys: testkit.UpgradeProgressKeys},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := tc.prog
+			in := scopedStatus(&availability.CallerStatus{State: availability.CallerMissing})
+			in.Query, in.Ingest, in.Upgrade = down, down, &prog
+			raw, m := decode(t, in)
+			assertKeySet(t, "Status", m, testkit.StatusKeysWith(testkit.StatusTopLevelKeysRefused, testkit.StatusFieldUpgrade))
+			up := mustPath(t, "Status", m, testkit.StatusFieldUpgrade)
+			assertKeySet(t, "Status."+testkit.StatusFieldUpgrade, up, tc.wantKeys)
+			if v, ok := up[testkit.StatusFieldInProgress].(bool); !ok || !v {
+				t.Fatalf("upgrade.%s = %v, want true", testkit.StatusFieldInProgress, up[testkit.StatusFieldInProgress])
+			}
+			assertStatusRoundTrips(t, in, raw)
+		})
+	}
+
+	// A withheld block never serializes counts it still carries in process.
+	leaky := availability.UpgradeProgress{InProgress: true, Done: 5, Total: 8, CountsWithheld: true}
+	b, err := json.Marshal(leaky)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var up map[string]any
+	if err := json.Unmarshal(b, &up); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	assertKeySet(t, "withheld upgrade with in-process counts", up, testkit.UpgradeProgressKeysRedacted)
+}
+
+// TestStatusJSON_NoScopedKeysWithoutBlocks pins SR-17 for the new
+// blocks: a status without a caller block or rows (open mode) emits
+// neither key, and an empty, non-nil row list serializes byte-identically
+// to none.
+func TestStatusJSON_NoScopedKeysWithoutBlocks(t *testing.T) {
+	up := availability.PathStatus{State: availability.StateOperational}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 3}
+	down := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	for name, s := range map[string]availability.Status{
+		"open":         {Query: up, Ingest: up},
+		"open_upgrade": {Query: down, Ingest: down, Upgrade: &prog},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, m := decode(t, s)
+			for _, k := range testkit.StatusScopedKeys {
+				if _, ok := m[k]; ok {
+					t.Fatalf("a status without the blocks emits %q: raw=%s", k, raw)
+				}
+			}
+			empty := s
+			empty.Conversations = []availability.ConversationStatus{}
+			if got, _ := decode(t, empty); got != raw {
+				t.Fatalf("an empty row list changed the JSON\nwithout: %s\n   empty: %s", raw, got)
+			}
+		})
+	}
+}
+
+// TestStatusJSON_ScopedJSONTagsAndWireValuesMatchTestkit guards the
+// testkit spellings against the production ones: Status's caller and
+// conversations tags, the json tags of the caller block, a row and its
+// snapshot (so no block has a field beyond the testkit key sets), and
+// the caller states, backfill states, snapshot results and the
+// zero-visible warning.
+func TestStatusJSON_ScopedJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
+	for field, want := range map[string]string{"Caller": testkit.StatusFieldCaller, "Conversations": testkit.StatusFieldConversations} {
+		f, ok := reflect.TypeOf(availability.Status{}).FieldByName(field)
+		if !ok {
+			t.Fatalf("availability.Status has no %s field", field)
+		}
+		if got := strings.Split(f.Tag.Get("json"), ",")[0]; got != want {
+			t.Fatalf("Status.%s json key = %q, want %q", field, got, want)
+		}
+	}
+	tags := func(v any) []string {
+		var out []string
+		typ := reflect.TypeOf(v)
+		for i := 0; i < typ.NumField(); i++ {
+			if f := typ.Field(i); !f.Anonymous {
+				out = append(out, strings.Split(f.Tag.Get("json"), ",")[0])
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	sorted := func(s []string) []string {
+		out := append([]string(nil), s...)
+		sort.Strings(out)
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		{"CallerStatus", tags(availability.CallerStatus{}), testkit.CallerKeysStateOnly},
+		{"CallerStatus+CallerPoster", sorted(append(tags(availability.CallerStatus{}), tags(availability.CallerPoster{})...)), testkit.CallerKeysAcceptedZeroVisible},
+		{"ConversationStatus", tags(availability.ConversationStatus{}), testkit.ConversationKeysAdmin},
+		{"ConversationSnapshot", tags(availability.ConversationSnapshot{}), testkit.ConversationSnapshotKeys},
+	} {
+		if strings.Join(c.got, ",") != strings.Join(sorted(c.want), ",") {
+			t.Fatalf("%s json keys = %v, want %v", c.name, c.got, sorted(c.want))
+		}
+	}
+
+	for _, c := range []struct{ name, got, want string }{
+		{"caller missing", availability.CallerMissing.String(), testkit.StatusCallerMissing},
+		{"caller not_recognized", availability.CallerNotRecognized.String(), testkit.StatusCallerNotRecognized},
+		{"caller accepted", availability.CallerAccepted.String(), testkit.StatusCallerAccepted},
+		{"caller admin", availability.CallerAdmin.String(), testkit.StatusCallerAdmin},
+		{"zero-visible warning", availability.ZeroVisibleConversationsWarning, testkit.StatusCallerZeroVisibleWarning},
+		{"backfill in_progress", availability.BackfillInProgress, testkit.ConversationBackfillInProgress},
+		{"backfill complete", availability.BackfillComplete, testkit.ConversationBackfillComplete},
+		{"snapshot never", availability.SnapshotNever, testkit.SnapshotResultNever},
+		{"snapshot ok", availability.SnapshotOK, testkit.SnapshotResultOK},
+		{"snapshot failed", availability.SnapshotFailed, testkit.SnapshotResultFailed},
+	} {
+		if c.got != c.want {
+			t.Fatalf("%s = %q, testkit %q", c.name, c.got, c.want)
+		}
+	}
+	if len(testkit.StatusCallerStates) != 4 {
+		t.Fatalf("testkit.StatusCallerStates lists %d states, want the 4 above", len(testkit.StatusCallerStates))
 	}
 }

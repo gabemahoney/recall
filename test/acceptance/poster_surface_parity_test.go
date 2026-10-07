@@ -1,8 +1,10 @@
 package acceptance
 
 // Poster read parity between the CLI and MCP (SR-8.1, SR-18.5; Epic 11
-// AC 1, Epic 16 AC 1–4): `recall poster list|get|lookup` and
-// recall_poster_list|get|lookup take the same parameters under the
+// AC 1, Epic 16 AC 1–4, Epic 14 AC 4): all five SR-8.1 operations,
+// `recall poster list|get|lookup|conversations` and `recall
+// conversation members`, and recall_poster_list|get|lookup|conversations
+// and recall_conversation_members, take the same parameters under the
 // SR-8.1 names, and return byte-identical results and the same error
 // texts, apart from the per-surface conventions of the testkit poster
 // runners (testkit/posterrunner.go).
@@ -32,26 +34,51 @@ package acceptance
 // across surfaces (the exact chain over the main set, whose shared name
 // is the only exact match held by two posters).
 //
-// The tables are keyed by operation, so later operations (Epic 14) add
-// rows. Not covered here: the matcher's scores and ranking
+// The membership reads (TestPosterSurfaceParity_Membership) serve the
+// testkit status fixture (testkit.StartStatusDeployment: a JSONL
+// connector deployment whose instance never cycles, so every page,
+// membership times included, is stable between two reads), as admin
+// and as an accepted bot, with expectations from testkit's membership
+// expectations: populated pages and empty pages (an unknown poster, a
+// member of nothing, a nonexistent conversation, a conversation the bot
+// cannot see), the largest k and max_total (each logging both surfaces'
+// JSON, Epic 14 AC 4); multi-page chains resumed CLI to MCP and MCP to
+// CLI, chains alternating surfaces, and a chain cut by the budget, all
+// with the bot's declaration beside every --cursor; the pagination
+// bounds, malformed and missing positionals and a cursor carrying the
+// positional, k or max_total, named as offenders, rejected identically;
+// no page carries request_id and no read writes a query_log row. The
+// names subtest pins both operations' SR-8.1 names with the others.
+// TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot serves the
+// same reads with the embedder and the chunker down and then with an
+// upgrade row seeded (SR-8.1's availability rule).
+//
+// Not covered here: the matcher's scores and ranking
 // (internal/namematch), the core's lookup semantics (internal/core),
 // per-surface offender naming and classification (cmd/recall,
 // internal/mcp), the core's paging and filter semantics (internal/core,
 // internal/store), the operation
-// binding of cursors (cross_surface_cursor_test.go) and the open-records
-// rows (poster_open_records_test.go).
+// binding of cursors (cross_surface_cursor_test.go), the open-records
+// rows (poster_open_records_test.go), what each caller's membership
+// reads see and their refusals (visibility_matrix_test.go), the CLI
+// classification of membership rejections
+// (cmd/recall/rejection_classify_test.go) and the membership tables
+// (cmd/recall/poster_test.go).
 
 import (
 	"context"
 	"encoding/json"
 	"maps"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -114,11 +141,12 @@ func expectedPosterIDs(keep func(testkit.PosterPagingPoster) bool) []string {
 func posterFlagTrue(b *bool) bool  { return b != nil && *b }
 func posterFlagFalse(b *bool) bool { return b != nil && !*b }
 
-// posterSR81 is the SR-8.1 name table for this Epic's operations,
+// posterSR81 is the SR-8.1 name table of the five poster operations,
 // stated independently of testkit: CLI command, tool, each parameter's
 // CLI spelling (flag, or positional usage) and MCP name, and the
-// schema's required parameters (lookup's name is required only without
-// a cursor, which a flat schema cannot say, so none is).
+// schema's required parameters (lookup's name and the membership reads'
+// positionals are required only without a cursor, which a flat schema
+// cannot say, so none is).
 var posterSR81 = []struct {
 	op       testkit.PosterOp
 	command  string
@@ -133,6 +161,12 @@ var posterSR81 = []struct {
 	{testkit.PosterOpGet, "poster get", "recall_poster_get", [][2]string{{"<poster-id>", "poster_id"}}, []string{"poster_id"}},
 	{testkit.PosterOpLookup, "poster lookup", "recall_poster_lookup", [][2]string{
 		{"<name>", "name"}, {"--exact", "exact"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--cursor", "cursor"},
+	}, nil},
+	{testkit.PosterOpConversations, "poster conversations", "recall_poster_conversations", [][2]string{
+		{"<poster-id>", "poster_id"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--cursor", "cursor"},
+	}, nil},
+	{testkit.PosterOpMembers, "conversation members", "recall_conversation_members", [][2]string{
+		{"<conversation-ref>", "conversation"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--cursor", "cursor"},
 	}, nil},
 }
 
@@ -699,4 +733,419 @@ func lookupParityCursor(t *testing.T, ctx context.Context, h *testkit.ServeHarne
 		t.Fatalf("poster lookup at k=1 issued no cursor: %s%s", r.Output, r.ErrText)
 	}
 	return r.NextCursor()
+}
+
+// membershipParityK is the page size of the membership chains: smaller
+// than every chain's entry count, so each chain spans several pages.
+const membershipParityK = 2
+
+// membershipStepTimeout bounds one step of a membership test (a
+// subtest's reads, or a read of the query_log), from when the step
+// starts. Each step takes its own budget rather than sharing one for
+// the whole test: a parallel subtest waits for a -parallel slot behind
+// the package's other tests, and on a loaded host one shared deadline
+// runs out while the last subtests wait, though no read is slow.
+const membershipStepTimeout = 2 * time.Minute
+
+// membershipStepCtx returns a context bounded by membershipStepTimeout
+// from now and cancelled when t ends. A parallel subtest calls it after
+// t.Parallel, so the wait for a slot spends none of its budget.
+func membershipStepCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), membershipStepTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// membershipParityCaller is one caller of the membership parity rows,
+// with the scope its reads reach in the status fixture.
+type membershipParityCaller struct {
+	name   string
+	caller testkit.SurfaceCaller
+	scope  testkit.MembershipScope
+}
+
+// membershipParityCallers are admin and bot one, an accepted caller
+// whose fresh memberships in the status fixture are channel one, the DM
+// and the empty conversation (testkit.StatusFixtureBotOneRefs).
+func membershipParityCallers(d *testkit.MatrixDeployment) []membershipParityCaller {
+	return []membershipParityCaller{
+		{"admin", d.Admin(), testkit.MembershipScopeAll()},
+		{"accepted bot", testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne)),
+			testkit.MembershipScopeOf(testkit.JSONLChannelOne, testkit.JSONLDM, testkit.StatusFixtureEmptyConversation)},
+	}
+}
+
+// membershipRead is one membership read of the parity rows and the keys
+// it must return, in order.
+type membershipRead struct {
+	name string
+	req  testkit.PosterRequest
+	want []string
+}
+
+// membershipKeysFor returns the expected keys of req in m under scope.
+func membershipKeysFor(m testkit.MembershipSet, req testkit.PosterRequest, scope testkit.MembershipScope) []string {
+	if req.Op == testkit.PosterOpConversations {
+		return m.PosterConversations(req.PosterID, scope)
+	}
+	native := strings.TrimPrefix(req.Conversation, testkit.JSONLInstance+":")
+	return m.ConversationMembers(native, scope)
+}
+
+// Page and entry keys of a membership page: nothing else, request_id
+// above all, may appear (SR-8.1, SR-8.7).
+var (
+	membershipFinalPageKeys    = []string{"has_more", "more_beyond_budget", "results"}
+	membershipConversationKeys = []string{"conversation", "current_name", "first_seen", "kind", "last_seen"}
+	membershipMemberKeys       = []string{"current_name", "gone", "is_bot", "poster_id"}
+)
+
+// assertMembershipKeys fails t unless output, a final membership page of
+// op, holds exactly the page and entry keys.
+func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, output []byte) {
+	t.Helper()
+	var top map[string]json.RawMessage
+	var page struct {
+		Results []map[string]json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(output, &top); err != nil {
+		t.Fatalf("%s: decode page: %v", surface, err)
+	}
+	if err := json.Unmarshal(output, &page); err != nil {
+		t.Fatalf("%s: decode results: %v", surface, err)
+	}
+	if got := slices.Sorted(maps.Keys(top)); !slices.Equal(got, membershipFinalPageKeys) {
+		t.Errorf("%s page keys %q; want %q", surface, got, membershipFinalPageKeys)
+	}
+	want := membershipMemberKeys
+	if op == testkit.PosterOpConversations {
+		want = membershipConversationKeys
+	}
+	for i, e := range page.Results {
+		if got := slices.Sorted(maps.Keys(e)); !slices.Equal(got, want) {
+			t.Errorf("%s entry %d keys %q; want %q", surface, i, got, want)
+		}
+	}
+}
+
+// TestPosterSurfaceParity_Membership is the membership reads' parity
+// (SR-8.1, SR-8.7, SR-8.8; Epic 14 AC 4) over the status fixture, as
+// admin and as an accepted bot (see the file comment). Each subtest
+// bounds its reads with its own membershipStepCtx.
+func TestPosterSurfaceParity_Membership(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
+	m := testkit.StatusFixtureMemberships()
+	callers := membershipParityCallers(d)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	channelOne := testkit.JSONLConversationRef(testkit.JSONLChannelOne)
+	logBefore, err := testkit.ReadQueryLogStateDir(membershipStepCtx(t), d.StateDir)
+	if err != nil {
+		t.Fatalf("read query_log: %v", err)
+	}
+
+	t.Run("results", func(t *testing.T) {
+		kMax, mtMax := core.MaxK, math.MaxInt64
+		reads := []membershipRead{
+			{name: "poster conversations, populated", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human}},
+			{name: "poster conversations, largest k and max_total", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human, K: &kMax, MaxTotal: &mtMax}},
+			{name: "poster conversations, empty: unknown poster", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: testkit.CallerUnknownPosterID}},
+			{name: "poster conversations, empty: member of nothing", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)}},
+			{name: "conversation members, populated", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne}},
+			{name: "conversation members, largest k and max_total", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, K: &kMax, MaxTotal: &mtMax}},
+			{name: "conversation members, empty: nonexistent conversation", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: testkit.MembershipNonexistentConversationRef}},
+			{name: "conversation members, a conversation the bot cannot see", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: testkit.JSONLConversationRef(testkit.MembershipBotOneNonMemberConversation)}},
+		}
+		for _, c := range callers {
+			for _, rd := range reads {
+				t.Run(c.name+"/"+rd.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := membershipStepCtx(t)
+					want := membershipKeysFor(m, rd.req, c.scope)
+					results := d.Posters(t, ctx, rd.req, c.caller)
+					if err := testkit.CheckPosterEquivalence(results); err != nil {
+						t.Errorf("%s: %v", rd.name, err)
+					}
+					for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+						r := results[surface]
+						if r.Rejected() {
+							t.Fatalf("%s: rejected: %s", surface, r.ErrText)
+						}
+						if got := r.MembershipKeys(); !slices.Equal(got, want) {
+							t.Errorf("%s entries %q; want %q", surface, got, want)
+						}
+						if hasMore, overrun, _ := r.MembershipPaging(); hasMore || overrun || r.NextCursor() != "" {
+							t.Errorf("%s has_more %v, more_beyond_budget %v, cursor %q; want a final page", surface, hasMore, overrun, r.NextCursor())
+						}
+						assertMembershipKeys(t, surface, rd.req.Op, r.Output)
+					}
+					if rd.req.Op == testkit.PosterOpConversations {
+						if got, w := testkit.PosterConversationEntries(results[testkit.StatusSurfaceCLI].ConversationsPage), m.ExpectedPosterConversations(rd.req.PosterID, c.scope); !reflect.DeepEqual(got, w) {
+							t.Errorf("entries %+v; want %+v", got, w)
+						}
+					} else {
+						native := strings.TrimPrefix(rd.req.Conversation, testkit.JSONLInstance+":")
+						if got, w := testkit.ConversationMemberEntries(results[testkit.StatusSurfaceCLI].MembersPage), m.ExpectedConversationMembers(native, c.scope); !reflect.DeepEqual(got, w) {
+							t.Errorf("entries %+v; want %+v", got, w)
+						}
+					}
+					if strings.HasSuffix(rd.name, ", populated") {
+						// Epic 14 AC 4: the parity paste.
+						op, err := testkit.PosterOperationFor(rd.req.Op)
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Logf("recall %s --json as %s:\n%s", strings.Join(op.Command, " "), c.name, results[testkit.StatusSurfaceCLI].Output)
+						t.Logf("%s as %s:\n%s", op.Tool, c.name, results[testkit.StatusSurfaceMCP].Output)
+					}
+				})
+			}
+		}
+	})
+
+	k := membershipParityK
+	chains := []testkit.PosterRequest{
+		{Op: testkit.PosterOpConversations, PosterID: human, K: &k},
+		{Op: testkit.PosterOpMembers, Conversation: channelOne, K: &k},
+	}
+
+	t.Run("cursor from one surface resumes on the other", func(t *testing.T) {
+		for _, c := range callers {
+			for _, req := range chains {
+				want := membershipKeysFor(m, req, c.scope)
+				if len(want) <= k {
+					t.Fatalf("premise: %s %s reaches %d entries; the chain needs more than k=%d", c.name, req.Op, len(want), k)
+				}
+				for _, dir := range []struct{ from, to string }{
+					{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP},
+					{testkit.StatusSurfaceMCP, testkit.StatusSurfaceCLI},
+				} {
+					t.Run(c.name+"/"+string(req.Op)+"/"+dir.from+" to "+dir.to, func(t *testing.T) {
+						t.Parallel()
+						ctx := membershipStepCtx(t)
+						p1 := d.PosterOn(t, ctx, dir.from, req, c.caller)
+						if p1.NextCursor() == "" {
+							t.Fatalf("%s page 1 has no cursor: %s%s", dir.from, p1.Output, p1.ErrText)
+						}
+						next := testkit.PosterRequest{Op: req.Op, Cursor: p1.NextCursor()}
+						native := d.PosterOn(t, ctx, dir.from, next, c.caller)
+						resumed := d.PosterOn(t, ctx, dir.to, next, c.caller)
+						if err := testkit.CheckPosterEquivalence(map[string]testkit.PosterResult{
+							dir.from + " native page 2": native, dir.to + " resumed page 2": resumed,
+						}); err != nil {
+							t.Error(err)
+						}
+						if got, w := native.MembershipKeys(), want[k:min(2*k, len(want))]; !slices.Equal(got, w) {
+							t.Errorf("native page 2 = %s%s; want entries %q", native.Output, native.ErrText, w)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("chains alternating surfaces deliver each entry once in order", func(t *testing.T) {
+		k1 := 1
+		for _, c := range callers {
+			for _, req := range chains {
+				for _, first := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+					t.Run(c.name+"/"+string(req.Op)+"/from "+first, func(t *testing.T) {
+						t.Parallel()
+						ctx := membershipStepCtx(t)
+						surfaces := []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+						if first == testkit.StatusSurfaceMCP {
+							slices.Reverse(surfaces)
+						}
+						req := req
+						req.K = &k1
+						pages := d.PosterPages(t, ctx, req, c.caller, surfaces...)
+						var got []string
+						for i, p := range pages {
+							if p.Rejected() {
+								t.Fatalf("page %d rejected: %s", i+1, p.ErrText)
+							}
+							got = append(got, p.MembershipKeys()...)
+						}
+						if want := membershipKeysFor(m, req, c.scope); !slices.Equal(got, want) {
+							t.Errorf("chain delivered %q; want %q", got, want)
+						}
+						if hasMore, overrun, _ := pages[len(pages)-1].MembershipPaging(); hasMore || overrun {
+							t.Errorf("last page has_more %v, more_beyond_budget %v; want false, false", hasMore, overrun)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("chain cut by the budget", func(t *testing.T) {
+		for _, req := range chains {
+			t.Run(string(req.Op), func(t *testing.T) {
+				t.Parallel()
+				ctx := membershipStepCtx(t)
+				all := membershipKeysFor(m, req, testkit.MembershipScopeAll())
+				budget := k + 1
+				req := req
+				req.MaxTotal = &budget
+				pages := d.PosterPages(t, ctx, req, d.Admin(), testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP)
+				var got []string
+				for _, p := range pages {
+					got = append(got, p.MembershipKeys()...)
+				}
+				if !slices.Equal(got, all[:budget]) {
+					t.Errorf("budget chain delivered %q; want %q", got, all[:budget])
+				}
+				last := pages[len(pages)-1]
+				if hasMore, overrun, _ := last.MembershipPaging(); hasMore || !overrun || last.NextCursor() != "" {
+					t.Errorf("terminal page has_more %v, more_beyond_budget %v, cursor %q; want false, true, none", hasMore, overrun, last.NextCursor())
+				}
+			})
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		zero, neg, over, malformedID, malformedRef := 0, -1, core.MaxK+1, testkit.CallerMalformedPosterID, testkit.MembershipMalformedConversationRef
+		bot := callers[1].caller
+		convErr := func(req core.PosterConversationsRequest) string {
+			return core.ValidatePosterConversationsRequest(req).Error()
+		}
+		memErr := func(req core.ConversationMembersRequest) string {
+			return core.ValidateConversationMembersRequest(req).Error()
+		}
+		cursorCtx := membershipStepCtx(t)
+		convCursor := d.PosterOn(t, cursorCtx, testkit.StatusSurfaceCLI, chains[0], bot).NextCursor()
+		memCursor := d.PosterOn(t, cursorCtx, testkit.StatusSurfaceCLI, chains[1], bot).NextCursor()
+		if convCursor == "" || memCursor == "" {
+			t.Fatalf("premise: a chain issued no cursor (poster conversations %q, conversation members %q)", convCursor, memCursor)
+		}
+		conv := func(r testkit.PosterRequest) testkit.PosterRequest { r.Op = testkit.PosterOpConversations; return r }
+		mem := func(r testkit.PosterRequest) testkit.PosterRequest { r.Op = testkit.PosterOpMembers; return r }
+		cases := []struct {
+			name      string
+			req       testkit.PosterRequest
+			want      string
+			offenders []string
+		}{
+			{"poster conversations: k zero", conv(testkit.PosterRequest{PosterID: human, K: &zero}), convErr(core.PosterConversationsRequest{PosterID: &human, K: &zero}), nil},
+			{"poster conversations: k negative", conv(testkit.PosterRequest{PosterID: human, K: &neg}), convErr(core.PosterConversationsRequest{PosterID: &human, K: &neg}), nil},
+			{"poster conversations: k above the maximum", conv(testkit.PosterRequest{PosterID: human, K: &over}), convErr(core.PosterConversationsRequest{PosterID: &human, K: &over}), nil},
+			{"poster conversations: max_total zero", conv(testkit.PosterRequest{PosterID: human, MaxTotal: &zero}), convErr(core.PosterConversationsRequest{PosterID: &human, MaxTotal: &zero}), nil},
+			{"poster conversations: max_total negative", conv(testkit.PosterRequest{PosterID: human, MaxTotal: &neg}), convErr(core.PosterConversationsRequest{PosterID: &human, MaxTotal: &neg}), nil},
+			{"poster conversations: malformed poster ID", conv(testkit.PosterRequest{PosterID: malformedID}), convErr(core.PosterConversationsRequest{PosterID: &malformedID}), nil},
+			{"poster conversations: poster ID missing", conv(testkit.PosterRequest{}), convErr(core.PosterConversationsRequest{}), nil},
+			{"poster conversations: cursor with the poster ID", conv(testkit.PosterRequest{Cursor: convCursor, PosterID: human}), "", []string{string(core.PosterParamPosterID)}},
+			{"poster conversations: cursor with every fresh parameter", conv(testkit.PosterRequest{Cursor: convCursor, PosterID: human, K: &zero, MaxTotal: &zero}),
+				"", []string{string(core.PosterParamPosterID), string(core.PosterParamK), string(core.PosterParamMaxTotal)}},
+			{"conversation members: k zero", mem(testkit.PosterRequest{Conversation: channelOne, K: &zero}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, K: &zero}), nil},
+			{"conversation members: k negative", mem(testkit.PosterRequest{Conversation: channelOne, K: &neg}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, K: &neg}), nil},
+			{"conversation members: k above the maximum", mem(testkit.PosterRequest{Conversation: channelOne, K: &over}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, K: &over}), nil},
+			{"conversation members: max_total zero", mem(testkit.PosterRequest{Conversation: channelOne, MaxTotal: &zero}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, MaxTotal: &zero}), nil},
+			{"conversation members: max_total negative", mem(testkit.PosterRequest{Conversation: channelOne, MaxTotal: &neg}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, MaxTotal: &neg}), nil},
+			{"conversation members: malformed reference", mem(testkit.PosterRequest{Conversation: malformedRef}), memErr(core.ConversationMembersRequest{Conversation: &malformedRef}), nil},
+			{"conversation members: reference missing", mem(testkit.PosterRequest{}), memErr(core.ConversationMembersRequest{}), nil},
+			{"conversation members: cursor with k", mem(testkit.PosterRequest{Cursor: memCursor, K: &zero}), "", []string{string(core.PosterParamK)}},
+			{"conversation members: cursor with the reference and max_total", mem(testkit.PosterRequest{Cursor: memCursor, Conversation: channelOne, MaxTotal: &zero}),
+				"", []string{string(core.PosterParamConversation), string(core.PosterParamMaxTotal)}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				results := d.Posters(t, membershipStepCtx(t), tc.req, bot)
+				if err := testkit.CheckPosterEquivalence(results); err != nil {
+					t.Errorf("%v", err)
+				}
+				for surface, r := range results {
+					text, rejected, err := testkit.PosterCanonical(r)
+					if err != nil || !rejected {
+						t.Fatalf("%s: rejected %v, err %v (output %s)", surface, rejected, err, r.Output)
+					}
+					if tc.want != "" && text != tc.want {
+						t.Errorf("%s canonical text %q; want %q", surface, text, tc.want)
+					}
+					if tc.offenders != nil && !strings.HasSuffix(text, "remove: "+strings.Join(tc.offenders, ", ")) {
+						t.Errorf("%s canonical text %q does not name offenders %q", surface, text, tc.offenders)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("no query_log row", func(t *testing.T) {
+		after, err := testkit.ReadQueryLogStateDir(membershipStepCtx(t), d.StateDir)
+		if err != nil {
+			t.Fatalf("read query_log: %v", err)
+		}
+		if len(after) != len(logBefore) {
+			t.Errorf("membership reads moved the query_log row count from %d to %d; want no row", len(logBefore), len(after))
+		}
+	})
+}
+
+// TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot serves the
+// membership reads with the embedder and the chunker down, and then
+// with an upgrade row seeded too (SR-8.1: served whenever the database
+// is readable), as admin and as an accepted bot: each read is accepted
+// and byte-identical across surfaces, with the expected entries, while
+// status reports the query and ingest paths not operational. Each
+// subtest bounds its reads with its own membershipStepCtx.
+func TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot(t *testing.T) {
+	t.Parallel()
+	tei := testkit.StartFakeTEIServer(t)
+	tei.SetHealthy(false)
+	llama := testkit.StartFakeLlamaServer(t)
+	llama.SetHealthy(false)
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SetEnv(t,
+		config.EmbedderEnvVar+"=", // the TEI tier, over the down fake
+		config.TEIEndpointEnvVar+"="+tei.URL,
+		config.LLMEndpointEnvVar+"="+llama.URL,
+	)
+	d.Start(t)
+	m := testkit.StatusFixtureMemberships()
+	reads := []testkit.PosterRequest{
+		{Op: testkit.PosterOpConversations, PosterID: testkit.JSONLPosterID(testkit.JSONLHuman)},
+		{Op: testkit.PosterOpMembers, Conversation: testkit.JSONLConversationRef(testkit.JSONLChannelOne)},
+	}
+	served := func(t *testing.T) {
+		for _, c := range membershipParityCallers(d) {
+			for _, req := range reads {
+				t.Run(c.name+"/"+string(req.Op), func(t *testing.T) {
+					results := d.Posters(t, membershipStepCtx(t), req, c.caller)
+					if err := testkit.CheckPosterEquivalence(results); err != nil {
+						t.Error(err)
+					}
+					for s, r := range results {
+						if r.Rejected() {
+							t.Fatalf("%s: refused: %s", s, r.ErrText)
+						}
+						if got, want := r.MembershipKeys(), membershipKeysFor(m, req, c.scope); !slices.Equal(got, want) {
+							t.Errorf("%s entries %q; want %q", s, got, want)
+						}
+					}
+				})
+			}
+		}
+	}
+	notOperational := func(t *testing.T, upgrade bool) {
+		t.Helper()
+		st, err := testkit.RunMCPStatusCaller(membershipStepCtx(t), d.Serve, d.Admin())
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if st.Query.State == availability.StateOperational || st.Ingest.State == availability.StateOperational || (st.Upgrade != nil) != upgrade {
+			t.Fatalf("premise: query %s (%s), ingest %s (%s), upgrade %v; want both paths not operational, upgrade in progress %v",
+				st.Query.State, st.Query.Reason, st.Ingest.State, st.Ingest.Reason, st.Upgrade != nil, upgrade)
+		}
+	}
+
+	t.Run("embedder_and_chunker_down", func(t *testing.T) {
+		notOperational(t, false)
+		served(t)
+	})
+	d.SeedUpgrade(t, 1, 2)
+	t.Run("upgrade_in_progress_too", func(t *testing.T) {
+		notOperational(t, true)
+		served(t)
+	})
 }

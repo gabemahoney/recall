@@ -54,12 +54,20 @@ package core_test
 //     is annotated exactly as under open; absent fails closed; a refusing
 //     deployment refuses every decision; and the check order (access
 //     gate, missing decision, then the ingest gate, validation and the
-//     store). TestVisibility_StatusTable: an upgrade in progress under
-//     every decision, with no deployment, a connector deployment and a
-//     config error: open is exactly today's status; any other decision
-//     withholds the done and total counts from the upgrade block and the
-//     path reasons and changes nothing else. Caller-scoped status rows are
-//     Epic 14's.
+//     store). TestVisibility_StatusTable (reworked by Epic 14, whose
+//     audiences replaced the decision Status took): status under every
+//     audience built with no store (the zero audience; open mode; enforced,
+//     disabled, visibility config missing and config error, each with
+//     nothing declared and with the admin secret), with an upgrade in
+//     progress, a counted reason without an upgrade block, other reasons
+//     and no provider: open mode is exactly the provider's status; only
+//     admin and open mode keep the done and total counts, in the upgrade
+//     block and the path reasons; nothing else changes but the
+//     deployment's elements and the caller block; the provider's status
+//     is never mutated. Which conversation rows each caller state sees is
+//     internal/core/status_scoping_test.go's, over the JSONL fixture, and
+//     the row read's restriction is internal/store's
+//     (conversation_status_test.go).
 //
 // Coverage of SR-12.4 (visCoverageV, checked by
 // TestVisibility_CoversEverySR124Path), path by path:
@@ -79,13 +87,23 @@ package core_test
 //  8. The chunk semantic leg: the chunk legs, the outrank rows and
 //     TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK.
 //  9. Annotate: the annotate table.
-//  10. Status: the status table.
+//  10. Status: the status table here; the caller-by-state table
+//     (status_scoping_test.go) and the store's row reader
+//     (internal/store/conversation_status_test.go).
 //  11. The surfaces (MCP handlers, the serve closures, the stdio bridge,
-//     the CLI commands) are not rows here: each passes the explicit open
-//     decision to core, so open-mode parity pins them
+//     the CLI commands) are not rows here: query and annotate pass
+//     GatedVisibility and status the caller's declaration, so
+//     cross-surface and matrix acceptance tests pin them
 //     (test/acceptance/cross_surface_*, mcp_annotate_test.go and the
 //     status_* acceptance tests).
 //  12. The operator forget path: internal/serve/forget_visibility_test.go.
+//  13. New paths. The membership reads are not rows here: their
+//     restriction, empty pages and pagination are
+//     internal/core/membership_test.go's, each caller state's view the
+//     read path x caller state table's (caller_visibility_test.go), the
+//     store's empty-set restriction internal/store/memberships_read_test.go's
+//     and the end-to-end legs the matrix's
+//     (test/acceptance/visibility_matrix_test.go).
 //
 // runVisRowsV checks on EVERY row, including rows later Tasks add, that
 // no returned error text contains message text or an identifier of a
@@ -120,6 +138,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -2770,7 +2789,7 @@ func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 }
 
 // ---------------------------------------------------------------------------
-// Status (t2.4oh.9c.cx)
+// Status (t2.4oh.9c.cx, reworked for Epic 14's audiences)
 // ---------------------------------------------------------------------------
 
 const (
@@ -2819,58 +2838,91 @@ func visUpgradeStatusV() availability.Status {
 	})
 }
 
-// visStatusDeploymentV is one deployment a status row passes, or none.
-type visStatusDeploymentV struct {
+// visStatusAudienceV is one audience a status row passes: the zero
+// StatusAudience, or one Deployment.StatusAudience built with no store
+// (nil: an empty database, so no caller resolves and no row is read).
+type visStatusAudienceV struct {
 	name string
-	dep  *core.Deployment
+	// dep is the deployment the audience was built in; nil for the zero
+	// audience.
+	dep *core.Deployment
+	aud core.StatusAudience
+	// counts: the audience may see the upgrade done and total counts
+	// (SR-14.2: admin and open mode only).
+	counts bool
+	// caller is the caller block it gets outside open mode.
+	caller *availability.CallerStatus
 }
 
-// opts is the deployment as Status options.
-func (d visStatusDeploymentV) opts() []core.StatusOption {
-	if d.dep == nil {
-		return nil
+// base is what Status returns for st under a before any count is
+// withheld: st itself for the zero audience and open mode; otherwise st
+// with the deployment's mode, warnings, config problem and admin-secret
+// state, and a's caller block. No audience here has a store, so none
+// gets a conversation row.
+func (a visStatusAudienceV) base(st availability.Status) availability.Status {
+	if a.dep == nil || a.dep.Kind == core.DeploymentOpen {
+		return st
 	}
-	return []core.StatusOption{core.WithStatusDeployment(*d.dep)}
-}
-
-// today is what Status returned for prov's st before it took a decision:
-// st, with the deployment's mode and config problem when one is passed,
-// and, in a connector deployment or under a config error, the
-// admin-secret block: absent, since neither fixture deployment loads a
-// secrets file. The key-set check compares against this, so the block's
-// keys are pinned under every decision too.
-func (d visStatusDeploymentV) today(st availability.Status) availability.Status {
-	if d.dep != nil {
-		st.Mode, st.ConfigProblem = d.dep.Mode(), d.dep.StatusConfigProblem()
-		if d.dep.Kind == core.DeploymentConnector || d.dep.Kind == core.DeploymentConfigError {
-			st.AdminSecret = &availability.AdminSecretStatus{State: availability.AdminSecretAbsent}
-		}
-	}
+	st.Mode, st.ModeWarnings = a.dep.Mode(), a.dep.StatusModeWarnings()
+	st.ConfigProblem, st.AdminSecret = a.dep.StatusConfigProblem(), a.dep.StatusAdminSecret()
+	st.Caller = a.caller
 	return st
 }
 
-// visStatusFixtureV is the status rows' fixture: the deployments.
+// visStatusFixtureV is the status rows' fixture: the audiences.
 type visStatusFixtureV struct {
-	deployments []visStatusDeploymentV
+	audiences []visStatusAudienceV
 }
 
-// loadVisStatusFixtureV builds the deployment axis: none, a connector
-// deployment (mode enforced) and a config error resolved from an invalid
-// connectors.yaml (mode undetermined, with a config problem).
+// loadVisStatusFixtureV builds the audience axis: the zero audience; open
+// mode with the admin secret declared; and, in an enforced connector
+// deployment, a disabled one, one without visibility.yaml and a config
+// error (from an invalid connectors.yaml), nothing declared and the admin
+// secret declared. Every deployment is resolved from a real state
+// directory and loads the admin secret from the test's own secrets file,
+// so the caller must not run in parallel.
 func loadVisStatusFixtureV(t *testing.T) *visStatusFixtureV {
 	t.Helper()
-	dir := t.TempDir()
-	testkit.ConnectorsInvalidUnknownKey().Write(t, dir)
-	cfgErr := resolveCLID(t, dir)
-	if cfgErr.Kind != core.DeploymentConfigError || cfgErr.StatusConfigProblem() == nil {
-		t.Fatalf("premise: the invalid file resolved to %q with problem %v", cfgErr.Kind, cfgErr.StatusConfigProblem())
+	ctx := context.Background()
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	w.Setenv(t)
+	admin := core.DeclareCaller(w.AdminSecret.Reveal())
+	resolve := func(name string, conn testkit.ConnectorsFixture, vis testkit.VisibilityFixture, kind core.DeploymentKind) core.Deployment {
+		t.Helper()
+		dir := t.TempDir()
+		conn.Write(t, dir)
+		vis.Write(t, dir)
+		d := resolveCLID(t, dir).LoadAdminSecret(dir)
+		if d.Kind != kind || d.AdminSecret.State() != config.AdminSecretPresent {
+			t.Fatalf("premise: %s resolved to %q with admin secret %q, want %q with it present", name, d.Kind, d.AdminSecret.State(), kind)
+		}
+		return d
 	}
-	connector := core.Deployment{Kind: core.DeploymentConnector}
-	return &visStatusFixtureV{deployments: []visStatusDeploymentV{
-		{"no deployment", nil},
-		{"connector deployment", &connector},
-		{"config error", &cfgErr},
+	instance := testkit.ConnectorsSingle(jsonlSourcePathD(t))
+
+	open := core.Deployment{Kind: core.DeploymentOpen}
+	fx := &visStatusFixtureV{audiences: []visStatusAudienceV{
+		{name: "no audience"},
+		{name: "open mode, admin declared", dep: &open, aud: open.StatusAudience(ctx, nil, admin), counts: true},
 	}}
+	for _, dep := range []struct {
+		name string
+		d    core.Deployment
+	}{
+		{"enforced", resolve("enforced", instance, testkit.VisibilityEmpty(), core.DeploymentConnector)},
+		{"disabled", resolve("disabled", instance, testkit.VisibilityDisabled(), core.DeploymentConnector)},
+		{"visibility config missing", resolve("visibility config missing", instance, testkit.VisibilityAbsent(), core.DeploymentConnector)},
+		{"config error", resolve("config error", testkit.ConnectorsInvalidUnknownKey(), testkit.VisibilityEmpty(), core.DeploymentConfigError)},
+	} {
+		d := dep.d
+		fx.audiences = append(fx.audiences,
+			visStatusAudienceV{name: dep.name + ", nothing declared", dep: &d, aud: d.StatusAudience(ctx, nil, core.CallerDeclaration{}),
+				caller: &availability.CallerStatus{State: availability.CallerMissing}},
+			visStatusAudienceV{name: dep.name + ", admin declared", dep: &d, aud: d.StatusAudience(ctx, nil, admin), counts: true,
+				caller: &availability.CallerStatus{State: availability.CallerAdmin}},
+		)
+	}
+	return fx
 }
 
 // statusJSONV is st as the surfaces encode it.
@@ -2883,31 +2935,18 @@ func statusJSONV(t *testing.T, st availability.Status) string {
 	return string(b)
 }
 
-// jsonKeysV is every key path of the JSON object js, sorted.
-func jsonKeysV(t *testing.T, js string) []string {
+// assertStatusV checks that Status under a answered want exactly, and
+// that prov's status is as snapshot was (Status never mutates it).
+func assertStatusV(t *testing.T, a visStatusAudienceV, got, want availability.Status, prov *visStatusProviderV, snapshot string) {
 	t.Helper()
-	var v any
-	if err := json.Unmarshal([]byte(js), &v); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("status under %q\n got: %s\nwant: %s", a.name, statusJSONV(t, got), statusJSONV(t, want))
 	}
-	var out []string
-	var walk func(prefix string, v any)
-	walk = func(prefix string, v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			for k, c := range x {
-				out = append(out, prefix+k)
-				walk(prefix+k+".", c)
-			}
-		case []any:
-			for _, c := range x {
-				walk(prefix+"[].", c)
-			}
+	if prov != nil {
+		if after := statusJSONV(t, prov.st); after != snapshot {
+			t.Errorf("Status mutated the provider's status\nbefore: %s\n after: %s", snapshot, after)
 		}
 	}
-	walk("", v)
-	slices.Sort(out)
-	return slices.Compact(out)
 }
 
 // statusGroupsV are TestVisibility_StatusTable's row groups.
@@ -2918,85 +2957,46 @@ var statusGroupsV = []visGroupV[*visStatusFixtureV]{
 	{"nil provider", statusNilProviderRowsV},
 }
 
-// TestVisibility_StatusTable: status always answers, and under any
-// decision but open carries no upgrade count. Its rows never error; the
-// runner's fixture is empty.
+// TestVisibility_StatusTable: status always answers, and only admin and
+// open mode see an upgrade count (SR-14.2). Its rows never error; the
+// runner's fixture is empty. Rows run in sequence: the fixture points
+// the process at its own secrets file.
 func TestVisibility_StatusTable(t *testing.T) {
 	fx := loadVisStatusFixtureV(t)
 	runVisGroupsV(t, fx, &visFixtureV{}, statusGroupsV)
 }
 
-// statusUpgradeRowsV: deployment x decision during an upgrade. Open is
-// byte-identical to today's status. Restricted, nonexistent, empty and
-// absent equal it except that the upgrade block reports done and total 0
-// and both path reasons are the bare "upgrade in progress": the same key
-// set, no count anywhere, and the same mode, config problem, supervisor
-// block and connector health. The provider's status is never mutated.
+// statusUpgradeRowsV: every audience during an upgrade. Open mode is
+// byte-identical to the provider's status. Admin keeps the counts in the
+// upgrade block and both path reasons. Every other audience, the zero one
+// included, gets the upgrade block with in_progress alone and the bare
+// "upgrade in progress" reason on both paths, with no count anywhere in
+// its JSON. Every audience but the zero one and open mode adds the
+// deployment's elements and its caller block, and nothing else changes.
+// The provider's status is never mutated.
 func statusUpgradeRowsV(fx *visStatusFixtureV) []visRowV {
 	var rows []visRowV
-	for _, dep := range fx.deployments {
-		for _, d := range decisionsV() {
-			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
-				prov := &visStatusProviderV{st: visUpgradeStatusV()}
-				snapshot := statusJSONV(t, prov.st)
-				today := dep.today(prov.st)
-				todayJSON := statusJSONV(t, today)
-				for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
-					if !strings.Contains(todayJSON, fmt.Sprint(n)) {
-						t.Fatalf("premise: today's status %s does not carry %d", todayJSON, n)
-					}
-				}
-
-				got := statusJSONV(t, core.Status(context.Background(), prov, d.vis, dep.opts()...))
-				if d.vis.IsOpen() {
-					if got != todayJSON {
-						t.Errorf("open status differs from today's\n got: %s\nwant: %s", got, todayJSON)
-					}
-				} else {
-					want := today
-					want.Upgrade = &availability.UpgradeProgress{InProgress: true}
-					want.Query.Reason = availability.ReasonUpgradeInProgress
-					want.Ingest.Reason = availability.ReasonUpgradeInProgress
-					if w := statusJSONV(t, want); got != w {
-						t.Errorf("status under %q\n got: %s\nwant: %s", d.name, got, w)
-					}
-					for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
-						if strings.Contains(got, fmt.Sprint(n)) {
-							t.Errorf("status under %q carries the upgrade count %d: %s", d.name, n, got)
-						}
-					}
-					if g, w := jsonKeysV(t, got), jsonKeysV(t, todayJSON); !slices.Equal(g, w) {
-						t.Errorf("key set under %q is %v, want open's %v", d.name, g, w)
-					}
-				}
-				if after := statusJSONV(t, prov.st); after != snapshot {
-					t.Errorf("Status mutated the provider's status\nbefore: %s\n after: %s", snapshot, after)
-				}
-				return nil
-			}})
-		}
-	}
-	return rows
-}
-
-// statusReasonOnlyRowsV: a path reason carrying upgrade counts with no
-// upgrade block is still collapsed to the bare reason under any decision
-// but open; a non-upgrade reason on the other path is unchanged.
-func statusReasonOnlyRowsV(fx *visStatusFixtureV) []visRowV {
-	var rows []visRowV
-	for _, d := range decisionsV() {
-		rows = append(rows, visRowV{name: d.name, decision: d, run: func(t *testing.T) error {
-			counted := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV})
-			prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
-				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: counted},
-				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
-			})}
-			want := prov.st
-			if !d.vis.IsOpen() {
+	for _, a := range fx.audiences {
+		rows = append(rows, visRowV{name: a.name, decision: openDecisionV, run: func(t *testing.T) error {
+			prov := &visStatusProviderV{st: visUpgradeStatusV()}
+			snapshot := statusJSONV(t, prov.st)
+			got := core.Status(context.Background(), prov, a.aud)
+			want := a.base(prov.st)
+			if !a.counts {
+				want.Upgrade = &availability.UpgradeProgress{InProgress: true, CountsWithheld: true}
 				want.Query.Reason = availability.ReasonUpgradeInProgress
+				want.Ingest.Reason = availability.ReasonUpgradeInProgress
 			}
-			if g, w := statusJSONV(t, core.Status(context.Background(), prov, d.vis)), statusJSONV(t, want); g != w {
-				t.Errorf("status under %q\n got: %s\nwant: %s", d.name, g, w)
+			assertStatusV(t, a, got, want, prov, snapshot)
+
+			js := statusJSONV(t, got)
+			if a.dep != nil && a.dep.Kind == core.DeploymentOpen && js != snapshot {
+				t.Errorf("open-mode status is not byte-identical to the provider's\n got: %s\nwant: %s", js, snapshot)
+			}
+			for _, n := range []int{visUpgradeDoneV, visUpgradeTotalV} {
+				if carries := strings.Contains(js, fmt.Sprint(n)); carries != a.counts {
+					t.Errorf("status under %q carries the upgrade count %d: %v, want %v: %s", a.name, n, carries, a.counts, js)
+				}
 			}
 			return nil
 		}})
@@ -3004,45 +3004,63 @@ func statusReasonOnlyRowsV(fx *visStatusFixtureV) []visRowV {
 	return rows
 }
 
-// statusOtherReasonRowsV: with no upgrade, status is the same under every
-// decision, every reason unchanged.
-func statusOtherReasonRowsV(fx *visStatusFixtureV) []visRowV {
+// statusReasonOnlyRowsV: a path reason carrying upgrade counts with no
+// upgrade block is still collapsed to the bare reason for every audience
+// but admin and open mode; a non-upgrade reason on the other path is
+// unchanged.
+func statusReasonOnlyRowsV(fx *visStatusFixtureV) []visRowV {
 	var rows []visRowV
-	for _, dep := range fx.deployments {
-		for _, d := range decisionsV() {
-			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
-				prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
-					Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
-					Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, 500*time.Millisecond)},
-				})}
-				if g, w := statusJSONV(t, core.Status(context.Background(), prov, d.vis, dep.opts()...)), statusJSONV(t, dep.today(prov.st)); g != w {
-					t.Errorf("status under %q\n got: %s\nwant: %s", d.name, g, w)
-				}
-				return nil
-			}})
-		}
+	for _, a := range fx.audiences {
+		rows = append(rows, visRowV{name: a.name, decision: openDecisionV, run: func(t *testing.T) error {
+			counted := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV})
+			prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: counted},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+			})}
+			snapshot := statusJSONV(t, prov.st)
+			want := a.base(prov.st)
+			if !a.counts {
+				want.Query.Reason = availability.ReasonUpgradeInProgress
+			}
+			assertStatusV(t, a, core.Status(context.Background(), prov, a.aud), want, prov, snapshot)
+			return nil
+		}})
 	}
 	return rows
 }
 
-// statusNilProviderRowsV: with no provider, status answers the same under
-// every decision as under open: both paths down with the database reason.
+// statusOtherReasonRowsV: with no upgrade, every audience gets every
+// reason unchanged.
+func statusOtherReasonRowsV(fx *visStatusFixtureV) []visRowV {
+	var rows []visRowV
+	for _, a := range fx.audiences {
+		rows = append(rows, visRowV{name: a.name, decision: openDecisionV, run: func(t *testing.T) error {
+			prov := &visStatusProviderV{st: visStatusBlocksV(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, 500*time.Millisecond)},
+			})}
+			snapshot := statusJSONV(t, prov.st)
+			assertStatusV(t, a, core.Status(context.Background(), prov, a.aud), a.base(prov.st), prov, snapshot)
+			return nil
+		}})
+	}
+	return rows
+}
+
+// statusNilProviderRowsV: with no provider, status still answers for
+// every audience: both paths down with the database reason, scoped as
+// any other status.
 func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 	var rows []visRowV
-	for _, dep := range fx.deployments {
-		for _, d := range decisionsV() {
-			rows = append(rows, visRowV{name: dep.name + "/" + d.name, decision: d, run: func(t *testing.T) error {
-				ctx := context.Background()
-				open := core.Status(ctx, nil, testkit.OpenVisibility, dep.opts()...)
-				if open.Query.Reason != availability.ReasonDatabaseUnavailable || open.Ingest.Reason != availability.ReasonDatabaseUnavailable {
-					t.Fatalf("premise: the open nil-provider status is %+v", open)
-				}
-				if g, w := statusJSONV(t, core.Status(ctx, nil, d.vis, dep.opts()...)), statusJSONV(t, open); g != w {
-					t.Errorf("nil-provider status under %q\n got: %s\nwant: %s", d.name, g, w)
-				}
-				return nil
-			}})
-		}
+	for _, a := range fx.audiences {
+		rows = append(rows, visRowV{name: a.name, decision: openDecisionV, run: func(t *testing.T) error {
+			want := a.base(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonDatabaseUnavailable},
+			})
+			assertStatusV(t, a, core.Status(context.Background(), nil, a.aud), want, nil, "")
+			return nil
+		}})
 	}
 	return rows
 }
@@ -3051,11 +3069,12 @@ func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 // Coverage of SR-12.4
 // ---------------------------------------------------------------------------
 
-// visCoverageV is SR-12.4's path inventory, items 1 to 12, each with
+// visCoverageV is SR-12.4's path inventory, items 1 to 13, each with
 // where its rows live: in this file as "Test" or "Test/group" (a group of
 // that test's package-level list), and elsewhere as repo-relative path
 // globs. Items 1 to 10 are core paths and each has at least one named
-// group here; items 11 and 12 live elsewhere.
+// group here; items 11 to 13 live elsewhere. Item 13 is the new paths:
+// each one that lands adds its files to the entry.
 var visCoverageV = []struct {
 	item      int
 	path      string
@@ -3115,12 +3134,15 @@ var visCoverageV = []struct {
 		"TestVisibility_AnnotateTable/annotate",
 		"TestVisibility_AnnotateTable/check order",
 	}, []string{"internal/store/visibility_items_test.go"}},
-	{10, "core.Status and the upgrade progress (caller-scoped connector and conversation rows are Epic 14's)", []string{
+	{10, "core.Status under a Deployment.StatusAudience, the upgrade progress, and the conversation rows through store.ConversationStatusRows", []string{
 		"TestVisibility_StatusTable/upgrade in progress",
 		"TestVisibility_StatusTable/upgrade reason without an upgrade block",
 		"TestVisibility_StatusTable/non-upgrade reasons",
 		"TestVisibility_StatusTable/nil provider",
-	}, nil},
+	}, []string{
+		"internal/core/status_scoping_test.go",
+		"internal/store/conversation_status_test.go",
+	}},
 	{11, "the surfaces: MCP handlers, the serve closures, the stdio bridge and the CLI commands, each passing the explicit open decision; open-mode parity pins them", nil, []string{
 		"test/acceptance/cross_surface_*_test.go",
 		"test/acceptance/mcp_annotate_test.go",
@@ -3128,6 +3150,12 @@ var visCoverageV = []struct {
 	}},
 	{12, "operator commands: recall ingest forget -> serve.ForgetSlackChannel", nil, []string{
 		"internal/serve/forget_visibility_test.go",
+	}},
+	{13, "new paths: membership queries (PosterConversations, ConversationMembers and their state-dir forms -> store.ListPosterConversations / store.ListConversationMembers)", nil, []string{
+		"internal/core/membership_test.go",
+		"internal/core/caller_visibility_test.go",
+		"internal/store/memberships_read_test.go",
+		"test/acceptance/visibility_matrix_test.go",
 	}},
 }
 
@@ -3141,7 +3169,7 @@ func groupNamesV[F any](gs []visGroupV[F]) []string {
 }
 
 // TestVisibility_CoversEverySR124Path: visCoverageV lists SR-12.4 items 1
-// to 12 in order; every core path (1 to 10) names at least one row group
+// to 13 in order; every core path (1 to 10) names at least one row group
 // here; every name it gives resolves to a test in this file and, for a
 // group, to a group of that test; every row group serves some path; and
 // every path elsewhere names files that exist.
@@ -3168,8 +3196,8 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 		}
 	}
 
-	if len(visCoverageV) != 12 {
-		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 12", len(visCoverageV))
+	if len(visCoverageV) != 13 {
+		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 13", len(visCoverageV))
 	}
 	used := map[string]bool{}
 	for i, c := range visCoverageV {

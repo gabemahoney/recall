@@ -1,0 +1,788 @@
+package core_test
+
+// Scope: caller-scoped status (SR-14.1, SR-14.2, SR-14.3; status.go and
+// audience.go) at the unit level: core.Status under the audience
+// Deployment.StatusAudience builds over a store, asserted on the Go
+// struct. The store holds the JSONL main fixture with every admin-only
+// population, loaded and drained in process (testkit.Load with
+// Options.JSONL), plus one included conversation that has not synced yet
+// (no item, no ingest state, no snapshot). Deployments are resolved from
+// the state directory's real config files, load the admin secret from
+// the test's own secrets file, and measure freshness, lag and snapshot
+// age on an injected clock (core.Deployment.Clock), never wall time.
+//
+//   - TestStatusScoping_CallerByStateTable: deployment state (enforced,
+//     disabled, visibility.yaml missing, an invalid connectors.yaml, open
+//     mode), each with and without an upgrade in progress, x caller class
+//     (nothing declared, an unknown poster ID, a wrong admin secret, the
+//     insecure admin secret a weak secrets file holds, a gone bot, an
+//     accepted bot, an accepted human in human_callers, a bot that is a
+//     member of nothing visible, admin). Every row checks the elements
+//     every caller sees, then the caller block, the rows (which, and
+//     whether they carry lag), and the upgrade counts, against
+//     expectations computed from fixture constants (the accepted posters'
+//     visible sets through testkit.CallerRosterEntry): refused and
+//     undeclared callers get no row, no count and no lag; accepted
+//     callers their visible rows only, with the zero-count warning only
+//     at zero; admin every row with lag and the counts; disabled-mode
+//     non-admin every row without lag or counts, with the identity
+//     enforced mode would give; open mode the provider's status exactly.
+//   - TestStatusScoping_AdminRowsAndAges: each admin row's columns against
+//     the durable state read through the store's own primitives (an
+//     included conversation with an ingest error and one with a failed
+//     snapshot attempt among them), and lag and snapshot age on the
+//     injected clock: exact whole seconds, null lag with no stored item,
+//     and a century-old newest item reported uncapped.
+//   - TestStatusScoping_RowReadFailure: a status whose row read fails
+//     (an unreadable table, a closed store) answers with no row for every
+//     audience, never more, and a declared caller whose resolution cannot
+//     complete reads not_recognized.
+//
+// Not here: the zero audience, audiences built with no store and the
+// provider-shape variants of the upgrade redaction
+// (visibility_test.go, TestVisibility_StatusTable); the row reader's
+// restriction and empty-set rule (internal/store/conversation_status_test.go);
+// the JSON key sets, rendering and cross-surface parity (internal/availability,
+// cmd/recall and test/acceptance).
+//
+// Helpers use the SS suffix. visStatusProviderV, visStatusBlocksV,
+// visUpgradeStatusV and statusJSONV are shared from visibility_test.go,
+// resolveCLID from deployment_test.go.
+
+import (
+	"context"
+	"errors"
+	"math"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+// statusFixtureSS is the loaded state directory.
+type statusFixtureSS struct {
+	h *testkit.Handle
+	// included are the refs of every conversation the instance includes,
+	// sorted bytewise: the main fixture's and emptyRef.
+	included []string
+	// emptyRef is the included conversation that has not synced yet.
+	emptyRef string
+}
+
+// loadStatusFixtureSS loads the fixture. The extra conversation is
+// included the way a cycle's selection includes one
+// (SyncIncludedConversations with the main fixture's conversations),
+// before its first sync. The never-snapshotted admin-only conversation
+// has stored items but is not included.
+func loadStatusFixtureSS(t *testing.T) *statusFixtureSS {
+	t.Helper()
+	ctx := context.Background()
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}, AdminOnly: testkit.AllAdminOnlyPopulations})
+	h.JSONL.DrainQueues(t)
+	if h.JSONL.InstanceName != testkit.JSONLInstance {
+		t.Fatalf("premise: the JSONL instance is %q, want %q", h.JSONL.InstanceName, testkit.JSONLInstance)
+	}
+
+	var ds []store.ConversationDescriptor
+	fx := &statusFixtureSS{h: h, emptyRef: testkit.JSONLConversationRef(testkit.ContractConversationNativeOther)}
+	for _, c := range testkit.JSONLExpectedConversations {
+		ds = append(ds, store.ConversationDescriptor{Instance: testkit.JSONLInstance, NativeID: c.ID, Name: c.Name, Kind: string(c.Kind)})
+		fx.included = append(fx.included, testkit.JSONLConversationRef(c.ID))
+	}
+	ds = append(ds, store.ConversationDescriptor{Instance: testkit.JSONLInstance, NativeID: testkit.ContractConversationNativeOther, Kind: string(ingest.ConversationPublicChannel)})
+	fx.included = append(fx.included, fx.emptyRef)
+	slices.Sort(fx.included)
+	if err := h.Store.SyncIncludedConversations(ctx, testkit.JSONLInstance, ds); err != nil {
+		t.Fatalf("SyncIncludedConversations: %v", err)
+	}
+
+	never, err := h.Store.GetConversation(ctx, testkit.JSONLConversationRef(testkit.JSONLNeverSnapshottedConversation))
+	if err != nil || never.Included {
+		t.Fatalf("premise: the never-snapshotted conversation is %+v (%v), want stored and not included", never, err)
+	}
+	if n := len(itemsOfSS(t, h.Store, testkit.JSONLNeverSnapshottedConversation)); n == 0 {
+		t.Fatal("premise: the never-snapshotted conversation has no stored item")
+	}
+	if n := len(itemsOfSS(t, h.Store, testkit.ContractConversationNativeOther)); n != 0 {
+		t.Fatalf("premise: the not-yet-synced conversation has %d stored item(s)", n)
+	}
+	return fx
+}
+
+// itemsOfSS is every stored item of the JSONL instance's conversation
+// native.
+func itemsOfSS(t *testing.T, s *store.Store, native string) []time.Time {
+	t.Helper()
+	items, err := s.ListItems(context.Background(), store.ListFilter{Source: testkit.JSONLInstance, Scope: native})
+	if err != nil {
+		t.Fatalf("ListItems(%s): %v", native, err)
+	}
+	out := make([]time.Time, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.Timestamp)
+	}
+	return out
+}
+
+// statusSecretsSS are the test's secrets: the strong admin secret, a weak
+// one (the insecure state: a poster-ID-shaped value, so declaring it
+// reaches poster resolution), and another strong value (a wrong secret).
+type statusSecretsSS struct {
+	strong, weak *testkit.WrittenSecrets
+	wrong        testkit.TestSecret
+}
+
+func newStatusSecretsSS(t *testing.T) statusSecretsSS {
+	t.Helper()
+	strong := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	return statusSecretsSS{
+		strong: strong,
+		weak:   testkit.WriteSecretsFile(t, testkit.SecretsFixture{AdminSecret: testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)}),
+		wrong:  testkit.NewWrongSecret(t, strong.AdminSecret),
+	}
+}
+
+// all is every secret, for the no-secret check.
+func (s statusSecretsSS) all() []testkit.TestSecret {
+	return []testkit.TestSecret{s.strong.AdminSecret, s.weak.AdminSecret, s.wrong}
+}
+
+// The accepted posters of the enforced and disabled states, each a roster
+// entry whose visible set testkit computes from fixture constants.
+var (
+	// statusBotSS is bot one: channel one and the DM.
+	statusBotSS = testkit.RosterBotFresh
+	// statusHumanSS is the human, listed in human_callers and denied the
+	// group DM: every main fixture conversation but that one.
+	statusHumanSS = testkit.CallerRosterEntry{Name: "accepted human", Poster: testkit.JSONLPosterID(testkit.JSONLHuman),
+		HumanCaller: true, Denies: []string{testkit.JSONLNoBotConversation}}
+	// statusNothingSS is bot two denied channel two, its one membership:
+	// an accepted bot that is a member of nothing visible.
+	statusNothingSS = testkit.CallerRosterEntry{Name: "member-of-nothing bot", Poster: testkit.JSONLPosterID(testkit.JSONLBotTwo),
+		Denies: []string{testkit.JSONLChannelTwo}}
+)
+
+// statusVisibilitySS is the visibility.yaml of the enforced and disabled
+// states: every accepted poster's entries, with enforce as given.
+func statusVisibilitySS(name string, enforce bool) testkit.VisibilityFixture {
+	spec := testkit.VisibilitySpec{Enforce: testkit.JSONLBool(enforce)}
+	for _, e := range []testkit.CallerRosterEntry{statusBotSS, statusHumanSS, statusNothingSS} {
+		es := e.VisibilitySpec()
+		spec.Grants = append(spec.Grants, es.Grants...)
+		spec.Denies = append(spec.Denies, es.Denies...)
+		spec.HumanCallers = append(spec.HumanCallers, es.HumanCallers...)
+	}
+	return testkit.VisibilityPresent(name, spec)
+}
+
+// statusStateSS is one deployment state: the deployment with the strong
+// admin secret loaded, and the same with the weak one.
+type statusStateSS struct {
+	name     string
+	d        core.Deployment
+	insecure core.Deployment
+	// mode, warnings and problem are what every caller must see; problem
+	// is the config problem's code, "" for none.
+	mode     availability.DeploymentMode
+	warnings []string
+	problem  string
+}
+
+// Deployment states of the table.
+const (
+	stEnforcedSS    = "enforced"
+	stDisabledSS    = "disabled"
+	stMissingSS     = "visibility.yaml missing"
+	stConfigErrorSS = "invalid connectors.yaml"
+	stOpenSS        = "open"
+)
+
+// statesSS resolves every state of the table against fx, with clock as
+// each deployment's clock, then leaves the strong secrets file in the
+// process environment.
+func (fx *statusFixtureSS) statesSS(t *testing.T, sec statusSecretsSS, clock core.Clock) []statusStateSS {
+	t.Helper()
+	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
+	load := func(dir string) (core.Deployment, core.Deployment) {
+		t.Helper()
+		sec.weak.Setenv(t)
+		insecure := resolveCLID(t, dir).LoadAdminSecret(dir)
+		sec.strong.Setenv(t)
+		d := resolveCLID(t, dir).LoadAdminSecret(dir)
+		d.Clock, insecure.Clock = clock, clock
+		return d, insecure
+	}
+	resolve := func(c testkit.ConnectorsFixture, v testkit.VisibilityFixture) (core.Deployment, core.Deployment) {
+		t.Helper()
+		c.Write(t, fx.h.StateDir)
+		v.Write(t, fx.h.StateDir)
+		return load(fx.h.StateDir)
+	}
+	var states []statusStateSS
+	add := func(st statusStateSS, kind core.DeploymentKind, missing, disabled bool) {
+		t.Helper()
+		for _, d := range []core.Deployment{st.d, st.insecure} {
+			if d.Kind != kind || d.VisibilityConfigMissing != missing || d.EnforcementDisabled() != disabled {
+				t.Fatalf("premise: %s resolved to {%q, missing %v, disabled %v}, want {%q, %v, %v}",
+					st.name, d.Kind, d.VisibilityConfigMissing, d.EnforcementDisabled(), kind, missing, disabled)
+			}
+		}
+		if kind != core.DeploymentOpen && (st.d.AdminSecret.State() != config.AdminSecretPresent || st.insecure.AdminSecret.State() != config.AdminSecretInsecure) {
+			t.Fatalf("premise: %s loaded admin secrets %q and %q, want present and insecure", st.name, st.d.AdminSecret.State(), st.insecure.AdminSecret.State())
+		}
+		states = append(states, st)
+	}
+
+	d, insecure := resolve(conn, statusVisibilitySS("status-enforced", true))
+	add(statusStateSS{name: stEnforcedSS, d: d, insecure: insecure, mode: availability.ModeEnforced}, core.DeploymentConnector, false, false)
+	d, insecure = resolve(conn, statusVisibilitySS("status-disabled", false))
+	add(statusStateSS{name: stDisabledSS, d: d, insecure: insecure, mode: availability.ModeDisabled, warnings: []string{core.DisabledModeWarning}},
+		core.DeploymentConnector, false, true)
+	d, insecure = resolve(conn, testkit.VisibilityAbsent())
+	add(statusStateSS{name: stMissingSS, d: d, insecure: insecure, mode: availability.ModeEnforced, problem: availability.ConfigProblemVisibilityConfigMissing},
+		core.DeploymentConnector, true, false)
+	d, insecure = resolve(testkit.ConnectorsInvalidUnknownKey(), statusVisibilitySS("status-config-error", true))
+	add(statusStateSS{name: stConfigErrorSS, d: d, insecure: insecure, mode: availability.ModeUndetermined, problem: config.ConnectorsConfigUnknownKey.Code()},
+		core.DeploymentConfigError, false, false)
+
+	// Open mode cannot be resolved over this database (its instance data
+	// needs its connectors.yaml), so it is resolved from an empty state
+	// directory; its status reads nothing from the store it is given.
+	openDir := t.TempDir()
+	testkit.ConnectorsEmpty().Write(t, openDir)
+	testkit.VisibilityEmpty().Write(t, openDir)
+	d, insecure = load(openDir)
+	add(statusStateSS{name: stOpenSS, d: d, insecure: insecure}, core.DeploymentOpen, false, false)
+
+	conn.Write(t, fx.h.StateDir)
+	statusVisibilitySS("status-enforced", true).Write(t, fx.h.StateDir)
+	return states
+}
+
+// ---------------------------------------------------------------------------
+// Caller classes
+// ---------------------------------------------------------------------------
+
+// statusClassSS is one caller class.
+type statusClassSS struct {
+	name    string
+	declare func(sec statusSecretsSS) core.CallerDeclaration
+	// insecure runs the class in the state's deployment whose admin
+	// secret is insecure.
+	insecure bool
+	admin    bool
+	// accepted is the accepted poster's roster entry; nil for any other
+	// class.
+	accepted *testkit.CallerRosterEntry
+}
+
+func declarePosterSS(id string) func(statusSecretsSS) core.CallerDeclaration {
+	return func(statusSecretsSS) core.CallerDeclaration { return core.DeclareCaller(id) }
+}
+
+// statusClassesSS are the caller classes of the table.
+func statusClassesSS() []statusClassSS {
+	return []statusClassSS{
+		{name: "nothing declared", declare: func(statusSecretsSS) core.CallerDeclaration { return core.CallerDeclaration{} }},
+		{name: "unknown poster ID", declare: declarePosterSS(testkit.CallerUnknownPosterID)},
+		{name: "wrong admin secret", declare: func(s statusSecretsSS) core.CallerDeclaration { return core.DeclareCaller(s.wrong.Reveal()) }},
+		{name: "insecure admin secret declared", insecure: true,
+			declare: func(s statusSecretsSS) core.CallerDeclaration { return core.DeclareCaller(s.weak.AdminSecret.Reveal()) }},
+		{name: "gone bot", declare: declarePosterSS(testkit.JSONLPosterID(testkit.JSONLGoneBot))},
+		{name: "accepted bot", declare: declarePosterSS(statusBotSS.Poster), accepted: &statusBotSS},
+		{name: "accepted human in human_callers", declare: declarePosterSS(statusHumanSS.Poster), accepted: &statusHumanSS},
+		{name: "member-of-nothing bot", declare: declarePosterSS(statusNothingSS.Poster), accepted: &statusNothingSS},
+		{name: "admin", admin: true,
+			declare: func(s statusSecretsSS) core.CallerDeclaration {
+				return core.DeclareCaller(s.strong.AdminSecret.Reveal())
+			}},
+	}
+}
+
+// statusExpectSS is what one (state, class) row must see.
+type statusExpectSS struct {
+	// open: the provider's status exactly, nothing added.
+	open bool
+	// caller is the caller block's state; poster the accepted poster.
+	caller availability.CallerState
+	poster *testkit.CallerRosterEntry
+	// rows are the refs of the rows shown, in order.
+	rows []string
+	// admin: rows carry lag, and the upgrade counts are kept.
+	admin bool
+}
+
+// expectSS is the SR-14.2 rule for class c in state st.
+func (fx *statusFixtureSS) expectSS(st statusStateSS, c statusClassSS) statusExpectSS {
+	if st.name == stOpenSS {
+		return statusExpectSS{open: true}
+	}
+	if c.admin {
+		return statusExpectSS{caller: availability.CallerAdmin, rows: fx.included, admin: true}
+	}
+	// The identity enforced mode gives: missing, not recognized, or the
+	// accepted poster. Without visibility.yaml or under a config error no
+	// declaration is accepted.
+	e := statusExpectSS{caller: availability.CallerNotRecognized}
+	switch {
+	case c.name == "nothing declared":
+		e.caller = availability.CallerMissing
+	case c.accepted != nil && (st.name == stEnforcedSS || st.name == stDisabledSS):
+		e.caller, e.poster = availability.CallerAccepted, c.accepted
+	}
+	switch {
+	case st.name == stDisabledSS:
+		e.rows = fx.included
+	case e.poster != nil:
+		for _, native := range e.poster.VisibleConversations() {
+			e.rows = append(e.rows, testkit.JSONLConversationRef(native))
+		}
+		slices.Sort(e.rows)
+	}
+	return e
+}
+
+// posterNameSS is the poster's current name in the fixture.
+func posterNameSS(t *testing.T, posterID string) string {
+	t.Helper()
+	for _, p := range testkit.JSONLExpectedPosters {
+		if testkit.JSONLPosterID(p.ID) == posterID {
+			return p.CurrentName
+		}
+	}
+	t.Fatalf("premise: %s is no fixture poster", posterID)
+	return ""
+}
+
+// rowRefsSS is the refs of st's rows, in order.
+func rowRefsSS(st availability.Status) []string {
+	var out []string
+	for _, c := range st.Conversations {
+		out = append(out, c.Ref)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+// TestStatusScoping_CallerByStateTable: deployment state x upgrade x
+// caller class (see the file comment). Rows run in sequence: the states'
+// deployments load the admin secret from the test's own secrets files.
+func TestStatusScoping_CallerByStateTable(t *testing.T) {
+	ctx := context.Background()
+	fx := loadStatusFixtureSS(t)
+	sec := newStatusSecretsSS(t)
+	states := fx.statesSS(t, sec, fx.h.JSONL.Clock)
+
+	// Premises: the accepted posters' visible sets differ from one
+	// another and from every row, and one is empty, so a scoping that
+	// ignored the caller would fail rows.
+	for _, e := range []testkit.CallerRosterEntry{statusBotSS, statusHumanSS} {
+		if n := len(e.VisibleConversations()); n == 0 || n >= len(fx.included) {
+			t.Fatalf("premise: %s sees %d of %d conversations", e.Name, n, len(fx.included))
+		}
+	}
+	if slices.Equal(statusBotSS.VisibleConversations(), statusHumanSS.VisibleConversations()) || len(statusNothingSS.VisibleConversations()) != 0 {
+		t.Fatalf("premise: visible sets %v, %v and %v", statusBotSS.VisibleConversations(), statusHumanSS.VisibleConversations(), statusNothingSS.VisibleConversations())
+	}
+
+	// adminRows are the enforced admin's rows by ref: the accepted
+	// columns every other audience's row must equal, less lag.
+	enforced := states[0]
+	adminStatus := core.Status(ctx, nil, enforced.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
+	adminRows := map[string]availability.ConversationStatus{}
+	for _, c := range adminStatus.Conversations {
+		adminRows[c.Ref] = c
+	}
+	if got := rowRefsSS(adminStatus); !slices.Equal(got, fx.included) {
+		t.Fatalf("premise: the enforced admin's rows are %v, want every included conversation %v", got, fx.included)
+	}
+
+	upgrades := []struct {
+		name string
+		st   func() availability.Status
+	}{
+		{"no upgrade", func() availability.Status {
+			return visStatusBlocksV(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateOperational},
+			})
+		}},
+		{"upgrade in progress", visUpgradeStatusV},
+	}
+
+	for _, st := range states {
+		for _, up := range upgrades {
+			for _, c := range statusClassesSS() {
+				t.Run(st.name+"/"+up.name+"/"+c.name, func(t *testing.T) {
+					d := st.d
+					if c.insecure {
+						d = st.insecure
+					}
+					prov := &visStatusProviderV{st: up.st()}
+					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
+					want := fx.expectSS(st, c)
+					testkit.AssertNoSecrets(t, "status", []byte(statusJSONV(t, got)), sec.all()...)
+					if want.open {
+						if !reflect.DeepEqual(got, prov.st) {
+							t.Errorf("open-mode status differs from the provider's\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, prov.st))
+						}
+						return
+					}
+					assertEveryCallerSS(t, got, prov.st, st, d)
+					assertCallerBlockSS(t, got, want)
+					assertRowsSS(t, got, want, adminRows)
+					assertUpgradeSS(t, got, prov.st, want.admin)
+				})
+			}
+		}
+	}
+}
+
+// assertEveryCallerSS checks the elements every caller sees: the path
+// states, the supervisor block, per-instance health and the upgrade
+// in-progress flag as the provider reported them, and the state's mode,
+// warnings, config problem and admin-secret state.
+func assertEveryCallerSS(t *testing.T, got, prov availability.Status, st statusStateSS, d core.Deployment) {
+	t.Helper()
+	if got.Query.State != prov.Query.State || got.Ingest.State != prov.Ingest.State {
+		t.Errorf("path states {%q, %q}, want the provider's {%q, %q}", got.Query.State, got.Ingest.State, prov.Query.State, prov.Ingest.State)
+	}
+	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(got.Connectors, prov.Connectors) {
+		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
+	}
+	if (got.Upgrade == nil) != (prov.Upgrade == nil) || (got.Upgrade != nil && got.Upgrade.InProgress != prov.Upgrade.InProgress) {
+		t.Errorf("upgrade %+v, want the provider's in-progress flag (%+v)", got.Upgrade, prov.Upgrade)
+	}
+	if got.Mode != st.mode || !slices.Equal(got.ModeWarnings, st.warnings) {
+		t.Errorf("mode %q with warnings %q, want %q with %q", got.Mode, got.ModeWarnings, st.mode, st.warnings)
+	}
+	var problem string
+	if got.ConfigProblem != nil {
+		problem = got.ConfigProblem.Problem
+	}
+	if problem != st.problem || !reflect.DeepEqual(got.ConfigProblem, d.StatusConfigProblem()) {
+		t.Errorf("config problem %+v, want code %q (%+v)", got.ConfigProblem, st.problem, d.StatusConfigProblem())
+	}
+	wantSecret := availability.AdminSecretPresent
+	if d.AdminSecret.State() == config.AdminSecretInsecure {
+		wantSecret = availability.AdminSecretInsecure
+	}
+	if got.AdminSecret == nil || got.AdminSecret.State != wantSecret {
+		t.Errorf("admin secret %+v, want state %q", got.AdminSecret, wantSecret)
+	}
+}
+
+// assertCallerBlockSS checks the caller block: its state, and for an
+// accepted poster its ID, current name, the number of rows shown, and the
+// warning exactly when that number is 0. No other state has a poster part.
+func assertCallerBlockSS(t *testing.T, got availability.Status, want statusExpectSS) {
+	t.Helper()
+	if got.Caller == nil {
+		t.Fatalf("no caller block, want %q", want.caller)
+	}
+	if got.Caller.State != want.caller {
+		t.Errorf("caller state %q, want %q", got.Caller.State, want.caller)
+	}
+	if want.poster == nil {
+		if got.Caller.CallerPoster != nil {
+			t.Errorf("caller block of a %q caller carries a poster part %+v", want.caller, *got.Caller.CallerPoster)
+		}
+		return
+	}
+	name := posterNameSS(t, want.poster.Poster)
+	wantPoster := availability.CallerPoster{PosterID: want.poster.Poster, Name: &name, VisibleConversations: len(want.rows)}
+	if len(want.rows) == 0 {
+		wantPoster.Warning = availability.ZeroVisibleConversationsWarning
+	}
+	if got.Caller.CallerPoster == nil || !reflect.DeepEqual(*got.Caller.CallerPoster, wantPoster) {
+		t.Errorf("caller poster part %+v, want %+v", got.Caller.CallerPoster, wantPoster)
+	}
+	if got.Caller.CallerPoster != nil && got.Caller.CallerPoster.VisibleConversations != len(got.Conversations) {
+		t.Errorf("visible-conversation count %d, but %d row(s) shown", got.Caller.CallerPoster.VisibleConversations, len(got.Conversations))
+	}
+}
+
+// assertRowsSS checks that exactly the expected rows are shown, in ref
+// order, each with the admin row's columns, and lag on admin's alone.
+func assertRowsSS(t *testing.T, got availability.Status, want statusExpectSS, adminRows map[string]availability.ConversationStatus) {
+	t.Helper()
+	if refs := rowRefsSS(got); !slices.Equal(refs, want.rows) {
+		t.Errorf("rows %v, want %v", refs, want.rows)
+	}
+	for _, c := range got.Conversations {
+		if (c.Lag != nil) != want.admin {
+			t.Errorf("row %s carries lag: %v, want %v", c.Ref, c.Lag != nil, want.admin)
+		}
+		wantRow := adminRows[c.Ref]
+		if !want.admin {
+			wantRow.Lag = nil
+		}
+		if !reflect.DeepEqual(c, wantRow) {
+			t.Errorf("row %s\n got: %+v\nwant: %+v", c.Ref, c, wantRow)
+		}
+	}
+}
+
+// assertUpgradeSS checks the upgrade counts: with counts kept, the
+// provider's block and reasons exactly; otherwise the block holds
+// in_progress alone and an upgrade reason is the bare one, while any
+// other reason is the provider's.
+func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
+	t.Helper()
+	wantUp, wantQ, wantI := prov.Upgrade, prov.Query.Reason, prov.Ingest.Reason
+	if !counts && prov.Upgrade != nil {
+		wantUp = &availability.UpgradeProgress{InProgress: prov.Upgrade.InProgress, CountsWithheld: true}
+		wantQ, wantI = availability.ReasonUpgradeInProgress, availability.ReasonUpgradeInProgress
+	}
+	if !reflect.DeepEqual(got.Upgrade, wantUp) {
+		t.Errorf("upgrade %+v, want %+v", got.Upgrade, wantUp)
+	}
+	if got.Query.Reason != wantQ || got.Ingest.Reason != wantI {
+		t.Errorf("reasons {%q, %q}, want {%q, %q}", got.Query.Reason, got.Ingest.Reason, wantQ, wantI)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Admin rows, lag and snapshot age
+// ---------------------------------------------------------------------------
+
+// TestStatusScoping_AdminRowsAndAges: admin's rows, column by column,
+// equal the durable state read through the store's own primitives, and
+// lag and snapshot age are measured on the deployment's clock in whole
+// seconds, truncated: exact at an instant 1.5 s past a whole second, null
+// lag for the conversation with no stored item, and, a century after the
+// newest item, the full age, past any 32-bit cap. Channel two carries an
+// ingest error and the DM a failed snapshot attempt after its successful
+// one, so the error columns and a failed snapshot result are read too.
+func TestStatusScoping_AdminRowsAndAges(t *testing.T) {
+	ctx := context.Background()
+	fx := loadStatusFixtureSS(t)
+	sec := newStatusSecretsSS(t)
+	s := fx.h.Store
+	if err := s.RecordIngestError(ctx, testkit.JSONLConversationRef(testkit.JSONLChannelTwo), string(ingest.ClassRateLimited)); err != nil {
+		t.Fatalf("RecordIngestError: %v", err)
+	}
+	if err := s.RecordMembershipFailure(ctx, testkit.JSONLConversationRef(testkit.JSONLDM), string(ingest.ClassConversationUnavailable), fx.h.JSONL.Clock.Now()); err != nil {
+		t.Fatalf("RecordMembershipFailure: %v", err)
+	}
+
+	// newest is each conversation's newest stored item, from the store.
+	newest := map[string]time.Time{}
+	var latest time.Time
+	for _, c := range testkit.JSONLExpectedConversations {
+		ts := itemsOfSS(t, s, c.ID)
+		if len(ts) == 0 {
+			t.Fatalf("premise: conversation %s has no stored item", c.ID)
+		}
+		n := slices.MaxFunc(ts, func(a, b time.Time) int { return a.Compare(b) })
+		newest[testkit.JSONLConversationRef(c.ID)] = n
+		if n.After(latest) {
+			latest = n
+		}
+	}
+
+	base := latest.Add(time.Hour + 1500*time.Millisecond)
+	century := latest.AddDate(100, 0, 0)
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		// lag is each conversation's expected lag at now; ages are
+		// checked against the stored snapshot times the same way.
+		lag func(ref string) int64
+	}{
+		{"an hour and 1.5 s after the newest item", base, func(ref string) int64 {
+			// Stored timestamps are whole seconds: the 0.5 s past the
+			// whole second is truncated.
+			return int64(time.Hour/time.Second) + 1 + int64(latest.Sub(newest[ref])/time.Second)
+		}},
+		{"a century after the newest item", century, func(ref string) int64 {
+			return int64(century.Sub(newest[ref]) / time.Second)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			states := fx.statesSS(t, sec, testkit.NewTestClock(tc.now))
+			got := core.Status(ctx, nil, states[0].d.StatusAudience(ctx, s, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
+			if refs := rowRefsSS(got); !slices.Equal(refs, fx.included) {
+				t.Fatalf("admin rows %v, want %v", refs, fx.included)
+			}
+			for _, c := range got.Conversations {
+				want := durableRowSS(t, s, c.Ref, tc.now)
+				if c.Ref == fx.emptyRef {
+					want.Lag = &availability.ConversationLag{}
+				} else {
+					lag := tc.lag(c.Ref)
+					want.Lag = &availability.ConversationLag{Seconds: &lag}
+					if tc.now.Equal(century) && lag <= math.MaxInt32 {
+						t.Fatalf("premise: the century lag %d fits in 32 bits", lag)
+					}
+				}
+				if !reflect.DeepEqual(c, want) {
+					t.Errorf("row %s\n got: %s\nwant: %s", c.Ref, rowJSONSS(t, c), rowJSONSS(t, want))
+				}
+			}
+		})
+	}
+}
+
+// durableRowSS is ref's row as the store's own primitives hold it, with
+// the snapshot age at now and no lag.
+func durableRowSS(t *testing.T, s *store.Store, ref string, now time.Time) availability.ConversationStatus {
+	t.Helper()
+	ctx := context.Background()
+	conv, err := s.GetConversation(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetConversation(%s): %v", ref, err)
+	}
+	strp := func(v string) *string {
+		if v == "" {
+			return nil
+		}
+		return &v
+	}
+	timep := func(v time.Time) *time.Time {
+		if v.IsZero() {
+			return nil
+		}
+		return &v
+	}
+	row := availability.ConversationStatus{
+		Ref:         ref,
+		Name:        strp(conv.Name),
+		Kind:        conv.Kind,
+		Backfill:    availability.BackfillInProgress,
+		StoredCount: int64(len(itemsOfSS(t, s, conv.NativeID))),
+		Snapshot:    availability.ConversationSnapshot{Result: availability.SnapshotNever},
+	}
+	ing, err := s.GetIngestState(ctx, ref)
+	switch {
+	case err == nil:
+		if ing.BackfillComplete {
+			row.Backfill = availability.BackfillComplete
+		}
+		row.LastSyncAt, row.ErrorClass, row.FetchedCount = timep(ing.LastSuccessfulSyncAt), strp(ing.LastErrorClass), ing.FetchedCount
+	case !errors.Is(err, store.ErrNotFound):
+		t.Fatalf("GetIngestState(%s): %v", ref, err)
+	}
+	snap, err := s.GetMembershipSnapshot(ctx, ref)
+	switch {
+	case err == nil:
+		row.Snapshot.Result = availability.SnapshotFailed
+		if snap.LastAttemptOK {
+			row.Snapshot.Result = availability.SnapshotOK
+		}
+		row.Snapshot.ErrorClass, row.Snapshot.LastAttemptAt = strp(snap.LastErrorClass), timep(snap.LastAttemptAt)
+		if !snap.LastSuccessfulAt.IsZero() {
+			complete, age := snap.Complete, int64(now.Sub(snap.LastSuccessfulAt)/time.Second)
+			row.Snapshot.LastSuccessfulAt, row.Snapshot.Complete, row.Snapshot.AgeSeconds = timep(snap.LastSuccessfulAt), &complete, &age
+		}
+	case !errors.Is(err, store.ErrNotFound):
+		t.Fatalf("GetMembershipSnapshot(%s): %v", ref, err)
+	}
+	return row
+}
+
+// rowJSONSS is a row as the surfaces encode it, for failure output.
+func rowJSONSS(t *testing.T, c availability.ConversationStatus) string {
+	t.Helper()
+	return statusJSONV(t, availability.Status{Conversations: []availability.ConversationStatus{c}})
+}
+
+// ---------------------------------------------------------------------------
+// Row read failure
+// ---------------------------------------------------------------------------
+
+// TestStatusScoping_RowReadFailure: when the row read fails, every
+// audience that would see rows gets none, never more, and status still
+// answers. With the ingest-state table unreadable, caller resolution
+// still completes, so an accepted bot keeps its caller block, with the
+// count of the rows shown (0) and the zero-count warning. With the store
+// closed, resolution fails too, so a declared non-admin reads
+// not_recognized (in disabled mode as in enforced mode) and only admin and
+// the undeclared caller keep their own block.
+func TestStatusScoping_RowReadFailure(t *testing.T) {
+	ctx := context.Background()
+	fx := loadStatusFixtureSS(t)
+	sec := newStatusSecretsSS(t)
+	states := fx.statesSS(t, sec, fx.h.JSONL.Clock)
+	enforced, disabled := states[0], states[1]
+	if enforced.name != stEnforcedSS || disabled.name != stDisabledSS {
+		t.Fatalf("premise: states %q and %q", enforced.name, disabled.name)
+	}
+	admin := core.DeclareCaller(sec.strong.AdminSecret.Reveal())
+	bot := core.DeclareCaller(statusBotSS.Poster)
+
+	closed, err := store.Open(fx.h.StateDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	type caseSS struct {
+		name   string
+		d      core.Deployment
+		decl   core.CallerDeclaration
+		caller availability.CallerState
+	}
+	run := func(t *testing.T, s *store.Store, cases []caseSS) {
+		t.Helper()
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				got := core.Status(ctx, &visStatusProviderV{st: visUpgradeStatusV()}, c.d.StatusAudience(ctx, s, c.decl))
+				if len(got.Conversations) != 0 {
+					t.Errorf("a failed row read shows %d row(s): %v", len(got.Conversations), rowRefsSS(got))
+				}
+				if got.Caller == nil || got.Caller.State != c.caller {
+					t.Fatalf("caller block %+v, want state %q", got.Caller, c.caller)
+				}
+				if p := got.Caller.CallerPoster; p != nil && (p.VisibleConversations != 0 || p.Warning != availability.ZeroVisibleConversationsWarning) {
+					t.Errorf("caller poster part %+v, want count 0 with the zero-count warning", *p)
+				}
+				if c.caller != availability.CallerAdmin && (got.Upgrade == nil || !got.Upgrade.CountsWithheld) {
+					t.Errorf("upgrade %+v, want the counts withheld", got.Upgrade)
+				}
+			})
+		}
+	}
+
+	t.Run("closed store", func(t *testing.T) {
+		run(t, closed, []caseSS{
+			{"enforced/admin", enforced.d, admin, availability.CallerAdmin},
+			{"enforced/accepted bot", enforced.d, bot, availability.CallerNotRecognized},
+			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing},
+			{"disabled/accepted bot", disabled.d, bot, availability.CallerNotRecognized},
+		})
+	})
+
+	// Rename the ingest-state table out of the row read's way; caller
+	// resolution never reads it.
+	if _, err := fx.h.Store.DB().ExecContext(ctx, `ALTER TABLE conversation_ingest_state RENAME TO conversation_ingest_state_hidden`); err != nil {
+		t.Fatalf("rename the ingest-state table: %v", err)
+	}
+	if _, err := fx.h.Store.ConversationStatusRows(ctx, store.Unrestricted()); err == nil {
+		t.Fatal("premise: the row read succeeds without the ingest-state table")
+	}
+	t.Run("ingest-state table unreadable", func(t *testing.T) {
+		run(t, fx.h.Store, []caseSS{
+			{"enforced/admin", enforced.d, admin, availability.CallerAdmin},
+			{"enforced/accepted bot", enforced.d, bot, availability.CallerAccepted},
+			{"disabled/nothing declared", disabled.d, core.CallerDeclaration{}, availability.CallerMissing},
+			{"disabled/accepted bot", disabled.d, bot, availability.CallerAccepted},
+		})
+	})
+}

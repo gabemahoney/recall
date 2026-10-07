@@ -825,6 +825,34 @@ func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req c
 	}
 }
 
+// buildPosterConversationsClosure binds the Runtime's store handle into
+// the core.PosterConversations closure recall_poster_conversations
+// consumes (SR-8.7). Unlike the open poster closures it carries the
+// caller gate: membership is protected. The decision is
+// core.GatedVisibility on the deployment serve resolved at start (with
+// the admin secret and visibility.yaml serve read once at start), taken
+// by core per request against the request's own declaration (req.Caller,
+// from this request's X-Recall-Principal header) and the database as it
+// is now: open in open and disabled mode and for admin, an accepted
+// caller's visible set, or a refusal. There is no availability provider,
+// query-log capture or request ID (SR-8.1): the tool is served whenever
+// the database is readable. The binding computes no visibility.
+func buildPosterConversationsClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+	return func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+		return core.PosterConversations(ctx, rt.Store, req, core.GatedVisibility(rt.Deployment))
+	}
+}
+
+// buildConversationMembersClosure binds the Runtime's store handle into
+// the core.ConversationMembers closure recall_conversation_members
+// consumes (SR-8.7), under the same caller gate as
+// buildPosterConversationsClosure.
+func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+	return func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+		return core.ConversationMembers(ctx, rt.Store, req, core.GatedVisibility(rt.Deployment))
+	}
+}
+
 // buildMCPDeps assembles the MCP surface's Deps from the shared
 // closures. The surface owns its own function-type aliases; the shared
 // builders above keep the wiring DRY without dragging a shared package
@@ -838,32 +866,36 @@ func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req c
 // surface's recovered-panic entries (b.f74).
 func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool, recordRejection mcp.RejectionRecorderFunc) mcp.Deps {
 	return mcp.Deps{
-		Query:           buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
-		Annotate:        buildAnnotateClosure(rt),
-		Status:          buildStatusClosure(prov, rt.Deployment),
-		PosterList:      buildPosterListClosure(rt),
-		PosterGet:       buildPosterGetClosure(rt),
-		PosterLookup:    buildPosterLookupClosure(rt),
-		RecordRejection: recordRejection,
-		Diagnostics:     diag,
+		Query:               buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
+		Annotate:            buildAnnotateClosure(rt),
+		Status:              buildStatusClosure(rt, prov),
+		PosterList:          buildPosterListClosure(rt),
+		PosterGet:           buildPosterGetClosure(rt),
+		PosterLookup:        buildPosterLookupClosure(rt),
+		PosterConversations: buildPosterConversationsClosure(rt),
+		ConversationMembers: buildConversationMembersClosure(rt),
+		RecordRejection:     recordRejection,
+		Diagnostics:         diag,
 	}
 }
 
 // buildStatusClosure binds the SR-8 provider into the shared
 // core.Status closure the MCP surface consumes. Kept alongside the
 // query / annotate closure builders so the surface Deps types stay
-// symmetric and the provider is threaded through a single seam. dep is
-// the deployment serve resolved at start: recall_status reports its
-// mode (absent in open mode), never a state resolved later.
-func buildStatusClosure(prov core.StatusProvider, dep core.Deployment) func(ctx context.Context) availability.Status {
-	return func(ctx context.Context) availability.Status {
-		// SR-12.1 visibility decision: the MCP status's one seam for it.
-		// It stays the explicit open decision, under which status is
-		// unchanged: status takes no caller declaration, and caller-scoped
-		// status is later work (Epic 14). Message reads and annotate pass
-		// the gate's outcome instead (GatedVisibility).
-		vis := core.OpenVisibility()
-		return core.Status(ctx, prov, vis, core.WithStatusDeployment(dep))
+// symmetric and the provider is threaded through a single seam.
+//
+// SR-14.2 caller scoping: the MCP status's one seam for it. Per request,
+// core classifies the request's own declaration (caller, from this
+// request's X-Recall-Principal header) in the deployment serve resolved
+// at start (rt.Deployment, with the admin secret and visibility.yaml
+// serve read once at start, so recall_status reports its mode and never a
+// state resolved later), resolves it against the database as it is now,
+// and reads the conversation rows it may see from serve's store. The
+// binding computes no scoping; status never refuses.
+func buildStatusClosure(rt *serve.Runtime, prov core.StatusProvider) func(ctx context.Context, caller core.CallerDeclaration) availability.Status {
+	return func(ctx context.Context, caller core.CallerDeclaration) availability.Status {
+		aud := rt.Deployment.StatusAudience(ctx, rt.Store, caller)
+		return core.Status(ctx, prov, aud)
 	}
 }
 

@@ -68,6 +68,10 @@ const (
 	toolPosterGet  = "recall_poster_get"
 	// toolPosterLookup is the SR-8.6 name lookup.
 	toolPosterLookup = "recall_poster_lookup"
+	// toolPosterConversations and toolConversationMembers are the SR-8.7
+	// membership reads.
+	toolPosterConversations = "recall_poster_conversations"
+	toolConversationMembers = "recall_conversation_members"
 )
 
 // mcpTest bundles the transport-layer artifacts each MCP test needs.

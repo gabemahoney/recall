@@ -70,6 +70,19 @@ package main
 // case above) emits neither the key nor the table. `recall status
 // --help` keeps its text and adds the tail-rule sentence.
 //
+// Caller-scoped blocks (SR-14.2): a status carrying the caller block
+// (each state, an accepted caller with and without a name and with no
+// visible conversation), conversation rows (non-admin rows without lag,
+// admin rows with a lag value or a null lag) and a withheld upgrade
+// object round-trips through --json with exactly the testkit top-level,
+// caller, row, snapshot and upgrade key sets; the table adds only the
+// "caller: " line, the zero-visible "caller warning: " line and the
+// conversation table (a LAG column only when the rows carry lag), after
+// the connector table and before the supervisor block, and its upgrade
+// line shows no progress fraction when the counts are withheld. The real
+// `recall status` per caller is covered in
+// test/acceptance/cross_surface_status_test.go.
+//
 // Structural render-only check: this file imports internal/availability
 // only for the shared types (Status, PathStatus, UpgradeProgress,
 // ConnectorStatus and their constants) that the wire contract requires,
@@ -92,6 +105,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1746,5 +1760,397 @@ func TestStatusCLI_HelpAddsTailRuleSentence(t *testing.T) {
 	}
 	if !strings.Contains(stdout, statusHelpPriorEnd+" "+statusHelpTailSentence) {
 		t.Fatalf("recall status --help lacks the tail-rule sentence right after its existing text:\n%s", stdout)
+	}
+}
+
+// statusHelpCallerScopeSentence is the caller-scope text SR-14.2 added
+// to `recall status --help`, right after the tail-rule sentence.
+const statusHelpCallerScopeSentence = "In a connector deployment, and whenever a recall config file is invalid, " +
+	"what status shows depends on the caller (--principal or --principal-env): " +
+	"every caller sees service-level health and a caller block; an accepted caller also sees " +
+	"one row per conversation it can see (in disabled mode, every row); " +
+	"admin sees every row with its lag, and the upgrade progress counts. " +
+	"Status always exits 0, whoever the caller is."
+
+// TestStatusCLI_HelpAddsCallerScopeSentence pins that `recall status
+// --help` appends the caller-scope text right after the tail-rule
+// sentence.
+func TestStatusCLI_HelpAddsCallerScopeSentence(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := run(t, "status", "--help")
+	if code != 0 {
+		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, statusHelpTailSentence+" "+statusHelpCallerScopeSentence) {
+		t.Fatalf("recall status --help lacks the caller-scope text right after the tail-rule sentence:\n%s", stdout)
+	}
+}
+
+// statusHelpUpgradeReasonSentence is how `recall status --help` words
+// the upgrade reason: the progress fraction only in open mode and for
+// admin, the bare reason for everyone else (SR-14.2 count redaction).
+const statusHelpUpgradeReasonSentence = "When an upgrade is in progress the reason includes the re-embed progress fraction " +
+	"in open mode and for admin; any other caller in a connector deployment, or while a recall config file is invalid, " +
+	"sees the bare \"upgrade in progress\" reason."
+
+// TestStatusCLI_HelpScopesUpgradeReasonSentence pins the upgrade-reason
+// sentence of `recall status --help`, so it states the redaction rather
+// than promising the fraction to every caller.
+func TestStatusCLI_HelpScopesUpgradeReasonSentence(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := run(t, "status", "--help")
+	if code != 0 {
+		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, statusHelpUpgradeReasonSentence) {
+		t.Fatalf("recall status --help lacks the scoped upgrade-reason sentence:\n%s", stdout)
+	}
+}
+
+// Caller-scoped blocks (SR-14.2). The cases below carry a caller block
+// and, for an accepted caller, admin and a disabled-mode caller,
+// conversation rows; an accepted caller's upgrade counts are withheld.
+// Every case above carries neither block and renders exactly as before.
+
+// scopedRenderAt is the fixed instant the caller-scoped cases use.
+var scopedRenderAt = time.Date(2026, 10, 6, 8, 15, 30, 0, time.UTC)
+
+// scopedStatusCase is one status with the caller-scoped blocks, the
+// top-level key set --json must emit for it, and the row key set of its
+// rows (nil when it has none).
+type scopedStatusCase struct {
+	name     string
+	in       availability.Status
+	wantKeys []string
+	rowKeys  []string
+}
+
+// scopedRenderRow returns a conversation row: full has every nullable
+// column set (a failed last snapshot after an earlier complete success,
+// a sync error), otherwise every one is null; lag is admin's (nil for a
+// non-admin row).
+func scopedRenderRow(native string, full bool, lag *availability.ConversationLag) availability.ConversationStatus {
+	r := availability.ConversationStatus{
+		Ref: testkit.JSONLConversationRef(native), Kind: string(ingest.ConversationDM),
+		Snapshot: availability.ConversationSnapshot{Result: testkit.SnapshotResultNever},
+		Backfill: testkit.ConversationBackfillInProgress, Lag: lag,
+	}
+	if full {
+		name, class, snapClass := testkit.JSONLChannelOneName, string(ingest.ClassMalformedSource), string(ingest.ClassSourceUnavailable)
+		at, complete, age := scopedRenderAt, true, int64(95)
+		r.Name, r.Kind = &name, string(ingest.ConversationPublicChannel)
+		r.Snapshot = availability.ConversationSnapshot{
+			Result: testkit.SnapshotResultFailed, ErrorClass: &snapClass, LastAttemptAt: &at,
+			LastSuccessfulAt: &at, Complete: &complete, AgeSeconds: &age,
+		}
+		r.Backfill, r.LastSyncAt, r.ErrorClass = testkit.ConversationBackfillComplete, &at, &class
+		r.FetchedCount, r.StoredCount = 14, 13
+	}
+	return r
+}
+
+// scopedRowCells is the conversation table row renderStatusTable must
+// print for r: the cells in ConversationTableColumns order, plus the lag
+// cell when withLag.
+func scopedRowCells(r availability.ConversationStatus, withLag bool) []string {
+	dash := testkit.ConversationTableEmptyCell
+	str := func(s *string) string {
+		if s == nil {
+			return dash
+		}
+		return *s
+	}
+	at := func(t *time.Time) string {
+		if t == nil {
+			return dash
+		}
+		return t.Format(time.RFC3339)
+	}
+	secs := func(n *int64) string {
+		if n == nil {
+			return dash
+		}
+		return fmt.Sprint(*n) + testkit.ConversationTableSecondsSuffix
+	}
+	complete := dash
+	if r.Snapshot.Complete != nil {
+		complete = fmt.Sprint(*r.Snapshot.Complete)
+	}
+	cells := []string{
+		r.Ref, str(r.Name), r.Kind, r.Snapshot.Result, str(r.Snapshot.ErrorClass), complete,
+		at(r.Snapshot.LastSuccessfulAt), secs(r.Snapshot.AgeSeconds), r.Backfill, at(r.LastSyncAt),
+		str(r.ErrorClass), fmt.Sprint(r.FetchedCount), fmt.Sprint(r.StoredCount),
+	}
+	if withLag {
+		lag := dash
+		if r.Lag != nil {
+			lag = secs(r.Lag.Seconds)
+		}
+		cells = append(cells, lag)
+	}
+	return cells
+}
+
+func scopedStatusCases() []scopedStatusCase {
+	up := availability.PathStatus{State: availability.StateOperational}
+	bare := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonUpgradeInProgress}
+	prog := availability.UpgradeProgress{InProgress: true, Done: 5, Total: 8}
+	counted := availability.PathStatus{State: availability.StateNotOperational, Reason: availability.FormatUpgradeReason(prog)}
+	withheld := availability.UpgradeProgress{InProgress: true, CountsWithheld: true}
+	present := &availability.AdminSecretStatus{State: availability.AdminSecretPresent}
+	beat := supervisorBlockTime
+	sup := &availability.SupervisorStatus{
+		Heartbeat: availability.SupervisorRunning, LastHeartbeatAt: &beat,
+		Children: []availability.SupervisorChild{{Name: supervise.ChildServe, State: testkit.SupervisorChildRunning}},
+	}
+	last := connectorCycleAt
+	botName := testkit.JSONLBotOneName
+	accepted := func(name *string, n int) *availability.CallerStatus {
+		p := &availability.CallerPoster{PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne), Name: name, VisibleConversations: n}
+		if n == 0 {
+			p.Warning = availability.ZeroVisibleConversationsWarning
+		}
+		return &availability.CallerStatus{State: availability.CallerAccepted, CallerPoster: p}
+	}
+	lagSecs := int64(3_000_000_000)
+	return []scopedStatusCase{
+		{
+			name:     "refused_missing",
+			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: &availability.CallerStatus{State: availability.CallerMissing}},
+			wantKeys: testkit.StatusTopLevelKeysRefused,
+		},
+		{
+			name: "refused_not_recognized_upgrade_withheld",
+			in: availability.Status{
+				Query: bare, Ingest: bare, Upgrade: &withheld, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerNotRecognized},
+			},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysRefused, testkit.StatusFieldUpgrade),
+		},
+		{
+			name: "accepted_rows_upgrade_withheld",
+			in: availability.Status{
+				Query: bare, Ingest: bare, Upgrade: &withheld, Mode: availability.ModeEnforced, AdminSecret: present,
+				Caller:        accepted(&botName, 2),
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLChannelOne, true, nil), scopedRenderRow(testkit.JSONLDM, false, nil)},
+			},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAccepted, testkit.StatusFieldUpgrade),
+			rowKeys:  testkit.ConversationKeysAccepted,
+		},
+		{
+			name: "accepted_no_name",
+			in: availability.Status{
+				Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: accepted(nil, 1),
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLDM, false, nil)},
+			},
+			wantKeys: testkit.StatusTopLevelKeysAccepted,
+			rowKeys:  testkit.ConversationKeysAccepted,
+		},
+		{
+			name:     "accepted_zero_visible",
+			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: accepted(&botName, 0)},
+			wantKeys: testkit.StatusTopLevelKeysEveryCaller,
+		},
+		{
+			// Admin with an enabled instance and a supervisor: the caller
+			// lines follow the connector table and precede the block.
+			name: "admin_rows_lag_counts_connectors_and_supervisor",
+			in: availability.Status{
+				Query: counted, Ingest: counted, Upgrade: &prog, Supervisor: sup, Mode: availability.ModeEnforced, AdminSecret: present,
+				Connectors: []availability.ConnectorStatus{{Name: testkit.ConnectorsInstanceWork, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last}},
+				Caller:     &availability.CallerStatus{State: availability.CallerAdmin},
+				Conversations: []availability.ConversationStatus{
+					scopedRenderRow(testkit.JSONLChannelOne, true, &availability.ConversationLag{Seconds: &lagSecs}),
+					scopedRenderRow(testkit.JSONLDM, false, &availability.ConversationLag{}),
+				},
+			},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysAdmin, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor, testkit.StatusFieldConnectors),
+			rowKeys:  testkit.ConversationKeysAdmin,
+		},
+		{
+			name: "disabled_mode_undeclared_every_row",
+			in: availability.Status{
+				Query: bare, Ingest: bare, Upgrade: &withheld, Mode: availability.ModeDisabled, ModeWarnings: []string{core.DisabledModeWarning},
+				AdminSecret: present, Caller: &availability.CallerStatus{State: availability.CallerMissing},
+				Conversations: []availability.ConversationStatus{scopedRenderRow(testkit.JSONLChannelOne, true, nil), scopedRenderRow(testkit.JSONLDM, false, nil)},
+			},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysDisabledRows, testkit.StatusFieldUpgrade),
+			rowKeys:  testkit.ConversationKeysAccepted,
+		},
+	}
+}
+
+// withoutScoped returns s without its caller block and rows.
+func withoutScoped(s availability.Status) availability.Status {
+	s.Caller = nil
+	s.Conversations = nil
+	return s
+}
+
+// TestStatusCLI_ScopedJSONRoundTripsWithTestkitKeys proves --json
+// carries the caller block, the rows and a withheld upgrade object
+// verbatim (round-trip DeepEqual, a present null lag included), with
+// exactly the testkit top-level, caller, row, snapshot and upgrade key
+// sets.
+func TestStatusCLI_ScopedJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, tc := range scopedStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusJSON(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusJSON: %v", err)
+			}
+			var got availability.Status
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("decode --json output: %v\n%s", err, buf.String())
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("--json did not round-trip\nwant: %+v\n got: %+v\nraw: %s", tc.in, got, buf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+				t.Fatalf("decode --json into map: %v", err)
+			}
+			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			caller, _ := m[testkit.StatusFieldCaller].(map[string]any)
+			wantCaller := testkit.CallerKeysStateOnly
+			if p := tc.in.Caller.CallerPoster; p != nil {
+				wantCaller = testkit.CallerKeysAccepted
+				if p.VisibleConversations == 0 {
+					wantCaller = testkit.CallerKeysAcceptedZeroVisible
+				}
+			}
+			if gotKeys, want := sortedKeys(caller), sortedCopy(wantCaller); !reflect.DeepEqual(gotKeys, want) {
+				t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldCaller, gotKeys, want)
+			}
+			if u := tc.in.Upgrade; u != nil {
+				wantUp := testkit.UpgradeProgressKeys
+				if u.CountsWithheld {
+					wantUp = testkit.UpgradeProgressKeysRedacted
+				}
+				upm, _ := m[testkit.StatusFieldUpgrade].(map[string]any)
+				if gotKeys, want := sortedKeys(upm), sortedCopy(wantUp); !reflect.DeepEqual(gotKeys, want) {
+					t.Fatalf("--json %s keys = %v, want %v", testkit.StatusFieldUpgrade, gotKeys, want)
+				}
+			}
+			rows, _ := m[testkit.StatusFieldConversations].([]any)
+			if len(rows) != len(tc.in.Conversations) {
+				t.Fatalf("--json %s has %d rows, want %d", testkit.StatusFieldConversations, len(rows), len(tc.in.Conversations))
+			}
+			for i, raw := range rows {
+				row, _ := raw.(map[string]any)
+				label := fmt.Sprintf("--json %s[%d]", testkit.StatusFieldConversations, i)
+				if gotKeys, want := sortedKeys(row), sortedCopy(tc.rowKeys); !reflect.DeepEqual(gotKeys, want) {
+					t.Fatalf("%s keys = %v, want %v", label, gotKeys, want)
+				}
+				snap, _ := row[testkit.ConversationFieldSnapshot].(map[string]any)
+				if gotKeys, want := sortedKeys(snap), sortedCopy(testkit.ConversationSnapshotKeys); !reflect.DeepEqual(gotKeys, want) {
+					t.Fatalf("%s.%s keys = %v, want %v", label, testkit.ConversationFieldSnapshot, gotKeys, want)
+				}
+			}
+		})
+	}
+}
+
+// TestStatusCLI_ScopedTable pins the table's caller-scoped lines: the
+// caller line ("caller: <state>", with an accepted caller's poster ID,
+// name ("-" when none) and count), the warning line only at zero visible
+// conversations, then, with rows, the conversation table: its header
+// (the LAG column only when the rows carry lag) and one row per
+// conversation in block order. They follow everything before the
+// supervisor block (the connector table included) and precede it, and
+// cutting them out leaves exactly the table without the blocks. The
+// upgrade line shows the counts only when they are not withheld.
+func TestStatusCLI_ScopedTable(t *testing.T) {
+	for _, tc := range scopedStatusCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := renderStatusTable(&buf, tc.in); err != nil {
+				t.Fatalf("renderStatusTable: %v", err)
+			}
+			out := buf.String()
+			lines := strings.SplitAfter(out, "\n")
+
+			c := tc.in.Caller
+			callerLine := testkit.StatusTableCallerPrefix + c.State.String()
+			var want []string
+			if p := c.CallerPoster; p != nil {
+				name := testkit.ConversationTableEmptyCell
+				if p.Name != nil {
+					name = *p.Name
+				}
+				callerLine += fmt.Sprintf(testkit.StatusTableCallerPosterFormat, p.PosterID, name, p.VisibleConversations)
+			}
+			start := slices.Index(lines, callerLine+"\n")
+			if start < 0 {
+				t.Fatalf("no caller line %q:\n%s", callerLine, out)
+			}
+			end := start + 1
+			if p := c.CallerPoster; p != nil && p.Warning != "" {
+				if lines[end] != testkit.StatusTableCallerWarningPrefix+testkit.StatusCallerZeroVisibleWarning+"\n" {
+					t.Fatalf("caller line not followed by the zero-visible warning:\n%s", out)
+				}
+				end++
+			}
+			for _, l := range lines {
+				if strings.HasPrefix(l, testkit.StatusTableCallerWarningPrefix) && (c.CallerPoster == nil || c.Warning == "") {
+					t.Fatalf("warning line without a zero-visible accepted caller:\n%s", out)
+				}
+			}
+			withLag := false
+			for _, r := range tc.in.Conversations {
+				withLag = withLag || r.Lag != nil
+			}
+			if len(tc.in.Conversations) > 0 {
+				header := append([]string(nil), testkit.ConversationTableColumns...)
+				if withLag {
+					header = append(header, testkit.ConversationTableLagColumn)
+				}
+				if got := strings.Fields(lines[end]); !reflect.DeepEqual(got, header) {
+					t.Fatalf("conversation header = %q, want %q\n%s", got, header, out)
+				}
+				end++
+				for _, r := range tc.in.Conversations {
+					if got, want := strings.Fields(lines[end]), scopedRowCells(r, withLag); !reflect.DeepEqual(got, want) {
+						t.Fatalf("conversation row %s = %q, want %q\n%s", r.Ref, got, want, out)
+					}
+					end++
+				}
+			} else {
+				for _, l := range lines {
+					if strings.HasPrefix(l, testkit.ConversationTableColumns[0]) {
+						t.Fatalf("a status without rows has a conversation table:\n%s", out)
+					}
+				}
+			}
+			want = lines[start:end]
+			if tc.in.Supervisor != nil {
+				if end >= len(lines) || !strings.HasPrefix(lines[end], testkit.SupervisorTableLinePrefix) {
+					t.Fatalf("caller-scoped lines are not followed by the supervisor block:\n%s", out)
+				}
+			} else if end != len(lines)-1 || lines[end] != "" {
+				t.Fatalf("caller-scoped lines %q are not the table's last lines:\n%s", want, out)
+			}
+
+			var plain bytes.Buffer
+			if err := renderStatusTable(&plain, withoutScoped(tc.in)); err != nil {
+				t.Fatalf("renderStatusTable(without blocks): %v", err)
+			}
+			if cut := strings.Join(lines[:start], "") + strings.Join(lines[end:], ""); cut != plain.String() {
+				t.Fatalf("table differs beyond the caller-scoped lines\n--- cut ---\n%s\n--- without blocks ---\n%s", cut, plain.String())
+			}
+
+			if u := tc.in.Upgrade; u != nil {
+				counts := fmt.Sprintf(testkit.StatusTableUpgradeCountsFormat, u.Done, u.Total) + "\n"
+				if u.CountsWithheld {
+					if !slices.Contains(lines, testkit.StatusTableUpgradeInProgress+"\n") || strings.Contains(out, "re-embedded") {
+						t.Fatalf("withheld counts: want the bare %q line and no progress fraction:\n%s", testkit.StatusTableUpgradeInProgress, out)
+					}
+				} else if !slices.Contains(lines, counts) {
+					t.Fatalf("counts shown: want the %q line:\n%s", strings.TrimSuffix(counts, "\n"), out)
+				}
+			}
+		})
 	}
 }

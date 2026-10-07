@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -98,10 +99,23 @@ func echoBinary(t *testing.T, name string) string {
 		"printf 'argv:%s\\n' \"$*\" >&2\n" +
 		"if [ \"${" + name + "+set}\" = set ]; then printf 'env:%s\\n' \"$" + name + "\" >&2; else echo 'env:unset' >&2; fi\n" +
 		"exit 3\n"
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatalf("write echo binary: %v", err)
-	}
+	writeStandIn(t, path, script)
 	return path
+}
+
+// writeStandIn writes an executable stand-in script while holding
+// syscall.ForkLock for reading, so no fork in a concurrent test can
+// inherit the write descriptor before it is closed; an inherited one
+// makes exec of the script fail with ETXTBSY ("text file busy",
+// golang/go#22315).
+func writeStandIn(t *testing.T, path, script string) {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(path, []byte(script), 0o700)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		t.Fatalf("write stand-in %s: %v", filepath.Base(path), err)
+	}
 }
 
 // TestRunCLIRefusal_CarriesCallerDeclaration proves RunCLIRefusal maps

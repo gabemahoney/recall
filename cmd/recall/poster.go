@@ -1,17 +1,18 @@
 package main
 
-// `recall poster list|get|lookup` bindings (SR-8.1, SR-8.4, SR-8.5,
-// SR-8.6). This file wires the flag surface only: parse, validate
-// through the core's exposed poster validation, hand off to
-// core.PosterListStateDir / core.PosterGetStateDir /
-// core.PosterLookupStateDir, delegate to the renderer. No filter logic,
-// no name normalization or matching, no pagination arithmetic and no
-// internal/store or internal/namematch import (SR-17: `cmd/` never
-// imports internal/store).
+// `recall poster list|get|lookup|conversations` bindings (SR-8.1,
+// SR-8.4, SR-8.5, SR-8.6, SR-8.7). This file wires the flag surface
+// only: parse, validate through the core's exposed poster validation,
+// hand off to core.PosterListStateDir / core.PosterGetStateDir /
+// core.PosterLookupStateDir / core.PosterConversationsStateDir, delegate
+// to the renderer. No filter logic, no name normalization or matching,
+// no visibility, no pagination arithmetic and no internal/store or
+// internal/namematch import (SR-17: `cmd/` never imports
+// internal/store).
 //
 // # Open records (SR-8.3)
 //
-// Poster records are not private, so these commands take no caller
+// Poster records are not private, so list, get and lookup take no caller
 // input and pass through none of the message-read gates `recall query`
 // and `recall annotate` run: no access gate, no availability provider,
 // no query-log write and no request_id, and no config state ever fails
@@ -19,7 +20,14 @@ package main
 // deployment evaluation they make is read-only and only for the
 // disabled-mode warning (warnDisabledModeStateDir, SR-13.1): it never
 // sets the latch, never writes, and never changes the exit code or
-// stdout.
+// stdout. They never read the secrets file.
+//
+// # Membership is protected (SR-8.7)
+//
+// `poster conversations` is a membership read (membership.go in this
+// package wires it with `conversation members`): it resolves the
+// deployment, reads the admin secret where the secrets file is read, and
+// runs the SR-11.3 caller gate in core, as `recall annotate` does.
 //
 // # Error texts
 //
@@ -33,12 +41,13 @@ package main
 // empty-after-normalization name) stay unstamped, as the matching query
 // and annotate cases are.
 //
-// # Future siblings
+// # Cursor offenders
 //
-// Epic 14 adds `conversations` under the same `poster` parent. Epic 12's
-// global caller-declaration flags are never cursor offenders: the
-// offenders are exactly each command's fresh flags, derived from
-// core.PosterListFreshParams / core.PosterLookupFreshParams.
+// Epic 12's global caller-declaration flags are never cursor offenders:
+// the offenders are exactly each command's fresh flags, derived from
+// core.PosterListFreshParams / core.PosterLookupFreshParams /
+// core.PosterConversationsFreshParams /
+// core.ConversationMembersFreshParams.
 
 import (
 	"context"
@@ -56,15 +65,16 @@ import (
 // spelling: kebab-case flags, and the positional <poster-id> for
 // poster_id (SR-8.1 naming conventions).
 var posterCLINames = map[core.PosterParam]string{
-	core.PosterParamPosterID:    "<poster-id>",
-	core.PosterParamName:        "<name>",
-	core.PosterParamExact:       "--exact",
-	core.PosterParamBot:         "--bot",
-	core.PosterParamSource:      "--source",
-	core.PosterParamIncludeGone: "--include-gone",
-	core.PosterParamK:           "--k",
-	core.PosterParamMaxTotal:    "--max-total",
-	core.PosterParamCursor:      "--cursor",
+	core.PosterParamPosterID:     "<poster-id>",
+	core.PosterParamConversation: "<conversation-ref>",
+	core.PosterParamName:         "<name>",
+	core.PosterParamExact:        "--exact",
+	core.PosterParamBot:          "--bot",
+	core.PosterParamSource:       "--source",
+	core.PosterParamIncludeGone:  "--include-gone",
+	core.PosterParamK:            "--k",
+	core.PosterParamMaxTotal:     "--max-total",
+	core.PosterParamCursor:       "--cursor",
 }
 
 // posterCLIName returns the CLI spelling of a canonical poster
@@ -128,11 +138,15 @@ func newPosterCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"Poster records are not private. Poster existence, IDs, names, name history and flags " +
 			"are returned to every caller alike; visibility protects only message content and " +
 			"conversation membership. recall knows a past name only if it observed the name in use, " +
-			"and name times are recall's observation times.",
+			"and name times are recall's observation times.\n" +
+			"\n" +
+			"poster conversations reads conversation membership, which is protected: it answers only " +
+			"within the conversations the caller can see.",
 	}
 	cmd.AddCommand(newPosterListCmd(flags, stdout, stderr))
 	cmd.AddCommand(newPosterGetCmd(flags, stdout, stderr))
 	cmd.AddCommand(newPosterLookupCmd(flags, stdout, stderr))
+	cmd.AddCommand(newPosterConversationsCmd(flags, stdout, stderr))
 	return cmd
 }
 

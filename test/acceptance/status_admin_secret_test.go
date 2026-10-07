@@ -12,7 +12,9 @@ package acceptance
 //     other bits), insecure (a generated short admin secret) and present
 //     (a generated strong one): CLI `recall status --json` and MCP
 //     recall_status agree field for field and both show the expected
-//     admin_secret state; the CLI table shows "admin secret: <state>";
+//     admin_secret state (with the testkit admin_secret key set, and the
+//     undeclared caller's block reading missing with no conversation
+//     row); the CLI table shows "admin secret: <state>";
 //   - for rejected and insecure, serve's output carries its fixed
 //     message once ("recall serve: <message>": the file's path and
 //     problem, or the insecure text) and the CLI's stderr carries it
@@ -178,6 +180,11 @@ func assertAdminSecretStatus(t *testing.T, ctx context.Context, srv *testkit.Ser
 			t.Errorf("%s: mode = %q; want %q", surface, st.Mode, testkit.StatusModeEnforced)
 		}
 		assertAdminSecretState(t, surface, st, want)
+		// Undeclared, in every admin-secret state: the caller block reads
+		// missing and no conversation row is shown (SR-14.2).
+		if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing || len(st.Conversations) != 0 {
+			t.Errorf("%s: %s %+v with %d rows; want state %q and no row", surface, testkit.StatusFieldCaller, st.Caller, len(st.Conversations), testkit.StatusCallerMissing)
+		}
 	}
 	t.Logf("cli and mcp agree: admin_secret %s", adminSecretStateOf(statuses[testkit.StatusSurfaceCLI]))
 
@@ -186,6 +193,8 @@ func assertAdminSecretStatus(t *testing.T, ctx context.Context, srv *testkit.Ser
 		t.Fatalf("recall status --json: %v", err)
 	}
 	testkit.AssertNoSecrets(t, "CLI status --json", cliJSON, srv.Secrets.AdminSecret)
+	assertJSONKeys(t, "CLI status --json", cliJSON, "", testkit.StatusKeysWith(testkit.StatusTopLevelKeysEveryCaller, testkit.StatusFieldConnectors))
+	assertJSONKeys(t, "CLI status --json", cliJSON, testkit.StatusFieldAdminSecret, testkit.AdminSecretKeys)
 	mcpText, err := testkit.RunMCPStatusText(ctx, srv)
 	if err != nil {
 		t.Fatalf("recall_status: %v", err)

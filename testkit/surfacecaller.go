@@ -50,8 +50,9 @@ package testkit
 //
 // # Raw outcomes
 //
-// RunCLIQueryOutcome / RunCLIAnnotateOutcome return the CLI's exit
-// code, stdout and stderr; RunMCPQueryResult / RunMCPAnnotateResult and
+// RunCLIQueryOutcome / RunCLIAnnotateOutcome, and RunCLICommandOutcome
+// for any other command (`ingest …`), return the CLI's exit code, stdout
+// and stderr; RunMCPQueryResult / RunMCPAnnotateResult and
 // the MCPCallerSession methods return the raw tool result. A refusal is
 // an outcome, not an error; the error is only for a failure to run or
 // call. Annotate targets reuse RefusalAnnotate and its argument mappers
@@ -278,14 +279,15 @@ type CLIOutcome struct {
 }
 
 // runCLIOutcome runs args and returns the outcome. A non-zero exit is an
-// outcome; the error (redacted) is for a failure to run.
+// outcome; the error (redacted) is for a failure to run, including a
+// child killed because ctx ended (cliRunErr).
 func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []string, c SurfaceCaller) (CLIOutcome, error) {
 	cmd := cliCommand(ctx, h, args, c)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	code := 0
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
 			return CLIOutcome{}, c.redactErr(fmt.Errorf("run recall %s: %w", what, err))
@@ -293,6 +295,17 @@ func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []str
 		code = ee.ExitCode()
 	}
 	return CLIOutcome{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+// cliRunErr returns err, the result of running a CLI child under ctx,
+// or ctx's error when the child failed after ctx ended: exec kills the
+// child then, and its *exec.ExitError (exit code -1, nothing on stderr)
+// would otherwise read as a rejection with empty text.
+func cliRunErr(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		return fmt.Errorf("%w (%v)", ctx.Err(), err)
+	}
+	return err
 }
 
 // RunCLIQueryOutcome runs `recall query --json` for req (declaration
@@ -315,6 +328,22 @@ func RunCLIAnnotateOutcome(ctx context.Context, h *ServeHarness, a RefusalAnnota
 		return CLIOutcome{}, err
 	}
 	return runCLIOutcome(ctx, h, "annotate", buildCLIAnnotateArgs(h.StateDir, a, caller), caller)
+}
+
+// RunCLICommandOutcome runs `recall --state-dir <h.StateDir> <caller's
+// flags> <args...>` against h and returns the raw outcome: for a command
+// with no dedicated runner, such as `ingest slack forget`. args must not
+// carry a caller declaration or --state-dir; declare the caller with
+// caller.
+func RunCLICommandOutcome(ctx context.Context, h *ServeHarness, caller SurfaceCaller, args ...string) (CLIOutcome, error) {
+	if h == nil {
+		return CLIOutcome{}, errors.New("testkit.RunCLICommandOutcome: nil harness")
+	}
+	if len(args) == 0 {
+		return CLIOutcome{}, errors.New("testkit.RunCLICommandOutcome: no command")
+	}
+	full := withCallerArgs(append([]string{"--state-dir", h.StateDir}, args...), caller)
+	return runCLIOutcome(ctx, h, args[0], full, caller)
 }
 
 // callerRoundTripper sets the mcp.PrincipalHeader of the current

@@ -31,9 +31,20 @@ package testkit
 // supervisor.children[0].backoff.delay; then mode, config_problem
 // presence and fields, such as config_problem.line, admin_secret
 // presence and admin_secret.state, and the connector health block down
-// to one entry's field, such as connectors[0].state)
+// to one entry's field, such as connectors[0].state; then the caller
+// block, such as caller.visible_conversations, and the conversation rows
+// down to one row's column, named by its reference, such as
+// conversations[ref=work:C0EXAMPLE01].snapshot.age_seconds)
 // — the SR-10.2
 // acceptance rule "reports which surface diverged" answered concretely.
+//
+// # Now-relative values
+//
+// A row's lag and its snapshot age are measured at the moment each
+// surface built its status, so two reads of the same state moments apart
+// differ by the seconds between them. They compare presence and null
+// exactly and their values within StatusAgeTolerance; every other field,
+// times included, compares exactly.
 //
 // # Raw output
 //
@@ -240,13 +251,17 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
 // (Query, Ingest, Upgrade, Supervisor, Mode, ModeWarnings,
-// ConfigProblem, AdminSecret, Connectors). The diff
-// walker below refines a DeepEqual=false verdict into the first
+// ConfigProblem, AdminSecret, Connectors, Caller, Conversations), after
+// the now-relative row values (lag, snapshot age) within
+// StatusAgeTolerance of the baseline's are taken as the baseline's. The
+// diff walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code" or
-// "supervisor.children[0].device.mig_device_index"), and inside the
-// config problem (for example "config_problem.key") — so the diagnostic
-// tells the operator exactly what to fix.
+// "supervisor.children[0].device.mig_device_index"), inside the
+// config problem (for example "config_problem.key"), and down to one
+// conversation row's column, named by the row's reference (for example
+// "conversations[ref=work:C0EXAMPLE01].stored_count") — so the
+// diagnostic tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
 		return errors.New("testkit.CheckStatusEquivalence: no statuses supplied")
@@ -265,7 +280,7 @@ func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	var lines []string
 	for _, name := range names[1:] {
 		other := statuses[name]
-		if reflect.DeepEqual(base, other) {
+		if reflect.DeepEqual(base, withinAgeTolerance(base, other)) {
 			continue
 		}
 		d := firstStatusDiff(base, other)
@@ -291,10 +306,11 @@ type statusDiff struct {
 
 // firstStatusDiff walks the availability.Status shape in JSON
 // serialization order (query, ingest, upgrade, supervisor, mode,
-// mode_warnings, config_problem, admin_secret, connectors) and returns
-// the first diverging field. Optional sub-objects are checked for
-// presence before their fields; a presence difference reports
-// "nil" / "present".
+// mode_warnings, config_problem, admin_secret, connectors, caller,
+// conversations) and returns the first diverging field. Optional
+// sub-objects are checked for presence before their fields; a presence
+// difference reports "nil" / "present". A withheld upgrade count reads
+// "withheld"; a null value reads "null".
 func firstStatusDiff(a, b availability.Status) statusDiff {
 	w := &statusDiffWalker{}
 	w.str(StatusFieldQuery+"."+StatusFieldState, string(a.Query.State), string(b.Query.State))
@@ -304,8 +320,8 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	if w.presence(StatusFieldUpgrade, a.Upgrade != nil, b.Upgrade != nil) {
 		p := StatusFieldUpgrade + "."
 		w.str(p+StatusFieldInProgress, fmt.Sprint(a.Upgrade.InProgress), fmt.Sprint(b.Upgrade.InProgress))
-		w.str(p+StatusFieldDone, fmt.Sprint(a.Upgrade.Done), fmt.Sprint(b.Upgrade.Done))
-		w.str(p+StatusFieldTotal, fmt.Sprint(a.Upgrade.Total), fmt.Sprint(b.Upgrade.Total))
+		w.str(p+StatusFieldDone, upgradeCount(a.Upgrade, a.Upgrade.Done), upgradeCount(b.Upgrade, b.Upgrade.Done))
+		w.str(p+StatusFieldTotal, upgradeCount(a.Upgrade, a.Upgrade.Total), upgradeCount(b.Upgrade, b.Upgrade.Total))
 	}
 	if w.presence(StatusFieldSupervisor, a.Supervisor != nil, b.Supervisor != nil) {
 		w.supervisor(StatusFieldSupervisor, a.Supervisor, b.Supervisor)
@@ -320,6 +336,12 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	}
 	if w.presence(StatusFieldConnectors, a.Connectors != nil, b.Connectors != nil) {
 		w.connectors(StatusFieldConnectors, a.Connectors, b.Connectors)
+	}
+	if w.presence(StatusFieldCaller, a.Caller != nil, b.Caller != nil) {
+		w.caller(StatusFieldCaller, a.Caller, b.Caller)
+	}
+	if w.presence(StatusFieldConversations, a.Conversations != nil, b.Conversations != nil) {
+		w.conversations(StatusFieldConversations, a.Conversations, b.Conversations)
 	}
 	if w.found != nil {
 		return *w.found
@@ -446,6 +468,152 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.str(p+ConnectorFieldLine, fmt.Sprint(a[i].Line), fmt.Sprint(b[i].Line))
 		w.timePtr(p+ConnectorFieldLastSuccessfulCycleAt, a[i].LastSuccessfulCycleAt, b[i].LastSuccessfulCycleAt)
 	}
+}
+
+// caller walks the caller block: its state, then the accepted caller's
+// part (present only for an accepted caller), field by field.
+func (w *statusDiffWalker) caller(path string, a, b *availability.CallerStatus) {
+	p := path + "."
+	w.quoted(p+CallerFieldState, a.State.String(), b.State.String())
+	if !w.presence(p+CallerFieldPosterID, a.CallerPoster != nil, b.CallerPoster != nil) {
+		return
+	}
+	w.quoted(p+CallerFieldPosterID, a.PosterID, b.PosterID)
+	w.nullable(p+CallerFieldName, a.Name, b.Name)
+	w.str(p+CallerFieldVisibleConversations, fmt.Sprint(a.VisibleConversations), fmt.Sprint(b.VisibleConversations))
+	w.quoted(p+CallerFieldWarning, a.Warning, b.Warning)
+}
+
+// conversations walks the conversation rows: their number, then each
+// row's reference by position, then each row's columns, named by the
+// row's reference (for example
+// "conversations[ref=work:C0EXAMPLE01].snapshot.result"). Lag and the
+// snapshot age compare within StatusAgeTolerance (ageSeconds).
+func (w *statusDiffWalker) conversations(path string, a, b []availability.ConversationStatus) {
+	w.str(path+".length", fmt.Sprint(len(a)), fmt.Sprint(len(b)))
+	for i := range a {
+		if w.found != nil {
+			return
+		}
+		w.quoted(fmt.Sprintf("%s[%d].%s", path, i, ConversationFieldRef), a[i].Ref, b[i].Ref)
+		w.conversation(conversationPath(path, a[i].Ref), a[i], b[i])
+	}
+}
+
+// conversationPath is the path of the row whose reference is ref.
+func conversationPath(path, ref string) string {
+	return fmt.Sprintf("%s[%s=%s]", path, ConversationFieldRef, ref)
+}
+
+func (w *statusDiffWalker) conversation(path string, a, b availability.ConversationStatus) {
+	p := path + "."
+	w.nullable(p+ConversationFieldName, a.Name, b.Name)
+	w.quoted(p+ConversationFieldKind, a.Kind, b.Kind)
+	s := p + ConversationFieldSnapshot + "."
+	w.quoted(s+SnapshotFieldResult, a.Snapshot.Result, b.Snapshot.Result)
+	w.nullable(s+SnapshotFieldErrorClass, a.Snapshot.ErrorClass, b.Snapshot.ErrorClass)
+	w.timePtr(s+SnapshotFieldLastAttemptAt, a.Snapshot.LastAttemptAt, b.Snapshot.LastAttemptAt)
+	w.timePtr(s+SnapshotFieldLastSuccessfulAt, a.Snapshot.LastSuccessfulAt, b.Snapshot.LastSuccessfulAt)
+	w.str(s+SnapshotFieldComplete, nullableBool(a.Snapshot.Complete), nullableBool(b.Snapshot.Complete))
+	w.ageSeconds(s+SnapshotFieldAgeSeconds, a.Snapshot.AgeSeconds, b.Snapshot.AgeSeconds)
+	w.quoted(p+ConversationFieldBackfill, a.Backfill, b.Backfill)
+	w.timePtr(p+ConversationFieldLastSyncAt, a.LastSyncAt, b.LastSyncAt)
+	w.nullable(p+ConversationFieldErrorClass, a.ErrorClass, b.ErrorClass)
+	w.str(p+ConversationFieldFetchedCount, fmt.Sprint(a.FetchedCount), fmt.Sprint(b.FetchedCount))
+	w.str(p+ConversationFieldStoredCount, fmt.Sprint(a.StoredCount), fmt.Sprint(b.StoredCount))
+	if w.presence(p+ConversationFieldLag, a.Lag != nil, b.Lag != nil) {
+		w.ageSeconds(p+ConversationFieldLag, a.Lag.Seconds, b.Lag.Seconds)
+	}
+}
+
+// nullable compares two nullable strings, rendering a nil one as
+// "null" and any other quoted.
+func (w *statusDiffWalker) nullable(path string, a, b *string) {
+	if w.found == nil && !reflect.DeepEqual(a, b) {
+		w.found = &statusDiff{path: path, a: nullableString(a), b: nullableString(b)}
+	}
+}
+
+// ageSeconds compares two now-relative values in seconds: null against
+// a value always diverges; two values diverge only when they are more
+// than StatusAgeTolerance apart.
+func (w *statusDiffWalker) ageSeconds(path string, a, b *int64) {
+	if w.found != nil {
+		return
+	}
+	if (a == nil) != (b == nil) || (a != nil && !withinAge(*a, *b)) {
+		w.found = &statusDiff{path: path, a: nullableInt(a), b: nullableInt(b)}
+	}
+}
+
+// withinAge reports whether two second counts are at most
+// StatusAgeTolerance apart.
+func withinAge(a, b int64) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d <= int64(StatusAgeTolerance/time.Second)
+}
+
+// withinAgeTolerance returns b with each row's lag and snapshot age that
+// is within StatusAgeTolerance of base's (same position, both non-null)
+// replaced by base's, so reflect.DeepEqual compares everything else
+// exactly. b itself is not modified: the rows and the replaced values
+// are copies.
+func withinAgeTolerance(base, b availability.Status) availability.Status {
+	if len(b.Conversations) == 0 {
+		return b
+	}
+	rows := append([]availability.ConversationStatus(nil), b.Conversations...)
+	for i := range rows {
+		if i >= len(base.Conversations) {
+			break
+		}
+		want := base.Conversations[i]
+		if x, y := want.Snapshot.AgeSeconds, rows[i].Snapshot.AgeSeconds; x != nil && y != nil && withinAge(*x, *y) {
+			v := *x
+			rows[i].Snapshot.AgeSeconds = &v
+		}
+		if want.Lag != nil && rows[i].Lag != nil {
+			if x, y := want.Lag.Seconds, rows[i].Lag.Seconds; x != nil && y != nil && withinAge(*x, *y) {
+				v := *x
+				rows[i].Lag = &availability.ConversationLag{Seconds: &v}
+			}
+		}
+	}
+	b.Conversations = rows
+	return b
+}
+
+// upgradeCount renders one upgrade count: "withheld" when the block
+// withholds its counts, the number otherwise.
+func upgradeCount(p *availability.UpgradeProgress, n int) string {
+	if p.CountsWithheld {
+		return "withheld"
+	}
+	return fmt.Sprint(n)
+}
+
+func nullableString(s *string) string {
+	if s == nil {
+		return "null"
+	}
+	return fmt.Sprintf("%q", *s)
+}
+
+func nullableInt(n *int64) string {
+	if n == nil {
+		return "null"
+	}
+	return fmt.Sprint(*n)
+}
+
+func nullableBool(v *bool) string {
+	if v == nil {
+		return "null"
+	}
+	return fmt.Sprint(*v)
 }
 
 // quotedList compares two string lists, rendering each as a quoted

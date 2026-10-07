@@ -35,6 +35,15 @@ package acceptance
 //     successful lookup (a partial page carrying a cursor) and one
 //     rejected lookup (name missing on a fresh lookup) return results
 //     byte-identical to the resident's.
+//   - The membership tools mirrored unchanged (SR-8.1, SR-8.7, Epic
+//     t1.4oh.wn): tools/list through the bridge holds
+//     recall_poster_conversations and recall_conversation_members (the
+//     poster-tools case above), and over the testkit status fixture a
+//     bridge declaring an accepted bot (the bridge's own declaration
+//     seam) and an HTTP session declaring the same bot return
+//     byte-identical results for one call of each: a partial
+//     poster-conversations page carrying a cursor, and a page of
+//     members.
 //
 // HONEST DETECTOR SCOPE (pinned by the task; do not overclaim):
 // pre-change, the bridge's local unknown-tool rejection and the
@@ -194,7 +203,7 @@ func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
 		for i, tool := range bridgeTools {
 			names[i] = tool.Name
 		}
-		for _, want := range []string{toolPosterList, toolPosterGet, toolPosterLookup} {
+		for _, want := range []string{toolPosterList, toolPosterGet, toolPosterLookup, toolPosterConversations, toolConversationMembers} {
 			if !slices.Contains(names, want) {
 				t.Errorf("stdio bridge tools/list = %v; missing %q", names, want)
 			}
@@ -301,6 +310,74 @@ func TestMCPStdioTransparency_PosterLookupMirrored(t *testing.T) {
 			t.Errorf("HTTP %s rejection text %q does not start with %q", toolPosterLookup, textOf(httpRes), prefix)
 		}
 		assertResultIdentity(t, toolPosterLookup, httpRes, bridgeRes)
+	})
+}
+
+// TestMCPStdioTransparency_MembershipToolsMirrored proves the bridge
+// mirrors the membership tools with no change to its mirroring logic
+// (SR-8.1): over the testkit status fixture (a connector deployment
+// whose instance never cycles, so both transports read the same state),
+// one call of each, declared as the same accepted bot on both
+// transports, returns byte-identical results. That the bridge's
+// tools/list holds both tools is asserted by
+// TestMCPStdioTransparency_PosterToolsMirrored.
+func TestMCPStdioTransparency_MembershipToolsMirrored(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
+	bot := testkit.JSONLPosterID(testkit.JSONLBotOne)
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	defer cancel()
+	http, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, testkit.CallerLiteral(bot))
+	if err != nil {
+		t.Fatalf("testkit.DialMCPHTTPCaller: %v", err)
+	}
+	t.Cleanup(func() { _ = http.Close() })
+	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareLiteral(bot))
+	m := testkit.StatusFixtureMemberships()
+	scope := testkit.MembershipScopeOf(testkit.JSONLChannelOne, testkit.JSONLDM, testkit.StatusFixtureEmptyConversation)
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+
+	t.Run("recall_poster_conversations is forwarded byte-identically", func(t *testing.T) {
+		args := map[string]any{string(core.PosterParamPosterID): human, string(core.PosterParamK): 1}
+		httpRes := callPosterTool(t, "HTTP", http.ClientSession, toolPosterConversations, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge.Session, toolPosterConversations, args)
+		if httpRes.IsError {
+			t.Fatalf("HTTP %s returned IsError=true: %s", toolPosterConversations, textOf(httpRes))
+		}
+		assertResultIdentity(t, toolPosterConversations, httpRes, bridgeRes)
+
+		// Non-vacuity: the bot's first visible conversation of the
+		// human's, with a cursor to the rest.
+		var page core.PosterConversationsPage
+		if err := json.Unmarshal([]byte(textOf(httpRes)), &page); err != nil {
+			t.Fatalf("decode %s page: %v\n--- payload ---\n%s", toolPosterConversations, err, textOf(httpRes))
+		}
+		want := m.PosterConversations(human, scope)
+		if len(page.Results) != 1 || page.Results[0].Conversation != want[0] || !page.HasMore || page.NextCursor == nil {
+			t.Errorf("%s page = %s; want %q first, with a cursor", toolPosterConversations, textOf(httpRes), want[0])
+		}
+	})
+
+	t.Run("recall_conversation_members is forwarded byte-identically", func(t *testing.T) {
+		args := map[string]any{string(core.PosterParamConversation): testkit.JSONLConversationRef(testkit.JSONLChannelOne)}
+		httpRes := callPosterTool(t, "HTTP", http.ClientSession, toolConversationMembers, args)
+		bridgeRes := callPosterTool(t, "stdio bridge", bridge.Session, toolConversationMembers, args)
+		if httpRes.IsError {
+			t.Fatalf("HTTP %s returned IsError=true: %s", toolConversationMembers, textOf(httpRes))
+		}
+		assertResultIdentity(t, toolConversationMembers, httpRes, bridgeRes)
+
+		var page core.ConversationMembersPage
+		if err := json.Unmarshal([]byte(textOf(httpRes)), &page); err != nil {
+			t.Fatalf("decode %s page: %v\n--- payload ---\n%s", toolConversationMembers, err, textOf(httpRes))
+		}
+		got := make([]string, len(page.Results))
+		for i, r := range page.Results {
+			got[i] = r.PosterID
+		}
+		if want := m.ConversationMembers(testkit.JSONLChannelOne, scope); !slices.Equal(got, want) {
+			t.Errorf("%s members = %v; want %v", toolConversationMembers, got, want)
+		}
 	})
 }
 

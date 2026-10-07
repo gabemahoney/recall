@@ -28,7 +28,9 @@ package core_test
 //     under a restricted decision) or the one "caller not recognized"
 //     value.
 //   - TestCallerGate_EveryEntryPointPassesTheDeclaration: Query,
-//     QueryPage, QueryPageStateDir, Annotate and AnnotateStateDir hand
+//     QueryPage, QueryPageStateDir, Annotate, AnnotateStateDir and the
+//     membership reads (PosterConversations, ConversationMembers and
+//     their state-dir forms, under the gated decision) hand
 //     the request's declaration and deployment to the gate: admin
 //     proceeds, a wrong secret is not recognized, and without
 //     visibility.yaml a wrong secret is refused at step 3.
@@ -524,6 +526,15 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	annotate := func(caller core.CallerDeclaration, tag string) core.AnnotateRequest {
 		return core.AnnotateRequest{Ref: core.ItemRefByID(target.ID), Tags: []string{tag}, Caller: caller}
 	}
+	// Well-formed positionals: admin's read proceeds to an empty page.
+	posterConvs := func(caller core.CallerDeclaration) core.PosterConversationsRequest {
+		poster := testkit.CallerUnknownPosterID
+		return core.PosterConversationsRequest{PosterID: &poster, Caller: caller}
+	}
+	convMembers := func(caller core.CallerDeclaration) core.ConversationMembersRequest {
+		ref := testkit.MembershipNonexistentConversationRef
+		return core.ConversationMembersRequest{Conversation: &ref, Caller: caller}
+	}
 	entries := []struct {
 		name string
 		run  func(d core.Deployment, caller core.CallerDeclaration, tag string) error
@@ -546,6 +557,24 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 		}},
 		{"AnnotateStateDir", func(d core.Deployment, caller core.CallerDeclaration, tag string) error {
 			_, err := core.AnnotateStateDir(ctx, h.StateDir, annotate(caller, tag), testkit.OpenVisibility, core.WithWriteDeployment(d))
+			return err
+		}},
+		// The membership reads take the deployment as the gated decision,
+		// as every surface passes it.
+		{"PosterConversations", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+			_, err := core.PosterConversations(ctx, h.Store, posterConvs(caller), core.GatedVisibility(d))
+			return err
+		}},
+		{"PosterConversationsStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+			_, err := core.PosterConversationsStateDir(ctx, h.StateDir, posterConvs(caller), core.GatedVisibility(d))
+			return err
+		}},
+		{"ConversationMembers", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+			_, err := core.ConversationMembers(ctx, h.Store, convMembers(caller), core.GatedVisibility(d))
+			return err
+		}},
+		{"ConversationMembersStateDir", func(d core.Deployment, caller core.CallerDeclaration, _ string) error {
+			_, err := core.ConversationMembersStateDir(ctx, h.StateDir, convMembers(caller), core.GatedVisibility(d))
 			return err
 		}},
 	}

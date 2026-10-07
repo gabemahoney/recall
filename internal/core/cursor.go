@@ -26,7 +26,9 @@ package core
 //     operation writes its own non-empty tag first in its payload. Each
 //     operation has ONE decode entry point (DecodeCursor for query,
 //     DecodePosterListCursor for the poster list,
-//     DecodePosterLookupCursor for poster name lookup); it reads the tag
+//     DecodePosterLookupCursor for poster name lookup,
+//     DecodePosterConversationsCursor and DecodeConversationMembersCursor
+//     for the two membership reads); it reads the tag
 //     before anything else and rejects a token whose tag is not its
 //     own — another operation's, a future one's, or (for every
 //     non-query operation) an absent one — as a CursorErrMalformed
@@ -39,7 +41,8 @@ package core
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
 //     byte, version mismatch, unparseable payload, wrong operation,
-//     invalid poster-list or poster-lookup contents — returns a
+//     invalid poster-list, poster-lookup or membership-read contents —
+//     returns a
 //     *CursorError with a human-readable message telling the caller to
 //     re-issue the query from page 1. Callers detect the class via
 //     errors.As so the CLI can exit non-zero with a legible message.
@@ -94,7 +97,8 @@ const (
 
 // CursorError is the typed error returned by every operation's decode
 // entry point (DecodeCursor, DecodePosterListCursor,
-// DecodePosterLookupCursor) for every decode-side failure. Msg is the
+// DecodePosterLookupCursor, DecodePosterConversationsCursor,
+// DecodeConversationMembersCursor) for every decode-side failure. Msg is the
 // human-facing message (already includes reIssueSuffix); Kind lets
 // callers switch on the class. Err, if set, is the underlying cause — a
 // stdlib error (e.g. base64.CorruptInputError, *json.SyntaxError) or,
@@ -134,6 +138,12 @@ const (
 	CursorOpPosterList CursorOp = "poster_list"
 	// CursorOpPosterLookup tags poster name-lookup cursors (SR-8.6).
 	CursorOpPosterLookup CursorOp = "poster_lookup"
+	// CursorOpPosterConversations tags poster-conversations cursors
+	// (SR-8.7).
+	CursorOpPosterConversations CursorOp = "poster_conversations"
+	// CursorOpConversationMembers tags conversation-members cursors
+	// (SR-8.7).
+	CursorOpConversationMembers CursorOp = "conversation_members"
 )
 
 // ErrCursorOperation is wrapped (as CursorError.Err) by the decode
@@ -320,6 +330,142 @@ func DecodePosterLookupCursor(token string) (*PosterLookupCursor, error) {
 // errPosterLookupCursorPayload is the decode error for a poster-lookup
 // payload no page could have issued.
 func errPosterLookupCursorPayload() *CursorError {
+	return &CursorError{
+		Kind: CursorErrMalformed,
+		Msg:  "cursor: invalid payload" + reIssueSuffix,
+	}
+}
+
+// PosterConversationsCursor is the poster-conversations cursor payload
+// (SR-8.7, SR-8.8): the chain's poster ID, resolved k and max_total, and
+// its keyset position. A continuation takes every value from here; no
+// fresh parameter is accepted alongside it. It carries no visibility,
+// caller identity, reference time or request ID (SR-12.5): every page is
+// answered under the decision of the call that presents it.
+type PosterConversationsCursor struct {
+	// PosterID is the poster whose conversations the chain lists.
+	PosterID string
+	// K and MaxTotal are the resolved page size and chain budget.
+	K        int
+	MaxTotal int
+	// Delivered is the number of entries delivered by every previous page
+	// of the chain.
+	Delivered int
+	// After is the last delivered conversation reference; the next page
+	// starts strictly after it in bytewise order.
+	After string
+}
+
+// posterConversationsCursorWire is the poster-conversations payload as
+// written: the operation tag first, then the payload's fields.
+type posterConversationsCursorWire struct {
+	Op CursorOp
+	PosterConversationsCursor
+}
+
+// EncodePosterConversationsCursor serializes a poster-conversations
+// payload, tagged CursorOpPosterConversations, into the shared wire
+// format.
+func EncodePosterConversationsCursor(p *PosterConversationsCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodePosterConversationsCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(posterConversationsCursorWire{Op: CursorOpPosterConversations, PosterConversationsCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodePosterConversationsCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodePosterConversationsCursor is the poster-conversations operation's
+// decode entry point. Besides the shared failure modes, it rejects a
+// token issued by any other operation — a discriminator-less query token
+// included — as CursorErrMalformed wrapping ErrCursorOperation, and a
+// payload whose values no poster-conversations page could have issued (k
+// outside 1..MaxK, a non-positive budget, a delivered count outside
+// 0..budget-1, a malformed poster ID, a malformed position) as
+// CursorErrMalformed.
+func DecodePosterConversationsCursor(token string) (*PosterConversationsCursor, error) {
+	var w posterConversationsCursorWire
+	if err := decodeCursorAs(token, CursorOpPosterConversations, &w); err != nil {
+		return nil, err
+	}
+	p := w.PosterConversationsCursor
+	if !membershipCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) ||
+		ValidatePosterID(p.PosterID) != nil || ValidateConversationRef(p.After) != nil {
+		return nil, errMembershipCursorPayload()
+	}
+	return &p, nil
+}
+
+// ConversationMembersCursor is the conversation-members cursor payload
+// (SR-8.7, SR-8.8): the chain's conversation reference, resolved k and
+// max_total, and its keyset position. Like PosterConversationsCursor it
+// carries no visibility, caller identity, reference time or request ID.
+type ConversationMembersCursor struct {
+	// Conversation is the conversation whose members the chain lists.
+	Conversation string
+	// K and MaxTotal are the resolved page size and chain budget.
+	K        int
+	MaxTotal int
+	// Delivered is the number of entries delivered by every previous page
+	// of the chain.
+	Delivered int
+	// After is the last delivered poster ID; the next page starts
+	// strictly after it in bytewise order.
+	After string
+}
+
+// conversationMembersCursorWire is the conversation-members payload as
+// written: the operation tag first, then the payload's fields.
+type conversationMembersCursorWire struct {
+	Op CursorOp
+	ConversationMembersCursor
+}
+
+// EncodeConversationMembersCursor serializes a conversation-members
+// payload, tagged CursorOpConversationMembers, into the shared wire
+// format.
+func EncodeConversationMembersCursor(p *ConversationMembersCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeConversationMembersCursor: nil payload")
+	}
+	tok, err := encodeCursorBody(conversationMembersCursorWire{Op: CursorOpConversationMembers, ConversationMembersCursor: *p})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeConversationMembersCursor: %w", err)
+	}
+	return tok, nil
+}
+
+// DecodeConversationMembersCursor is the conversation-members operation's
+// decode entry point, with the same rejections as
+// DecodePosterConversationsCursor: another operation's token as
+// CursorErrMalformed wrapping ErrCursorOperation, and a payload no
+// conversation-members page could have issued (bounds, a malformed
+// conversation reference, a malformed position) as CursorErrMalformed.
+func DecodeConversationMembersCursor(token string) (*ConversationMembersCursor, error) {
+	var w conversationMembersCursorWire
+	if err := decodeCursorAs(token, CursorOpConversationMembers, &w); err != nil {
+		return nil, err
+	}
+	p := w.ConversationMembersCursor
+	if !membershipCursorBoundsOK(p.K, p.MaxTotal, p.Delivered) ||
+		ValidateConversationRef(p.Conversation) != nil || ValidatePosterID(p.After) != nil {
+		return nil, errMembershipCursorPayload()
+	}
+	return &p, nil
+}
+
+// membershipCursorBoundsOK reports whether a membership-read payload's
+// page size, budget and delivered count are values a page could have
+// issued: one is issued only while the budget allows another page.
+func membershipCursorBoundsOK(k, maxTotal, delivered int) bool {
+	return k >= 1 && k <= MaxK && maxTotal >= 1 && delivered >= 0 && delivered < maxTotal
+}
+
+// errMembershipCursorPayload is the decode error for a membership-read
+// payload no page could have issued.
+func errMembershipCursorPayload() *CursorError {
 	return &CursorError{
 		Kind: CursorErrMalformed,
 		Msg:  "cursor: invalid payload" + reIssueSuffix,

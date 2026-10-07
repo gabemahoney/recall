@@ -36,9 +36,18 @@ package core
 // secrets file is never read (Deployment.LoadAdminSecret leaves an open
 // deployment unchanged). In disabled mode (Deployment.EnforcementDisabled)
 // only step 1 applies, and it cannot hold there: every call proceeds,
-// declared or not, with the explicit open decision (SR-13.1, SR-11.3). A
-// deployment that was never resolved (the zero Kind) or of an unknown kind
-// fails closed: step 4's refusal for no declaration, step 5's for any.
+// declared or not, with the explicit open decision (SR-13.1, SR-11.3);
+// step 2's compare there only decides whether the call's refusal texts
+// may carry upgrade counts. A deployment that was never resolved (the
+// zero Kind) or of an unknown kind fails closed: step 4's refusal for no
+// declaration, step 5's for any.
+//
+// The steps are the read variant of the one caller classification
+// (audience.go: classifySteps, resolveAudience), which caller-scoped
+// status shares. Besides the decision, the gate yields the caller's
+// audience, which says whether the call's availability and ingest
+// refusals may carry the upgrade counts (SR-14.2: admin and open mode
+// only).
 //
 // # Who proceeds, and what they see
 //
@@ -72,7 +81,7 @@ package core
 // Callers are trusted to declare their own identity; nothing is
 // authenticated yet. The gate is the one reader of a declaration's value
 // (CallerDeclaration.value) and of the admin secret's (config.Secret
-// .Reveal). Step 5 is resolveDeclaredCaller, the one place a non-admin
+// .Reveal). Step 5 is resolveAudience, the one place a non-admin
 // declaration is judged: a future authentication step verifies the
 // claim there, before it is resolved to a caller, without any surface
 // changing.
@@ -186,92 +195,29 @@ func (e *AccessRefusalError) Unwrap() error { return ErrAccessRefused }
 // poster is unknown. Nothing is cached between calls. Any other error is
 // a failure to read the database: the call fails, closed.
 func (d Deployment) CallerVisibilityStateDir(ctx context.Context, stateDir string, caller CallerDeclaration) (Visibility, error) {
-	vis, resolve, err := d.gateSteps(caller)
-	if !resolve {
-		return vis, err
-	}
-	var gerr error
-	if oerr := store.WithReadOnlyRecords(ctx, stateDir, func(ctx context.Context, r store.ReadOnlyRecords) error {
-		vis, gerr = d.resolveDeclaredCaller(ctx, r, caller)
-		return nil
-	}); oerr != nil {
-		return Visibility{}, fmt.Errorf("%s: %w", errCallerResolution, oerr)
-	}
-	return vis, gerr
-}
-
-// callerVisibility is the gate over recs (nil: an empty database).
-func (d Deployment) callerVisibility(ctx context.Context, recs callerRecords, caller CallerDeclaration) (Visibility, error) {
-	vis, resolve, err := d.gateSteps(caller)
-	if !resolve {
-		return vis, err
-	}
-	return d.resolveDeclaredCaller(ctx, recs, caller)
-}
-
-// gateSteps runs steps 1 to 4, which read nothing. When they decide,
-// resolve is false and vis or err is the outcome; resolve true means
-// the declaration goes on to step 5 (resolveDeclaredCaller).
-func (d Deployment) gateSteps(caller CallerDeclaration) (vis Visibility, resolve bool, err error) {
-	switch d.Kind {
-	case DeploymentOpen:
-		// Open mode: the declaration is ignored.
-		return OpenVisibility(), false, nil
-	case DeploymentConfigError:
-		// Step 1, for every caller. A config-error deployment always
-		// carries its problem; the fallback keeps a hand-built value
-		// failing closed.
-		if problem := d.configProblem(); problem != nil {
-			return Visibility{}, false, &AccessRefusalError{Text: problem.Error(), Kind: AccessRefusalConfig}
-		}
-		return Visibility{}, false, &AccessRefusalError{Text: RefusalCallerIdentityMissing, Kind: AccessRefusalConfig}
-	case DeploymentConnector:
-		// Disabled mode: only step 1 applies, and a connector
-		// deployment has no config error, so every call proceeds.
-		if d.EnforcementDisabled() {
-			return OpenVisibility(), false, nil
-		}
-		// Step 2, before any other caller check. Admin is enabled only
-		// in the present state; Secret() is the zero Secret otherwise.
-		if d.AdminSecret.Enabled() && adminSecretMatches(d.AdminSecret.Secret(), caller) {
-			return OpenVisibility(), false, nil
-		}
-		// Step 3: no visibility.yaml. Access never widens because the
-		// file is gone; admin alone proceeds.
-		if d.VisibilityConfigMissing {
-			return Visibility{}, false, &AccessRefusalError{Text: RefusalVisibilityConfigMissing, Kind: AccessRefusalVisibilityConfigMissing}
-		}
-		// Step 4.
-		if !caller.Declared() {
-			return Visibility{}, false, &AccessRefusalError{Text: RefusalCallerIdentityMissing, Kind: AccessRefusalCaller}
-		}
-		return Visibility{}, true, nil
-	default:
-		// The zero (unresolved) kind and an unknown kind fail closed:
-		// they never grant admin, open access or an accepted caller.
-		if !caller.Declared() {
-			return Visibility{}, false, &AccessRefusalError{Text: RefusalCallerIdentityMissing, Kind: AccessRefusalCaller}
-		}
-		return Visibility{}, false, &AccessRefusalError{Text: RefusalCallerNotRecognized, Kind: AccessRefusalCaller}
-	}
-}
-
-// resolveDeclaredCaller is steps 5 and 6, the one place a non-admin
-// declaration is judged, and the seam where later work authenticates the
-// claim before it is resolved. Step 5 resolves the declaration
-// (resolveCaller, SR-11.2): one refusal value for every way it is not
-// recognized. Step 6 returns an accepted caller's restricted decision
-// (callerVisibleSet, SR-12.2), with freshness measured on d's clock.
-func (d Deployment) resolveDeclaredCaller(ctx context.Context, recs callerRecords, caller CallerDeclaration) (Visibility, error) {
-	posterID := caller.value()
-	accepted, err := resolveCaller(ctx, recs, d.Config, posterID)
+	a, err := d.callerAudienceStateDir(ctx, stateDir, caller)
 	if err != nil {
 		return Visibility{}, err
 	}
-	if !accepted {
-		return Visibility{}, &AccessRefusalError{Text: RefusalCallerNotRecognized, Kind: AccessRefusalCaller}
+	return a.readOutcome()
+}
+
+// callerAudienceStateDir is the read gate's classification of caller
+// over the database of stateDir, opened read-only and only when step 5
+// needs it (see CallerVisibilityStateDir).
+func (d Deployment) callerAudienceStateDir(ctx context.Context, stateDir string, caller CallerDeclaration) (CallerAudience, error) {
+	a, resolve := d.classifySteps(caller, forRead)
+	if !resolve {
+		return a, nil
 	}
-	return callerVisibleSet(ctx, recs, d.Config, posterID, d.now())
+	var gerr error
+	if oerr := store.WithReadOnlyRecords(ctx, stateDir, func(ctx context.Context, r store.ReadOnlyRecords) error {
+		a, gerr = d.resolveAudience(ctx, r, caller, a)
+		return nil
+	}); oerr != nil {
+		return CallerAudience{}, fmt.Errorf("%s: %w", errCallerResolution, oerr)
+	}
+	return a, gerr
 }
 
 // adminSecretMatches compares the declaration with the admin secret in
@@ -313,30 +259,41 @@ func WithWriteDeployment(d Deployment) AnnotateOption {
 // withoutAccessGate clears a query's WithDeployment gate. A core entry
 // point that has already taken the gate's outcome passes it, with that
 // outcome as the decision, to the entry point it calls next, so the
-// gate runs once per call.
-func withoutAccessGate() QueryOption {
-	return func(c *queryConfig) { c.deployment = nil }
+// gate runs once per call. aud is the audience the gate classified: when
+// it withholds the upgrade counts, the query's availability refusal does
+// too (SR-14.2). A later option never undoes that.
+func withoutAccessGate(aud CallerAudience) QueryOption {
+	return func(c *queryConfig) {
+		c.deployment = nil
+		c.withholdUpgradeCounts = c.withholdUpgradeCounts || aud.withholdsUpgradeCounts()
+	}
 }
 
-// withoutWriteGate is withoutAccessGate for an annotate.
-func withoutWriteGate() AnnotateOption {
-	return func(c *annotateConfig) { c.deployment = nil }
+// withoutWriteGate is withoutAccessGate for an annotate: its ingest
+// refusal withholds the upgrade counts when aud does.
+func withoutWriteGate(aud CallerAudience) AnnotateOption {
+	return func(c *annotateConfig) {
+		c.deployment = nil
+		c.withholdUpgradeCounts = c.withholdUpgradeCounts || aud.withholdsUpgradeCounts()
+	}
 }
 
 // accessDecision is the single enforcement point. It runs every caller
 // gate a call carries against recs and returns the explicit decision the
-// call proceeds under, or the first refusal:
+// call proceeds under and the caller's audience (audience.go), or the
+// first refusal:
 //
 //   - a gated decision (GatedVisibility) is replaced by its gate's
 //     outcome;
 //   - a deployment option (WithDeployment, WithWriteDeployment) runs its
 //     gate, and the outcome narrows the decision (Visibility.narrow).
 //
-// A call with neither keeps the explicit decision it was given; the zero
-// decision then fails closed at the missing-decision check.
-func accessDecision(ctx context.Context, recs callerRecords, caller CallerDeclaration, vis Visibility, d *Deployment) (Visibility, error) {
-	return combineGates(vis, d, func(g Deployment) (Visibility, error) {
-		return g.callerVisibility(ctx, recs, caller)
+// A call with neither keeps the explicit decision it was given, with the
+// zero audience; the zero decision then fails closed at the
+// missing-decision check.
+func accessDecision(ctx context.Context, recs callerRecords, caller CallerDeclaration, vis Visibility, d *Deployment) (Visibility, CallerAudience, error) {
+	return combineGates(vis, d, func(g Deployment) (CallerAudience, error) {
+		return g.callerAudience(ctx, recs, caller)
 	})
 }
 
@@ -344,30 +301,43 @@ func accessDecision(ctx context.Context, recs callerRecords, caller CallerDeclar
 // stateDir, read-only and opened only when a gate reaches step 5
 // (CallerVisibilityStateDir), for the entry points that must refuse
 // before they open the store.
-func accessDecisionStateDir(ctx context.Context, stateDir string, caller CallerDeclaration, vis Visibility, d *Deployment) (Visibility, error) {
-	return combineGates(vis, d, func(g Deployment) (Visibility, error) {
-		return g.CallerVisibilityStateDir(ctx, stateDir, caller)
+func accessDecisionStateDir(ctx context.Context, stateDir string, caller CallerDeclaration, vis Visibility, d *Deployment) (Visibility, CallerAudience, error) {
+	return combineGates(vis, d, func(g Deployment) (CallerAudience, error) {
+		return g.callerAudienceStateDir(ctx, stateDir, caller)
 	})
 }
 
 // combineGates applies the gates of vis and d (see accessDecision), each
-// run by gate.
-func combineGates(vis Visibility, d *Deployment, gate func(Deployment) (Visibility, error)) (Visibility, error) {
+// classified by gate. The audience returned withholds whatever either
+// gate's audience withholds.
+func combineGates(vis Visibility, d *Deployment, gate func(Deployment) (CallerAudience, error)) (Visibility, CallerAudience, error) {
+	var aud CallerAudience
 	if vis.kind == visibilityGated {
-		out, err := gate(*vis.gate)
+		a, err := gate(*vis.gate)
 		if err != nil {
-			return Visibility{}, err
+			return Visibility{}, CallerAudience{}, err
 		}
-		vis = out
+		out, err := a.readOutcome()
+		if err != nil {
+			return Visibility{}, CallerAudience{}, err
+		}
+		vis, aud = out, a
 	}
 	if d != nil {
-		out, err := gate(*d)
+		a, err := gate(*d)
 		if err != nil {
-			return Visibility{}, err
+			return Visibility{}, CallerAudience{}, err
+		}
+		out, err := a.readOutcome()
+		if err != nil {
+			return Visibility{}, CallerAudience{}, err
 		}
 		vis = vis.narrow(out)
+		if aud.kind == audienceNone || a.withholdsUpgradeCounts() {
+			aud = a
+		}
 	}
-	return vis, nil
+	return vis, aud, nil
 }
 
 // CheckQueryAccessStateDir runs the access gate for a query request
@@ -386,35 +356,35 @@ func combineGates(vis Visibility, d *Deployment, gate func(Deployment) (Visibili
 // settings (WithSurface, WithQueryLogging, WithQueryLogDiagnostics) are
 // read here.
 func CheckQueryAccessStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts ...QueryOption) error {
-	_, err := checkQueryAccessStateDir(ctx, stateDir, req, vis, opts)
+	_, _, err := checkQueryAccessStateDir(ctx, stateDir, req, vis, opts)
 	return err
 }
 
 // checkQueryAccessStateDir is CheckQueryAccessStateDir, returning the
-// gate's outcome when the query may proceed.
-func checkQueryAccessStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts []QueryOption) (Visibility, error) {
+// gate's outcome and the caller's audience when the query may proceed.
+func checkQueryAccessStateDir(ctx context.Context, stateDir string, req PageRequest, vis Visibility, opts []QueryOption) (Visibility, CallerAudience, error) {
 	entry := time.Now()
 	var cfg queryConfig
 	for _, o := range opts {
 		o(&cfg)
 	}
-	out, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
+	out, aud, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, cfg.deployment)
 	var refusal *AccessRefusalError
 	if !errors.As(err, &refusal) {
-		return out, err
+		return out, aud, err
 	}
 	if !accessRefusalLogged(req, refusal, opts) || !databaseExists(stateDir) {
-		return Visibility{}, err
+		return Visibility{}, CallerAudience{}, err
 	}
 	requestID := newRequestID()
 	s, oerr := store.Open(stateDir)
 	if oerr != nil {
 		noteLogFailure(cfg.queryLogDiag, "insert", requestID, oerr)
-		return Visibility{}, err
+		return Visibility{}, CallerAudience{}, err
 	}
 	defer func() { _ = s.Close() }()
 	logAccessRefusal(ctx, s, requestID, req, refusal, opts, entry)
-	return Visibility{}, err
+	return Visibility{}, CallerAudience{}, err
 }
 
 // databaseExists reports whether stateDir holds a database file, without

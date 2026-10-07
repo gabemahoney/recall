@@ -3,20 +3,24 @@ package main
 // The secrets file's readers on the CLI (SR-15.1, SR-11.2).
 //
 // The admin secret is read by `recall serve` once at start and by the
-// CLI commands that resolve a caller (query, annotate and status) on
+// CLI commands that resolve a caller (query, annotate, status, the
+// membership reads `poster conversations` and `conversation members`, and
+// every `ingest …` command through its admin gate, admingate.go) on
 // every invocation, in a connector deployment or under a config error
-// (serve never reaches the latter: it refuses to start on one). poster,
-// ingest, mcp-stdio and supervise never read it, and in open mode
-// nothing does (core.Deployment.LoadAdminSecret returns an open
-// deployment unchanged), so open-mode output stays byte-identical
-// (SR-17). The one documented exception is the operator's `recall
+// (serve never reaches the latter: it refuses to start on one). poster
+// list, get and lookup, mcp-stdio and supervise never read it,
+// and in open mode nothing does (core.Deployment.LoadAdminSecret
+// returns an open deployment unchanged), so open-mode output stays
+// byte-identical (SR-17). The one documented exception is the operator's `recall
 // secrets check-exposure` (secrets.go), which reads the whole file in
 // any deployment to count its values and never prints one.
 //
-// Under a config error query and annotate still read the file before
-// their access gate refuses, so stderr carries the secret's message
-// line (when there is one) and then the refusal: the operator sees
-// every problem with the deployment in one run.
+// Under a config error query, annotate and the membership reads still
+// read the file before their access gate refuses, so stderr carries the
+// secret's message line (when there is one) and then the refusal: the
+// operator sees every problem with the deployment in one run. An
+// `ingest …` command likewise writes the message line before its
+// "admin caller required" refusal.
 //
 // A rejected or insecure secret is never an error: the reader writes
 // its fixed message (which names the file and the problem, never a

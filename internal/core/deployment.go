@@ -157,8 +157,9 @@ type Deployment struct {
 
 	// Clock is the clock the caller gate measures membership freshness
 	// on (membership_max_age, SR-12.3) when it builds an accepted
-	// caller's visible set. Nil is WallClock; the resolvers never set
-	// it, and tests inject one.
+	// caller's visible set, and the clock status measures a conversation
+	// row's lag and snapshot age on (SR-14.2). Nil is WallClock; the
+	// resolvers never set it, and tests inject one.
 	Clock Clock
 }
 
@@ -220,7 +221,9 @@ func (d Deployment) readsSecretsFile() bool {
 // Only the secrets file's readers call it: `recall serve` once at start
 // (always a connector or open deployment: serve refuses to start under
 // a config error), and the CLI commands that resolve a caller (query,
-// annotate, status) on every invocation. The binding writes
+// annotate, status, poster conversations, conversation members, and
+// every `ingest …` command through its admin gate, AuthorizeOperator) on
+// every invocation. The binding writes
 // AdminSecret.Message, when non-empty, to its stderr; a rejected or
 // insecure secret leaves admin disabled and is never an error.
 func (d Deployment) LoadAdminSecret(stateDir string) Deployment {

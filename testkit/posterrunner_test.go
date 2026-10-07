@@ -6,13 +6,20 @@ package testkit
 // table covers every request field with the SR-8.1 spelling rules, and
 // that the checker accepts exactly the documented per-surface
 // conventions and reports anything beyond them. The executors are
-// exercised by the acceptance tests that use them.
+// exercised by the acceptance tests that use them, apart from a CLI
+// child killed because the caller's context ended, which this file
+// proves is an error and not a rejection.
 
 import (
+	"context"
+	"errors"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 )
@@ -21,7 +28,8 @@ import (
 // PosterRequest field alone and checks it reaches each surface as
 // exactly one parameter, under a name that follows SR-8.1's conventions
 // (kebab-case flag, snake_case parameter, positional as the parameter's
-// usage form), and that the operations' parameter lists, taken
+// usage form, or the usage SR-8.1's table states: conversation's
+// <conversation-ref>), and that the operations' parameter lists, taken
 // together, name exactly the table's parameters.
 func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 	const stateDir = "/state"
@@ -67,9 +75,13 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 			spelling := spellingOf(t, core.PosterParam(name))
 			kebab := strings.ReplaceAll(name, "_", "-")
 			if spelling.Positional {
-				if spelling.CLI != "<"+kebab+">" || len(extra) != 1 || strings.HasPrefix(extra[0], "-") {
+				usage := "<" + kebab + ">"
+				if u, ok := sr81PositionalUsage[name]; ok {
+					usage = u
+				}
+				if spelling.CLI != usage || len(extra) != 1 || strings.HasPrefix(extra[0], "-") {
 					t.Errorf("positional %q (usage %q) reached the CLI as %q; want one bare argument shown as %q",
-						name, spelling.CLI, extra, "<"+kebab+">")
+						name, spelling.CLI, extra, usage)
 				}
 				return
 			}
@@ -113,6 +125,11 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 		t.Errorf("request fields reach %v; the spelling table names %v", fields, tableParams)
 	}
 }
+
+// sr81PositionalUsage are the positionals whose usage form SR-8.1's
+// table states other than as the parameter name: `recall conversation
+// members <conversation-ref>`.
+var sr81PositionalUsage = map[string]string{string(core.PosterParamConversation): "<conversation-ref>"}
 
 // TestPosterCLIArgs_FullRequest pins the argv and arguments of a
 // request that sets everything: booleans in --flag=value form (the only
@@ -193,6 +210,30 @@ func TestCheckPosterEquivalence_AcceptsOnlyTheConventions(t *testing.T) {
 			`<poster-id>: malformed poster ID "x": missing ':'`, `recall_poster_get: poster_id: malformed poster ID "x": missing ':'`)},
 		{"not found", rejection(PosterOpGet, "poster not found: work:U0EXAMPLE38", "recall_poster_get: poster not found: work:U0EXAMPLE38")},
 		{"one result", map[string]PosterResult{"cli": success()["cli"]}},
+		{"membership: malformed reference, <conversation-ref> vs conversation", rejection(PosterOpMembers,
+			`<conversation-ref>: malformed conversation reference "x": missing ':'`,
+			`recall_conversation_members: conversation: malformed conversation reference "x": missing ':'`)},
+		{"membership: positional and bounds named as offenders", rejection(PosterOpConversations,
+			"--cursor is exclusive with fresh-query parameters; remove: <poster-id>, --k, --max-total",
+			"recall_poster_conversations: cursor is exclusive with fresh-query parameters; remove: poster_id, k, max_total")},
+		{"membership: bound", rejection(PosterOpMembers, "--k: must be >= 1 (got 0)", "recall_conversation_members: k must be >= 1 (got 0)")},
+		{"membership: caller refusal is bare on MCP", rejection(PosterOpConversations, core.RefusalCallerNotRecognized, core.RefusalCallerNotRecognized)},
+		{"membership: missing declaration is bare on MCP", rejection(PosterOpMembers, core.RefusalCallerIdentityMissing, core.RefusalCallerIdentityMissing)},
+		{"membership: missing visibility.yaml is bare on MCP", rejection(PosterOpMembers, core.RefusalVisibilityConfigMissing, core.RefusalVisibilityConfigMissing)},
+		{"membership: disabled-mode warning before a CLI page", func() map[string]PosterResult {
+			r := success()
+			c, m := r["cli"], r["mcp"]
+			c.Op, m.Op, c.ErrText = PosterOpConversations, PosterOpConversations, PosterDisabledModeWarning
+			r["cli"], r["mcp"] = c, m
+			return r
+		}()},
+		{"membership: disabled-mode warning before a CLI rejection", func() map[string]PosterResult {
+			r := rejection(PosterOpMembers, "--cursor: "+reissue, "recall_conversation_members: cursor: "+reissue)
+			c := r["cli"]
+			c.ErrText = PosterDisabledModeWarning + "\n" + c.ErrText
+			r["cli"] = c
+			return r
+		}()},
 	}
 	for _, tc := range passing {
 		t.Run("passes/"+tc.name, func(t *testing.T) {
@@ -274,6 +315,31 @@ func TestCheckPosterEquivalence_AcceptsOnlyTheConventions(t *testing.T) {
 			return r
 		}(), "cli", "stdout"},
 		{"flag inside a longer word is not a name", rejection(PosterOpList, "--kx: bad", "recall_poster_list: kx: bad"), "mcp", "first difference"},
+		{"JSON divergence names the field", func() map[string]PosterResult {
+			page := func(name string) string {
+				return `{"results": [{"poster_id": "work:U0EXAMPLE01", "current_name": "` + name + `", "is_bot": true, "gone": null}], "has_more": false, "more_beyond_budget": false}`
+			}
+			return map[string]PosterResult{
+				"cli": {Surface: StatusSurfaceCLI, Op: PosterOpMembers, Output: []byte(page("a") + "\n")},
+				"mcp": {Surface: StatusSurfaceMCP, Op: PosterOpMembers, Output: []byte(page("b"))},
+			}
+		}(), "mcp", `at field "results[0].current_name"`},
+		{"bare caller refusal on an open record read", rejection(PosterOpList, core.RefusalCallerNotRecognized, core.RefusalCallerNotRecognized), "mcp", "prefix"},
+		{"bare text that is no caller refusal", rejection(PosterOpMembers, "k: must be >= 1 (got 0)", "k: must be >= 1 (got 0)"), "mcp", "prefix"},
+		{"disabled-mode warning on an open record read", func() map[string]PosterResult {
+			r := success()
+			c := r["cli"]
+			c.ErrText = PosterDisabledModeWarning
+			r["cli"] = c
+			return r
+		}(), "cli", "stderr"},
+		{"membership CLI page with another stderr line", func() map[string]PosterResult {
+			r := success()
+			c, m := r["cli"], r["mcp"]
+			c.Op, m.Op, c.ErrText = PosterOpConversations, PosterOpConversations, PosterDisabledModeWarning+"\nwarning"
+			r["cli"], r["mcp"] = c, m
+			return r
+		}(), "cli", "stderr"},
 	}
 	for _, tc := range failing {
 		t.Run("reports/"+tc.name, func(t *testing.T) {
@@ -327,4 +393,52 @@ func spellingOf(t *testing.T, p core.PosterParam) PosterParamSpelling {
 	}
 	t.Fatalf("no spelling for %q", p)
 	return PosterParamSpelling{}
+}
+
+// sleepBinary writes a stand-in for the recall binary that sleeps far
+// past the test's deadline. exec replaces the shell, so killing the
+// child closes its output and the run returns at once.
+func sleepBinary(t *testing.T) string {
+	t.Helper()
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("look up sleep: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "recall-sleep")
+	writeStandIn(t, path, "#!/bin/sh\nexec "+sleep+" 300\n")
+	return path
+}
+
+// TestCLIPosterRunners_ContextEndIsAnError proves both CLI poster
+// runners report a child killed because ctx ended as an error wrapping
+// ctx's error, not as a rejection (exec's exit -1 with nothing on
+// stderr), while a child that exits non-zero under a live ctx is still
+// a rejection result.
+func TestCLIPosterRunners_ContextEndIsAnError(t *testing.T) {
+	t.Parallel()
+	req := PosterRequest{Op: PosterOpConversations, PosterID: "p"}
+	runners := map[string]func(context.Context, *ServeHarness, PosterRequest) (PosterResult, error){
+		"RunCLIPoster": RunCLIPoster,
+		"RunCLIPosterCaller": func(ctx context.Context, h *ServeHarness, req PosterRequest) (PosterResult, error) {
+			return RunCLIPosterCaller(ctx, h, req, SurfaceCaller{})
+		},
+	}
+	for name, run := range runners {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			r, err := run(ctx, &ServeHarness{StateDir: t.TempDir(), BinPath: sleepBinary(t)}, req)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("child killed at the deadline: result %+v, err %v; want an error wrapping %v", r, err, context.DeadlineExceeded)
+			}
+
+			live, cancelLive := context.WithTimeout(context.Background(), time.Minute)
+			defer cancelLive()
+			r, err = run(live, &ServeHarness{StateDir: t.TempDir(), BinPath: echoBinary(t, "RECALL_TESTKIT_UNSET_"+randomCallerHex(t, 4))}, req)
+			if err != nil || !r.Rejected() || r.ExitCode != 3 || r.ErrText == "" {
+				t.Errorf("child exiting 3 under a live ctx: exit %d, text %q, err %v; want a rejection result with exit 3 and its stderr", r.ExitCode, r.ErrText, err)
+			}
+		})
+	}
 }

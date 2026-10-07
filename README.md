@@ -86,11 +86,14 @@ runs, with a one-shot backfill on first start; both require Slack
 credentials. Connector instances declared in `connectors.yaml` at the root of
 the state directory (the `jsonl` kind reads a file in recall's JSONL format)
 run inside `recall serve` on a fixed cycle. Once any instance has been
-configured, the state directory is a connector deployment: every query and
-annotate is scoped to the declared caller by `visibility.yaml` at the root
-of the state directory (see Caller declaration below), while
-`recall status`, `recall poster list`, `recall poster get`,
-`recall poster lookup` and their MCP tools keep working for every caller.
+configured, the state directory is a connector deployment: every query,
+annotate and membership read (`recall poster conversations`,
+`recall conversation members`) is scoped to the declared caller by
+`visibility.yaml` at the root of the state directory (see Caller declaration
+below). `recall status` answers every caller but shows each one only the
+conversations it can see, `recall poster list`, `recall poster get`,
+`recall poster lookup` and their MCP tools keep working for every caller, and
+the `recall ingest …` commands run only as admin.
 
 An edit to `connectors.yaml` or `visibility.yaml` reaches `recall serve` only
 after serve is restarted; one-shot CLI commands apply it on their next
@@ -121,27 +124,31 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   sets it.
 - In open mode (no connector instance configured) the flags are accepted and
   ignored.
-- In a connector deployment, a declared bot's query and annotate see only
-  the conversations its poster is currently a member of, plus the grants and
-  minus the denies in `visibility.yaml`. The admin caller sees everything.
+- In a connector deployment, a declared bot's query, annotate, membership
+  reads and status see only the conversations its poster is currently a
+  member of, plus the grants and minus the denies in `visibility.yaml`. The
+  admin caller sees everything.
   No declaration is refused with `caller identity missing`. A declaration
   is refused with `caller not recognized` when it is none of these:
   - the poster ID of a known bot of a configured instance that is not gone;
   - the poster ID of a human listed in `visibility.yaml`'s `human_callers`.
 
-  While `visibility.yaml` is absent, every non-admin query (message read)
-  and annotate is refused with `visibility config missing`; poster reads are
-  never refused.
+  While `visibility.yaml` is absent, every non-admin query (message read),
+  annotate and membership read is refused with `visibility config missing`;
+  poster reads are never refused, and status always answers.
 - `enforce: false` in `visibility.yaml` turns enforcement off: every caller
-  sees everything, and `recall query`, the poster reads and `recall serve`
-  print a warning on stderr while `recall status` shows `mode: disabled`.
+  sees everything, and `recall query`, the poster and membership reads and
+  `recall serve` print a warning on stderr while `recall status` shows
+  `mode: disabled`. The `recall ingest …` commands still run only as admin.
 - The poster reads (`recall poster list`, `recall poster get`,
   `recall poster lookup` and their MCP tools) accept a declaration and ignore
   it in either mode: poster records are public, so they are never refused for
   who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
-  holds the admin secret from recall's secrets file. The admin secret never
-  goes on the command line, so never use `--principal` for it.
+  holds the admin secret from recall's secrets file, to read everything, to
+  see every conversation and the upgrade progress in `recall status`, and
+  to run the `recall ingest …` commands. The admin secret never goes on the
+  command line, so never use `--principal` for it.
 
 ## Privacy and limits
 
@@ -149,7 +156,9 @@ Poster records are not private: poster existence, IDs, names, name history and
 the bot and gone flags are returned to every caller alike by `recall poster
 list`, `recall poster get`, `recall poster lookup` and their MCP tools,
 whatever the caller declares, and visibility protects only message content and
-conversation membership.
+conversation membership: `recall poster conversations` and
+`recall conversation members` answer only within the caller's visible
+conversations.
 
 In a connector deployment each declared bot sees only the conversations it is
 a member of. This prevents inadvertent cross-bot visibility; it is not a

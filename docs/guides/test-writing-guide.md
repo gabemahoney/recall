@@ -54,13 +54,46 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   runners, or `RunPoster` for both, with `CheckPosterEquivalence`, for
   every poster operation: `PosterOpList`, `PosterOpGet` and
   `PosterOpLookup`, whose request carries `Name` and `Exact` and whose
-  decoded page is `PosterResult.LookupPage`; `PosterResult.NextCursor()`
-  returns the resume cursor of a list or lookup page; the
+  decoded page is `PosterResult.LookupPage`, and the membership reads
+  `PosterOpConversations` (request `PosterID`, decoded page
+  `PosterResult.ConversationsPage`) and `PosterOpMembers` (request
+  `Conversation`, decoded page `PosterResult.MembersPage`), for which
+  `PosterOp.IsMembership` is true; declare the caller of a membership
+  read with the caller siblings `RunCLIPosterCaller`/`RunMCPPosterCaller`;
+  `PosterResult.NextCursor()` returns the resume cursor of a list,
+  lookup or membership page, and `PosterResult.MembershipKeys()` and
+  `PosterResult.MembershipPaging()` a membership page's entry keys and
+  its `has_more` and `more_beyond_budget`; the
   poster name tables `PosterParamSpellings` and `PosterOperations` map each
   CLI flag, positional and command to its MCP parameter and tool) so
   both surfaces are asserted equivalent, not through one surface only
   (see
   [engineering-best-practices.md — Surface parity](../architecture/engineering-best-practices.md)).
+- **Status shapes come from the testkit key sets.** Every new status
+  field or block gets its key constants and key sets in
+  `testkit/status_shapes.go` and is walked by `CheckStatusEquivalence`
+  (`testkit/statusrunner.go`); no test asserts a status shape ad hoc.
+  Key sets are per caller tier (`StatusTopLevelKeysRefused`,
+  `StatusTopLevelKeysAccepted`, `StatusTopLevelKeysAdmin`,
+  `StatusTopLevelKeysDisabledRows`, the config-problem and
+  visibility-config-missing caller sets, `StatusTopLevelKeysOpenMode`),
+  with the caller block's (`CallerKeysStateOnly`, `CallerKeysAccepted`,
+  `CallerKeysAcceptedZeroVisible`), the rows' (`ConversationKeysAccepted`,
+  `ConversationKeysAdmin`, `ConversationSnapshotKeys`) and the upgrade
+  object's (`UpgradeProgressKeys`, `UpgradeProgressKeysRedacted`);
+  compose a deployment's extra blocks with `StatusKeysWith`, never by
+  hand. Caller-scoped status is asserted per tier through the status
+  runners' caller siblings (below), usually over the connector-deployment
+  status fixture (`testkit.StartStatusDeployment`). Admin-only fields
+  (row `lag`, upgrade done and total) are asserted present for admin and
+  absent for every other tier, and the caller-scoped keys
+  (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot
+  age are compared across surfaces within `StatusAgeTolerance`, which
+  `CheckStatusEquivalence` applies; every other value compares exactly.
+  In process, a status test scopes `core.Status` with the audience
+  `core.Deployment.StatusAudience` builds on a resolved deployment, and
+  injects the time `lag` and snapshot age are measured at through
+  `core.Deployment.Clock`.
 - **Caller declarations go through the runners.** In capability, parity
   and refusal tests, never hand-build a `--principal` flag, a child
   environment or the MCP principal header. The exception is a test whose
@@ -78,7 +111,8 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   (`RunCLIPosterCaller`, `RunMCPPosterCaller`). Tests that inspect a full
   outcome, accepted or refused, use the raw-outcome runners
   (`RunCLIQueryOutcome`, `RunCLIAnnotateOutcome`, `RunMCPQueryResult`,
-  `RunMCPAnnotateResult`); a session whose header changes between
+  `RunMCPAnnotateResult`, and `RunCLICommandOutcome` for a CLI command
+  with no dedicated runner, such as `ingest slack forget`); a session whose header changes between
   calls uses `DialMCPHTTPCaller` and `MCPCallerSession.SetCaller`. The
   mapping per surface and the redaction contract (runner errors show
   `CallerRedactionMarker`; raw outcomes are unredacted) are in the
@@ -199,8 +233,8 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   a new one.
 - **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
   test that calls `core.Query`, `core.QueryPage`,
-  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`,
-  `core.Status` or `serve.ForgetSlackChannel` with the open
+  `core.QueryPageStateDir`, `core.Annotate`, `core.AnnotateStateDir`
+  or `serve.ForgetSlackChannel` with the open
   decision passes `testkit.OpenVisibility`, never its own
   `core.OpenVisibility()`. Visibility tests build restricted and empty
   decisions only through `core.RestrictedVisibility`, with conversation
@@ -244,7 +278,22 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   harness (`testkit/visibility_matrix_harness.go`):
   `testkit.StartVisibilityMatrix` with `testkit.MatrixRosterGroups`
   for one deployment per roster group, and the deployment's `Query`,
-  `QueryPages`, `Annotate`, `Posters` and `Status` runners.
+  `QueryPages`, `Annotate`, `Posters`, `PosterOn`, `PosterPages` and
+  `Status` runners. Membership expectations come from
+  `testkit/membership_expectations.go` (`testkit.MatrixMemberships` and
+  each roster entry's `MembershipScope`), never from hand-written
+  lists; in-process membership tests seed a store with
+  `testkit.SeedMemberships` (`testkit/membership_seed.go`).
+- **Every new visibility-sensitive read path joins the matrix.** Any
+  read whose answer depends on the caller's visible set (a message
+  read, a membership read, caller-scoped status, a future poster
+  filter) adds a leg to `test/acceptance/visibility_matrix_test.go`.
+  Each leg covers a zero-visible caller (an accepted caller with an
+  empty visible set, which must get empty results, never everything)
+  and, where the path names a conversation or item, compares the
+  caller's output for an invisible target with its output for a
+  nonexistent one, byte for byte (apart from a `request_id`) on both
+  surfaces.
 - **Secrets are generated at run time and never shown (SR-15.1,
   SR-15.2).** Every admin secret a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong

@@ -1,7 +1,8 @@
 package main
 
-// Scope: the `recall poster list|get|lookup` CLI binding (SR-8.1,
-// SR-8.3–SR-8.6), driven in-process through Execute against state
+// Scope: the `recall poster list|get|lookup|conversations` and `recall
+// conversation members` CLI bindings (SR-8.1, SR-8.3–SR-8.7), driven
+// in-process through Execute against state
 // directories loaded with the testkit poster-paging fixture (in-process
 // JSONL cycles of the `work` and `home` instances) or, for lookup, the
 // testkit name-lookup fixture:
@@ -35,6 +36,17 @@ package main
 //     list; the table shows every candidate's ID, matched name, current
 //     marker, current name, two-decimal score and kind, then the shared
 //     pagination trailer.
+//   - `recall poster conversations <poster-id>` and `recall conversation
+//     members <conversation-ref>` (SR-8.7), over the JSONL main fixture
+//     in a disabled-mode connector deployment (every caller sees
+//     everything, so no declaration is needed, and every read writes the
+//     disabled-mode warning on stderr): each table shows the same entries
+//     as --json, in order (reference, current name, kind, first and last
+//     seen; poster ID, current name, bot and gone flags), and ends in
+//     the shared pagination trailer, a continuation and a budget-cut
+//     page included; the trailer test covers both renderers; a
+//     continuation naming the positional, --k or --max-total is rejected
+//     naming every offender in CLI spelling.
 //
 // Not here: rejection classes (rejection_classify_test.go), filter and
 // paging semantics (internal/core/poster_read_test.go,
@@ -43,7 +55,10 @@ package main
 // internal/core), the cursor codec (internal/core/cursor_test.go), and
 // cross-surface parity, cursor binding across surfaces, availability
 // and the no-query-log check (test/acceptance). The MCP tools are
-// internal/mcp's.
+// internal/mcp's. Membership visibility and refusals are the matrix's
+// (test/acceptance/visibility_matrix_test.go), membership value
+// semantics internal/core's, and the membership commands' secrets-file
+// reads cmd/recall/secrets_readers_test.go's.
 //
 // Every test uses isolateConnectorCLI: the state directories carry
 // connector instance data, so nothing may reach a live chunker.
@@ -398,8 +413,9 @@ func TestPosterCLI_JSONIsCoreStructVerbatim(t *testing.T) {
 // TestPaginationTrailer_QueryAndPosterTablesPrintTheSameLines pins the
 // trailer bytes byte-exactly on every paged table, for each terminal
 // state: `recall query`'s renderer (unchanged by the trailer's
-// extraction, its request-id footer still last), the poster list
-// renderer and the poster lookup renderer print the same lines.
+// extraction, its request-id footer still last), the poster list,
+// poster lookup, poster conversations and conversation members renderers
+// print the same lines.
 func TestPaginationTrailer_QueryAndPosterTablesPrintTheSameLines(t *testing.T) {
 	cursor := "resume-token"
 	requestID := "req-0001"
@@ -445,6 +461,26 @@ func TestPaginationTrailer_QueryAndPosterTablesPrintTheSameLines(t *testing.T) {
 			}
 			if got := l.String(); !strings.HasSuffix(got, tc.want) || strings.Count(got, "\n--- ") != 1 {
 				t.Errorf("poster lookup table:\n%q\nwant it to end in exactly\n%q", got, tc.want)
+			}
+
+			var c bytes.Buffer
+			if err := renderPosterConversationsTable(&c, &core.PosterConversationsPage{
+				Results: []core.PosterConversation{}, HasMore: tc.hasMore, NextCursor: tc.cursor, MoreBeyondBudget: tc.moreBeyondBudget,
+			}); err != nil {
+				t.Fatalf("renderPosterConversationsTable: %v", err)
+			}
+			if got := c.String(); !strings.HasSuffix(got, tc.want) || strings.Count(got, "\n--- ") != 1 {
+				t.Errorf("poster conversations table:\n%q\nwant it to end in exactly\n%q", got, tc.want)
+			}
+
+			var m bytes.Buffer
+			if err := renderConversationMembersTable(&m, &core.ConversationMembersPage{
+				Results: []core.ConversationMember{}, HasMore: tc.hasMore, NextCursor: tc.cursor, MoreBeyondBudget: tc.moreBeyondBudget,
+			}); err != nil {
+				t.Fatalf("renderConversationMembersTable: %v", err)
+			}
+			if got := m.String(); !strings.HasSuffix(got, tc.want) || strings.Count(got, "\n--- ") != 1 {
+				t.Errorf("conversation members table:\n%q\nwant it to end in exactly\n%q", got, tc.want)
 			}
 		})
 	}
@@ -1129,5 +1165,220 @@ func TestPosterCLI_LookupTableMatchesJSON(t *testing.T) {
 	}
 	if !sawCurrent || !sawPast || !sawNoCurrentName {
 		t.Fatalf("rows covered: current %v, past-name match %v, no current name %v; want all", sawCurrent, sawPast, sawNoCurrentName)
+	}
+}
+
+// ---------------------------------------------------------------------
+// recall poster conversations, recall conversation members
+// ---------------------------------------------------------------------
+
+// membershipStatePS returns a state directory holding the JSONL main
+// fixture as a disabled-mode connector deployment (its instance
+// disabled, so nothing cycles), and its current memberships.
+func membershipStatePS(t *testing.T) (string, testkit.MembershipSet) {
+	t.Helper()
+	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+	if err := h.Close(); err != nil {
+		t.Fatalf("testkit.Handle.Close: %v", err)
+	}
+	testkit.ConnectorsSingleDisabled(h.JSONL.Path).Write(t, h.StateDir)
+	testkit.VisibilityDisabled().Write(t, h.StateDir)
+	m := testkit.MatrixMemberships()
+	// Only the main fixture: no admin-only population is loaded.
+	delete(m, testkit.JSONLNeverSnapshottedConversation)
+	return h.StateDir, m
+}
+
+// runMembershipOKPS runs `recall --state-dir <dir> <args...>` in the
+// disabled-mode deployment, requiring exit 0 and stderr exactly the
+// disabled-mode warning line, and returns stdout.
+func runMembershipOKPS(t *testing.T, stateDir string, args ...string) string {
+	t.Helper()
+	code, stdout, stderr := run(t, append([]string{"--state-dir", stateDir}, args...)...)
+	if code != 0 || stderr != testkit.PosterDisabledModeWarning+"\n" {
+		t.Fatalf("recall %v: exit %d, stderr %q; want exit 0 and the disabled-mode warning", args, code, stderr)
+	}
+	return stdout
+}
+
+// membershipCommandPS is one membership command of the table tests: its
+// argv, the header cells of its table, and its --json page decoded as
+// table rows, keys and cursor.
+type membershipCommandPS struct {
+	name   string
+	args   []string
+	header []string
+	want   []string
+	decode func(t *testing.T, stdout string) (rows [][]string, keys []string, hasMore bool, cursor *string, moreBeyondBudget bool)
+}
+
+func membershipCommandsPS(m testkit.MembershipSet) []membershipCommandPS {
+	human := testkit.JSONLPosterID(testkit.JSONLHuman)
+	return []membershipCommandPS{
+		{
+			name:   "poster_conversations",
+			args:   []string{"poster", "conversations", human},
+			header: []string{"CONVERSATION", "CURRENT NAME", "KIND", "FIRST SEEN", "LAST SEEN"},
+			want:   m.PosterConversations(human, testkit.MembershipScopeAll()),
+			decode: func(t *testing.T, stdout string) ([][]string, []string, bool, *string, bool) {
+				t.Helper()
+				var page core.PosterConversationsPage
+				if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+					t.Fatalf("poster conversations --json: %v (%q)", err, stdout)
+				}
+				var rows [][]string
+				var keys []string
+				for _, c := range page.Results {
+					rows = append(rows, []string{c.Conversation, nameCellPS(c.CurrentName), c.Kind,
+						c.FirstSeen.UTC().Format(time.RFC3339), c.LastSeen.UTC().Format(time.RFC3339)})
+					keys = append(keys, c.Conversation)
+				}
+				return rows, keys, page.HasMore, page.NextCursor, page.MoreBeyondBudget
+			},
+		},
+		{
+			name:   "conversation_members",
+			args:   []string{"conversation", "members", testkit.JSONLConversationRef(testkit.JSONLChannelOne)},
+			header: []string{"ID", "CURRENT NAME", "BOT", "GONE"},
+			want:   m.ConversationMembers(testkit.JSONLChannelOne, testkit.MembershipScopeAll()),
+			decode: func(t *testing.T, stdout string) ([][]string, []string, bool, *string, bool) {
+				t.Helper()
+				var page core.ConversationMembersPage
+				if err := json.Unmarshal([]byte(stdout), &page); err != nil {
+					t.Fatalf("conversation members --json: %v (%q)", err, stdout)
+				}
+				var rows [][]string
+				var keys []string
+				for _, mb := range page.Results {
+					rows = append(rows, []string{mb.PosterID, nameCellPS(mb.CurrentName), triStatePS(mb.IsBot), triStatePS(mb.Gone)})
+					keys = append(keys, mb.PosterID)
+				}
+				return rows, keys, page.HasMore, page.NextCursor, page.MoreBeyondBudget
+			},
+		},
+	}
+}
+
+// TestMembershipCLI_TableMatchesJSON pins that each membership table
+// shows the same entries, in the same order and with the same values,
+// as --json for the same invocation, and ends in the shared trailer for
+// that page: a final page, a page with more, a budget-cut page and a
+// continuation.
+func TestMembershipCLI_TableMatchesJSON(t *testing.T) {
+	isolateConnectorCLI(t)
+	stateDir, m := membershipStatePS(t)
+	for _, cmd := range membershipCommandsPS(m) {
+		t.Run(cmd.name, func(t *testing.T) {
+			if len(cmd.want) < 3 {
+				t.Fatalf("setup: %d entries; the paged cases need at least 3", len(cmd.want))
+			}
+			_, _, _, cursor, _ := cmd.decode(t, runMembershipOKPS(t, stateDir, append(slices.Clone(cmd.args), "--json", "--k", "2")...))
+			if cursor == nil {
+				t.Fatal("setup: page 1 at --k 2 carries no cursor")
+			}
+			cases := []struct {
+				name string
+				args []string
+				want []string
+			}{
+				{"final_page", cmd.args, cmd.want},
+				{"page_with_more", append(slices.Clone(cmd.args), "--k", "2"), cmd.want[:2]},
+				{"budget_reached", append(slices.Clone(cmd.args), "--max-total", "2"), cmd.want[:2]},
+				{"continuation", []string{cmd.args[0], cmd.args[1], "--cursor", *cursor}, cmd.want[2:min(4, len(cmd.want))]},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					rows, keys, hasMore, next, overrun := cmd.decode(t, runMembershipOKPS(t, stateDir, append(slices.Clone(tc.args), "--json")...))
+					if !slices.Equal(keys, tc.want) {
+						t.Fatalf("--json entries %q; want %q", keys, tc.want)
+					}
+					table := runMembershipOKPS(t, stateDir, tc.args...)
+					trailer := wantTrailerPS(hasMore, next, overrun)
+					body, ok := strings.CutSuffix(table, trailer)
+					if !ok {
+						t.Fatalf("table:\n%s\nwant it to end in the trailer %q", table, trailer)
+					}
+					lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+					if got := tableCellSepPS.Split(lines[0], -1); !slices.Equal(got, cmd.header) {
+						t.Fatalf("header cells %q; want %q", got, cmd.header)
+					}
+					if len(lines)-1 != len(rows) {
+						t.Fatalf("table has %d rows, --json %d entries:\n%s", len(lines)-1, len(rows), table)
+					}
+					for i, want := range rows {
+						if got := tableCellSepPS.Split(strings.TrimRight(lines[i+1], " "), -1); !slices.Equal(got, want) {
+							t.Errorf("row %d cells %q; want %q", i, got, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMembershipCLI_CursorRejectsFreshInputs pins that a membership
+// continuation names every fresh input set beside --cursor, in CLI
+// spelling and the fixed order (positional, --k, --max-total), whatever
+// the argv order and even at a flag's default value, while --json and
+// --state-dir are never offenders.
+func TestMembershipCLI_CursorRejectsFreshInputs(t *testing.T) {
+	isolateConnectorCLI(t)
+	stateDir, m := membershipStatePS(t)
+	for _, cmd := range membershipCommandsPS(m) {
+		t.Run(cmd.name, func(t *testing.T) {
+			_, _, _, cursor, _ := cmd.decode(t, runMembershipOKPS(t, stateDir, append(slices.Clone(cmd.args), "--json", "--k", "2")...))
+			if cursor == nil {
+				t.Fatal("setup: page 1 at --k 2 carries no cursor")
+			}
+			positional, usage := cmd.args[2], "<poster-id>"
+			if cmd.name == "conversation_members" {
+				usage = "<conversation-ref>"
+			}
+			tests := []struct {
+				name      string
+				fresh     []string
+				offenders string
+			}{
+				{name: "positional", fresh: []string{positional}, offenders: usage},
+				{name: "k_at_default", fresh: []string{"--k", strconv.Itoa(core.DefaultK)}, offenders: "--k"},
+				{name: "max_total_at_default", fresh: []string{"--max-total", strconv.Itoa(core.DefaultMaxTotal)}, offenders: "--max-total"},
+				{name: "all_three_in_reverse_argv_order", fresh: []string{"--max-total", "5", "--k", "2", positional}, offenders: usage + ", --k, --max-total"},
+			}
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					args := append([]string{cmd.args[0], cmd.args[1], "--json", "--cursor", *cursor, "--state-dir", stateDir}, tc.fresh...)
+					stderr := runPosterFailPS(t, stateDir, args...)
+					want := "recall: --cursor is exclusive with fresh-query parameters; remove: " + tc.offenders + "\n"
+					if stderr != want {
+						t.Errorf("stderr %q; want %q", stderr, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// membershipCallerHelpPS is the caller paragraph both membership
+// commands' --help carry: the SR-11.3 caller gate's refusals.
+const membershipCallerHelpPS = "Declare the caller with --principal or --principal-env. In a connector deployment " +
+	"with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every " +
+	"caller but admin is refused with \"visibility config missing\". While a recall config file is invalid, " +
+	"every caller is refused, admin included.\n"
+
+// TestMembershipCLI_HelpStatesCallerGate pins the caller paragraph in
+// the --help of both `recall poster conversations` and `recall
+// conversation members`.
+func TestMembershipCLI_HelpStatesCallerGate(t *testing.T) {
+	isolate(t)
+	for _, args := range [][]string{{"poster", "conversations"}, {"conversation", "members"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			code, stdout, stderr := run(t, append(args, "--help")...)
+			if code != 0 {
+				t.Fatalf("recall %s --help: exit %d, stderr %q", strings.Join(args, " "), code, stderr)
+			}
+			if !strings.Contains(stdout, membershipCallerHelpPS) {
+				t.Fatalf("recall %s --help lacks the caller paragraph:\n%s", strings.Join(args, " "), stdout)
+			}
+		})
 	}
 }

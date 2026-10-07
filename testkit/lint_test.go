@@ -207,6 +207,12 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllVisibilityMatrixLiterals {
 		set[s] = struct{}{}
 	}
+	// SR-18.3: the connector-deployment status fixture
+	// (status_fixture.go): its empty conversation's ID. Its name carries
+	// the JSONL name stem, already listed.
+	for _, s := range AllStatusFixtureLiterals {
+		set[s] = struct{}{}
+	}
 	// SR-18.2: poster-paging fixture IDs, names and conversation tokens
 	// (poster_paging_fixture.go). The distinctive native IDs, the
 	// message-ID and bulk-ID prefixes, the shared name stem and the
@@ -251,6 +257,11 @@ func buildDenySet(t *testing.T) []string {
 		set[s] = struct{}{}
 	}
 	for _, s := range AllPosterFilterTextLiterals {
+		set[s] = struct{}{}
+	}
+	// SR-18.2: the membership seed (membership_seed.go). Its native IDs,
+	// bulk prefixes and name stem; never a generic instance name.
+	for _, s := range AllMembershipSeedLiterals {
 		set[s] = struct{}{}
 	}
 

@@ -32,7 +32,8 @@ package mcp
 // # Shared rejection-recorder fixture (SR-9.4)
 //
 // enforcementDeps counts every core-closure invocation (query, annotate,
-// status, poster list, poster get, poster lookup) and additionally captures every
+// status, poster list, poster get, poster lookup, poster conversations,
+// conversation members) and additionally captures every
 // RecordRejection call so
 // in-package tests can assert pre-core rejection recording without a real
 // store: rejectionCalls counts them and rejections holds the full row
@@ -82,13 +83,15 @@ type rejectionRecord struct {
 // default, so every tool's enforcement case can assert the same
 // short-circuit.
 //
-// The poster closures also capture the request they received
-// (posterListReqs / posterGetIDs / posterLookupReqs), and their results
-// are overridable per test through posterList / posterGet / posterLookup:
-// a non-nil override is consulted at call time (after the counter and
-// capture), so a test may set it after building the session. A nil
-// override returns an empty page / a bare record carrying the requested
-// ID / an empty lookup page.
+// The poster and membership closures also capture the request they
+// received (posterListReqs / posterGetIDs / posterLookupReqs /
+// posterConversationsReqs / conversationMembersReqs), and their results
+// are overridable per test through posterList / posterGet / posterLookup /
+// posterConversations / conversationMembers: a non-nil override is
+// consulted at call time (after the counter and capture), so a test may
+// set it after building the session. A nil override returns an empty page
+// / a bare record carrying the requested ID / an empty lookup page / an
+// empty membership page.
 //
 // It also captures every Deps.RecordRejection call (SR-9.4): rejectionCalls
 // counts them and rejections holds the full row. These fields are populated
@@ -103,12 +106,19 @@ type enforcementDeps struct {
 	posterGetCalls    int
 	posterLookupCalls int
 
-	posterListReqs   []core.PosterListRequest
-	posterGetIDs     []string
-	posterLookupReqs []core.PosterLookupRequest
-	posterList       PosterListFunc
-	posterGet        PosterGetFunc
-	posterLookup     PosterLookupFunc
+	posterConversationsCalls int
+	conversationMembersCalls int
+
+	posterListReqs          []core.PosterListRequest
+	posterGetIDs            []string
+	posterLookupReqs        []core.PosterLookupRequest
+	posterConversationsReqs []core.PosterConversationsRequest
+	conversationMembersReqs []core.ConversationMembersRequest
+	posterList              PosterListFunc
+	posterGet               PosterGetFunc
+	posterLookup            PosterLookupFunc
+	posterConversations     PosterConversationsFunc
+	conversationMembers     ConversationMembersFunc
 
 	rejectionCalls int
 	rejections     []rejectionRecord
@@ -117,13 +127,15 @@ type enforcementDeps struct {
 // coreCalls is the total number of core-closure invocations across every
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
-	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls
+	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
+		d.posterConversationsCalls + d.conversationMembersCalls
 }
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d",
-		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls)
+	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d",
+		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
+		d.posterConversationsCalls, d.conversationMembersCalls)
 }
 
 // baseDeps builds the always-non-nil handler closures shared by both the
@@ -141,7 +153,7 @@ func (d *enforcementDeps) baseDeps() Deps {
 			d.annotateCalls++
 			return core.AnnotateResult{}, nil
 		},
-		Status: func(context.Context) availability.Status {
+		Status: func(context.Context, core.CallerDeclaration) availability.Status {
 			d.statusCalls++
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
@@ -171,6 +183,22 @@ func (d *enforcementDeps) baseDeps() Deps {
 				return d.posterLookup(ctx, req)
 			}
 			return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
+		},
+		PosterConversations: func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+			d.posterConversationsCalls++
+			d.posterConversationsReqs = append(d.posterConversationsReqs, req)
+			if d.posterConversations != nil {
+				return d.posterConversations(ctx, req)
+			}
+			return &core.PosterConversationsPage{Results: []core.PosterConversation{}}, nil
+		},
+		ConversationMembers: func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+			d.conversationMembersCalls++
+			d.conversationMembersReqs = append(d.conversationMembersReqs, req)
+			if d.conversationMembers != nil {
+				return d.conversationMembers(ctx, req)
+			}
+			return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
 		},
 	}
 }
@@ -260,9 +288,12 @@ func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforceme
 //
 // The recall_query txet case IS the canonical bug repro: {"txet": "..."}
 // must NOT degrade to a browse success. The poster cases pin SR-8.1's
-// boundary for recall_poster_list, recall_poster_get and
-// recall_poster_lookup: an identity-shaped argument (`caller`) is an
-// unknown property like any other, since no poster tool takes one.
+// boundary for recall_poster_list, recall_poster_get,
+// recall_poster_lookup and the membership reads
+// recall_poster_conversations and recall_conversation_members: an
+// identity-shaped argument (`caller`, `principal`) is an unknown property
+// like any other, since no poster tool takes one (the membership reads'
+// caller is declared out of band, never as an argument).
 func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -381,6 +412,48 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 			args:     map[string]any{"name": mcpTestLookupName, "k": "5"},
 			property: string(core.PosterParamK),
 		},
+		{
+			name:     "recall_poster_conversations/identity-argument",
+			tool:     posterConversationsToolName,
+			args:     map[string]any{"poster_id": mcpTestPosterID, "caller": mcpTestPosterIDOther},
+			property: "caller",
+		},
+		{
+			name:     "recall_poster_conversations/poster-id-number",
+			tool:     posterConversationsToolName,
+			args:     map[string]any{"poster_id": 42},
+			property: string(core.PosterParamPosterID),
+		},
+		{
+			name:     "recall_poster_conversations/k-string",
+			tool:     posterConversationsToolName,
+			args:     map[string]any{"poster_id": mcpTestPosterID, "k": "5"},
+			property: string(core.PosterParamK),
+		},
+		{
+			name:     "recall_poster_conversations/cursor-number",
+			tool:     posterConversationsToolName,
+			args:     map[string]any{"cursor": 7},
+			property: string(core.PosterParamCursor),
+		},
+		{
+			name:     "recall_conversation_members/identity-argument",
+			tool:     conversationMembersToolName,
+			args:     map[string]any{"conversation": mcpTestConversationRef, "principal": mcpTestPosterID},
+			property: "principal",
+		},
+		{
+			name:     "recall_conversation_members/conversation-number",
+			tool:     conversationMembersToolName,
+			args:     map[string]any{"conversation": 42},
+			property: string(core.PosterParamConversation),
+		},
+		{
+			name:     "recall_conversation_members/max-total-string",
+			tool:     conversationMembersToolName,
+			args:     map[string]any{"conversation": mcpTestConversationRef, "max_total": "100"},
+			property: string(core.PosterParamMaxTotal),
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -462,7 +535,10 @@ func TestMCPEnforcement_EnumViolationRejectedAtBoundary(t *testing.T) {
 //   - recall_poster_get with a well-formed poster_id, and
 //   - recall_poster_lookup with every fresh parameter, and with a cursor
 //     alone (name is required only on a fresh lookup, which the handler,
-//     not the schema, enforces).
+//     not the schema, enforces), and
+//   - recall_poster_conversations and recall_conversation_members with
+//     every fresh parameter, and with a cursor alone (the positional is
+//     required only on a fresh request, which the handler enforces).
 //
 // If the validator over-rejected (e.g. treated {} or a browse as a
 // violation), these would flip to IsError and the handlers would never run.
@@ -548,6 +624,38 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 			}
 			if rec.posterLookupCalls != 1 {
 				t.Fatalf("PosterLookupFunc invoked %d times on a valid call; want 1", rec.posterLookupCalls)
+			}
+		})
+	}
+
+	membership := []struct {
+		name  string
+		tool  string
+		args  map[string]any
+		calls func(rec *enforcementDeps) int
+	}{
+		{"recall_poster_conversations/every-fresh-parameter", posterConversationsToolName,
+			map[string]any{"poster_id": mcpTestPosterID, "k": 10, "max_total": 20},
+			func(rec *enforcementDeps) int { return rec.posterConversationsCalls }},
+		{"recall_poster_conversations/cursor-alone", posterConversationsToolName,
+			map[string]any{"cursor": "opaque"},
+			func(rec *enforcementDeps) int { return rec.posterConversationsCalls }},
+		{"recall_conversation_members/every-fresh-parameter", conversationMembersToolName,
+			map[string]any{"conversation": mcpTestConversationRef, "k": 10, "max_total": 20},
+			func(rec *enforcementDeps) int { return rec.conversationMembersCalls }},
+		{"recall_conversation_members/cursor-alone", conversationMembersToolName,
+			map[string]any{"cursor": "opaque"},
+			func(rec *enforcementDeps) int { return rec.conversationMembersCalls }},
+	}
+	for _, tc := range membership {
+		t.Run(tc.name, func(t *testing.T) {
+			session, rec := newEnforcementSession(t)
+			res := callTool(t, session, tc.tool, tc.args)
+			if res.IsError {
+				t.Fatalf("valid %s must succeed; got IsError=true payload=%s", tc.tool, textOfResult(res))
+			}
+			if n := tc.calls(rec); n != 1 || rec.coreCalls() != 1 {
+				t.Fatalf("%s closure invoked %d times on a valid call (all closures: %s); want exactly its own, once", tc.tool, n, rec.describeCoreCalls())
 			}
 		})
 	}

@@ -3,8 +3,9 @@
 Complete caller-facing reference for the two `recall` surfaces: the CLI and the
 MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
 Both surfaces share one implementation (SR-7.1): every operation — query,
-annotate, status and the poster reads — executes through one core package;
-the bindings only parse arguments and render results.
+annotate, status, the poster reads and the membership reads — executes
+through one core package; the bindings only parse arguments and render
+results.
 
 recall is designed to be used by LLM agents, via a skill: agents call the MCP
 tools directly, or invoke the CLI from a skill's shell commands. The REST
@@ -39,8 +40,11 @@ with the exceptions noted:
 ### Caller declaration
 
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
-Only `recall query`, `recall annotate` and `recall mcp-stdio` use the
-declaration; every other command that accepts the flags ignores them.
+These commands use the declaration: `recall query`, `recall annotate`,
+`recall status`, the membership reads `recall poster conversations` and
+`recall conversation members`, every `recall ingest …` command, and
+`recall mcp-stdio`, which forwards it. Every other command that accepts the
+flags ignores them.
 
 ```
 recall query "release status" --principal work:U0EXAMPLE01
@@ -71,12 +75,19 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   install step
   [`recall install visibility-config`](#recall-install-visibility-config-cli-only-install-step)
   rejects them with the same text.
-- **Open and disabled mode ignore them.** Without connectors, and in a
-  connector deployment whose `visibility.yaml` says `enforce: false`, the
-  flags are accepted and have no effect. In an enforced
-  [connector deployment](#connector-deployments) the declaration decides
-  whether a message read or an annotate proceeds and what it sees (see
-  [The access gate](#the-access-gate) and [Read scoping](#read-scoping)).
+- **Open mode ignores them.** Without connectors the flags are accepted and
+  have no effect on any command.
+- **In a connector deployment** the declaration decides:
+  - whether a message read, an annotate or a membership read proceeds and
+    what it sees, when enforcement is on (see [The access gate](#the-access-gate),
+    [Read scoping](#read-scoping) and
+    [Membership filtering](#membership-filtering)); with `enforce: false`
+    (disabled mode) these accept and ignore it;
+  - what `recall status` shows, in either mode and under a config problem
+    (see [Caller-scoped status](#caller-scoped-status));
+  - whether a `recall ingest …` command runs, in either mode and under a
+    config problem: only admin may run one (see
+    [`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
 
 On MCP the same declaration travels as a request header, never as a tool
 argument (see [MCP tools](#mcp-tools)). This carrier difference is a recorded
@@ -99,8 +110,10 @@ text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
 the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
-The poster reads are not queries and write no `query_log` rows (see
-[Poster availability and logging](#poster-availability-and-logging)).
+The poster reads and the membership reads are not queries and write no
+`query_log` rows (see
+[Poster availability and logging](#poster-availability-and-logging) and
+[Membership availability and logging](#membership-availability-and-logging)).
 
 The same gate governs rejection logging: caller-error rejections on both
 surfaces are recorded to the `invocation_log` table under `RECALL_QUERY_LOG`,
@@ -190,9 +203,10 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
 attaches to the resident process at `127.0.0.1:<--mcp-port>` and re-serves that
 MCP session over its own stdin/stdout, so a standard stdio MCP client drives the
-same six tools against live resident state. The tool set is mirrored verbatim
-from the resident process at attach time, so the poster tools are mirrored like
-every other tool; the bridge carries no tool logic of its own.
+same eight tools against live resident state. The tool set is mirrored verbatim
+from the resident process at attach time, so the poster and membership tools
+are mirrored like every other tool; the bridge carries no tool logic of its
+own.
 
 | Flag | Default | Notes |
 |------|---------|-------|
@@ -209,10 +223,14 @@ header goes only to the configured loopback endpoint,
 declaration (a poster ID or the admin secret) is never carried to another
 host or port. The model driving the bridge over stdio never sees the header and cannot set or
 change it: no tool takes an identity argument. A bridge with no declaration
-starts normally and sends no header: the poster tools and `recall_status`
-work, and in an enforced [connector deployment](#connector-deployments)
-with valid config and `visibility.yaml` present, `recall_query` and
-`recall_annotate` return `caller identity missing`.
+starts normally and sends no header: `recall_poster_list`,
+`recall_poster_get`, `recall_poster_lookup` and `recall_status` work
+(status shows service-level health only in an enforced connector deployment
+or under a config problem), and in
+an enforced [connector deployment](#connector-deployments) with valid config
+and `visibility.yaml` present, `recall_query`, `recall_annotate`,
+`recall_poster_conversations` and `recall_conversation_members` return
+`caller identity missing`.
 A declaration that cannot be sent as a header value is refused at start,
 before anything is dialled, with exit 1 and (as `cli_validation`):
 
@@ -863,13 +881,17 @@ predicate). No GPU work is involved; the index update is synchronous.
 
 ```
 recall status [--json] [--state-dir <path>]
+              [--principal <id> | --principal-env <VAR>]
 ```
 
 Report SR-8 availability of the query and ingest paths. Exits 0 whatever
 the paths' states; a down path is data, not an error. Status never refuses: it
 keeps working in a [connector deployment](#connector-deployments) and under a
 config problem, and reports both
-([Connector deployment status](#connector-deployment-status)).
+([Connector deployment status](#connector-deployment-status)). There, what it
+shows also depends on the [declared caller](#caller-declaration)
+([Caller-scoped status](#caller-scoped-status)); in open mode the
+declaration is ignored.
 
 Output (table mode):
 
@@ -880,11 +902,18 @@ ingest  not_operational  ingest tail unavailable
 upgrade: re-embedded 42 of 1000
 ```
 
-The upgrade progress line is present only when an upgrade is in progress.
+The upgrade progress line is present only when an upgrade is in progress. The
+counts (`re-embedded X of Y`, here and in the reasons) reach only admin and
+open mode; every other caller in a connector deployment or under a config
+problem sees `upgrade: in progress` and the bare reason `upgrade in progress`,
+in status and in query and annotate refusals (see
+[Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)). The line also reads
+`upgrade: in progress` while the total is still 0.
 
 | Flag | Notes |
 |------|-------|
 | `--json` | Emit the `availability.Status` struct as JSON. |
+| `--principal <id>`, `--principal-env <VAR>` | Global flags: the [caller](#caller-declaration) whose view status shows in a connector deployment or under a config problem ([Caller-scoped status](#caller-scoped-status)). Ignored in open mode. |
 
 JSON shape:
 
@@ -896,7 +925,10 @@ JSON shape:
 }
 ```
 
-The `upgrade` field is omitted when no upgrade is in progress.
+The `upgrade` field is omitted when no upgrade is in progress. For a caller
+the counts are withheld from, it carries `in_progress` alone, with no `done`
+or `total` key (see
+[Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)).
 
 A one-shot `recall status` invocation has no live Slack tail, so where the
 tail signal applies the ingest path reports `not_operational` /
@@ -910,11 +942,13 @@ Slack tail is [not configured](../operator/upgrade-and-availability.md#when-the-
 In a [connector deployment](#connector-deployments), or under a config
 problem (an invalid `connectors.yaml` or `visibility.yaml`, a missing
 `connectors.yaml` while the database holds instance data, or a pair that
-breaks the cross-file rule), status adds up to five elements. In open mode
-none of them appears and the output is exactly as described above. They
-carry no conversation, poster or member identity and no secret, so every
-caller sees the same. Status never writes the disabled-mode warning on
-stderr; it carries it in its output.
+breaks the cross-file rule), status adds up to five service-level elements.
+In open mode none of them appears and the output is exactly as described
+above. They carry no conversation, poster or member identity and no secret,
+so every caller sees the same. Status also adds a caller block and the
+conversation rows that caller may see, described in
+[Caller-scoped status](#caller-scoped-status). Status never writes the
+disabled-mode warning on stderr; it carries it in its output.
 
 - **Mode.** `enforced` or `disabled` in a connector deployment;
   `undetermined` under a config problem. Table: a `mode: <mode>` line after
@@ -949,7 +983,8 @@ with a recent successful cycle is healthy. The exact texts are in
 [Reason strings](../operator/upgrade-and-availability.md#reason-strings).
 
 Table mode, for instance `work` stopped at a malformed line 8 for more than 5
-minutes, with no Slack tail [configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured):
+minutes, with no Slack tail [configured](../operator/upgrade-and-availability.md#when-the-legacy-slack-tail-is-configured),
+for a caller that declares nothing:
 
 ```
 PATH    STATE            REASON
@@ -959,6 +994,7 @@ mode: enforced
 admin secret: present
 CONNECTOR  STATE             LINE  LAST_SUCCESSFUL_CYCLE
 work       malformed_source  8     2026-10-05T20:25:01Z
+caller: missing
 ```
 
 The same status in JSON:
@@ -983,7 +1019,10 @@ The same status in JSON:
       "line": 8,
       "last_successful_cycle_at": "2026-10-05T20:25:01Z"
     }
-  ]
+  ],
+  "caller": {
+    "state": "missing"
+  }
 }
 ```
 
@@ -1044,10 +1083,10 @@ and the JSON excerpt:
 | `config_problem.pair_file` | Cross-file rule only: the path of `visibility.yaml`. |
 | `config_problem.pair_key` | Cross-file rule only: `membership_max_age`. |
 | `config_problem.pair_line` | Cross-file rule only: the 1-based line of `membership_max_age`. Absent when the key is unset. |
-| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query and annotate refusals show (`visibility config missing` for that condition). |
+| `config_problem.message` | The one-line problem text: the same text `recall serve`'s startup refusal and the query, annotate and membership-read refusals show (`visibility config missing` for that condition). |
 | `admin_secret` | Present in a connector deployment and under a config problem; absent in open mode. |
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. The CLI reads the secrets file on every invocation; `recall_status` reports what `recall serve` read at start. |
-| `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. The last key. |
+| `connectors` | Present only in a connector deployment with an enabled instance whose health could be read. Followed only by `caller` and `conversations` ([Caller-scoped status](#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
 | `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until the instance's first cycle finishes. |
 | `connectors[].line` | For `malformed_source` only: the 1-based line of the bad record. |
@@ -1093,6 +1132,226 @@ A configuration with several problems reports one: `connectors.yaml` first,
 then `visibility.yaml`, then the pair. The schemas are in the operator setup
 guide: [`connectors.yaml`](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)
 and [`visibility.yaml`](../operator/setup.md#3d-visibilityyaml).
+
+#### Caller-scoped status
+
+In a [connector deployment](#connector-deployments), and under a config
+problem, what status shows depends on the
+[declared caller](#caller-declaration): the `--principal` or
+`--principal-env` flag on the CLI, the `X-Recall-Principal` header on MCP.
+Every caller sees the service-level health: the path states and reasons,
+whether an upgrade is in progress, the
+[supervisor block](#supervisor-block), and the five elements of
+[Connector deployment status](#connector-deployment-status). Status then
+adds a caller block for every caller, and conversation rows for some:
+
+| Caller | Caller block (`caller.state`) | Conversation rows | Admin-only fields |
+|--------|-------------------------------|-------------------|-------------------|
+| Declares nothing | `missing` | None | Withheld |
+| Declares anything that is not admin or an accepted caller | `not_recognized` | None | Withheld |
+| An [accepted caller](#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Withheld |
+| [Admin](#admin) | `admin` | Every row, also under a config problem | Shown: `lag` and the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) |
+
+- **Refused or undeclared callers see service-level health only.** A
+  declaration reads `not_recognized` when it is not an accepted caller
+  (step 5 of [The access gate](#the-access-gate)), when `visibility.yaml`
+  is missing, and under a config problem. A wrong admin secret reads
+  `not_recognized`, byte-identical to an unknown poster ID; status names no
+  cause.
+- **Disabled mode** (`enforce: false`): every caller that is not admin,
+  declared or not, sees every row, with the columns an accepted caller
+  sees. Its caller block reports what its declaration would be with
+  enforcement on: `missing`, `not_recognized`, or `accepted` with the
+  number of rows shown.
+- **Open mode:** status ignores the declaration and adds no caller block
+  and no row. Open-mode status is unchanged apart from the
+  [supervisor block](#supervisor-block).
+- **Status always answers.** It exits 0 for every caller and never refuses
+  on identity or configuration; the caller decides only what it shows.
+
+The CLI table prints the caller block after the connector table and before
+the supervisor block: `caller: <state>`, for an accepted caller followed by
+`, poster <poster-id>, name <name>, visible conversations <n>` (`-` for a
+poster with no current name), and then `caller warning: <warning>` when the
+block carries the warning. The conversation table follows: one row per
+conversation, with `-` for an absent value, times in RFC 3339 and ages as
+whole seconds (`120s`). `LAST_SNAPSHOT` is the last successful snapshot.
+The `LAG` column appears only for admin.
+
+For accepted caller `work:U0EXAMPLE01`, a member of three conversations, one
+of them still backfilling, the table adds after the connector table:
+
+```
+caller: accepted, poster work:U0EXAMPLE01, name Example Bot, visible conversations 3
+CONVERSATION      NAME             KIND             SNAPSHOT  SNAPSHOT_ERROR  COMPLETE  LAST_SNAPSHOT         SNAPSHOT_AGE  BACKFILL     LAST_SYNC             ERROR  FETCHED  STORED
+work:C0EXAMPLE01  example-channel  public_channel   ok        -               true      2026-10-05T11:58:00Z  120s          complete     2026-10-05T11:59:30Z  -      120      120
+work:C0EXAMPLE02  example-private  private_channel  ok        -               true      2026-10-05T11:58:00Z  120s          in_progress  -                     -      0        0
+work:C0EXAMPLE03  -                dm               ok        -               true      2026-10-05T11:58:00Z  120s          complete     2026-10-05T11:59:30Z  -      14       14
+```
+
+The same status in JSON:
+
+```json
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "operational"
+  },
+  "mode": "enforced",
+  "admin_secret": {
+    "state": "present"
+  },
+  "connectors": [
+    {
+      "name": "work",
+      "state": "backfilling",
+      "last_successful_cycle_at": "2026-10-05T11:59:30Z"
+    }
+  ],
+  "caller": {
+    "state": "accepted",
+    "poster_id": "work:U0EXAMPLE01",
+    "name": "Example Bot",
+    "visible_conversations": 3
+  },
+  "conversations": [
+    {
+      "ref": "work:C0EXAMPLE01",
+      "name": "example-channel",
+      "kind": "public_channel",
+      "snapshot": {
+        "result": "ok",
+        "error_class": null,
+        "last_attempt_at": "2026-10-05T11:58:00Z",
+        "last_successful_at": "2026-10-05T11:58:00Z",
+        "complete": true,
+        "age_seconds": 120
+      },
+      "backfill": "complete",
+      "last_sync_at": "2026-10-05T11:59:30Z",
+      "error_class": null,
+      "fetched_count": 120,
+      "stored_count": 120
+    },
+    {
+      "ref": "work:C0EXAMPLE02",
+      "name": "example-private",
+      "kind": "private_channel",
+      "snapshot": {
+        "result": "ok",
+        "error_class": null,
+        "last_attempt_at": "2026-10-05T11:58:00Z",
+        "last_successful_at": "2026-10-05T11:58:00Z",
+        "complete": true,
+        "age_seconds": 120
+      },
+      "backfill": "in_progress",
+      "last_sync_at": null,
+      "error_class": null,
+      "fetched_count": 0,
+      "stored_count": 0
+    },
+    {
+      "ref": "work:C0EXAMPLE03",
+      "name": null,
+      "kind": "dm",
+      "snapshot": {
+        "result": "ok",
+        "error_class": null,
+        "last_attempt_at": "2026-10-05T11:58:00Z",
+        "last_successful_at": "2026-10-05T11:58:00Z",
+        "complete": true,
+        "age_seconds": 120
+      },
+      "backfill": "complete",
+      "last_sync_at": "2026-10-05T11:59:30Z",
+      "error_class": null,
+      "fetched_count": 14,
+      "stored_count": 14
+    }
+  ]
+}
+```
+
+An accepted caller that can see no conversation gets no rows and the
+warning:
+
+```
+caller: accepted, poster work:U0EXAMPLE04, name -, visible conversations 0
+caller warning: this caller sees no conversation
+```
+
+```json
+"caller": {
+  "state": "accepted",
+  "poster_id": "work:U0EXAMPLE04",
+  "name": null,
+  "visible_conversations": 0,
+  "warning": "this caller sees no conversation"
+}
+```
+
+Admin's view of the same deployment differs in its caller block and in
+having a row for every included conversation, each with `lag`. Fragments of
+admin's JSON: the caller block, then the end of the `work:C0EXAMPLE01` and
+`work:C0EXAMPLE02` rows:
+
+```json
+"caller": {
+  "state": "admin"
+}
+```
+
+```json
+"fetched_count": 120,
+"stored_count": 120,
+"lag": 95
+```
+
+```json
+"fetched_count": 0,
+"stored_count": 0,
+"lag": null
+```
+
+| Field | Meaning |
+|-------|---------|
+| `caller` | Present in a connector deployment and under a config problem; absent in open mode. |
+| `caller.state` | `missing`, `not_recognized`, `accepted` or `admin`. |
+| `caller.poster_id` | Accepted callers only: the poster ID, from recall's poster record, never the declared value. |
+| `caller.name` | Accepted callers only: the poster's current name; `null` when it has none. |
+| `caller.visible_conversations` | Accepted callers only: the number of conversation rows shown. |
+| `caller.warning` | Accepted callers with no row only: `this caller sees no conversation`. Absent otherwise. |
+| `conversations` | The rows the caller may see, sorted bytewise by `ref`. Absent when there are none. |
+| `conversations[].ref` | The conversation reference, `<instance>:<native-conversation-id>`. |
+| `conversations[].name` | Its current name; `null` when unknown. |
+| `conversations[].kind` | `public_channel`, `private_channel`, `dm` or `group_dm`. |
+| `conversations[].snapshot.result` | The last membership snapshot attempt: `never` (none made), `ok` or `failed`. |
+| `conversations[].snapshot.error_class` | A failed attempt's error class; `null` otherwise. |
+| `conversations[].snapshot.last_attempt_at` | The last attempt's time; `null` when none was made. |
+| `conversations[].snapshot.last_successful_at` | The last successful snapshot's time; `null` when none succeeded. |
+| `conversations[].snapshot.complete` | Whether the last successful snapshot was complete; `null` when none succeeded. |
+| `conversations[].snapshot.age_seconds` | Seconds since the last successful snapshot; `null` when none succeeded. |
+| `conversations[].backfill` | `in_progress` (including before the first sync) or `complete`. |
+| `conversations[].last_sync_at` | The last successful sync; `null` when the conversation never synced. |
+| `conversations[].error_class` | The error class of the conversation's last failed sync; `null` when its last sync step did not fail. |
+| `conversations[].fetched_count` | Distinct messages fetched from the source and not since seen deleted. |
+| `conversations[].stored_count` | Items stored for the conversation. Once backfill is complete it equals `fetched_count` unless something was lost. |
+| `conversations[].lag` | Admin only: seconds from the conversation's newest stored item's timestamp to the status call, never capped; `null` when nothing is stored. Absent for every other caller. |
+
+- **Which conversations have rows.** Only conversations a connector
+  instance currently includes, sorted bytewise by reference. A grant for a
+  conversation that is not included adds no row and no count.
+- **Every key but `lag` is on every row**, with `null` for an unknown or
+  absent value. Times are UTC, to the second.
+- **The same rows on both surfaces.** Rows are read from durable state that
+  `recall serve` writes, on every call, so `recall status` and
+  `recall_status` report the same rows for the same state directory, also
+  while serve is down. `recall_status` resolves the caller against serve's
+  start-time `visibility.yaml` and admin secret, the CLI against the files
+  at that invocation.
 
 #### Supervisor block
 
@@ -1432,20 +1691,160 @@ Rejections and their texts are in [Poster errors](#poster-errors).
 
 ---
 
+### `recall poster conversations`
+
+```
+recall poster conversations <poster-id> [--k <n>] [--max-total <n>]
+                            [--json] [--state-dir <path>]
+                            [--principal <id> | --principal-env <VAR>]
+recall poster conversations --cursor <token> [--json] [--state-dir <path>]
+                            [--principal <id> | --principal-env <VAR>]
+```
+
+List the conversations where a poster is a current member, within the
+conversations the caller can see (admin: all), sorted by conversation
+reference ascending (bytewise). Unlike the poster records, membership is
+protected: who sees what is in
+[Membership filtering](#membership-filtering), and the entry is described
+in [Poster conversation entry](#poster-conversation-entry).
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<poster-id>` positional | `poster_id` | — | Required without `--cursor`. `<instance>:<native-id>`, for example `work:U0EXAMPLE01`. A malformed ID is rejected; an unknown poster gives an empty page. |
+| `--k <n>` | `k` | `25` | Page size, max `1000`. |
+| `--max-total <n>` | `max_total` | `100` | Delivery budget across the cursor chain. |
+| `--cursor <token>` | `cursor` | — | Resume token from a prior poster-conversations page. Exclusive with `<poster-id>` and every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster-conversations listing (see [Cursor binding](#cursor-binding)). |
+| `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration) the answer is scoped to. Allowed alongside `--cursor`. |
+
+Paging follows the [Shared pagination contract](#shared-pagination-contract).
+`--json` emits the page verbatim: `{results, has_more, more_beyond_budget,
+cursor?}`, where each element of `results` is a
+[poster conversation entry](#poster-conversation-entry). The page carries no
+`total_matching` and no `request_id`. The bytes are those
+[`recall_poster_conversations`](#recall_poster_conversations) returns, plus
+one final newline.
+
+The table has one row per conversation: `CONVERSATION`, `CURRENT NAME` (`-`
+when unknown), `KIND`, `FIRST SEEN` and `LAST SEEN` (RFC 3339, UTC). It ends
+with the pagination trailer line `recall query` prints (the same lines as
+[`recall poster list`](#recall-poster-list)), and has no `request_id`
+footer:
+
+```
+CONVERSATION      CURRENT NAME     KIND             FIRST SEEN            LAST SEEN
+work:C0EXAMPLE01  example-channel  public_channel   2026-10-01T09:00:00Z  2026-10-05T11:58:00Z
+work:C0EXAMPLE02  example-private  private_channel  2026-10-03T09:30:00Z  2026-10-05T11:58:00Z
+
+--- (no more results)
+```
+
+Rejections and refusals are in [Membership errors](#membership-errors).
+
+---
+
+### `recall conversation members`
+
+```
+recall conversation members <conversation-ref> [--k <n>] [--max-total <n>]
+                            [--json] [--state-dir <path>]
+                            [--principal <id> | --principal-env <VAR>]
+recall conversation members --cursor <token> [--json] [--state-dir <path>]
+                            [--principal <id> | --principal-env <VAR>]
+```
+
+List the current members of a conversation the caller can see (admin: any),
+sorted by poster ID ascending (bytewise). A conversation the caller cannot
+see and a conversation that does not exist give the same empty page (see
+[Membership filtering](#membership-filtering)); the entry is described in
+[Conversation member entry](#conversation-member-entry).
+
+| Argument or flag | MCP parameter | Default | Notes |
+|------------------|---------------|---------|-------|
+| `<conversation-ref>` positional | `conversation` | — | Required without `--cursor`. `<instance>:<native-conversation-id>`, for example `work:C0EXAMPLE01`. A malformed reference is rejected. |
+| `--k <n>` | `k` | `25` | Page size, max `1000`. |
+| `--max-total <n>` | `max_total` | `100` | Delivery budget across the cursor chain. |
+| `--cursor <token>` | `cursor` | — | Resume token from a prior conversation-members page. Exclusive with `<conversation-ref>` and every flag above (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a conversation-members listing (see [Cursor binding](#cursor-binding)). |
+| `--json` | — | Off | Emit the page as JSON instead of a table. CLI rendering only; allowed alongside `--cursor`. |
+| `--state-dir <path>` | — | See operator setup guide | Global flag; allowed alongside `--cursor`. |
+| `--principal <id>`, `--principal-env <VAR>` | — | None | Global flags: the [caller](#caller-declaration) the answer is scoped to. Allowed alongside `--cursor`. |
+
+Paging follows the [Shared pagination contract](#shared-pagination-contract).
+`--json` emits the page verbatim: `{results, has_more, more_beyond_budget,
+cursor?}`, where each element of `results` is a
+[conversation member entry](#conversation-member-entry). The page carries no
+`total_matching` and no `request_id`. The bytes are those
+[`recall_conversation_members`](#recall_conversation_members) returns, plus
+one final newline.
+
+The table has one row per member: `ID`, `CURRENT NAME` (`-` when unknown),
+`BOT` and `GONE` (`true`, `false` or `unknown`), as in the
+[`recall poster list`](#recall-poster-list) table, and ends with the same
+pagination trailer line, with no `request_id` footer:
+
+```
+ID                CURRENT NAME    BOT      GONE
+work:U0EXAMPLE01  Example Bot     true     false
+work:U0EXAMPLE02  Example Poster  false    unknown
+work:U0EXAMPLE03  -               unknown  unknown
+
+--- (no more results)
+```
+
+Rejections and refusals are in [Membership errors](#membership-errors).
+
+---
+
 ### `recall ingest slack forget` (CLI-only, destructive)
 
 ```
 recall ingest slack forget <channel-id> [--state-dir <path>]
+                           [--principal <id> | --principal-env <VAR>]
 ```
 
 Retroactively remove all items ingested from a Slack channel. Runs
 synchronously; exits only after the full delete cascade (FTS, embeddings,
 annotations) completes. Exits non-zero when the channel yields zero items.
+It acts on legacy Slack items only (source `slack`): no connector item, and
+no poster, name or membership record, is ever touched.
+
+| Argument or flag | Notes |
+|------------------|-------|
+| `<channel-id>` positional | Required. The Slack channel ID, for example `C0EXAMPLE01`. |
+| `--state-dir <path>` | Global flag. |
+| `--principal <id>`, `--principal-env <VAR>` | Global flags. In a connector deployment, or under a config problem, the admin secret declared with `--principal-env` (never `--principal`); ignored in open mode. |
+
+**Admin only in connector deployments.** In a
+[connector deployment](#connector-deployments), with enforcement on or off,
+and whenever a recall config file is invalid (a config problem), every
+`recall ingest …` command, this one included, runs only for
+[admin](#admin). Any other caller, declared or not, a wrong admin secret
+included, gets one fixed refusal on stderr, exit code 1, nothing on stdout,
+and nothing deleted or reset:
+
+```
+recall: admin caller required
+```
+
+The refusal never echoes the declaration and writes no `invocation_log`
+row. A config problem does not refuse admin, unlike the
+[caller refusals](#caller-refusals) of message reads. In open mode the
+command is unchanged: the caller flags are accepted and ignored and the
+secrets file is not read. The operator runs it as admin as in the
+[operator setup guide](../operator/setup.md#admin-through-the-cli):
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
+  recall ingest slack forget C0EXAMPLE01 --principal-env ADMIN_CALLER
+```
 
 **Rationale for CLI-only surface:** `recall serve` and any agent process it
 hosts share the same Unix user. Exposing this destructive operation on MCP
-would allow an agent to trigger it accidentally. No authentication model
-exists in v1 to close that risk.
+would let an agent trigger it accidentally. On the CLI it stays an operator
+command, and in a connector deployment the admin check above restricts it to
+the operator's own caller.
 
 This command is intended for use after adding a channel to the disallow list;
 it resets the channel's backfill high-water mark so a subsequent re-add
@@ -1617,10 +2016,11 @@ The MCP surface is served over two transports:
   and re-serves the same session over stdin/stdout for stdio MCP clients (see
   [`recall mcp-stdio`](#recall-mcp-stdio)).
 
-Both transports carry the same six tools via the official
+Both transports carry the same eight tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
-both. Six tools: `recall_query`, `recall_annotate`, `recall_status`,
-`recall_poster_list`, `recall_poster_get` and `recall_poster_lookup`.
+both. Eight tools: `recall_query`, `recall_annotate`, `recall_status`,
+`recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`,
+`recall_poster_conversations` and `recall_conversation_members`.
 
 **Caller declaration.** An MCP caller declares who it is with the
 `X-Recall-Principal` HTTP request header, never with a tool argument: no tool
@@ -1631,10 +2031,11 @@ loopback endpoint, never across a redirect (see
 directly sets the same header itself. `recall serve` reads the header of the
 HTTP request that carries each tool call, per request, and never caches it on
 the session or the server, so two calls on one session can declare different
-callers. An absent or empty header declares nothing. Only `recall_query` and
-`recall_annotate` read it; `recall_status` and the poster tools
-(`recall_poster_list`, `recall_poster_get`, `recall_poster_lookup`) accept and
-ignore it. The
+callers. An absent or empty header declares nothing. `recall_query`,
+`recall_annotate`, `recall_status` and the membership tools
+(`recall_poster_conversations`, `recall_conversation_members`) read it; the
+poster record tools (`recall_poster_list`, `recall_poster_get`,
+`recall_poster_lookup`) accept and ignore it. The
 declaration's meaning is the CLI's ([Caller declaration](#caller-declaration))
 and the refusals are in [Caller refusals](#caller-refusals). `recall serve`
 never logs or records a request header.
@@ -1729,7 +2130,15 @@ serve` reads the block and the connector health from its own state directory,
 so for the same state directory both surfaces return the same block and the
 same health. Its `admin_secret.state` is the state `recall serve` read from
 the secrets file at start, so after a change to the file the two surfaces can
-differ until serve restarts. `recall_status` reads no caller declaration.
+differ until serve restarts.
+
+In a connector deployment the struct is scoped to the caller exactly as
+`recall status` is: the same caller block, conversation rows, admin-only
+`lag` and upgrade-count redaction
+([Caller-scoped status](#caller-scoped-status)). The caller is declared
+through the `X-Recall-Principal` header, never a tool argument (see
+[MCP tools](#mcp-tools)); `recall_status` takes no arguments, never
+refuses and always returns the struct.
 
 ### `recall_poster_list`
 
@@ -1804,8 +2213,63 @@ fields, exact mode, the page shape with the `k` and `max_total` defaults, the
 cursor rules, the skip-or-repeat caveat and that poster records are not
 private, as `recall poster lookup --help` does.
 
-Pagination for `recall_query`, `recall_poster_list` and `recall_poster_lookup`
-is a `cursor` parameter on the tool itself, not a separate tool.
+### `recall_poster_conversations`
+
+List the conversations where a poster is a current member, within the
+conversations the caller can see (admin: all), sorted by conversation
+reference ascending (bytewise). The parameters mirror
+[`recall poster conversations`](#recall-poster-conversations) one to one.
+There is no identity parameter: the caller is declared through the
+`X-Recall-Principal` header (see [MCP tools](#mcp-tools)). What the caller
+can see, and what an unknown poster gives, are in
+[Membership filtering](#membership-filtering).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `poster_id` | string | — | `<poster-id>` positional | Required unless `cursor` is given. `<instance>:<native-id>`, for example `work:U0EXAMPLE01`. |
+| `k` | integer | `25` | `--k` | Page size, max `1000`. |
+| `max_total` | integer | `100` | `--max-total` | Delivery budget across the cursor chain. |
+| `cursor` | string | — | `--cursor` | Resume token from a prior `recall_poster_conversations` page. Exclusive with every other parameter (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a poster-conversations listing (see [Cursor binding](#cursor-binding)). |
+
+Response: the page `{results, has_more, more_beyond_budget, cursor?}` as
+JSON, in `structuredContent` and as the text of one `TextContent`,
+byte-identical to `recall poster conversations --json` without its final
+newline. Each element of `results` is a
+[poster conversation entry](#poster-conversation-entry); rejections and
+refusals are in [Membership errors](#membership-errors).
+
+### `recall_conversation_members`
+
+List the current members of a conversation the caller can see (admin: any),
+sorted by poster ID ascending (bytewise). The parameters mirror
+[`recall conversation members`](#recall-conversation-members) one to one.
+There is no identity parameter: the caller is declared through the
+`X-Recall-Principal` header (see [MCP tools](#mcp-tools)). A conversation
+the caller cannot see gives the same empty page as one that does not exist
+(see [Membership filtering](#membership-filtering)).
+
+| Parameter | Type | Default | CLI form | Notes |
+|-----------|------|---------|----------|-------|
+| `conversation` | string | — | `<conversation-ref>` positional | Required unless `cursor` is given. `<instance>:<native-conversation-id>`, for example `work:C0EXAMPLE01`. |
+| `k` | integer | `25` | `--k` | Page size, max `1000`. |
+| `max_total` | integer | `100` | `--max-total` | Delivery budget across the cursor chain. |
+| `cursor` | string | — | `--cursor` | Resume token from a prior `recall_conversation_members` page. Exclusive with every other parameter (see [Cursor exclusivity](#cursor-exclusivity)); resumes only a conversation-members listing (see [Cursor binding](#cursor-binding)). |
+
+Response: the page `{results, has_more, more_beyond_budget, cursor?}` as
+JSON, in `structuredContent` and as the text of one `TextContent`,
+byte-identical to `recall conversation members --json` without its final
+newline. Each element of `results` is a
+[conversation member entry](#conversation-member-entry); rejections and
+refusals are in [Membership errors](#membership-errors).
+
+The two tool descriptions state the entry fields, the sort order, that a
+malformed ID is an error, the empty-page rules, the page shape with the `k`
+and `max_total` defaults, the cursor rules and that conversation membership
+is protected, as the commands' `--help` does.
+
+Pagination for `recall_query`, `recall_poster_list`, `recall_poster_lookup`,
+`recall_poster_conversations` and `recall_conversation_members` is a `cursor`
+parameter on the tool itself, not a separate tool.
 
 ### Argument validation
 
@@ -1886,16 +2350,16 @@ recover from a missing or invalid one are in the
 ### The access gate
 
 In a connector deployment, every message read — `recall query` and
-`recall_query`, in every mode, fresh or continued with a cursor — and every
-annotate — `recall annotate` and `recall_annotate` — passes one access gate
-first. The gate takes the caller's [declaration](#caller-declaration) (the
+`recall_query`, in every mode, fresh or continued with a cursor — every
+annotate — `recall annotate` and `recall_annotate` — and every
+[membership read](#conversation-membership) passes one access gate first. The gate takes the caller's [declaration](#caller-declaration) (the
 `--principal` or `--principal-env` flag on the CLI, the `X-Recall-Principal`
 header on MCP). The first step that applies decides:
 
 | Step | Condition | Outcome |
 |------|-----------|---------|
 | 1 | A config problem: `connectors.yaml` is invalid, or missing while the database holds instance data; `visibility.yaml` is invalid; or the pair breaks the cross-file rule | Refused with the config-problem text, for every caller, admin included: `connectors config "<path>" invalid: <problem>` or `visibility config "<path>" invalid: <problem>`, followed by ` (key <key>, line <n>)` with whichever of the two apply, or, for a name-permanence problem, by ` (instance "<name>"); <what to do instead>`; or, for the pair, the cross-file text. The problems are listed under [Connector deployment status](#connector-deployment-status). |
-| 2 | The admin secret's state is `present` and the declaration equals the admin secret | Proceeds as [admin](#admin): the read or annotate runs over everything. |
+| 2 | The admin secret's state is `present` and the declaration equals the admin secret | Proceeds as [admin](#admin): the read, annotate or membership read runs over everything. |
 | 3 | `visibility.yaml` is missing | Refused: `visibility config missing` |
 | 4 | Nothing is declared | Refused: `caller identity missing` |
 | 5 | The declaration is not an accepted caller | Refused: `caller not recognized` |
@@ -1951,7 +2415,8 @@ against a hostile bot (see
 
 With `enforce: false` in a valid `visibility.yaml`, a connector deployment
 is in disabled mode: every caller, declared or not, reads and annotates
-everything. The operator is told every time, with one fixed line:
+everything and sees every conversation's membership. `recall ingest …`
+commands still require admin. The operator is told every time, with one fixed line:
 
 ```
 visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
@@ -1959,8 +2424,9 @@ visibility enforcement is disabled (enforce: false in visibility.yaml): every ca
 
 - **`recall serve`** writes it on stderr at every start, after
   `recall serve: `.
-- **CLI reads** — `recall query` (fresh or continued) and
-  `recall poster list|get|lookup` — write it on stderr after `recall: `.
+- **CLI reads** — `recall query` (fresh or continued),
+  `recall poster list|get|lookup`, `recall poster conversations` and
+  `recall conversation members` — write it on stderr after `recall: `.
   stdout and `--json` output are unchanged.
 - **`recall annotate`** and **`recall status`** write no stderr line.
   `recall status` and `recall_status` carry the warning in their output
@@ -2014,8 +2480,9 @@ otherwise:
 - **The query log.** While the [query log](#cli-recall) is on, a fresh query
   refused by a caller refusal writes one refused `query_log` row with the
   refusal text as its reason and no `query_results` rows; the declaration is
-  not stored. A refused continuation, a refused annotate, a config-problem
-  refusal, and any refusal with the query log off write no row.
+  not stored. A refused continuation, a refused annotate, a refused
+  membership read, a config-problem refusal, and any refusal with the query
+  log off write no row.
 - **Not an invocation-log rejection.** A refusal writes no `invocation_log`
   row; the five rejection classes are unchanged.
 - **Open and disabled mode.** Without connectors there is no gate, and in
@@ -2025,17 +2492,23 @@ otherwise:
 Elsewhere in a connector deployment:
 
 - **Status keeps working**: `recall status` and `recall_status` answer every
-  caller as usual and add the mode, any mode warning, any config problem
+  caller and add the mode, any mode warning, any config problem
   (`visibility config missing` included), the admin secret's state and the
   connector health
-  ([Connector deployment status](#connector-deployment-status)).
+  ([Connector deployment status](#connector-deployment-status)), then show
+  each caller only what it may see
+  ([Caller-scoped status](#caller-scoped-status)).
 - **`recall serve` does not start** under a config problem (see
-  [`recall serve`](#recall-serve)), so `recall_query` and `recall_annotate`
-  never return the config-problem text: they proceed for admin or an
-  accepted caller, or return a caller refusal.
+  [`recall serve`](#recall-serve)), so `recall_query`, `recall_annotate`
+  and the membership tools never return the config-problem text: they
+  proceed for admin or an accepted caller, or return a caller refusal.
 - **Poster reads keep working**: `recall poster list|get|lookup` and
   `recall_poster_list|get|lookup` are never refused
   ([Availability and logging](#poster-availability-and-logging)).
+- **Operator commands need admin**: every `recall ingest …` command refuses
+  every caller but admin with `admin caller required`, in either mode and
+  under a config problem
+  ([`recall ingest slack forget`](#recall-ingest-slack-forget-cli-only-destructive)).
 
 ---
 
@@ -2048,7 +2521,9 @@ on every surface.
 
 Poster existence, poster IDs, names, name history and the bot and gone flags
 are not private. Visibility protects only message content and conversation
-membership. The poster operations (`recall poster list`, `recall poster get`,
+membership: the membership reads answer only within the caller's visible
+conversations ([Membership filtering](#membership-filtering)). The poster
+operations (`recall poster list`, `recall poster get`,
 `recall poster lookup`, `recall_poster_list`, `recall_poster_get`,
 `recall_poster_lookup`) ignore any caller declaration, so every caller gets
 identical poster results, in open mode and in a
@@ -2386,15 +2861,185 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
 
 ---
 
+## Conversation membership
+
+The membership reads answer who is in which conversation:
+[`recall poster conversations`](#recall-poster-conversations) /
+[`recall_poster_conversations`](#recall_poster_conversations) and
+[`recall conversation members`](#recall-conversation-members) /
+[`recall_conversation_members`](#recall_conversation_members). Each pair runs
+one core implementation and returns the same page on both surfaces. Unlike
+[poster records](#poster-records), conversation membership is protected.
+
+### Membership filtering
+
+- **The caller's visible conversations.** A membership read answers only
+  within the conversations the caller can see for messages
+  ([Read scoping](#read-scoping)). Admin, and every caller in disabled or
+  open mode, sees every conversation.
+- **A poster's conversations** are its current memberships in conversations
+  the caller can see. Asked about another poster, an accepted caller gets
+  only the conversations within its own visible set. An unknown poster ID
+  gives an empty page, the same page as a poster whose conversations are all
+  invisible.
+- **A conversation's members** are listed in full when the caller can see
+  the conversation. A conversation the caller cannot see and a conversation
+  that does not exist give byte-identical empty pages.
+- **Current membership only.** Entries come from the latest membership
+  report recall applied: a poster that has left is not listed, and a join
+  appears on the next read. Names, kinds and flags are as recall has them
+  now.
+- **Caller refusals apply.** In a connector deployment the membership reads
+  pass [the access gate](#the-access-gate) and get the same
+  [caller refusals](#caller-refusals): `visibility config missing`,
+  `caller identity missing` and `caller not recognized` with enforcement
+  on. Under a config problem every caller, admin included, gets the
+  config-problem text. Otherwise, without connectors and in disabled mode,
+  they are never refused for who is asking.
+- **No identity argument.** The caller is declared with `--principal` or
+  `--principal-env` on the CLI and the `X-Recall-Principal` header on MCP
+  ([Caller declaration](#caller-declaration)).
+- **Malformed input is rejected.** A poster ID or conversation reference that
+  is not well formed is a validation error, never an empty page (see
+  [Membership errors](#membership-errors)).
+- **Cursors carry no visibility.** Each page is answered for the caller
+  presenting the cursor ([Cursor binding](#cursor-binding)).
+
+### Poster conversation entry
+
+Each element of a poster-conversations page's `results`:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `conversation` | string | The conversation reference, `<instance>:<native-conversation-id>`. |
+| `current_name` | string or `null` | The conversation's current name; `null` when unknown. |
+| `kind` | string | `public_channel`, `private_channel`, `dm` or `group_dm`. |
+| `first_seen` | string (RFC 3339, UTC) | When recall first observed the membership. |
+| `last_seen` | string (RFC 3339, UTC) | When recall last observed the membership. |
+
+Entries are sorted by `conversation` ascending, bytewise.
+
+```json
+{
+  "results": [
+    {
+      "conversation": "work:C0EXAMPLE01",
+      "current_name": "example-channel",
+      "kind": "public_channel",
+      "first_seen": "2026-10-01T09:00:00Z",
+      "last_seen": "2026-10-05T11:58:00Z"
+    },
+    {
+      "conversation": "work:C0EXAMPLE02",
+      "current_name": "example-private",
+      "kind": "private_channel",
+      "first_seen": "2026-10-03T09:30:00Z",
+      "last_seen": "2026-10-05T11:58:00Z"
+    }
+  ],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+### Conversation member entry
+
+Each element of a conversation-members page's `results`:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `poster_id` | string | The member's poster ID, `<instance>:<native-id>`. |
+| `current_name` | string or `null` | The poster's current name; `null` when unknown. |
+| `is_bot` | boolean or `null` | The bot flag; `null` when unknown. The key is always present. |
+| `gone` | boolean or `null` | Whether the poster is known to be gone; `null` when unknown. The key is always present. |
+
+Entries are sorted by `poster_id` ascending, bytewise. A member's full
+record is one [`recall poster get`](#recall-poster-get) away.
+
+```json
+{
+  "results": [
+    {
+      "poster_id": "work:U0EXAMPLE01",
+      "current_name": "Example Bot",
+      "is_bot": true,
+      "gone": false
+    },
+    {
+      "poster_id": "work:U0EXAMPLE02",
+      "current_name": "Example Poster",
+      "is_bot": false,
+      "gone": null
+    }
+  ],
+  "has_more": false,
+  "more_beyond_budget": false
+}
+```
+
+Both pages follow the
+[Shared pagination contract](#shared-pagination-contract); one entry is one
+result. `results` is `[]` on an empty page. Neither page carries
+`total_matching` or `request_id`.
+
+### Membership availability and logging
+
+- **Served whenever the database is readable.** Embedder, chunker, tail,
+  connector and upgrade state do not affect the membership reads; they keep
+  answering throughout an upgrade. Only the access gate refuses them. Under
+  a config problem the gate refuses every caller, and `recall serve` does
+  not start (see [`recall serve`](#recall-serve)).
+- **No query log.** The membership reads write no `query_log` rows, and
+  their pages carry no `request_id`. Their rejections are recorded in
+  `invocation_log` under the existing classes, as the table below shows; a
+  caller refusal writes no row.
+- **The stdio bridge** mirrors the membership tools like every other tool.
+
+### Membership errors
+
+On the CLI the text follows `recall: ` on stderr and the exit code is 1; on
+MCP it is a tool error (an `isError` result). The rows show
+`recall poster conversations` / `recall_poster_conversations`; for
+`recall conversation members` / `recall_conversation_members` the texts are
+the same with `<conversation-ref>` / `conversation` and that tool's name,
+except where a row says otherwise.
+
+| Case | CLI | MCP | `invocation_log` |
+|------|-----|-----|------------------|
+| No positional and no cursor | `recall: <poster-id>: required on a fresh request` | `recall_poster_conversations: poster_id: required on a fresh request` | `cli_validation` / `mcp_handler` |
+| Malformed poster ID | `recall: <poster-id>: malformed poster ID "bad": missing ':' between instance and native ID` | `recall_poster_conversations: poster_id: malformed poster ID "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
+| Malformed conversation reference | `recall: <conversation-ref>: malformed conversation reference "bad": missing ':' between instance and native ID` | `recall_conversation_members: conversation: malformed conversation reference "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
+| Cursor with fresh parameters | `recall: --cursor is exclusive with fresh-query parameters; remove: <poster-id>, --k, --max-total` | `recall_poster_conversations: cursor is exclusive with fresh-query parameters; remove: poster_id, k, max_total` | `cli_validation` / `mcp_handler` |
+| `k` below 1 or above 1000, `max_total` below 1 | The [poster list](#poster-errors) texts | The poster list texts after this tool's name | `cli_validation` / `mcp_handler` |
+| Cursor another operation issued | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_conversations: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Caller refusal | `recall: caller identity missing`, or another [caller refusal](#caller-refusals) | The same text, bare, with no tool-name prefix | Not a rejection; no row |
+| Unknown flag or parameter, wrong value type, extra argument | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
+
+- The continuation rejection names every offender present, in the order
+  positional, `k`, `max_total` (CLI spelling on the CLI). `--json`,
+  `--state-dir`, `--principal` and `--principal-env` are never offenders.
+- An empty positional (`""`) is malformed, not missing.
+- A malformed request is rejected before the caller is checked, so an
+  undeclared caller sending a malformed ID gets the validation error.
+- A cursor that cannot be decoded at all gets the other
+  [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the
+  same `--cursor: cursor: …` / `<tool>: cursor: cursor: …` form.
+
+---
+
 ## Shared pagination contract
 
 This section applies identically to both surfaces and to every paginated
 operation: queries ([`recall query`](#recall-query) /
 [`recall_query`](#recall_query)), the poster list
 ([`recall poster list`](#recall-poster-list) /
-[`recall_poster_list`](#recall_poster_list)) and the poster lookup
+[`recall_poster_list`](#recall_poster_list)), the poster lookup
 ([`recall poster lookup`](#recall-poster-lookup) /
-[`recall_poster_lookup`](#recall_poster_lookup)). "The operation" below is the
+[`recall_poster_lookup`](#recall_poster_lookup)) and the membership reads
+([`recall poster conversations`](#recall-poster-conversations) /
+[`recall_poster_conversations`](#recall_poster_conversations) and
+[`recall conversation members`](#recall-conversation-members) /
+[`recall_conversation_members`](#recall_conversation_members)). "The operation" below is the
 one that issued the page. [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
@@ -2410,6 +3055,8 @@ One result of the operation counts as one result against `k` and
   is one result. A chunk envelope containing three constituent items counts
   as **1**, not 3.
 - **Poster list and poster lookup:** one poster is one result.
+- **Membership reads:** one conversation entry or one member entry is one
+  result.
 
 ### Defaults and limits
 
@@ -2452,11 +3099,16 @@ issuing operation's normalized parameters and its position in the chain:
 - **Poster lookup:** the name as given, the exact flag, `k`, `max_total`, the
   score and poster ID of the last delivered candidate and the running count of
   candidates delivered so far.
+- **Membership reads:** the poster ID or conversation reference, `k`,
+  `max_total`, the last delivered conversation reference or poster ID and
+  the running count of entries delivered so far.
 
 The cursor is cross-surface: a cursor obtained from a CLI response resumes
 the same operation via its MCP tool, and vice versa (`recall query` and
 `recall_query`; `recall poster list` and `recall_poster_list`;
-`recall poster lookup` and `recall_poster_lookup`). It resumes
+`recall poster lookup` and `recall_poster_lookup`;
+`recall poster conversations` and `recall_poster_conversations`;
+`recall conversation members` and `recall_conversation_members`). It resumes
 only the operation that issued it (see [Cursor binding](#cursor-binding)).
 
 The cursor survives service restarts (no server-side session).
@@ -2480,9 +3132,11 @@ recall_query: cursor is exclusive with fresh-query parameters; remove: mode, k
 The fresh parameters are the operation's own: for queries, the positional
 text and every query flag or parameter (`poster` and `intent` included); for
 the poster list, `bot`, `source`, `include_gone`, `k` and `max_total`; for the
-poster lookup, `name` (the CLI positional), `exact`, `k` and `max_total`. The
-`--json` flag is presentation, and `--state-dir`, `--principal` and
-`--principal-env` are environment — they are allowed alongside `--cursor` and are never offenders.
+poster lookup, `name` (the CLI positional), `exact`, `k` and `max_total`; for
+the membership reads, `poster_id` or `conversation` (the CLI positional), `k`
+and `max_total`. The `--json` flag is presentation, and `--state-dir`,
+`--principal` and `--principal-env` are environment — they are allowed
+alongside `--cursor` and are never offenders.
 
 ### Malformed or version-mismatched cursor
 
@@ -2501,8 +3155,8 @@ recall_query: cursor: cursor: malformed base64; re-issue the query from page 1
 The reasons are `malformed base64`, `missing version byte`,
 `unsupported wire version <n> (want 1)`, `empty payload`,
 `unparseable payload` and `issued by a different operation`, plus, for the
-poster list and the poster lookup only, `invalid payload` (a payload no page of
-that operation could have issued). None of these rejections is recorded in `invocation_log`.
+poster list, the poster lookup and the membership reads only,
+`invalid payload` (a payload no page of that operation could have issued). None of these rejections is recorded in `invocation_log`.
 
 ### Cursor binding
 

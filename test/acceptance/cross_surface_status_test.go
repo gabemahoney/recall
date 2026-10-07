@@ -31,10 +31,43 @@ package acceptance
 // (selected device, device not_started reasons) cases live in
 // status_supervisor_test.go.
 //
+// Open mode ignores every declaration (SR-14.1): undeclared, a literal
+// poster ID and the admin secret (through its named variable, with the
+// secrets file holding it) each give the healthy goldens byte for byte on
+// every surface, so none of the caller-scoped elements appears.
+//
+// Caller-scoped status (SR-14.2, Epic 14), over the testkit status
+// fixture (testkit.StartStatusDeployment: fresh, stale, never
+// successfully snapshotted and empty conversations, its instance
+// disabled so the state is static), one deployment per state: enforced,
+// disabled, visibility.yaml missing (all three served), and an invalid
+// visibility.yaml, an invalid connectors.yaml and connectors.yaml
+// missing over the instance data (serve refuses to start, so the CLI
+// alone). In each, every caller (undeclared, an unknown ID, a wrong
+// admin secret, a gone bot, a non-allowlisted human, an accepted bot, an
+// accepted bot that sees nothing, admin) gets status (exit 0, tool
+// success), equal on both surfaces through CheckStatusEquivalence, with
+// the testkit tier key sets: refused and undeclared callers see the
+// every-caller elements and their caller block only; an accepted caller
+// its block and its visible rows without lag; admin every row with lag;
+// in disabled mode every caller every row, lag for admin only, with the
+// identity enforced mode would give; under a config problem or with
+// visibility.yaml missing, admin every row and everyone else none. A
+// wrong admin secret's bytes equal an unknown ID's on each surface, and
+// no refused or undeclared output names a fixture conversation. Which
+// conversations each caller state sees across every read path is the
+// visibility matrix's job; the audience rules case by case are core's.
+//
+// Durability (SR-14.3): with the fixture's instance enabled, serve's
+// first cycle writes the conversation state; admin's rows are equal on
+// both surfaces while serve runs, and after serve stops the one-shot CLI
+// reports the same rows.
+//
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is Task 3's cross-surface runner responsibility —
 // this file only proves the epic's parity criterion with two
-// representative cases.
+// representative cases. Upgrade-count redaction per caller is in
+// status_upgrade_redaction_test.go.
 //
 // Discipline (per ticket): uses only testkit helpers and constants
 // plus availability's exported reason surface. The equivalence
@@ -46,11 +79,13 @@ package acceptance
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -282,17 +317,24 @@ type statusOutputs map[string][]byte
 // status output from the harness.
 func captureStatusOutputs(ctx context.Context, t *testing.T, h *testkit.ServeHarness) statusOutputs {
 	t.Helper()
-	cliJSON, err := testkit.RunCLIStatusOutput(ctx, h, true)
+	return captureStatusOutputsCaller(ctx, t, h, testkit.SurfaceCaller{})
+}
+
+// captureStatusOutputsCaller is captureStatusOutputs declaring c on
+// every surface.
+func captureStatusOutputsCaller(ctx context.Context, t *testing.T, h *testkit.ServeHarness, c testkit.SurfaceCaller) statusOutputs {
+	t.Helper()
+	cliJSON, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
 	if err != nil {
-		t.Fatalf("recall status --json: %v", err)
+		t.Fatalf("recall status --json (%s): %v", c, err)
 	}
-	cliTable, err := testkit.RunCLIStatusOutput(ctx, h, false)
+	cliTable, err := testkit.RunCLIStatusOutputCaller(ctx, h, false, c)
 	if err != nil {
-		t.Fatalf("recall status: %v", err)
+		t.Fatalf("recall status (%s): %v", c, err)
 	}
-	mcpText, err := testkit.RunMCPStatusText(ctx, h)
+	mcpText, err := testkit.RunMCPStatusTextCaller(ctx, h, c)
 	if err != nil {
-		t.Fatalf("recall_status: %v", err)
+		t.Fatalf("recall_status (%s): %v", c, err)
 	}
 	return statusOutputs{
 		testkit.StatusGoldenCLIJSON:  cliJSON,
@@ -355,3 +397,384 @@ func fmtStatusForLog(s availability.Status) string {
 }
 
 var _ = fmtStatusForLog // suppress unused warning until a debug log needs it
+
+// TestStatus_CrossSurfaceOpenModeIgnoresDeclaration: in open mode the
+// status is not caller-scoped (SR-14.1). Undeclared, a literal poster ID
+// and the admin secret (through its named variable, the secrets file
+// holding it) each give the healthy 237ea59 goldens byte for byte on the
+// CLI (--json and table) and over MCP, so the outputs are identical to
+// each other and carry no caller-scoped element.
+func TestStatus_CrossSurfaceOpenModeIgnoresDeclaration(t *testing.T) {
+	t.Parallel()
+	llmSrv := startFakeLlamaServer(t)
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	h := startStatusHarness(t, append([]string{config.LLMEndpointEnvVar + "=" + llmSrv.URL}, w.Env...))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for _, c := range []struct {
+		name   string
+		caller testkit.SurfaceCaller
+	}{
+		{"undeclared", testkit.SurfaceCaller{}},
+		{"literal poster ID", testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))},
+		{"admin secret", testkit.CallerEnv(callerVarName(t), w.AdminSecret.Reveal())},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			outs := captureStatusOutputsCaller(ctx, t, h, c.caller)
+			for surface, out := range outs {
+				testkit.AssertNoSecrets(t, surface, out, w.AdminSecret)
+			}
+			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, false)
+			assertJSONKeys(t, "CLI status --json", outs[testkit.StatusGoldenCLIJSON], "", testkit.StatusTopLevelKeysOpenMode)
+		})
+	}
+}
+
+// scopedCaller is one caller of the caller-scoped scenarios: its
+// declaration and its enforced-mode view (caller state and rows).
+type scopedCaller struct {
+	name   string
+	caller testkit.SurfaceCaller
+	state  string
+	rows   []string
+	admin  bool
+}
+
+// scopedCallers are the callers every caller-scoped state is read by.
+func scopedCallers(d *testkit.MatrixDeployment) []scopedCaller {
+	lit := func(native string) testkit.SurfaceCaller { return testkit.CallerLiteral(testkit.JSONLPosterID(native)) }
+	return []scopedCaller{
+		{name: "undeclared", state: testkit.StatusCallerMissing},
+		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID), state: testkit.StatusCallerNotRecognized},
+		{name: "wrong admin secret", caller: d.WrongSecret(), state: testkit.StatusCallerNotRecognized},
+		{name: "gone bot", caller: lit(testkit.JSONLGoneBot), state: testkit.StatusCallerNotRecognized},
+		{name: "non-allowlisted human", caller: lit(testkit.JSONLHuman), state: testkit.StatusCallerNotRecognized},
+		{name: "accepted bot", caller: lit(testkit.JSONLBotOne), state: testkit.StatusCallerAccepted, rows: testkit.StatusFixtureBotOneRefs},
+		{name: "accepted bot seeing nothing", caller: lit(testkit.JSONLBotTwo), state: testkit.StatusCallerAccepted},
+		{name: "admin", caller: d.Admin(), state: testkit.StatusCallerAdmin, rows: testkit.StatusFixtureRefs, admin: true},
+	}
+}
+
+// scopedView is what one caller must see in one state.
+type scopedView struct {
+	state string
+	rows  []string
+	lag   bool
+	top   []string
+}
+
+// scopedState is one deployment state: how to prepare it, whether serve
+// runs in it, and each caller's view.
+type scopedState struct {
+	name    string
+	prepare func(t *testing.T, d *testkit.MatrixDeployment)
+	served  bool
+	view    func(c scopedCaller) scopedView
+}
+
+// refusedUnlessAdmin is the view under a config problem or with
+// visibility.yaml missing: admin every row, every other declaration not
+// recognized and nothing declared missing, no row.
+func refusedUnlessAdmin(top []string) func(c scopedCaller) scopedView {
+	return func(c scopedCaller) scopedView {
+		switch {
+		case c.admin:
+			return scopedView{state: testkit.StatusCallerAdmin, rows: testkit.StatusFixtureRefs, lag: true, top: testkit.StatusKeysWith(top, testkit.StatusFieldConversations)}
+		case c.caller.IsZero():
+			return scopedView{state: testkit.StatusCallerMissing, top: top}
+		}
+		return scopedView{state: testkit.StatusCallerNotRecognized, top: top}
+	}
+}
+
+func scopedStates() []scopedState {
+	return []scopedState{
+		{
+			name: "enforced", served: true,
+			view: func(c scopedCaller) scopedView {
+				v := scopedView{state: c.state, rows: c.rows, lag: c.admin, top: testkit.StatusTopLevelKeysEveryCaller}
+				if len(c.rows) > 0 {
+					v.top = testkit.StatusTopLevelKeysAccepted
+				}
+				return v
+			},
+		},
+		{
+			name: "disabled", served: true,
+			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetVisibility(t, testkit.VisibilityDisabled()) },
+			view: func(c scopedCaller) scopedView {
+				return scopedView{state: c.state, rows: testkit.StatusFixtureRefs, lag: c.admin, top: testkit.StatusTopLevelKeysDisabledRows}
+			},
+		},
+		{
+			name: "visibility.yaml missing", served: true,
+			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetVisibility(t, testkit.VisibilityAbsent()) },
+			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysVisibilityConfigMissingCaller),
+		},
+		{
+			name: "visibility.yaml invalid",
+			prepare: func(t *testing.T, d *testkit.MatrixDeployment) {
+				d.SetVisibility(t, testkit.VisibilityInvalidUnknownKey())
+			},
+			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+		},
+		{
+			name: "connectors.yaml invalid",
+			prepare: func(t *testing.T, d *testkit.MatrixDeployment) {
+				d.SetConnectors(t, testkit.ConnectorsInvalidUnknownKey())
+			},
+			view: refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+		},
+		{
+			name:    "connectors.yaml missing over instance data",
+			prepare: func(t *testing.T, d *testkit.MatrixDeployment) { d.SetConnectors(t, testkit.ConnectorsAbsent()) },
+			view:    refusedUnlessAdmin(testkit.StatusTopLevelKeysConfigProblemCaller),
+		},
+	}
+}
+
+// scopedRead is one caller's status on each surface: the raw output
+// (CLI --json, MCP text) and the decoded status, keyed by
+// testkit.StatusSurfaceCLI and testkit.StatusSurfaceMCP (MCP only while
+// serve runs).
+type scopedRead struct {
+	raw      map[string][]byte
+	statuses map[string]availability.Status
+}
+
+// readScoped reads status declaring c through the testkit status
+// runners on the CLI and, while serve runs, over MCP, and requires the
+// surfaces to agree (CheckStatusEquivalence).
+func readScoped(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c scopedCaller) scopedRead {
+	t.Helper()
+	r := scopedRead{raw: map[string][]byte{}, statuses: map[string]availability.Status{}}
+	cli, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, true, c.caller)
+	if err != nil {
+		t.Fatalf("recall status --json (%s): %v", c.name, err)
+	}
+	r.raw[testkit.StatusSurfaceCLI] = cli
+	if d.Serve != nil {
+		text, err := testkit.RunMCPStatusTextCaller(ctx, d.Serve, c.caller)
+		if err != nil {
+			t.Fatalf("recall_status (%s): %v", c.name, err)
+		}
+		r.raw[testkit.StatusSurfaceMCP] = []byte(text)
+	}
+	for surface, raw := range r.raw {
+		var st availability.Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("%s status (%s): decode: %v\n%s", surface, c.name, err, raw)
+		}
+		r.statuses[surface] = st
+	}
+	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
+		t.Errorf("caller %s: %v", c.name, err)
+	}
+	return r
+}
+
+// assertScopedView checks one surface's raw status and decoded status
+// against v: the top-level, caller and row key sets, the caller state
+// (an accepted caller's poster, count and warning), the rows' references
+// in order, and lag on admin rows only.
+func assertScopedView(t *testing.T, what string, raw []byte, st availability.Status, v scopedView) {
+	t.Helper()
+	assertJSONKeys(t, what, raw, "", v.top)
+	callerKeys := testkit.CallerKeysStateOnly
+	if v.state == testkit.StatusCallerAccepted {
+		callerKeys = testkit.CallerKeysAccepted
+		if len(v.rows) == 0 {
+			callerKeys = testkit.CallerKeysAcceptedZeroVisible
+		}
+	}
+	assertJSONKeys(t, what, raw, testkit.StatusFieldCaller, callerKeys)
+	if st.Caller == nil || st.Caller.State.String() != v.state {
+		t.Errorf("%s: %s %+v; want state %q", what, testkit.StatusFieldCaller, st.Caller, v.state)
+		return
+	}
+	if p := st.Caller.CallerPoster; p != nil {
+		if p.VisibleConversations != len(v.rows) || p.VisibleConversations != len(st.Conversations) {
+			t.Errorf("%s: %s %d with %d rows; want %d", what, testkit.CallerFieldVisibleConversations, p.VisibleConversations, len(st.Conversations), len(v.rows))
+		}
+		if wantWarn := len(v.rows) == 0; (p.Warning == testkit.StatusCallerZeroVisibleWarning) != wantWarn {
+			t.Errorf("%s: %s %q; want it only at zero visible conversations", what, testkit.CallerFieldWarning, p.Warning)
+		}
+	}
+	var refs []string
+	for _, r := range st.Conversations {
+		refs = append(refs, r.Ref)
+		if (r.Lag != nil) != v.lag {
+			t.Errorf("%s: row %s lag present %v; want %v", what, r.Ref, r.Lag != nil, v.lag)
+		}
+	}
+	if !slices.Equal(refs, v.rows) {
+		t.Errorf("%s: rows %v; want %v", what, refs, v.rows)
+	}
+	var rows []json.RawMessage
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err == nil && m[testkit.StatusFieldConversations] != nil {
+		if err := json.Unmarshal(m[testkit.StatusFieldConversations], &rows); err != nil {
+			t.Fatalf("%s: %s is not a list: %v", what, testkit.StatusFieldConversations, err)
+		}
+	}
+	rowKeys := testkit.ConversationKeysAccepted
+	if v.lag {
+		rowKeys = testkit.ConversationKeysAdmin
+	}
+	for i, row := range rows {
+		assertJSONKeys(t, fmt.Sprintf("%s %s[%d]", what, testkit.StatusFieldConversations, i), row, "", rowKeys)
+		assertJSONKeys(t, fmt.Sprintf("%s %s[%d]", what, testkit.StatusFieldConversations, i), row, testkit.ConversationFieldSnapshot, testkit.ConversationSnapshotKeys)
+	}
+}
+
+// assertFixtureRows checks admin's rows hold the fixture's states: fresh
+// and stale snapshot ages on either side of membership_max_age, the
+// never-snapshotted conversation's failed attempt and no success, and the
+// empty conversation's zero stored count and null lag; every other row
+// stores items, so its lag is a value.
+func assertFixtureRows(t *testing.T, what string, rows []availability.ConversationStatus) {
+	t.Helper()
+	maxAge := int64(config.DefaultMembershipMaxAge / time.Second)
+	never := testkit.JSONLConversationRef(testkit.JSONLNeverSnapshottedConversation)
+	empty := testkit.JSONLConversationRef(testkit.StatusFixtureEmptyConversation)
+	for _, r := range rows {
+		snap := r.Snapshot
+		switch {
+		case slices.Contains(testkit.StatusFixtureFreshRefs, r.Ref):
+			if snap.Result != testkit.SnapshotResultOK || snap.AgeSeconds == nil || *snap.AgeSeconds >= maxAge {
+				t.Errorf("%s: fresh row %s snapshot %s age %v; want ok and under %ds", what, r.Ref, snap.Result, snap.AgeSeconds, maxAge)
+			}
+		case slices.Contains(testkit.StatusFixtureStaleRefs, r.Ref):
+			if snap.Result != testkit.SnapshotResultOK || snap.AgeSeconds == nil || *snap.AgeSeconds <= maxAge {
+				t.Errorf("%s: stale row %s snapshot %s age %v; want ok and over %ds", what, r.Ref, snap.Result, snap.AgeSeconds, maxAge)
+			}
+		case r.Ref == never:
+			if snap.Result != testkit.SnapshotResultFailed || snap.LastSuccessfulAt != nil || snap.AgeSeconds != nil ||
+				snap.ErrorClass == nil || *snap.ErrorClass != string(testkit.JSONLNeverSnapshottedClass) {
+				t.Errorf("%s: never-snapshotted row %s snapshot %+v; want one failed attempt and no success", what, r.Ref, snap)
+			}
+		}
+		if r.Ref == empty {
+			if r.StoredCount != 0 || r.Lag == nil || r.Lag.Seconds != nil {
+				t.Errorf("%s: empty row %s stored %d lag %+v; want 0 and a null lag", what, r.Ref, r.StoredCount, r.Lag)
+			}
+		} else if r.StoredCount == 0 || r.Lag == nil || r.Lag.Seconds == nil || *r.Lag.Seconds <= 0 {
+			t.Errorf("%s: row %s stored %d lag %+v; want items and a positive lag", what, r.Ref, r.StoredCount, r.Lag)
+		}
+	}
+}
+
+// TestStatus_CrossSurfaceCallerScoped reads status as every caller in
+// every deployment state (see the file comment): status always answers,
+// both surfaces agree, each caller gets its tier's shape and rows, a
+// wrong admin secret is byte-identical to an unknown ID, and no refused
+// or undeclared output names a fixture conversation.
+func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
+	t.Parallel()
+	for _, sc := range scopedStates() {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			if sc.prepare != nil {
+				sc.prepare(t, d)
+			}
+			if sc.served {
+				d.Start(t)
+			}
+			secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
+			forbidden := append(append([]string(nil), testkit.StatusFixtureRefs...), testkit.StatusFixtureConversationNames...)
+			reads := map[string]scopedRead{}
+			for _, c := range scopedCallers(d) {
+				r := readScoped(t, ctx, d, c)
+				reads[c.name] = r
+				v := sc.view(c)
+				for surface, raw := range r.raw {
+					what := fmt.Sprintf("%s status (%s)", surface, c.name)
+					testkit.AssertNoSecrets(t, what, raw, secrets...)
+					assertScopedView(t, what, raw, r.statuses[surface], v)
+					if len(v.rows) == 0 {
+						assertNoneOf(t, what, string(raw), forbidden)
+					}
+					if c.admin {
+						assertFixtureRows(t, what, r.statuses[surface].Conversations)
+					}
+				}
+			}
+			if sc.name != "disabled" {
+				// No rows on either side, so no now-relative value: the
+				// bytes compare exactly.
+				unknown, wrong := reads["unknown ID"], reads["wrong admin secret"]
+				for surface, raw := range unknown.raw {
+					if !bytes.Equal(raw, wrong.raw[surface]) {
+						t.Errorf("%s: a wrong admin secret's status differs from an unknown ID's:\n%s\nvs\n%s", surface, wrong.raw[surface], raw)
+					}
+				}
+				table, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, false, testkit.SurfaceCaller{})
+				if err != nil {
+					t.Fatalf("recall status (undeclared): %v", err)
+				}
+				assertNoneOf(t, "CLI status table (undeclared)", string(table), forbidden)
+				if line := testkit.StatusTableCallerPrefix + testkit.StatusCallerMissing; countLines(string(table), line) != 1 {
+					t.Errorf("CLI status table (undeclared) lacks one %q line:\n%s", line, table)
+				}
+			}
+			t.Logf("%s: %d callers read on %d surface(s)", sc.name, len(reads), len(reads["undeclared"].raw))
+		})
+	}
+}
+
+// TestStatus_CrossSurfaceConversationRowsDurable pins SR-14.3: the
+// conversation rows come from the durable state serve writes. With the
+// status fixture's instance enabled, serve's first cycle re-snapshots the
+// conversations its source declares and excludes the two it does not;
+// admin's rows are equal on both surfaces while serve runs, and once
+// serve has stopped the one-shot CLI reports the same rows.
+func TestStatus_CrossSurfaceConversationRowsDurable(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	// The default cycle interval: one cycle at start, the next minutes
+	// later, so both surfaces read the state that cycle wrote.
+	d.SetConnectors(t, testkit.ConnectorsSingle(d.SourcePath))
+	started := time.Now().UTC().Truncate(time.Second)
+	d.StartWithoutWait(t)
+	waitConnectorStates(t, ctx, d.Serve, map[string]string{testkit.JSONLInstance: testkit.ConnectorStateOK})
+
+	running, err := testkit.StatusCaller(ctx, d.Serve, d.Admin())
+	if err != nil {
+		t.Fatalf("admin status with serve running: %v", err)
+	}
+	rows := running[testkit.StatusSurfaceMCP].Conversations
+	var refs []string
+	for _, r := range rows {
+		refs = append(refs, r.Ref)
+		if at := r.Snapshot.LastSuccessfulAt; r.Snapshot.Result != testkit.SnapshotResultOK || at == nil || at.Before(started) {
+			t.Errorf("row %s snapshot %s at %v; want the success serve's cycle wrote (at or after %s)", r.Ref, r.Snapshot.Result, at, started)
+		}
+	}
+	want := slices.DeleteFunc(slices.Clone(testkit.StatusFixtureRefs), func(ref string) bool {
+		return ref == testkit.JSONLConversationRef(testkit.JSONLNeverSnapshottedConversation) ||
+			ref == testkit.JSONLConversationRef(testkit.StatusFixtureEmptyConversation)
+	})
+	if !slices.Equal(refs, want) {
+		t.Fatalf("rows with serve running %v; want the source's conversations %v", refs, want)
+	}
+
+	d.Stop(t)
+	after, err := testkit.RunCLIStatusCaller(ctx, d.CLI, d.Admin())
+	if err != nil {
+		t.Fatalf("CLI admin status with serve stopped: %v", err)
+	}
+	before := running[testkit.StatusSurfaceMCP]
+	if err := testkit.CheckStatusEquivalence(map[string]availability.Status{
+		testkit.StatusSurfaceCLI: {Caller: after.Caller, Conversations: after.Conversations},
+		testkit.StatusSurfaceMCP: {Caller: before.Caller, Conversations: before.Conversations},
+	}); err != nil {
+		t.Fatalf("CLI rows with serve stopped differ from the rows serve reported: %v", err)
+	}
+	t.Logf("%d rows written by serve, equal on both surfaces and after serve stopped", len(rows))
+}

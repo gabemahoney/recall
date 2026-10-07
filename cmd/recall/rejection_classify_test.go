@@ -9,12 +9,12 @@ package main
 //     value, invalid int value) AND for the unset-marker shapes (unknown
 //     command, positional-Args rejection);
 //   - cli_validation for run-phase, pre-core input-validation rejections
-//     stamped inside query.go, annotate.go and poster.go;
+//     stamped inside query.go, annotate.go, poster.go and membership.go;
 //   - NO classification (present==false) for an unstamped run-phase error
 //     (environment resolution failing on a state-dir that is a regular file,
-//     unwrapped per SR-3.3), for the poster core results (an unknown
-//     poster ID, a cursor another operation issued, a lookup name empty
-//     after normalization), and for every exit-0 path.
+//     unwrapped per SR-3.3), for the poster and membership core results
+//     (an unknown poster ID, a cursor another operation issued, a lookup
+//     name empty after normalization), and for every exit-0 path.
 //
 // Every class assertion compares against internal/core typed constants
 // (core.RejectionCLIParse / core.RejectionCLIValidation), NEVER a string
@@ -280,6 +280,86 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
+		// --- poster conversations, conversation members: parse rejections ---
+		{
+			name:        "cli_parse/poster_conversations_two_positionals_maximumnargs",
+			args:        []string{"poster", "conversations", "a:1", "b:2"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/poster_conversations_invalid_k_value",
+			args:        []string{"poster", "conversations", "a:1", "--k", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/conversation_members_unknown_flag",
+			args:        []string{"conversation", "members", "a:1", "--no-such-flag"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_parse/conversation_members_invalid_max_total_value",
+			args:        []string{"conversation", "members", "a:1", "--max-total", "not-a-number"},
+			want:        core.RejectionCLIParse,
+			wantPresent: true,
+		},
+		// --- poster conversations, conversation members: pre-core validation ---
+		{
+			name:        "cli_validation/poster_conversations_missing_poster_id",
+			args:        []string{"poster", "conversations"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_conversations_malformed_poster_id",
+			args:        []string{"poster", "conversations", "no-separator"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_conversations_k_over_max",
+			args:        []string{"poster", "conversations", "a:1", "--k", strconv.Itoa(core.MaxK + 1)},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/poster_conversations_cursor_with_poster_id",
+			args:        []string{"poster", "conversations", "a:1", "--cursor", "any-token"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/conversation_members_missing_reference",
+			args:        []string{"conversation", "members", "--k", "2"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/conversation_members_malformed_reference",
+			args:        []string{"conversation", "members", "no-separator"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/conversation_members_k_zero",
+			args:        []string{"conversation", "members", "a:1", "--k", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/conversation_members_max_total_zero",
+			args:        []string{"conversation", "members", "a:1", "--max-total", "0"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
+		{
+			name:        "cli_validation/conversation_members_cursor_with_fresh_flag",
+			args:        []string{"conversation", "members", "--cursor", "any-token", "--max-total", "5"},
+			want:        core.RejectionCLIValidation,
+			wantPresent: true,
+		},
 		// --- no classification: exit-0 path never classifies ---
 		{
 			name:        "no_class/help_flag_exit_zero",
@@ -355,11 +435,11 @@ func TestExecute_UnstampedRunPhaseErrorNoClass(t *testing.T) {
 // TestExecute_PosterCoreResultsNoClass pins that the poster rejections
 // the core returns stay unstamped, as annotate's unknown item and
 // query's undecodable cursor do: an unknown well-formed poster ID, a
-// cursor issued by `recall query` (to list and to lookup) and a lookup
-// name that is empty after normalization (an empty argument included:
-// present, so it passes the binding's presence check) exit 1 with no
-// class, so no rejection row is written. All reach the core, so each
-// runs against a fresh state directory.
+// cursor issued by `recall query` (to list, to lookup and to both
+// membership reads) and a lookup name that is empty after normalization
+// (an empty argument included: present, so it passes the binding's
+// presence check) exit 1 with no class, so no rejection row is written.
+// All reach the core, so each runs against a fresh state directory.
 func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 	queryCursor, err := core.EncodeCursor(&core.CursorPayload{Query: core.NormalizedQuery{K: 1, MaxTotal: 2}, Delivered: 1})
 	if err != nil {
@@ -374,6 +454,8 @@ func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 		{name: "poster_lookup_empty_name", args: []string{"poster", "lookup", testkit.NameLookupEmptyQueryBlank}},
 		{name: "poster_lookup_name_empty_after_normalization", args: []string{"poster", "lookup", testkit.NameLookupEmptyQueryAtSpaced}},
 		{name: "poster_lookup_query_cursor", args: []string{"poster", "lookup", "--cursor", queryCursor}},
+		{name: "poster_conversations_query_cursor", args: []string{"poster", "conversations", "--cursor", queryCursor}},
+		{name: "conversation_members_query_cursor", args: []string{"conversation", "members", "--cursor", queryCursor}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

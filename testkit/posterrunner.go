@@ -3,14 +3,17 @@ package testkit
 // Cross-surface poster runners (SR-8.1, SR-18.3). Sibling of
 // surfacerunner.go (query pages), statusrunner.go (status) and
 // refusalrunner.go (refusals): the same ServeHarness and env
-// discipline, for the poster operations `recall poster list|get|lookup`
-// and recall_poster_list|get|lookup.
+// discipline, for the poster operations `recall poster
+// list|get|lookup|conversations` and `recall conversation members`, and
+// recall_poster_list|get|lookup|conversations and
+// recall_conversation_members (the last two are the SR-8.7 membership
+// reads).
 //
 // # Scope
 //
 //   - PosterRequest, the surface-neutral request: an operation, the
-//     positional poster ID or lookup name, and the list and lookup
-//     parameters. Every field the
+//     positional poster ID, lookup name or conversation reference, and
+//     the list, lookup and membership parameters. Every field the
 //     caller sets is sent, exactly as set, on both surfaces, including
 //     combinations a surface rejects (a cursor with fresh parameters),
 //     so rejection tests drive the real validation.
@@ -21,12 +24,16 @@ package testkit
 //     parity test pins the names against it.
 //   - RunCLIPoster runs the real binary with --json; RunMCPPoster calls
 //     the real MCP Streamable HTTP endpoint. Both return a PosterResult:
-//     the output bytes unmodified, the decoded list page, record or
-//     lookup page, or the rejection text with the exit code or IsError
-//     flag.
+//     the output bytes unmodified, the decoded list page, record,
+//     lookup page or membership page, or the rejection text with the
+//     exit code or IsError flag. NextCursor, MembershipKeys and
+//     MembershipPaging read a paged result's cursor, a membership
+//     page's entry keys and its has_more and more_beyond_budget flags.
 //   - CheckPosterEquivalence compares any number of results (two
 //     surfaces, or a baseline and a row) under the per-surface
-//     conventions below and reports the first difference.
+//     conventions below and reports the first difference: its byte
+//     offset and, when both sides are JSON, the path of the first
+//     diverging JSON field.
 //   - RunCLIPosterHelp and PosterToolSchema expose the names each
 //     surface advertises (`--help`, the tool's input schema) for the
 //     name pins.
@@ -58,15 +65,28 @@ package testkit
 //     <reason>" ("k must be >= 1 (got 0)", recall_query's style), the
 //     CLI "<flag>: <reason>" ("--k: must be >= 1 (got 0)"). The
 //     canonical form is "<param>: <reason>".
+//   - Caller refusal (the membership reads only, SR-11.3): MCP returns
+//     the fixed refusal text bare, with no tool prefix, as recall_query
+//     does; the CLI prints it after "recall: ". Only the three fixed
+//     caller texts (core.RefusalCallerIdentityMissing,
+//     core.RefusalCallerNotRecognized,
+//     core.RefusalVisibilityConfigMissing) are accepted bare.
+//   - Disabled-mode warning (SR-13.1): in disabled mode a CLI membership
+//     read writes the fixed warning line ("recall: " and
+//     core.DisabledModeWarning) on stderr first; MCP has no stderr. The
+//     canonical form drops that one leading line, on success and on
+//     rejection alike.
 //
 // # Extension
 //
-// A later operation (Epic 14's conversations and members) is a PosterOp
-// value with a row in PosterOperations and, for new parameters, fields
-// on PosterRequest with rows in PosterParamSpellings, a decode case in
-// decodePosterOutput and, for a paged result, a case in
-// PosterResult.NextCursor; Epic 16 added lookup that way. The runners
-// and the checker need no other change.
+// A later operation is a PosterOp value with a row in PosterOperations
+// and, for new parameters, fields on PosterRequest with rows in
+// PosterParamSpellings, a decode case in decodePosterOutput and, for a
+// paged result, a case in PosterResult.NextCursor; Epic 16 added lookup
+// and Epic 14 the membership reads (PosterOpConversations,
+// PosterOpMembers) that way, adding only the caller-refusal and
+// disabled-mode conventions above, which a gated read needs and an
+// open record read never meets.
 //
 // A caller declaration is not a request field: the sibling runners
 // RunCLIPosterCaller and RunMCPPosterCaller (postercaller.go) take it
@@ -111,17 +131,36 @@ const (
 	// PosterOpLookup is `recall poster lookup <name>` /
 	// recall_poster_lookup.
 	PosterOpLookup PosterOp = "lookup"
+	// PosterOpConversations is `recall poster conversations <poster-id>`
+	// / recall_poster_conversations (SR-8.7): a membership read.
+	PosterOpConversations PosterOp = "conversations"
+	// PosterOpMembers is `recall conversation members
+	// <conversation-ref>` / recall_conversation_members (SR-8.7): a
+	// membership read.
+	PosterOpMembers PosterOp = "members"
 )
+
+// IsMembership reports whether op is a membership read: protected
+// data, read under the caller gate (SR-8.7, SR-11.3), unlike the open
+// poster records of list, get and lookup.
+func (op PosterOp) IsMembership() bool {
+	return op == PosterOpConversations || op == PosterOpMembers
+}
 
 // PosterRequest is the surface-neutral poster request. Pointer fields
 // keep an absent parameter apart from an explicit zero value
 // (--bot=false, --k 0, --source "", an empty lookup name); an empty
-// PosterID or Cursor is absent.
+// PosterID, Conversation or Cursor is absent.
 type PosterRequest struct {
 	Op PosterOp
 
-	// PosterID is get's positional <poster-id> / poster_id.
+	// PosterID is the positional <poster-id> / poster_id of get and of
+	// poster conversations.
 	PosterID string
+
+	// Conversation is conversation members' positional
+	// <conversation-ref> / conversation.
+	Conversation string
 
 	// Name is lookup's positional <name> / name, sent raw; Exact is
 	// lookup's --exact / exact.
@@ -173,6 +212,22 @@ var PosterOperations = []PosterOperation{
 			core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamCursor,
 		},
 	},
+	{
+		Op:      PosterOpConversations,
+		Command: []string{"poster", "conversations"},
+		Tool:    "recall_poster_conversations",
+		Params: []core.PosterParam{
+			core.PosterParamPosterID, core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamCursor,
+		},
+	},
+	{
+		Op:      PosterOpMembers,
+		Command: []string{"conversation", "members"},
+		Tool:    "recall_conversation_members",
+		Params: []core.PosterParam{
+			core.PosterParamConversation, core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamCursor,
+		},
+	},
 }
 
 // PosterParamSpelling is one parameter's names: MCP is the canonical
@@ -192,6 +247,7 @@ type PosterParamSpelling struct {
 // and the only place a poster parameter is spelled for either surface.
 var PosterParamSpellings = []PosterParamSpelling{
 	{MCP: core.PosterParamPosterID, CLI: "<poster-id>", Positional: true, value: func(r PosterRequest) (any, bool) { return r.PosterID, r.PosterID != "" }},
+	{MCP: core.PosterParamConversation, CLI: "<conversation-ref>", Positional: true, value: func(r PosterRequest) (any, bool) { return r.Conversation, r.Conversation != "" }},
 	{MCP: core.PosterParamName, CLI: "<name>", Positional: true, value: func(r PosterRequest) (any, bool) { return derefAny(r.Name) }},
 	{MCP: core.PosterParamExact, CLI: "--exact", value: func(r PosterRequest) (any, bool) { return derefAny(r.Exact) }},
 	{MCP: core.PosterParamBot, CLI: "--bot", value: func(r PosterRequest) (any, bool) { return derefAny(r.Bot) }},
@@ -208,6 +264,15 @@ func derefAny[T any](p *T) (any, bool) {
 		return nil, false
 	}
 	return *p, true
+}
+
+// posterCommandName is op's CLI command path under `recall`, for
+// diagnostics; the operation's name when it has no row.
+func posterCommandName(op PosterOp) string {
+	if o, err := PosterOperationFor(op); err == nil {
+		return strings.Join(o.Command, " ")
+	}
+	return string(op)
 }
 
 // PosterOperationFor returns op's row of PosterOperations.
@@ -233,11 +298,15 @@ type PosterResult struct {
 	// on an MCP rejection it is empty.
 	Output []byte
 
-	// Page is the decoded list page, Record the decoded record and
-	// LookupPage the decoded lookup page, on success.
-	Page       *core.PosterPage
-	Record     *core.PosterRecord
-	LookupPage *core.PosterLookupPage
+	// Page is the decoded list page, Record the decoded record,
+	// LookupPage the decoded lookup page, ConversationsPage the decoded
+	// poster-conversations page and MembersPage the decoded
+	// conversation-members page, on success.
+	Page              *core.PosterPage
+	Record            *core.PosterRecord
+	LookupPage        *core.PosterLookupPage
+	ConversationsPage *core.PosterConversationsPage
+	MembersPage       *core.ConversationMembersPage
 
 	// ErrText is the CLI's stderr without its final newline (so
 	// "recall: <text>" for a rejection, empty on a clean success), or
@@ -260,16 +329,53 @@ func (r PosterResult) Rejected() bool {
 }
 
 // NextCursor returns the resume cursor of a successful paged result (a
-// list or lookup page), or "" on the final page, for a record and for a
-// rejection.
+// list, lookup or membership page), or "" on the final page, for a
+// record and for a rejection.
 func (r PosterResult) NextCursor() string {
 	switch {
 	case r.Page != nil && r.Page.NextCursor != nil:
 		return *r.Page.NextCursor
 	case r.LookupPage != nil && r.LookupPage.NextCursor != nil:
 		return *r.LookupPage.NextCursor
+	case r.ConversationsPage != nil && r.ConversationsPage.NextCursor != nil:
+		return *r.ConversationsPage.NextCursor
+	case r.MembersPage != nil && r.MembersPage.NextCursor != nil:
+		return *r.MembersPage.NextCursor
 	}
 	return ""
+}
+
+// MembershipPaging returns a successful membership page's has_more and
+// more_beyond_budget flags, and false for every other result.
+func (r PosterResult) MembershipPaging() (hasMore, moreBeyondBudget, ok bool) {
+	switch {
+	case r.ConversationsPage != nil:
+		return r.ConversationsPage.HasMore, r.ConversationsPage.MoreBeyondBudget, true
+	case r.MembersPage != nil:
+		return r.MembersPage.HasMore, r.MembersPage.MoreBeyondBudget, true
+	}
+	return false, false, false
+}
+
+// MembershipKeys returns a successful membership page's entry keys in
+// page order: the conversation references of a poster-conversations
+// page, the poster IDs of a conversation-members page; nil for every
+// other result.
+func (r PosterResult) MembershipKeys() []string {
+	var out []string
+	switch {
+	case r.ConversationsPage != nil:
+		out = make([]string, 0, len(r.ConversationsPage.Results))
+		for _, c := range r.ConversationsPage.Results {
+			out = append(out, c.Conversation)
+		}
+	case r.MembersPage != nil:
+		out = make([]string, 0, len(r.MembersPage.Results))
+		for _, m := range r.MembersPage.Results {
+			out = append(out, m.PosterID)
+		}
+	}
+	return out
 }
 
 // posterCLIArgs maps req onto `recall --state-dir <dir> poster <op>
@@ -321,8 +427,8 @@ func posterMCPArgs(req PosterRequest) map[string]any {
 // RunCLIPoster runs req as a one-shot `recall poster <op> --json`
 // subprocess against h's state directory, with RunCLI's env discipline,
 // and returns what came back. A non-zero exit is a result, not an
-// error; the error is for a failure to run, or a success output that
-// does not decode.
+// error; the error is for a failure to run (a child killed because ctx
+// ended included, cliRunErr), or a success output that does not decode.
 func RunCLIPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (PosterResult, error) {
 	if h == nil {
 		return PosterResult{}, errors.New("testkit.RunCLIPoster: nil harness")
@@ -337,10 +443,10 @@ func RunCLIPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	code := 0
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
-			return PosterResult{}, fmt.Errorf("run recall poster %s: %w", req.Op, err)
+			return PosterResult{}, fmt.Errorf("run recall %s: %w", posterCommandName(req.Op), err)
 		}
 		code = ee.ExitCode()
 	}
@@ -394,7 +500,7 @@ func RunMCPPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 }
 
 // decodePosterOutput decodes a success output into res.Page,
-// res.Record or res.LookupPage.
+// res.Record, res.LookupPage, res.ConversationsPage or res.MembersPage.
 func decodePosterOutput(res *PosterResult) error {
 	var err error
 	switch res.Op {
@@ -407,6 +513,12 @@ func decodePosterOutput(res *PosterResult) error {
 	case PosterOpLookup:
 		res.LookupPage = &core.PosterLookupPage{}
 		err = json.Unmarshal(res.Output, res.LookupPage)
+	case PosterOpConversations:
+		res.ConversationsPage = &core.PosterConversationsPage{}
+		err = json.Unmarshal(res.Output, res.ConversationsPage)
+	case PosterOpMembers:
+		res.MembersPage = &core.ConversationMembersPage{}
+		err = json.Unmarshal(res.Output, res.MembersPage)
 	default:
 		return fmt.Errorf("testkit: unknown poster operation %q", res.Op)
 	}
@@ -437,12 +549,17 @@ func RunPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (map[str
 // breaks: a CLI success without its single trailing newline or with
 // stderr output, an MCP success with a trailing newline, a CLI
 // rejection with stdout output or without the "recall: " prefix, an MCP
-// rejection without its tool prefix.
+// rejection without its tool prefix (a membership read's bare caller
+// refusal excepted).
 func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error) {
 	if r.Surface != StatusSurfaceCLI && r.Surface != StatusSurfaceMCP {
 		return "", false, fmt.Errorf("unknown surface %q", r.Surface)
 	}
 	rejected = r.Rejected()
+	errText := r.ErrText
+	if r.Surface == StatusSurfaceCLI && r.Op.IsMembership() {
+		errText = withoutDisabledModeWarning(errText)
+	}
 	if !rejected {
 		out := string(r.Output)
 		if r.Surface == StatusSurfaceMCP {
@@ -451,8 +568,8 @@ func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error
 			}
 			return out, false, nil
 		}
-		if r.ErrText != "" {
-			return out, false, fmt.Errorf("CLI succeeded but wrote to stderr: %q", r.ErrText)
+		if errText != "" {
+			return out, false, fmt.Errorf("CLI succeeded but wrote to stderr: %q", errText)
 		}
 		trimmed, ok := strings.CutSuffix(out, "\n")
 		if !ok || strings.HasSuffix(trimmed, "\n") {
@@ -466,6 +583,9 @@ func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error
 		return "", true, err
 	}
 	if r.Surface == StatusSurfaceMCP {
+		if r.Op.IsMembership() && slices.Contains(posterCallerRefusals, r.ErrText) {
+			return r.ErrText, true, nil
+		}
 		text, ok := strings.CutPrefix(r.ErrText, op.Tool+": ")
 		if !ok {
 			return r.ErrText, true, fmt.Errorf("MCP tool error %q lacks the %q prefix", r.ErrText, op.Tool+": ")
@@ -473,13 +593,40 @@ func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error
 		return canonicalPosterBound(text), true, nil
 	}
 	if len(r.Output) > 0 {
-		return r.ErrText, true, fmt.Errorf("CLI rejection also wrote stdout %q", r.Output)
+		return errText, true, fmt.Errorf("CLI rejection also wrote stdout %q", r.Output)
 	}
-	text, ok := strings.CutPrefix(r.ErrText, CLIRefusalPrefix)
+	text, ok := strings.CutPrefix(errText, CLIRefusalPrefix)
 	if !ok {
-		return r.ErrText, true, fmt.Errorf("CLI rejection %q lacks the %q prefix", r.ErrText, CLIRefusalPrefix)
+		return errText, true, fmt.Errorf("CLI rejection %q lacks the %q prefix", errText, CLIRefusalPrefix)
+	}
+	if r.Op.IsMembership() && slices.Contains(posterCallerRefusals, text) {
+		return text, true, nil
 	}
 	return cliToMCPNames(text), true, nil
+}
+
+// posterCallerRefusals are the fixed caller refusal texts a membership
+// read returns bare on MCP (SR-11.3).
+var posterCallerRefusals = []string{
+	core.RefusalCallerIdentityMissing,
+	core.RefusalCallerNotRecognized,
+	core.RefusalVisibilityConfigMissing,
+}
+
+// PosterDisabledModeWarning is the line a CLI membership read writes on
+// stderr in disabled mode (SR-13.1), before its output or rejection.
+const PosterDisabledModeWarning = CLIRefusalPrefix + core.DisabledModeWarning
+
+// withoutDisabledModeWarning drops a leading disabled-mode warning line
+// from a CLI stderr text.
+func withoutDisabledModeWarning(errText string) string {
+	if errText == PosterDisabledModeWarning {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(errText, PosterDisabledModeWarning+"\n"); ok {
+		return rest
+	}
+	return errText
 }
 
 // canonicalPosterBound rewrites MCP's "<param> <reason>" for a list
@@ -570,7 +717,11 @@ func CheckPosterEquivalence(results map[string]PosterResult) error {
 			continue
 		}
 		if canon[label] != canon[base] {
-			lines = append(lines, fmt.Sprintf("%q diverges from %q: %s", label, base, firstDifference(canon[base], canon[label])))
+			field := ""
+			if path, ok := jsonFirstDiffPath(canon[base], canon[label]); ok {
+				field = fmt.Sprintf(" at field %q", path)
+			}
+			lines = append(lines, fmt.Sprintf("%q diverges from %q%s: %s", label, base, field, firstDifference(canon[base], canon[label])))
 		}
 	}
 	if len(lines) == 0 {
@@ -584,6 +735,69 @@ func outcome(rejected bool) string {
 		return "was rejected"
 	}
 	return "succeeded"
+}
+
+// jsonFirstDiffPath returns the path of the first JSON value at which b
+// differs from a ("results[2].current_name", "has_more", or "(top
+// level)"), when both parse as JSON; false otherwise or when the two
+// are equal as values (their bytes differ in layout only). Object keys
+// are visited in sorted order, the union of both sides'.
+func jsonFirstDiffPath(a, b string) (string, bool) {
+	var va, vb any
+	if json.Unmarshal([]byte(a), &va) != nil || json.Unmarshal([]byte(b), &vb) != nil {
+		return "", false
+	}
+	path, diff := jsonDiff("", va, vb)
+	if diff && path == "" {
+		path = "(top level)"
+	}
+	return path, diff
+}
+
+// jsonDiff walks a and b together and returns the first diverging path.
+func jsonDiff(path string, a, b any) (string, bool) {
+	switch av := a.(type) {
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok {
+			return path, true
+		}
+		keys := slices.Sorted(maps.Keys(av))
+		for k := range bv {
+			if _, ok := av[k]; !ok {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			child := k
+			if path != "" {
+				child = path + "." + k
+			}
+			if p, diff := jsonDiff(child, av[k], bv[k]); diff {
+				return p, true
+			}
+		}
+		return "", false
+	case []any:
+		bv, ok := b.([]any)
+		if !ok {
+			return path, true
+		}
+		for i := range max(len(av), len(bv)) {
+			if i >= len(av) || i >= len(bv) {
+				return fmt.Sprintf("%s[%d]", path, i), true
+			}
+			if p, diff := jsonDiff(fmt.Sprintf("%s[%d]", path, i), av[i], bv[i]); diff {
+				return p, true
+			}
+		}
+		return "", false
+	}
+	if a != b {
+		return path, true
+	}
+	return "", false
 }
 
 // firstDifference describes the first byte at which b differs from a,

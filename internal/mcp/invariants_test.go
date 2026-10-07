@@ -33,7 +33,9 @@ package mcp
 //   - Execution failure (a failing Query / Annotate closure, a poster-list
 //     or poster-lookup closure returning a cursor error, a poster-get
 //     closure returning not-found, a poster-lookup closure returning its
-//     empty-after-normalization error): nil Go error, IsError=true, no InputRequests, zero rows of
+//     empty-after-normalization error, a membership closure returning a
+//     caller refusal, a cursor error or a plain error): nil Go error,
+//     IsError=true, no InputRequests, zero rows of
 //     any class. recall_status
 //     has no execution-failure case by design — StatusFunc returns
 //     availability.Status with no error in its signature, so the status
@@ -74,11 +76,12 @@ import (
 
 // invariantDeps builds a capturing Deps whose handler closures are supplied
 // per-case, so an execution-failure case can inject a Query / Annotate /
-// PosterList / PosterGet / PosterLookup that returns an error while the
-// success case injects one that returns a valid value. The PosterLookup
-// closure also counts its invocations (posterLookupCalls), so each lookup
-// case proves whether its failure or success came from the closure or
-// from the handler before it. The rejection recorder is always wired (non-nil), arming the
+// PosterList / PosterGet / PosterLookup / PosterConversations /
+// ConversationMembers that returns an error while the success case
+// injects one that returns a valid value. The PosterLookup and the two
+// membership closures also count their invocations (countedCalls), so
+// each of their cases proves whether its failure or success came from the
+// closure or from the handler before it. The rejection recorder is always wired (non-nil), arming the
 // dispatch middleware and hook sites so "no row" is a positive assertion on
 // captured state. Any closure left nil falls back to a benign success stub
 // (a well-formed empty page / result / operational status / poster record)
@@ -91,7 +94,12 @@ type invariantDeps struct {
 	posterGet    PosterGetFunc
 	posterLookup PosterLookupFunc
 
-	posterLookupCalls int
+	posterConversations PosterConversationsFunc
+	conversationMembers ConversationMembersFunc
+
+	posterLookupCalls        int
+	posterConversationsCalls int
+	conversationMembersCalls int
 
 	rejections []rejectionRecord
 }
@@ -111,7 +119,7 @@ func (d *invariantDeps) deps() Deps {
 	}
 	s := d.status
 	if s == nil {
-		s = func(context.Context) availability.Status {
+		s = func(context.Context, core.CallerDeclaration) availability.Status {
 			return availability.Status{
 				Query:  availability.PathStatus{State: availability.StateOperational},
 				Ingest: availability.PathStatus{State: availability.StateOperational},
@@ -143,6 +151,20 @@ func (d *invariantDeps) deps() Deps {
 			}
 			return &core.PosterLookupPage{Results: []core.PosterLookupCandidate{}}, nil
 		},
+		PosterConversations: func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+			d.posterConversationsCalls++
+			if d.posterConversations != nil {
+				return d.posterConversations(ctx, req)
+			}
+			return &core.PosterConversationsPage{Results: []core.PosterConversation{}}, nil
+		},
+		ConversationMembers: func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+			d.conversationMembersCalls++
+			if d.conversationMembers != nil {
+				return d.conversationMembers(ctx, req)
+			}
+			return &core.ConversationMembersPage{Results: []core.ConversationMember{}}, nil
+		},
 		RecordRejection: func(class core.RejectionClass, attempted string, rawArgs json.RawMessage, errText string) {
 			d.rejections = append(d.rejections, rejectionRecord{
 				class:     class,
@@ -152,6 +174,20 @@ func (d *invariantDeps) deps() Deps {
 			})
 		},
 	}
+}
+
+// countedCalls returns how many times tool's closure ran, for the tools
+// whose closure invariantDeps counts (counted is false for the others).
+func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
+	switch tool {
+	case posterLookupToolName:
+		return d.posterLookupCalls, true
+	case posterConversationsToolName:
+		return d.posterConversationsCalls, true
+	case conversationMembersToolName:
+		return d.conversationMembersCalls, true
+	}
+	return 0, false
 }
 
 // newInvariantSession wires NewInProcess with rec's capturing Deps through
@@ -270,6 +306,38 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 			tool: posterGetToolName,
 			args: map[string]any{"poster_id": "no-separator"},
 		},
+		{
+			// Fresh request with no poster_id: required only without a
+			// cursor, which the flat schema cannot express.
+			name: "recall_poster_conversations/missing-poster-id",
+			tool: posterConversationsToolName,
+			args: map[string]any{"k": 5},
+		},
+		{
+			name: "recall_poster_conversations/cursor-with-fresh-parameter",
+			tool: posterConversationsToolName,
+			args: map[string]any{"cursor": "opaque", "k": 5},
+		},
+		{
+			name: "recall_poster_conversations/k-over-max",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID, "k": 1001},
+		},
+		{
+			name: "recall_conversation_members/malformed-conversation",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": "no-separator"},
+		},
+		{
+			name: "recall_conversation_members/cursor-with-fresh-parameter",
+			tool: conversationMembersToolName,
+			args: map[string]any{"cursor": "opaque", "conversation": mcpTestConversationRef},
+		},
+		{
+			name: "recall_conversation_members/k-zero",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef, "k": 0},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -285,9 +353,11 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 				t.Fatalf("%s validation rejection recorded %d mcp_dispatch row(s), want 0 (class-scoped): %+v",
 					tc.tool, got, rec.rejections)
 			}
-			// The rejection is the handler's: the lookup closure never ran.
-			if rec.posterLookupCalls != 0 {
-				t.Fatalf("%s validation rejection invoked PosterLookupFunc %d time(s); want 0", tc.tool, rec.posterLookupCalls)
+			// The rejection is the handler's: no counted closure ran.
+			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName} {
+				if n, _ := rec.countedCalls(counted); n != 0 {
+					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
+				}
 			}
 		})
 	}
@@ -304,6 +374,8 @@ func TestSR43Invariants_ValidationRejection(t *testing.T) {
 func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 	execErr := errors.New("core exploded")
 	nameEmptyErr := lookupNameEmptyErr(t)
+	refusal := &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller}
+	cursorErr := &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor: issued by a different operation", Err: core.ErrCursorOperation}
 	cases := []struct {
 		name string
 		tool string
@@ -411,6 +483,55 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 				}
 			},
 		},
+		{
+			// The core's caller gate refuses inside the closure.
+			name: "recall_poster_conversations/caller-refused",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+						return nil, refusal
+					},
+				}
+			},
+		},
+		{
+			name: "recall_poster_conversations/cursor-error",
+			tool: posterConversationsToolName,
+			args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					posterConversations: func(context.Context, core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
+						return nil, cursorErr
+					},
+				}
+			},
+		},
+		{
+			name: "recall_conversation_members/caller-refused",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					conversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+						return nil, refusal
+					},
+				}
+			},
+		},
+		{
+			name: "recall_conversation_members/members-fail",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					conversationMembers: func(context.Context, core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
+						return nil, execErr
+					},
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -425,9 +546,10 @@ func TestSR43Invariants_ExecutionFailure(t *testing.T) {
 				t.Fatalf("%s execution failure recorded %d rejection row(s), want 0 of any class: %+v",
 					tc.tool, len(rec.rejections), rec.rejections)
 			}
-			// A lookup failure must come from the closure, not the handler.
-			if tc.tool == posterLookupToolName && rec.posterLookupCalls != 1 {
-				t.Fatalf("%s execution failure invoked PosterLookupFunc %d time(s); want 1", tc.tool, rec.posterLookupCalls)
+			// A counted tool's failure must come from the closure, not the
+			// handler.
+			if n, counted := rec.countedCalls(tc.tool); counted && n != 1 {
+				t.Fatalf("%s execution failure invoked its closure %d time(s); want 1", tc.tool, n)
 			}
 		})
 	}
@@ -475,6 +597,16 @@ func TestSR43Invariants_Success(t *testing.T) {
 			tool: posterLookupToolName,
 			args: map[string]any{"name": mcpTestLookupName},
 		},
+		{
+			name: "recall_poster_conversations/poster-id",
+			tool: posterConversationsToolName,
+			args: map[string]any{"poster_id": mcpTestPosterID},
+		},
+		{
+			name: "recall_conversation_members/conversation",
+			tool: conversationMembersToolName,
+			args: map[string]any{"conversation": mcpTestConversationRef},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -487,8 +619,8 @@ func TestSR43Invariants_Success(t *testing.T) {
 				t.Fatalf("%s success recorded %d rejection row(s), want 0 of any class: %+v",
 					tc.tool, len(rec.rejections), rec.rejections)
 			}
-			if tc.tool == posterLookupToolName && rec.posterLookupCalls != 1 {
-				t.Fatalf("%s success invoked PosterLookupFunc %d time(s); want 1", tc.tool, rec.posterLookupCalls)
+			if n, counted := rec.countedCalls(tc.tool); counted && n != 1 {
+				t.Fatalf("%s success invoked its closure %d time(s); want 1", tc.tool, n)
 			}
 		})
 	}

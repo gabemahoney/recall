@@ -1,17 +1,22 @@
 package core_test
 
 // Cursor codec unit tests (t3.o7w.4z.ez.ae, t3.4oh.6b.yp.eo,
-// t3.4oh.fh.5p.p5, t3.4oh.j7.2d.da). The codec boundary of every cursor-bearing
-// operation — query (EncodeCursor / DecodeCursor), poster list
-// (EncodePosterListCursor / DecodePosterListCursor) and poster name
-// lookup (EncodePosterLookupCursor / DecodePosterLookupCursor). Cover:
+// t3.4oh.fh.5p.p5, t3.4oh.j7.2d.da, t3.4oh.wn.5v.5k). The codec boundary
+// of every cursor-bearing operation — query (EncodeCursor /
+// DecodeCursor), poster list (EncodePosterListCursor /
+// DecodePosterListCursor), poster name lookup (EncodePosterLookupCursor /
+// DecodePosterLookupCursor), poster conversations
+// (EncodePosterConversationsCursor / DecodePosterConversationsCursor) and
+// conversation members (EncodeConversationMembersCursor /
+// DecodeConversationMembersCursor). Cover:
 //   - decode(encode(payload)) is field-identical for every operation,
 //     including nanosecond ReferenceTime and Delivered (query), every
 //     frozen filter, k, max_total, delivered count and last poster ID
 //     (poster list), and the raw query (non-ASCII, unnormalized and
 //     decomposed text kept verbatim), exact flag, k, max_total,
 //     delivered count and last (score, poster ID) position (poster
-//     lookup);
+//     lookup), and the positional, k, max_total, delivered count and
+//     last delivered key (the two membership reads);
 //   - a query cursor carrying a poster filter and its frozen matched-poster
 //     set (SR-9.1) keeps the filter value and every entry — order, poster
 //     IDs, null matched_name and null current_name included — under
@@ -30,8 +35,8 @@ package core_test
 //   - operation binding (SR-8.8): each decode entry point rejects
 //     another operation's token (and an untagged token, for the poster
 //     operations) as CursorErrMalformed wrapping ErrCursorOperation,
-//     and the poster-list and poster-lookup entry points reject
-//     payloads no page could have issued;
+//     and the poster-list, poster-lookup and membership-read entry
+//     points reject payloads no page could have issued;
 //   - pre-feature query cursors (SR-8.8, SR-9.1, SR-17): a
 //     pre-request-id body and tokens minted by the 237ea59 encoder (no
 //     operation marker, no poster filter) decode as query cursors with no
@@ -41,11 +46,11 @@ package core_test
 //     keys of every payload are a closed set.
 //
 // Not here: cross-operation rejection through the CLI and MCP surfaces
-// (the surface binding and acceptance tests), poster-list and
-// poster-lookup chains through core.PosterList / core.PosterLookup (the
-// poster read and poster lookup tests), and the poster set staying
-// frozen across a real chain with a mid-chain rename (the poster filter
-// behaviour tests).
+// (the surface binding and acceptance tests), poster-list,
+// poster-lookup and membership-read chains through their core entry
+// points (the poster read, poster lookup and membership read tests), and
+// the poster set staying frozen across a real chain with a mid-chain
+// rename (the poster filter behaviour tests).
 
 import (
 	"bytes"
@@ -292,6 +297,49 @@ func fmtPosterLookupCursor(p *core.PosterLookupCursor) string {
 	return fmt.Sprintf("%s (AfterScore bits %#016x)", b, math.Float64bits(p.AfterScore))
 }
 
+// samplePosterConversationsCursor and sampleConversationMembersCursor
+// return membership-read payloads with every field set to a non-zero
+// value. IDs are the testkit membership-seed placeholders (REQ-0,
+// SR-10.1).
+func samplePosterConversationsCursor() *core.PosterConversationsCursor {
+	return &core.PosterConversationsCursor{
+		PosterID: testkit.MembershipSeedHubID, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedDMRef,
+	}
+}
+
+func sampleConversationMembersCursor() *core.ConversationMembersCursor {
+	return &core.ConversationMembersCursor{
+		Conversation: testkit.MembershipSeedCommonsRef, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedGoneID,
+	}
+}
+
+// membershipCursorCase is one membership-read payload pair the
+// round-trip and fresh-process tests carry through the codec: the same
+// chain state for each operation.
+type membershipCursorCase struct {
+	name    string
+	convs   *core.PosterConversationsCursor
+	members *core.ConversationMembersCursor
+}
+
+// membershipCursorCases span the k / budget / delivered boundaries the
+// decoders must still accept, a lowercase position and a positional of
+// the other instance.
+func membershipCursorCases() []membershipCursorCase {
+	return []membershipCursorCase{
+		{"every field set", samplePosterConversationsCursor(), sampleConversationMembersCursor()},
+		{"lowercase position, other instance's positional",
+			&core.PosterConversationsCursor{PosterID: testkit.MembershipSeedOtherHubID, K: 25, MaxTotal: 100, Delivered: 50, After: testkit.MembershipSeedLowlandsRef},
+			&core.ConversationMembersCursor{Conversation: testkit.MembershipSeedHarborRef, K: 25, MaxTotal: 100, Delivered: 50, After: testkit.MembershipSeedLowerID}},
+		{"boundaries: k at MaxK, delivered at budget-1",
+			&core.PosterConversationsCursor{PosterID: testkit.MembershipSeedHubID, K: core.MaxK, MaxTotal: core.MaxK + 1, Delivered: core.MaxK, After: testkit.MembershipSeedCommonsRef},
+			&core.ConversationMembersCursor{Conversation: testkit.MembershipSeedCommonsRef, K: core.MaxK, MaxTotal: core.MaxK + 1, Delivered: core.MaxK, After: testkit.MembershipSeedHubID}},
+		{"boundaries: k 1, budget at max int, delivered 0",
+			&core.PosterConversationsCursor{PosterID: testkit.MembershipSeedBulkPosterID, K: 1, MaxTotal: math.MaxInt, Delivered: 0, After: testkit.MembershipSeedBulkConversationRef},
+			&core.ConversationMembersCursor{Conversation: testkit.MembershipSeedBulkConversationRef, K: 1, MaxTotal: math.MaxInt, Delivered: 0, After: testkit.MembershipSeedBulkPosterID}},
+	}
+}
+
 // cursorWireBody returns the JSON payload of tok (the bytes after the version
 // byte).
 func cursorWireBody(t *testing.T, tok string) []byte {
@@ -526,6 +574,42 @@ func TestCursorCodec_PosterLookupRoundTripBitExact(t *testing.T) {
 	}
 }
 
+// TestCursorCodec_MembershipRoundTripFieldIdentity pins that each
+// membership-read cursor carries its whole chain state through its own
+// codec — the positional (poster ID or conversation reference), k,
+// max_total, the delivered count and the last delivered key — at the
+// boundary values too.
+func TestCursorCodec_MembershipRoundTripFieldIdentity(t *testing.T) {
+	for _, tc := range membershipCursorCases() {
+		t.Run("poster conversations/"+tc.name, func(t *testing.T) {
+			tok, err := core.EncodePosterConversationsCursor(tc.convs)
+			if err != nil {
+				t.Fatalf("EncodePosterConversationsCursor: %v", err)
+			}
+			out, err := core.DecodePosterConversationsCursor(tok)
+			if err != nil {
+				t.Fatalf("DecodePosterConversationsCursor: %v", err)
+			}
+			if !reflect.DeepEqual(out, tc.convs) {
+				t.Errorf("round trip drift:\ngot  %+v\nwant %+v", *out, *tc.convs)
+			}
+		})
+		t.Run("conversation members/"+tc.name, func(t *testing.T) {
+			tok, err := core.EncodeConversationMembersCursor(tc.members)
+			if err != nil {
+				t.Fatalf("EncodeConversationMembersCursor: %v", err)
+			}
+			out, err := core.DecodeConversationMembersCursor(tok)
+			if err != nil {
+				t.Fatalf("DecodeConversationMembersCursor: %v", err)
+			}
+			if !reflect.DeepEqual(out, tc.members) {
+				t.Errorf("round trip drift:\ngot  %+v\nwant %+v", *out, *tc.members)
+			}
+		})
+	}
+}
+
 // TestCursorCodec_URLSafeBase64Alphabet_NoPadding pins the wire-alphabet
 // AC: the token uses ONLY the URL-safe base64 alphabet and NEVER carries
 // `=` padding. A token that includes `+` / `/` (standard alphabet) or
@@ -544,7 +628,16 @@ func TestCursorCodec_URLSafeBase64Alphabet_NoPadding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodePosterLookupCursor: %v", err)
 	}
-	for name, tok := range map[string]string{"query": queryTok, "poster list": posterTok, "poster lookup": lookupTok} {
+	convsTok, err := core.EncodePosterConversationsCursor(samplePosterConversationsCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterConversationsCursor: %v", err)
+	}
+	membersTok, err := core.EncodeConversationMembersCursor(sampleConversationMembersCursor())
+	if err != nil {
+		t.Fatalf("EncodeConversationMembersCursor: %v", err)
+	}
+	for name, tok := range map[string]string{"query": queryTok, "poster list": posterTok, "poster lookup": lookupTok,
+		"poster conversations": convsTok, "conversation members": membersTok} {
 		if strings.ContainsAny(tok, "=+/") {
 			t.Errorf("%s token uses non-URL-safe / padded characters: %q", name, tok)
 		}
@@ -601,6 +694,18 @@ func runCursorChild(token, op string) {
 			decoded = p
 			res.AfterScoreBits = math.Float64bits(p.AfterScore)
 			res.Reencoded, err = core.EncodePosterLookupCursor(p)
+		}
+	case "poster_conversations":
+		var p *core.PosterConversationsCursor
+		if p, err = core.DecodePosterConversationsCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodePosterConversationsCursor(p)
+		}
+	case "conversation_members":
+		var p *core.ConversationMembersCursor
+		if p, err = core.DecodeConversationMembersCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeConversationMembersCursor(p)
 		}
 	default:
 		err = errors.New("unknown child op " + op)
@@ -717,6 +822,44 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 		})
 	}
 
+	for _, mc := range membershipCursorCases() {
+		convs, members := mc.convs, mc.members
+		convsTok, err := core.EncodePosterConversationsCursor(convs)
+		if err != nil {
+			t.Fatalf("EncodePosterConversationsCursor(%s): %v", mc.name, err)
+		}
+		membersTok, err := core.EncodeConversationMembersCursor(members)
+		if err != nil {
+			t.Fatalf("EncodeConversationMembersCursor(%s): %v", mc.name, err)
+		}
+		cases = append(cases,
+			freshCase{
+				name: "poster conversations/" + mc.name, op: "poster_conversations", token: convsTok,
+				check: func(t *testing.T, res cursorChildResult) {
+					var got core.PosterConversationsCursor
+					if err := json.Unmarshal(res.Decoded, &got); err != nil {
+						t.Fatalf("unmarshal child payload: %v", err)
+					}
+					if !reflect.DeepEqual(&got, convs) {
+						t.Errorf("fresh-process decode drift:\ngot  %+v\nwant %+v", got, *convs)
+					}
+				},
+			},
+			freshCase{
+				name: "conversation members/" + mc.name, op: "conversation_members", token: membersTok,
+				check: func(t *testing.T, res cursorChildResult) {
+					var got core.ConversationMembersCursor
+					if err := json.Unmarshal(res.Decoded, &got); err != nil {
+						t.Fatalf("unmarshal child payload: %v", err)
+					}
+					if !reflect.DeepEqual(&got, members) {
+						t.Errorf("fresh-process decode drift:\ngot  %+v\nwant %+v", got, *members)
+					}
+				},
+			},
+		)
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -764,6 +907,12 @@ func TestCursorCodec_NilPayloadEncodeErrs(t *testing.T) {
 		"query":         func() (string, error) { return core.EncodeCursor(nil) },
 		"poster list":   func() (string, error) { return core.EncodePosterListCursor(nil) },
 		"poster lookup": func() (string, error) { return core.EncodePosterLookupCursor(nil) },
+		"poster conversations": func() (string, error) {
+			return core.EncodePosterConversationsCursor(nil)
+		},
+		"conversation members": func() (string, error) {
+			return core.EncodeConversationMembersCursor(nil)
+		},
 	}
 	for name, enc := range encoders {
 		t.Run(name, func(t *testing.T) {
@@ -819,6 +968,20 @@ func cursorDecoders() []cursorDecoder {
 			}
 			return p, err
 		}},
+		{"poster_conversations", func(tok string) (any, error) {
+			p, err := core.DecodePosterConversationsCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"conversation_members", func(tok string) (any, error) {
+			p, err := core.DecodeConversationMembersCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
 	}
 }
 
@@ -860,7 +1023,7 @@ type decodeErrCase struct {
 
 // TestCursorCodec_DecodeFailureModes pins every documented decode
 // failure mode, at EVERY decode entry point (query, poster list, poster
-// lookup):
+// lookup, poster conversations, conversation members):
 // empty, malformed base64, 0-length payload after the version byte
 // (empty input decoded successfully — impossible under rawURL because
 // that would need at least 1 byte for the version itself), missing-
@@ -969,8 +1132,11 @@ func TestCursorCodec_DecodeFailureModes(t *testing.T) {
 // on a payload shaped like the decoder's own, and an untagged payload of
 // either poster shape at its own entry point all fail as a
 // CursorErrMalformed *CursorError wrapping ErrCursorOperation, with the
-// same re-issue message whichever operation decoded it. (No membership
-// cursor exists in this tree, so none is crossed here.)
+// same re-issue message whichever operation decoded it. The two
+// membership reads are crossed the same way: each one's token at every
+// other entry point and every other operation's token at each one's, a
+// 237ea59 query token and an untagged payload of its own shape at each,
+// and each one's tag on the other's payload shape.
 func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 	posterTok, err := core.EncodePosterListCursor(samplePosterListCursor())
 	if err != nil {
@@ -1000,7 +1166,15 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		Op string
 		core.PosterLookupCursor
 	}
-	const unownedOp = "conversation_members"
+	type taggedPosterConversations struct {
+		Op string
+		core.PosterConversationsCursor
+	}
+	type taggedConversationMembers struct {
+		Op string
+		core.ConversationMembersCursor
+	}
+	const unownedOp = "future_operation"
 	futureOnQuery := cursorV1Token(t, taggedQuery{Op: unownedOp, CursorPayload: *samplePayload()})
 	futureOnPoster := cursorV1Token(t, taggedPosterList{Op: unownedOp, PosterListCursor: *samplePosterListCursor()})
 	futureOnLookup := cursorV1Token(t, taggedPosterLookup{Op: unownedOp, PosterLookupCursor: *samplePosterLookupCursor()})
@@ -1011,11 +1185,22 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 	untaggedPoster := cursorV1Token(t, samplePosterListCursor())
 	untaggedLookup := cursorV1Token(t, samplePosterLookupCursor())
 
-	cases := []struct {
-		name   string
-		decode string // "query", "poster_list" or "poster_lookup"
-		token  string
-	}{
+	convsTok, err := core.EncodePosterConversationsCursor(samplePosterConversationsCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterConversationsCursor: %v", err)
+	}
+	membersTok, err := core.EncodeConversationMembersCursor(sampleConversationMembersCursor())
+	if err != nil {
+		t.Fatalf("EncodeConversationMembersCursor: %v", err)
+	}
+	futureOnConvs := cursorV1Token(t, taggedPosterConversations{Op: unownedOp, PosterConversationsCursor: *samplePosterConversationsCursor()})
+	futureOnMembers := cursorV1Token(t, taggedConversationMembers{Op: unownedOp, ConversationMembersCursor: *sampleConversationMembersCursor()})
+	membersTagOnConvs := cursorV1Token(t, taggedPosterConversations{Op: string(core.CursorOpConversationMembers), PosterConversationsCursor: *samplePosterConversationsCursor()})
+	convsTagOnMembers := cursorV1Token(t, taggedConversationMembers{Op: string(core.CursorOpPosterConversations), ConversationMembersCursor: *sampleConversationMembersCursor()})
+	untaggedConvs := cursorV1Token(t, samplePosterConversationsCursor())
+	untaggedMembers := cursorV1Token(t, sampleConversationMembersCursor())
+
+	cases := []struct{ name, decode, token string }{
 		{"poster-list token at query decode", "query", posterTok},
 		{"query token at poster-list decode", "poster_list", queryTok},
 		{"237ea59 query token at poster-list decode", "poster_list", golden237ea59Cursors()[0].token},
@@ -1032,6 +1217,35 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		{"poster-lookup tag on a poster-list payload at poster-list decode", "poster_list", lookupTagOnList},
 		{"untagged poster-lookup payload at poster-lookup decode", "poster_lookup", untaggedLookup},
 	}
+	// The membership reads, each against every other operation in both
+	// directions.
+	foreign := map[string]string{"query": queryTok, "poster_list": posterTok, "poster_lookup": lookupTok,
+		"poster_conversations": convsTok, "conversation_members": membersTok}
+	for _, own := range []string{"poster_conversations", "conversation_members"} {
+		for _, other := range []string{"query", "poster_list", "poster_lookup", "poster_conversations", "conversation_members"} {
+			if other == own {
+				continue
+			}
+			cases = append(cases,
+				struct{ name, decode, token string }{own + " token at " + other + " decode", other, foreign[own]},
+			)
+			if other == "query" || other == "poster_list" || other == "poster_lookup" {
+				cases = append(cases,
+					struct{ name, decode, token string }{other + " token at " + own + " decode", own, foreign[other]},
+				)
+			}
+		}
+	}
+	cases = append(cases, []struct{ name, decode, token string }{
+		{"237ea59 query token at poster-conversations decode", "poster_conversations", golden237ea59Cursors()[0].token},
+		{"237ea59 query token at conversation-members decode", "conversation_members", golden237ea59Cursors()[0].token},
+		{"unowned tag on a poster-conversations payload at poster-conversations decode", "poster_conversations", futureOnConvs},
+		{"unowned tag on a conversation-members payload at conversation-members decode", "conversation_members", futureOnMembers},
+		{"conversation-members tag on a poster-conversations payload at poster-conversations decode", "poster_conversations", membersTagOnConvs},
+		{"poster-conversations tag on a conversation-members payload at conversation-members decode", "conversation_members", convsTagOnMembers},
+		{"untagged poster-conversations payload at poster-conversations decode", "poster_conversations", untaggedConvs},
+		{"untagged conversation-members payload at conversation-members decode", "conversation_members", untaggedMembers},
+	}...)
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
 		decoders[d.op] = d.decode
@@ -1062,14 +1276,15 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 	}
 }
 
-// TestCursorCodec_InvalidPayloadRejected pins that the poster-list and
-// poster-lookup entry points reject a correctly tagged payload that no
-// page of their operation could have issued — k outside 1..MaxK, a
-// budget below 1, a delivered count outside 0..budget-1, an empty
-// position, and for the lookup an empty query or a position score
-// outside (0, 1] — as a malformed cursor with the re-issue guidance
-// (not as an operation mismatch). The accepted boundaries are in the
-// round-trip tables.
+// TestCursorCodec_InvalidPayloadRejected pins that the poster-list,
+// poster-lookup and membership-read entry points reject a correctly
+// tagged payload that no page of their operation could have issued — k
+// outside 1..MaxK, a budget below 1, a delivered count outside
+// 0..budget-1, an empty position, for the lookup an empty query or a
+// position score outside (0, 1], and for the membership reads a missing
+// or malformed positional or position — as a malformed cursor with the
+// re-issue guidance (not as an operation mismatch). The accepted
+// boundaries are in the round-trip tables.
 func TestCursorCodec_InvalidPayloadRejected(t *testing.T) {
 	list := func(mutate func(p *core.PosterListCursor)) func(t *testing.T) string {
 		return func(t *testing.T) string {
@@ -1093,9 +1308,33 @@ func TestCursorCodec_InvalidPayloadRejected(t *testing.T) {
 			return tok
 		}
 	}
+	convs := func(mutate func(p *core.PosterConversationsCursor)) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := samplePosterConversationsCursor()
+			mutate(p)
+			tok, err := core.EncodePosterConversationsCursor(p)
+			if err != nil {
+				t.Fatalf("EncodePosterConversationsCursor: %v", err)
+			}
+			return tok
+		}
+	}
+	members := func(mutate func(p *core.ConversationMembersCursor)) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := sampleConversationMembersCursor()
+			mutate(p)
+			tok, err := core.EncodeConversationMembersCursor(p)
+			if err != nil {
+				t.Fatalf("EncodeConversationMembersCursor: %v", err)
+			}
+			return tok
+		}
+	}
+	// A malformed identifier: a bare native ID, with no instance.
+	malformed := testkit.MembershipSeedMalformedIDs[1].Value
 	cases := []struct {
 		name   string
-		decode string // "poster_list" or "poster_lookup"
+		decode string // "poster_list", "poster_lookup", "poster_conversations" or "conversation_members"
 		token  func(t *testing.T) string
 	}{
 		{"k 0", "poster_list", list(func(p *core.PosterListCursor) { p.K = 0 })},
@@ -1116,6 +1355,26 @@ func TestCursorCodec_InvalidPayloadRejected(t *testing.T) {
 		{"score negative zero", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = math.Copysign(0, -1) })},
 		{"score negative", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = -p.AfterScore })},
 		{"score one ulp above 1", "poster_lookup", lookup(func(p *core.PosterLookupCursor) { p.AfterScore = math.Nextafter(1, 2) })},
+
+		{"k 0", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.K = 0 })},
+		{"k above MaxK", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.K = core.MaxK + 1 })},
+		{"budget 0", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.MaxTotal = 0; p.Delivered = 0 })},
+		{"delivered negative", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.Delivered = -1 })},
+		{"delivered equals budget", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.Delivered = p.MaxTotal })},
+		{"empty poster ID", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.PosterID = "" })},
+		{"malformed poster ID", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.PosterID = malformed })},
+		{"empty position", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.After = "" })},
+		{"malformed position", "poster_conversations", convs(func(p *core.PosterConversationsCursor) { p.After = malformed })},
+
+		{"k 0", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.K = 0 })},
+		{"k above MaxK", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.K = core.MaxK + 1 })},
+		{"budget 0", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.MaxTotal = 0; p.Delivered = 0 })},
+		{"delivered negative", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.Delivered = -1 })},
+		{"delivered equals budget", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.Delivered = p.MaxTotal })},
+		{"empty conversation", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.Conversation = "" })},
+		{"malformed conversation", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.Conversation = malformed })},
+		{"empty position", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.After = "" })},
+		{"malformed position", "conversation_members", members(func(p *core.ConversationMembersCursor) { p.After = malformed })},
 	}
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
@@ -1365,9 +1624,9 @@ func cursorSortedKeys(t *testing.T, raw []byte) []string {
 // object has exactly the listed keys — chain parameters and position,
 // never visibility, caller identity or any other per-caller data — so a
 // field added to any payload has to be added here deliberately. The
-// query payload carries no "Op" key; the poster-list and poster-lookup
-// payloads lead with their own operation tags. A matched-poster entry
-// writes all three keys even when a name is null.
+// query payload carries no "Op" key; the poster-list, poster-lookup and
+// membership-read payloads lead with their own operation tags. A
+// matched-poster entry writes all three keys even when a name is null.
 func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 	queryIn := golden237ea59Cursors()[0].in
 	queryIn.Query.Filter.Poster = cursorStrPtr(testkit.NameLookupQueryShared)
@@ -1405,6 +1664,16 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		t.Fatalf("EncodePosterLookupCursor: %v", err)
 	}
 	lookupBody := cursorWireBody(t, lookupTok)
+	convsTok, err := core.EncodePosterConversationsCursor(samplePosterConversationsCursor())
+	if err != nil {
+		t.Fatalf("EncodePosterConversationsCursor: %v", err)
+	}
+	convsBody := cursorWireBody(t, convsTok)
+	membersTok, err := core.EncodeConversationMembersCursor(sampleConversationMembersCursor())
+	if err != nil {
+		t.Fatalf("EncodeConversationMembersCursor: %v", err)
+	}
+	membersBody := cursorWireBody(t, membersTok)
 
 	cases := []struct {
 		name string
@@ -1418,6 +1687,8 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"query.Position", query.Position, []string{"ItemID", "SortKey", "Timestamp"}},
 		{"poster-list payload", posterBody, []string{"After", "Bot", "Delivered", "IncludeGone", "K", "MaxTotal", "Op", "Source"}},
 		{"poster-lookup payload", lookupBody, []string{"AfterID", "AfterScore", "Delivered", "Exact", "K", "MaxTotal", "Op", "Query"}},
+		{"poster-conversations payload", convsBody, []string{"After", "Delivered", "K", "MaxTotal", "Op", "PosterID"}},
+		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "K", "MaxTotal", "Op"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1434,6 +1705,8 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 	}{
 		{"poster-list", posterBody, core.CursorOpPosterList},
 		{"poster-lookup", lookupBody, core.CursorOpPosterLookup},
+		{"poster-conversations", convsBody, core.CursorOpPosterConversations},
+		{"conversation-members", membersBody, core.CursorOpConversationMembers},
 	}
 	for _, tc := range tagged {
 		keys := cursorObjectKeys(t, tc.body)

@@ -20,8 +20,9 @@ import (
 
 // RunCLIPosterCaller runs req as `recall poster <op> --json` against h
 // with caller's declaration and returns what came back. A non-zero exit
-// is a result, not an error; the error is for a failure to run, or a
-// success output that does not decode.
+// is a result, not an error; the error is for a failure to run (a child
+// killed because ctx ended included, cliRunErr), or a success output
+// that does not decode.
 func RunCLIPosterCaller(ctx context.Context, h *ServeHarness, req PosterRequest, caller SurfaceCaller) (PosterResult, error) {
 	if h == nil {
 		return PosterResult{}, errors.New("testkit.RunCLIPosterCaller: nil harness")
@@ -30,7 +31,7 @@ func RunCLIPosterCaller(ctx context.Context, h *ServeHarness, req PosterRequest,
 	if err != nil {
 		return PosterResult{}, err
 	}
-	out, err := runCLIOutcome(ctx, h, "poster "+string(req.Op), withCallerArgs(args, caller), caller)
+	out, err := runCLIOutcome(ctx, h, posterCommandName(req.Op), withCallerArgs(args, caller), caller)
 	if err != nil {
 		return PosterResult{}, err
 	}

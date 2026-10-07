@@ -1,12 +1,13 @@
 package core_test
 
 // Scope: the access gate (access.go; SR-11.3, SR-3.4, SR-13) as core
-// applies it to every message read and every annotate, with nothing
-// declared.
+// applies it to every message read, every annotate and every membership
+// read, with nothing declared.
 //
 //   - The refusal table: read kind (browse, lexical, semantic, hybrid,
 //     cursor continuation, annotate by internal ID, annotate by external
-//     ref) x deployment state (open with valid config; open with
+//     ref, poster conversations, conversation members) x deployment
+//     state (open with valid config; open with
 //     enforce: false; invalid config with no deployment; a valid
 //     connector deployment with visibility.yaml present; one without
 //     it; one in disabled mode; a connector deployment with an invalid
@@ -26,13 +27,15 @@ package core_test
 //     availability gates seeded down: the access refusal wins (the
 //     row's reason is the access refusal, never the availability
 //     reason), and open and disabled modes keep the availability
-//     reason unchanged.
+//     reason unchanged. The membership reads take no availability gate
+//     (SR-8.1), so they run only with the gates up.
 //   - The refused query_log row's contents and when it is written, for
 //     the caller refusals and step 3: logging off, a continuation, k
 //     absent, an unknown mode, the state-directory form over an
 //     existing database.
 //   - The gate runs before request validation, cursor decode,
-//     item-reference resolution and opening the store.
+//     item-reference resolution and opening the store, membership
+//     reads included.
 //   - Hand-built deployment values fail closed, and the zero and an
 //     unknown kind never grant admin; the missing condition refuses all
 //     but admin, and only a connector deployment with a present
@@ -238,6 +241,9 @@ func accessRefusalLoggedA(kind core.AccessRefusalKind) bool {
 type readKindA struct {
 	name     string
 	annotate bool
+	// membership marks a membership read: no availability gate applies
+	// to it (SR-8.1), so it runs only with the gates up.
+	membership bool
 	// logMode is the mode a refused query_log row records for a fresh
 	// query; empty for a continuation and annotate, which log nothing.
 	logMode string
@@ -248,7 +254,7 @@ type readKindA struct {
 // table requests, and so the k its refused query_log row records.
 const accessRefusalKA = 3
 
-// readKindsA builds the seven read kinds over h. cursor is a
+// readKindsA builds the nine read kinds over h. cursor is a
 // continuation token issued in open mode.
 func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 	t.Helper()
@@ -286,6 +292,18 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 		}
 	}
 	target := h.Item(testkit.ItemInfraOncallBoot)
+	// The membership reads take the deployment as the gated decision, as
+	// every surface passes it; past the gate each gives a (here empty)
+	// page.
+	poster, conv := testkit.CallerUnknownPosterID, testkit.MembershipNonexistentConversationRef
+	posterConvs := func(ctx context.Context, d core.Deployment, _ bool) (bool, error) {
+		p, err := core.PosterConversations(ctx, h.Store, core.PosterConversationsRequest{PosterID: &poster}, core.GatedVisibility(d))
+		return p != nil, err
+	}
+	convMembers := func(ctx context.Context, d core.Deployment, _ bool) (bool, error) {
+		p, err := core.ConversationMembers(ctx, h.Store, core.ConversationMembersRequest{Conversation: &conv}, core.GatedVisibility(d))
+		return p != nil, err
+	}
 	return []readKindA{
 		{name: "browse", logMode: string(coretype.RetrievalModeBrowse), run: page(browseCaptureRequest(t, accessRefusalKA, 100))},
 		{name: "lexical", logMode: string(coretype.RetrievalModeLexical), run: page(ranked(coretype.RetrievalModeLexical))},
@@ -294,6 +312,8 @@ func readKindsA(t *testing.T, h *testkit.Handle, cursor string) []readKindA {
 		{name: "cursor continuation", run: page(core.PageRequest{Cursor: cursor})},
 		{name: "annotate by internal ID", annotate: true, run: annotate(core.ItemRefByID(target.ID), "access-gate-by-id")},
 		{name: "annotate by external ref", annotate: true, run: annotate(core.ItemRefByExternal(target.Source, target.ExternalID), "access-gate-by-ref")},
+		{name: "poster conversations", membership: true, run: posterConvs},
+		{name: "conversation members", membership: true, run: convMembers},
 	}
 }
 
@@ -346,6 +366,9 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 		}
 		for _, st := range states {
 			for _, k := range kinds {
+				if down && k.membership {
+					continue
+				}
 				t.Run(availabilityName+"/"+st.name+"/"+k.name, func(t *testing.T) {
 					logsBefore := len(readQueryLog(t, h.Store))
 					annBefore := countAnnotations2b(t, h.Store.DB())
@@ -569,6 +592,7 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 	ctx := context.Background()
 	d := core.Deployment{Kind: core.DeploymentConnector}
 	emptyDir := t.TempDir()
+	malformedPoster, malformedRef := testkit.CallerMalformedPosterID, testkit.MembershipMalformedConversationRef
 
 	cases := []struct {
 		name string
@@ -596,6 +620,22 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 		}},
 		{"annotate state-dir form", func() error {
 			_, err := core.AnnotateStateDir(ctx, emptyDir, core.AnnotateRequest{Ref: core.ItemRefByID(1), Tags: []string{"access-gate"}}, testkit.OpenVisibility, core.WithWriteDeployment(d))
+			return err
+		}},
+		{"poster conversations with a malformed poster ID and no store", func() error {
+			_, err := core.PosterConversations(ctx, nil, core.PosterConversationsRequest{PosterID: &malformedPoster}, core.GatedVisibility(d))
+			return err
+		}},
+		{"conversation members with a malformed cursor and no store", func() error {
+			_, err := core.ConversationMembers(ctx, nil, core.ConversationMembersRequest{Cursor: "not-a-cursor"}, core.GatedVisibility(d))
+			return err
+		}},
+		{"poster conversations state-dir form with a malformed cursor", func() error {
+			_, err := core.PosterConversationsStateDir(ctx, emptyDir, core.PosterConversationsRequest{Cursor: "not-a-cursor"}, core.GatedVisibility(d))
+			return err
+		}},
+		{"conversation members state-dir form with a malformed reference", func() error {
+			_, err := core.ConversationMembersStateDir(ctx, emptyDir, core.ConversationMembersRequest{Conversation: &malformedRef}, core.GatedVisibility(d))
 			return err
 		}},
 	}
