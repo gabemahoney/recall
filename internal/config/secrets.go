@@ -210,13 +210,15 @@ func newSecret(value string) Secret {
 func (s Secret) IsSet() bool { return s.v != nil }
 
 // Reveal returns the value ("" for the zero Secret). It exists for the
-// two consumers that must use it: core's caller gate, which compares a
-// declared caller with the admin secret in constant time, and the
+// three consumers that must use it: core's caller gate, which compares a
+// declared caller with the admin secret in constant time; the
 // operator's secrets-exposure check (cmd/recall), which sends the admin
 // secret as the caller header of its own status call to the local MCP
-// port. Nothing else calls it, and its result is never logged, stored,
-// rendered, put into an error, or passed to a process's arguments or
-// environment.
+// port; and serve's connector token provider (internal/serve), which
+// hands a connector instance's token to that connector's client for its
+// requests' Authorization header. Nothing else calls it, and its result
+// is never logged, stored, rendered, put into an error, or passed to a
+// process's arguments or environment.
 func (s Secret) Reveal() string { return s.value() }
 
 // value is Reveal for this package's own use (classifying the admin

@@ -1,0 +1,150 @@
+package acceptance
+
+// Serve wiring of the Slack connector (SR-5.3 channels through a served
+// instance; SR-18.1 and SR-15.3, the loopback-only base-URL override):
+//
+//   - a real serve over one slack instance pointed at the fake Slack Web
+//     API (testkit.StartSlackServe): admin status, on both surfaces,
+//     lists exactly the two allowlisted channels with their names and
+//     kinds from the fake, and every request the fake received is one of
+//     its served methods, authenticated with the secrets-file token;
+//   - serve with config.ConnectorBaseURLEnvVar set to a non-loopback URL
+//     refuses to start with the fixed message naming the variable, never
+//     the value;
+//   - the supervisor's exported serve allowlist does not hold the
+//     variable, so a supervised serve always calls production URLs.
+//
+// The served run uses the default cycle_interval: the first cycle runs
+// at start and the next is minutes away, so the two status reads are
+// quiescent. Every wait is bounded polling on admin status.
+//
+// Not here: in-process listing, DMs on the allowlist and unavailable
+// channels (internal/ingest/slack/slackconn); the override's own parsing
+// rules (internal/config); the harness's stripping of an inherited value
+// (testkit).
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/supervise"
+	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
+)
+
+// slackServeRow is the part of an admin status conversation row this
+// file asserts.
+type slackServeRow struct {
+	Name string
+	Kind string
+}
+
+func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
+	t.Parallel()
+	env := connectorServeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+	defer cancel()
+
+	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{Serve: testkit.ServeOptions{Env: env}})
+	if err != nil {
+		t.Fatalf("testkit.StartSlackServe: %v", err)
+	}
+	admin := testkit.CallerEnv(callerVarName(t), srv.Secrets.AdminSecret.Reveal())
+
+	ref := func(id string) string {
+		r, err := ident.ConversationRef(testkit.ConnectorsInstanceWork, id)
+		if err != nil {
+			t.Fatalf("ident.ConversationRef: %v", err)
+		}
+		return r
+	}
+	want := map[string]slackServeRow{
+		ref(fakeslack.ChannelPublic):  {Name: fakeslack.ChannelPublicName, Kind: string(ingest.ConversationPublicChannel)},
+		ref(fakeslack.ChannelPrivate): {Name: fakeslack.ChannelPrivateName, Kind: string(ingest.ConversationPrivateChannel)},
+	}
+
+	deadline := time.Now().Add(connectorWaitTimeout)
+	for {
+		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
+		if err == nil && reflect.DeepEqual(slackServeRows(st), want) {
+			break
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("admin status never listed the allowlisted channels within %s; last rows %v (err %v)\n--- serve output ---\n%s",
+				connectorWaitTimeout, slackServeRows(st), err, srv.Output.String())
+		}
+		time.Sleep(connectorPollInterval)
+	}
+
+	statuses, err := testkit.StatusCaller(ctx, srv.ServeHarness, admin)
+	if err != nil {
+		t.Fatalf("cross-surface admin status: %v\n--- serve output ---\n%s", err, srv.Output.String())
+	}
+	for surface, st := range statuses {
+		if got := slackServeRows(st); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s admin status rows = %v, want %v", surface, got, want)
+		}
+		if _, ok := connectorEntry(st, testkit.ConnectorsInstanceWork); !ok {
+			t.Errorf("%s status has no entry for instance %q: %+v", surface, testkit.ConnectorsInstanceWork, st.Connectors)
+		}
+	}
+
+	if srv.Fake.Count(fakeslack.MethodAuthTest) == 0 || srv.Fake.Count(fakeslack.MethodConversationsInfo) == 0 {
+		t.Errorf("fake counts = %v; want serve to have authenticated and described the channels through it", srv.Fake.Counts())
+	}
+	if got := srv.Fake.UnknownMethods(); len(got) != 0 {
+		t.Errorf("serve called methods the fake does not serve: %v", got)
+	}
+	for _, q := range srv.Fake.Requests() {
+		if !slices.Contains(fakeslack.Methods, q.Method) || q.Error == fakeslack.ErrInvalidAuth || q.Error == fakeslack.ErrNotAuthed {
+			t.Errorf("request %s answered %d %q; want a served method with the secrets-file token", q.Method, q.Status, q.Error)
+		}
+	}
+	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
+}
+
+// slackServeRows maps each conversation row's ref to its name and kind.
+func slackServeRows(st availability.Status) map[string]slackServeRow {
+	out := map[string]slackServeRow{}
+	for _, c := range st.Conversations {
+		row := slackServeRow{Kind: c.Kind}
+		if c.Name != nil {
+			row.Name = *c.Name
+		}
+		out[c.Ref] = row
+	}
+	return out
+}
+
+func TestSlackServe_NonLoopbackBaseURLRefusesToStart(t *testing.T) {
+	t.Parallel()
+	// A documentation address (RFC 5737), built at run time.
+	value := (&url.URL{Scheme: "http", Host: net.IPv4(192, 0, 2, 1).String(), Path: fakeslack.APIPath}).String()
+	code, out := runServeExpectingExit(t, t.TempDir(), []string{config.ConnectorBaseURLEnvVar + "=" + value})
+	if code == 0 {
+		t.Fatalf("serve exited 0 with %s set to a non-loopback URL; want a refusal\n%s", config.ConnectorBaseURLEnvVar, out)
+	}
+	assertOutputContains(t, out, config.ErrConnectorBaseURLNotLoopback.Error())
+	if strings.Contains(string(out), value) {
+		t.Errorf("serve output echoes the variable's value:\n%s", out)
+	}
+}
+
+func TestSlackServe_SupervisorNeverPassesTheBaseURLOverride(t *testing.T) {
+	t.Parallel()
+	for _, e := range supervise.ServeEnvAllowlist {
+		if e.Name == config.ConnectorBaseURLEnvVar {
+			t.Errorf("supervise.ServeEnvAllowlist holds %s (%+v); a supervised serve must never get it", config.ConnectorBaseURLEnvVar, e)
+		}
+	}
+}

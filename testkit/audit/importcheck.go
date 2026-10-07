@@ -52,8 +52,9 @@ import (
 //
 // The list is exhaustive with respect to the CURRENT below-core tree:
 // internal/store (persistence), internal/worker (async drain),
-// internal/ingest (write-path) and the JSONL connector
-// internal/ingest/jsonl, internal/embed and its backends
+// internal/ingest (write-path), the JSONL connector
+// internal/ingest/jsonl and the Slack connector
+// internal/ingest/slack/slackconn, internal/embed and its backends
 // (vector generation), internal/llm (LLM sidecar),
 // internal/connector (the connector cycle runner) and
 // internal/namematch (the SR-8.6 name matcher). A future new
@@ -79,6 +80,10 @@ var DefaultBindingForbidden = []Rule{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/jsonl",
 		Reason: "SR-7.1 / SR-6: the JSONL connector is a write-path source driven by the connector cycle runner at the composition root, not by a binding.",
+	},
+	{
+		Path:   "github.com/gabemahoney/recall/internal/ingest/slack/slackconn",
+		Reason: "SR-7.1 / SR-5: the Slack connector is a write-path source (and holds the instance's Slack token) driven by the connector cycle runner at the composition root, not by a binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/embed",

@@ -206,6 +206,11 @@ func serveEnv() []string {
 		// ~/.local/share/recall. Mirrors testkit.sanitisedServeEnv.
 		config.StateDirEnvVar: {},
 		"XDG_DATA_HOME":       {},
+		// The connectors' base-URL override (config.ConnectorBaseURLEnvVar)
+		// is stripped so a developer's shell never points a test's serve at
+		// another source; a test that wants it appends it via extraEnv.
+		// Mirrors testkit.sanitisedServeEnv.
+		config.ConnectorBaseURLEnvVar: {},
 	}
 	for _, kv := range os.Environ() {
 		for k := range strip {

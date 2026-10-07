@@ -331,9 +331,16 @@ func (j *JSONLHarness) Items(tb testing.TB) map[string]coretype.Item {
 
 func (j *JSONLHarness) items(tb testing.TB, ctx context.Context) map[string]coretype.Item {
 	tb.Helper()
-	list, err := j.h.Store.ListItems(ctx, store.ListFilter{Source: j.InstanceName, Limit: 1 << 30})
+	return instanceItems(tb, ctx, j.h.Store, j.InstanceName)
+}
+
+// instanceItems returns every stored item of a connector instance, by
+// external ID.
+func instanceItems(tb testing.TB, ctx context.Context, s *store.Store, instance string) map[string]coretype.Item {
+	tb.Helper()
+	list, err := s.ListItems(ctx, store.ListFilter{Source: instance, Limit: 1 << 30})
 	if err != nil {
-		tb.Fatalf("testkit.JSONLHarness: list items: %v", err)
+		tb.Fatalf("testkit: list items of instance %q: %v", instance, err)
 	}
 	out := make(map[string]coretype.Item, len(list))
 	for _, it := range list {
@@ -349,33 +356,41 @@ func (j *JSONLHarness) items(tb testing.TB, ctx context.Context) map[string]core
 // chunk worker (DrainChunkQueue) and the embed worker again.
 func (j *JSONLHarness) DrainQueues(tb testing.TB) {
 	tb.Helper()
+	drainConnectorQueues(tb, j.h)
+}
+
+// drainConnectorQueues is a connector harness's DrainQueues over h:
+// edit and delete propagation, the embed worker over h.Embedder, the
+// chunk worker (DrainChunkQueue), then the embed worker again.
+func drainConnectorQueues(tb testing.TB, h *Handle) {
+	tb.Helper()
 	ctx := context.Background()
-	s := j.h.Store
+	s := h.Store
 	ew, err := propagate.NewEditWorker(propagate.Options{Store: s})
 	if err != nil {
-		tb.Fatalf("testkit.JSONLHarness.DrainQueues: edit worker: %v", err)
+		tb.Fatalf("testkit: DrainQueues: edit worker: %v", err)
 	}
 	if _, err := ew.Drain(ctx); err != nil {
-		tb.Fatalf("testkit.JSONLHarness.DrainQueues: edit drain: %v", err)
+		tb.Fatalf("testkit: DrainQueues: edit drain: %v", err)
 	}
 	dw, err := propagate.NewDeleteWorker(propagate.Options{Store: s})
 	if err != nil {
-		tb.Fatalf("testkit.JSONLHarness.DrainQueues: delete worker: %v", err)
+		tb.Fatalf("testkit: DrainQueues: delete worker: %v", err)
 	}
 	if _, err := dw.Drain(ctx); err != nil {
-		tb.Fatalf("testkit.JSONLHarness.DrainQueues: delete drain: %v", err)
+		tb.Fatalf("testkit: DrainQueues: delete drain: %v", err)
 	}
 	embed := func() {
-		w, err := worker.New(worker.Options{Store: s, Embedder: j.h.Embedder})
+		w, err := worker.New(worker.Options{Store: s, Embedder: h.Embedder})
 		if err != nil {
-			tb.Fatalf("testkit.JSONLHarness.DrainQueues: embed worker: %v", err)
+			tb.Fatalf("testkit: DrainQueues: embed worker: %v", err)
 		}
 		if _, err := w.Drain(ctx); err != nil {
-			tb.Fatalf("testkit.JSONLHarness.DrainQueues: embed drain: %v", err)
+			tb.Fatalf("testkit: DrainQueues: embed drain: %v", err)
 		}
 	}
 	embed()
-	DrainChunkQueue(tb, j.h)
+	DrainChunkQueue(tb, h)
 	embed()
 }
 

@@ -15,14 +15,31 @@ package config
 //	  - name               required; the instance name (SR-1.1, checked by
 //	                       internal/ident): 1-32 of [a-z0-9_-], never the
 //	                       reserved name; unique among the entries
-//	    kind               required; jsonl (the only kind until a later
-//	                       connector adds one: any other kind, slack
-//	                       included, is unknown)
+//	    kind               required; jsonl or slack (any other kind is
+//	                       unknown)
 //	    enabled            boolean; default true
 //	    path               jsonl only, required: absolute path of the JSONL
 //	                       source file. A path that does not exist is not a
 //	                       config problem; at run time it is the instance's
 //	                       source_unavailable error (SR-6.3)
+//	    channels           slack only: the channel allowlist, a list of
+//	                       native conversation IDs, each valid under
+//	                       ident.ValidateComposableNative (the one native-ID
+//	                       rule; no ':', so channelID:ts stays unambiguous).
+//	                       A set: a repeated ID counts once, in first-seen
+//	                       order. Absent, null or [] is an empty allowlist,
+//	                       which is valid (the instance reads no
+//	                       conversation)
+//	    token_key          slack only, required: the secrets-file key holding
+//	                       the instance's user token. A valid secrets-file key
+//	                       name (ValidSecretsKey) that is not the admin key
+//	                       (AdminSecretKey)
+//	    thread_horizon     slack only: positive duration; default
+//	                       DefaultSlackThreadHorizon (30 days)
+//	    thread_reread_window
+//	                       slack only: D, positive duration no longer than
+//	                       the effective thread_horizon; default equal to
+//	                       the effective thread_horizon
 //	cycle_interval         duration, at least MinConnectorCycleInterval;
 //	                       default DefaultConnectorCycleInterval. It must
 //	                       also be less than visibility.yaml's effective
@@ -92,6 +109,14 @@ func ConnectorsConfigPath(stateDir string) string {
 // ConnectorKindJSONL is the JSONL connector's kind (SR-6).
 const ConnectorKindJSONL = "jsonl"
 
+// ConnectorKindSlack is the Slack connector's kind (SR-5).
+const ConnectorKindSlack = "slack"
+
+// DefaultSlackThreadHorizon is the default thread_horizon of a slack
+// instance (SR-3.2). The default thread_reread_window is the effective
+// horizon.
+const DefaultSlackThreadHorizon = 30 * 24 * time.Hour
+
 // Connector cycle defaults and bounds (SR-3.2).
 const (
 	// DefaultConnectorCycleInterval is the default cycle_interval.
@@ -153,6 +178,37 @@ type ConnectorInstanceConfig struct {
 
 	// Path is the jsonl source file: absolute and cleaned.
 	Path string
+
+	// Slack is the slack kind's settings: never nil for a slack
+	// instance, nil for every other kind. A pointer, so the entry stays
+	// comparable with ==.
+	Slack *SlackInstanceConfig
+}
+
+// SlackInstanceConfig is a slack instance's kind-specific settings
+// (SR-3.2), with every default filled in. Later keys (the DM lists, the
+// rescan settings) are added here as fields.
+type SlackInstanceConfig struct {
+	// Channels is the channel allowlist: native conversation IDs, each
+	// valid under ident.ValidateComposableNative, without repeats, in
+	// first-seen order. Never nil for a slack instance; empty means the
+	// instance reads no conversation.
+	Channels []string
+
+	// TokenKey is the secrets-file key holding the instance's user
+	// token: a valid key name (ValidSecretsKey), never AdminSecretKey.
+	// Only the key is configured here; the token is read from the
+	// secrets file at run time.
+	TokenKey string
+
+	// ThreadHorizon is thread_horizon: replies to a thread whose parent
+	// is older than this are not tracked after backfill.
+	ThreadHorizon time.Duration
+
+	// ThreadRereadWindow is thread_reread_window (D): the newest part of
+	// the horizon re-read every cycle. Positive and never longer than
+	// ThreadHorizon.
+	ThreadRereadWindow time.Duration
 }
 
 // Configured reports whether any instance is configured, enabled or
@@ -274,6 +330,19 @@ func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
 	case cfg.BackfillBudget >= cfg.CycleInterval:
 		return refuse(connectorsFinding{problem: ConnectorsConfigBudgetNotBelowCycle, key: connKeyBackfillBudget, line: p.budget.line})
 	}
+	// Per-entry cross-value rule: D never longer than the horizon. With
+	// no finding from the walk every entry was decoded, so an entry's
+	// index in cfg.Instances is its index in the file. A default D
+	// equals the horizon and never fails.
+	for i, in := range cfg.Instances {
+		if in.Kind == ConnectorKindSlack && in.Slack.ThreadRereadWindow > in.Slack.ThreadHorizon {
+			return refuse(connectorsFinding{
+				problem: ConnectorsConfigRereadWindowOverHorizon,
+				key:     fmt.Sprintf("%s[%d].%s", connKeyInstances, i, connKeyThreadRereadWindow),
+				line:    p.rereadLines[i],
+			})
+		}
+	}
 	return cfg, nil
 }
 
@@ -317,12 +386,23 @@ const (
 	connKeyKind    = "kind"
 	connKeyEnabled = "enabled"
 	connKeyPath    = "path"
+
+	connKeyChannels           = "channels"
+	connKeyTokenKey           = "token_key"
+	connKeyThreadHorizon      = "thread_horizon"
+	connKeyThreadRereadWindow = "thread_reread_window"
 )
 
 // connectorsKindKeys lists, per known kind, the kind-specific keys an
 // entry of that kind may hold.
 var connectorsKindKeys = map[string]map[string]bool{
 	ConnectorKindJSONL: {connKeyPath: true},
+	ConnectorKindSlack: {
+		connKeyChannels:           true,
+		connKeyTokenKey:           true,
+		connKeyThreadHorizon:      true,
+		connKeyThreadRereadWindow: true,
+	},
 }
 
 // connectorsDuration is one decoded duration key.
@@ -337,6 +417,10 @@ type connectorsDuration struct {
 type connectorsParse struct {
 	found     []connectorsFinding
 	instances []ConnectorInstanceConfig
+	// rereadLines holds, per decoded instance (aligned with instances),
+	// the 1-based line of its thread_reread_window value, or 0 when
+	// unset; the cross-value check reports it.
+	rereadLines []int
 
 	cycle, budget, refresh connectorsDuration
 }
@@ -446,6 +530,7 @@ func (p *connectorsParse) walkInstances(k, v *yaml.Node) {
 		}
 		seenNames[in.Name] = true
 		p.instances = append(p.instances, in.ConnectorInstanceConfig)
+		p.rereadLines = append(p.rereadLines, in.rereadLine)
 	}
 }
 
@@ -454,6 +539,9 @@ func (p *connectorsParse) walkInstances(k, v *yaml.Node) {
 type decodedInstance struct {
 	ConnectorInstanceConfig
 	nameNode *yaml.Node
+	// rereadLine is the line of a slack entry's thread_reread_window
+	// value, or 0.
+	rereadLine int
 }
 
 // walkInstance checks one entry. ok is false when the entry has a
@@ -477,6 +565,7 @@ func (p *connectorsParse) walkInstance(scope string, node *yaml.Node) (decodedIn
 	}
 
 	in := decodedInstance{ConnectorInstanceConfig: ConnectorInstanceConfig{Kind: kind, Enabled: true}}
+	var slackKeys slackDecode
 	for i, k := range keys {
 		v := values[i]
 		switch k.Value {
@@ -533,6 +622,10 @@ func (p *connectorsParse) walkInstance(scope string, node *yaml.Node) (decodedIn
 				p.add(ConnectorsConfigUnknownKey, scope, k)
 				continue
 			}
+			if kind == ConnectorKindSlack {
+				p.walkSlackKey(scope, k, v, &slackKeys)
+				continue
+			}
 			key := scope + "." + connKeyPath
 			switch {
 			case isEmptyYAMLValue(v):
@@ -554,12 +647,109 @@ func (p *connectorsParse) walkInstance(scope string, node *yaml.Node) (decodedIn
 	if _, ok := byKey[connKeyKind]; !ok {
 		p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyKind, node)
 	}
-	if kind == ConnectorKindJSONL {
+	switch kind {
+	case ConnectorKindJSONL:
 		if _, ok := byKey[connKeyPath]; !ok {
 			p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyPath, node)
 		}
+	case ConnectorKindSlack:
+		if _, ok := byKey[connKeyTokenKey]; !ok {
+			p.add(ConnectorsConfigRequiredKeyMissing, scope+"."+connKeyTokenKey, node)
+		}
+		settings := slackKeys.settings()
+		in.Slack = &settings
+		in.rereadLine = slackKeys.reread.line
 	}
 	return in, len(p.found) == before
+}
+
+// slackDecode accumulates a slack entry's decoded keys.
+type slackDecode struct {
+	channels []string
+	seen     map[string]bool
+	tokenKey string
+	horizon  connectorsDuration
+	reread   connectorsDuration
+}
+
+// settings returns the entry's settings with the defaults applied: the
+// horizon defaults to DefaultSlackThreadHorizon, and D to the effective
+// horizon.
+func (d *slackDecode) settings() SlackInstanceConfig {
+	s := SlackInstanceConfig{
+		Channels:      d.channels,
+		TokenKey:      d.tokenKey,
+		ThreadHorizon: DefaultSlackThreadHorizon,
+	}
+	if s.Channels == nil {
+		s.Channels = []string{}
+	}
+	if d.horizon.set {
+		s.ThreadHorizon = d.horizon.value
+	}
+	s.ThreadRereadWindow = s.ThreadHorizon
+	if d.reread.set {
+		s.ThreadRereadWindow = d.reread.value
+	}
+	return s
+}
+
+// walkSlackKey checks one slack-specific key of the entry at scope.
+func (p *connectorsParse) walkSlackKey(scope string, k, v *yaml.Node, d *slackDecode) {
+	key := scope + "." + k.Value
+	switch k.Value {
+	case connKeyChannels:
+		p.walkSlackChannels(key, v, d)
+	case connKeyTokenKey:
+		switch {
+		case isEmptyYAMLValue(v):
+			p.add(ConnectorsConfigRequiredKeyMissing, key, k)
+		case v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str":
+			p.add(ConnectorsConfigWrongType, key, v)
+		case !ValidSecretsKey(v.Value):
+			p.add(ConnectorsConfigMalformedTokenKey, key, v)
+		case v.Value == AdminSecretKey:
+			p.add(ConnectorsConfigTokenKeyIsAdminKey, key, v)
+		default:
+			d.tokenKey = v.Value
+		}
+	case connKeyThreadHorizon:
+		d.horizon = p.duration(key, k, v)
+	case connKeyThreadRereadWindow:
+		d.reread = p.duration(key, k, v)
+	}
+}
+
+// walkSlackChannels checks the channel allowlist. A null value is an
+// empty allowlist; a repeated ID counts once.
+func (p *connectorsParse) walkSlackChannels(key string, v *yaml.Node, d *slackDecode) {
+	if v.Kind == yaml.ScalarNode && v.ShortTag() == "!!null" {
+		return
+	}
+	if v.Kind != yaml.SequenceNode {
+		p.add(ConnectorsConfigWrongType, key, v)
+		return
+	}
+	for i, item := range v.Content {
+		item = resolveAlias(item)
+		itemKey := fmt.Sprintf("%s[%d]", key, i)
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" && item.ShortTag() != "!!null" {
+			p.add(ConnectorsConfigWrongType, itemKey, item)
+			continue
+		}
+		if item.ShortTag() == "!!null" || ident.ValidateComposableNative(item.Value) != nil {
+			p.add(ConnectorsConfigMalformedChannelID, itemKey, item)
+			continue
+		}
+		if d.seen == nil {
+			d.seen = map[string]bool{}
+		}
+		if d.seen[item.Value] {
+			continue
+		}
+		d.seen[item.Value] = true
+		d.channels = append(d.channels, item.Value)
+	}
 }
 
 // yamlErrorLine matches the line number yaml.v3 puts at the start of a

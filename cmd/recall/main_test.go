@@ -141,6 +141,11 @@ func isolate(t *testing.T) {
 	// hermetic pin available. Tests exercising the switch override this
 	// with a later t.Setenv (later Setenv wins).
 	t.Setenv(config.QueryLogEnvVar, "")
+	// Pin the connectors' base-URL override to empty (the production
+	// URLs), so an in-process serve never reads a value from the
+	// developer's shell. A test that hands serve a fake overrides it with
+	// a later t.Setenv.
+	t.Setenv(config.ConnectorBaseURLEnvVar, "")
 	// Prime the fake tier — see the file-header rationale.
 	path, err := testkit.EnsureFakeConceptTablePath()
 	if err != nil {

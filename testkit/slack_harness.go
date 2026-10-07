@@ -1,0 +1,508 @@
+package testkit
+
+// The Slack connector harness (SR-18.3, SR-18.4): one setup for every
+// Slack connector test, in-process and served, against the fake Slack
+// Web API (testkit/fakeslack).
+//
+// # In-process: Load with Options.Slack
+//
+// Load(tb, Options{Slack: &SlackOptions{...}}) builds one slack instance
+// and runs its cycles in-process, through the cycle runner and the real
+// core sink, with no serve process:
+//
+//   - the instance is ConnectorsSlack with the harness's token key and
+//     SlackOptions.Instance applied, parsed by config (so the connector
+//     runs on validated settings with every default filled in);
+//   - the fake is started with a run-time user token (FakeToken) and the
+//     harness clock's Now, so its timestamps and request log are on the
+//     test clock;
+//   - the token is written to a test-owned 0600 secrets file
+//     (WriteSecretsFile) under the token key, and the connector reads it
+//     from that file at every authentication, with every load check, as
+//     serve's secret store does; SlackOptions.Token and NoToken write a
+//     wrong value or none;
+//   - the connector's Web API client points at the fake and paces and
+//     times Retry-After on the harness clock; SlackOptions.Client adjusts
+//     its configuration (a Transport, OnRequest, OnRateLimited) before it
+//     is built.
+//
+// Handle.Slack (a *SlackHarness) then drives further cycles, restarts
+// (testkit.Restart, and a fresh connector that authenticates again),
+// token rotation in the secrets file and queue draining, and reads the
+// stored outcome: health, conversations, ingest states, stored counts,
+// items and a lexical lookup under testkit's explicit open-visibility
+// decision (OpenVisibility).
+//
+// # Served: StartSlackServe
+//
+// StartSlackServe starts the fake on the wall clock and a real recall
+// serve over the same instance: it writes connectors.yaml and
+// visibility.yaml into the state directory and the token into a secrets
+// file (ServeOptions.Secrets, which also holds a fresh admin secret for
+// admin status), and points serve at the fake through the connector
+// base-URL override (ServeOptions.ConnectorBaseURL, the fake's loopback
+// URL). Nothing else ever sets that variable for a test-spawned serve:
+// sanitisedServeEnv strips it from the inherited environment.
+//
+// # Extending
+//
+// Options are additive. A later Epic adds a field to SlackOptions or
+// SlackServeOptions, or a SlackInstanceOption (its connectors.yaml keys:
+// DM lists, rescan settings), or a variant scenario passed through
+// Fake.Scenario, never a second harness. Clock-driven work (a rescan)
+// moves the harness Clock between cycles.
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/connector"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
+)
+
+// SlackDefaultSettings are the cycle settings of the in-process Slack
+// harness unless SlackOptions.Settings is set: as JSONLDefaultSettings,
+// a backfill budget and the production default poster refresh period.
+var SlackDefaultSettings = connector.Settings{
+	BackfillBudget:      time.Minute,
+	PosterRefreshPeriod: 30 * time.Minute,
+}
+
+// SlackOptions selects the Slack path of Load (Options.Slack). The zero
+// value is ConnectorsSlack's instance (the fake's public and private
+// channels, token key SecretsTokenKey) holding a token the fake
+// accepts, run for no cycles (Cycles).
+type SlackOptions struct {
+	// Instance are SlackInstanceOption values applied after the
+	// harness's token key (SlackTokenKey(TokenKey)).
+	Instance []SlackInstanceOption
+
+	// TokenKey is the instance's token_key and the secrets-file key the
+	// token is written under. Empty means SecretsTokenKey.
+	TokenKey string
+
+	// Token is the value written under TokenKey. Zero means FakeToken,
+	// the token the fake accepts.
+	Token TestSecret
+
+	// NoToken writes the secrets file without TokenKey (Token is then
+	// ignored).
+	NoToken bool
+
+	// Fake configures the fake (PageSize, Scenario). Token and Now are
+	// the harness's: FakeToken and Clock.Now.
+	Fake fakeslack.Options
+
+	// Cycles is the number of cycles Load runs. Zero runs none, so a
+	// test can start from a connector that has sent nothing.
+	Cycles int
+
+	// Clock is the harness clock. Nil means a new TestClock at
+	// ContractEpoch.
+	Clock *TestClock
+
+	// Settings are the runner's cycle settings. Nil means
+	// SlackDefaultSettings.
+	Settings *connector.Settings
+
+	// Client, when set, adjusts the Web API client's configuration
+	// after the harness has filled it in (BaseURL, TokenKey, Token,
+	// Clock) and before the connector is built, at Load and at every
+	// Restart.
+	Client func(*slackconn.ClientConfig)
+}
+
+// SlackHarness drives the Slack connector of a Handle loaded with
+// Options.Slack. Its methods fail tb on any error.
+type SlackHarness struct {
+	h *Handle
+
+	// InstanceName is the connector instance (ConnectorsInstanceWork).
+	InstanceName string
+	// Config is the instance's parsed connectors.yaml entry, defaults
+	// applied.
+	Config config.ConnectorInstanceConfig
+	// Clock is the harness clock: the connector core's, the client's
+	// and the fake's.
+	Clock *TestClock
+	// Fake is the fake Slack Web API.
+	Fake *fakeslack.Server
+	// FakeToken is the token the fake accepted at start.
+	FakeToken TestSecret
+	// Secrets is the secrets file the connector reads its token from.
+	Secrets *WrittenSecrets
+	// Gate is the sink's ingest gate, open unless a test closes it.
+	Gate *FakeIngestGate
+	// Settings are the runner's cycle settings.
+	Settings connector.Settings
+	// Core, Connector and Runner are rebuilt by Restart.
+	Core      *core.ConnectorCore
+	Connector *slackconn.Connector
+	Runner    *connector.Runner
+	// Reports are every cycle's report since the Handle was loaded, in
+	// order, across restarts.
+	Reports []connector.CycleReport
+
+	client func(*slackconn.ClientConfig)
+}
+
+// loadSlack is Load's Slack path.
+func loadSlack(tb testing.TB, opt Options) *Handle {
+	tb.Helper()
+	if opt.JSONL != nil || len(opt.Channels) > 0 || len(opt.IncludeOptionalChannels) > 0 {
+		tb.Fatalf("testkit.Load: Options.Slack loads no corpus and no JSONL fixture; JSONL, Channels and IncludeOptionalChannels must be unset")
+	}
+	so := *opt.Slack
+	if so.Cycles < 0 {
+		tb.Fatalf("testkit.Load: SlackOptions.Cycles must not be negative")
+	}
+	if so.TokenKey == "" {
+		so.TokenKey = SecretsTokenKey
+	}
+	if so.Clock == nil {
+		so.Clock = NewTestClock(time.Time{})
+	}
+	settings := SlackDefaultSettings
+	if so.Settings != nil {
+		settings = *so.Settings
+	}
+
+	stateDir := opt.StateDir
+	if stateDir == "" {
+		stateDir = tb.TempDir()
+	}
+	instance := slackInstanceConfig(tb, so.TokenKey, so.Instance)
+	fake, fakeToken := startSlackFake(tb, so.Fake, so.Clock.Now)
+	secrets := WriteSecretsFile(tb, SecretsFixture{Tokens: slackSecretsTokens(so.TokenKey, so.Token, fakeToken, so.NoToken)})
+
+	writeLoadVisibility(tb, stateDir, opt.Visibility)
+	ensureDefaultFakeModelConfig(tb, stateDir)
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatalf("testkit.Load: open store at %q: %v", stateDir, err)
+	}
+	tb.Cleanup(func() { _ = s.Close() })
+
+	h := &Handle{Store: s, Sink: core.NewIngestSink(s), StateDir: stateDir}
+	sh := &SlackHarness{
+		h:            h,
+		InstanceName: instance.Name,
+		Config:       instance,
+		Clock:        so.Clock,
+		Fake:         fake,
+		FakeToken:    fakeToken,
+		Secrets:      secrets,
+		Gate:         &FakeIngestGate{},
+		Settings:     settings,
+		client:       so.Client,
+	}
+	h.Slack = sh
+	sh.build(tb)
+	sh.Cycles(tb, so.Cycles)
+	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
+
+	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
+	defer cancel()
+	h.Items = sh.items(tb, ctx)
+	if opt.Embedder == nil {
+		table, err := NewFakeConceptTable()
+		if err != nil {
+			tb.Fatalf("testkit.Load: build fake concept table: %v", err)
+		}
+		opt.Embedder = &EmbedderOptions{ConceptTable: table}
+	}
+	b := buildLoadBackends(tb, ctx, s, opt)
+	h.Embedder, h.Worker, h.DrainStats = b.embedder, b.worker, b.stats
+	h.LLMClient, h.Resolver = b.llmClient, b.resolver
+	return h
+}
+
+// slackInstanceConfig renders ConnectorsSlack with tokenKey and opts
+// and returns its one instance as config parses it.
+func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOption) config.ConnectorInstanceConfig {
+	tb.Helper()
+	fixture := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(tokenKey)}, opts...)...)
+	cfg, err := config.ParseConnectorsConfig(config.ConnectorsConfigFileName, fixture.Data)
+	if err != nil {
+		tb.Fatalf("testkit: Slack instance: %v", err)
+	}
+	if len(cfg.Instances) != 1 || cfg.Instances[0].Slack == nil {
+		tb.Fatalf("testkit: Slack instance: the fixture holds %d instances, want one slack instance", len(cfg.Instances))
+	}
+	return cfg.Instances[0]
+}
+
+// startSlackFake starts the fake with a fresh run-time user token and
+// the given clock.
+func startSlackFake(tb testing.TB, o fakeslack.Options, now func() time.Time) (*fakeslack.Server, TestSecret) {
+	tb.Helper()
+	token := NewSlackUserToken(tb)
+	o.Token = token.Reveal()
+	o.Now = now
+	return fakeslack.Start(tb, o), token
+}
+
+// slackSecretsTokens is the secrets file's token entry: value under
+// key (fakeToken when value is zero), or none.
+func slackSecretsTokens(key string, value, fakeToken TestSecret, none bool) []SecretsToken {
+	if none {
+		return nil
+	}
+	if value.IsZero() {
+		value = fakeToken
+	}
+	return []SecretsToken{{Key: key, Value: value}}
+}
+
+// build wires the sink's gate, the connector core over the clock, the
+// connector over the fake and the runner. Called at load and by
+// Restart.
+func (s *SlackHarness) build(tb testing.TB) {
+	tb.Helper()
+	s.h.Sink.SetIngestAvailability(s.Gate)
+	cc, err := core.NewConnectorCore(s.h.Sink, core.WithConnectorClock(s.Clock))
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness: connector core: %v", err)
+	}
+	sc := s.Config.Slack
+	cfg := slackconn.Config{
+		Channels:           sc.Channels,
+		ThreadHorizon:      sc.ThreadHorizon,
+		ThreadRereadWindow: sc.ThreadRereadWindow,
+		Client: slackconn.ClientConfig{
+			BaseURL:  s.Fake.URL(),
+			TokenKey: sc.TokenKey,
+			Token:    slackSecretsFileToken(s.Secrets.Path, s.h.StateDir, sc.TokenKey),
+			Clock:    s.Clock,
+		},
+	}
+	if s.client != nil {
+		s.client(&cfg.Client)
+	}
+	conn, err := slackconn.New(cfg)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness: connector: %v", err)
+	}
+	r, err := connector.NewRunner(cc, s.InstanceName, conn, s.Settings)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness: runner: %v", err)
+	}
+	s.Core, s.Connector, s.Runner = cc, conn, r
+}
+
+// slackSecretsFileToken reads key from the secrets file at path at each
+// call, with every load check, as serve's secret store does.
+func slackSecretsFileToken(path, stateDir, key string) slackconn.TokenProvider {
+	return func() (string, bool, error) {
+		loaded, err := config.LoadSecretsFile(path, config.SecretsLoadOptions{StateDir: stateDir})
+		if err != nil {
+			return "", false, err
+		}
+		if loaded == nil {
+			return "", false, nil
+		}
+		sec, ok := loaded.Lookup(key)
+		return sec.Reveal(), ok, nil
+	}
+}
+
+// Instance returns the core handle of the connector instance.
+func (s *SlackHarness) Instance() *core.ConnectorInstance { return s.Runner.Instance() }
+
+// Cycle runs one cycle and returns its report. Failures are recorded in
+// health, not returned (connector.Runner.Cycle).
+func (s *SlackHarness) Cycle(tb testing.TB) connector.CycleReport {
+	tb.Helper()
+	rep := s.Runner.Cycle(context.Background())
+	s.Reports = append(s.Reports, rep)
+	return rep
+}
+
+// Cycles runs n cycles and returns their reports.
+func (s *SlackHarness) Cycles(tb testing.TB, n int) []connector.CycleReport {
+	tb.Helper()
+	out := make([]connector.CycleReport, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, s.Cycle(tb))
+	}
+	return out
+}
+
+// Restart models a process restart: the store is closed and reopened
+// (testkit.Restart) and the connector core, connector and runner are
+// rebuilt, so the next cycle authenticates again (auth.test, reading
+// the secrets file as it is now). The clock, gate, fake and secrets
+// file are kept.
+func (s *SlackHarness) Restart(tb testing.TB) {
+	tb.Helper()
+	Restart(tb, s.h)
+	s.build(tb)
+}
+
+// RotateToken rewrites the secrets file with the token key's entry set
+// to value (WrittenSecrets.RotateToken). The fake's accepted tokens are
+// the test's to change (fakeslack.Server.AcceptToken, RevokeToken).
+func (s *SlackHarness) RotateToken(tb testing.TB, value TestSecret) {
+	tb.Helper()
+	s.Secrets.RotateToken(tb, s.Config.Slack.TokenKey, value)
+}
+
+// Health returns the instance's stored health; ok is false before the
+// first cycle recorded one.
+func (s *SlackHarness) Health(tb testing.TB) (h core.ConnectorHealth, ok bool) {
+	tb.Helper()
+	h, ok, err := s.Instance().Health(context.Background())
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.Health: %v", err)
+	}
+	return h, ok
+}
+
+// Conversations returns every conversation record of the instance,
+// included or not.
+func (s *SlackHarness) Conversations(tb testing.TB) []core.ConnectorConversation {
+	tb.Helper()
+	convs, err := s.Instance().Conversations(context.Background())
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.Conversations: %v", err)
+	}
+	return convs
+}
+
+// IngestState returns a conversation's ingest state; ok is false when
+// it has none yet.
+func (s *SlackHarness) IngestState(tb testing.TB, conversationID string) (st core.ConnectorIngestState, ok bool) {
+	tb.Helper()
+	st, err := s.Instance().IngestState(context.Background(), conversationID)
+	if errors.Is(err, store.ErrNotFound) {
+		return core.ConnectorIngestState{}, false
+	}
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.IngestState: %v", err)
+	}
+	return st, true
+}
+
+// StoredCount returns the number of items stored for a conversation of
+// the instance.
+func (s *SlackHarness) StoredCount(tb testing.TB, conversationID string) int64 {
+	tb.Helper()
+	ref, err := s.Instance().ConversationRef(conversationID)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.StoredCount: %v", err)
+	}
+	n, err := s.h.Store.CountItems(context.Background(), store.ListFilter{Source: s.InstanceName, Scope: ref})
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.StoredCount: %v", err)
+	}
+	return n
+}
+
+// Items returns every stored item of the instance, by external ID.
+func (s *SlackHarness) Items(tb testing.TB) map[string]coretype.Item {
+	tb.Helper()
+	return s.items(tb, context.Background())
+}
+
+func (s *SlackHarness) items(tb testing.TB, ctx context.Context) map[string]coretype.Item {
+	tb.Helper()
+	return instanceItems(tb, ctx, s.h.Store, s.InstanceName)
+}
+
+// Lexical runs a lexical query for text over the instance's items with
+// the open visibility decision (OpenVisibility) and returns at most k
+// envelopes.
+func (s *SlackHarness) Lexical(tb testing.TB, text string, k int) []coretype.Envelope {
+	tb.Helper()
+	f, err := core.NewFilter(core.FilterSpec{Source: s.InstanceName})
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.Lexical: filter: %v", err)
+	}
+	envs, err := core.Query(context.Background(), s.h.Store,
+		core.QueryRequest{Filter: f, K: k, Text: text, Mode: coretype.RetrievalModeLexical}, OpenVisibility)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.Lexical: %v", err)
+	}
+	return envs
+}
+
+// DrainQueues drains the pending work the cycles enqueued with the
+// existing in-process workers and fakes, as JSONLHarness.DrainQueues
+// does.
+func (s *SlackHarness) DrainQueues(tb testing.TB) {
+	tb.Helper()
+	drainConnectorQueues(tb, s.h)
+}
+
+// SlackServeOptions configures StartSlackServe. The zero value serves
+// ConnectorsSlack's instance with a token the fake accepts, an empty
+// visibility.yaml (enforced mode) and a fresh admin secret.
+type SlackServeOptions struct {
+	// Serve is passed to StartServe. StateDir empty means a fresh
+	// tb.TempDir(); Connectors, Secrets and ConnectorBaseURL are the
+	// harness's; Visibility nil means VisibilityEmpty().
+	Serve ServeOptions
+
+	// Instance, TokenKey, Token and NoToken are as in SlackOptions.
+	Instance []SlackInstanceOption
+	TokenKey string
+	Token    TestSecret
+	NoToken  bool
+
+	// Fake configures the fake (PageSize, Scenario). Token is the
+	// harness's FakeToken; Now nil means time.Now, since serve runs on
+	// the wall clock.
+	Fake fakeslack.Options
+}
+
+// SlackServe is a recall serve over one slack instance pointed at the
+// fake.
+type SlackServe struct {
+	*ServeHarness
+	// Fake is the fake Slack Web API serve calls.
+	Fake *fakeslack.Server
+	// FakeToken is the token the fake accepted at start.
+	FakeToken TestSecret
+	// Connectors is the connectors.yaml written.
+	Connectors ConnectorsFixture
+}
+
+// StartSlackServe starts the fake and a recall serve over one slack
+// instance whose Web API calls go to it (see the file comment). Errors
+// are returned, as StartServe's are.
+func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
+	tb.Helper()
+	if o.TokenKey == "" {
+		o.TokenKey = SecretsTokenKey
+	}
+	now := o.Fake.Now
+	if now == nil {
+		now = time.Now
+	}
+	fake, fakeToken := startSlackFake(tb, o.Fake, now)
+	connectors := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(o.TokenKey)}, o.Instance...)...)
+
+	so := o.Serve
+	if so.StateDir == "" {
+		so.StateDir = tb.TempDir()
+	}
+	if so.Visibility == nil {
+		v := VisibilityEmpty()
+		so.Visibility = &v
+	}
+	so.Connectors = &connectors
+	so.Secrets = &SecretsFixture{Tokens: slackSecretsTokens(o.TokenKey, o.Token, fakeToken, o.NoToken)}
+	so.ConnectorBaseURL = fake.URL()
+	srv, err := StartServe(tb, so)
+	if err != nil {
+		return nil, err
+	}
+	return &SlackServe{ServeHarness: srv, Fake: fake, FakeToken: fakeToken, Connectors: connectors}, nil
+}

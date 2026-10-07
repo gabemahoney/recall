@@ -239,7 +239,33 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `testkit.NewSlackUserToken`, `testkit.NewSlackWrongShapeToken` with
   `testkit.SlackWrongShapes`, and for a secrets file
   `SecretsFixture.Tokens`, `WrittenSecrets.Token` and
-  `WrittenSecrets.RotateToken`. Where the fake's behaviour mirrors a
+  `WrittenSecrets.RotateToken`. Set up a Slack connector test through
+  the Slack harness (`testkit/slack_harness.go`; `testkit/doc.go` has
+  the reference) rather than wiring the fake, secrets file and
+  connector by hand:
+  - In process: `testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{...}})`
+    builds one slack instance (`ConnectorsSlack` plus
+    `SlackInstanceOption` values), starts the fake on the harness
+    `TestClock`, writes the token to a 0600 test-owned secrets file
+    (re-read at each authentication, as serve does) and returns
+    `Handle.Slack`, which drives cycles (`Cycle`, `Cycles`, `Restart`,
+    `RotateToken`) and reads health, conversations and items.
+  - Served: `testkit.StartSlackServe(t, testkit.SlackServeOptions{...})`
+    runs the same instance in a real serve pointed at the fake. A
+    served test reaches the fake only through
+    `ServeOptions.ConnectorBaseURL`, which sets
+    `RECALL_CONNECTOR_BASE_URL` (`config.ConnectorBaseURLEnvVar`) to the
+    fake's loopback URL for that serve. testkit's serve environment
+    (`sanitisedServeEnv`) and the acceptance suite's mirror of it strip
+    the variable from the inherited environment, so no other
+    test-spawned serve ever carries it; a new serve-launching helper
+    strips it too.
+  - Later Slack work extends the harness with additive options (a
+    `SlackOptions` or `SlackServeOptions` field, a
+    `SlackInstanceOption`, a variant fake scenario), never a second
+    harness.
+
+  Where the fake's behaviour mirrors a
   documented Slack detail a connector test depends on (the package
   comment has the full rules):
   - `conversations.replies` accepts the ts of the root or of any reply

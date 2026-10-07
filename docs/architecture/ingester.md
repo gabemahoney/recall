@@ -14,7 +14,9 @@ exist:
   configured (§1h), how configured instances decide a state
   directory's deployment mode and when message reads and annotate are
   refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
-  health decides the ingest path in status (§1j), and connector ingest
+  health decides the ingest path in status (§1j), the Slack
+  connector's access, Web API client, pacing and conversation listing
+  and the connectors' base-URL override (§1k), and connector ingest
   during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
@@ -41,10 +43,14 @@ loud:
   error; which instances serve runs and what happens when one fails
   or panics; what status shows for each instance's health and when
   connector health makes the ingest path not operational; what
-  connector ingest does during an upgrade window; and,
+  connector ingest does during an upgrade window;
   for the JSONL connector, where a
   cycle resumes reading, why a restart or a rewritten file never
-  duplicates an item, and what a malformed line stops;
+  duplicates an item, and what a malformed line stops; and, for the
+  Slack connector, where its token comes from and who it belongs to,
+  why it polls, how fast it may call each method and what a 429 does,
+  which conversations it lists, and how a test points a served
+  instance at a fake;
 - for the legacy tail: (a) when gap repair fires, (b) how a downtime
   edit is detected, and (c) how a downtime delete is detected.
 
@@ -1326,8 +1332,9 @@ data.
 
 **`slack` is reserved.** It is the `source` of legacy Slack items
 (§2 onward). An instance named `slack` would share that source with
-the legacy tail. The reserved-name rule is in `internal/ident` (§1b),
-and `slack` is also not a valid `kind`.
+the legacy tail. The reserved-name rule is in `internal/ident` (§1b).
+The kind `slack` (§1k) is a different thing: a `kind: slack` instance
+still takes another name, such as `work`.
 
 ### Config errors never echo a value
 
@@ -1538,6 +1545,190 @@ A malformed JSONL source shows as `malformed_source` with its line
 until the file is fixed; the next cycle then resumes and, once it
 succeeds, the instance is healthy again. What each error stops and
 applies is in [JSONL errors](#jsonl-errors).
+
+---
+
+## 1k. The Slack connector
+
+A `kind: slack` instance reads one Slack workspace through the Web API
+with a user token. The connector is
+[`internal/ingest/slack/slackconn`](../../internal/ingest/slack/slackconn/doc.go);
+serve builds it in
+[`internal/serve`](../../internal/serve/connectors.go). It is a
+connector like any other (§1.1, §1d) and is separate from the legacy
+Slack tail (§1.5, §2 onward): the two share no code path, token or
+environment variable, both may run in one serve, and neither depends
+on the other. The legacy tail's token variables
+(`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`,
+`RECALL_SLACK_TOKEN`) play no part in the connector.
+
+The connector currently lists conversations only. It reads no messages,
+membership or posters: `Fetch` returns a page that makes no progress,
+`Membership` fails as `internal` (so the runner leaves membership rows
+unchanged), and `Posters` reports nothing.
+
+### Configuration
+
+The `slack` kind's keys (`channels`, `token_key`, `thread_horizon`,
+`thread_reread_window`) are checked by the same loader and error rules
+as every other key (§1h). Their invariants:
+
+- **One native-ID rule.** Each `channels` entry must pass
+  `ident.ValidateComposableNative`, the one definition of a native
+  conversation ID (no `:`, so `channelID:ts` external IDs stay
+  unambiguous). The allowlist is a set: a repeated ID counts once, in
+  first-seen order. An empty or absent allowlist is valid and reads
+  nothing.
+- **`token_key` names a key, never a token.** It is required, must be a
+  valid secrets-file key name, and must not be the admin key
+  (`admin_secret`), so a connector can never be handed the admin
+  secret. The secrets file's own parser ignores keys it does not use,
+  which is why these checks live in `connectors.yaml`'s loader.
+- **`thread_reread_window` never exceeds `thread_horizon`.** Both are
+  positive; the window defaults to the effective horizon.
+
+Each rule is reported with its problem kind and key, and none echoes a
+value (§1h). Four kinds are specific to these rules: a malformed
+`channels` entry is `malformed_channel_id`, an invalid `token_key` name
+is `malformed_token_key`, a `token_key` naming the admin key is
+`token_key_is_admin_key`, and a window longer than the horizon is
+`reread_window_over_horizon`. The rest use the generic kinds: an absent
+or empty `token_key` is `required_key_missing`, and a bad
+`thread_horizon` or `thread_reread_window` is `malformed_duration` or
+`non_positive_duration`.
+
+### Access: the token and its owner
+
+- **The token comes from the secrets file**, under the key `token_key`
+  names. Serve hands the connector a token provider that re-reads the
+  secrets file, with every load check, at each authentication, so a
+  token fixed or rotated in the file is used at the next
+  authentication without a restart. The connector package itself
+  reads no file and no environment variable (§1.6).
+- **Checked before any request.** The value must have a user token's
+  structure: the `xoxp-` prefix followed by visible ASCII only. This
+  checks shape, not validity. A missing file or key, a secrets file
+  that failed its load checks, or a value of another shape fails as
+  `auth` before anything is sent.
+- **Errors name the key, never the value.** Every `auth` detail names
+  the secrets-file key. The token appears in no error, log, health or
+  status text; its one use is the `Authorization` header of the
+  connector's own requests. Requests are `POST`s that never follow a
+  redirect, so the header cannot be carried to another host.
+- **The owner comes from `auth.test`.** The first cycle authenticates,
+  and `auth.test` is its first request. The token owner's user ID it
+  reports is kept in memory; no user ID is configured or hard-coded.
+  A token Slack refuses, at `auth.test` or on any later call, fails as
+  `auth` naming the key and is dropped; the next cycle authenticates
+  again, reading the file afresh.
+
+### Web API polling only
+
+The connector polls the Web API. It uses no Socket Mode and no Events
+API. Rationale: the core is pull-driven (§1d), so each cycle asks the
+source for what it needs and durable cursors give catch-up after any
+outage with no second path; polling needs only outbound HTTPS and the
+user token, with no app-level token, no event subscription and no
+reachable endpoint.
+
+### One client, counted and paced
+
+Every Slack request goes through one client. That is what makes the
+request accounting exact by construction, and later Slack code calls
+Slack only through it.
+
+- **A fixed method set.** The client calls only the methods in the
+  tier table and refuses any other before sending.
+- **The tier table is the one source of rates.** Each method's Slack
+  rate tier and its floor (requests per minute) are written down once,
+  in code (`slackconn.Tiers`), with the date Slack's documentation was
+  last re-checked (`slackconn.TiersVerified`). The pacer and the
+  request accounting read it; no other place states a rate. The
+  numbers and the verification date for operators are in the operator
+  guide.
+- **Every request counts.** Requests are counted per method at the
+  transport, whatever the answer: success, a Slack error, a 429, a 5xx
+  or a network failure, retries included. Nothing is counted per
+  conversation.
+- **The budget rule.** At steady state each method should use at most
+  half its tier floor; that is a target the operator measures from the
+  counts, not something the client enforces. What the client enforces
+  is the floor: each method is paced to at most its floor in any
+  one-minute window on the injected clock. A burst (backfill) waits
+  rather than exceeds the floor, so a cycle may stretch; cycles never
+  overlap.
+- **`Retry-After` is honoured per method.** An HTTP 429 holds that
+  method, and only that method, until its `Retry-After` has elapsed
+  (a minute when the header is missing or unusable). The limited call
+  is then retried, never skipped. A cycle that met a 429 ends reporting
+  `rate_limited` with the retry hint, even when the retry succeeded;
+  that report takes precedence over an unavailable-conversation report
+  from the same cycle.
+
+### Errors map to the closed classes
+
+Every failure is one of the six classes (§1.4), and its detail names
+the method and Slack's error code, never source data:
+
+- the token refused, such as missing, invalid, revoked, expired, of
+  the wrong type or lacking a scope, or the account or workspace
+  refusing it: `auth`;
+- a conversation or thread that is not found, not joined or not
+  accessible: `conversation_unavailable`;
+- Slack's `ratelimited` code: `rate_limited`;
+- a network failure, an HTTP 5xx or Slack reporting its own failure:
+  `source_unavailable`;
+- an answer that does not decode: `malformed_source`;
+- any other code (a request recall built wrong, or an answer it does
+  not expect): `internal`.
+
+The full code list is `slackconn.ErrorCodeClasses`.
+
+### Which conversations
+
+- **Exactly the allowlist.** The included conversations are the
+  `channels` allowlist and nothing else; the connector discovers no
+  channel.
+- **Descriptors come from `conversations.info`.** Each allowlisted ID
+  is described every cycle, in allowlist order: its current name and
+  its kind. The kind is read only from Slack's kind flags, never from
+  the ID's prefix, because a private channel may carry a `G` ID and a
+  group DM a `C` ID.
+- **A DM-kind ID is never read.** An allowlisted ID that Slack reports
+  as a 1:1 DM or a group DM is not listed and nothing else is called
+  for it. The cycle reports `conversation_unavailable` with a fixed
+  detail that names no ID.
+- **An unavailable conversation keeps its place.** One Slack reports
+  as unavailable is reported the same way. If it was listed earlier in
+  the process it stays listed with its last descriptor, so its own
+  reads fail and its membership ages out, rather than vanishing.
+- **Any other failure is instance-wide.** It fails the conversation
+  listing and so the cycle (§1d).
+
+### The base-URL override
+
+`RECALL_CONNECTOR_BASE_URL` (`config.ConnectorBaseURLEnvVar`) points
+every web-API connector of a serve at another base URL. It is a test
+seam and the only way a served instance reaches a fake source.
+
+- **Loopback only.** The value must be an `http` URL whose host is a
+  loopback IP literal (`127.0.0.0/8` or `::1`; a name such as
+  `localhost` is refused because it resolves through the host's
+  configuration), with no user information, query or fragment. Any
+  other value makes serve refuse to start, in every mode, with a fixed
+  message that names the variable and never the value. Unset or empty
+  means the production URL.
+- **Read once, by serve.** Serve resolves it at start, before the
+  store opens, and passes it to the scheduler. No connector or runner
+  package reads it.
+- **Never in production.** The supervisor's serve allowlist does not
+  include it, so a supervised serve always calls the production URL.
+  testkit strips it from every inherited test environment and sets it
+  only when a test hands serve a fake.
+
+Rationale: a set variable can only ever reach a process on the same
+host, and the production paths cannot carry it, so the seam cannot
+redirect a deployed token.
 
 ---
 
@@ -2085,3 +2276,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
 | D41  | `cycle_interval` in `connectors.yaml` must be less than the effective `membership_max_age` in `visibility.yaml` (15m when unset); the rule applies in every mode, with either file absent at its default, and its error names both files and both keys ([read-path-visibility.md, the cross-file rule](read-path-visibility.md#the-cross-file-rule)). | Membership is refreshed once per cycle, so a healthy instance's membership is never stale between two refreshes. |
 | D42  | Disabled mode needs a present, valid `visibility.yaml` saying `enforce: false` in a connector deployment; it writes a fixed warning to stderr at every serve start and every CLI read, and status reports mode `disabled` and `mode_warnings` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Enforcement is turned off only explicitly, never by a missing or invalid file, and the operator is always told it is off. |
+| D43  | The Slack connector polls the Web API with a user token from the secrets-file key `token_key` names, re-read at each authentication; the owner comes from `auth.test`; it uses no Socket Mode, no Events API and none of the legacy tail's tokens (§1k). | The pull-driven core and durable cursors give catch-up without a second path, and polling needs only outbound HTTPS and one token. |
+| D44  | Every Slack request goes through one client that calls only the tier table's methods, counts every request per method, paces each method to at most its tier floor in any one-minute window and honours `Retry-After` per method; the half-floor steady-state target is measured, not enforced; the tier table in code is the one source of rates (§1k). | Request accounting is exact by construction, and a burst or a 429 on one method waits instead of exceeding Slack's limits or stalling the other methods. |
+| D45  | The included conversations are exactly the `channels` allowlist, described by `conversations.info` and classified by its kind flags only; an allowlisted DM or group DM is never read (§1k). | Nothing outside the allowlist is read, and an ID prefix can never misclassify a conversation. |
+| D46  | `RECALL_CONNECTOR_BASE_URL` is read once by serve, must be a loopback-IP `http` URL or serve refuses to start, is never passed by the supervisor and is stripped from inherited test environments (§1k). | A test can point a served instance at a fake while no deployed process can be redirected off-host. |

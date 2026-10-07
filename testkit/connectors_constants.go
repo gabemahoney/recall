@@ -10,7 +10,11 @@ package testkit
 // deny-set (AllConnectorsFixtureLiterals, see lint_test.go); the
 // instance names are generic and are not.
 
-import "time"
+import (
+	"time"
+
+	"github.com/gabemahoney/recall/testkit/fakeslack"
+)
 
 // Instance names.
 const (
@@ -27,6 +31,20 @@ const (
 	// ConnectorsInstanceRenamed is the name the renamed variant gives
 	// the primary instance's source.
 	ConnectorsInstanceRenamed = "work-renamed"
+)
+
+// Slack instance settings of the Slack-kind variants
+// (connectors_slack_fixture.go). The allowlist and the token key come
+// from the fake Slack Web API's constants (fakeslack.ChannelPublic,
+// fakeslack.ChannelPrivate) and SecretsTokenKey.
+const (
+	// ConnectorsSlackThreadHorizon is a non-default thread_horizon: with
+	// thread_reread_window omitted, D follows it.
+	ConnectorsSlackThreadHorizon = 45 * 24 * time.Hour
+	// ConnectorsSlackRereadWindow is a thread_reread_window shorter than
+	// the default horizon (fakeslack.ShortRereadWindow, the D of the
+	// fake's between-D-and-the-horizon thread).
+	ConnectorsSlackRereadWindow = fakeslack.ShortRereadWindow
 )
 
 // Cycle settings of the settings variants. Each differs from its
@@ -89,9 +107,19 @@ const (
 	ConnectorsPlantNoPathName = connectorsPlantStem + "-nopath"
 	// ConnectorsPlantUnknownKind is an instance kind no connector has.
 	ConnectorsPlantUnknownKind = connectorsPlantStem + "-kind"
-	// ConnectorsPlantSlackKindName names the entry of kind slack, an
-	// unknown kind until the Slack connector exists.
-	ConnectorsPlantSlackKindName = connectorsPlantStem + "-slack-kind"
+	// ConnectorsPlantSlackNoTokenName names the slack entry that lacks
+	// its required token_key.
+	ConnectorsPlantSlackNoTokenName = connectorsPlantStem + "-notoken"
+	// ConnectorsPlantSlackChannelID is a slack channels entry holding a
+	// ':', so it is not a composable native ID.
+	ConnectorsPlantSlackChannelID = connectorsPlantStem + ":channel"
+	// ConnectorsPlantSlackTokenKey is a token_key outside the
+	// secrets-file key grammar (it holds '-').
+	ConnectorsPlantSlackTokenKey = connectorsPlantStem + "-token-key"
+	// ConnectorsPlantSlackHorizon and ConnectorsPlantSlackRereadOverHorizon
+	// are a thread_horizon and a thread_reread_window longer than it.
+	ConnectorsPlantSlackHorizon           = "4127h"
+	ConnectorsPlantSlackRereadOverHorizon = "4129h"
 	// ConnectorsPlantRelativePath is a relative jsonl path.
 	ConnectorsPlantRelativePath = connectorsPlantStem + "-relative/source.jsonl"
 	// ConnectorsPlantMalformedName is an instance name with an
@@ -128,4 +156,6 @@ var AllConnectorsFixtureLiterals = []string{
 	ConnectorsPlantBudgetCycle,
 	ConnectorsPlantBudgetOverCycle,
 	ConnectorsPlantCycleOverMembership,
+	ConnectorsPlantSlackHorizon,
+	ConnectorsPlantSlackRereadOverHorizon,
 }

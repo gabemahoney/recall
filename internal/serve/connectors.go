@@ -27,9 +27,18 @@ package serve
 //   - Stop: the scheduler is a runtime worker. Runtime.Close stops it
 //     first (it is registered last), within the per-worker stop budget,
 //     before the downstream embed and chunk workers.
+//   - Kinds: NewConnectorRunner builds the instance's connector by kind
+//     (jsonl over its source file, slack over the Web API). A connector
+//     that needs a secret reads it through the instance's SecretStore
+//     (Runtime.StartConnectors supplies one over the secrets file, read
+//     at each call, so a fixed token is picked up on re-authentication);
+//     one that reads a web API uses the instance's BaseURL, the
+//     loopback-only test override serve resolved at start
+//     (config.ResolveConnectorBaseURL), or its production URL when that
+//     is empty.
 //
 // cmd/recall reaches all of this through Runtime.StartConnectors only:
-// it imports neither internal/connector nor internal/ingest/jsonl.
+// it imports neither internal/connector nor any connector package.
 
 import (
 	"context"
@@ -43,8 +52,22 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/jsonl"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 )
+
+// SecretStore reads the secrets file for a connector that needs a
+// secret. It is an interface, so ConnectorInstanceSettings stays
+// comparable with ==.
+type SecretStore interface {
+	// Lookup reads key at call time: the value and whether the file
+	// holds the key (false when the file or the key is absent), or an
+	// error when the file exists but failed its load checks
+	// (*config.SecretsFileError, which names the path and the problem
+	// and never content).
+	Lookup(key string) (config.Secret, bool, error)
+}
 
 // ConnectorInstanceSettings is what the scheduler hands the runner
 // factory for one enabled instance: its configuration entry and the
@@ -60,6 +83,16 @@ type ConnectorInstanceSettings struct {
 
 	// Settings carries backfill_budget and poster_refresh_period.
 	Settings connector.Settings
+
+	// BaseURL is the base URL of the source's web API for a connector
+	// that reads one, or "" for its production URL. Serve sets it only
+	// from the loopback-only override (config.ConnectorBaseURLEnvVar).
+	BaseURL string
+
+	// Secrets reads the secrets file for a connector that needs a
+	// secret (the slack kind's token). Nil means no secret is
+	// available: such a connector reports auth.
+	Secrets SecretStore
 }
 
 // ConnectorLoop is one instance's cycle loop. *connector.Runner
@@ -115,6 +148,24 @@ func WithConnectorSchedulerLog(w io.Writer) ConnectorSchedulerOption {
 	}
 }
 
+// WithConnectorBaseURL sets every instance's BaseURL: the web-API
+// base-URL override serve resolved at start
+// (config.ResolveConnectorBaseURL). Empty keeps the production URLs.
+func WithConnectorBaseURL(baseURL string) ConnectorSchedulerOption {
+	return func(s *ConnectorScheduler) { s.baseURL = baseURL }
+}
+
+// WithConnectorSecrets sets every instance's SecretStore. Nil keeps
+// the one already set (Runtime.StartConnectors sets one over the
+// secrets file).
+func WithConnectorSecrets(store SecretStore) ConnectorSchedulerOption {
+	return func(s *ConnectorScheduler) {
+		if store != nil {
+			s.secrets = store
+		}
+	}
+}
+
 // ConnectorScheduler runs every enabled instance's cycle loop.
 // Construct with NewConnectorScheduler, then Start once and Stop once.
 type ConnectorScheduler struct {
@@ -123,6 +174,8 @@ type ConnectorScheduler struct {
 	factory   ConnectorRunnerFactory
 	clock     core.Clock
 	log       io.Writer
+	baseURL   string
+	secrets   SecretStore
 
 	mu      sync.Mutex
 	started bool
@@ -156,6 +209,8 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 				BackfillBudget:      cfg.BackfillBudget,
 				PosterRefreshPeriod: cfg.PosterRefreshPeriod,
 			},
+			BaseURL: s.baseURL,
+			Secrets: s.secrets,
 		})
 	}
 	return s, nil
@@ -247,16 +302,13 @@ func (s *ConnectorScheduler) logf(format string, args ...any) {
 	_, _ = fmt.Fprintf(s.log, "recall serve: "+format+"\n", args...)
 }
 
-// NewConnectorRunner is the production ConnectorRunnerFactory: a JSONL
-// connector over the instance's source file, a connector core over sink
-// on clock, and a cycle runner with the instance's settings whose
+// NewConnectorRunner is the production ConnectorRunnerFactory: the
+// instance's connector by kind (newConnector), a connector core over
+// sink on clock, and a cycle runner with the instance's settings whose
 // health-write failures go to log. A test factory may wrap it to
 // observe the settings and still run the real loop.
 func NewConnectorRunner(sink *core.IngestSink, s ConnectorInstanceSettings, clock core.Clock, log io.Writer) (ConnectorLoop, error) {
-	if s.Instance.Kind != config.ConnectorKindJSONL {
-		return nil, fmt.Errorf("unsupported connector kind %q", s.Instance.Kind)
-	}
-	conn, err := jsonl.New(s.Instance.Path)
+	conn, err := newConnector(s, clock)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +317,73 @@ func NewConnectorRunner(sink *core.IngestSink, s ConnectorInstanceSettings, cloc
 		return nil, err
 	}
 	return connector.NewRunner(cc, s.Instance.Name, conn, s.Settings, connector.WithLog(log))
+}
+
+// newConnector builds the instance's connector for its kind: a JSONL
+// connector over its source file, or a Slack connector over the Web API
+// (at s.BaseURL, or the production URL) whose token is read through
+// s.Secrets under the instance's token_key on every authentication.
+// Any other kind is refused.
+func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connector, error) {
+	switch s.Instance.Kind {
+	case config.ConnectorKindJSONL:
+		return jsonl.New(s.Instance.Path)
+	case config.ConnectorKindSlack:
+		sc := s.Instance.Slack
+		if sc == nil {
+			return nil, errors.New("slack instance without slack settings")
+		}
+		return slackconn.New(slackconn.Config{
+			Channels:           sc.Channels,
+			ThreadHorizon:      sc.ThreadHorizon,
+			ThreadRereadWindow: sc.ThreadRereadWindow,
+			Client: slackconn.ClientConfig{
+				BaseURL:  s.BaseURL,
+				TokenKey: sc.TokenKey,
+				Token:    secretTokenProvider(s.Secrets, sc.TokenKey),
+				Clock:    clock,
+			},
+		})
+	}
+	return nil, fmt.Errorf("unsupported connector kind %q", s.Instance.Kind)
+}
+
+// secretTokenProvider reads key through store at each call. A nil
+// store has no secrets: the key is absent.
+func secretTokenProvider(store SecretStore, key string) slackconn.TokenProvider {
+	return func() (string, bool, error) {
+		if store == nil {
+			return "", false, nil
+		}
+		sec, ok, err := store.Lookup(key)
+		if err != nil {
+			return "", false, err
+		}
+		// The token's one use: the connector's Authorization header.
+		return sec.Reveal(), ok, nil
+	}
+}
+
+// secretsFile is the production SecretStore: each Lookup resolves the
+// secrets file's path (config.SecretsFilePath) and loads it with every
+// load check (config.LoadSecretsFile, checked against stateDir), so a
+// token fixed in the file is used at the next authentication.
+type secretsFile struct {
+	stateDir string
+}
+
+// Lookup reads key from the secrets file as it is now.
+func (f *secretsFile) Lookup(key string) (config.Secret, bool, error) {
+	path, err := config.SecretsFilePath()
+	if err != nil {
+		return config.Secret{}, false, err
+	}
+	loaded, err := config.LoadSecretsFile(path, config.SecretsLoadOptions{StateDir: f.stateDir})
+	if err != nil {
+		return config.Secret{}, false, err
+	}
+	sec, ok := loaded.Lookup(key)
+	return sec, ok, nil
 }
 
 // StartConnectors starts the connector scheduler for the deployment
@@ -286,7 +405,10 @@ func (rt *Runtime) StartConnectors(ctx context.Context, logSink io.Writer, opts 
 	if rt.ingestSink == nil || !rt.sinkGateBound {
 		return errors.New("serve.Runtime.StartConnectors: ingest gate not bound (call SetSinkAvailability first)")
 	}
-	all := append([]ConnectorSchedulerOption{WithConnectorSchedulerLog(logSink)}, opts...)
+	all := append([]ConnectorSchedulerOption{
+		WithConnectorSchedulerLog(logSink),
+		WithConnectorSecrets(&secretsFile{stateDir: rt.stateDir}),
+	}, opts...)
 	sched, err := NewConnectorScheduler(rt.ingestSink, rt.Deployment.Config.Connectors, all...)
 	if err != nil {
 		return fmt.Errorf("serve.Runtime.StartConnectors: %w", err)

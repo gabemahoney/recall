@@ -110,6 +110,27 @@
 //   - Gate closes and opens the ingest gate; Item and Items read the
 //     stored items.
 //
+// # The Slack harness
+//
+// slack_harness.go is the one setup of every Slack connector test,
+// against the fake Slack Web API (testkit/fakeslack). Load with
+// Options.Slack (a SlackOptions) builds one slack instance from
+// ConnectorsSlack (SlackOptions.Instance adds SlackInstanceOption
+// values), starts the fake with a run-time user token on the harness
+// TestClock, writes the token (or SlackOptions.Token, or none with
+// NoToken) to a test-owned secrets file under the token key, runs
+// SlackOptions.Cycles in-process cycles through the cycle runner and the
+// real core sink, and sets Handle.Slack to the SlackHarness: Cycle,
+// Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
+// reads Health, Conversations, IngestState, StoredCount, Items and
+// Lexical (under OpenVisibility); Fake, Connector (its Client's counts
+// and Owner) and Clock are exposed. SlackOptions.Client adjusts the Web
+// API client's configuration. StartSlackServe runs the same instance in
+// a real serve pointed at the fake through ServeOptions.ConnectorBaseURL,
+// the only way a test-spawned serve gets the connector base-URL override
+// (sanitisedServeEnv strips an inherited one). Both take additive options
+// for later Epics.
+//
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
 // connector contract over Go values, and ConnectorRig wires the
@@ -127,9 +148,19 @@
 // ConnectorsWithSettings, ConnectorsWithCycleOnly, ConnectorsSingleCycle
 // and ConnectorsMultiCycle (a chosen cycle_interval, such as
 // ConnectorsServeCycleInterval) and ConnectorsRenamed.
+// connectors_slack_fixture.go adds the Slack kind: ConnectorsSlack is
+// one slack instance (ConnectorsInstanceWork, the fake Slack Web API's
+// public and private channels, SecretsTokenKey) changed by additive
+// SlackInstanceOption values (SlackChannels, SlackTokenKey,
+// SlackThreadHorizon, SlackThreadRereadWindow, SlackDisabled,
+// SlackCycleInterval, and SlackExtra for keys a later Epic adds), and
+// SlackInstanceSpec renders any other slack entry.
 // Every invalid variant is available by name as a ConnectorsInvalid*
 // builder, one per file-level config.ConnectorsConfigProblem kind plus
-// an unknown key inside an entry and a slack-kind entry, and all of
+// an unknown key inside an entry and one per slack-key rule (no
+// token_key, a malformed channel ID, a malformed or admin token_key, a
+// malformed thread_horizon, a non-positive thread_reread_window, and
+// thread_reread_window longer than thread_horizon), and all of
 // them are listed by AllConnectorsInvalidFixtures. Each records the
 // Problem and schema Key config reports for it and the Planted values
 // no error or status text may contain (registered in the SR-10.1

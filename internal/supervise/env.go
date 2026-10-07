@@ -24,6 +24,10 @@ package supervise
 // without the legacy Slack tail (it takes serve's no-credentials path);
 // foreground `recall serve` remains the way to run the tail.
 //
+// config.ConnectorBaseURLEnvVar, the connectors' test-only base-URL
+// override, is never listed either, so supervised serve always calls
+// the connectors' production URLs.
+//
 // Serve reads the secrets file itself (config.SecretsFilePath). Its
 // allowlist passes the two variables that locate the file,
 // XDG_CONFIG_HOME and config.SecretsFileEnvVar, so supervised serve and

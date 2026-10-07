@@ -6,7 +6,8 @@ package testkit
 // sanitisedServeEnv is the env every harness subprocess (serve, CLI,
 // status, standalone CLI) starts from. This file covers only its
 // XDG_CONFIG_HOME, RECALL_SECRETS_FILE, RECALL_STATE_DIR and
-// XDG_DATA_HOME pins. Config and secrets: whatever the developer's
+// XDG_DATA_HOME pins, and its strip of the connectors' base-URL override
+// (config.ConnectorBaseURLEnvVar). Config and secrets: whatever the developer's
 // shell holds, the child sees HarnessConfigHome(), an empty read-only
 // directory with no supervisor config or secrets file in it, and an
 // empty secrets-file override. The backend-selector strip and fake-tier
@@ -156,5 +157,18 @@ func TestSanitisedServeEnv_PinsDefaultStateDir(t *testing.T) {
 				t.Fatalf("harness data home %q holds %d entries, want none", got, len(entries))
 			}
 		})
+	}
+}
+
+// TestSanitisedServeEnv_StripsConnectorBaseURL: a connector base-URL
+// override in the parent environment never reaches a harness child, so
+// a developer's shell cannot point a test's serve at another source;
+// StartServe sets it only from ServeOptions.ConnectorBaseURL.
+func TestSanitisedServeEnv_StripsConnectorBaseURL(t *testing.T) {
+	t.Setenv(config.ConnectorBaseURLEnvVar, "http://127.0.0.1:1/api/")
+	for _, kv := range sanitisedServeEnv() {
+		if strings.HasPrefix(kv, config.ConnectorBaseURLEnvVar+"=") {
+			t.Fatalf("child env carries %s; want it stripped", config.ConnectorBaseURLEnvVar)
+		}
 	}
 }

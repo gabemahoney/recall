@@ -921,6 +921,10 @@ serve:
 | `XDG_CONFIG_HOME` | Passed through (locates the secrets file; a path, never a secret) |
 | `RECALL_SECRETS_FILE` | Passed through (the secrets-file path override; never a secret) |
 
+`RECALL_CONNECTOR_BASE_URL` (see [Starting `recall serve`](#9-starting-recall-serve))
+is never passed, so supervised serve always calls the connectors' production
+URLs.
+
 The embedder:
 
 | Variable | Value |
@@ -1064,8 +1068,8 @@ against unexported package APIs that may change without notice.
 ## 3a. `connectors.yaml` and the JSONL format
 
 A connector instance is a named source that `recall serve` reads on a fixed
-cycle. The only kind is `jsonl`: one file in recall's JSONL format v1, which
-any program can write. The engineer-facing rules (how the file is read, what
+cycle. Two kinds exist: `jsonl`, one file in recall's JSONL format v1, which
+any program can write, and `slack`, the Slack connector. The engineer-facing rules (how the file is read, what
 each error stops) are in the
 [ingester architecture](../architecture/ingester.md#1f-the-jsonl-connector);
 this section is the operator how-to.
@@ -1165,7 +1169,7 @@ Each entry under `instances` takes:
 | Key | Required | Notes |
 |-----|----------|-------|
 | `name` | Yes | 1 to 32 characters from lowercase `a`–`z`, `0`–`9`, `-` and `_`. Unique in the file. `slack` is reserved and refused. |
-| `kind` | Yes | `jsonl`. Any other kind, `slack` included, is refused. |
+| `kind` | Yes | `jsonl` or `slack`. Any other kind is refused. |
 | `enabled` | No | `true` or `false`. Default `true`. A disabled instance is not run and not shown in status, but it is still configured. |
 | `path` | Yes, for `jsonl` | Absolute path of the JSONL file. A path that does not exist is accepted: the instance reports `source_unavailable` until the file appears. |
 
@@ -1524,7 +1528,8 @@ recall supervise restart serve
 
 ### Who reads it
 
-- `recall serve`, once at start, in a connector deployment.
+- `recall serve`, at start, in a connector deployment, and again each time a
+  Slack connector instance authenticates (to read its `token_key`).
 - `recall query`, `recall annotate`, `recall status`,
   `recall poster conversations`, `recall conversation members` and every
   `recall ingest …` command, on every invocation, in a connector deployment
@@ -1582,9 +1587,9 @@ recall: admin is disabled: the admin secret in the secrets file is insecure; it 
 
 ### When a change takes effect
 
-serve reads the file once, at start. A new, rotated or removed secret, and a
-fixed mode or owner, reach MCP (`recall_query`, `recall_annotate`,
-`recall_status`) only after serve restarts:
+serve reads the admin secret once, at start. A new, rotated or removed admin
+secret, and a fixed mode or owner, reach MCP (`recall_query`,
+`recall_annotate`, `recall_status`) only after serve restarts:
 
 ```
 recall supervise restart serve
@@ -1594,6 +1599,11 @@ The one-shot CLI commands read the file on their next invocation. This is the
 same rule as for [`connectors.yaml`](#the-restart-rule). Revoking a leaked
 admin secret therefore takes both steps: rotate it, then restart serve; until
 the restart, MCP still accepts the old value.
+
+A Slack connector instance's token is read when the instance authenticates:
+at its first cycle, and again after Slack refuses the token it holds. A fixed
+token is therefore picked up without a restart once the old one is refused; to
+switch from a token Slack still accepts, restart serve.
 
 ### Rotating or removing the admin secret
 
@@ -3243,9 +3253,19 @@ On startup:
    `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
 8. The MCP surface (`127.0.0.1:7318`) becomes ready.
 
-Serve reads `connectors.yaml` and the secrets file only here; see
+Serve reads `connectors.yaml` and the admin secret only here; see
 [The restart rule](#the-restart-rule) and
-[When a change takes effect](#when-a-change-takes-effect).
+[When a change takes effect](#when-a-change-takes-effect). A Slack connector
+instance reads its token from the secrets file afresh each time it
+authenticates.
+
+`RECALL_CONNECTOR_BASE_URL` is a test seam: leave it unset. When set, it must
+be a loopback `http` URL with an IP host, such as `http://127.0.0.1:<port>/api/`;
+any other value stops serve before step 1 with:
+
+```
+RECALL_CONNECTOR_BASE_URL must be unset or a loopback http URL such as http://127.0.0.1:<port>/api/ (it is a test seam, never set in production); unset it and start again
+```
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A

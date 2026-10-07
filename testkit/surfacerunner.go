@@ -231,6 +231,14 @@ type ServeOptions struct {
 	// the same file. Env may then set neither variable. Nil leaves
 	// sanitisedServeEnv's pins: no secrets file.
 	Secrets *SecretsFixture
+
+	// ConnectorBaseURL, when non-empty, is the loopback URL of a fake
+	// source's web API (a fake's URL, such as the fake Slack Web API's):
+	// StartServe sets config.ConnectorBaseURLEnvVar to it, after Env, in
+	// serve's environment only, so the served connectors call the fake.
+	// Empty leaves the variable unset (sanitisedServeEnv strips any
+	// inherited value), so serve's connectors use their production URLs.
+	ConnectorBaseURL string
 }
 
 // ServeHarness owns one live `recall serve` subprocess plus the
@@ -458,6 +466,10 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = append(sanitisedServeEnv(), env...)
+	if opts.ConnectorBaseURL != "" {
+		// Serve's environment only: a CLI child never calls a source.
+		cmd.Env = append(cmd.Env, config.ConnectorBaseURLEnvVar+"="+opts.ConnectorBaseURL)
+	}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	// Die with the test process. A go test timeout panics and exits without
@@ -1138,6 +1150,10 @@ func sortStrings(s []string) {
 //     explicit --state-dir is unaffected (the flag wins); a test that
 //     wants an env-resolved state dir appends RECALL_STATE_DIR via
 //     ServeOptions.Env.
+//   - Strip: config.ConnectorBaseURLEnvVar, the connectors' loopback
+//     base-URL override, so a developer's shell never steers a test's
+//     connectors; StartServe sets it only from
+//     ServeOptions.ConnectorBaseURL.
 //
 // Callers that WANT a different tier append their own env vars via
 // ServeOptions.Env — later Env entries override earlier ones per the
@@ -1183,6 +1199,11 @@ func sanitisedServeEnv() []string {
 		// directory.
 		config.StateDirEnvVar: {},
 		xdgDataHomeEnvVar:     {},
+		// The connectors' base-URL override: a stray value on the
+		// developer's shell must never point a test's serve at another
+		// source (or refuse its start). StartServe sets it only for a
+		// test that hands serve a fake (ServeOptions.ConnectorBaseURL).
+		config.ConnectorBaseURLEnvVar: {},
 	}
 	parent := os.Environ()
 	out := make([]string, 0, len(parent)+3)
