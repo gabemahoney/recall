@@ -1,0 +1,1105 @@
+package connector_test
+
+// Scope: the cycle runner's SR-4.3 recovery rules and its SR-5.2
+// request accounting, driven with the testkit scripted fake connector
+// (with its optional re-auth, rate-limit, condition and request-count
+// hooks) and test clock over a real store:
+//
+//   - an auth failure from any call stops the rest of the cycle and
+//     blocks the instance: failed snapshot attempts with the rows
+//     unchanged, indexed data still queryable, the ingest path not
+//     operational, and no connector cycle method called while it waits;
+//   - re-authentication at most once per connector.AuthRetryInterval
+//     (both sides of the interval pinned), through
+//     ingest.Reauthenticator or, without it, a full cycle; a retry that
+//     succeeds resumes from the stored cursors with nothing duplicated,
+//     one that fails waits again showing that attempt's class;
+//   - the rate-limited mark set mid-cycle by the connector's report, or
+//     by one conversation's rate_limited failure, and cleared by the
+//     first unlimited cycle, a rate-limited page moving no cursor, and
+//     the health state precedence with the flag always kept;
+//     a refused mark retried by the cycle's next report, and at most one
+//     mark written per cycle, also under concurrent reports;
+//   - a connector's cycle condition, which does not fail the cycle;
+//   - request counts recorded at the end of every cycle (auth waits and
+//     ended contexts included) and when Run returns, a refused write kept
+//     for the next flush, and counts the store would never accept dropped
+//     (logged once, with no value) so they never hold back valid ones.
+//
+// Not here: the isolation of the other error classes (runner_test.go),
+// the accounting window and the rate-limit row in the store
+// (internal/store/connector_requests_test.go), and the Slack connector's
+// hooks end to end (internal/ingest/slack/slackconn).
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/connector"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/testkit"
+)
+
+// authFailure is a ClassAuth failure whose detail names where the
+// credentials come from, as a connector's does.
+func authFailure(detail string) *ingest.Error {
+	return &ingest.Error{Class: ingest.ClassAuth, Detail: detail}
+}
+
+// seedTwoConversations scripts conversations A and B, each with one
+// member and one message (IDs 1 and 2) whose text holds
+// ContractTextTokenOriginal.
+func seedTwoConversations(f *testkit.FakeConnector) {
+	f.SetConversations(testkit.FakeConversation(convA), testkit.FakeConversation(convB))
+	f.SetMembership(convA, ingest.MembershipReport{Members: []string{userA}, Complete: true})
+	f.SetMembership(convB, ingest.MembershipReport{Members: []string{userB}, Complete: true})
+	f.Append(
+		testkit.FakeNewMessage(convA, testkit.ContractMessageID(1), userA, testkit.ContractMessageText),
+		testkit.FakeNewMessage(convB, testkit.ContractMessageID(2), userB, testkit.ContractMessageText),
+	)
+}
+
+// caughtUp runs a first good cycle of an instance seeded by
+// seedTwoConversations, then scripts one new message in each
+// conversation, clears the call log and moves the clock a minute on. It
+// returns the good cycle's time.
+func caughtUp(t *testing.T, rig *testkit.ConnectorRig, r *connector.Runner, f *testkit.FakeConnector) time.Time {
+	t.Helper()
+	at := rig.Clock.Now()
+	if rep := r.Cycle(context.Background()); rep.State != core.ConnectorStateOK || rep.InstanceError != nil {
+		t.Fatalf("first cycle: state %q, error %v; want ok", rep.State, rep.InstanceError)
+	}
+	appendMessages(f, convA, userA, 3, 1)
+	appendMessages(f, convB, userB, 4, 1)
+	f.TakeCalls()
+	rig.Clock.Advance(time.Minute)
+	return at
+}
+
+// fullCycleCalls is the call log of a cycle of an instance seeded by
+// seedTwoConversations whose conversations are polled from position pos.
+func fullCycleCalls(pos int) []testkit.FakeCall {
+	return []testkit.FakeCall{callStart, callConvs, callMember(convA), callMember(convB), callAll(userA, userB),
+		callFetch(convA, pos), callFetch(convB, pos), callEnd}
+}
+
+// ingestPath judges the instance's recorded health as status does
+// (availability.AggregateConnectors over an otherwise operational
+// status), at the rig clock's time.
+func ingestPath(t *testing.T, rig *testkit.ConnectorRig, ci *core.ConnectorInstance) availability.PathStatus {
+	t.Helper()
+	h, ok, err := ci.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	rec := availability.ConnectorHealthRecord{Name: ci.Name(), Recorded: ok, State: h.State,
+		LastSuccessfulCycleAt: h.LastSuccessfulCycleAt, RateLimited: h.RateLimited}
+	s := availability.Status{Ingest: availability.PathStatus{State: availability.StateOperational}}
+	return availability.AggregateConnectors(s, availability.ConnectorProbeResult{Records: []availability.ConnectorHealthRecord{rec}, Now: rig.Clock.Now()}).Ingest
+}
+
+var operational = availability.PathStatus{State: availability.StateOperational}
+
+// assertSnapshots fails unless every conversation in failed has a
+// failed snapshot attempt made now (stored to the second) with class,
+// every other one of A and B a successful attempt, and both keep their
+// one membership row.
+func assertSnapshots(t *testing.T, rig *testkit.ConnectorRig, ci *core.ConnectorInstance, failed []string, class ingest.ErrorClass) {
+	t.Helper()
+	now := rig.Clock.Now().Truncate(time.Second)
+	isFailed := map[string]bool{}
+	for _, c := range failed {
+		isFailed[c] = true
+	}
+	for conv, member := range map[string]string{convA: userA, convB: userB} {
+		snap, ok, err := ci.MembershipSnapshot(context.Background(), conv)
+		if err != nil || !ok {
+			t.Fatalf("snapshot of %s: ok %v, err %v", conv, ok, err)
+		}
+		if isFailed[conv] {
+			if snap.LastAttemptOK || snap.LastErrorClass != string(class) || !snap.LastAttemptAt.Equal(now) {
+				t.Fatalf("snapshot of %s = %+v, want a failed attempt with %q at %v", conv, snap, class, now)
+			}
+		} else if !snap.LastAttemptOK {
+			t.Fatalf("snapshot of %s = %+v, want ok", conv, snap)
+		}
+		if got := testkit.MemberRows(t, ci, conv); !reflect.DeepEqual(got, map[string]bool{member: true}) {
+			t.Fatalf("rows of %s = %v, want the stored row unchanged", conv, got)
+		}
+	}
+}
+
+// assertQueryable fails unless the instance holds want items and the
+// seeded text is found lexically.
+func assertQueryable(t *testing.T, rig *testkit.ConnectorRig, want int64) {
+	t.Helper()
+	if n := countItems(t, rig, testkit.ContractInstance); n != want {
+		t.Fatalf("stored items = %d, want %d", n, want)
+	}
+	hits, err := rig.Handle.Store.LexicalSearch(context.Background(), testkit.ContractTextTokenOriginal, store.ListFilter{Source: testkit.ContractInstance}, 0)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("lexical hits = %d (err %v), want the 2 seeded messages", len(hits), err)
+	}
+}
+
+// TestCycle_AuthFailureStopsTheRestOfTheCycle: a ClassAuth failure from
+// any call (instance-wide or one conversation's, also after an earlier
+// instance-wide failure of another class) is the cycle's instance error
+// and ends its work: no further membership, poster, poll or backfill
+// call (the call log pins it; EndCycle still closes the cycle), the
+// conversations not refreshed get a failed snapshot attempt with their
+// rows unchanged, health is auth with the connector's detail and no new
+// successful cycle, the ingest path is not operational, what was stored
+// stays queryable, and the next cycle calls nothing. Another instance
+// is untouched.
+func TestCycle_AuthFailureStopsTheRestOfTheCycle(t *testing.T) {
+	head := []testkit.FakeCall{callStart, callConvs, callMember(convA), callMember(convB), callAll(userA, userB)}
+	with := func(calls ...testkit.FakeCall) []testkit.FakeCall {
+		return append(append([]testkit.FakeCall(nil), head...), calls...)
+	}
+	cases := []struct {
+		name   string
+		inject func(f *testkit.FakeConnector, cause error)
+		calls  []testkit.FakeCall
+		// failed are the conversations whose snapshot attempt failed.
+		failed []string
+		// items stored once the cycle ends; the cursors move only when
+		// the new messages are stored.
+		items int64
+	}{
+		{"StartCycle", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpStartCycle, "", e) },
+			[]testkit.FakeCall{callStart}, []string{convA, convB}, 2},
+		{"Conversations", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpConversations, "", e) },
+			[]testkit.FakeCall{callStart, callConvs, callEnd}, []string{convA, convB}, 2},
+		{"Membership of the first conversation", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpMembership, convA, e) },
+			[]testkit.FakeCall{callStart, callConvs, callMember(convA), callEnd}, []string{convA, convB}, 2},
+		{"Posters", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpPosters, "", e) },
+			with(callEnd), nil, 2},
+		{"Fetch of the first conversation", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpFetch, convA, e) },
+			with(callFetch(convA, 1), callEnd), nil, 2},
+		{"Fetch after an instance-wide failure of another class", func(f *testkit.FakeConnector, e error) {
+			f.SetError(testkit.FakeOpPosters, "", ingest.NewError(ingest.ClassSourceUnavailable, "test: posters down"))
+			f.SetError(testkit.FakeOpFetch, convA, e)
+		}, with(callFetch(convA, 1), callEnd), nil, 2},
+		{"EndCycle: the work already done stands", func(f *testkit.FakeConnector, e error) { f.SetError(testkit.FakeOpEndCycle, "", e) },
+			fullCycleCalls(1), nil, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rig := testkit.NewConnectorRig(t)
+			failing, healthy := testkit.NewFakeConnector(), testkit.NewFakeConnector()
+			seedTwoConversations(failing)
+			seedTwoConversations(healthy)
+			settings := connector.Settings{BackfillBudget: time.Hour}
+			r := newRunner(t, rig, testkit.ContractInstance, failing, settings)
+			rOK := newRunner(t, rig, testkit.ContractInstanceOther, healthy, settings)
+			ci := r.Instance()
+			goodAt := caughtUp(t, rig, r, failing)
+			r2 := rOK.Cycle(ctx)
+			appendMessages(healthy, convA, userA, 3, 1)
+			appendMessages(healthy, convB, userB, 4, 1)
+
+			cause := authFailure("test: credentials refused")
+			tc.inject(failing, cause)
+			reps := connector.CycleAll(ctx, r, rOK)
+			rep := reps[0]
+
+			if got := failing.TakeCalls(); !reflect.DeepEqual(got, tc.calls) {
+				t.Fatalf("calls\n got: %+v\nwant: %+v", got, tc.calls)
+			}
+			if !errors.Is(rep.InstanceError, cause) || !rep.Aborted || rep.AuthWaiting || rep.State != string(ingest.ClassAuth) {
+				t.Fatalf("report: error %v, aborted %v, waiting %v, state %q; want the auth failure, aborted, not waiting, auth",
+					rep.InstanceError, rep.Aborted, rep.AuthWaiting, rep.State)
+			}
+			h := health(t, ci)
+			if h.State != string(ingest.ClassAuth) || h.ErrorDetail != cause.HealthDetail() || !h.LastSuccessfulCycleAt.Equal(goodAt) {
+				t.Fatalf("health = %+v, want auth with %q and the last success still at %v", h, cause.HealthDetail(), goodAt)
+			}
+			assertSnapshots(t, rig, ci, tc.failed, ingest.ClassAuth)
+			assertQueryable(t, rig, tc.items)
+			if tc.items == 2 {
+				for _, conv := range []string{convA, convB} {
+					if st := ingestState(t, ci, conv); st.Cursor != testkit.FakeCursor(1) {
+						t.Fatalf("cursor of %s = %q, want it left at %q", conv, st.Cursor, testkit.FakeCursor(1))
+					}
+				}
+			}
+			if got, want := ingestPath(t, rig, ci), (availability.PathStatus{State: availability.StateNotOperational,
+				Reason: availability.FormatConnectorAuthReason(testkit.ContractInstance)}); got != want {
+				t.Fatalf("ingest path = %+v, want %+v", got, want)
+			}
+
+			// The other instance carried on.
+			if reps[1].State != core.ConnectorStateOK || reps[1].InstanceError != nil || r2.State != core.ConnectorStateOK ||
+				countItems(t, rig, testkit.ContractInstanceOther) != 4 {
+				t.Fatalf("other instance: state %q, items %d; want ok with 4", reps[1].State, countItems(t, rig, testkit.ContractInstanceOther))
+			}
+
+			// Blocked: the next cycle calls nothing.
+			if rep := r.Cycle(ctx); !rep.AuthWaiting || len(failing.TakeCalls()) != 0 {
+				t.Fatalf("next cycle: waiting %v; want it waiting with no connector call", rep.AuthWaiting)
+			}
+		})
+	}
+}
+
+// authStep is one cycle of an instance blocked on auth since base: the
+// clock is moved to base+at (and before runs) before the cycle.
+type authStep struct {
+	name    string
+	at      time.Duration
+	before  func()
+	calls   []testkit.FakeCall
+	state   string
+	detail  string
+	waiting bool
+	retried bool
+}
+
+// runAuthSteps runs steps on an instance blocked since base and checks
+// each cycle's calls, report and health. While the instance waits it
+// also checks the failed snapshot attempts (rows unchanged), the stored
+// data and the ingest path; once a cycle completes it checks that the
+// new messages were stored exactly once from the stored cursors and the
+// ingest path is operational again. goodAt is the last successful cycle
+// before the block.
+func runAuthSteps(t *testing.T, rig *testkit.ConnectorRig, r *connector.Runner, f *testkit.FakeConnector, base, goodAt time.Time, steps []authStep) {
+	t.Helper()
+	ctx := context.Background()
+	ci := r.Instance()
+	for _, s := range steps {
+		rig.Clock.Advance(base.Add(s.at).Sub(rig.Clock.Now()))
+		if s.before != nil {
+			s.before()
+		}
+		rep := r.Cycle(ctx)
+		if got := f.TakeCalls(); !reflect.DeepEqual(got, s.calls) {
+			t.Fatalf("%s: calls\n got: %+v\nwant: %+v", s.name, got, s.calls)
+		}
+		h := health(t, ci)
+		if rep.AuthWaiting != s.waiting || rep.AuthRetried != s.retried || rep.State != s.state || h.State != s.state || h.ErrorDetail != s.detail {
+			t.Fatalf("%s: report waiting %v, retried %v, state %q; health (%q, %q); want waiting %v, retried %v, state %q with %q",
+				s.name, rep.AuthWaiting, rep.AuthRetried, rep.State, h.State, h.ErrorDetail, s.waiting, s.retried, s.state, s.detail)
+		}
+		if s.state != core.ConnectorStateOK {
+			if !h.LastSuccessfulCycleAt.Equal(goodAt) {
+				t.Fatalf("%s: last successful cycle %v, want %v", s.name, h.LastSuccessfulCycleAt, goodAt)
+			}
+			if s.waiting {
+				assertSnapshots(t, rig, ci, []string{convA, convB}, ingest.ErrorClass(s.state))
+			}
+			assertQueryable(t, rig, 2)
+			if got := ingestPath(t, rig, ci); got.State != availability.StateNotOperational {
+				t.Fatalf("%s: ingest path %+v, want not operational", s.name, got)
+			}
+			continue
+		}
+		if rep.Messages[core.MessageCreated] != 2 || rep.Messages[core.MessageUnchanged] != 0 || !h.LastSuccessfulCycleAt.Equal(rig.Clock.Now()) {
+			t.Fatalf("%s: outcomes %v, last success %v; want the 2 new messages created once, stamped now", s.name, rep.Messages, h.LastSuccessfulCycleAt)
+		}
+		assertSnapshots(t, rig, ci, nil, "")
+		assertQueryable(t, rig, 4)
+		if got := ingestPath(t, rig, ci); got != operational {
+			t.Fatalf("%s: ingest path %+v, want operational", s.name, got)
+		}
+		return
+	}
+	t.Fatalf("no step recovered")
+}
+
+// TestCycle_AuthRetryAtMostOncePerInterval: an instance blocked on auth
+// calls nothing until AuthRetryInterval has passed on the core clock
+// since the last attempt (one nanosecond earlier still nothing), then
+// calls Reauthenticate exactly once. A refused retry waits a whole
+// interval again and health shows that attempt's class and detail,
+// whatever it is; a retry that succeeds runs the cycle at once from the
+// stored cursors.
+func TestCycle_AuthRetryAtMostOncePerInterval(t *testing.T) {
+	const every = connector.AuthRetryInterval
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeReauthConnector()
+	seedTwoConversations(fake.FakeConnector)
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	goodAt := caughtUp(t, rig, r, fake.FakeConnector)
+
+	first := authFailure("test: credentials refused")
+	fake.SetError(testkit.FakeOpStartCycle, "", first)
+	base := rig.Clock.Now()
+	r.Cycle(context.Background())
+	fake.TakeCalls()
+	fake.SetError(testkit.FakeOpStartCycle, "", nil) // the source would now accept: only a retry may find out
+	refused := authFailure("test: credentials refused again")
+	fake.SetError(testkit.FakeOpReauthenticate, "", refused)
+	down := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
+	reauth := []testkit.FakeCall{{Op: testkit.FakeOpReauthenticate}}
+	auth := string(ingest.ClassAuth)
+
+	runAuthSteps(t, rig, r, fake.FakeConnector, base, goodAt, []authStep{
+		{name: "at once: waits, calls nothing", at: 0, state: auth, detail: first.HealthDetail(), waiting: true},
+		{name: "just before the interval", at: every - time.Nanosecond, state: auth, detail: first.HealthDetail(), waiting: true},
+		{name: "at the interval: one retry, refused", at: every, calls: reauth, state: auth, detail: refused.HealthDetail(), waiting: true, retried: true},
+		{name: "a refused retry waits a whole interval again", at: 2*every - time.Nanosecond, state: auth, detail: refused.HealthDetail(), waiting: true},
+		{name: "a retry failing with another class shows that class", at: 2 * every,
+			before: func() { fake.SetError(testkit.FakeOpReauthenticate, "", down) },
+			calls:  reauth, state: string(ingest.ClassSourceUnavailable), detail: down.HealthDetail(), waiting: true, retried: true},
+		{name: "still waiting on that class", at: 3*every - time.Nanosecond, state: string(ingest.ClassSourceUnavailable), detail: down.HealthDetail(), waiting: true},
+		{name: "the retry succeeds: the cycle runs at once from the stored cursors", at: 3 * every,
+			before: func() { fake.SetError(testkit.FakeOpReauthenticate, "", nil) },
+			calls:  append(reauth, fullCycleCalls(1)...), state: core.ConnectorStateOK, retried: true},
+	})
+
+	// Recovered: the next cycle is an ordinary one, with no retry.
+	if rep := r.Cycle(context.Background()); rep.AuthRetried || rep.AuthWaiting || !reflect.DeepEqual(fake.TakeCalls(), fullCycleCalls(2)) {
+		t.Fatalf("cycle after recovery: retried %v, waiting %v; want an ordinary full cycle", rep.AuthRetried, rep.AuthWaiting)
+	}
+}
+
+// TestCycle_AuthRetryWithoutReauthenticatorIsAFullCycle: for a connector
+// without ingest.Reauthenticator the retry, at the same pace, is a full
+// cycle; one that meets auth again blocks for another interval, and one
+// that succeeds stores what arrived meanwhile once.
+func TestCycle_AuthRetryWithoutReauthenticatorIsAFullCycle(t *testing.T) {
+	const every = connector.AuthRetryInterval
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector()
+	seedTwoConversations(fake)
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	goodAt := caughtUp(t, rig, r, fake)
+
+	cause := authFailure("test: credentials refused")
+	fake.SetError(testkit.FakeOpMembership, convA, cause)
+	base := rig.Clock.Now()
+	r.Cycle(context.Background())
+	fake.TakeCalls()
+	auth := string(ingest.ClassAuth)
+
+	runAuthSteps(t, rig, r, fake, base, goodAt, []authStep{
+		{name: "just before the interval", at: every - time.Nanosecond, state: auth, detail: cause.HealthDetail(), waiting: true},
+		{name: "at the interval: a full cycle, refused again", at: every,
+			calls: []testkit.FakeCall{callStart, callConvs, callMember(convA), callEnd}, state: auth, detail: cause.HealthDetail(), retried: true},
+		{name: "blocked for another interval", at: 2*every - time.Nanosecond, state: auth, detail: cause.HealthDetail(), waiting: true},
+		{name: "the full-cycle retry succeeds", at: 2 * every,
+			before: func() { fake.SetError(testkit.FakeOpMembership, convA, nil) },
+			calls:  fullCycleCalls(1), state: core.ConnectorStateOK, retried: true},
+	})
+}
+
+// TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle: the
+// connector's first rate-limit report of a cycle records the limit in
+// health at once (state rate_limited with the limit's detail, the flag
+// set, the last successful cycle unchanged), so status shows it while
+// the connector waits. The cycle still succeeds and the ingest path
+// stays operational; a cycle that meets a limit again keeps it, and the
+// first cycle with none clears both state and flag.
+func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T) {
+	ctx := context.Background()
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector()
+	seedTwoConversations(fake)
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+	ci := r.Instance()
+	goodAt := caughtUp(t, rig, r, fake)
+
+	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+	var mid *core.ConnectorHealth
+	fake.SetCallHook(func(c testkit.FakeCall) {
+		if c.Op == testkit.FakeOpMembership && c.ConversationID == convB {
+			h := health(t, ci)
+			mid = &h
+		}
+	})
+	limited := core.ConnectorHealth{Instance: testkit.ContractInstance, State: string(ingest.ClassRateLimited),
+		ErrorDetail: limit.HealthDetail(), RateLimited: true}
+	steps := []struct {
+		name    string
+		limit   *ingest.Error
+		wantMid *core.ConnectorHealth // health during the cycle, after A's membership read
+		want    core.ConnectorHealth  // times filled in below
+	}{
+		{"limited mid-cycle", limit, &limited, limited},
+		{"limited again: kept", limit, &limited, limited},
+		{"no limit: cleared", nil, nil, core.ConnectorHealth{Instance: testkit.ContractInstance, State: core.ConnectorStateOK}},
+	}
+	lastOK := goodAt
+	for _, s := range steps {
+		fake.SetRateLimit(testkit.FakeOpMembership, convA, s.limit)
+		mid = nil
+		before := health(t, ci)
+		rep := r.Cycle(ctx)
+		if s.wantMid != nil {
+			if mid == nil {
+				t.Fatalf("%s: no mid-cycle read", s.name)
+			}
+			want := *s.wantMid
+			want.LastSuccessfulCycleAt, want.LastFullPosterRefreshAt = lastOK, before.LastFullPosterRefreshAt
+			if !reflect.DeepEqual(*mid, want) {
+				t.Fatalf("%s: health mid-cycle = %+v, want %+v", s.name, *mid, want)
+			}
+		} else if mid != nil && mid.RateLimited != before.RateLimited {
+			t.Fatalf("%s: health mid-cycle %+v changed the flag with no limit met", s.name, *mid)
+		}
+		lastOK = rig.Clock.Now()
+		want := s.want
+		want.LastSuccessfulCycleAt, want.LastFullPosterRefreshAt = lastOK, lastOK
+		if got := health(t, ci); !reflect.DeepEqual(got, want) || rep.State != want.State || rep.RateLimited != want.RateLimited {
+			t.Fatalf("%s: health after the cycle = %+v (report state %q, limited %v), want %+v", s.name, got, rep.State, rep.RateLimited, want)
+		}
+		if got := ingestPath(t, rig, ci); got != operational {
+			t.Fatalf("%s: ingest path %+v, want operational", s.name, got)
+		}
+		rig.Clock.Advance(time.Minute)
+	}
+}
+
+// TestCycle_ConversationRateLimitedFailureMarksTheInstanceAtOnce: a
+// rate_limited failure of one conversation's call, with no rate-limit
+// report from the connector, marks the instance at once through the
+// same mid-cycle mark as a report: by the other conversation's next
+// call health shows rate_limited with the limit's detail and the flag,
+// the last successful cycle unchanged. The failure stays that
+// conversation's, the cycle succeeds, and the first cycle with no limit
+// clears state and flag.
+func TestCycle_ConversationRateLimitedFailureMarksTheInstanceAtOnce(t *testing.T) {
+	for _, op := range []testkit.FakeOp{testkit.FakeOpMembership, testkit.FakeOpFetch} {
+		t.Run(string(op), func(t *testing.T) {
+			ctx := context.Background()
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector()
+			seedTwoConversations(fake)
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+			ci := r.Instance()
+			goodAt := caughtUp(t, rig, r, fake)
+
+			limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+			fake.SetError(op, convA, limit)
+			var mid *core.ConnectorHealth
+			fake.SetCallHook(func(c testkit.FakeCall) {
+				if c.Op == op && c.ConversationID == convB {
+					h := health(t, ci)
+					mid = &h
+				}
+			})
+			rep := r.Cycle(ctx)
+			fake.SetCallHook(nil)
+			want := core.ConnectorHealth{Instance: testkit.ContractInstance, State: string(ingest.ClassRateLimited),
+				ErrorDetail: limit.HealthDetail(), RateLimited: true, LastSuccessfulCycleAt: goodAt, LastFullPosterRefreshAt: goodAt}
+			if mid == nil || !reflect.DeepEqual(*mid, want) {
+				t.Fatalf("health at B's call = %+v, want %+v (marked before the cycle ends)", mid, want)
+			}
+			if !errors.Is(rep.ConversationErrors[convA], limit) || rep.ConversationErrors[convB] != nil || rep.InstanceError != nil || !rep.RateLimited {
+				t.Fatalf("report: errors %v, instance error %v, limited %v; want A's failure only, limited", rep.ConversationErrors, rep.InstanceError, rep.RateLimited)
+			}
+			want.LastSuccessfulCycleAt, want.LastFullPosterRefreshAt = rig.Clock.Now(), rig.Clock.Now()
+			if got := health(t, ci); !reflect.DeepEqual(got, want) {
+				t.Fatalf("health after the cycle = %+v, want %+v", got, want)
+			}
+			if got := ingestPath(t, rig, ci); got != operational {
+				t.Fatalf("ingest path %+v, want operational", got)
+			}
+
+			fake.SetError(op, convA, nil)
+			rig.Clock.Advance(time.Minute)
+			rep = r.Cycle(ctx)
+			if h := health(t, ci); h.State != core.ConnectorStateOK || h.RateLimited || h.ErrorDetail != "" || rep.RateLimited {
+				t.Fatalf("next cycle: health %+v, report limited %v; want ok, unlimited", h, rep.RateLimited)
+			}
+		})
+	}
+}
+
+// TestCycle_RateLimitedFetchMovesNoCursor: a Fetch that fails
+// rate_limited stores nothing and leaves that conversation's cursor, so
+// the next cycle fetches the same data again (once); the other
+// conversation carries on. The failure stays that conversation's error
+// and, with or without a rate-limit report, marks the instance rate
+// limited (state rate_limited with the limit's detail) in a cycle that
+// still succeeds; the next, unlimited cycle clears it.
+func TestCycle_RateLimitedFetchMovesNoCursor(t *testing.T) {
+	cases := []struct {
+		name     string
+		reported bool
+	}{
+		{"reported, then failed", true},
+		{"failed with no report", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector()
+			seedTwoConversations(fake)
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+			ci := r.Instance()
+			caughtUp(t, rig, r, fake)
+
+			limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: time.Minute}
+			fake.SetError(testkit.FakeOpFetch, convA, limit)
+			if tc.reported {
+				fake.SetRateLimit(testkit.FakeOpFetch, convA, limit)
+			}
+			rep := r.Cycle(ctx)
+			h := health(t, ci)
+			if !errors.Is(rep.ConversationErrors[convA], limit) || rep.InstanceError != nil || h.State != string(ingest.ClassRateLimited) ||
+				h.ErrorDetail != "retry after 1m0s" || !h.RateLimited || !rep.RateLimited || !h.LastSuccessfulCycleAt.Equal(rig.Clock.Now()) {
+				t.Fatalf("report: A's error %v, instance error %v, limited %v; health %+v; want A rate limited, state %q with %q, flag set, a successful cycle",
+					rep.ConversationErrors[convA], rep.InstanceError, rep.RateLimited, h, ingest.ClassRateLimited, "retry after 1m0s")
+			}
+			if a, b := ingestState(t, ci, convA), ingestState(t, ci, convB); a.Cursor != testkit.FakeCursor(1) || a.LastErrorClass != string(ingest.ClassRateLimited) ||
+				b.Cursor != testkit.FakeCursor(2) {
+				t.Fatalf("cursors A %q (error %q), B %q; want A left at %q, B moved on to %q",
+					a.Cursor, a.LastErrorClass, b.Cursor, testkit.FakeCursor(1), testkit.FakeCursor(2))
+			}
+			if n := countItems(t, rig, testkit.ContractInstance); n != 3 {
+				t.Fatalf("stored items = %d, want 3 (only B's new message)", n)
+			}
+
+			fake.SetError(testkit.FakeOpFetch, convA, nil)
+			fake.SetRateLimit(testkit.FakeOpFetch, convA, nil)
+			fake.TakeCalls()
+			rep = r.Cycle(ctx)
+			var fetchA []testkit.FakeCall
+			for _, c := range fake.TakeCalls() {
+				if c.Op == testkit.FakeOpFetch && c.ConversationID == convA {
+					fetchA = append(fetchA, c)
+				}
+			}
+			if !reflect.DeepEqual(fetchA, []testkit.FakeCall{callFetch(convA, 1)}) || rep.Messages[core.MessageCreated] != 1 || rep.Messages[core.MessageUnchanged] != 0 {
+				t.Fatalf("next cycle: fetches of A %+v, outcomes %v; want one from %q creating A's message once", fetchA, rep.Messages, testkit.FakeCursor(1))
+			}
+			if h := health(t, ci); h.State != core.ConnectorStateOK || h.RateLimited || countItems(t, rig, testkit.ContractInstance) != 4 {
+				t.Fatalf("next cycle: health %+v, items %d; want ok, unlimited, 4", h, countItems(t, rig, testkit.ContractInstance))
+			}
+		})
+	}
+}
+
+// TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag pins the state a
+// cycle records (SR-14.3): an instance-wide failure, then backfilling,
+// then the connector's cycle condition, then rate_limited, then ok. The
+// rate-limited flag is the cycle's whatever the state. While
+// backfilling outranks a condition, the condition's detail is the
+// health detail and the report still carries the condition; once no
+// conversation backfills, the condition is the state. A condition is
+// not a failure: the cycle is stamped successful and the ingest path
+// stays operational. An instance-wide rate_limited failure marks the
+// instance like a report.
+func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
+	failure := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
+	condition := ingest.NewError(ingest.ClassConversationUnavailable, "test: a configured conversation is unavailable")
+	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+	postersLimited := &ingest.Error{Class: ingest.ClassRateLimited, Detail: "test: posters limited"}
+	cases := []struct {
+		name                         string
+		failure, condition, reported *ingest.Error
+		postersErr                   *ingest.Error
+		backfilling                  bool
+		want                         *ingest.Error // the state's class and detail; nil: wantState and wantDetail
+		wantState, wantDetail        string
+		wantFlag, wantSuccess        bool
+	}{
+		{name: "an instance-wide failure outranks everything", failure: failure, condition: condition, reported: limit, backfilling: true,
+			want: failure, wantFlag: true},
+		{name: "backfilling outranks the condition and the limit, keeping the condition's detail", condition: condition, reported: limit,
+			backfilling: true, wantState: core.ConnectorStateBackfilling, wantDetail: condition.HealthDetail(), wantFlag: true, wantSuccess: true},
+		{name: "with no conversation backfilling the condition outranks the limit", condition: condition, reported: limit,
+			want: condition, wantFlag: true, wantSuccess: true},
+		{name: "the condition alone", condition: condition, want: condition, wantSuccess: true},
+		{name: "backfilling outranks the limit", reported: limit, backfilling: true,
+			wantState: core.ConnectorStateBackfilling, wantFlag: true, wantSuccess: true},
+		{name: "the limit alone", reported: limit, want: limit, wantFlag: true, wantSuccess: true},
+		{name: "an instance-wide rate_limited failure", postersErr: postersLimited, want: postersLimited, wantFlag: true},
+		{name: "nothing", wantState: core.ConnectorStateOK, wantSuccess: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector()
+			fake.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(fake, convA, userA, 1, 1)
+			if tc.failure != nil {
+				fake.SetError(testkit.FakeOpEndCycle, "", tc.failure)
+			}
+			if tc.postersErr != nil {
+				fake.SetError(testkit.FakeOpPosters, "", tc.postersErr)
+			}
+			fake.SetCondition(tc.condition)
+			fake.SetRateLimit(testkit.FakeOpMembership, convA, tc.reported)
+			budget := time.Hour
+			if tc.backfilling {
+				budget = 0
+			}
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: budget})
+			rep := r.Cycle(context.Background())
+
+			wantState, wantDetail := tc.wantState, tc.wantDetail
+			if tc.want != nil {
+				wantState, wantDetail = string(ingest.ClassOf(tc.want)), tc.want.HealthDetail()
+			}
+			h := health(t, r.Instance())
+			if h.State != wantState || h.ErrorDetail != wantDetail || h.RateLimited != tc.wantFlag || rep.State != wantState || rep.RateLimited != tc.wantFlag {
+				t.Fatalf("health (%q, %q, limited %v), report (%q, limited %v); want (%q, %q, limited %v)",
+					h.State, h.ErrorDetail, h.RateLimited, rep.State, rep.RateLimited, wantState, wantDetail, tc.wantFlag)
+			}
+			if succeeded := !h.LastSuccessfulCycleAt.IsZero(); succeeded != tc.wantSuccess {
+				t.Fatalf("cycle stamped successful = %v, want %v", succeeded, tc.wantSuccess)
+			}
+			if tc.condition != nil && (!errors.Is(rep.Condition, tc.condition) || (tc.failure == nil && rep.InstanceError != nil)) {
+				t.Fatalf("report condition %v, instance error %v; want the condition, not as a failure", rep.Condition, rep.InstanceError)
+			}
+			if got := ingestPath(t, rig, r.Instance()); (got == operational) != tc.wantSuccess {
+				t.Fatalf("ingest path %+v, want operational = %v", got, tc.wantSuccess)
+			}
+		})
+	}
+}
+
+// TestCycle_MidCycleRateLimitKeepsAStateThatOutranksIt: the mark a
+// rate-limit report writes mid-cycle sets the flag and turns no health
+// or ok into rate_limited with the limit's detail; any other recorded
+// state (an error, a condition, backfilling) is kept with its detail.
+// The last successful cycle is left as it was.
+func TestCycle_MidCycleRateLimitKeepsAStateThatOutranksIt(t *testing.T) {
+	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+	failure := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
+	condition := ingest.NewError(ingest.ClassConversationUnavailable, "test: a configured conversation is unavailable")
+	cases := []struct {
+		name       string
+		prior      func(f *testkit.FakeConnector) // nil: no cycle before
+		budget     time.Duration
+		wantState  string
+		wantDetail string
+	}{
+		{"no health yet", nil, time.Hour, string(ingest.ClassRateLimited), limit.HealthDetail()},
+		{"ok", func(*testkit.FakeConnector) {}, time.Hour, string(ingest.ClassRateLimited), limit.HealthDetail()},
+		{"backfilling", func(*testkit.FakeConnector) {}, 0, core.ConnectorStateBackfilling, ""},
+		{"an error state", func(f *testkit.FakeConnector) { f.SetError(testkit.FakeOpEndCycle, "", failure) },
+			time.Hour, string(ingest.ClassSourceUnavailable), failure.HealthDetail()},
+		{"a condition", func(f *testkit.FakeConnector) { f.SetCondition(condition) },
+			time.Hour, string(ingest.ClassConversationUnavailable), condition.HealthDetail()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector()
+			fake.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(fake, convA, userA, 1, 1)
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: tc.budget})
+			ci := r.Instance()
+			var before core.ConnectorHealth
+			if tc.prior != nil {
+				tc.prior(fake)
+				r.Cycle(ctx)
+				before = health(t, ci)
+				rig.Clock.Advance(time.Minute)
+			}
+
+			var mid *core.ConnectorHealth
+			fake.SetCallHook(func(c testkit.FakeCall) {
+				if c.Op == testkit.FakeOpPosters {
+					h := health(t, ci)
+					mid = &h
+				}
+			})
+			fake.SetRateLimit(testkit.FakeOpMembership, convA, limit)
+			r.Cycle(ctx)
+			if mid == nil {
+				t.Fatalf("no mid-cycle read")
+			}
+			if mid.State != tc.wantState || mid.ErrorDetail != tc.wantDetail || !mid.RateLimited || !mid.LastSuccessfulCycleAt.Equal(before.LastSuccessfulCycleAt) {
+				t.Fatalf("health mid-cycle = %+v, want (%q, %q), limited, last success %v", *mid, tc.wantState, tc.wantDetail, before.LastSuccessfulCycleAt)
+			}
+		})
+	}
+}
+
+// execSQL runs one of a test's own statements (a trigger, a table) on
+// the rig's database.
+func execSQL(t *testing.T, rig *testkit.ConnectorRig, stmt string) {
+	t.Helper()
+	if _, err := rig.Handle.Store.DB().Exec(stmt); err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
+}
+
+// TestCycle_RefusedRateLimitMarkIsRetriedByTheNextReport: when the
+// store refuses the mark of a cycle's first rate-limit report, the
+// refusal is logged and records nothing, and the cycle's next report
+// writes the mark, so health shows the limit before the cycle ends.
+func TestCycle_RefusedRateLimitMarkIsRetriedByTheNextReport(t *testing.T) {
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector()
+	seedTwoConversations(fake)
+	var log bytes.Buffer
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
+	ci := r.Instance()
+	goodAt := caughtUp(t, rig, r, fake)
+
+	const refusal = "test: rate-limit mark refused"
+	execSQL(t, rig, `CREATE TRIGGER test_refuse_rate_limit_mark BEFORE INSERT ON connector_rate_limits
+		BEGIN SELECT RAISE(ABORT, '`+refusal+`'); END`)
+	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+	// Two reports: A's membership read, then B's.
+	fake.SetRateLimit(testkit.FakeOpMembership, convA, limit)
+	fake.SetRateLimit(testkit.FakeOpMembership, convB, limit)
+	var afterRefusal, beforeEnd *core.ConnectorHealth
+	fake.SetCallHook(func(c testkit.FakeCall) {
+		switch {
+		case c.Op == testkit.FakeOpMembership && c.ConversationID == convA:
+			h := health(t, ci)
+			afterRefusal = &h
+			execSQL(t, rig, `DROP TRIGGER test_refuse_rate_limit_mark`)
+		case c.Op == testkit.FakeOpEndCycle:
+			h := health(t, ci)
+			beforeEnd = &h
+		}
+	})
+	r.Cycle(context.Background())
+
+	if afterRefusal == nil || beforeEnd == nil {
+		t.Fatalf("mid-cycle reads: after the refusal %v, before the end %v; want both", afterRefusal, beforeEnd)
+	}
+	if afterRefusal.State != core.ConnectorStateOK || afterRefusal.RateLimited {
+		t.Fatalf("health after the refused mark = %+v, want ok and not limited (nothing recorded)", *afterRefusal)
+	}
+	if !strings.Contains(log.String(), refusal) || !strings.Contains(log.String(), testkit.ContractInstance) {
+		t.Fatalf("log %q, want a line naming the instance and the refused mark", log.String())
+	}
+	if beforeEnd.State != string(ingest.ClassRateLimited) || beforeEnd.ErrorDetail != limit.HealthDetail() || !beforeEnd.RateLimited ||
+		!beforeEnd.LastSuccessfulCycleAt.Equal(goodAt) {
+		t.Fatalf("health before the cycle ended = %+v, want rate_limited with %q, limited, last success %v (the second report's mark)",
+			*beforeEnd, limit.HealthDetail(), goodAt)
+	}
+}
+
+// rateLimitBurst is a FakeConnector that can also send many rate-limit
+// reports at once from goroutines of its own, as a connector whose
+// requests run concurrently does.
+type rateLimitBurst struct {
+	*testkit.FakeConnector
+	report func(*ingest.Error)
+}
+
+func (b *rateLimitBurst) ObserveRateLimits(report func(*ingest.Error)) {
+	b.report = report
+	b.FakeConnector.ObserveRateLimits(report)
+}
+
+// burst sends n reports of limit concurrently and returns once all
+// have returned.
+func (b *rateLimitBurst) burst(n int, limit *ingest.Error) {
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { b.report(limit) })
+	}
+	wg.Wait()
+}
+
+// countMarkWrites counts, from now on, every committed write of a
+// rate-limited mark to the store (each insert of an instance's
+// connector_rate_limits row, including one that finds the row already
+// there), and returns a reader of the count.
+func countMarkWrites(t *testing.T, rig *testkit.ConnectorRig) func() int {
+	t.Helper()
+	execSQL(t, rig, `CREATE TABLE test_rate_limit_writes (n INTEGER NOT NULL)`)
+	execSQL(t, rig, `CREATE TRIGGER test_count_rate_limit_writes BEFORE INSERT ON connector_rate_limits
+		BEGIN INSERT INTO test_rate_limit_writes (n) VALUES (1); END`)
+	return func() int {
+		t.Helper()
+		var n int
+		if err := rig.Handle.Store.DB().QueryRow(`SELECT COUNT(*) FROM test_rate_limit_writes`).Scan(&n); err != nil {
+			t.Fatalf("count the mark writes: %v", err)
+		}
+		return n
+	}
+}
+
+// TestCycle_RateLimitMarkIsWrittenAtMostOncePerCycle: however many rate
+// limits a cycle reports, one after another or all at once, health is
+// marked once during the cycle; the next cycle, already limited, marks
+// it once again.
+func TestCycle_RateLimitMarkIsWrittenAtMostOncePerCycle(t *testing.T) {
+	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
+	cases := []struct {
+		name string
+		// burst, when set, is the number of reports sent at once during
+		// the poster refresh; otherwise every call reports one.
+		burst int
+	}{
+		{name: "a report from every call"},
+		{name: "many reports at once", burst: 16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			fake := &rateLimitBurst{FakeConnector: testkit.NewFakeConnector()}
+			seedTwoConversations(fake.FakeConnector)
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+			ci := r.Instance()
+			caughtUp(t, rig, r, fake.FakeConnector)
+			writes := countMarkWrites(t, rig)
+			if tc.burst == 0 {
+				for _, conv := range []string{convA, convB} {
+					fake.SetRateLimit(testkit.FakeOpMembership, conv, limit)
+					fake.SetRateLimit(testkit.FakeOpFetch, conv, limit)
+				}
+				fake.SetRateLimit(testkit.FakeOpPosters, "", limit)
+			}
+
+			for _, cycle := range []string{"first limited cycle", "next cycle, already limited"} {
+				// The count is read at the cycle's start and just before
+				// EndCycle; the end-of-cycle health write comes after.
+				atStart, atEnd := -1, -1
+				var limitedAtEnd bool
+				fake.SetCallHook(func(c testkit.FakeCall) {
+					switch c.Op {
+					case testkit.FakeOpStartCycle:
+						atStart = writes()
+					case testkit.FakeOpPosters:
+						if tc.burst > 0 {
+							fake.burst(tc.burst, limit)
+						}
+					case testkit.FakeOpEndCycle:
+						atEnd = writes()
+						limitedAtEnd = health(t, ci).RateLimited
+					}
+				})
+				r.Cycle(context.Background())
+				if atStart < 0 || atEnd < 0 {
+					t.Fatalf("%s: no reads at the cycle's start and end", cycle)
+				}
+				if got := atEnd - atStart; got != 1 || !limitedAtEnd {
+					t.Fatalf("%s: %d mark writes during the cycle (limited %v), want exactly 1", cycle, got, limitedAtEnd)
+				}
+				rig.Clock.Advance(time.Minute)
+			}
+		})
+	}
+}
+
+// storedCounts returns the instance's recorded request figures by
+// method, at the core clock's time.
+func storedCounts(t *testing.T, ci *core.ConnectorInstance) map[string]core.RequestCountSummary {
+	t.Helper()
+	sums, err := ci.RequestCounts(context.Background())
+	if err != nil {
+		t.Fatalf("RequestCounts: %v", err)
+	}
+	out := make(map[string]core.RequestCountSummary, len(sums))
+	for _, s := range sums {
+		out[s.Method] = s
+	}
+	return out
+}
+
+// assertStoredCounts fails unless the recorded figures are, for each
+// method of want, want's total with busiest minute busiest (and no other
+// method).
+func assertStoredCounts(t *testing.T, step string, ci *core.ConnectorInstance, want map[string]int, busiest int) {
+	t.Helper()
+	got := storedCounts(t, ci)
+	if len(got) != len(want) {
+		t.Fatalf("%s: recorded methods %v, want %v", step, got, want)
+	}
+	for m, n := range want {
+		if s := got[m]; s.Last60Minutes != n || s.BusiestMinute != busiest {
+			t.Fatalf("%s: %s recorded %+v, want %d in the window, busiest minute %d", step, m, s, n, busiest)
+		}
+	}
+}
+
+// refuseCountWrites makes the store refuse every request-count write
+// until the returned function is called.
+func refuseCountWrites(t *testing.T, rig *testkit.ConnectorRig) (heal func()) {
+	t.Helper()
+	db := rig.Handle.Store.DB()
+	if _, err := db.Exec(`CREATE TRIGGER test_refuse_request_counts BEFORE INSERT ON connector_request_counts
+		BEGIN SELECT RAISE(ABORT, 'test: request counts refused'); END`); err != nil {
+		t.Fatalf("install the refusing trigger: %v", err)
+	}
+	return func() {
+		if _, err := db.Exec(`DROP TRIGGER test_refuse_request_counts`); err != nil {
+			t.Fatalf("drop the refusing trigger: %v", err)
+		}
+	}
+}
+
+// TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle: the counts a
+// connector took are recorded per method at the end of every cycle,
+// equal to what it counted; a write the store refuses is logged, kept
+// and recorded with the next flush (summed into the same minute), apart
+// from minutes that have left the window meanwhile, and each flush
+// prunes the instance's minutes older than the window. A cycle that
+// only waits on auth still records the requests its retry made.
+func TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle(t *testing.T) {
+	ctx := context.Background()
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeReauthConnector(testkit.WithFakeRequestCounts(rig.Clock))
+	fake.SetConversations(testkit.FakeConversation(convA))
+	appendMessages(fake.FakeConnector, convA, userA, 1, 1)
+	var log bytes.Buffer
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
+	ci := r.Instance()
+	cycle := map[string]int{} // one cycle's requests: one call of each method
+	for _, op := range []testkit.FakeOp{testkit.FakeOpStartCycle, testkit.FakeOpConversations, testkit.FakeOpMembership,
+		testkit.FakeOpPosters, testkit.FakeOpFetch, testkit.FakeOpEndCycle} {
+		cycle[string(op)] = 1
+	}
+	times := func(n int) map[string]int {
+		out := map[string]int{}
+		for m, c := range cycle {
+			out[m] = c * n
+		}
+		return out
+	}
+
+	r.Cycle(ctx)
+	assertStoredCounts(t, "first cycle", ci, fake.CountedRequests(), 1)
+
+	rig.Clock.Advance(time.Minute)
+	heal := refuseCountWrites(t, rig)
+	r.Cycle(ctx)
+	assertStoredCounts(t, "refused write", ci, times(1), 1)
+	if !strings.Contains(log.String(), testkit.ContractInstance) {
+		t.Fatalf("log %q, want a line naming the instance for the refused write", log.String())
+	}
+	heal()
+	r.Cycle(ctx) // the same minute: the held counts and these are summed
+	assertStoredCounts(t, "retried with the next flush", ci, fake.CountedRequests(), 2)
+
+	// Held across the window's end: the old minute is dropped, and the
+	// flush prunes the minutes recorded before the window.
+	rig.Clock.Advance(time.Minute)
+	heal = refuseCountWrites(t, rig)
+	r.Cycle(ctx)
+	rig.Clock.Advance(store.RequestWindowMinutes * time.Minute)
+	heal()
+	r.Cycle(ctx)
+	assertStoredCounts(t, "held past the window", ci, times(1), 1)
+	rows, err := rig.Handle.Store.RequestCounts(ctx, testkit.ContractInstance)
+	if err != nil {
+		t.Fatalf("Store.RequestCounts: %v", err)
+	}
+	for _, row := range rows {
+		if !row.Minute.Equal(rig.Clock.Now().Truncate(time.Minute)) {
+			t.Fatalf("stored minute rows %+v, want only the current minute's after the prune", rows)
+		}
+	}
+
+	// Blocked on auth: the failing cycle's and the retry's requests are
+	// recorded by those cycles.
+	rig.Clock.Advance(time.Minute)
+	fake.SetError(testkit.FakeOpStartCycle, "", authFailure("test: credentials refused"))
+	fake.SetError(testkit.FakeOpReauthenticate, "", authFailure("test: credentials refused"))
+	r.Cycle(ctx)
+	want := times(1)
+	want[string(testkit.FakeOpStartCycle)]++
+	assertStoredCounts(t, "auth failure", ci, want, 1)
+	rig.Clock.Advance(connector.AuthRetryInterval)
+	if rep := r.Cycle(ctx); !rep.AuthWaiting || !rep.AuthRetried {
+		t.Fatalf("retry cycle: waiting %v, retried %v; want a refused retry", rep.AuthWaiting, rep.AuthRetried)
+	}
+	want[string(testkit.FakeOpReauthenticate)] = 1
+	assertStoredCounts(t, "refused retry", ci, want, 1)
+}
+
+// TestCycle_RequestCountsTheStoreWouldRefuseAreDropped: request counts
+// the store never accepts (an empty or blank method, no minute, a count
+// below 1) are dropped before the write, so the valid counts taken with
+// them are recorded by the same flush, every cycle, and nothing invalid
+// is stored or held. The drop is logged once per runner, naming the
+// instance and none of the counts' methods or minutes.
+func TestCycle_RequestCountsTheStoreWouldRefuseAreDropped(t *testing.T) {
+	const valid, zeroCount, negative, noMinute = "test.valid", "test.zero-count", "test.negative-count", "test.no-minute"
+	ctx := context.Background()
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector()
+	var log bytes.Buffer
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
+	minute := rig.Clock.Now().UTC().Truncate(time.Minute)
+
+	for i, cycle := range []string{"first cycle", "second cycle"} {
+		fake.AddRequests("", minute, 2)
+		fake.AddRequests(" \t", minute, 1)
+		fake.AddRequests(zeroCount, minute, 0)
+		fake.AddRequests(negative, minute, -1)
+		fake.AddRequests(noMinute, time.Time{}, 4)
+		fake.AddRequests(valid, minute, 3)
+		r.Cycle(ctx) // the same minute: the valid counts sum
+
+		rows, err := rig.Handle.Store.RequestCounts(ctx, testkit.ContractInstance)
+		if err != nil {
+			t.Fatalf("%s: Store.RequestCounts: %v", cycle, err)
+		}
+		if want := 3 * (i + 1); len(rows) != 1 || rows[0].Method != valid || rows[0].Count != want || !rows[0].Minute.Equal(minute) {
+			t.Fatalf("%s: stored rows %+v, want only %s with %d at %v", cycle, rows, valid, want, minute)
+		}
+	}
+
+	lines := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], testkit.ContractInstance) {
+		t.Fatalf("log %q, want one line, naming the instance, across both cycles", log.String())
+	}
+	for _, v := range []string{valid, zeroCount, negative, noMinute, " \t",
+		minute.Format(time.RFC3339), minute.Format("15:04"), strconv.FormatInt(minute.Unix(), 10), "0001-01-01"} {
+		if strings.Contains(lines[0], v) {
+			t.Fatalf("log line %q holds %q, want no method or minute", lines[0], v)
+		}
+	}
+}
+
+// TestRun_RecordsRequestCountsOnceTheContextHasEnded: a cycle whose
+// context has already ended still records the requests it made, and
+// Run records the counts still held when it returns, both on a context
+// of their own.
+func TestRun_RecordsRequestCountsOnceTheContextHasEnded(t *testing.T) {
+	const extra = "test.extra"
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector(testkit.WithFakeRequestCounts(rig.Clock))
+	fake.SetConversations(testkit.FakeConversation(convA))
+	ended, cancelEnded := context.WithCancel(context.Background())
+	cancelEnded()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cycles := 0
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour},
+		connector.WithCycleHook(func(connector.CycleReport) {
+			cycles++
+			if cycles == 3 {
+				// After this cycle's flush: only Run's own can record it.
+				fake.AddRequests(extra, rig.Clock.Now(), 3)
+				cancel()
+			}
+		}))
+
+	r.Cycle(ended)
+	counted := fake.CountedRequests()
+	if len(counted) == 0 {
+		t.Fatalf("the cycle on an ended context made no request; nothing to record")
+	}
+	assertStoredCounts(t, "cycle on an ended context", r.Instance(), counted, 1)
+
+	if err := r.Run(ctx, time.Minute); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	got := storedCounts(t, r.Instance())
+	if s := got[extra]; s.Last60Minutes != 3 || s.BusiestMinute != 3 {
+		t.Fatalf("%s recorded %+v, want 3 recorded when Run returned", extra, s)
+	}
+	for m, n := range fake.CountedRequests() {
+		if got[m].Last60Minutes != n {
+			t.Fatalf("%s recorded %+v, want %d (everything counted)", m, got[m], n)
+		}
+	}
+}

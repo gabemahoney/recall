@@ -19,12 +19,15 @@ package core_test
 //     accepted bot, an accepted human in human_callers, a bot that is a
 //     member of nothing visible, admin). Every row checks the elements
 //     every caller sees, then the caller block, the rows (which, and
-//     whether they carry lag), and the upgrade counts, against
+//     whether they carry lag), the upgrade counts and the connector
+//     entries' per-method request counts, against
 //     expectations computed from fixture constants (the accepted posters'
 //     visible sets through testkit.CallerRosterEntry): refused and
 //     undeclared callers get no row, no count and no lag; accepted
 //     callers their visible rows only, with the zero-count warning only
-//     at zero; admin every row with lag and the counts; disabled-mode
+//     at zero; admin every row with lag and the counts (upgrade and
+//     request counts); every caller the connector entries' state,
+//     rate-limited flag and thread windows; disabled-mode
 //     non-admin every row without lag or counts, with the identity
 //     enforced mode would give; open mode the provider's status exactly.
 //   - TestStatusScoping_AdminRowsAndAges: each admin row's columns against
@@ -432,9 +435,12 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					if c.insecure {
 						d = st.insecure
 					}
-					prov := &visStatusProviderV{st: up.st()}
+					prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
 					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
 					want := fx.expectSS(st, c)
+					if fresh := withConnectorHealthSS(up.st()); !reflect.DeepEqual(prov.st, fresh) {
+						t.Fatalf("scoping changed the provider's status\n got: %s\nwant: %s", statusJSONV(t, prov.st), statusJSONV(t, fresh))
+					}
 					testkit.AssertNoSecrets(t, "status", []byte(statusJSONV(t, got)), sec.all()...)
 					if want.open {
 						if !reflect.DeepEqual(got, prov.st) {
@@ -446,6 +452,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					assertCallerBlockSS(t, got, want)
 					assertRowsSS(t, got, want, adminRows)
 					assertUpgradeSS(t, got, prov.st, want.admin)
+					assertRequestCountsSS(t, got, prov.st, want.admin)
 				})
 			}
 		}
@@ -461,8 +468,8 @@ func assertEveryCallerSS(t *testing.T, got, prov availability.Status, st statusS
 	if got.Query.State != prov.Query.State || got.Ingest.State != prov.Ingest.State {
 		t.Errorf("path states {%q, %q}, want the provider's {%q, %q}", got.Query.State, got.Ingest.State, prov.Query.State, prov.Ingest.State)
 	}
-	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(got.Connectors, prov.Connectors) {
-		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
+	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(withoutRequestCountsSS(got.Connectors), withoutRequestCountsSS(prov.Connectors)) {
+		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v (request counts aside)", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
 	}
 	if (got.Upgrade == nil) != (prov.Upgrade == nil) || (got.Upgrade != nil && got.Upgrade.InProgress != prov.Upgrade.InProgress) {
 		t.Errorf("upgrade %+v, want the provider's in-progress flag (%+v)", got.Upgrade, prov.Upgrade)
@@ -553,6 +560,53 @@ func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 	}
 	if got.Query.Reason != wantQ || got.Ingest.Reason != wantI {
 		t.Errorf("reasons {%q, %q}, want {%q, %q}", got.Query.Reason, got.Ingest.Reason, wantQ, wantI)
+	}
+}
+
+// withConnectorHealthSS returns st with its connector entries (a copy)
+// carrying the request-accounting fields: the rate-limited flag and the
+// thread windows every caller sees, and the per-method request counts
+// that only admin and open mode see (SR-5.2, SR-14.2).
+func withConnectorHealthSS(st availability.Status) availability.Status {
+	conns := make([]availability.ConnectorStatus, len(st.Connectors))
+	copy(conns, st.Connectors)
+	for i := range conns {
+		conns[i].RateLimited = true
+		conns[i].ThreadHorizon, conns[i].ThreadRereadWindow = "2160h0m0s", "720h0m0s"
+		conns[i].RequestCounts = []availability.ConnectorRequestCount{
+			{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
+			{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},
+		}
+	}
+	st.Connectors = conns
+	return st
+}
+
+// withoutRequestCountsSS returns a copy of conns with no request counts.
+func withoutRequestCountsSS(conns []availability.ConnectorStatus) []availability.ConnectorStatus {
+	out := make([]availability.ConnectorStatus, len(conns))
+	copy(out, conns)
+	for i := range out {
+		out[i].RequestCounts = nil
+	}
+	return out
+}
+
+// assertRequestCountsSS checks the connector entries' request counts:
+// the provider's on admin's status, none on any other caller's.
+func assertRequestCountsSS(t *testing.T, got, prov availability.Status, admin bool) {
+	t.Helper()
+	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
+		t.Fatalf("premise: %d connector entries, want the provider's %d (at least one)", len(got.Connectors), len(prov.Connectors))
+	}
+	for i, c := range got.Connectors {
+		want := prov.Connectors[i].RequestCounts
+		if !admin {
+			want = nil
+		}
+		if !reflect.DeepEqual(c.RequestCounts, want) {
+			t.Errorf("connector %s request counts %+v, want %+v", c.Name, c.RequestCounts, want)
+		}
 	}
 }
 

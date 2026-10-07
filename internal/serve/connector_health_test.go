@@ -7,7 +7,9 @@ package serve_test
 // record per enabled instance, sorted by name; a disabled instance's
 // row ignored, even in auth error; an enabled instance with no row
 // unrecorded; the line of a malformed_source state parsed from the
-// stored detail, its free text never passed on), when there is no
+// stored detail, its free text never passed on; the rate-limited flag
+// and the per-method request counts over the window on the probes'
+// clock), when there is no
 // source (open mode, a config error), and when the tail signal does not
 // apply (no legacy tail configured and at least one instance
 // configured). Each case runs against both providers, the resident
@@ -300,5 +302,67 @@ func TestTailNotApplicable(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestConnectorHealthSource_RateLimitAndRequestCounts pins the request
+// accounting both providers read (SR-4.3, SR-5.2): an enabled
+// instance's recorded rate-limited flag, and its per-method figures over
+// the 60-minute window judged on the probes' clock (the stored minutes
+// are months before the wall clock, so a wall-clock window would show
+// none), each method's last-60-minutes total and busiest minute, a
+// minute before the window left out. An instance with no counts in the
+// window has none, a disabled instance's counts are never read, and a
+// kind without thread windows (jsonl) carries none.
+func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
+	const (
+		work, home, archive = testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome, testkit.ConnectorsInstanceDisabled
+		history, members    = "test.history", "test.members"
+	)
+	ctx := context.Background()
+	for surface, provider := range healthProviders {
+		t.Run(surface, func(t *testing.T) {
+			healthClearSlackTokens(t)
+			s, dir := openHealthStore(t)
+			writeHealth(t, s, work, store.HealthUpdate{State: string(ingest.ClassRateLimited), LastSuccessfulCycleAt: healthLastOK,
+				RateLimited: true, At: healthLastOK})
+			writeHealth(t, s, home, store.HealthUpdate{State: availability.ConnectorStateOK, LastSuccessfulCycleAt: healthLastOK})
+			add := func(instance string, counts ...store.RequestCount) {
+				t.Helper()
+				if err := s.AddRequestCounts(ctx, instance, counts, time.Time{}); err != nil {
+					t.Fatalf("AddRequestCounts(%q): %v", instance, err)
+				}
+			}
+			// readHealth judges at healthLastOK + 1 minute: the window
+			// starts 58 minutes before healthLastOK.
+			add(work,
+				store.RequestCount{Method: history, Minute: healthLastOK, Count: 3},
+				store.RequestCount{Method: history, Minute: healthLastOK.Add(-58 * time.Minute), Count: 2},
+				store.RequestCount{Method: members, Minute: healthLastOK.Add(-time.Minute), Count: 1},
+				store.RequestCount{Method: members, Minute: healthLastOK.Add(-59 * time.Minute), Count: 9}, // before the window
+			)
+			add(home, store.RequestCount{Method: history, Minute: healthLastOK.Add(-2 * time.Hour), Count: 4}) // before the window
+			add(archive, store.RequestCount{Method: history, Minute: healthLastOK, Count: 7})
+			dep := healthDeployment(healthInstance(work, true), healthInstance(home, true), healthInstance(archive, false))
+
+			got := readHealth(t, provider(t, s, dir, dep))
+			if got.Err != nil {
+				t.Fatalf("ProbeConnectors Err = %v", got.Err)
+			}
+			if len(got.Records) != 2 || got.Records[0].Name != home || got.Records[1].Name != work {
+				t.Fatalf("records = %+v, want %s then %s", got.Records, home, work)
+			}
+			h, w := got.Records[0], got.Records[1]
+			if h.RateLimited || (h.RequestCounts != nil && len(*h.RequestCounts) != 0) || h.ThreadHorizon != 0 || h.ThreadRereadWindow != 0 {
+				t.Errorf("%s record = %+v, want not limited, no counts in the window, no thread windows", home, h)
+			}
+			wantCounts := []availability.ConnectorRequestCount{
+				{Method: history, Last60Minutes: 5, BusiestMinute: 3},
+				{Method: members, Last60Minutes: 1, BusiestMinute: 1},
+			}
+			if !w.RateLimited || w.RequestCounts == nil || !reflect.DeepEqual(*w.RequestCounts, wantCounts) || w.ThreadHorizon != 0 {
+				t.Errorf("%s record = %+v (counts %v), want rate limited with %+v and no thread windows", work, w, w.RequestCounts, wantCounts)
+			}
+		})
 	}
 }

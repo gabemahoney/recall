@@ -7,7 +7,8 @@ package connector_test
 // changed-poster report merged in), the backfill budget, shared
 // cursors and catch-up across a restart, a page that leaves the
 // cursor unchanged, per-conversation and per-instance error isolation
-// over every error class, failed and partial membership reads, a read
+// over every error class but auth (which stops the cycle:
+// runner_recovery_test.go), failed and partial membership reads, a read
 // that fails part-way, the ingest gate, ingest with no sidecar, the
 // connector's own external-ID composition reaching the late-root re-key,
 // a thread-tracking connector's read side and page marks (recorded
@@ -442,10 +443,14 @@ func TestCycle_CatchUpAfterRestart(t *testing.T) {
 }
 
 // TestCycle_ErrorsAreIsolatedForEveryClass is the SR-4.3 table: every
-// error class, raised by every contract method, is recorded as that
-// conversation's or that instance's last error, and never stops the
-// other conversation or the other instance. A failed backfill page is
-// not counted in the report's BackfillPages.
+// error class but auth, raised by every contract method, is recorded as
+// that conversation's or that instance's last error, and never stops the
+// other conversation or the other instance (a conversation's
+// rate_limited failure also marks its own instance rate limited, never
+// the other instance). A failed backfill page is
+// not counted in the report's BackfillPages. An auth failure of any
+// method stops the instance's cycle instead
+// (TestCycle_AuthFailureStopsTheRestOfTheCycle).
 func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 	type scope int
 	const (
@@ -466,6 +471,9 @@ func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 	}
 	for _, op := range ops {
 		for _, class := range ingest.ErrorClasses() {
+			if class == ingest.ClassAuth {
+				continue
+			}
 			t.Run(string(op.op)+"/"+string(class), func(t *testing.T) {
 				ctx := context.Background()
 				rig := testkit.NewConnectorRig(t)
@@ -501,7 +509,16 @@ func TestCycle_ErrorsAreIsolatedForEveryClass(t *testing.T) {
 				h := health(t, ci)
 				switch op.scope {
 				case perConversation:
-					if h.State == string(class) {
+					if class == ingest.ClassRateLimited {
+						// A source limits the instance, not one
+						// conversation: the failure stays A's (below) and
+						// also marks this instance, never the other one
+						// (runner_recovery_test.go pins the mark).
+						if !h.RateLimited || !reps[0].RateLimited || reps[0].InstanceError != nil || reps[1].RateLimited {
+							t.Fatalf("health %+v, reports limited %v / other %v, instance error %v; want this instance marked, the other not, no instance error",
+								h, reps[0].RateLimited, reps[1].RateLimited, reps[0].InstanceError)
+						}
+					} else if h.State == string(class) {
 						t.Fatalf("instance health = %q: a conversation failure became instance-wide", h.State)
 					}
 					if op.op == testkit.FakeOpFetch {
@@ -695,7 +712,9 @@ func TestCycle_MembershipFailureWithAndWithoutAPartialReport(t *testing.T) {
 			succeeded := rig.Clock.Now()
 
 			rig.Clock.Advance(time.Minute)
-			cause := ingest.NewError(ingest.ClassRateLimited, "")
+			// A class that does not mark the instance (a rate_limited
+			// failure would; runner_recovery_test.go).
+			cause := ingest.NewError(ingest.ClassSourceUnavailable, "")
 			fake.SetMembershipFailure(convA, tc.partial, cause)
 			fake.TakeCalls()
 			rep := r.Cycle(ctx)
@@ -710,7 +729,7 @@ func TestCycle_MembershipFailureWithAndWithoutAPartialReport(t *testing.T) {
 			snap, _, err := ci.MembershipSnapshot(ctx, convA)
 			want := core.MembershipSnapshot{
 				ConversationRef: testkit.ContractConversationRef, LastSuccessfulAt: succeeded, Complete: true,
-				LastAttemptAt: rig.Clock.Now(), LastErrorClass: string(ingest.ClassRateLimited),
+				LastAttemptAt: rig.Clock.Now(), LastErrorClass: string(ingest.ClassSourceUnavailable),
 			}
 			if err != nil || !reflect.DeepEqual(snap, want) {
 				t.Fatalf("snapshot of A = %+v (err %v), want %+v", snap, err, want)

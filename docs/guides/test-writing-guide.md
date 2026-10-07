@@ -218,7 +218,13 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   source use `testkit.FakeConnector` and `testkit.ConnectorRig`; tests
   of the optional render step use `testkit.FakeRenderer` (with
   `core.WithRenderer`) or `testkit.FakeRenderingConnector` (through the
-  runner). The
+  runner). The fake also scripts the runner's optional hooks: a
+  rate-limit report (`SetRateLimit`), a cycle condition
+  (`SetCondition`) and request counts (`WithFakeRequestCounts`,
+  `AddRequests`, read back with `CountedRequests`);
+  `testkit.NewFakeReauthConnector` adds the re-authentication hook, and
+  `SetCallHook` lets a test read state in the middle of a cycle (for
+  example health while a rate limit is being waited out). The
   harness and its abilities are described in the `testkit` package
   comment (`testkit/doc.go`). The one exception is an acceptance test
   of serve's connector wiring (the scheduler, config refusals,
@@ -252,10 +258,14 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     `TestClock`, writes the token to a 0600 test-owned secrets file
     (re-read at each authentication, as serve does) and returns
     `Handle.Slack`, which drives cycles (`Cycle`, `Cycles`, `Restart`,
-    `RotateToken`) and reads health, conversations and items, and
-    admin status (`AdminStatus`: core's status with the admin
-    audience, for the run-time admin secret in the harness's secrets
-    file).
+    `RotateToken`) and reads health, conversations and items, status
+    (`Status(t, caller)`: core's status scoping over serve's own
+    availability probes, on the harness clock, for any caller
+    declaration; `AdminStatus` is `Status` for the run-time admin
+    secret in the harness's secrets file) and the recorded per-method
+    request figures (`RequestCounts`, as admin status reads them).
+    Advancing the clock more than 60 minutes ages recorded counts out
+    of the window.
   - The harness clock moves only when the test moves it, so by default
     a cycle takes no clock time and the backfill budget never ends a
     backfill cycle early. A test of a backfill spread over several
@@ -272,7 +282,10 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     (`sanitisedServeEnv`) and the acceptance suite's mirror of it strip
     the variable from the inherited environment, so no other
     test-spawned serve ever carries it; a new serve-launching helper
-    strips it too.
+    strips it too. `SlackServe.Restart(t)` stops that serve and starts
+    a new one over the same state directory, fake and secrets file (read
+    the stopped serve's output first: the new harness's output starts
+    empty).
   - Later Slack work extends the harness with additive options (a
     `SlackOptions` or `SlackServeOptions` field, a
     `SlackInstanceOption`, a variant fake scenario), never a second

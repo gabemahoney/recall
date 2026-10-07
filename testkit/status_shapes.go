@@ -425,7 +425,39 @@ const (
 	ConnectorFieldState                 = "state"
 	ConnectorFieldLine                  = "line"
 	ConnectorFieldLastSuccessfulCycleAt = "last_successful_cycle_at"
+
+	// ConnectorFieldRateLimited is present (true) only while the
+	// instance is being rate limited, whatever its state (SR-4.3).
+	ConnectorFieldRateLimited = "rate_limited"
+	// ConnectorFieldThreadHorizon and ConnectorFieldThreadRereadWindow
+	// are the configured thread-reply horizon and re-read window D of
+	// an instance whose kind tracks threads (a Slack instance), shown to
+	// every caller; absent for a JSONL instance (SR-14.3).
+	ConnectorFieldThreadHorizon      = "thread_horizon"
+	ConnectorFieldThreadRereadWindow = "thread_reread_window"
+	// ConnectorFieldRequestCounts is the admin-only per-method request
+	// block (SR-5.2, SR-14.2): one entry per method with a request in
+	// the last 60 minutes, keys RequestCountKeys. Absent for every other
+	// audience and when the instance sent nothing in the window.
+	ConnectorFieldRequestCounts = "request_counts"
 )
+
+// Request-count entry field names (one entry of
+// ConnectorFieldRequestCounts). Match the json tags on
+// internal/availability.ConnectorRequestCount.
+const (
+	RequestCountFieldMethod        = "method"
+	RequestCountFieldLast60Minutes = "last_60_minutes"
+	RequestCountFieldBusiestMinute = "busiest_minute"
+)
+
+// RequestCountKeys is a request-count entry's key set: the method and
+// its two figures, never a conversation.
+var RequestCountKeys = []string{
+	RequestCountFieldMethod,
+	RequestCountFieldLast60Minutes,
+	RequestCountFieldBusiestMinute,
+}
 
 // Connector health state wire values besides the error classes (which
 // are the ingest.ErrorClass strings, for example "malformed_source").
@@ -476,6 +508,28 @@ var ConnectorKeysUnrecorded = []string{
 	ConnectorFieldName,
 }
 
+// ConnectorKeysThreadWindows are the thread-window keys every caller
+// sees on an instance whose kind tracks threads (a Slack instance),
+// recorded health or not.
+var ConnectorKeysThreadWindows = []string{
+	ConnectorFieldThreadHorizon,
+	ConnectorFieldThreadRereadWindow,
+}
+
+// Slack instance entry key sets (SR-14.2, SR-14.3), composed from the
+// per-instance sets above. Every caller's set carries the thread
+// windows; the Admin variants add the admin-only request block, which
+// every other audience is denied. A Slack instance whose last cycle
+// succeeded (ok, backfilling) or that failed after an earlier success
+// (auth after a revocation) has ConnectorKeysSlackSucceeded; while it is
+// being rate limited, ConnectorKeysSlackRateLimited.
+var (
+	ConnectorKeysSlackSucceeded        = StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysThreadWindows...)
+	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRequestCounts)
+	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
+	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldRequestCounts)
+)
+
 // Connector ingest-path reasons (SR-14.3), matching
 // internal/availability's FormatConnectorAuthReason and
 // FormatConnectorStaleReason. Use the functions below to build one.
@@ -513,6 +567,18 @@ const ConnectorTableEmptyCell = "-"
 
 // ConnectorTableColumns is the connector table header, in column order.
 var ConnectorTableColumns = []string{"CONNECTOR", "STATE", "LINE", "LAST_SUCCESSFUL_CYCLE"}
+
+// ConnectorTableColumnsThreadWindows is the connector table header when
+// some entry carries the thread windows or the rate-limited flag (a
+// Slack instance): ConnectorTableColumns, then the horizon, D and
+// whether the instance is rate limited ("true" or "false"). A table
+// with no such entry (JSONL only) keeps ConnectorTableColumns.
+var ConnectorTableColumnsThreadWindows = StatusKeysWith(ConnectorTableColumns, "THREAD_HORIZON", "REREAD_WINDOW", "RATE_LIMITED")
+
+// ConnectorRequestTableColumns is the header of the admin-only request
+// table that follows the connector table when some entry carries
+// request counts: one row per instance and method.
+var ConnectorRequestTableColumns = []string{"CONNECTOR", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
 
 // Supervisor heartbeat verdict wire values.
 const (

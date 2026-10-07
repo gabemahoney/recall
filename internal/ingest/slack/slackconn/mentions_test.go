@@ -18,7 +18,8 @@ package slackconn_test
 //     new lookup;
 //   - a lookup that says nothing about the user (a 5xx, an auth error)
 //     fails the page: nothing is stored with a raw ID or a guessed
-//     author, and a later cycle stores it right; a 429 is waited out
+//     author, and a later cycle (after an auth error, the one that
+//     retries authentication) stores it right; a 429 is waited out
 //     within the cycle.
 //
 // Not here: the render step's own table (mentions_render_test.go);
@@ -36,6 +37,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -303,7 +305,13 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 						t.Errorf("item %s stored with the raw mention", id)
 					}
 				}
-				s.Cycle(t) // nothing armed: the page is fetched again
+				// Nothing armed: the page is fetched again. Refused
+				// credentials stop polling until authentication is
+				// retried, once the retry interval has passed.
+				if tc.class == ingest.ClassAuth {
+					s.Clock.Advance(connector.AuthRetryInterval)
+				}
+				s.Cycle(t)
 			}
 
 			it := item(t, s, fakeslack.ChannelPublic, key)

@@ -31,9 +31,12 @@ package testkit
 // token rotation in the secrets file and queue draining, and reads the
 // stored outcome: health, conversations, ingest states, stored counts,
 // items and a lexical lookup under testkit's explicit open-visibility
-// decision (OpenVisibility), and admin status (AdminStatus): core's
-// status with the admin audience, as both status surfaces build it, for
-// the run-time admin secret in the harness's secrets file.
+// decision (OpenVisibility), the recorded per-method request counts
+// (RequestCounts), and status (Status for any caller, AdminStatus for
+// the run-time admin secret in the harness's secrets file): core's
+// scoping over serve's own availability probes, as both status surfaces
+// build it, so the connector block shows the instance's health, thread
+// windows and (admin only) request counts.
 //
 // The harness clock moves only when the test moves it. Requests do not
 // move it unless SlackOptions.RequestClockStep is set: each Web API
@@ -44,7 +47,8 @@ package testkit
 // # Served: StartSlackServe
 //
 // StartSlackServe starts the fake on the wall clock and a real recall
-// serve over the same instance: it writes connectors.yaml and
+// serve over the same instance (SlackServe.Restart starts it again over
+// the same state, fake and secrets file): it writes connectors.yaml and
 // visibility.yaml into the state directory and the token into a secrets
 // file (ServeOptions.Secrets, which also holds a fresh admin secret for
 // admin status), and points serve at the fake through the connector
@@ -63,6 +67,7 @@ package testkit
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -75,6 +80,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
+	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
@@ -453,38 +459,71 @@ func (s *SlackHarness) StoredCount(tb testing.TB, conversationID string) int64 {
 	return n
 }
 
-// AdminStatus returns status as the admin sees it (SR-14.2): core's
-// status scoping (core.Status, which both status surfaces call) for the
-// caller declaring the run-time admin secret of the harness's secrets
-// file, over the instance's deployment. It writes the instance's
-// connectors.yaml into the state directory, and an empty visibility.yaml
-// when there is none, so the deployment resolves as `recall status`
-// resolves it there. No path status provider is wired, so the query
-// and ingest paths read not operational; the caller block and the
-// conversation rows are the admin's. Row ages are on the harness clock.
+// AdminStatus returns status as the admin sees it (SR-14.2): Status for
+// the caller declaring the run-time admin secret of the harness's
+// secrets file.
 func (s *SlackHarness) AdminStatus(tb testing.TB) availability.Status {
+	tb.Helper()
+	return s.Status(tb, core.DeclareCaller(s.Secrets.AdminSecret.Reveal()))
+}
+
+// Status returns status as caller sees it (SR-14.2, SR-14.3): core's
+// status scoping (core.Status, which both status surfaces call) over
+// serve's own availability probes (serve.Runtime.BuildAvailabilityProbes
+// on the harness's store and the instance's deployment), so the
+// connector block is built as serve and `recall status` build it: the
+// instance's state, rate-limited flag, thread windows and (admin only)
+// per-method request counts from the durable state. It writes the
+// instance's connectors.yaml into the state directory, and an empty
+// visibility.yaml when there is none, so the deployment resolves as
+// `recall status` resolves it there; the deployment's admin secret is
+// the harness's secrets file's.
+//
+// Nothing is dialled: the embedder and chunker probes are healthy
+// stand-ins, so the query path is operational and the ingest path's
+// state and reason are the connector rules' alone. Row ages, the
+// connector rules and the request-count window are judged on the
+// harness clock.
+func (s *SlackHarness) Status(tb testing.TB, caller core.CallerDeclaration) availability.Status {
 	tb.Helper()
 	ctx := context.Background()
 	dir := s.h.StateDir
 	s.connectors.Write(tb, dir)
 	if _, err := os.Stat(config.VisibilityConfigPath(dir)); errors.Is(err, fs.ErrNotExist) {
 		if err := VisibilityEmpty().WriteTo(dir); err != nil {
-			tb.Fatalf("testkit.SlackHarness.AdminStatus: visibility.yaml: %v", err)
+			tb.Fatalf("testkit.SlackHarness.Status: visibility.yaml: %v", err)
 		}
 	} else if err != nil {
-		tb.Fatalf("testkit.SlackHarness.AdminStatus: visibility.yaml: %v", err)
+		tb.Fatalf("testkit.SlackHarness.Status: visibility.yaml: %v", err)
 	}
 	d, err := core.ResolveDeploymentStateDirReadOnly(ctx, dir)
 	if err != nil {
-		tb.Fatalf("testkit.SlackHarness.AdminStatus: deployment: %v", err)
+		tb.Fatalf("testkit.SlackHarness.Status: deployment: %v", err)
 	}
 	loaded, err := config.LoadSecretsFile(s.Secrets.Path, config.SecretsLoadOptions{StateDir: dir})
 	if err != nil || loaded == nil {
-		tb.Fatalf("testkit.SlackHarness.AdminStatus: secrets file: loaded %v, err %v", loaded != nil, err)
+		tb.Fatalf("testkit.SlackHarness.Status: secrets file: loaded %v, err %v", loaded != nil, err)
 	}
 	d.AdminSecret = loaded.AdminSecret()
 	d.Clock = s.Clock
-	return core.Status(ctx, nil, d.StatusAudience(ctx, s.h.Store, core.DeclareCaller(s.Secrets.AdminSecret.Reveal())))
+	probes := (&serve.Runtime{Store: s.h.Store, Deployment: d}).BuildAvailabilityProbes(nil, io.Discard)
+	healthy := availability.HealthCheckFunc(func(context.Context) error { return nil })
+	probes.Embedder, probes.Chunker, probes.Supervisor = healthy, healthy, nil
+	probes.Now = s.Clock.Now
+	return core.Status(ctx, probes, d.StatusAudience(ctx, s.h.Store, caller))
+}
+
+// RequestCounts returns the instance's recorded request figures per
+// method over the 60 minutes up to the harness clock's time, ordered by
+// method (core.ConnectorInstance.RequestCounts): the durable counts the
+// runner flushed, as admin status reads them.
+func (s *SlackHarness) RequestCounts(tb testing.TB) []core.RequestCountSummary {
+	tb.Helper()
+	counts, err := s.Instance().RequestCounts(context.Background())
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.RequestCounts: %v", err)
+	}
+	return counts
 }
 
 // Items returns every stored item of the instance, by external ID.
@@ -587,4 +626,30 @@ func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 		return nil, err
 	}
 	return &SlackServe{ServeHarness: srv, Fake: fake, FakeToken: fakeToken, Connectors: connectors}, nil
+}
+
+// Restart models a serve restart (SR-4.3: a fresh serve authenticates
+// at its first cycle): it stops serve and starts a new one over the same
+// state directory, environment and fake, reading the same secrets file as
+// it is now (a rotated token, a changed admin secret kept). The
+// embedded ServeHarness is replaced, so its Output starts empty: read
+// the stopped serve's output before calling Restart. Errors are
+// returned, as StartServe's are.
+func (s *SlackServe) Restart(tb testing.TB) error {
+	tb.Helper()
+	if err := s.ServeHarness.Close(); err != nil {
+		return err
+	}
+	// Env already ends with the secrets file's pins.
+	srv, err := StartServe(tb, ServeOptions{
+		StateDir:         s.StateDir,
+		Env:              s.Env,
+		ConnectorBaseURL: s.Fake.URL(),
+	})
+	if err != nil {
+		return err
+	}
+	srv.Secrets = s.Secrets
+	s.ServeHarness = srv
+	return nil
 }

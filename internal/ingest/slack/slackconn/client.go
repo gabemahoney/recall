@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,9 +119,13 @@ type Client struct {
 
 	mu     sync.Mutex
 	counts map[string]int
-	token  string
-	owner  string
-	teamID string
+	// pending holds the requests sent since the last
+	// TakeRequestCounts, by method and by the unix second of the UTC
+	// minute they were sent in.
+	pending map[string]map[int64]int
+	token   string
+	owner   string
+	teamID  string
 }
 
 // NewClient builds a client. It sends nothing.
@@ -161,6 +166,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		pacer:         newPacer(cfg.Clock),
 		onRateLimited: cfg.OnRateLimited,
 		counts:        map[string]int{},
+		pending:       map[string]map[int64]int{},
 	}
 	c.http = &http.Client{
 		Transport: &countingTransport{client: c, inner: inner, onRequest: cfg.OnRequest},
@@ -189,11 +195,19 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	method := req.Header.Get(methodHeader)
 	out := req.Clone(req.Context())
 	out.Header.Del(methodHeader)
+	at := t.client.clock.Now()
+	minute := at.UTC().Truncate(time.Minute).Unix()
 	t.client.mu.Lock()
 	t.client.counts[method]++
+	byMinute := t.client.pending[method]
+	if byMinute == nil {
+		byMinute = map[int64]int{}
+		t.client.pending[method] = byMinute
+	}
+	byMinute[minute]++
 	t.client.mu.Unlock()
 	if t.onRequest != nil {
-		t.onRequest(method, t.client.clock.Now())
+		t.onRequest(method, at)
 	}
 	return t.inner.RoundTrip(out)
 }
@@ -207,6 +221,31 @@ func (c *Client) Counts() map[string]int {
 	for k, v := range c.counts {
 		out[k] = v
 	}
+	return out
+}
+
+// TakeRequestCounts returns the requests sent since the previous call
+// (or since the client was built), by method and by the UTC minute they
+// were sent in on the client's clock, ordered by method then minute,
+// and forgets them. Every HTTP request counts, whatever its answer, as
+// in Counts. It is the connector's ingest.RequestCounter.
+func (c *Client) TakeRequestCounts() []ingest.RequestCount {
+	c.mu.Lock()
+	pending := c.pending
+	c.pending = map[string]map[int64]int{}
+	c.mu.Unlock()
+	out := make([]ingest.RequestCount, 0, len(pending))
+	for method, byMinute := range pending {
+		for minute, n := range byMinute {
+			out = append(out, ingest.RequestCount{Method: method, Minute: time.Unix(minute, 0).UTC(), Count: n})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		return out[i].Minute.Before(out[j].Minute)
+	})
 	return out
 }
 

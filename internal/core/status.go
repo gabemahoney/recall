@@ -67,7 +67,8 @@ type StatusProvider interface {
 //     upgrade in-progress flag;
 //   - open mode: the provider's status exactly, nothing added (SR-14.1);
 //   - admin: a caller block (admin), every included conversation's row
-//     with lag, and the upgrade done and total counts;
+//     with lag, the upgrade done and total counts, and each connector
+//     instance's per-method request counts;
 //   - accepted: a caller block with its poster ID, current name and
 //     visible-conversation count (the number of rows shown, with the
 //     fixed warning at zero), and the rows of its visible set;
@@ -133,18 +134,21 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 
 // withholdAdminOnly is the one admin-only field selection (SR-14.2): it
 // removes from st every field reserved for admin, for every audience but
-// admin and open mode. Epics 19 and 20 add the Slack per-method request
-// counts and the poster IDs behind each DM-list warning here.
+// admin and open mode. Epic 20 adds the poster IDs behind each DM-list
+// warning here.
 //
 //   - the upgrade block keeps in_progress and withholds done and total
 //     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
 //   - a path reason derived from the upgrade falls back to the bare
 //     availability.ReasonUpgradeInProgress (withholdUpgradeReason);
-//   - each conversation row loses its lag.
+//   - each conversation row loses its lag;
+//   - each connector instance loses its per-method request counts
+//     (SR-5.2; availability.ConnectorStatus.RequestCounts: the key is
+//     absent). Its state, rate-limited flag and thread windows stay.
 //
-// Every other field is returned as is. The upgrade block is replaced
-// rather than written through, and the rows st carries were built for
-// this call.
+// Every other field is returned as is. The upgrade block and the
+// connector block are replaced rather than written through, and the
+// rows st carries were built for this call.
 func withholdAdminOnly(st availability.Status) availability.Status {
 	if st.Upgrade != nil {
 		st.Upgrade = &availability.UpgradeProgress{InProgress: st.Upgrade.InProgress, CountsWithheld: true}
@@ -153,6 +157,14 @@ func withholdAdminOnly(st availability.Status) availability.Status {
 	st.Ingest.Reason = withholdUpgradeReason(st.Ingest.Reason)
 	for i := range st.Conversations {
 		st.Conversations[i].Lag = nil
+	}
+	if len(st.Connectors) > 0 {
+		conns := make([]availability.ConnectorStatus, len(st.Connectors))
+		copy(conns, st.Connectors)
+		for i := range conns {
+			conns[i].RequestCounts = nil
+		}
+		st.Connectors = conns
 	}
 	return st
 }

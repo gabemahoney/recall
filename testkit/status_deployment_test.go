@@ -4,7 +4,8 @@ package testkit
 // SR-3.4), admin-secret block (SR-15.1) and connector health block
 // (SR-14.3): the diff walker names `mode`, each `config_problem` field,
 // `admin_secret.state` and each connector entry's field by its JSON
-// path, and reports a config problem, an admin-secret block or a
+// path (the Slack health fields and each request count, by method,
+// included), and reports a config problem, an admin-secret block or a
 // connector block present on one surface only as a presence divergence. The walker's
 // path and supervisor fields are covered in status_supervisor_test.go.
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // deploymentStatusFixture returns a config-problem status with every
@@ -129,8 +131,9 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 
 // connectorStatusFixture returns a connector-deployment status whose
 // block has an ok entry and a malformed_source entry with a line, both
-// with a last successful cycle, so each entry field the walker names is
-// populated.
+// with a last successful cycle, the second also rate limited with
+// thread windows and two request counts, so each entry field the walker
+// names is populated.
 func connectorStatusFixture() availability.Status {
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	later := at.Add(time.Minute)
@@ -140,7 +143,14 @@ func connectorStatusFixture() availability.Status {
 		Mode:   availability.ModeEnforced,
 		Connectors: []availability.ConnectorStatus{
 			{Name: ConnectorsInstanceHome, State: ConnectorStateOK, LastSuccessfulCycleAt: &at},
-			{Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later},
+			{
+				Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later,
+				RateLimited: true, ThreadHorizon: (720 * time.Hour).String(), ThreadRereadWindow: (24 * time.Hour).String(),
+				RequestCounts: []availability.ConnectorRequestCount{
+					{Method: fakeslack.MethodAuthTest, Last60Minutes: 2, BusiestMinute: 1},
+					{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 9, BusiestMinute: 4},
+				},
+			},
 		},
 	}
 }
@@ -212,6 +222,54 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 			mutate:   func(s *availability.Status) { s.Connectors[1].LastSuccessfulCycleAt = nil },
 			wantPath: c1 + ConnectorFieldLastSuccessfulCycleAt,
 			wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "rate limited",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RateLimited = false },
+			wantPath: c1 + ConnectorFieldRateLimited,
+			wantVals: []string{"true", "false"},
+		},
+		{
+			name:     "thread horizon",
+			mutate:   func(s *availability.Status) { s.Connectors[1].ThreadHorizon = "" },
+			wantPath: c1 + ConnectorFieldThreadHorizon,
+			wantVals: []string{`"720h0m0s"`, `""`},
+		},
+		{
+			name:     "thread re-read window",
+			mutate:   func(s *availability.Status) { s.Connectors[1].ThreadRereadWindow = (time.Hour).String() },
+			wantPath: c1 + ConnectorFieldThreadRereadWindow,
+			wantVals: []string{`"24h0m0s"`, `"1h0m0s"`},
+		},
+		{
+			name:     "request counts absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts = nil },
+			wantPath: c1 + ConnectorFieldRequestCounts,
+			wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "request counts length",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts = s.Connectors[1].RequestCounts[:1] },
+			wantPath: c1 + ConnectorFieldRequestCounts + ".length",
+			wantVals: []string{"2", "1"},
+		},
+		{
+			name:     "request count method",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[0].Method = fakeslack.MethodUsersInfo },
+			wantPath: c1 + ConnectorFieldRequestCounts + "[0]." + RequestCountFieldMethod,
+			wantVals: []string{`"` + fakeslack.MethodAuthTest + `"`, `"` + fakeslack.MethodUsersInfo + `"`},
+		},
+		{
+			name:     "requests in the last 60 minutes",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[1].Last60Minutes = 10 },
+			wantPath: c1 + ConnectorFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldLast60Minutes,
+			wantVals: []string{"9", "10"},
+		},
+		{
+			name:     "busiest minute",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[1].BusiestMinute = 3 },
+			wantPath: c1 + ConnectorFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldBusiestMinute,
+			wantVals: []string{"4", "3"},
 		},
 	}
 	for _, tc := range cases {

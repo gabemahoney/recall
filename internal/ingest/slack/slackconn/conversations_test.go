@@ -11,10 +11,11 @@ package slackconn_test
 //     named by no request and has no conversation record;
 //   - a 1:1 DM ID and a group DM ID on the allowlist get conversations.info
 //     only, never a read, are never recorded, and the cycle reports
-//     conversation_unavailable with the fixed detail, naming no ID;
+//     conversation_unavailable with the fixed detail, naming no ID, as
+//     its condition: health shows it, the cycle still succeeds;
 //   - an allowlisted ID Slack does not know is never recorded, and a
 //     listed channel that becomes unavailable stays listed with its last
-//     descriptor; both report conversation_unavailable.
+//     descriptor; both report conversation_unavailable the same way.
 //
 // Not here: the served instance (test/acceptance/slack_serve_test.go);
 // messages (history_*_test.go), membership and posters
@@ -26,6 +27,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -71,21 +73,29 @@ func requestsNaming(fake *fakeslack.Server, channel string) []string {
 }
 
 // wantUnavailableReport asserts the last cycle reported
-// conversation_unavailable with detail, in its report and health, and
-// that neither names any of ids.
+// conversation_unavailable with detail as its condition, not as a
+// failure (the cycle succeeded and its health records a successful
+// cycle at the cycle's start), and that neither the condition nor the
+// health detail names any of ids.
 func wantUnavailableReport(t *testing.T, s *testkit.SlackHarness, detail string, ids ...string) {
 	t.Helper()
 	rep := s.Reports[len(s.Reports)-1]
+	if rep.InstanceError != nil {
+		t.Errorf("cycle error = %v; want none (an unavailable allowlisted conversation does not fail the cycle)", rep.InstanceError)
+	}
 	var ie *ingest.Error
-	if !errors.As(rep.InstanceError, &ie) || ie.Class != ingest.ClassConversationUnavailable || ie.Detail != detail {
-		t.Fatalf("cycle error = %v; want conversation_unavailable with detail %q", rep.InstanceError, detail)
+	if !errors.As(rep.Condition, &ie) || ie.Class != ingest.ClassConversationUnavailable || ie.Detail != detail {
+		t.Fatalf("cycle condition = %v; want conversation_unavailable with detail %q", rep.Condition, detail)
 	}
 	h, ok := s.Health(t)
 	if !ok || h.State != string(ingest.ClassConversationUnavailable) {
 		t.Errorf("health = %+v (recorded %v); want conversation_unavailable", h, ok)
 	}
+	if want := rep.Started.Truncate(time.Second); !h.LastSuccessfulCycleAt.Equal(want) {
+		t.Errorf("last successful cycle = %v; want the cycle's start %v (the cycle succeeded)", h.LastSuccessfulCycleAt, want)
+	}
 	for _, id := range ids {
-		for where, text := range map[string]string{"cycle error": rep.InstanceError.Error(), "health detail": h.ErrorDetail} {
+		for where, text := range map[string]string{"cycle condition": rep.Condition.Error(), "health detail": h.ErrorDetail} {
 			if strings.Contains(text, id) {
 				t.Errorf("%s %q names conversation %s", where, text, id)
 			}
@@ -150,6 +160,7 @@ func TestConversations_UnavailableAllowlistedChannels(t *testing.T) {
 		t.Parallel()
 		s := loadSlack(t, testkit.SlackOptions{Cycles: 1})
 		s.Fake.SetConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound)
+		s.Clock.Advance(time.Minute) // so the second cycle's success is told apart from the first's
 		s.Cycle(t)
 		want := map[string]convRecord{fakeslack.ChannelPublic: publicRecord, fakeslack.ChannelPrivate: privateRecord}
 		if got := convRecords(s.Conversations(t)); !reflect.DeepEqual(got, want) {

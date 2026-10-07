@@ -27,6 +27,19 @@ package testkit
 //     budget test gets exactly one page per step of budget.
 //   - WithFakeExternalIDs swaps the external-ID composition, so a test
 //     can tell the connector's composition from the core's default.
+//   - The optional runner hooks of the contract: SetRateLimit makes a
+//     method report a rate limit to the runner's observer
+//     (ingest.RateLimitObserver) as it is called, SetCondition scripts
+//     the cycle's condition (ingest.ConditionReporter), and
+//     WithFakeRequestCounts counts every contract call as one request of
+//     its method in the clock's minute (ingest.RequestCounter;
+//     AddRequests adds more). Unscripted, each is a no-op, so the fake
+//     behaves as a connector without them. FakeReauthConnector adds the
+//     re-authentication hook (ingest.Reauthenticator), whose absence the
+//     runner also tells apart.
+//   - SetCallHook runs a test function after each contract call is
+//     logged (and any rate limit reported), so a test can read state in
+//     the middle of a cycle.
 //
 // FakeConnector has no render step (ingest.MessageRenderer), so the
 // runner stores its messages' default text. FakeRenderer is a scripted
@@ -66,6 +79,8 @@ const (
 	FakeOpPosters       FakeOp = "Posters"
 	FakeOpFetch         FakeOp = "Fetch"
 	FakeOpEndCycle      FakeOp = "EndCycle"
+	// FakeOpReauthenticate is FakeReauthConnector's Reauthenticate.
+	FakeOpReauthenticate FakeOp = "Reauthenticate"
 )
 
 // FakeCall is one logged contract call.
@@ -98,6 +113,19 @@ type FakeConnector struct {
 	logs          map[string][]ingest.Message
 	stalled       map[string]bool
 	errs          map[fakeErrKey]error
+	limits        map[fakeErrKey]*ingest.Error
+	condition     *ingest.Error
+
+	// observer is the runner's rate-limit report (ObserveRateLimits).
+	observer func(*ingest.Error)
+	// callHook runs after each logged call (SetCallHook).
+	callHook func(FakeCall)
+
+	// countClock, when set (WithFakeRequestCounts), dates the requests
+	// counted in requests (taken by TakeRequestCounts) and totals (kept).
+	countClock *TestClock
+	requests   []ingest.RequestCount
+	totals     map[string]int
 
 	calls []FakeCall
 }
@@ -107,7 +135,12 @@ type fakeErrKey struct {
 	conversationID string
 }
 
-var _ ingest.Connector = (*FakeConnector)(nil)
+var (
+	_ ingest.Connector         = (*FakeConnector)(nil)
+	_ ingest.RateLimitObserver = (*FakeConnector)(nil)
+	_ ingest.ConditionReporter = (*FakeConnector)(nil)
+	_ ingest.RequestCounter    = (*FakeConnector)(nil)
+)
 
 // FakeConnectorOption tunes NewFakeConnector.
 type FakeConnectorOption func(*FakeConnector)
@@ -127,6 +160,14 @@ func WithFakeExternalIDs(f func(conversationID, messageID string) (string, error
 	return func(c *FakeConnector) { c.externalID = f }
 }
 
+// WithFakeRequestCounts makes the fake count requests
+// (ingest.RequestCounter): every contract call is one request whose
+// method is the call's FakeOp, in the UTC minute clock reads when it is
+// made. Without it the fake counts only what AddRequests adds.
+func WithFakeRequestCounts(clock *TestClock) FakeConnectorOption {
+	return func(f *FakeConnector) { f.countClock = clock }
+}
+
 // FakeExternalIDReversed is a composition other than the core's
 // default (`<message-id>@<conversation-id>`), for WithFakeExternalIDs.
 func FakeExternalIDReversed(conversationID, messageID string) (string, error) {
@@ -142,6 +183,8 @@ func NewFakeConnector(opts ...FakeConnectorOption) *FakeConnector {
 		logs:       make(map[string][]ingest.Message),
 		stalled:    make(map[string]bool),
 		errs:       make(map[fakeErrKey]error),
+		limits:     make(map[fakeErrKey]*ingest.Error),
+		totals:     make(map[string]int),
 	}
 	for _, o := range opts {
 		o(f)
@@ -216,6 +259,66 @@ func (f *FakeConnector) SetError(op FakeOp, conversationID string, err error) {
 		return
 	}
 	f.errs[k] = err
+}
+
+// SetRateLimit makes every call of op report limit to the runner's
+// rate-limit observer (ingest.RateLimitObserver) before it returns, as a
+// connector that waits out its source's limit does, until cleared with
+// a nil limit. The call itself still answers as scripted (SetError
+// decides whether it fails). conversationID scopes it as in SetError.
+func (f *FakeConnector) SetRateLimit(op FakeOp, conversationID string, limit *ingest.Error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if op != FakeOpMembership && op != FakeOpFetch {
+		conversationID = ""
+	}
+	k := fakeErrKey{op: op, conversationID: conversationID}
+	if limit == nil {
+		delete(f.limits, k)
+		return
+	}
+	f.limits[k] = limit
+}
+
+// SetCondition makes CycleCondition return c (nil: none) until changed.
+func (f *FakeConnector) SetCondition(c *ingest.Error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.condition = c
+}
+
+// SetCallHook makes the fake call hook with each contract call after
+// logging it (and after reporting any scripted rate limit), outside the
+// fake's lock, from the goroutine making the call. Nil removes it.
+func (f *FakeConnector) SetCallHook(hook func(FakeCall)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callHook = hook
+}
+
+// AddRequests counts n more requests of method in the UTC minute of at,
+// as if the connector had sent them.
+func (f *FakeConnector) AddRequests(method string, at time.Time, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.countLocked(method, at, n)
+}
+
+func (f *FakeConnector) countLocked(method string, at time.Time, n int) {
+	f.requests = append(f.requests, ingest.RequestCount{Method: method, Minute: at.UTC().Truncate(time.Minute), Count: n})
+	f.totals[method] += n
+}
+
+// CountedRequests returns every request the fake has counted since it
+// was built, by method, whether or not TakeRequestCounts took it.
+func (f *FakeConnector) CountedRequests() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.totals))
+	for m, n := range f.totals {
+		out[m] = n
+	}
+	return out
 }
 
 // SetMembershipFailure makes Membership of one conversation fail
@@ -352,12 +455,51 @@ func FakeExternalID(conversationID, messageID string) string {
 	return conversationID + ":" + messageID
 }
 
-// record logs c and returns the scripted error of its method, if any.
-func (f *FakeConnector) record(c FakeCall) error {
+// ObserveRateLimits implements ingest.RateLimitObserver: report
+// receives the limits SetRateLimit scripts.
+func (f *FakeConnector) ObserveRateLimits(report func(*ingest.Error)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.observer = report
+}
+
+// CycleCondition implements ingest.ConditionReporter: the condition
+// SetCondition scripted, or nil.
+func (f *FakeConnector) CycleCondition() *ingest.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.condition
+}
+
+// TakeRequestCounts implements ingest.RequestCounter: the requests
+// counted since the last call, one entry per count, and forgets them.
+func (f *FakeConnector) TakeRequestCounts() []ingest.RequestCount {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.requests
+	f.requests = nil
+	return out
+}
+
+// record logs c, counts it as a request (WithFakeRequestCounts),
+// reports its scripted rate limit and runs the call hook, then returns
+// the scripted error of its method, if any.
+func (f *FakeConnector) record(c FakeCall) error {
+	f.mu.Lock()
 	f.calls = append(f.calls, c)
-	return f.errs[fakeErrKey{op: c.Op, conversationID: c.ConversationID}]
+	if f.countClock != nil {
+		f.countLocked(string(c.Op), f.countClock.Now(), 1)
+	}
+	k := fakeErrKey{op: c.Op, conversationID: c.ConversationID}
+	err, limit, observer, hook := f.errs[k], f.limits[k], f.observer, f.callHook
+	f.mu.Unlock()
+	if limit != nil && observer != nil {
+		observer(limit)
+	}
+	if hook != nil {
+		hook(c)
+	}
+	return err
 }
 
 const fakeCursorPrefix = "fake-pos-"
@@ -377,6 +519,33 @@ func parseFakeCursor(c string) (int, error) {
 		return 0, fmt.Errorf("fake connector: cursor %q", c)
 	}
 	return strconv.Atoi(strings.TrimPrefix(c, fakeCursorPrefix))
+}
+
+// ---------------------------------------------------------------------
+// Re-authentication
+// ---------------------------------------------------------------------
+
+// FakeReauthConnector is a FakeConnector with the optional
+// re-authentication hook (ingest.Reauthenticator). Reauthenticate is
+// logged as FakeOpReauthenticate (and counted as a request under
+// WithFakeRequestCounts) and fails with the error
+// SetError(FakeOpReauthenticate, "", err) scripts, else succeeds. The
+// plain FakeConnector has no such hook.
+type FakeReauthConnector struct {
+	*FakeConnector
+}
+
+var _ ingest.Reauthenticator = (*FakeReauthConnector)(nil)
+
+// NewFakeReauthConnector returns a FakeConnector built with opts, with
+// the re-authentication hook.
+func NewFakeReauthConnector(opts ...FakeConnectorOption) *FakeReauthConnector {
+	return &FakeReauthConnector{FakeConnector: NewFakeConnector(opts...)}
+}
+
+// Reauthenticate implements ingest.Reauthenticator.
+func (f *FakeReauthConnector) Reauthenticate(context.Context) error {
+	return f.record(FakeCall{Op: FakeOpReauthenticate})
 }
 
 // ---------------------------------------------------------------------

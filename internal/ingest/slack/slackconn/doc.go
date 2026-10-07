@@ -33,7 +33,16 @@
 //     transport, whatever the answer (ok, a Slack error, a 429, a 5xx or
 //     a network failure), retries included (Client.Counts,
 //     ClientConfig.OnRequest). Nothing is counted per conversation. The
-//     counts are held in memory; persisting them is the caller's.
+//     client also holds the counts per method and per UTC minute until
+//     they are taken (Client.TakeRequestCounts); the connector hands them
+//     to the cycle runner (ingest.RequestCounter), which records them
+//     durably at least once per cycle and at shutdown.
+//   - Authentication: the token is read through the token provider
+//     (serve's re-reads the secrets file at each read), checked
+//     structurally and confirmed with auth.test at the first cycle, and
+//     again only through Reauthenticate (ingest.Reauthenticator), which
+//     the cycle runner calls at most once every 5 minutes after an auth
+//     failure (SR-4.3). No error or health detail carries the token.
 //   - Pacing: each method is paced to at most its tier floor
 //     (Tier.Floor) in any one-minute window [t, t+1m) on the injectable
 //     clock. A burst waits rather than exceeds the floor, so a cycle may
@@ -44,8 +53,10 @@
 //     until its Retry-After has elapsed on the clock; the limited call is
 //     then retried, never skipped. Each 429 is reported to
 //     ClientConfig.OnRateLimited as an *ingest.Error of class
-//     rate_limited carrying the retry hint. A context that ends while a
-//     call waits returns that error.
+//     rate_limited carrying the retry hint, and through the connector to
+//     the cycle runner (ingest.RateLimitObserver), which shows the
+//     instance as rate limited at once. A context that ends while a call
+//     waits returns that error.
 //   - Errors: every failure is an *ingest.Error of Epic 9's closed
 //     classes (ErrorCodeClasses documents the mapping): invalid,
 //     revoked, expired or missing-auth tokens, missing scopes and
@@ -69,9 +80,12 @@
 // group DM is never listed and never read further; nor is one Slack
 // reports as unavailable unless it was listed earlier in the process
 // (then it stays listed with its last descriptor, so its own reads
-// fail and its membership ages out). Either is reported from EndCycle
-// as conversation_unavailable with a fixed detail, after any rate limit
-// seen in the cycle.
+// fail and its membership ages out). Either is the cycle's condition
+// (CycleCondition, ingest.ConditionReporter): conversation_unavailable
+// with a fixed detail that names no conversation, recorded as the
+// instance's health state without failing the cycle, so the other
+// conversations' ingest and the ingest path are unaffected. EndCycle
+// reports nothing.
 //
 // # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
 //

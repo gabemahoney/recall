@@ -15,8 +15,10 @@ package slackconn_test
 //   - a poster refresh whose lookup fails for a reason that says
 //     nothing about the poster (5xx, auth, rate_limited without a 429,
 //     cancelled) fails at that lookup, applies nothing and is not
-//     counted: a full refresh runs again next cycle, an observed poster
-//     stays observed; an HTTP 429 is waited out within the refresh;
+//     counted: a full refresh runs again next cycle (after auth, the
+//     cycle that retries authentication), an observed poster stays
+//     observed; an HTTP 429 is waited out within the refresh, which
+//     succeeds with the instance shown rate limited;
 //   - attribution: `user` wins over `bot_id` (bots.info not called); a
 //     bot-ID-only message goes to the bot's user when bots.info reports
 //     one, else to `<instance>:B…`; a message with neither goes to the
@@ -719,7 +721,12 @@ func TestPosters_LookupOutageFailsTheFullRefresh(t *testing.T) {
 			}
 
 			// The next cycle is a full refresh again and picks the
-			// rename up.
+			// rename up. After refused credentials that is the cycle
+			// that retries authentication, once the retry interval has
+			// passed (recovery_test.go covers the wait itself).
+			if tc.class == ingest.ClassAuth {
+				s.Clock.Advance(connector.AuthRetryInterval)
+			}
 			rep = s.Cycle(t)
 			if rep.PosterRefresh != connector.PosterRefreshFull || rep.PostersReported == 0 || rep.InstanceError != nil {
 				t.Errorf("next cycle: refresh %q, %d reported, error %v; want a full refresh, no error", rep.PosterRefresh, rep.PostersReported, rep.InstanceError)
@@ -784,8 +791,8 @@ func TestPosters_HTTP429IsWaitedOutWithinTheFullRefresh(t *testing.T) {
 	healthBefore := health(t, s)
 
 	// The client honours a 429's Retry-After and asks again, so the
-	// refresh completes and counts; the cycle's health reports the rate
-	// limit (EndCycle).
+	// refresh completes and counts; the cycle does not fail, and its
+	// health reports the rate limit (state and flag).
 	s.Fake.RenameUser(t, fakeslack.UserDisplay, fakeslack.RenamedDisplayName)
 	s.Clock.Advance(s.Settings.PosterRefreshPeriod)
 	s.Fake.RateLimitNext(t, fakeslack.MethodUsersInfo, 1, 1)
@@ -810,10 +817,13 @@ func TestPosters_HTTP429IsWaitedOutWithinTheFullRefresh(t *testing.T) {
 		t.Errorf("current name %q; want %q", p.CurrentName, fakeslack.RenamedDisplayName)
 	}
 	h := health(t, s)
-	if c := errClass(rep.InstanceError); c != ingest.ClassRateLimited || h.State != string(ingest.ClassRateLimited) ||
-		!h.LastFullPosterRefreshAt.After(healthBefore.LastFullPosterRefreshAt) {
-		t.Errorf("instance error class %q, health %+v; want %s with the full refresh stamped after %v",
-			c, h, ingest.ClassRateLimited, healthBefore.LastFullPosterRefreshAt)
+	if rep.InstanceError != nil || !rep.RateLimited || rep.State != string(ingest.ClassRateLimited) {
+		t.Errorf("cycle error %v, rate limited %v, state %q; want no error, rate limited, %s", rep.InstanceError, rep.RateLimited, rep.State, ingest.ClassRateLimited)
+	}
+	if h.State != string(ingest.ClassRateLimited) || !h.RateLimited ||
+		!h.LastFullPosterRefreshAt.After(healthBefore.LastFullPosterRefreshAt) || !h.LastSuccessfulCycleAt.After(healthBefore.LastSuccessfulCycleAt) {
+		t.Errorf("health %+v; want %s, flagged, with the cycle and the full refresh stamped after %v",
+			h, ingest.ClassRateLimited, healthBefore.LastFullPosterRefreshAt)
 	}
 }
 

@@ -1387,9 +1387,9 @@ func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
 
 // TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit guards the
 // testkit spellings against the production ones: Status's block tag and
-// ConnectorStatus's json tags are exactly the testkit field constants
-// (so an entry has no field that could carry a conversation or the free
-// detail), the ok / backfilling / auth states are the values the cycle
+// ConnectorStatus's and ConnectorRequestCount's json tags are exactly
+// the testkit field constants (so an entry has no field that could carry
+// a conversation or the free detail), the ok / backfilling / auth states are the values the cycle
 // runner records, and the connector reasons are the testkit texts.
 func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	field, ok := reflect.TypeOf(availability.Status{}).FieldByName("Connectors")
@@ -1409,11 +1409,28 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldState,
 		testkit.ConnectorFieldLine,
 		testkit.ConnectorFieldLastSuccessfulCycleAt,
+		testkit.ConnectorFieldRateLimited,
+		testkit.ConnectorFieldThreadHorizon,
+		testkit.ConnectorFieldThreadRereadWindow,
+		testkit.ConnectorFieldRequestCounts,
 	}
 	sort.Strings(got)
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("ConnectorStatus json keys = %v, want %v", got, want)
+	}
+	// A request-count entry carries the method and its two figures,
+	// never a conversation.
+	got = nil
+	typ = reflect.TypeOf(availability.ConnectorRequestCount{})
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+	}
+	want = append([]string(nil), testkit.RequestCountKeys...)
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ConnectorRequestCount json keys = %v, want %v", got, want)
 	}
 
 	for _, c := range []struct{ name, availability, recorded, testkit string }{

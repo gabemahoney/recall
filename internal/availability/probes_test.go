@@ -20,7 +20,9 @@ package availability_test
 //   - ProbeConnectors  — (SR-14.3) nil seam, records judged on the
 //                        injected clock (and the wall clock when none is
 //                        injected), read error, hanging source → timeout
-//                        Err, panicking source → Err and a log entry.
+//                        Err, panicking source → Err and a log entry; a
+//                        time-dependent source (ConnectorHealthAtSource)
+//                        read at the injected clock's time.
 //   - Connector fan-out — Status applies the connector rules (and the
 //                        tail rule with no tail wired); the query and
 //                        ingest refusal gates never read connector
@@ -689,6 +691,65 @@ func TestProbeConnectors_ReadOutcome(t *testing.T) {
 			}
 			if tc.want.Err == nil && got.Err != nil {
 				t.Fatalf("ProbeConnectors Err = %v, want nil", got.Err)
+			}
+		})
+	}
+}
+
+// fakeConnectorHealthAt is a fakeConnectorHealth that also implements
+// availability.ConnectorHealthAtSource: it records the time it was read
+// at and returns atRecords (and err) from that read.
+type fakeConnectorHealthAt struct {
+	fakeConnectorHealth
+	atRecords []availability.ConnectorHealthRecord
+	mu        sync.Mutex
+	at        []time.Time
+}
+
+func (f *fakeConnectorHealthAt) ConnectorHealthAt(_ context.Context, now time.Time) ([]availability.ConnectorHealthRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.at = append(f.at, now)
+	return f.atRecords, f.err
+}
+
+// TestProbeConnectors_TimeDependentSourceReadAtTheProbesClock pins the
+// optional time-dependent read (the request counts' 60-minute window,
+// SR-5.2): a source implementing ConnectorHealthAtSource is read once,
+// through ConnectorHealthAt, at the injected clock's time (the same time
+// the result is stamped with), and its plain ConnectorHealth is never
+// read; an error is surfaced as from a plain source.
+func TestProbeConnectors_TimeDependentSourceReadAtTheProbesClock(t *testing.T) {
+	t.Parallel()
+	counts := []availability.ConnectorRequestCount{{Method: "test.history", Last60Minutes: 5, BusiestMinute: 2}}
+	atRecords := []availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, RequestCounts: &counts}}
+	plain := []availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceHome}}
+	readErr := errors.New("connector health read failed")
+	cases := []struct {
+		name string
+		err  error
+		want []availability.ConnectorHealthRecord
+	}{
+		{"records", nil, atRecords},
+		{"read_error_surfaced", readErr, atRecords},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			src := &fakeConnectorHealthAt{fakeConnectorHealth: fakeConnectorHealth{records: plain, err: tc.err}, atRecords: atRecords}
+			p := availability.Probes{Connectors: src, Now: fixedClock(probeNow)}
+			ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+			defer cancel()
+			got := p.ProbeConnectors(ctx)
+			src.mu.Lock()
+			at := slices.Clone(src.at)
+			src.mu.Unlock()
+			if len(at) != 1 || !at[0].Equal(probeNow) || src.reads.Load() != 0 {
+				t.Fatalf("reads: ConnectorHealthAt at %v, ConnectorHealth %d times; want one ConnectorHealthAt at %v and no plain read",
+					at, src.reads.Load(), probeNow)
+			}
+			if !got.Now.Equal(probeNow) || !errors.Is(got.Err, tc.err) || (tc.err == nil && (got.Err != nil || !slices.Equal(got.Records, tc.want))) {
+				t.Fatalf("ProbeConnectors = %+v, want records %+v (err %v) stamped %v", got, tc.want, tc.err, probeNow)
 			}
 		})
 	}

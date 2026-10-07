@@ -285,7 +285,16 @@ type MessageRenderer interface {
 // implements PosterChangeReporter, and only when the cycle's poster
 // refresh is not a full one), Posters, Fetch (polling, then backfill;
 // for a connector that implements MessageRenderer, core calls
-// RenderMessage while it stores each page's messages), and EndCycle.
+// RenderMessage while it stores each page's messages), and EndCycle
+// (then CycleCondition and TakeRequestCounts, for a connector that
+// implements ConditionReporter or RequestCounter). A ClassAuth failure
+// ends the cycle's remaining work (no further Membership, Posters or
+// Fetch), but that cycle still calls EndCycle and CycleCondition, unless
+// the failure was StartCycle's. From the next cycle on, the runner calls
+// none of StartCycle through EndCycle (nor CycleCondition) for the
+// instance, retries authentication at most once per auth retry interval
+// (see Reauthenticator) and resumes once a retry succeeds; it still
+// takes the request counts every cycle.
 //
 // # A read that fails part-way
 //
@@ -400,6 +409,86 @@ type Connector interface {
 	// ExternalID composes the item external ID of a message
 	// (SR-1.3). It is stable and unique within the instance.
 	ExternalID(conversationID, messageID string) (string, error)
+}
+
+// RequestCount is the number of requests a connector sent to its
+// source with one method during one minute (SR-5.2 request
+// accounting). It is per instance and per method only: it never names
+// a conversation.
+type RequestCount struct {
+	// Method is the source's name for the request kind (for a web API,
+	// the method called). Required.
+	Method string
+	// Minute is the start of the UTC minute the requests were sent in,
+	// on the connector's clock (a whole minute: no seconds).
+	Minute time.Time
+	// Count is the number of requests, at least 1.
+	Count int
+}
+
+// RequestCounter is an optional interface for a Connector that counts
+// the requests it sends to its source. The runner takes the counts at
+// the end of every cycle (whatever the cycle's outcome) and once more
+// when its loop stops, and records them durably through core; a count
+// the store could not record is kept by the runner and recorded with
+// the next ones. Every request counts, whatever its answer.
+type RequestCounter interface {
+	// TakeRequestCounts returns the requests sent since the previous
+	// call, by method and minute, and forgets them. It does not fail.
+	TakeRequestCounts() []RequestCount
+}
+
+// Reauthenticator is an optional interface for a Connector whose source
+// can refuse its credentials (SR-4.3). Once any call of a cycle fails
+// with ClassAuth, from the next cycle on the runner calls none of the
+// connector's cycle methods for the instance (see Connector for what the
+// failing cycle still calls), and at most once per the runner's auth
+// retry interval it calls Reauthenticate instead; when that succeeds the
+// runner runs a full cycle at once, which resumes from the stored
+// cursors. A connector without this interface gets a full cycle as its
+// retry, at the same pace.
+type Reauthenticator interface {
+	// Reauthenticate obtains the credentials afresh (for example by
+	// reading them again from where they are configured) and checks them
+	// with the source. A failure should be an *Error: ClassAuth when the
+	// credentials are missing or refused. Its detail must never carry a
+	// credential value.
+	Reauthenticate(ctx context.Context) error
+}
+
+// RateLimitObserver is an optional interface for a Connector that waits
+// out its source's rate limits itself (honouring the source's retry
+// instruction) rather than failing the call. The runner calls
+// ObserveRateLimits once, when it is built, before any cycle; the
+// connector then calls report every time the source asks it to slow
+// down, from the goroutine running the connector method that met the
+// limit, before it waits. report records the instance as rate limited
+// at once (SR-4.3: status shows that it is being limited), and the
+// cycle's health keeps it until a cycle completes unlimited. Whether or
+// not a connector implements this interface, a call that fails with
+// ClassRateLimited, even one conversation's, marks the instance the same
+// way (a source limits the instance, never one conversation), while
+// staying that call's error.
+type RateLimitObserver interface {
+	ObserveRateLimits(report func(*Error))
+}
+
+// ConditionReporter is an optional interface for a Connector whose cycle
+// can find a condition worth showing in the instance's health that is
+// not a failure of the cycle: for example a configured conversation that
+// the source reports unavailable while every other conversation was read
+// (SR-4.3: a failure in one conversation never stops the others). The
+// runner calls CycleCondition once per cycle, after EndCycle. The
+// condition is recorded as the instance's health state without failing
+// the cycle, so it never stops the cycle counting as successful. It
+// ranks below an instance-wide failure of the same cycle and below
+// backfilling (SR-14.3: while any conversation is backfilling, the
+// instance reports backfilling); when backfilling outranks it, its
+// health detail is still recorded.
+type ConditionReporter interface {
+	// CycleCondition returns the condition of the cycle that just ended,
+	// or nil. Its detail must never carry a conversation identity.
+	CycleCondition() *Error
 }
 
 // PosterChangeReporter is an optional interface for a Connector whose

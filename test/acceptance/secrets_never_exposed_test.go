@@ -47,7 +47,18 @@ package acceptance
 //     the test (each refused), and the admin's cursor presented
 //     declaring the unknown ID (refused); the k=0 rejections write
 //     invocation_log rows. This deployment's sweep also looks for its
-//     own two secrets.
+//     own two secrets;
+//   - the Slack token (SR-15.2): a served Slack instance pointed at the
+//     fake, started with a wrong-prefix token, then through serve
+//     restarts over the same state and secrets file the token the fake
+//     accepts (normal cycles), that token revoked, and a new token
+//     rotated into the file; in each phase status on both surfaces (CLI
+//     JSON and table, MCP, the undeclared table with stderr) undeclared
+//     and as admin, and serve's argv, environment and output; in the
+//     last also status for a wrong secret, the bot member and the
+//     unknown ID, an admin read, the unknown ID's refused read with the
+//     runners' failure texts and a k=0 rejection. This deployment's sweep also looks for
+//     every token and its own admin secret.
 //
 // Swept for every value of the test (all three files' secrets, the wrong
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
@@ -75,7 +86,8 @@ package acceptance
 // output and log, every child log, every child's recorded argv and
 // environment (supervisorfake records) and its live /proc argv and
 // environment, and every file under the harness's directories except
-// the secrets file itself.
+// the secrets file itself. The secrets file also holds a run-time Slack
+// token under the default token key, and the sweep looks for it too.
 //
 // Not covered here: the refusal texts and their byte identity
 // (caller_refusal_test.go and internal/core), the poster reads under
@@ -111,16 +123,20 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 const (
-	// neverExposedTimeout bounds the serve test: four serves and their
-	// surface calls. The membership reads' serve bounds each of its steps
+	// neverExposedTimeout bounds the serve test: its serves (the Slack
+	// token part restarts its own three times) and their surface calls. The membership reads' serve bounds each of its steps
 	// with its own membershipStepCtx.
 	neverExposedTimeout = 5 * time.Minute
 
@@ -1027,6 +1043,157 @@ func startNeverExposedServe(t *testing.T, env []string, stateDir string, fixture
 	return srv
 }
 
+// neverExposedSlackCallers are the status callers of the Slack token
+// part: undeclared, the deployment's admin and the test's wrong secret
+// through the named variable, the bot member and the unknown ID as
+// literals.
+func neverExposedSlackCallers(t *testing.T, v neverExposedValues, admin testkit.TestSecret) []neverExposedCaller {
+	t.Helper()
+	bot, err := ident.PosterID(testkit.ConnectorsInstanceWork, fakeslack.UserBot)
+	if err != nil {
+		t.Fatalf("ident.PosterID: %v", err)
+	}
+	return []neverExposedCaller{
+		{name: "undeclared"},
+		{name: "admin via named variable", caller: testkit.CallerEnv(v.callerVar, admin.Reveal()), accepted: true},
+		{name: "wrong secret via named variable", caller: testkit.CallerEnv(v.callerVar, v.wrong.Reveal())},
+		{name: "bot member literal", caller: testkit.CallerLiteral(bot)},
+		{name: "unknown ID literal", caller: testkit.CallerLiteral(v.unknown.Reveal())},
+	}
+}
+
+// sweepSlackPhase reads everything one Slack token phase shows and
+// sweeps it: status on both surfaces (CLI --json, the CLI table, MCP)
+// for the undeclared caller and admin, and with last for every caller of
+// neverExposedSlackCallers, and the undeclared CLI table with its
+// stderr; with last also an admin lexical read on both surfaces, the
+// unknown ID's refused read on both surfaces with the runners' failure
+// texts and a k=0 rejection on both surfaces (an invocation_log row);
+// then serve's argv, environment and output so far. What differs
+// between phases is the connector's state, which every audience's
+// status carries; the other audiences and the reads never touch the
+// connector, so the last phase alone runs them.
+func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.SlackServe, phase string, last bool) {
+	t.Helper()
+	callers := neverExposedSlackCallers(t, v, srv.Secrets.AdminSecret)
+	if !last {
+		callers = callers[:2]
+	}
+	for _, c := range callers {
+		where := phase + ", " + c.name
+		for _, asJSON := range []bool{true, false} {
+			out, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, asJSON, c.caller)
+			if err != nil {
+				sw.text(t, where+" CLI status runner error", err.Error())
+				t.Fatalf("%s: CLI status (json %v): %v", where, asJSON, err)
+			}
+			sw.bytes(t, fmt.Sprintf("%s CLI status (json %v)", where, asJSON), out)
+		}
+		text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
+		if err != nil {
+			sw.text(t, where+" MCP status runner error", err.Error())
+			t.Fatalf("%s: MCP status: %v", where, err)
+		}
+		sw.text(t, where+" MCP status", text)
+	}
+	code, out, err := testkit.SpawnStandaloneCLI(ctx, srv.StateDir, srv.Env, "status")
+	if err != nil || code != 0 {
+		t.Fatalf("%s: recall status: exit %d, err %v", phase, code, err)
+	}
+	sw.bytes(t, phase+" CLI status table and stderr", out)
+	defer func() {
+		sw.process(t, phase+" serve", srv.Cmd.Process.Pid, true)
+		sw.text(t, phase+" serve output", srv.Output.String())
+	}()
+	if !last {
+		return
+	}
+
+	read := testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: fakeslack.MessageToken(fakeslack.MsgThreadRecent)}
+	read.Caller = testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
+	cli, err := testkit.RunCLIQueryOutcome(ctx, srv.ServeHarness, read)
+	checkCLIOutcome(t, sw, phase+" CLI admin read", cli, err, true)
+	res, err := testkit.RunMCPQueryResult(ctx, srv.ServeHarness, read)
+	checkMCPResult(t, sw, phase+" MCP admin read", res, err, true)
+	read.Caller = testkit.CallerLiteral(v.unknown.Reveal())
+	cli, err = testkit.RunCLIQueryOutcome(ctx, srv.ServeHarness, read)
+	checkCLIOutcome(t, sw, phase+" CLI unknown ID read", cli, err, false)
+	res, err = testkit.RunMCPQueryResult(ctx, srv.ServeHarness, read)
+	checkMCPResult(t, sw, phase+" MCP unknown ID read", res, err, false)
+	_, err = testkit.RunCLI(ctx, srv.ServeHarness, read)
+	sw.runnerErr(t, phase+" RunCLI failure text", err)
+	_, err = testkit.RunMCP(ctx, srv.ServeHarness, read)
+	sw.runnerErr(t, phase+" RunMCP failure text", err)
+	read.K = ptr(0)
+	cli, err = testkit.RunCLIQueryOutcome(ctx, srv.ServeHarness, read)
+	if err != nil {
+		t.Fatalf("%s: CLI k=0: %v", phase, err)
+	}
+	sw.text(t, phase+" CLI k=0 stdout", cli.Stdout)
+	sw.text(t, phase+" CLI k=0 stderr", cli.Stderr)
+	res, err = testkit.RunMCPQueryResult(ctx, srv.ServeHarness, read)
+	if err != nil {
+		t.Fatalf("%s: MCP k=0: %v", phase, err)
+	}
+	sw.json(t, phase+" MCP k=0 result", res)
+}
+
+// driveSlackToken is the Slack token part of the serve sweep (SR-15.2):
+// a served Slack instance pointed at the fake, started with a
+// wrong-prefix token (auth before any request), then, each through a
+// serve restart over the same state and secrets file, the token the fake
+// accepts (normal cycles), that token revoked (auth), and a new token
+// rotated into the file (normal cycles again). Each phase is swept
+// (sweepSlackPhase) once its state shows, and finally the state
+// directory and the log tables. The sweep looks for every token, the
+// deployment's admin secret and every value of the test.
+func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, env []string) {
+	t.Helper()
+	wrong := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
+	fresh := testkit.NewSlackUserToken(t)
+	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{Serve: testkit.ServeOptions{Env: env}, Token: wrong})
+	if err != nil {
+		t.Fatalf("testkit.StartSlackServe: %v", err)
+	}
+	ssw := &neverExposedSweep{values: append(v.all(), wrong, srv.FakeToken, fresh, srv.Secrets.AdminSecret)}
+	defer func() { sw.locations.Add(ssw.locations.Load()) }()
+	admin := testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
+	restart := func() {
+		t.Helper()
+		if err := srv.Restart(t); err != nil {
+			t.Fatalf("restart serve: %v", err)
+		}
+	}
+	phase := func(name, state string, token testkit.TestSecret, last bool) {
+		t.Helper()
+		positiveControl(t, name+" secrets file", srv.Secrets.Path, token)
+		waitSlackEntry(t, ctx, srv, admin, name+": state "+state, func(e availability.ConnectorStatus) bool { return e.State == state })
+		sweepSlackPhase(t, ctx, ssw, v, srv, name, last)
+	}
+
+	phase("wrong-prefix token", string(ingest.ClassAuth), wrong, false)
+	if n := srv.Fake.Total(); n != 0 {
+		t.Errorf("the fake received %d requests with a wrong-prefix token; want none", n)
+	}
+	srv.Secrets.RotateToken(t, testkit.SecretsTokenKey, srv.FakeToken)
+	restart()
+	phase("accepted token", testkit.ConnectorStateOK, srv.FakeToken, false)
+	srv.Fake.RevokeToken(t)
+	restart()
+	phase("revoked token", string(ingest.ClassAuth), srv.FakeToken, false)
+	srv.Fake.AcceptToken(t, fresh.Reveal())
+	srv.Secrets.RotateToken(t, testkit.SecretsTokenKey, fresh)
+	restart()
+	phase("rotated token", testkit.ConnectorStateOK, fresh, true)
+
+	ssw.tree(t, "slack token state directory", srv.StateDir)
+	q, r, res, inv := ssw.logTables(t, ctx, srv.StateDir)
+	if q == 0 || r == 0 || res == 0 || inv == 0 {
+		t.Errorf("slack token: query_log %d rows (%d refused), query_results %d, invocation_log %d; want each non-zero so the table sweep is not vacuous", q, r, res, inv)
+	}
+	t.Logf("slack token: swept query_log %d rows (%d refused), query_results %d rows, invocation_log %d rows", q, r, res, inv)
+}
+
 // TestSecretsNeverExposed_ServeAndSurfaces is the serve and surface
 // sweep of the file comment. The four deployments run in parallel: each
 // has its own serve, state directory and secrets file, and every
@@ -1169,6 +1336,11 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		t.Logf("poster lookup: swept query_log %d rows, invocation_log %d rows", q, inv)
 	})
 
+	t.Run("slack token", func(t *testing.T) {
+		t.Parallel()
+		driveSlackToken(t, ctx, sw, v, env)
+	})
+
 	t.Run("membership reads", func(t *testing.T) {
 		t.Parallel()
 		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
@@ -1204,6 +1376,8 @@ func TestSecretsNeverExposed_Supervisor(t *testing.T) {
 	t.Parallel()
 	v := newNeverExposedValues(t)
 	operatorVar := v.callerVar + "=" + v.admin.Reveal()
+	// A Slack token in the pinned secrets file beside the admin secret.
+	slackToken := testkit.NewSlackUserToken(t)
 
 	cases := []struct {
 		name  string
@@ -1250,12 +1424,16 @@ func TestSecretsNeverExposed_Supervisor(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := testkit.NewSupervisorHarness(t, tc.opts...)
-			w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{AdminSecret: v.admin, ConfigHome: h.Config.ConfigHome})
+			w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{
+				AdminSecret: v.admin, ConfigHome: h.Config.ConfigHome,
+				Tokens: []testkit.SecretsToken{{Key: testkit.SecretsTokenKey, Value: slackToken}},
+			})
 			if got, ok := h.LookupEnv(config.ConfigHomeEnvVar); !ok || got != w.ConfigHome {
 				t.Fatalf("the harness's %s is not the secrets file's config home", config.ConfigHomeEnvVar)
 			}
 			positiveControl(t, "supervisor secrets file", w.Path, v.admin)
-			sw := &neverExposedSweep{values: v.all()}
+			positiveControl(t, "supervisor secrets file (Slack token)", w.Path, slackToken)
+			sw := &neverExposedSweep{values: append(v.all(), slackToken)}
 
 			sup := tc.start(t, h, sw)
 			st := h.WaitAllRunning(neverExposedSupervisorBound)

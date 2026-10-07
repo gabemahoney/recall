@@ -246,17 +246,44 @@ and fields are in
 
 In a connector deployment, status shows each enabled instance's health:
 its state (`ok`, `backfilling`, or an error class such as `auth` or
-`rate_limited`) and the end of its last successful cycle. Health is
-per instance and names no conversation, so every caller sees the same.
+`rate_limited`), the end of its last successful cycle, whether it is being
+rate limited and, for a Slack instance, its thread horizon and re-read
+window. Health is per instance and names no conversation, so every caller
+sees the same, except the per-method request counts, which only admin sees.
+The fields are in
+[Connector deployment status](../reference/surfaces.md#connector-deployment-status).
 
 - **Backfilling is healthy.** An instance reports `backfilling` while any
-  of its conversations is still backfilling. Backfill alone never makes the
+  of its conversations is still backfilling, unless the instance failed as
+  a whole (`auth`, for example), which it reports instead. `backfilling`
+  outranks `conversation_unavailable` and `rate_limited`: an unavailable
+  conversation shows as the state only once no conversation is backfilling,
+  and `"rate_limited": true` shows whatever the state. Backfill alone never makes the
   ingest path `not_operational`: an instance with a recent successful cycle
   is healthy whatever its backfill state.
 - **Per-conversation progress is in the rows.** Each conversation a caller
   can see has a row whose `backfill` reads `in_progress` until its backfill
   reaches the present, then `complete`, with its fetched and stored counts
   ([Caller-scoped status](../reference/surfaces.md#caller-scoped-status)).
+- **Rate limited is healthy too.** An instance shows `rate_limited` (and
+  `"rate_limited": true`, kept under any state that outranks it) as soon as
+  its source asks it to slow down, until a cycle meets no limit. It waits
+  out the source's retry instruction and skips nothing. The query path is
+  unaffected, and the ingest path stays `operational` unless no cycle
+  succeeds within 5 minutes.
+- **One unavailable conversation is healthy too.** `conversation_unavailable`
+  means a configured conversation could not be read; the instance's other
+  conversations are read and its cycles still succeed.
+- **`auth` heals itself.** When the source refuses the instance's
+  credentials, the instance stops reading its source and retries at most
+  once every 5 minutes, reading the secrets file afresh each time, so a
+  fixed or rotated token is picked up at the next retry (within 5 minutes
+  plus one `cycle_interval`) with no restart, and
+  ingest resumes from where it stopped. Indexed data stays queryable
+  throughout. Membership is not refreshed meanwhile, so once it is older
+  than `membership_max_age` the instance's conversations become admin-only
+  for message reads until recovery
+  ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
 - **What does make the ingest path `not_operational`:** an enabled
   instance in `auth` error, or one with no successful cycle within 5
   minutes. The texts are under [Reason strings](#reason-strings).
@@ -314,6 +341,8 @@ while semantic is broken.
 | Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. "not_operational" means the ingest pipeline is not draining — events are being durably queued, not dropped. The queue drains once the chunker recovers. |
 | Slack tail down (disconnected or gap repair running) | `operational` | `not_operational` — reason: `ingest tail unavailable` | Query is unaffected. On tail reconnect, gap repair runs before live events are dispatched; the ingest path returns to `operational` once both the tail is connected and gap repair has completed. Does not apply when at least one connector instance is configured (enabled or not) and the legacy Slack tail is [not configured](#when-the-legacy-slack-tail-is-configured). |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Progress is included in the reason string when `total > 0`, for admin and in open mode only; every other caller in a connector deployment gets the bare `upgrade in progress` ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). The `upgrade` field in the status JSON carries `{in_progress, done, total}`, or `{in_progress}` alone for those callers. |
+| Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable. The instance retries at most once every 5 minutes, re-reading the secrets file, and resumes on its own once the token is fixed; no restart is needed ([Connector health and backfilling](#connector-health-and-backfilling)). |
+| Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
 | SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. |
 
 ### Chunker-down: pipeline not draining, not events dropped

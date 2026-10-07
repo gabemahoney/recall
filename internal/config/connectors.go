@@ -211,6 +211,18 @@ type SlackInstanceConfig struct {
 	ThreadRereadWindow time.Duration
 }
 
+// ThreadWindows returns the instance's thread-reply horizon and its
+// per-cycle thread re-read window (D), with ok true, for a kind that
+// tracks thread replies within a horizon; ok is false (and both zero)
+// for any other kind. It is the kind-neutral accessor status reads
+// (SR-14.3).
+func (c ConnectorInstanceConfig) ThreadWindows() (horizon, reread time.Duration, ok bool) {
+	if c.Slack == nil {
+		return 0, 0, false
+	}
+	return c.Slack.ThreadHorizon, c.Slack.ThreadRereadWindow, true
+}
+
 // Configured reports whether any instance is configured, enabled or
 // not.
 func (c ConnectorsConfig) Configured() bool { return len(c.Instances) > 0 }

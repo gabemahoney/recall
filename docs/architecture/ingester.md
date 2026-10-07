@@ -11,7 +11,9 @@ exist:
   memberships are recorded (§1e), the JSONL connector's format mapping
   and its reading and error semantics (§1f), connector item metadata
   and thread keys (§1g), how instances and their cycle settings are
-  configured (§1h), how configured instances decide a state
+  configured (§1h), how the runner recovers from refused credentials,
+  shows rate limits and records request counts (§1d), how configured
+  instances decide a state
   directory's deployment mode and when message reads and annotate are
   refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
   health decides the ingest path in status (§1j), the Slack
@@ -45,7 +47,10 @@ loud:
   `annotate` returns in a connector deployment or under a config
   error; which instances serve runs and what happens when one fails
   or panics; what status shows for each instance's health and when
-  connector health makes the ingest path not operational; what
+  connector health makes the ingest path not operational; what happens
+  after the source refuses an instance's credentials and how it
+  recovers without a restart; when an instance shows `rate_limited`;
+  how requests are counted and who sees the counts; what
   connector ingest does during an upgrade window;
   for the JSONL connector, where a
   cycle resumes reading, why a restart or a rewritten file never
@@ -173,6 +178,25 @@ decides when its one method, `RenderMessage`, runs:
 
 For a connector without it, such as the JSONL connector, core stores
 `SearchText`, else `Text`.
+
+**Runner hooks (optional).** Four more optional interfaces let a
+connector tell the runner about its source without failing a cycle.
+All four are source-neutral: they name no source, and the runner treats
+every connector that implements them the same way
+([Authentication failures](#authentication-failures),
+[Rate limits](#rate-limits), [Request accounting](#request-accounting)).
+A connector without them behaves as described for each.
+
+| Interface                  | Method                | When the runner calls it                                                      | What it is for |
+| -------------------------- | --------------------- | ----------------------------------------------------------------------------- | -------------- |
+| `ingest.Reauthenticator`   | `Reauthenticate(ctx)` | Instead of a cycle, at most once per auth retry interval, after a call failed with `auth`. | Obtain the credentials afresh and check them with the source. A failure is an `*ingest.Error` (`auth` when the credentials are missing or refused) whose detail never carries a credential. Without it, a full cycle is the retry, at the same pace. |
+| `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built.                                         | The connector calls `report` each time the source asks it to slow down, before it waits out the source's retry instruction itself, so health shows the limit while it waits. Without it, only a call that fails with `rate_limited` tells the runner. |
+| `ingest.ConditionReporter` | `CycleCondition()`    | Once per cycle, after `EndCycle`.                                             | A condition worth showing in health that is not a failure of the cycle, for example a configured conversation the source reports unavailable while every other one was read. Its detail never names a conversation. Without it, health shows only failures and progress. |
+| `ingest.RequestCounter`    | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and once when the runner's loop stops. | The requests sent since the last call, as `ingest.RequestCount` values (method, UTC minute, count), then forgotten. It cannot fail. A count names no conversation. Without it, nothing is counted. |
+
+`EndCycle` keeps its meaning: a failure from it is instance-wide. A
+condition is reported through `CycleCondition` instead, so it never
+stops the cycle counting as successful.
 
 ### 1.2 The four outputs
 
@@ -506,11 +530,12 @@ and
 [`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql).
 Both add new tables only. Migrations 001 to 006 are byte-unchanged,
 and no existing table is rebuilt or altered, so a version-6 database
-migrates forward with every row intact. Two later migrations add to
+migrates forward with every row intact. Three later migrations add to
 connector state in the same additive way:
-[`011_thread_key_index.sql`](../../internal/store/migrations/011_thread_key_index.sql)
-and
+[`011_thread_key_index.sql`](../../internal/store/migrations/011_thread_key_index.sql),
 [`012_thread_state.sql`](../../internal/store/migrations/012_thread_state.sql)
+and
+[`013_connector_requests.sql`](../../internal/store/migrations/013_connector_requests.sql)
 (below). Migrations 009 and 010 belong to the read path
 ([read-path-visibility.md](read-path-visibility.md)).
 `internal/store/schema_test.go` pins this. Each migration's header
@@ -633,6 +658,38 @@ application, and why.
 Connectors reach thread state only through the contract
 (`ingest.ThreadState`, §1.1), never the store (§1.6).
 
+### Request counts and the rate-limited mark (013)
+
+- **`connector_request_counts`**: one row per (instance, method,
+  minute) in which the instance sent at least one request with that
+  method, holding the number sent. The minute is the start of a UTC
+  minute, so the schema refuses a time that is not a whole minute, an
+  empty instance or method, and a count below 1. The method is whatever
+  the connector names a request kind (for a web API, the method
+  called). No column names a conversation: requests are never counted
+  per conversation.
+- **`connector_rate_limits`**: one row per instance while it is being
+  rate limited, holding when the current limit was first recorded. No
+  row means not limited. It is a table of its own, not a column added
+  to `connector_health`, so 008's table is unchanged and the migration
+  stays re-runnable over its own objects.
+- **Why durable.** Status reads both on every call, so `recall status`
+  and `recall_status` agree, including while serve is down, and the
+  counts survive a restart.
+- **Application-enforced rules.** A count only grows: the one write
+  path adds a flush's counts to the stored row, never replaces or
+  lowers it. The same write prunes, in the same transaction, the
+  instance's rows older than the 60-minute window, so a table holds
+  about 61 rows per method per instance; rows older than the window
+  that remain between flushes (serve stopped) are ignored by readers. A
+  `connector_rate_limits` row is written only with the instance's
+  health, in the same transaction: inserted at the first rate limit a
+  cycle meets, kept while cycles keep meeting one, deleted at the end of
+  a cycle that meets none. An existing row is never replaced, so it
+  keeps the start of the current limit. Every object is created
+  `IF NOT EXISTS`, so re-running the migration leaves the same schema
+  and rows.
+
 ### Lifetimes
 
 - Posters, names and memberships are never deleted. Item deletion,
@@ -654,6 +711,10 @@ Connectors reach thread state only through the contract
   `connector_items` above).
 - A thread-state row lives while its root is inside the horizon and
   is pruned after; deleting an item never removes one.
+- A request-count row lives while its minute is inside the 60-minute
+  window and is pruned by the instance's next flush after that; a
+  rate-limit row lives from the first rate limit to the end of the
+  first cycle that meets none.
 
 ---
 
@@ -732,7 +793,15 @@ Each cycle of one instance does the following, in this order:
    stored state starts at the beginning of its history (an empty
    cursor) and backfills until a page reports `CaughtUp`. It is then
    backfill-complete, and from the next cycle it is polled in step 2.
-4. **End.** `EndCycle`, then the instance's health is recorded.
+4. **End.** `EndCycle`, then the connector's cycle condition when it
+   reports one (§1.1), then the instance's health is recorded, then the
+   request counts ([Request accounting](#request-accounting)). The
+   cycle in which the credentials are refused skips the rest of steps 1
+   to 3 but still runs this step (`EndCycle` and the cycle condition
+   too, unless `StartCycle` was the call refused); a later cycle that
+   waits to retry authentication calls neither and records only the
+   health and the counts
+   ([Authentication failures](#authentication-failures)).
 
 **No progress.** A page whose cursor equals the cursor it was fetched
 from makes no progress, whatever it holds. Its messages are stored,
@@ -861,9 +930,11 @@ own runner, and `RunAll` runs them independently. Serve does not use
 
 | Failure                                                                    | What is recorded                                                                                                                         | Effect on the cycle                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Any call failing with `auth`, instance-wide or one conversation's          | The instance's health, `auth` with the connector's detail. A failed membership snapshot for every included conversation not yet refreshed this cycle, with membership rows unchanged. | The cycle stops: no further membership, poster refresh, polling or backfill. Later cycles wait to retry ([Authentication failures](#authentication-failures)). |
 | `StartCycle` or `Conversations` (including an invalid conversation list)   | The instance's health. A failed membership snapshot for every stored included conversation, with membership rows unchanged.               | The cycle stops. `EndCycle` still runs after a `Conversations` failure. |
 | The poster refresh (`Posters`, applying its reports, or listing the known posters for a full refresh) | The instance's health, set to the failure's class. None of the refresh's reports is applied. The observed-poster set is kept for the next cycle, and a failed full refresh is not counted, so a full refresh runs again next cycle. | The rest of the cycle runs; the cycle is not successful.              |
 | `EndCycle`                                                                 | The instance's health, with the error's detail (for example `line 12`).                                                                  | Work already done stands; the cycle is not successful.                |
+| A cycle condition (`CycleCondition`, §1.1)                                 | The instance's health state, the condition's class and detail, unless an instance-wide failure or `backfilling` outranks it (under `backfilling` its detail is still recorded). | None: the cycle is still successful.                                  |
 | `Membership` with no report, or an invalid membership report               | That conversation's snapshot: a failed attempt with its class. Membership rows unchanged.                                                | Other conversations continue.                                         |
 | `Membership` with a partial report                                         | The report's rows, as for a successful report. That conversation's snapshot: a failed attempt with its class; the last successful snapshot time and completeness unchanged. | Other conversations continue.                                         |
 | `Fetch`, an invalid message, a render-step error, or a store failure while storing a page | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
@@ -872,14 +943,142 @@ A message whose conversation ID differs from the conversation being
 fetched is `malformed_source`.
 
 **Health.** Each instance has one health row (`connector_health`,
-§1c). Its state is `ok`, `backfilling` while any included
-conversation is still backfilling, or the class of the cycle's first
-instance-wide failure, with its detail. A cycle with no instance-wide
-failure is a successful cycle and stamps the last successful cycle; a
+§1c). Its state is the first that applies, in this order:
+
+1. the class of the cycle's instance-wide failure, with its detail (an
+   `auth` failure replaces any earlier one, because it is why the cycle
+   stopped; otherwise the first);
+2. `backfilling`, while any included conversation is still
+   backfilling (SR-14.3: while any of an instance's conversations is
+   backfilling, the instance reports `backfilling`);
+3. the class of the connector's cycle condition, with its detail;
+4. `rate_limited`, when the cycle met a rate limit
+   ([Rate limits](#rate-limits));
+5. `ok`.
+
+Under `backfilling`, the cycle condition's detail is still recorded as
+the health detail, so the condition is kept, and it becomes the state
+in the first cycle in which no conversation is backfilling. Status
+shows the state, so it shows the condition only from that cycle on.
+The rate-limited flag is recorded beside the state
+(`connector_rate_limits`, §1c), so a limit stays visible under a state
+that outranks it. A cycle with no instance-wide failure, a condition
+included, is a successful cycle and stamps the last successful cycle; a
 successful full poster refresh stamps its own time. An ingest-gate
 refusal is not an error class and does not change health (§7.1). How
 status reads health, and when it makes the ingest path not
 operational, is in §1j.
+
+### Authentication failures
+
+When the source refuses an instance's credentials, the instance stops
+working its source and retries on its own; nobody restarts anything.
+The rules live in the runner (`connector.AuthRetryInterval`, 5
+minutes, on the core clock), so every connector gets them.
+
+- **The failing cycle stops.** Any call that fails with `auth`, whether
+  instance-wide or one conversation's, becomes the cycle's
+  instance-wide failure. The cycle does no further membership, poster
+  refresh, polling or backfill, but it still calls `EndCycle` and the
+  cycle condition (unless `StartCycle` was the call refused), so the
+  stop applies from the next cycle. Health is `auth` with the
+  connector's detail, which names where the credentials come from and
+  never a value.
+- **While it waits, no cycle method is called.** Until 5 minutes have
+  passed since the last attempt, each cycle calls none of the
+  connector's cycle methods. It records a failed membership snapshot
+  attempt for every included conversation (with the class of the
+  failure it waits on; rows unchanged), records the same health again,
+  and records the request counts. None of these cycles is successful.
+- **At most one retry per 5 minutes.** Once 5 minutes have passed, the
+  cycle retries: through `Reauthenticate` when the connector implements
+  it (§1.1), else by running a full cycle. A retry that succeeds runs
+  the cycle at once, in the same cycle, from the stored cursors and
+  thread marks, so nothing is missed and nothing duplicated. A retry
+  that fails waits another 5 minutes, and health shows that attempt's
+  class and detail. A failure that is not `auth`, such as an
+  unreachable source, keeps the same pace and shows its own class.
+- **A restart retries at once.** A fresh runner does not carry the
+  wait, so its first cycle is a full one.
+- **Data stays queryable.** Nothing stored is touched: items, posters
+  and conversation rows stay as they were.
+- **Membership ages out.** Every waiting cycle records a failed
+  snapshot attempt, so no snapshot succeeds. Once the last successful
+  snapshot is older than `membership_max_age`, the instance's
+  conversations become admin-only for message reads
+  ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)),
+  and they return to their members at the first successful snapshot
+  after recovery.
+- **The ingest path is not operational** while the instance is in
+  `auth` ([The ingest-path rules](#the-ingest-path-rules)). A retry
+  that fails with another class shows that class instead, and the
+  ingest path then reads not operational through the 5-minute
+  staleness rule.
+
+### Rate limits
+
+A source that asks the connector to slow down is waited out, shown,
+and never allowed to skip data.
+
+- **The connector honours the retry instruction.** A connector that
+  implements `ingest.RateLimitObserver` waits out the source's retry
+  instruction itself and retries the call; the runner does not wait.
+- **Shown at once.** The first rate limit a cycle meets writes health
+  immediately (`ConnectorInstance.MarkRateLimited`): the rate-limited
+  flag is set, a state of `ok` (or no health yet) becomes
+  `rate_limited` with the limit's detail, and any other state is kept
+  with its detail. The last successful cycle is unchanged. So status
+  shows the limit while the connector waits, not only when the cycle
+  ends. If that write fails, the cycle's later reports try again until
+  one succeeds; a cycle writes this mark successfully at most once.
+- **What marks the instance.** A report through the observer, or any
+  call that fails with class `rate_limited`, instance-wide or one
+  conversation's (`Membership`, `Fetch`, or storing its messages). One
+  conversation's `rate_limited` failure marks the instance at once,
+  through the same mid-cycle write, and also stays that conversation's
+  error class: a source limits the instance, and request counts are
+  never per conversation (SR-5.2).
+- **Kept and cleared by cycles.** A cycle that met a rate limit records
+  the flag with its health, and `rate_limited` as its state when
+  nothing outranks it ([Errors and isolation](#errors-and-isolation)).
+  The first cycle that meets none clears the flag.
+- **No cursor moves past data not fetched.** A page that fails is not
+  recorded, so its cursor and thread marks stay where they were and the
+  page is fetched again ([Cursors and catch-up](#cursors-and-catch-up)).
+- **Not an ingest-path failure by itself.** `rate_limited` never makes
+  the ingest path not operational. A wait long enough that no cycle
+  succeeds within 5 minutes does, through the staleness rule
+  ([The ingest-path rules](#the-ingest-path-rules)).
+
+### Request accounting
+
+A connector that implements `ingest.RequestCounter` has its requests
+recorded durably, per instance and per method, never per conversation
+(§1c, migration 013).
+
+- **When.** The runner takes the counts at the end of every cycle,
+  whatever its outcome, the cycles that wait to retry authentication
+  included, and once more when its loop stops. A write after the loop's
+  context has ended (shutdown) runs on a detached context bounded to 5
+  seconds.
+- **What is written.** Counts with a blank method, no minute or a count
+  below 1 are dropped before the write, with one log line per runner
+  that echoes no value, so they never hold back valid ones. Only a
+  failed store write keeps counts: the runner holds them and adds them
+  to the next write, dropping held minutes that have left the window
+  meanwhile.
+- **The window.** The current UTC minute and the 59 before it. The
+  60-minute figure is the sum of a method's minutes in the window; the
+  busiest minute is the largest single minute among them. Both are
+  computed when status reads them, on the status call's clock, so they
+  age without a write. A minute is the one the connector sent the
+  request in, on the connector's clock.
+- **What the figures lag.** Counts are written at the end of a cycle,
+  so in the middle of a cycle the recorded figures do not yet include
+  the requests that cycle has sent. Counts not yet written when a loop
+  panics are lost; serve restarts the loop with a fresh
+  runner (§1j). Recorded counts survive a restart.
+- **Who sees them.** Admin only, in status (§1j).
 
 ---
 
@@ -1549,12 +1748,31 @@ For each enabled instance, sorted by name, status shows:
   stored detail carries one. It is parsed from the detail by
   `ingest.HealthDetailLine`, beside the function that writes it. The
   detail's text is not shown;
-- **last successful cycle**, in UTC.
+- **last successful cycle**, in UTC;
+- **rate limited**: whether the instance is being rate limited, from
+  the first rate limit until a cycle meets none, whatever the state
+  shows ([Rate limits](#rate-limits));
+- **thread horizon and re-read window** (D), for an instance whose kind
+  tracks thread replies within a horizon. They come from the instance's
+  configuration (`config.ConnectorInstanceConfig.ThreadWindows`, the
+  same loaded `connectors.yaml` that decides the enabled set), not from
+  durable state, and are shown even before the first health row. Each
+  process reads its own `connectors.yaml`, so after an edit without a
+  serve restart the one-shot `recall status` shows the new values while
+  serve's `recall_status` still shows, and serve still runs with, the
+  old ones, exactly as for the enabled set (D37);
+- **request counts** per source method, admin only: the requests in
+  the last 60 minutes and the busiest single minute
+  ([Request accounting](#request-accounting)), read from
+  `connector_request_counts` (§1c) on the status call's clock.
 
-An enabled instance with no health row yet shows its name only.
+An enabled instance with no health row yet shows its name, and its
+thread windows and request counts when it has them.
 
-The block carries no conversation, poster or member identity, so it
-is the same for every caller. It appears as the JSON key `connectors`
+The block carries no conversation, poster or member identity. Every
+caller sees the same block, except the request counts, which core's
+caller-scoped status removes for every caller but admin
+([read-path-visibility.md §9](read-path-visibility.md#9-status)). It appears as the JSON key `connectors`
 (before the caller block and the conversation rows) and as a table
 after the mode lines, before the caller line and the supervisor block,
 with `-` for a missing value. It is omitted in open
@@ -1626,8 +1844,11 @@ operational when an enabled instance:
   with ` (state <state>)` appended when a row exists.
 
 Backfill alone never makes the path not operational: a `backfilling`
-instance with a recent successful cycle is healthy. Disabled instances
-are ignored.
+instance with a recent successful cycle is healthy. Neither does
+`rate_limited` nor a cycle condition such as one unavailable
+conversation: a cycle with a condition is successful, and a rate limit
+counts only if waiting it out keeps every cycle from succeeding within
+5 minutes. Disabled instances are ignored.
 
 - **Choosing the reason.** The existing conditions (upgrade window,
   database, embedder, chunker, tail) keep their reasons and take
@@ -1739,12 +1960,20 @@ or empty `token_key` is `required_key_missing`, and a bad
   status text; its one use is the `Authorization` header of the
   connector's own requests. Requests are `POST`s that never follow a
   redirect, so the header cannot be carried to another host.
-- **The owner comes from `auth.test`.** The first cycle authenticates,
-  and `auth.test` is its first request. The token owner's user ID it
-  reports is kept in memory; no user ID is configured or hard-coded.
-  A token Slack refuses, at `auth.test` or on any later call, fails as
-  `auth` naming the key and is dropped; the next cycle authenticates
-  again, reading the file afresh.
+- **The owner comes from `auth.test`.** The first cycle after a start
+  authenticates, and `auth.test` is its first request. The token
+  owner's user ID it reports is kept in memory; no user ID is
+  configured or hard-coded. Later cycles do not authenticate again.
+- **A refused token heals itself.** A token Slack refuses, at
+  `auth.test` or on any later call, fails as `auth` naming the key and
+  stops the cycle; the runner then waits and retries at most once every
+  5 minutes ([Authentication failures](#authentication-failures)). The
+  connector's retry (`Reauthenticate`) reads the token through the
+  provider again, so from the secrets file afresh, checks its shape and
+  calls `auth.test`. A token fixed or rotated in the file is therefore
+  picked up at the next retry, the first cycle at least 5 minutes after
+  the last attempt, with no restart; on
+  success the cycle resumes from the stored cursors.
 
 ### Web API polling only
 
@@ -1772,8 +2001,15 @@ Slack only through it.
   guide.
 - **Every request counts.** Requests are counted per method at the
   transport, whatever the answer: success, a Slack error, a 429, a 5xx
-  or a network failure, retries included. Nothing is counted per
-  conversation.
+  or a network failure, retries included, `auth.test` included. Nothing
+  is counted per conversation. The client also keeps each count by the
+  UTC minute it was sent in, on its clock, and the connector hands them
+  to the runner (`ingest.RequestCounter`), which records them durably
+  per instance and per Web API method at the end of every cycle and at
+  shutdown ([Request accounting](#request-accounting)). Status shows
+  them to admin only, as each method's requests in the last 60 minutes
+  and its busiest single minute, so the operator can measure the budget
+  below; both status surfaces read the same stored counts.
 - **The budget rule.** At steady state each method should use at most
   half its tier floor; that is a target the operator measures from the
   counts, not something the client enforces. What the client enforces
@@ -1784,10 +2020,12 @@ Slack only through it.
 - **`Retry-After` is honoured per method.** An HTTP 429 holds that
   method, and only that method, until its `Retry-After` has elapsed
   (a minute when the header is missing or unusable). The limited call
-  is then retried, never skipped. A cycle that met a 429 ends reporting
-  `rate_limited` with the retry hint, even when the retry succeeded;
-  that report takes precedence over an unavailable-conversation report
-  from the same cycle.
+  is then retried, never skipped. Each 429 is reported to the runner
+  (`ingest.RateLimitObserver`) before the wait, so status shows the
+  instance as rate limited during the wait, and the cycle still
+  succeeds when the retry does ([Rate limits](#rate-limits)). The
+  flag shows alongside an unavailable conversation reported in the same
+  cycle, whose state outranks `rate_limited`.
 
 ### Errors map to the closed classes
 
@@ -1820,14 +2058,24 @@ The full code list is `slackconn.ErrorCodeClasses`.
   group DM a `C` ID.
 - **A DM-kind ID is never read.** An allowlisted ID that Slack reports
   as a 1:1 DM or a group DM is not listed and nothing else is called
-  for it. The cycle reports `conversation_unavailable` with a fixed
-  detail that names no ID.
-- **An unavailable conversation keeps its place.** One Slack reports
-  as unavailable is reported the same way. If it was listed earlier in
-  the process it stays listed with its last descriptor, so its own
-  reads fail and its membership ages out, rather than vanishing.
+  for it.
+- **An unavailable conversation keeps its place.** If one Slack reports
+  as unavailable was listed earlier in the process, it stays listed
+  with its last descriptor, so its own reads fail and its membership
+  ages out, rather than vanishing.
+- **Either is a condition, not a failure.** The first such ID in
+  allowlist order is the cycle's condition (`CycleCondition`, §1.1):
+  health shows `conversation_unavailable` with a fixed detail that names
+  no ID, while the other conversations are read and the cycle still
+  succeeds, so the ingest path stays operational.
 - **Any other failure is instance-wide.** It fails the conversation
   listing and so the cycle (§1d).
+- **An `auth` code about one conversation stops the instance.** A Slack
+  error code mapped to `auth` (`slackconn.ErrorCodeClasses`) that
+  concerns a single conversation, such as `ekm_access_denied` or
+  `team_access_not_granted`, stops the whole instance like any `auth`
+  failure ([Authentication failures](#authentication-failures)); it is
+  cleared by removing that channel from the allowlist.
 
 ### Messages: mapping and the fetched count
 
@@ -2076,7 +2324,7 @@ posters `recall` already knows (the request's `IDs`, §1.1).
 
 An HTTP 429 is not a failed lookup: the client waits out its
 `Retry-After` and retries, so the lookup succeeds and the refresh
-counts, though the cycle still reports `rate_limited`
+counts, though the instance shows as rate limited
 ([One client, counted and paced](#one-client-counted-and-paced)).
 
 ### Attribution and the author name
@@ -2739,7 +2987,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D34  | Message reads and annotate pass one gate first: the config error, then the admin secret (constant-time compare), then `visibility config missing`, then `caller identity missing`, then `caller not recognized`; in disabled mode only the config error applies. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a step 3, 4 or 5 refusal of a fresh query writes a `query_log` row, and only while the query log is on ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
 | D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
-| D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only (§1j). | CLI and MCP status agree for the same state with no new persisted field, and every caller may see the block. |
+| D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
 | D39  | The tail signal is skipped only when at least one instance is configured, enabled or not, and the legacy tail is not configured; a latch-only directory with no tail and a config error keep it (§1j). | A connector-only deployment is not reported broken for a tail it never had; the rule stays literal where the instances are unknown. |
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
@@ -2762,3 +3010,10 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D57  | Slack posters come from `users.info` and `bots.info` into an in-memory directory; a full refresh looks every known poster up again once per `poster_refresh_period` and is the only path for renames; any other lookup is made only for an ID new to the directory; a failed lookup is not repeated within a cycle, and a lookup with no answer at all fails the whole refresh so it is retried next cycle (§1k). | Steady-state cost is bounded by new IDs plus one lookup per known poster per period; an outage never drops posters or counts a refresh that did not happen. |
 | D58  | A Slack message's author is its `user` when set, else its bot's user when `bots.info` reports one, else the bot ID; a message with neither is authored by the fixed native ID `unattributed`, stored and counted, never looked up; the author name at ingest is the directory's current name at emission (§1k). | Every non-skipped message is stored and none blocks its conversation; names never come from historical profiles embedded in messages. |
 | D59  | Slack membership pages `conversations.members` to the end and reports it complete; a failure on any page reports nothing (§1k). | A complete report is only ever a whole one; a failed read is a failed snapshot attempt and never clears members. |
+| D60  | Four optional, source-neutral runner hooks (`Reauthenticator`, `RateLimitObserver`, `ConditionReporter`, `RequestCounter`) carry re-authentication, rate limits, non-failing conditions and request counts; `EndCycle` stays instance-wide (§1.1). | Generic code learns about a source's credentials, limits and accounting without naming the source, and a connector without a hook behaves as before. |
+| D61  | After any `auth` failure the runner stops the cycle, calls no cycle method while it waits, and retries at most once every 5 minutes on the core clock (through `Reauthenticate`, else a full cycle), resuming at once from the stored cursors on success; a failed retry of any class keeps the pace and shows its class (§1d). | A revoked or expired token heals itself without a restart, never hammers the source, keeps stored data queryable and loses or duplicates nothing. |
+| D62  | Health state precedence is instance-wide failure, then `backfilling`, then cycle condition, then `rate_limited`, then `ok`; under `backfilling` an outranked condition's detail is still stored as the health detail, and the rate-limited flag is stored beside the state and always shown (§1d). | SR-14.3: while any of an instance's conversations is backfilling, the instance reports `backfilling`. The condition is kept and becomes the state once no conversation is backfilling, a transient limit never hides a persistent condition, and the limit stays visible under any state. |
+| D63  | The first rate limit of a cycle is written to health at once, retried by the cycle's later reports until one write succeeds, at most once per cycle; the first cycle with no limit clears it (§1d). | Status shows a limit while a long retry wait is in progress, not only after it, with at most one extra health write per cycle. |
+| D64  | An unavailable allowlisted conversation is a cycle condition, not a failure: health shows `conversation_unavailable` and the cycle still succeeds (§1d, §1k). | A failure in one conversation never stops the others or makes the ingest path not operational. |
+| D65  | Requests are accounted per instance, per method and per UTC minute, never per conversation, in durable rows written at the end of every cycle and at shutdown; the 60-minute sum and busiest minute are computed at read; only a failed store write holds counts back (§1c, §1d). | Both status surfaces agree and survive a restart, figures age without writes, invalid counts never block valid ones, and no conversation's activity is exposed. |
+| D66  | Request counts are admin-only in status, removed in core's one admin-only selection; the rate-limited flag, thread horizon and re-read window reach every caller (§1j). | The counts serve the operator's budget measurement; the rest names no conversation and tells every caller how fresh and how complete ingest is. |

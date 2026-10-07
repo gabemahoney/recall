@@ -1315,8 +1315,9 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 
 // TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
 // (237ea59) database, a pre-latch (version 8) database, a database
-// before the thread-key index (version 10) and one before the thread
-// state (version 11), each with a row in every table it holds, open
+// before the thread-key index (version 10), one before the thread
+// state (version 11) and one before request accounting (version 12),
+// each with a row in every table it holds, open
 // through Open and reach the latest version with exactly a fresh
 // database's tables, every row, rowid, AUTOINCREMENT counter and schema
 // object intact (no table rebuilt; at version 11 the thread-key index
@@ -1336,6 +1337,7 @@ func TestSchema_ForwardMigration(t *testing.T) {
 		{"pre-latch database (version 8)", csPreLatchVersion, csPreLatchTables(), csSeedPreLatch, false},
 		{"pre-thread-key-index database (version 10)", cs011Version - 1, csPreThreadTables(), csSeedPreThread, true},
 		{"pre-thread-state database (version 11)", cs011Version, csPreThreadTables(), csSeedPreThread, true},
+		{"pre-request-accounting database (version 12)", cs013Version - 1, csPreAccountingTables(), csSeedPreAccounting, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2376,10 +2378,165 @@ func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestSchema011And012_HeadersDocumentUnenforcedConstraints: each
+// ---------------------------------------------------------------------
+// Migration 013 (request accounting and the rate-limited mark) —
+// SR-2.1, SR-2.2, SR-4.3, SR-5.2.
+//
+// The two tables, their exact columns (no conversation column) and
+// primary keys on a fresh database; every CHECK, NOT NULL and key its
+// header lists as schema-enforced, and the rules it leaves to the
+// application; a re-run over its own objects. The forward migration
+// from version 12 with every row intact is TestSchema_ForwardMigration.
+// The accounting reads and writes are connector_requests_test.go.
+// ---------------------------------------------------------------------
+
+// The version and tables 013 adds.
+const (
+	cs013Version = 13
+	cs013Counts  = "connector_request_counts"
+	cs013Limits  = "connector_rate_limits"
+)
+
+// cs013Minute is the start of a whole minute, in unix seconds.
+const cs013Minute = 1_700_000_040
+
+// csPreAccountingTables lists every non-shadow table a version-12
+// database holds.
+func csPreAccountingTables() []string {
+	tables := append(csPreThreadTables(), cs012Table)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreAccounting writes at least one row into every table of a
+// version-12 database through raw SQL.
+func csSeedPreAccounting(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreThread(t, db)
+	csExec(t, db, `INSERT INTO connector_thread_state (conversation_ref, root_id, root_at, latest_reply_id, latest_reply_ns) VALUES (?, ?, ?, ?, ?)`,
+		csConv, "1700000000.000100", 1700000000, "1700000060.000100", int64(1700000060000100000))
+}
+
+// TestSchema013_FreshMigrate covers 013 on a fresh database: both tables
+// with exactly their documented columns (none names a conversation),
+// their primary keys, no foreign key and no row, and the latest
+// user_version.
+func TestSchema013_FreshMigrate(t *testing.T) {
+	db := openStoreB(t).DB()
+	cases := []struct {
+		table   string
+		columns []string
+		pk      []string
+	}{
+		{cs013Counts, []string{"count", "instance", "method", "minute_at"}, []string{"instance", "method", "minute_at"}},
+		{cs013Limits, []string{"instance", "limited_since"}, []string{"instance"}},
+	}
+	for _, tc := range cases {
+		if !tableExists(t, db, tc.table) {
+			t.Fatalf("expected table %q", tc.table)
+		}
+		if got := columnNames(t, db, tc.table); !reflect.DeepEqual(got, tc.columns) {
+			t.Errorf("%s columns %v, want %v", tc.table, got, tc.columns)
+		}
+		var pk []string
+		for _, r := range csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+tc.table+`') WHERE pk > 0 ORDER BY pk`) {
+			pk = append(pk, r[0].(string))
+		}
+		if !reflect.DeepEqual(pk, tc.pk) {
+			t.Errorf("%s primary key %v, want %v", tc.table, pk, tc.pk)
+		}
+		if fks := csDumpRows(t, db, `SELECT "table" FROM pragma_foreign_key_list('`+tc.table+`')`); len(fks) != 0 {
+			t.Errorf("%s foreign keys %v, want none", tc.table, fks)
+		}
+		if n := roCount(t, db, tc.table); n != 0 {
+			t.Errorf("%s holds %d rows on a fresh database, want 0", tc.table, n)
+		}
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema013_Constraints covers what 013's header lists as
+// schema-enforced (one row per instance, method and minute; one mark
+// per instance; instance and method never empty; a whole minute; a
+// count of at least 1; every column NOT NULL) and what it leaves to the
+// application: a count lowered, a minute before the window and a mark
+// for an instance with no health row are not refused by the schema.
+func TestSchema013_Constraints(t *testing.T) {
+	db := openStoreB(t).DB()
+	counts := `INSERT INTO connector_request_counts (instance, method, minute_at, count) VALUES (?, ?, ?, ?)`
+	limits := `INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)`
+	csExec(t, db, counts, csInstance, "test.read", cs013Minute, 3)
+	csExec(t, db, limits, csInstance, 1700000000)
+	countsNotNull := "NOT NULL constraint failed: " + cs013Counts + "."
+	limitsNotNull := "NOT NULL constraint failed: " + cs013Limits + "."
+	csRunCases(t, db, []csCase{
+		{"second row for the same instance, method and minute", counts, []any{csInstance, "test.read", cs013Minute, 1},
+			"UNIQUE constraint failed: connector_request_counts.instance, connector_request_counts.method, connector_request_counts.minute_at"},
+		{"another method in the same minute", counts, []any{csInstance, "test.list", cs013Minute, 1}, ""},
+		{"another instance", counts, []any{csInstanceOther, "test.read", cs013Minute, 1}, ""},
+		{"the next minute", counts, []any{csInstance, "test.read", cs013Minute + 60, 1}, ""},
+		{"empty instance", counts, []any{"", "test.read", cs013Minute, 1}, "CHECK constraint failed"},
+		{"empty method", counts, []any{csInstance, "", cs013Minute, 1}, "CHECK constraint failed"},
+		{"a minute that is not whole", counts, []any{csInstance, "test.read", cs013Minute + 1, 1}, "CHECK constraint failed"},
+		{"a zero count", counts, []any{csInstance, "test.list", cs013Minute, 0}, "CHECK constraint failed"},
+		{"a negative count", counts, []any{csInstance, "test.list", cs013Minute, -1}, "CHECK constraint failed"},
+		{"no instance", counts, []any{nil, "test.read", cs013Minute, 1}, countsNotNull + "instance"},
+		{"no method", counts, []any{csInstance, nil, cs013Minute, 1}, countsNotNull + "method"},
+		{"no minute", counts, []any{csInstance, "test.read", nil, 1}, countsNotNull + "minute_at"},
+		{"no count", counts, []any{csInstance, "test.read", cs013Minute + 60, nil}, countsNotNull + "count"},
+		{"a count lowered is not refused", `UPDATE connector_request_counts SET count = 1`, nil, ""},
+		{"a minute long before the window is not refused", counts, []any{csInstance, "test.read", 60, 1}, ""},
+		{"second mark for the same instance", limits, []any{csInstance, 1700000060}, "UNIQUE constraint failed: connector_rate_limits.instance"},
+		{"a mark for an instance with no health row is not refused", limits, []any{csInstanceOther, 1700000060}, ""},
+		{"empty instance mark", limits, []any{"", 1700000060}, "CHECK constraint failed"},
+		{"no instance mark", limits, []any{nil, 1700000060}, limitsNotNull + "instance"},
+		{"no start", limits, []any{csInstanceOther, nil}, limitsNotNull + "limited_since"},
+	})
+}
+
+// TestSchema013_RerunIsIdempotent covers a re-run of 013 over its own
+// objects: a database whose user_version was set back to 12 reopens with
+// both tables' rows and objects unchanged (same SQL, not rebuilt), and
+// the counts and the mark read back.
+func TestSchema013_RerunIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	minute := time.Unix(cs013Minute, 0).UTC()
+	s1 := openStoreBAt(t, dir)
+	if err := s1.AddRequestCounts(ctx, csInstance, []RequestCount{{Method: "test.read", Minute: minute, Count: 3}}, time.Time{}); err != nil {
+		t.Fatalf("AddRequestCounts: %v", err)
+	}
+	if err := s1.UpdateConnectorHealth(ctx, csInstance, HealthUpdate{State: "rate_limited", RateLimited: true, At: minute}); err != nil {
+		t.Fatalf("UpdateConnectorHealth: %v", err)
+	}
+	csExec(t, s1.DB(), fmt.Sprintf(`PRAGMA user_version = %d`, cs013Version-1))
+	tables := []string{cs013Counts, cs013Limits}
+	before := csTakeSnapshot(t, s1.DB(), tables)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+	}
+	csAssertPreserved(t, before, csTakeSnapshot(t, s2.DB(), tables))
+	got, err := s2.RequestCounts(ctx, csInstance)
+	if want := []RequestCount{{Method: "test.read", Minute: minute, Count: 3}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("RequestCounts after the re-run = %+v, %v; want %+v", got, err, want)
+	}
+	if h, err := s2.GetConnectorHealth(ctx, csInstance); err != nil || !h.RateLimited {
+		t.Fatalf("health after the re-run = %+v, %v; want rate limited", h, err)
+	}
+}
+
+// TestSchema011To013_HeadersDocumentUnenforcedConstraints: each
 // migration's header carries a DELIBERATELY UNENFORCED CONSTRAINT entry
 // for every rule the schema leaves to the application.
-func TestSchema011And012_HeadersDocumentUnenforcedConstraints(t *testing.T) {
+func TestSchema011To013_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 	const marker = "DELIBERATELY UNENFORCED CONSTRAINT:"
 	cases := []struct {
 		file  string
@@ -2394,6 +2551,13 @@ func TestSchema011And012_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"a mark never passes a reply that recall has not stored",
 			"rows exist only for roots inside the connector's thread-reply horizon",
 			"the schema cannot check that against items",
+		}},
+		{"013_connector_requests.sql", []string{
+			"instance (in both tables) is a valid instance name",
+			"a row's count only grows",
+			"rows older than the 60-minute window are deleted",
+			"no column names a conversation, and no request is ever counted per conversation",
+			"a connector_rate_limits row is written only with the instance's health",
 		}},
 	}
 	ms, err := loadMigrations()

@@ -428,8 +428,9 @@ type HealthReport struct {
 	// State is ConnectorStateOK, ConnectorStateBackfilling or an
 	// ingest.ErrorClass value.
 	State string
-	// Detail is an error state's detail (ingest.Error.HealthDetail);
-	// empty for none.
+	// Detail is an error state's detail (ingest.Error.HealthDetail), or,
+	// under backfilling, the detail of a cycle condition that
+	// backfilling outranks; empty for none.
 	Detail string
 	// CycleSucceeded stamps the last successful cycle with the clock's
 	// time.
@@ -437,6 +438,9 @@ type HealthReport struct {
 	// FullPosterRefresh stamps the last full poster refresh with the
 	// clock's time.
 	FullPosterRefresh bool
+	// RateLimited records that the instance is being rate limited
+	// (SR-4.3); false clears it.
+	RateLimited bool
 }
 
 // RecordHealth writes the instance's health.
@@ -445,7 +449,7 @@ func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) e
 		return fmt.Errorf("core: record health: unknown state %q", h.State)
 	}
 	now := ci.cc.clock.Now()
-	u := store.HealthUpdate{State: h.State, ErrorDetail: h.Detail}
+	u := store.HealthUpdate{State: h.State, ErrorDetail: h.Detail, RateLimited: h.RateLimited, At: now}
 	if h.CycleSucceeded {
 		u.LastSuccessfulCycleAt = now
 	}

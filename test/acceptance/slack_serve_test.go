@@ -8,6 +8,9 @@ package acceptance
 //     lists exactly the two allowlisted channels with their names and
 //     kinds from the fake, and every request the fake received is one of
 //     its served methods, authenticated with the secrets-file token;
+//     admin's per-method request counts on both surfaces equal the
+//     fake's counters exactly, so serve sent nothing the fake did not
+//     see (SR-5.2);
 //   - serve with config.ConnectorBaseURLEnvVar set to a non-loopback URL
 //     refuses to start with the fixed message naming the variable, never
 //     the value;
@@ -25,6 +28,7 @@ package acceptance
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/url"
 	"reflect"
@@ -73,10 +77,12 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		ref(fakeslack.ChannelPrivate): {Name: fakeslack.ChannelPrivateName, Kind: string(ingest.ConversationPrivateChannel)},
 	}
 
+	// The cycle records its request counts after its health, so the
+	// wait is for both.
 	deadline := time.Now().Add(connectorWaitTimeout)
 	for {
 		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
-		if err == nil && reflect.DeepEqual(slackServeRows(st), want) {
+		if err == nil && reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts()) {
 			break
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
@@ -94,8 +100,19 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		if got := slackServeRows(st); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s admin status rows = %v, want %v", surface, got, want)
 		}
-		if _, ok := connectorEntry(st, testkit.ConnectorsInstanceWork); !ok {
+		e, ok := connectorEntry(st, testkit.ConnectorsInstanceWork)
+		if !ok {
 			t.Errorf("%s status has no entry for instance %q: %+v", surface, testkit.ConnectorsInstanceWork, st.Connectors)
+		}
+		// Quiescent (the next cycle is minutes away): the counts equal
+		// the fake's counters, every request serve sent included.
+		if got, fake := requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts(); len(got) == 0 || !maps.Equal(got, fake) {
+			t.Errorf("%s admin request counts %v; want the fake's counters %v", surface, got, fake)
+		}
+		for _, rc := range e.RequestCounts {
+			if rc.BusiestMinute < 1 || rc.BusiestMinute > rc.Last60Minutes {
+				t.Errorf("%s %s: busiest minute %d of %d; want within 1..%d", surface, rc.Method, rc.BusiestMinute, rc.Last60Minutes, rc.Last60Minutes)
+			}
 		}
 	}
 
@@ -111,6 +128,19 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		}
 	}
 	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
+}
+
+// requestCountsOf maps the request counts of instance's status entry to
+// each method's requests in the last 60 minutes (none when the entry or
+// its block is absent).
+func requestCountsOf(st availability.Status, instance string) map[string]int {
+	out := map[string]int{}
+	if e, ok := connectorEntry(st, instance); ok {
+		for _, rc := range e.RequestCounts {
+			out[rc.Method] = rc.Last60Minutes
+		}
+	}
+	return out
 }
 
 // slackServeRows maps each conversation row's ref to its name and kind.

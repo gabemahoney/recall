@@ -123,15 +123,21 @@
 // real core sink, and sets Handle.Slack to the SlackHarness: Cycle,
 // Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
 // reads Health, Conversations, IngestState, StoredCount, Items,
-// Lexical (under OpenVisibility) and AdminStatus (core's status for the
-// run-time admin secret); Fake, Connector (its Client's counts and
-// Owner) and Clock are exposed. SlackOptions.Client adjusts the Web API
-// client's configuration, and SlackOptions.RequestClockStep makes each
-// request advance the clock, so the backfill budget can end a cycle. StartSlackServe runs the same instance in
-// a real serve pointed at the fake through ServeOptions.ConnectorBaseURL,
-// the only way a test-spawned serve gets the connector base-URL override
-// (sanitisedServeEnv strips an inherited one). Both take additive options
-// for later Epics.
+// Lexical (under OpenVisibility), Status(tb, caller) (core's status
+// scoping over serve's own availability probes, on the harness clock,
+// for any caller declaration), AdminStatus (Status for the run-time
+// admin secret) and RequestCounts (the instance's recorded per-method
+// request figures over the last 60 minutes, as admin status reads
+// them); Fake, Connector (its Client's counts and Owner) and Clock are
+// exposed. SlackOptions.Client adjusts the Web API client's
+// configuration, and SlackOptions.RequestClockStep makes each request
+// advance the clock, so the backfill budget can end a cycle.
+// StartSlackServe runs the same instance in a real serve pointed at the
+// fake through ServeOptions.ConnectorBaseURL, the only way a
+// test-spawned serve gets the connector base-URL override
+// (sanitisedServeEnv strips an inherited one); SlackServe.Restart(tb)
+// stops that serve and starts a new one over the same state directory,
+// fake and secrets file. Both take additive options for later Epics.
 //
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
@@ -140,6 +146,12 @@
 // ingest gate. FakeRenderer is a scripted render step
 // (ingest.MessageRenderer) that logs each call, for core.WithRenderer;
 // FakeRenderingConnector is a FakeConnector with one, for the runner.
+// The fake also scripts the runner's optional hooks: rate-limit reports
+// (SetRateLimit), a cycle condition (SetCondition) and request counts
+// (WithFakeRequestCounts, AddRequests; CountedRequests totals every
+// request counted, taken or not); FakeReauthConnector
+// (NewFakeReauthConnector) adds the re-authentication hook, and
+// SetCallHook lets a test read state in the middle of a cycle.
 //
 // # The connectors.yaml fixture family
 //

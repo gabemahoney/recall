@@ -52,10 +52,11 @@ type Connector struct {
 	// listed since the connector was built.
 	listed map[string]ingest.Conversation
 	// unavailable is this cycle's conversation_unavailable report, the
-	// first in allowlist order, or nil.
+	// first in allowlist order, or nil (CycleCondition).
 	unavailable *ingest.Error
-	// limited is the last rate limit seen this cycle, or nil.
-	limited *ingest.Error
+	// onLimit is the runner's rate-limit report
+	// (ingest.RateLimitObserver), or nil.
+	onLimit func(*ingest.Error)
 	// threads is core's read side of the per-root thread state
 	// (UseThreadState), or nil before the runner hands it over.
 	threads ingest.ThreadState
@@ -65,9 +66,13 @@ type Connector struct {
 }
 
 var (
-	_ ingest.Connector       = (*Connector)(nil)
-	_ ingest.ThreadTracker   = (*Connector)(nil)
-	_ ingest.MessageRenderer = (*Connector)(nil)
+	_ ingest.Connector         = (*Connector)(nil)
+	_ ingest.ThreadTracker     = (*Connector)(nil)
+	_ ingest.MessageRenderer   = (*Connector)(nil)
+	_ ingest.Reauthenticator   = (*Connector)(nil)
+	_ ingest.RateLimitObserver = (*Connector)(nil)
+	_ ingest.ConditionReporter = (*Connector)(nil)
+	_ ingest.RequestCounter    = (*Connector)(nil)
 )
 
 // New builds a connector. It sends nothing; the first StartCycle
@@ -92,8 +97,11 @@ func New(cfg Config) (*Connector, error) {
 	observer := cc.OnRateLimited
 	cc.OnRateLimited = func(e *ingest.Error) {
 		conn.mu.Lock()
-		conn.limited = e
+		report := conn.onLimit
 		conn.mu.Unlock()
+		if report != nil {
+			report(e)
+		}
 		if observer != nil {
 			observer(e)
 		}
@@ -120,15 +128,17 @@ func (c *Connector) ThreadHorizon() time.Duration { return c.horizon }
 // ThreadRereadWindow returns thread_reread_window (D).
 func (c *Connector) ThreadRereadWindow() time.Duration { return c.reread }
 
-// StartCycle clears the previous cycle's reports and failed lookups
-// (posters.go) and authenticates when
-// the client holds no accepted token (at the first cycle, and after a
-// refused one): auth.test is then the cycle's first request. A missing
-// or wrong-shaped token, or one Slack refuses, fails as auth naming the
-// token key.
+// StartCycle clears the previous cycle's report and failed lookups
+// (posters.go) and authenticates when the client holds no accepted
+// token (the first cycle after a start): auth.test is then the cycle's
+// first request. A missing or wrong-shaped token, or one Slack refuses,
+// fails as auth naming the token key. After an auth failure the cycle
+// runner calls no StartCycle until Reauthenticate has succeeded, so the
+// token is retried at the runner's pace (at most once every 5 minutes,
+// SR-4.3), never once per cycle.
 func (c *Connector) StartCycle(ctx context.Context) error {
 	c.mu.Lock()
-	c.unavailable, c.limited = nil, nil
+	c.unavailable = nil
 	c.mu.Unlock()
 	c.dir.startCycle()
 	if c.client.Authenticated() {
@@ -187,20 +197,51 @@ func (c *Connector) markUnavailable(detail string, cause error) {
 	}
 }
 
-// EndCycle reports the cycle's last rate limit, if any (rate_limited
-// with its retry hint), else its first unavailable allowlisted
-// conversation (conversation_unavailable with a fixed detail), else
-// nothing.
+// EndCycle reports nothing: no failure the connector finds during a
+// cycle is instance-wide. An unavailable allowlisted conversation is the
+// cycle's condition (CycleCondition), and every rate limit is reported
+// to the runner as it happens (ObserveRateLimits); neither fails the
+// cycle (SR-4.3: a failure in one conversation never stops the others).
 func (c *Connector) EndCycle(_ context.Context) error {
+	return nil
+}
+
+// CycleCondition implements ingest.ConditionReporter: the cycle's first
+// unavailable allowlisted conversation, in allowlist order, as
+// conversation_unavailable with a fixed detail that names no
+// conversation (DetailAllowlistedDM for a DM or group DM, which is never
+// listed; DetailAllowlistedUnavailable for one Slack reports unavailable,
+// listed or not), or nil.
+func (c *Connector) CycleCondition() *ingest.Error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch {
-	case c.limited != nil:
-		return c.limited
-	case c.unavailable != nil:
-		return c.unavailable
-	}
-	return nil
+	return c.unavailable
+}
+
+// ObserveRateLimits implements ingest.RateLimitObserver: report is
+// called on every HTTP 429 the client meets, with the method and the
+// retry hint, before the client waits out Retry-After and asks again.
+func (c *Connector) ObserveRateLimits(report func(*ingest.Error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onLimit = report
+}
+
+// Reauthenticate implements ingest.Reauthenticator: it reads the token
+// again through the token provider (serve's reads the secrets file at
+// each call), checks its structure and calls auth.test. A missing,
+// unloadable or wrong-shaped token fails as auth naming the token key
+// before any request is sent; a token Slack refuses fails as auth too.
+// No error carries the token.
+func (c *Connector) Reauthenticate(ctx context.Context) error {
+	_, err := c.client.Authenticate(ctx)
+	return err
+}
+
+// TakeRequestCounts implements ingest.RequestCounter with the client's
+// per-method, per-minute counts (Client.TakeRequestCounts).
+func (c *Connector) TakeRequestCounts() []ingest.RequestCount {
+	return c.client.TakeRequestCounts()
 }
 
 // ExternalID composes a message's external ID, channelID:ts (SR-1.3),
