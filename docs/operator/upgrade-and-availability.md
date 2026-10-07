@@ -277,7 +277,9 @@ The fields are in
 - **`auth` heals itself.** When the source refuses the instance's
   credentials, the instance stops reading its source and retries at most
   once every 5 minutes, reading the secrets file afresh each time, so a
-  fixed or rotated token is picked up at the next retry (within 5 minutes
+  fixed or rotated token (for a Slack instance, written as in
+  [Step 2](setup.md#step-2-install-the-app-and-store-the-token)) is picked
+  up at the next retry (within 5 minutes
   plus one `cycle_interval`) with no restart, and
   ingest resumes from where it stopped. Indexed data stays queryable
   throughout. Membership is not refreshed meanwhile, so once it is older

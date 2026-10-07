@@ -39,14 +39,32 @@ binary to the host, point `embedder.binary` at it, restart the supervisor
 
 ### Writing the secrets file
 
-**Operator-only.** Write recall's secrets file and every secret in it: the
-admin secret, generated and written as in
-[Writing the file](#writing-the-file), with mode 0600 and outside every
-repository. This includes replacing or removing a secret
-([Rotating or removing the admin secret](#rotating-or-removing-the-admin-secret)).
-Agents never create, read, copy or edit the file. An agent checks only the
-file's mode and owner (`ls -l` on its path) and that `recall status` reports
-`admin secret: present`, never the content.
+**Operator-only.** Write recall's secrets file and every secret in it, with
+mode 0600 and outside every repository:
+
+- the admin secret, generated and written as in
+  [Writing the file](#writing-the-file);
+- for a Slack connector instance, its user token: create the recall-owned
+  internal Slack app from the shipped manifest
+  ([Step 1](#step-1-create-the-app-from-the-connector-manifest)), install it
+  to obtain the user token, and write the token under the instance's
+  `token_key` ([Step 2](#step-2-install-the-app-and-store-the-token)).
+
+This includes replacing or removing a secret
+([Rotating or removing the admin secret](#rotating-or-removing-the-admin-secret),
+[replacing the token](#step-2-install-the-app-and-store-the-token)).
+Agents never create, read, copy or edit the file, and never create the app
+or handle the token. An agent checks only the file's mode and owner
+(`ls -l` on its path), that `recall status` reports `admin secret: present`,
+and that the Slack instance's state is not `auth`, never the content.
+
+### Running the Slack budget measurement
+
+**Operator-only.** Run the [budget measurement](#the-budget-measurement) of
+a Slack connector instance's per-method request counts once its backfill
+has completed, and record the counts in the ticket or the rollout notes,
+never in the repo. It reads the counts as admin, which needs the admin
+secret, which agents never read.
 
 ### Running the secrets-exposure check
 
@@ -607,9 +625,15 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
    conversation's newest stored message; `null` when it stores nothing. A
    lag that keeps growing on a conversation that is in use means its
    messages are not arriving.
+4. **Request counts show the budget.** For a Slack connector instance,
+   each entry in `connectors` carries `request_counts`: per Web API
+   `method`, its requests in the last 60 minutes (`last_60_minutes`) and
+   its busiest single minute (`busiest_minute`). Compare them with the
+   [request budget](#the-request-budget).
 
 Without `--json` the same values are in the conversation table's `BACKFILL`,
-`FETCHED`, `STORED` and `LAG` columns. Every field is described in
+`FETCHED`, `STORED` and `LAG` columns, and the request counts in the
+`CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. Every field is described in
 [Caller-scoped status](../reference/surfaces.md#caller-scoped-status). The
 check reads only; it changes nothing.
 
@@ -1052,8 +1076,10 @@ side by side:
 
   If neither Slack token is set, `recall serve` starts without the tail.
 - **Connector instances** declared in `connectors.yaml`. The `jsonl` kind
-  reads a file in recall's JSONL format. `recall serve` runs every enabled
-  instance on the configured cycle. See
+  reads a file in recall's JSONL format; the `slack` kind polls a Slack
+  workspace's Web API through a recall-owned internal app
+  ([The Slack connector](#3f-the-slack-connector)). `recall serve` runs every
+  enabled instance on the configured cycle. See
   [`connectors.yaml` and the JSONL format](#3a-connectorsyaml-and-the-jsonl-format).
 
 With neither configured, `recall serve` starts and ingests nothing.
@@ -1069,7 +1095,8 @@ against unexported package APIs that may change without notice.
 
 A connector instance is a named source that `recall serve` reads on a fixed
 cycle. Two kinds exist: `jsonl`, one file in recall's JSONL format v1, which
-any program can write, and `slack`, the Slack connector. The engineer-facing rules (how the file is read, what
+any program can write, and `slack`, the
+[Slack connector](#3f-the-slack-connector). The engineer-facing rules (how the file is read, what
 each error stops) are in the
 [ingester architecture](../architecture/ingester.md#1f-the-jsonl-connector);
 this section is the operator how-to.
@@ -1172,8 +1199,34 @@ Each entry under `instances` takes:
 | `kind` | Yes | `jsonl` or `slack`. Any other kind is refused. |
 | `enabled` | No | `true` or `false`. Default `true`. A disabled instance is not run and not shown in status, but it is still configured. |
 | `path` | Yes, for `jsonl` | Absolute path of the JSONL file. A path that does not exist is accepted: the instance reports `source_unavailable` until the file appears. |
+| `channels` | No, `slack` only | The channel allowlist: a list of Slack channel IDs, such as `C0EXAMPLE01`. The instance reads exactly these channels and discovers no other. An ID may not contain `:`; a repeated ID counts once. Absent or `[]` reads nothing. |
+| `token_key` | Yes, for `slack` | The secrets-file key that holds the instance's user token ([Step 2](#step-2-install-the-app-and-store-the-token)). A key name, never the token: an ASCII letter or `_` followed by letters, digits and `_`, and never `admin_secret`. |
+| `thread_horizon` | No, `slack` only | Go duration. Default `720h` (30 days). Thread replies are tracked only for parents newer than it ([Thread replies](#thread-replies-the-horizon-and-d)). |
+| `thread_reread_window` | No, `slack` only | Go duration, D. Default equal to the effective `thread_horizon`. Each cycle re-reads the newest D for new thread replies. Never longer than `thread_horizon`. |
 
-Any other key, at the top level or in an entry, is refused.
+Any other key, at the top level or in an entry, is refused, and so is a key
+of one kind in an entry of the other.
+
+A `slack` instance `work` reading one channel, with the defaults written out:
+
+```yaml
+instances:
+  - name: work
+    kind: slack
+    channels:
+      - C0EXAMPLE01
+    token_key: slack_work_token
+    thread_horizon: 720h
+    thread_reread_window: 720h
+```
+
+`thread_horizon` and `thread_reread_window` can be left out to take these
+defaults. A `thread_reread_window` longer than `thread_horizon` is refused
+(`reread_window_over_horizon`), as is a `token_key` that is not a valid key
+name (`malformed_token_key`) or names the admin secret's key
+(`token_key_is_admin_key`), and a `channels` entry that is not a valid ID
+(`malformed_channel_id`). The app and the token come first:
+[The Slack connector](#3f-the-slack-connector).
 
 ### Instance names are permanent
 
@@ -1413,6 +1466,18 @@ after names may have changed start the lookup again without the cursor. The
 [surface reference](../reference/surfaces.md#poster-lookup-results) describes
 the lookup results.
 
+### Replies to old threads are not tracked
+
+For a [Slack connector](#3f-the-slack-connector) instance, replies to threads
+older than the thread-reply horizon (`thread_horizon`, 30 days by default)
+are not tracked. The backfill fetches every thread's replies once, whatever
+the thread's age. After that, each cycle follows only the threads whose
+parent lies inside the re-read window D (`thread_reread_window`), so with D
+shorter than the horizon the tracked window is D. A later reply to an older
+thread reaches recall only if it is also sent to the channel. Status shows
+both windows for each instance
+([Thread replies: the horizon and D](#thread-replies-the-horizon-and-d)).
+
 ### Visibility is not a defence against a hostile bot
 
 [Visibility](#3d-visibilityyaml) prevents inadvertent cross-bot visibility:
@@ -1430,11 +1495,13 @@ programs you would trust with that access.
 ## 3c. Secrets file and admin
 
 recall keeps every secret value in one file of its own, the secrets file.
-It holds one secret, the admin secret: the value that lets the operator
+It holds the admin secret: the value that lets the operator
 read and annotate every message, see every conversation in status and run
 the `recall ingest …` commands in a
 [connector deployment](#a-connector-deployment-is-permanent), where every other
-caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it.
+caller sees only what [`visibility.yaml`](#3d-visibilityyaml) allows it. It
+also holds each [Slack connector](#3f-the-slack-connector) instance's user
+token, under the key the instance's `token_key` names.
 Writing the file is an
 [operator-only step](#writing-the-secrets-file). The engineering rules behind
 it are in
@@ -1478,9 +1545,10 @@ One entry per line, `KEY=value`. Blank lines and lines starting with `#` are
 ignored. Spaces and tabs around the key and the value are trimmed; the value
 is otherwise taken verbatim (quotes are part of it, and a `#` after the `=` is
 not a comment). A key is an ASCII letter or `_` followed by letters, digits
-and `_`, and may appear only once. The admin secret's key is `admin_secret`.
+and `_`, and may appear only once. The admin secret's key is `admin_secret`;
+a Slack token's key is the one its instance's `token_key` names.
 Well-formed keys recall does not use are ignored, so a mistyped key reads as
-no admin secret.
+no admin secret, or as a missing token (the instance shows `auth`).
 
 ### Writing the file
 
@@ -2062,6 +2130,251 @@ The CLI gives the same answer without a session:
 ```
 recall query "<token>" --mode lexical --principal work:U0EXAMPLE01 --state-dir <serve.state_dir>
 ```
+
+---
+
+## 3f. The Slack connector
+
+A `kind: slack` instance reads the channels on its allowlist from one Slack
+workspace. It polls the Slack Web API with a user token of a recall-owned
+internal Slack app, and it only reads: it writes nothing back to Slack. The
+engineer-facing rules are in the
+[ingester architecture](../architecture/ingester.md#1k-the-slack-connector).
+
+The connector has its own app, separate from the
+[legacy Socket Mode app](#6-slack-app-provisioning). The two share no app,
+token or environment variable, and either can run without the other. The
+connector app holds only the read scopes the connector needs, and its token
+lives in recall's [secrets file](#3c-secrets-file-and-admin), never in an
+environment variable. The legacy tail's variables
+(`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`, `RECALL_SLACK_TOKEN`)
+play no part in the connector.
+
+### Step 1: create the app from the connector manifest
+
+**Operator-only** ([Writing the secrets file](#writing-the-secrets-file)).
+The app is defined by `slack-connector-app-manifest.yml` in the repo root.
+It declares exactly these user scopes, all read-only:
+
+- `channels:history`
+- `groups:history`
+- `channels:read`
+- `groups:read`
+- `users:read`
+- `im:history`
+- `im:read`
+
+It has no bot user and no bot scope, no event subscriptions, no Socket
+Mode, no distribution (it stays in the one workspace it is installed in)
+and no app-level token. A test pins the scope list, so the file in the repo
+is the app to create. The manifest's header comment says what each scope is
+for.
+
+Go to [api.slack.com/apps](https://api.slack.com/apps), click **Create New
+App**, choose **From an app manifest**, pick the workspace, paste the
+contents of `slack-connector-app-manifest.yml`, and create the app. Do not
+add an app-level token or any scope, and do not turn on token rotation: a
+rotating app issues `xoxe.xoxp-` tokens, which fail the connector's `xoxp-`
+check (`auth`), and Slack does not let you turn rotation off again. The
+manifest sets `token_rotation_enabled: false`.
+
+### Step 2: install the app and store the token
+
+**Operator-only** ([Writing the secrets file](#writing-the-secrets-file)).
+In the app's settings, install it to the workspace as the user whose access
+the connector should have. Its **User OAuth Token** (under
+**OAuth & Permissions**) begins `xoxp-`. The connector sees exactly what
+that user can see.
+
+Write the token into the secrets file under a key you choose, here
+`slack_work_token`: an ASCII letter or `_` followed by letters, digits and
+`_`, and not `admin_secret`. Run these in bash, as the user that runs
+recall, and paste the token at the prompt:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+mkdir -p "$(dirname "$f")"
+( umask 077 && : >> "$f" )
+chmod 600 "$f"
+read -rs -p 'Slack user token: ' tok && printf 'slack_work_token=%s\n' "$tok" >> "$f"; unset tok; echo
+```
+
+`read -s` does not echo what you paste, and `printf` is a bash builtin, so
+the token never appears on screen, on a command line or in your shell
+history. Run the last line once per key: a repeated key makes the file
+`rejected`. The file's location, mode and checks are in
+[Secrets file and admin](#3c-secrets-file-and-admin); never print the file.
+Check it without reading it with `ls -l "$f"`, which shows `-rw-------` and
+your user.
+
+To replace the token, write a new file with every other line kept, then
+move it into place:
+
+```
+f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
+rm -f "$f.new"
+read -rs -p 'Slack user token: ' tok && ( umask 077
+  { grep -v -E '^[[:space:]]*slack_work_token[[:space:]]*=' "$f" || true
+    printf 'slack_work_token=%s\n' "$tok"
+  } > "$f.new" ) && mv "$f.new" "$f"; unset tok; echo
+recall supervise restart serve
+```
+
+The connector keeps a token Slack accepts and reads the file again only
+after Slack refuses it, so a new token replacing one that still works takes
+effect only when serve restarts; a token Slack has already refused is
+replaced at the next retry, within 5 minutes, with no restart
+([When a change takes effect](#when-a-change-takes-effect)).
+
+### Step 3: declare the instance
+
+Declaring the first instance makes the state directory a connector
+deployment for good, so put [`visibility.yaml`](#3d-visibilityyaml) and the
+admin secret in place first
+([A connector deployment is permanent](#a-connector-deployment-is-permanent)).
+
+Add a `kind: slack` instance to `connectors.yaml` with the channels to read
+and the token's key
+([Instances](#instances)):
+
+```yaml
+instances:
+  - name: work
+    kind: slack
+    channels:
+      - C0EXAMPLE01
+    token_key: slack_work_token
+```
+
+A channel's ID is shown at the bottom of the channel's details in Slack.
+Nothing in the config names a user: the token's owner is learnt from Slack
+when the instance authenticates. Restart serve
+([The restart rule](#the-restart-rule)):
+
+```
+recall supervise restart serve
+```
+
+Serve logs
+`recall serve: connector instance "work" (slack) started: cycle interval 2m0s`,
+and `recall status --state-dir <serve.state_dir>` shows the instance as
+`backfilling` until every channel's history is read, then `ok`. A channel
+the token's owner cannot read shows as `conversation_unavailable` while the
+other channels are read.
+
+### Thread replies: the horizon and D
+
+The backfill reads each channel's full history and fetches every thread's
+replies, whatever the thread's age. After that, each cycle re-reads the
+newest D of each channel (`thread_reread_window`) and fetches the new
+replies of every thread there. `thread_horizon` defaults to 30 days and D
+to the horizon; set either in [`connectors.yaml`](#instances). Replies to
+threads older than the horizon are not tracked
+([Replies to old threads are not tracked](#replies-to-old-threads-are-not-tracked)).
+Status shows both windows for every instance, in the `THREAD_HORIZON` and
+`REREAD_WINDOW` columns (`thread_horizon` and `thread_reread_window` in
+JSON), as Go durations: `720h0m0s` is 30 days.
+
+### Rate limits
+
+Slack's rate limits apply per method, per workspace, per app. The connector
+relies on these tiers, re-verified on 2026-10-07 against Slack's rate-limits
+page, the May-2025 rate-limit change for apps not approved for the Slack
+Marketplace, and each method's reference page:
+
+| Method | Slack tier | Floor (requests per minute) | Steady-state limit (requests per 60 minutes) |
+|--------|-----------|-----------------------------|-----------------------------------------------|
+| `auth.test` | Special | 100 | 3000 |
+| `bots.info` | Tier 3 | 50 | 1500 |
+| `conversations.history` | Tier 3 | 50 | 1500 |
+| `conversations.info` | Tier 3 | 50 | 1500 |
+| `conversations.members` | Tier 4 | 100 | 3000 |
+| `conversations.replies` | Tier 3 | 50 | 1500 |
+| `users.conversations` | Tier 3 | 50 | 1500 |
+| `users.info` | Tier 4 | 100 | 3000 |
+
+The connector app is an internal app, so it is exempt from the May-2025
+cut, which limits `conversations.history` and `conversations.replies` to
+one request per minute only for commercially distributed apps not approved
+for the Marketplace. Slack states `auth.test` as "hundreds of requests per
+minute"; recall uses the Tier 4 floor for it. The connector paces every
+method to at most its floor in any one minute: a burst waits rather than
+exceeds the floor, so a cycle may stretch.
+
+### The request budget
+
+- **Steady state:** each method stays at or below half its tier floor,
+  judged on its count over the last 60 minutes: `last_60_minutes` at or
+  below the steady-state limit in the table, which is 30 times the floor.
+- **Bursts:** the backfill and the full poster refresh may reach the floor
+  in a single minute (`busiest_minute`), never more. The full refresh runs
+  every `poster_refresh_period` (default `30m`) and costs one `users.info`
+  per known user poster and one `bots.info` per known bot-ID poster. If
+  `users.info` or `bots.info` stays above its steady-state limit because
+  many posters are known, raise `poster_refresh_period`
+  ([Cycle settings](#cycle-settings)). This also delays renames: the full
+  refresh is the only way a poster's new name reaches recall.
+- **Every request counts:** successes, Slack errors, HTTP 429s, server
+  errors, network failures and retries alike.
+
+What a steady-state cycle costs, per included channel: one
+`conversations.info`; one `conversations.history` per 200 top-level
+messages in the newest D (at least one); `conversations.members` once per
+200 members (`ceil(members/200)` requests); and `conversations.replies`
+only for threads with new replies. `users.info` and `bots.info` are called
+for a poster recall has not looked up since serve started, and a mentioned
+user is looked up only when recall does not yet know the name. `auth.test`
+is called once when the instance first authenticates and once per
+authentication retry. To compare a per-cycle cost with the 60-minute
+limits, multiply it by the cycles per hour: 30 at the default
+`cycle_interval` of `2m`.
+
+### Reading the request counts
+
+Only admin sees the counts. Run the
+[admin status check](#admin-status-check) as admin
+([Admin through the CLI](#admin-through-the-cli)): each connector entry
+carries `request_counts`, one element per Web API method called in the last
+60 minutes, with `method`, `last_60_minutes` and `busiest_minute`. Without
+`--json` the same counts are the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE`
+table after the connector table. The counts are written at the end of each
+cycle, so a cycle in progress is not yet included. Every field is described
+in [Connector deployment status](../reference/surfaces.md#connector-deployment-status).
+
+### Rate limited and `auth`
+
+- **`rate_limited`:** Slack answered HTTP 429. The connector waits out
+  Slack's `Retry-After` for that method and retries the call, so nothing is
+  skipped and no action is needed. Status shows `rate_limited` (and
+  `"rate_limited": true`) until a cycle meets no limit. The connector
+  already holds each method to its floor, so repeated 429s on a method
+  whose counts are within the budget above mean Slack's real limit is
+  lower than the documented tier, or something else shares the app's
+  limit. Compare the method's counts with the budget; if they are within
+  it, re-check the tiers ([Rate limits](#rate-limits)).
+- **`auth`:** Slack refused the token, or the secrets file has no valid
+  token under the instance's `token_key` (the detail names the key, never
+  the value). The instance stops polling and the ingest path reads
+  `not_operational`; indexed data stays queryable. Fix the token in the
+  secrets file ([Step 2](#step-2-install-the-app-and-store-the-token)).
+  Polling resumes on its own at the next retry, within 5 minutes plus one
+  `cycle_interval`, with no restart
+  ([Connector health and backfilling](upgrade-and-availability.md#connector-health-and-backfilling)).
+  Some `auth` codes concern one channel, such as `ekm_access_denied` and
+  `team_access_not_granted`, yet stop the whole instance: clear them by
+  removing that channel from `channels`, not by changing the token
+  ([Which conversations](../architecture/ingester.md#which-conversations)).
+
+### The budget measurement
+
+**Operator-only** ([Running the Slack budget measurement](#running-the-slack-budget-measurement)).
+Once every included channel's backfill is `complete` in the
+[admin status check](#admin-status-check), let the instance run for at
+least 60 minutes, then read the request counts as admin. For each method,
+compare `last_60_minutes` with its steady-state limit and `busiest_minute`
+with its floor ([Rate limits](#rate-limits)). A 60-minute window that
+contains a full poster refresh is part of steady state. Record the counts
+and the comparison in the ticket or the rollout notes, never in the repo.
 
 ---
 
@@ -3059,6 +3372,9 @@ is a `recall serve` too.
 
 ## 6. Slack app provisioning
 
+This section covers the app of the legacy Socket Mode tail only; the Slack
+connector's app is in [The Slack connector](#3f-the-slack-connector).
+
 `recall` uses its own dedicated Slack app, independent of any other app
 installed to the workspace. This is intentional: sharing an app would couple
 two projects' credential surfaces and expand recall's install footprint to
@@ -3071,8 +3387,8 @@ construction.
 
 ### Step 1 — Create the app from the manifest
 
-The canonical app definition is at `slack-app-manifest.yml` in the repo root.
-It declares:
+The legacy tail's app definition is at `slack-app-manifest.yml` in the repo
+root (the connector's is `slack-connector-app-manifest.yml`). It declares:
 
 - Bot scopes: `channels:history`, `groups:history`, `channels:read`,
   `groups:read`, `users:read`

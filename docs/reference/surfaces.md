@@ -1147,8 +1147,8 @@ and the JSON excerpt:
 | `connectors[].line` | For `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when no cycle has succeeded. |
 | `connectors[].rate_limited` | `true` while the instance is being rate limited: from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none. Shown whatever `state` is, since `backfilling`, `conversation_unavailable` or another error class outranks `rate_limited` there. Absent when not rate limited. Table: `RATE_LIMITED`, `true` or `false`. |
-| `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon`, as a Go duration (`720h0m0s` for 30 days): thread state is kept only for roots newer than it. Table: `THREAD_HORIZON`. |
-| `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. After backfill, a new reply to a thread whose root is older than D reaches recall only if it is also sent to the channel. Table: `REREAD_WINDOW`. |
+| `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon`, as a Go duration (`720h0m0s` for 30 days): thread state is kept only for roots newer than it, and replies to threads older than it are not tracked ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `THREAD_HORIZON`. |
+| `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. After backfill, a new reply to a thread whose root is older than D reaches recall only if it is also sent to the channel ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `REREAD_WINDOW`. |
 | `connectors[].request_counts` | Admin only: one entry per source method the instance called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method. Never per conversation. Absent for every other caller, and when the instance sent no request in the window. The counts are recorded at the end of each cycle, so during a cycle they do not yet include that cycle's requests. Table: the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. |
 | `connectors[].request_counts[].method` | The source method, for `kind: slack` the Web API method. |
 | `connectors[].request_counts[].last_60_minutes` | The method's requests in the window, every request counted whatever its answer. |
@@ -1174,6 +1174,10 @@ and the JSON excerpt:
 | `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
+| `malformed_channel_id` | `malformed conversation ID` (a `channels` entry of a `kind: slack` instance) |
+| `malformed_token_key` | `token_key not a valid secrets-file key name` |
+| `token_key_is_admin_key` | `token_key names the admin secret's key` |
+| `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |
 | `malformed_poster_id` | `malformed poster ID` (`visibility.yaml`) |
 | `malformed_conversation_ref` | `malformed conversation reference` (`visibility.yaml`) |
 | `visibility_config_missing` | `visibility config missing` (the whole message; not an invalid config, the mode stays `enforced`) |
@@ -2635,6 +2639,17 @@ backfilled message it is the author's name at backfill time, not the name in
 use when the message was posted: an old message backfilled after its author
 was renamed shows the new name. `current_name` shows the poster's name now.
 
+### Replies to old threads are not tracked
+
+For a `kind: slack` connector instance, replies to threads older than the
+thread-reply horizon (`thread_horizon`, 30 days by default) are not tracked.
+The backfill fetches every thread's replies once, whatever the thread's age;
+after that each cycle picks up new replies only in threads whose parent lies
+inside the re-read window D (`thread_reread_window`, never longer than the
+horizon and equal to it by default). A later reply to an older thread is
+found only if it was also sent to the channel. Status shows both windows per
+instance ([`connectors[].thread_horizon`](#connector-deployment-status)).
+
 ---
 
 ## Poster records
@@ -2694,6 +2709,13 @@ no message counts and no text.
   ]
 }
 ```
+
+For a `kind: slack` instance, a native ID is a Slack user ID or, for a
+message posted by a bot with no user behind it, the bot's `B…` ID (with
+`is_bot` `true`). A message with neither a user nor a bot ID is attributed
+to the native ID `unattributed`, so `recall poster list` can show a poster
+such as `work:unattributed`. It is not a Slack user: it collects those
+messages, has no name, and its `is_bot` and `gone` are `null`.
 
 ### Poster list semantics
 

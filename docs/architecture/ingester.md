@@ -71,9 +71,17 @@ loud:
 If you cannot answer those after reading this document, the document
 has failed.
 
-Operator setup (env vars, tokens, app manifest) is not repeated here —
-see [Operator setup §6](../operator/setup.md#6-slack-app-provisioning) and
-[slack-app-manifest.yml](../../slack-app-manifest.yml).
+Operator setup (env vars, tokens, app manifests) is not repeated here.
+Two Slack apps exist, each with its own manifest:
+
+- the legacy Socket Mode tail's app,
+  [slack-app-manifest.yml](../../slack-app-manifest.yml), set up in
+  [Operator setup §6](../operator/setup.md#6-slack-app-provisioning);
+- the Slack connector's recall-owned internal app,
+  [slack-connector-app-manifest.yml](../../slack-connector-app-manifest.yml),
+  set up in
+  [Operator setup §3f](../operator/setup.md#3f-the-slack-connector)
+  ([The connector app](#the-connector-app)).
 
 ---
 
@@ -1942,6 +1950,35 @@ or empty `token_key` is `required_key_missing`, and a bad
 `thread_horizon` or `thread_reread_window` is `malformed_duration` or
 `non_positive_duration`.
 
+### The connector app
+
+The connector reads through its own recall-owned internal Slack app,
+defined by
+[`slack-connector-app-manifest.yml`](../../slack-connector-app-manifest.yml)
+in the repo root. It is not the legacy tail's app
+([`slack-app-manifest.yml`](../../slack-app-manifest.yml)), which it
+neither replaces nor changes. The manifest's invariants:
+
+- **Exactly the pinned user scopes:** `channels:history`,
+  `groups:history`, `channels:read`, `groups:read`, `users:read`,
+  `im:history`, `im:read`, all read-only. No `mpim` scope, no write
+  scope.
+- **No bot user and no bot scope**, so every call is made with the user
+  token and the connector sees what the installing user sees.
+- **No event subscriptions and no Socket Mode** (the connector polls,
+  [Web API polling only](#web-api-polling-only)), **no distribution**
+  (`org_deploy_enabled` false; never listed publicly) and **no app-level
+  token** (the manifest format cannot express one; none is created).
+- **Pinned by a test.**
+  [`internal/ingest/slack/connector_manifest_test.go`](../../internal/ingest/slack/connector_manifest_test.go)
+  fails on any drift in the scope list or the settings above. The header
+  comment justifies each scope.
+
+The operator creates the app from the file and stores its user token
+([Operator setup §3f](../operator/setup.md#3f-the-slack-connector)); the
+rate tiers, their re-verification date and the request budget are
+recorded there too.
+
 ### Access: the token and its owner
 
 - **The token comes from the secrets file**, under the key `token_key`
@@ -1998,7 +2035,7 @@ Slack only through it.
   last re-checked (`slackconn.TiersVerified`). The pacer and the
   request accounting read it; no other place states a rate. The
   numbers and the verification date for operators are in the operator
-  guide.
+  guide ([Rate limits](../operator/setup.md#rate-limits)).
 - **Every request counts.** Requests are counted per method at the
   transport, whatever the answer: success, a Slack error, a 429, a 5xx
   or a network failure, retries included, `auth.test` included. Nothing
@@ -2009,14 +2046,15 @@ Slack only through it.
   shutdown ([Request accounting](#request-accounting)). Status shows
   them to admin only, as each method's requests in the last 60 minutes
   and its busiest single minute, so the operator can measure the budget
-  below; both status surfaces read the same stored counts.
+  below ([The request budget](../operator/setup.md#the-request-budget)); both status surfaces read the same stored counts.
 - **The budget rule.** At steady state each method should use at most
-  half its tier floor; that is a target the operator measures from the
-  counts, not something the client enforces. What the client enforces
-  is the floor: each method is paced to at most its floor in any
-  one-minute window on the injected clock. A burst (backfill) waits
-  rather than exceeds the floor, so a cycle may stretch; cycles never
-  overlap.
+  half its tier floor, judged on its 60-minute count; that is a target
+  the operator measures from the counts, not something the client
+  enforces. What the client enforces is the floor: each method is paced
+  to at most its floor in any one-minute window on the injected clock.
+  A burst (backfill, or a full poster refresh) may reach the floor in a
+  single minute and waits rather than exceeds it, so a cycle may
+  stretch; cycles never overlap.
 - **`Retry-After` is honoured per method.** An HTTP 429 holds that
   method, and only that method, until its `Retry-After` has elapsed
   (a minute when the header is missing or unusable). The limited call
@@ -2192,8 +2230,8 @@ activity, but emits only messages recall has not fetched:
   itself), unless the root's mark already covers it.
 
 The per-cycle path never re-delivers a message recall has fetched, so
-a source edit or delete of a fetched message is not seen by this path;
-a later rescan is the only path that re-delivers fetched messages.
+a source edit or delete of a fetched message is not seen by this path,
+and no other connector path re-delivers fetched messages.
 Rationale: edit and delete semantics then live in one place, a top-level
 edit inside D is never counted twice, and no cycle hashes D's worth of
 messages.
@@ -2416,11 +2454,12 @@ written
   mentioned poster therefore causes no edit, no re-render and no
   lookup; the stored text keeps the name at rendering time, while the
   poster's names accrue as usual (§1e).
-- **Re-rendered only when the raw text changes.** A later source edit
-  renders the message again, with the names current then, and retries
-  any mention left raw. The per-cycle path never re-delivers a fetched
-  message ([Each later cycle](#each-later-cycle-the-newest-d)), so such
-  an edit reaches the render step only through a later rescan.
+- **A mention left raw stays raw.** Core renders a message again, with
+  the names current then, whenever a connector delivers it with changed
+  raw text. The Slack connector never re-delivers a message it has
+  already fetched ([Each later cycle](#each-later-cycle-the-newest-d)),
+  so a Slack message is rendered once and a mention left raw then is
+  never retried.
 
 ### The base-URL override
 
@@ -3000,12 +3039,12 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D47  | Connector items are indexed by (source, scope, thread key) with a partial index derived from the metadata (valid JSON with a thread key only), not a dedicated column (§1c, §1g). | Finding a root's stored replies is one index search, not a scan of the conversation, so a newest-first backfill is not quadratic; non-JSON metadata still inserts and the key has one write path. |
 | D48  | The Slack connector reads history as a walk: one `Fetch` is one history page with explicit timestamp bounds or one whole thread; the stored cursor is versioned JSON holding the high-water mark, the walk's bounds and the queued threads, never a Slack paging cursor (§1k). | A restart resumes with no gap and no duplicate; a backfill cycle overruns its budget by at most one thread. |
 | D49  | Backfill reads a conversation's full history and fetches every thread's replies, whatever the parent's age (§1k). | Everything Slack still holds is ingested once; the horizon limits only later tracking. |
-| D50  | The per-cycle path emits only messages recall has not fetched: top-level messages newer than the high-water mark (with their replies), replies newer than a root's mark for parents inside D whose `latest_reply` moved, and new channel-broadcast replies whose root is before D; it never re-delivers a fetched message, and a later rescan is the only path that does (§1k). | Edit and delete semantics live in one place, no edit inside D is counted twice, and no cycle hashes D's worth of messages. |
+| D50  | The per-cycle path emits only messages recall has not fetched: top-level messages newer than the high-water mark (with their replies), replies newer than a root's mark for parents inside D whose `latest_reply` moved, and new channel-broadcast replies whose root is before D; it never re-delivers a fetched message (§1k). | Edit and delete semantics live in one place, no edit inside D is counted twice, and no cycle hashes D's worth of messages. |
 | D51  | A root's mark is the newest reply fetched, skipped replies included, or the parent's `latest_reply` when a fetch read the whole thread (or got `thread_not_found`) and found nothing that new, except when paging stopped early or `latest_reply` is past the request's `latest` bound; kept only for roots inside the horizon, and recorded by the runner with the page's cursor only after the page's messages are stored (§1c, §1k). | A gate refusal or crash never skips a reply, and a thread whose newest reply is skipped, deleted or no longer served is not re-fetched every cycle. |
 | D52  | `thread_reread_window` (D) defaults to the effective `thread_horizon` (30 days by default) and never exceeds it (§1k). | At the defaults every thread inside the horizon is followed every cycle; a longer window would read threads whose state is pruned. |
 | D53  | After backfill, a new reply to an already-fetched parent older than D is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history every cycle; the horizon bounds each cycle's reads. |
 | D54  | The only exclusion from the fetched count is the shared skip predicate in the legacy `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition for both Slack paths, so fetched equals stored when nothing is lost. |
-| D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries (a rescan included) can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
+| D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
 | D56  | Slack mentions are resolved before the message is stored: an unknown user is looked up through `users.info` inside the render step; only a failed lookup leaves the raw mention; a lookup with no answer at all fails the conversation's step so the page is fetched again (§1k). | A stored rendering changes only with the raw text, so an unresolved mention would otherwise stay unsearchable by name; an outage is retried instead of stored. |
 | D57  | Slack posters come from `users.info` and `bots.info` into an in-memory directory; a full refresh looks every known poster up again once per `poster_refresh_period` and is the only path for renames; any other lookup is made only for an ID new to the directory; a failed lookup is not repeated within a cycle, and a lookup with no answer at all fails the whole refresh so it is retried next cycle (§1k). | Steady-state cost is bounded by new IDs plus one lookup per known poster per period; an outage never drops posters or counts a refresh that did not happen. |
 | D58  | A Slack message's author is its `user` when set, else its bot's user when `bots.info` reports one, else the bot ID; a message with neither is authored by the fixed native ID `unattributed`, stored and counted, never looked up; the author name at ingest is the directory's current name at emission (§1k). | Every non-skipped message is stored and none blocks its conversation; names never come from historical profiles embedded in messages. |
