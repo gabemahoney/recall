@@ -441,6 +441,19 @@ type HealthReport struct {
 	// RateLimited records that the instance is being rate limited
 	// (SR-4.3); false clears it.
 	RateLimited bool
+	// ReplaceListExcluded makes the write replace the instance's list
+	// warning (SR-5.3) with ListExcluded: the partners the cycle's
+	// successful conversation listing left out only because an
+	// operator-configured list does not name them
+	// (ingest.ListExclusionReporter). An empty ListExcluded clears the
+	// warning. False keeps the stored warning: a cycle whose listing
+	// failed, or that did not list.
+	ReplaceListExcluded bool
+	// ListExcluded are the native poster IDs behind the warning. Core
+	// stores them as the instance's poster IDs (PosterID), once each; a
+	// native ID that composes no poster ID is left out. Recording them
+	// creates no poster, conversation or membership record.
+	ListExcluded []string
 }
 
 // RecordHealth writes the instance's health.
@@ -456,10 +469,36 @@ func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) e
 	if h.FullPosterRefresh {
 		u.LastFullPosterRefreshAt = now
 	}
+	if h.ReplaceListExcluded {
+		u.ReplaceListExcluded = true
+		u.ListExcluded = ci.listExcludedPosterIDs(h.ListExcluded)
+	}
 	if err := ci.store().UpdateConnectorHealth(ctx, ci.name, u); err != nil {
 		return fmt.Errorf("core: record health: %w", err)
 	}
 	return nil
+}
+
+// listExcludedPosterIDs composes the poster IDs of a list warning's
+// native IDs, ascending and once each. A native ID that composes no
+// poster ID is left out rather than failing the health write, and is
+// never echoed: it names a conversation partner (SR-14.2).
+func (ci *ConnectorInstance) listExcludedPosterIDs(natives []string) []string {
+	seen := make(map[string]struct{}, len(natives))
+	out := make([]string, 0, len(natives))
+	for _, n := range natives {
+		pid, err := ci.PosterID(n)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		out = append(out, pid)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Health reads the instance's health. ok is false when none was

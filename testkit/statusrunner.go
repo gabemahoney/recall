@@ -32,7 +32,8 @@ package testkit
 // presence and fields, such as config_problem.line, admin_secret
 // presence and admin_secret.state, and the connector health block down
 // to one entry's field, such as connectors[0].state, and one request
-// count, such as connectors[0].request_counts[method=auth.test].last_60_minutes;
+// count, such as connectors[0].request_counts[method=auth.test].last_60_minutes,
+// and its DM-list warning, such as connectors[0].dm_list_warning.bot_count;
 // then the caller
 // block, such as caller.visible_conversations, and the conversation rows
 // down to one row's column, named by its reference, such as
@@ -463,7 +464,10 @@ func (w *statusDiffWalker) configProblem(path string, a, b *availability.ConfigP
 // entry's fields, so a divergence names the entry and field (for
 // example "connectors[0].line"), down to one request-count entry's
 // figure, named by its method (for example
-// "connectors[0].request_counts[method=conversations.history].busiest_minute").
+// "connectors[0].request_counts[method=conversations.history].busiest_minute"),
+// and the DM-list warning's presence, count and poster IDs (for example
+// "connectors[0].dm_list_warning.poster_ids", an absent list reading
+// "nil").
 func (w *statusDiffWalker) connectors(path string, a, b []availability.ConnectorStatus) {
 	w.str(path+".length", fmt.Sprint(len(a)), fmt.Sprint(len(b)))
 	if w.found != nil {
@@ -479,6 +483,11 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.quoted(p+ConnectorFieldThreadHorizon, a[i].ThreadHorizon, b[i].ThreadHorizon)
 		w.quoted(p+ConnectorFieldThreadRereadWindow, a[i].ThreadRereadWindow, b[i].ThreadRereadWindow)
 		w.requestCounts(p+ConnectorFieldRequestCounts, a[i].RequestCounts, b[i].RequestCounts)
+		if w.presence(p+ConnectorFieldDMListWarning, a[i].DMListWarning != nil, b[i].DMListWarning != nil) {
+			d := p + ConnectorFieldDMListWarning + "."
+			w.str(d+DMListWarningFieldBotCount, fmt.Sprint(a[i].DMListWarning.BotCount), fmt.Sprint(b[i].DMListWarning.BotCount))
+			w.quotedList(d+DMListWarningFieldPosterIDs, a[i].DMListWarning.PosterIDs, b[i].DMListWarning.PosterIDs)
+		}
 	}
 }
 

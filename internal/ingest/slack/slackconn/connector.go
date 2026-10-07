@@ -14,8 +14,10 @@ import (
 // Fixed details of the conversation_unavailable report (EndCycle).
 const (
 	// DetailAllowlistedDM: an allowlisted ID is a 1:1 DM or a group DM,
-	// which the channel allowlist never reads (SR-5.3).
-	DetailAllowlistedDM = "an allowlisted conversation is a DM or group DM and is never read"
+	// which the channel allowlist never reads (SR-5.3). DMs enter only
+	// through the DM rule (dms.go), so an allowlisted ID that is also the
+	// owner's 1:1 DM with a qualifying bot is still read, as a DM.
+	DetailAllowlistedDM = "an allowlisted conversation is a DM or group DM and is never read through the allowlist; DMs enter only through the DM rule"
 	// DetailAllowlistedUnavailable: Slack reports an allowlisted
 	// conversation as unavailable (not found, or not accessible to the
 	// token owner).
@@ -33,6 +35,23 @@ type Config struct {
 	// with defaults applied (D at most the horizon).
 	ThreadHorizon      time.Duration
 	ThreadRereadWindow time.Duration
+
+	// DMInclude is dm_include: whether the token owner's 1:1 DMs with
+	// bots are listed and selected at all (SR-5.3). The zero value
+	// includes no DM; internal/config's default is true. When false the
+	// DM lists have no effect: no DM is listed and no DM-selection lookup
+	// is made.
+	DMInclude bool
+
+	// DMBotsAdd is dm_bots_add: native user IDs whose DM meets the
+	// membership condition whatever their channel membership. Nil or
+	// empty adds no one.
+	DMBotsAdd []string
+
+	// DMBotsOnly is dm_bots_only: nil when unset (no restriction);
+	// non-nil when set, and then only these IDs' DMs can be included, so
+	// an empty, non-nil list admits no one.
+	DMBotsOnly []string
 
 	// Client configures the Web API client every call goes through.
 	Client ClientConfig
@@ -63,16 +82,36 @@ type Connector struct {
 
 	// dir is the directory of current names (posters.go).
 	dir *directory
+
+	// DM selection (dms.go). dmInclude, dmBotsAdd and dmBotsOnly are
+	// fixed at New; dmBotsOnly is nil when dm_bots_only is unset.
+	dmInclude  bool
+	dmBotsAdd  map[string]bool
+	dmBotsOnly map[string]bool
+	// view is the runner's latest selection view (UseSelectionView).
+	view ingest.SelectionView
+	// dms maps each DM the last successful Conversations included to
+	// its partner, for Membership.
+	dms map[string]string
+	// onlyExcluded is DMBotsOnlyExcluded's set, sorted.
+	onlyExcluded []string
+	// lookups are the DM-selection users.info answers, by user ID, and
+	// epoch counts the full poster refreshes Posters has answered: an
+	// answer from an earlier epoch is asked again (once).
+	lookups map[string]selectionLookup
+	epoch   int
 }
 
 var (
-	_ ingest.Connector         = (*Connector)(nil)
-	_ ingest.ThreadTracker     = (*Connector)(nil)
-	_ ingest.MessageRenderer   = (*Connector)(nil)
-	_ ingest.Reauthenticator   = (*Connector)(nil)
-	_ ingest.RateLimitObserver = (*Connector)(nil)
-	_ ingest.ConditionReporter = (*Connector)(nil)
-	_ ingest.RequestCounter    = (*Connector)(nil)
+	_ ingest.Connector             = (*Connector)(nil)
+	_ ingest.ThreadTracker         = (*Connector)(nil)
+	_ ingest.MessageRenderer       = (*Connector)(nil)
+	_ ingest.Reauthenticator       = (*Connector)(nil)
+	_ ingest.RateLimitObserver     = (*Connector)(nil)
+	_ ingest.ConditionReporter     = (*Connector)(nil)
+	_ ingest.RequestCounter        = (*Connector)(nil)
+	_ ingest.ConversationSelector  = (*Connector)(nil)
+	_ ingest.ListExclusionReporter = (*Connector)(nil)
 )
 
 // New builds a connector. It sends nothing; the first StartCycle
@@ -81,6 +120,13 @@ func New(cfg Config) (*Connector, error) {
 	for _, id := range cfg.Channels {
 		if err := ident.ValidateComposableNative(id); err != nil {
 			return nil, errors.New("slackconn.New: malformed channel ID in the allowlist")
+		}
+	}
+	for _, list := range [][]string{cfg.DMBotsAdd, cfg.DMBotsOnly} {
+		for _, id := range list {
+			if err := ident.ValidateComposableNative(id); err != nil {
+				return nil, errors.New("slackconn.New: malformed user ID in a DM list")
+			}
 		}
 	}
 	if cfg.ThreadHorizon <= 0 || cfg.ThreadRereadWindow <= 0 || cfg.ThreadRereadWindow > cfg.ThreadHorizon {
@@ -92,6 +138,14 @@ func New(cfg Config) (*Connector, error) {
 		reread:   cfg.ThreadRereadWindow,
 		listed:   map[string]ingest.Conversation{},
 		dir:      newDirectory(),
+
+		dmInclude: cfg.DMInclude,
+		dmBotsAdd: idSet(cfg.DMBotsAdd),
+		dms:       map[string]string{},
+		lookups:   map[string]selectionLookup{},
+	}
+	if cfg.DMBotsOnly != nil {
+		conn.dmBotsOnly = idSet(cfg.DMBotsOnly)
 	}
 	cc := cfg.Client
 	observer := cc.OnRateLimited
@@ -112,6 +166,15 @@ func New(cfg Config) (*Connector, error) {
 	}
 	conn.client = client
 	return conn, nil
+}
+
+// idSet returns ids as a set (never nil).
+func idSet(ids []string) map[string]bool {
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out
 }
 
 // Client returns the connector's Web API client: its request counts,
@@ -151,8 +214,10 @@ func (c *Connector) StartCycle(ctx context.Context) error {
 // Conversations describes every allowlisted conversation with
 // conversations.info, in allowlist order. A conversation Slack reports
 // as a DM or group DM is not listed; one it reports unavailable is
-// listed only if it was listed before, with its last descriptor. Any
-// other failure is instance-wide.
+// listed only if it was listed before, with its last descriptor. Then,
+// with dm_include on, it lists the token owner's 1:1 DMs that the DM
+// rule selects (dms.go), after the channels. Any other failure is
+// instance-wide.
 func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, error) {
 	out := make([]ingest.Conversation, 0, len(c.channels))
 	for _, id := range c.channels {
@@ -184,7 +249,24 @@ func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, e
 		c.mu.Unlock()
 		out = append(out, conv)
 	}
-	return out, nil
+	if !c.dmInclude {
+		return out, nil
+	}
+	skip := make(map[string]bool, len(out))
+	for _, conv := range out {
+		skip[conv.ID] = true
+	}
+	c.mu.Lock()
+	channels := make(map[string]bool, len(c.listed))
+	for id := range c.listed {
+		channels[id] = true
+	}
+	c.mu.Unlock()
+	dms, err := c.selectDMs(ctx, skip, channels)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, dms...), nil
 }
 
 // markUnavailable keeps the cycle's first conversation_unavailable
@@ -209,8 +291,8 @@ func (c *Connector) EndCycle(_ context.Context) error {
 // CycleCondition implements ingest.ConditionReporter: the cycle's first
 // unavailable allowlisted conversation, in allowlist order, as
 // conversation_unavailable with a fixed detail that names no
-// conversation (DetailAllowlistedDM for a DM or group DM, which is never
-// listed; DetailAllowlistedUnavailable for one Slack reports unavailable,
+// conversation (DetailAllowlistedDM for a DM or group DM, which the
+// allowlist never lists; DetailAllowlistedUnavailable for one Slack reports unavailable,
 // listed or not), or nil.
 func (c *Connector) CycleCondition() *ingest.Error {
 	c.mu.Lock()

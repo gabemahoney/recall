@@ -1316,8 +1316,9 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
 // (237ea59) database, a pre-latch (version 8) database, a database
 // before the thread-key index (version 10), one before the thread
-// state (version 11) and one before request accounting (version 12),
-// each with a row in every table it holds, open
+// state (version 11), one before request accounting (version 12) and
+// one before the list warning (version 13), each with a row in every
+// table it holds, open
 // through Open and reach the latest version with exactly a fresh
 // database's tables, every row, rowid, AUTOINCREMENT counter and schema
 // object intact (no table rebuilt; at version 11 the thread-key index
@@ -1338,6 +1339,7 @@ func TestSchema_ForwardMigration(t *testing.T) {
 		{"pre-thread-key-index database (version 10)", cs011Version - 1, csPreThreadTables(), csSeedPreThread, true},
 		{"pre-thread-state database (version 11)", cs011Version, csPreThreadTables(), csSeedPreThread, true},
 		{"pre-request-accounting database (version 12)", cs013Version - 1, csPreAccountingTables(), csSeedPreAccounting, true},
+		{"pre-list-warning database (version 13)", cs014Version - 1, csPreListWarningTables(), csSeedPreListWarning, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2533,10 +2535,10 @@ func TestSchema013_RerunIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestSchema011To013_HeadersDocumentUnenforcedConstraints: each
+// TestSchema011To014_HeadersDocumentUnenforcedConstraints: each
 // migration's header carries a DELIBERATELY UNENFORCED CONSTRAINT entry
 // for every rule the schema leaves to the application.
-func TestSchema011To013_HeadersDocumentUnenforcedConstraints(t *testing.T) {
+func TestSchema011To014_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 	const marker = "DELIBERATELY UNENFORCED CONSTRAINT:"
 	cases := []struct {
 		file  string
@@ -2558,6 +2560,11 @@ func TestSchema011To013_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"rows older than the 60-minute window are deleted",
 			"no column names a conversation, and no request is ever counted per conversation",
 			"a connector_rate_limits row is written only with the instance's health",
+		}},
+		{"014_connector_list_exclusions.sql", []string{
+			"instance is a valid instance name",
+			"poster_id references no posters row",
+			"an instance's rows are written only with its health",
 		}},
 	}
 	ms, err := loadMigrations()
@@ -2591,5 +2598,130 @@ func TestSchema011To013_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migration 014 (the list warning's posters) — SR-2.1, SR-5.3, SR-14.2,
+// SR-14.3.
+//
+// The table, its exact columns and primary key on a fresh database;
+// every CHECK, NOT NULL and key its header lists as schema-enforced, and
+// the rules it leaves to the application; a re-run over its own objects.
+// The forward migration from version 13 with every row intact is
+// TestSchema_ForwardMigration. The health reads and writes are
+// connector_list_exclusions_test.go.
+// ---------------------------------------------------------------------
+
+// The version and table 014 adds.
+const (
+	cs014Version = 14
+	cs014Table   = "connector_list_exclusions"
+)
+
+// csPreListWarningTables lists every non-shadow table a version-13
+// database holds.
+func csPreListWarningTables() []string {
+	tables := append(csPreAccountingTables(), cs013Counts, cs013Limits)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreListWarning writes at least one row into every table of a
+// version-13 database through raw SQL.
+func csSeedPreListWarning(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreAccounting(t, db)
+	csExec(t, db, `INSERT INTO connector_request_counts (instance, method, minute_at, count) VALUES (?, ?, ?, ?)`,
+		csInstance, "test.read", cs013Minute, 3)
+	csExec(t, db, `INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)`, csInstance, cs013Minute)
+}
+
+// TestSchema014_FreshMigrate covers 014 on a fresh database: the table
+// with exactly its documented columns, its primary key, no foreign key
+// (to posters or anything else) and no row, and the latest user_version.
+func TestSchema014_FreshMigrate(t *testing.T) {
+	db := openStoreB(t).DB()
+	if !tableExists(t, db, cs014Table) {
+		t.Fatalf("expected table %q", cs014Table)
+	}
+	if got, want := columnNames(t, db, cs014Table), []string{"instance", "poster_id"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns %v, want %v", cs014Table, got, want)
+	}
+	var pk []string
+	for _, r := range csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+cs014Table+`') WHERE pk > 0 ORDER BY pk`) {
+		pk = append(pk, r[0].(string))
+	}
+	if want := []string{"instance", "poster_id"}; !reflect.DeepEqual(pk, want) {
+		t.Errorf("%s primary key %v, want %v", cs014Table, pk, want)
+	}
+	if fks := csDumpRows(t, db, `SELECT "table" FROM pragma_foreign_key_list('`+cs014Table+`')`); len(fks) != 0 {
+		t.Errorf("%s foreign keys %v, want none", cs014Table, fks)
+	}
+	if n := roCount(t, db, cs014Table); n != 0 {
+		t.Errorf("%s holds %d rows on a fresh database, want 0", cs014Table, n)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema014_Constraints covers what 014's header lists as
+// schema-enforced (one row per instance and poster ID; instance never
+// empty; poster_id starting with the instance name and ':' and having a
+// native part; every column NOT NULL) and what it leaves to the
+// application: a poster with no posters row, an instance with no health
+// row and a malformed native part are not refused by the schema.
+func TestSchema014_Constraints(t *testing.T) {
+	db := openStoreB(t).DB()
+	ins := `INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)`
+	csExec(t, db, ins, csInstance, csPoster)
+	notNull := "NOT NULL constraint failed: " + cs014Table + "."
+	const check = "CHECK constraint failed"
+	csRunCases(t, db, []csCase{
+		{"second row for the same instance and poster", ins, []any{csInstance, csPoster},
+			"UNIQUE constraint failed: connector_list_exclusions.instance, connector_list_exclusions.poster_id"},
+		{"another poster of the instance", ins, []any{csInstance, csPoster2}, ""},
+		{"the same native ID on another instance", ins, []any{csInstanceOther, csInstanceOther + ":" + csPosterNative}, ""},
+		{"empty instance", ins, []any{"", ":" + csPosterNative}, check},
+		{"another instance's poster ID", ins, []any{csInstance, csInstanceOther + ":" + csPosterNative}, check},
+		{"a poster ID of an instance whose name extends it", ins, []any{csInstance, csInstance + "x:" + csPosterNative}, check},
+		{"a native ID alone", ins, []any{csInstance, csPosterNative}, check},
+		{"no native part", ins, []any{csInstance, csInstance + ":"}, check},
+		{"no instance", ins, []any{nil, csPoster2}, notNull + "instance"},
+		{"no poster ID", ins, []any{csInstance, nil}, notNull + "poster_id"},
+		{"a poster with no posters row is not refused", ins, []any{csInstance, csInstance + ":U0SCHEMA09"}, ""},
+		{"an instance with no health row is not refused", ins, []any{csInstanceOther, csInstanceOther + ":U0SCHEMA09"}, ""},
+		{"a malformed native part is not refused", ins, []any{csInstance, csInstance + ":U0 SCHEMA09"}, ""},
+	})
+}
+
+// TestSchema014_RerunIsIdempotent covers a re-run of 014 over its own
+// objects: a database whose user_version was set back to 13 reopens
+// with the table's rows and objects unchanged, and the warning posters
+// read back with the health.
+func TestSchema014_RerunIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	s1 := openStoreBAt(t, dir)
+	if err := s1.UpdateConnectorHealth(ctx, csInstance, HealthUpdate{State: "ok", ReplaceListExcluded: true, ListExcluded: []string{csPoster2, csPoster}}); err != nil {
+		t.Fatalf("UpdateConnectorHealth: %v", err)
+	}
+	csExec(t, s1.DB(), fmt.Sprintf(`PRAGMA user_version = %d`, cs014Version-1))
+	tables := []string{cs014Table}
+	before := csTakeSnapshot(t, s1.DB(), tables)
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close s1: %v", err)
+	}
+
+	s2 := openStoreBAt(t, dir)
+	defer s2.Close()
+	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+	}
+	csAssertPreserved(t, before, csTakeSnapshot(t, s2.DB(), tables))
+	h, err := s2.GetConnectorHealth(ctx, csInstance)
+	if want := []string{csPoster, csPoster2}; err != nil || !reflect.DeepEqual(h.ListExcluded, want) {
+		t.Fatalf("health after the re-run = %+v, %v; want posters %v", h, err, want)
 	}
 }

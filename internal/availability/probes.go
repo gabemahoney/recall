@@ -126,6 +126,12 @@ type ConnectorHealthRecord struct {
 	// no request in that window. They do not depend on Recorded. A
 	// pointer, so the record stays comparable with ==.
 	RequestCounts *[]ConnectorRequestCount
+
+	// DMListExcluded are the poster IDs behind the instance's DM-list
+	// warning, ascending; nil (or empty) when no bot is excluded. Only a
+	// recorded instance has them. A pointer, so the record stays
+	// comparable with ==.
+	DMListExcluded *[]string
 }
 
 // ConnectorProbeResult is the connector-health probe's outcome: the

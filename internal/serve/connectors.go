@@ -8,7 +8,8 @@ package serve
 //
 //   - One goroutine per enabled instance, each running that instance's
 //     Runner.Run loop with the configured cycle_interval, and the
-//     configured backfill_budget and poster_refresh_period as its
+//     configured backfill_budget and poster_refresh_period, and the
+//     deployment's effective membership_max_age, as its
 //     connector.Settings. Disabled instances never run. connector.RunAll
 //     is not used: it recovers no panic.
 //   - Isolation: each goroutine recovers its own panic (b.f74), logs it
@@ -81,7 +82,8 @@ type ConnectorInstanceSettings struct {
 	// interval, and the wait before a failed or panicked loop restarts.
 	CycleInterval time.Duration
 
-	// Settings carries backfill_budget and poster_refresh_period.
+	// Settings carries backfill_budget, poster_refresh_period and the
+	// effective membership_max_age (WithConnectorMembershipMaxAge).
 	Settings connector.Settings
 
 	// BaseURL is the base URL of the source's web API for a connector
@@ -155,6 +157,16 @@ func WithConnectorBaseURL(baseURL string) ConnectorSchedulerOption {
 	return func(s *ConnectorScheduler) { s.baseURL = baseURL }
 }
 
+// WithConnectorMembershipMaxAge sets every instance's
+// Settings.MembershipMaxAge: the deployment's effective
+// membership_max_age (visibility.yaml's value, or its default when unset
+// or absent), which Runtime.StartConnectors passes from
+// rt.Deployment.Config.Visibility. Unset, the instances' value is zero,
+// which the runner takes as core.DefaultMembershipMaxAge.
+func WithConnectorMembershipMaxAge(d time.Duration) ConnectorSchedulerOption {
+	return func(s *ConnectorScheduler) { s.membershipMaxAge = d }
+}
+
 // WithConnectorSecrets sets every instance's SecretStore. Nil keeps
 // the one already set (Runtime.StartConnectors sets one over the
 // secrets file).
@@ -176,6 +188,8 @@ type ConnectorScheduler struct {
 	log       io.Writer
 	baseURL   string
 	secrets   SecretStore
+	// membershipMaxAge is every instance's Settings.MembershipMaxAge.
+	membershipMaxAge time.Duration
 
 	mu      sync.Mutex
 	started bool
@@ -208,6 +222,7 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 			Settings: connector.Settings{
 				BackfillBudget:      cfg.BackfillBudget,
 				PosterRefreshPeriod: cfg.PosterRefreshPeriod,
+				MembershipMaxAge:    s.membershipMaxAge,
 			},
 			BaseURL: s.baseURL,
 			Secrets: s.secrets,
@@ -337,6 +352,9 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 			Channels:           sc.Channels,
 			ThreadHorizon:      sc.ThreadHorizon,
 			ThreadRereadWindow: sc.ThreadRereadWindow,
+			DMInclude:          sc.DMInclude,
+			DMBotsAdd:          sc.DMBotsAdd,
+			DMBotsOnly:         sc.DMBotsOnly,
 			Client: slackconn.ClientConfig{
 				BaseURL:  s.BaseURL,
 				TokenKey: sc.TokenKey,
@@ -408,6 +426,7 @@ func (rt *Runtime) StartConnectors(ctx context.Context, logSink io.Writer, opts 
 	all := append([]ConnectorSchedulerOption{
 		WithConnectorSchedulerLog(logSink),
 		WithConnectorSecrets(&secretsFile{stateDir: rt.stateDir}),
+		WithConnectorMembershipMaxAge(rt.Deployment.Config.Visibility.MembershipMaxAge),
 	}, opts...)
 	sched, err := NewConnectorScheduler(rt.ingestSink, rt.Deployment.Config.Connectors, all...)
 	if err != nil {

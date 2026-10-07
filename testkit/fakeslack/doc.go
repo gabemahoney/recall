@@ -34,7 +34,8 @@
 // `ts`, `thread_ts`, `latest_reply`, `reply_count`, `user`, `bot_id`,
 // `subtype`, `text`, `blocks`, `files`, `user_profile` and `edited`;
 // user `name`, `real_name`, `profile.display_name`, `is_bot` and
-// `deleted`; conversation `name` and the kind flags `is_channel`,
+// `deleted` (`is_bot` omitted for a user whose bot flag is unknown,
+// User.BotFlagAbsent); conversation `name` and the kind flags `is_channel`,
 // `is_group`, `is_private`, `is_im` and `is_mpim`; bot `user_id`.
 //
 //   - Paging: every paged method (history, replies, members,
@@ -122,6 +123,22 @@
 // `bot_id`. A scenario message must name a user or a bot unless it sets
 // Message.Unattributed, so no message loses its author by mistake.
 //
+// DMListScenario is the DM variant (Epic 20): the default scenario plus
+// the token owner's 1:1 DMs with bots in allowlisted channels, with a
+// bot only in a channel tests leave off the allowlist, with a bot whose
+// bot flag is unknown, with an integration-style bot, with a bot meant
+// for dm_bots_add, with a human meant for a list and with a bot meant
+// to be left out of dm_bots_only; a bot in a channel with no DM (a
+// caller roster); the owner's self-DM; a bot-to-bot DM the owner is not
+// in; and a group DM of the owner with two bots. UserDMPartner and
+// DMOwner are its human DM partner and human DM. A 1:1 DM's
+// conversations.members answers its two parties (the owner alone for
+// the self-DM), and its conversation object's `user` is the party who
+// is not the owner (the owner, for the self-DM). The family is opt-in:
+// only a test passing it as Options.Scenario sees it. Each DM holds one
+// message, and a single item is never chunked, so a test that needs a
+// DM's chunks adds messages with Post.
+//
 // # Controls
 //
 // Each control takes the test's tb and fails it on an unknown key, user,
@@ -134,6 +151,8 @@
 //   - HideReply: stop serving a reply, as if deleted, while its root's
 //     `reply_count` and `latest_reply` still count it.
 //   - RenameUser: change a user's display name.
+//   - SetBotFlag: make users.info report a user's `is_bot` true or
+//     false, or omit it (BotFlagTrue, BotFlagFalse, BotFlagAbsent).
 //   - SetUserLookupError, ClearUserLookupError: make users.info fail or
 //     succeed for an ID.
 //   - SetBotLookupError, ClearBotLookupError: the same for bots.info
@@ -171,6 +190,11 @@
 //     oldest, latest, inclusive, ts, user, bot, types) and the HTTP
 //     status and Slack error answered. It never holds a token.
 //   - UsersInfoIDs, UsersInfoAsked: every ID users.info was asked about.
+//     A "never looked up" assertion (a human DM partner, say) reads this
+//     record; pair it with a premise that a lookup it should hold did
+//     happen, so an empty record cannot pass for the wrong reason.
+//   - Request.Types is the `types` a users.conversations request sent,
+//     so a test can check that DM discovery asks for 1:1 DMs only.
 //   - UnknownMethods: every method called that is not served.
 //
 // # Extending
@@ -199,8 +223,9 @@
 //     an existing conversation, a conversation either of those users is
 //     in, or a phase above 1.
 //   - New constants: IDs of the C0EXAMPLE01 shape in a block no other
-//     fixture in the repository uses (this family owns 7x, and 59 for
-//     the absent IDs; check the others by searching the repository);
+//     fixture in the repository uses (this family owns 7x and, for
+//     DMListScenario, 9x except C0EXAMPLE90, and 59 for the absent IDs;
+//     check the others by searching the repository);
 //     names and texts carrying Stem; every new ID in AllIDLiterals.
 //   - A message attribute: add a Message field and render it in wire.
 //   - A control or an injection point: add a Server method that changes

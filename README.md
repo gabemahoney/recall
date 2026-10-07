@@ -85,8 +85,10 @@ The legacy Slack tail streams messages in real time while `recall serve`
 runs, with a one-shot backfill on first start; both require Slack
 credentials. Connector instances declared in `connectors.yaml` at the root of
 the state directory (the `jsonl` kind reads a file in recall's JSONL format;
-the `slack` kind polls a Slack workspace's allowlisted channels with a user
-token from recall's secrets file) run inside `recall serve` on a fixed cycle. Once any instance has been
+the `slack` kind polls a Slack workspace's allowlisted channels, plus the
+token owner's 1:1 DMs with bots in those channels or on its `dm_bots_add` list and
+never group DMs or DMs with other humans, with a user token from recall's
+secrets file) run inside `recall serve` on a fixed cycle. Once any instance has been
 configured, the state directory is a connector deployment: every query,
 annotate and membership read (`recall poster conversations`,
 `recall conversation members`) is scoped to the declared caller by

@@ -107,6 +107,10 @@ const (
 	// ConnectorsConfigRereadWindowOverHorizon: a slack
 	// thread_reread_window longer than the effective thread_horizon.
 	ConnectorsConfigRereadWindowOverHorizon
+	// ConnectorsConfigMalformedUserID: a slack dm_bots_add or
+	// dm_bots_only entry that is not a well-formed native user ID
+	// (ident.ValidateComposableNative).
+	ConnectorsConfigMalformedUserID
 )
 
 // connectorsProblemInfo is a kind's stable code and fixed label.
@@ -137,6 +141,7 @@ var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
 	ConnectorsConfigMalformedTokenKey:       {"malformed_token_key", "token_key not a valid secrets-file key name"},
 	ConnectorsConfigTokenKeyIsAdminKey:      {"token_key_is_admin_key", "token_key names the admin secret's key"},
 	ConnectorsConfigRereadWindowOverHorizon: {"reread_window_over_horizon", "thread_reread_window longer than thread_horizon"},
+	ConnectorsConfigMalformedUserID:         {"malformed_user_id", "malformed user ID"},
 }
 
 // connectorsConfigPrecedence ranks the kinds: when a file has several
@@ -154,6 +159,7 @@ var connectorsConfigPrecedence = []ConnectorsConfigProblem{
 	ConnectorsConfigReservedName,
 	ConnectorsConfigDuplicateName,
 	ConnectorsConfigMalformedChannelID,
+	ConnectorsConfigMalformedUserID,
 	ConnectorsConfigMalformedTokenKey,
 	ConnectorsConfigTokenKeyIsAdminKey,
 	ConnectorsConfigMalformedDuration,

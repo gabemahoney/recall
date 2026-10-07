@@ -58,11 +58,11 @@ package slack
 //
 // # DM / MPDM
 //
-// DM (im) and group-DM (mpim) inputs never produce an ingest.Event.
-// The Slack app manifest omits im:history / mpim:history so this path
-// should be unreachable in production; the guard here is belt-and-
-// suspenders in case a mis-scoped token or a future backfill call ever
-// hands us one.
+// The legacy Slack mapping never produces an ingest.Event from a DM
+// (im) or group-DM (mpim) input. The legacy Socket Mode app's manifest
+// omits im:history / mpim:history so this path should be unreachable
+// in production; the guard here is belt-and-suspenders in case a
+// mis-scoped token or a future backfill call ever hands us one.
 
 import (
 	"encoding/json"
@@ -87,14 +87,16 @@ const (
 	KindPublicChannel ChannelKind = "channel"
 	// KindPrivateChannel is a private group / channel (Slack "group").
 	KindPrivateChannel ChannelKind = "group"
-	// KindDM is a direct message (Slack "im"). Recall never ingests DMs.
+	// KindDM is a direct message (Slack "im"). The legacy Slack mapping
+	// never produces events from DMs.
 	KindDM ChannelKind = "im"
-	// KindGroupDM is a multi-party DM (Slack "mpim"). Never ingested.
+	// KindGroupDM is a multi-party DM (Slack "mpim"). The legacy Slack
+	// mapping never produces events from group DMs.
 	KindGroupDM ChannelKind = "mpim"
 )
 
 // IsDM reports whether a ChannelKind is a DM or group-DM — the two
-// container types recall must never ingest from.
+// container types the legacy Slack mapping never produces events from.
 func (k ChannelKind) IsDM() bool { return k == KindDM || k == KindGroupDM }
 
 // Channel is the minimal context every mapping function needs about

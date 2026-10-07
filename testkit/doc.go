@@ -139,6 +139,26 @@
 // stops that serve and starts a new one over the same state directory,
 // fake and secrets file. Both take additive options for later Epics.
 //
+// DM tests (the file comment's "DMs" section has the details) run the
+// fake's DM family with SlackDMListFake as Fake and the DM keys as
+// SlackInstanceOption values. RestartWithInstance, on either harness,
+// restarts with a replaced instance (a bot dropped from dm_bots_only,
+// say); SlackConversationRequests counts the fake's requests per
+// conversation, to show a DM is or is no longer polled; the fake's
+// UsersInfoIDs is the users.info record; SlackHarness.LexicalAs reads
+// in process as any caller. The DM caller roster (slack_dm_roster.go:
+// SlackDMRoster and its SlackDMRosterEntry values, SlackDMRosterInstance,
+// SlackDMRosterDMs, SlackDMRosterConversations, SlackDMVisibility, which
+// lists the owner in human_callers and sets membership_max_age, and
+// SlackDMToken, SlackPosterID, SlackConversationRef and RosterCaller on
+// both harnesses) computes each caller's expected conversations from
+// the fake's constants. Slack DM visibility is asserted through Epic
+// 13's per-path runners on SlackServe's ServeHarness. Stale membership
+// is prepared on the injected clock, never by waiting: start the
+// harness on SlackPrepareClock(span), cycle and advance it by at most
+// span in total, then SlackHarness.ServeState serves the prepared state
+// over the same fake, each snapshot keeping the age it reached.
+//
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
 // connector contract over Go values, and ConnectorRig wires the
@@ -150,7 +170,9 @@
 // (SetRateLimit), a cycle condition (SetCondition) and request counts
 // (WithFakeRequestCounts, AddRequests; CountedRequests totals every
 // request counted, taken or not); FakeReauthConnector
-// (NewFakeReauthConnector) adds the re-authentication hook, and
+// (NewFakeReauthConnector) adds the re-authentication hook,
+// FakeSelectingConnector (NewFakeSelectingConnector) adds the selection
+// view hook (ingest.ConversationSelector) and records every view, and
 // SetCallHook lets a test read state in the middle of a cycle.
 //
 // # The connectors.yaml fixture family
@@ -168,16 +190,21 @@
 // one slack instance (ConnectorsInstanceWork, the fake Slack Web API's
 // public and private channels, SecretsTokenKey) changed by additive
 // SlackInstanceOption values (SlackChannels, SlackTokenKey,
-// SlackThreadHorizon, SlackThreadRereadWindow, SlackDisabled,
-// SlackCycleInterval, and SlackExtra for keys a later Epic adds), and
-// SlackInstanceSpec renders any other slack entry.
+// SlackThreadHorizon, SlackThreadRereadWindow, SlackDMInclude,
+// SlackDMBotsAdd, SlackDMBotsOnly (none given renders []: set and
+// empty), SlackDisabled, SlackCycleInterval, and SlackExtra for keys a
+// later Epic adds), and SlackInstanceSpec renders any other slack entry.
 // Every invalid variant is available by name as a ConnectorsInvalid*
 // builder, one per file-level config.ConnectorsConfigProblem kind plus
 // an unknown key inside an entry and one per slack-key rule (no
 // token_key, a malformed channel ID, a malformed or admin token_key, a
 // malformed thread_horizon, a non-positive thread_reread_window, and
-// thread_reread_window longer than thread_horizon), and all of
-// them are listed by AllConnectorsInvalidFixtures. Each records the
+// thread_reread_window longer than thread_horizon, a malformed
+// dm_bots_add entry), and all of them are listed by
+// AllConnectorsInvalidFixtures. Every DM-key invalid variant, one per
+// validation class (ConnectorsInvalidSlackDM*, and
+// ConnectorsInvalidJSONLDMKey for a DM key in a jsonl entry), is listed
+// by AllConnectorsInvalidSlackDMFixtures. Each records the
 // Problem and schema Key config reports for it and the Planted values
 // no error or status text may contain (registered in the SR-10.1
 // deny-set as AllConnectorsFixtureLiterals). The missing-file-over-

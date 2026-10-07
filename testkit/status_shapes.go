@@ -440,7 +440,34 @@ const (
 	// the last 60 minutes, keys RequestCountKeys. Absent for every other
 	// audience and when the instance sent nothing in the window.
 	ConnectorFieldRequestCounts = "request_counts"
+	// ConnectorFieldDMListWarning is the DM-list warning (SR-5.3,
+	// SR-14.2): present, for every caller, only when an operator's DM
+	// list leaves out at least one bot whose DM would otherwise be
+	// included; keys DMListWarningKeys, or DMListWarningKeysAdmin for
+	// admin.
+	ConnectorFieldDMListWarning = "dm_list_warning"
 )
+
+// DM-list warning field names (the object at
+// ConnectorFieldDMListWarning). Match the json tags on
+// internal/availability.ConnectorDMListWarning.
+const (
+	// DMListWarningFieldBotCount is the number of bots left out, which
+	// every caller sees.
+	DMListWarningFieldBotCount = "bot_count"
+	// DMListWarningFieldPosterIDs are the left-out bots' poster IDs,
+	// admin-only: absent for every other audience, disabled mode
+	// included, because naming them would reveal that those DMs exist.
+	DMListWarningFieldPosterIDs = "poster_ids"
+)
+
+// DMListWarningKeys is the DM-list warning's key set for every caller
+// but admin: the count alone.
+var DMListWarningKeys = []string{DMListWarningFieldBotCount}
+
+// DMListWarningKeysAdmin is admin's DM-list warning key set: the count
+// and the poster IDs.
+var DMListWarningKeysAdmin = StatusKeysWith(DMListWarningKeys, DMListWarningFieldPosterIDs)
 
 // Request-count entry field names (one entry of
 // ConnectorFieldRequestCounts). Match the json tags on
@@ -528,6 +555,13 @@ var (
 	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRequestCounts)
 	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
 	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldRequestCounts)
+
+	// ConnectorKeysSlackDMListWarning is ConnectorKeysSlackSucceeded
+	// with the DM-list warning, which every caller sees (its inner keys
+	// are DMListWarningKeys); ConnectorKeysSlackDMListWarningAdmin adds
+	// the admin-only request block (inner keys DMListWarningKeysAdmin).
+	ConnectorKeysSlackDMListWarning      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldDMListWarning)
+	ConnectorKeysSlackDMListWarningAdmin = StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldRequestCounts)
 )
 
 // Connector ingest-path reasons (SR-14.3), matching
@@ -579,6 +613,18 @@ var ConnectorTableColumnsThreadWindows = StatusKeysWith(ConnectorTableColumns, "
 // table that follows the connector table when some entry carries
 // request counts: one row per instance and method.
 var ConnectorRequestTableColumns = []string{"CONNECTOR", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
+
+// ConnectorTableColumnsDMListWarning is the connector table header when
+// some entry carries a DM-list warning (a Slack instance):
+// ConnectorTableColumnsThreadWindows, then the warning's bot count
+// (ConnectorTableEmptyCell for an entry with none). Every caller's table
+// has it; a table with no warning keeps its columns.
+var ConnectorTableColumnsDMListWarning = StatusKeysWith(ConnectorTableColumnsThreadWindows, "DM_LIST_WARNING_BOTS")
+
+// ConnectorDMListTableColumns is the header of the admin-only DM-list
+// table that follows the request table when some warning carries poster
+// IDs: one row per instance and excluded bot's poster ID.
+var ConnectorDMListTableColumns = []string{"CONNECTOR", "DM_LIST_EXCLUDED_POSTER"}
 
 // Supervisor heartbeat verdict wire values.
 const (

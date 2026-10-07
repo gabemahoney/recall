@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
@@ -514,6 +516,24 @@ func writeLoadVisibility(tb testing.TB, stateDir string, f *VisibilityFixture) {
 	if err := f.WriteTo(stateDir); err != nil {
 		tb.Fatalf("testkit.Load: visibility fixture %q: %v", f.Name, err)
 	}
+}
+
+// withMembershipMaxAge returns s with MembershipMaxAge filled in as serve
+// fills it (serve.WithConnectorMembershipMaxAge), when s leaves it zero:
+// the membership_max_age of stateDir's visibility.yaml, or
+// config.DefaultMembershipMaxAge when the file is absent, leaves it
+// unset or is invalid (serve would not start then; the in-process
+// harnesses still run cycles). Call it after writeLoadVisibility. Shared
+// by the JSONL and Slack paths.
+func withMembershipMaxAge(s connector.Settings, stateDir string) connector.Settings {
+	if s.MembershipMaxAge != 0 {
+		return s
+	}
+	s.MembershipMaxAge = config.DefaultMembershipMaxAge
+	if vis, err := config.ReadVisibilityConfig(stateDir); err == nil && vis.MembershipMaxAge > 0 {
+		s.MembershipMaxAge = vis.MembershipMaxAge
+	}
+	return s
 }
 
 // loadBackends are the embedder, embed worker and chunker seam Load

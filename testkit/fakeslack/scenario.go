@@ -174,6 +174,101 @@ func DefaultScenario() Scenario {
 	}
 }
 
+// DMListScenario returns DefaultScenario extended with the DM family
+// (Epic 20, SR-18.4), for tests of which of the token owner's 1:1 DMs a
+// connector includes. Allowlisted channels are ChannelPublic and
+// ChannelPrivate; ChannelOffAllowlist is left off.
+//
+//   - users (bots unless noted), each with a 1:1 DM with UserOwner
+//     except UserDMBotRoster: UserDMBotPublic (in ChannelPublic),
+//     UserDMBotPrivate (in ChannelPrivate), UserDMBotOffAllowlist (only
+//     in ChannelOffAllowlist), UserDMBotUnknownFlag (in ChannelPublic,
+//     no `is_bot`), UserDMBotIntegration (in no channel, its profile
+//     naming BotDMIntegration), UserDMBotAdd (in no channel),
+//     UserDMNonBot (a human in no channel), UserDMBotOnlyExcluded (in
+//     ChannelPublic), UserDMBotRoster (in ChannelPublic, no DM);
+//   - bot: BotDMIntegration, whose bots.info reports
+//     UserDMBotIntegration;
+//   - conversations: the partners' DMs (DMBotPublic … DMBotOnlyExcluded),
+//     the owner's self-DM DMSelf, the bot-to-bot DM DMBotToBot (the owner
+//     is not a party), and the group DM GroupDMBots (the owner with
+//     UserDMBotPublic and UserDMBotPrivate);
+//   - phase 0: one message in each, MsgDMBotPublic … MsgGroupDMBots,
+//     carrying its conversation's token.
+//
+// DefaultScenario's human DM (DMOwner with UserDMPartner) and group DM
+// (GroupDMOwner) are unchanged. No later phase is added.
+func DMListScenario() Scenario {
+	sc := DefaultScenario()
+	bot := func(id, username, display string) User {
+		return User{ID: id, Username: username, DisplayName: display, IsBot: true}
+	}
+	unknownFlag := bot(UserDMBotUnknownFlag, DMBotUnknownFlagUsername, DMBotUnknownFlagDisplay)
+	unknownFlag.BotFlagAbsent = true
+	integration := bot(UserDMBotIntegration, DMBotIntegrationUsername, DMBotIntegrationDisplay)
+	integration.BotID = BotDMIntegration
+	sc.Users = append(sc.Users,
+		bot(UserDMBotPublic, DMBotPublicUsername, DMBotPublicDisplayName),
+		bot(UserDMBotPrivate, DMBotPrivateUsername, DMBotPrivateDisplayName),
+		bot(UserDMBotOffAllowlist, DMBotOffAllowlistUsername, DMBotOffAllowlistDisplay),
+		unknownFlag,
+		integration,
+		bot(UserDMBotAdd, DMBotAddUsername, DMBotAddDisplayName),
+		User{ID: UserDMNonBot, Username: DMNonBotUsername, DisplayName: DMNonBotDisplayName},
+		bot(UserDMBotOnlyExcluded, DMBotOnlyExcludedUsername, DMBotOnlyExcludedDisplay),
+		bot(UserDMBotRoster, DMBotRosterUsername, DMBotRosterDisplayName),
+	)
+	sc.Bots = append(sc.Bots, Bot{ID: BotDMIntegration, Name: BotDMIntegrationName, UserID: UserDMBotIntegration})
+
+	inChannel := map[string][]string{
+		ChannelPublic:       {UserDMBotPublic, UserDMBotUnknownFlag, UserDMBotOnlyExcluded, UserDMBotRoster},
+		ChannelPrivate:      {UserDMBotPrivate},
+		ChannelOffAllowlist: {UserDMBotOffAllowlist},
+	}
+	for i := range sc.Conversations {
+		c := &sc.Conversations[i]
+		c.Members = append(c.Members, inChannel[c.ID]...)
+	}
+
+	dm := func(id string, members ...string) Conversation {
+		return Conversation{ID: id, Kind: KindIM, Members: members}
+	}
+	sc.Conversations = append(sc.Conversations,
+		dm(DMBotPublic, UserOwner, UserDMBotPublic),
+		dm(DMBotPrivate, UserOwner, UserDMBotPrivate),
+		dm(DMBotOffAllowlist, UserOwner, UserDMBotOffAllowlist),
+		dm(DMBotUnknownFlag, UserOwner, UserDMBotUnknownFlag),
+		dm(DMBotIntegration, UserOwner, UserDMBotIntegration),
+		dm(DMBotAdd, UserOwner, UserDMBotAdd),
+		dm(DMNonBot, UserOwner, UserDMNonBot),
+		dm(DMBotOnlyExcluded, UserOwner, UserDMBotOnlyExcluded),
+		dm(DMSelf, UserOwner, UserOwner),
+		dm(DMBotToBot, UserDMBotPublic, UserDMBotPrivate),
+		Conversation{ID: GroupDMBots, Name: GroupDMBotsName, Kind: KindMPIM,
+			Members: []string{UserOwner, UserDMBotPublic, UserDMBotPrivate}},
+	)
+
+	msg := func(key MessageKey, channel, token, user string) Message {
+		return Message{Key: key, Channel: channel, Offset: -12 * hour, User: user, Text: text(token, key)}
+	}
+	integrationMsg := Message{Key: MsgDMBotIntegration, Channel: DMBotIntegration, Offset: -12 * hour,
+		BotID: BotDMIntegration, Subtype: SubtypeBotMessage, Text: text(TokenDMBotIntegration, MsgDMBotIntegration)}
+	sc.Messages = append(sc.Messages,
+		msg(MsgDMBotPublic, DMBotPublic, TokenDMBotPublic, UserDMBotPublic),
+		msg(MsgDMBotPrivate, DMBotPrivate, TokenDMBotPrivate, UserDMBotPrivate),
+		msg(MsgDMBotOffAllowlist, DMBotOffAllowlist, TokenDMBotOffAllowlist, UserDMBotOffAllowlist),
+		msg(MsgDMBotUnknownFlag, DMBotUnknownFlag, TokenDMBotUnknownFlag, UserDMBotUnknownFlag),
+		integrationMsg,
+		msg(MsgDMBotAdd, DMBotAdd, TokenDMBotAdd, UserDMBotAdd),
+		msg(MsgDMNonBot, DMNonBot, TokenDMNonBot, UserDMNonBot),
+		msg(MsgDMBotOnlyExcluded, DMBotOnlyExcluded, TokenDMBotOnlyExcluded, UserDMBotOnlyExcluded),
+		msg(MsgDMSelf, DMSelf, TokenDMSelf, UserOwner),
+		msg(MsgDMBotToBot, DMBotToBot, TokenDMBotToBot, UserDMBotPublic),
+		msg(MsgGroupDMBots, GroupDMBots, TokenGroupDMBots, UserDMBotPublic),
+	)
+	return sc
+}
+
 // AttributionScenario returns DefaultScenario extended with the
 // attribution family (Epic 19, SR-5.5), for tests of how a message's
 // author is resolved when it is not a plain user post:

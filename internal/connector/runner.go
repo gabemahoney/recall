@@ -8,7 +8,7 @@
 // Each cycle of one instance does, in this order:
 //
 //  1. StartCycle, then Conversations: the listed conversations become
-//     the instance's included set. Then, for every included
+//     the instance's included set (see "Selection"). Then, for every included
 //     conversation (ascending ID), a membership refresh; then a poster
 //     refresh: a full refresh (ingest.PosterRequest with All set and
 //     every poster recall knows for the instance) when the poster
@@ -31,6 +31,23 @@
 // A page whose cursor equals the one it was fetched from is no
 // progress, whatever it holds: its messages are stored, and that
 // conversation is fetched no further this cycle.
+//
+// # Selection
+//
+// A connector that implements ingest.ConversationSelector is handed,
+// each cycle between StartCycle and Conversations, the selection view
+// (ingest.SelectionView): core's read of the instance's fresh current
+// members and their stored bot flags, judged on the core clock under
+// Settings.MembershipMaxAge. A view that cannot be built fails the cycle
+// as a failed Conversations does.
+//
+// A successful listing is the instance's included set exactly
+// (core.ConnectorInstance.SyncConversations): a conversation it omits is
+// no longer included, so it gets no membership refresh, poll or
+// backfill, and nothing of it is deleted (items, posters, names,
+// membership rows, snapshot state, cursor, thread state); its snapshot
+// ages out. Listed again, it is included again and resumes from its
+// stored cursor. A failed listing changes no included flag.
 //
 // # Cursors and catch-up
 //
@@ -63,11 +80,14 @@
 // against that conversation and the others continue. A Membership
 // failure that comes with a partial report applies the report's rows
 // and records the snapshot attempt as failed (see ingest.Connector).
-// An instance-wide failure (StartCycle, Conversations, the poster
-// refresh, EndCycle) is recorded as the instance's health; the first
-// one in a cycle wins. A StartCycle or Conversations failure also
-// records a failed membership snapshot for every included
-// conversation, leaves membership rows unchanged and ends the cycle.
+// An instance-wide failure (StartCycle, the selection view's build,
+// Conversations, the poster refresh, EndCycle) is recorded as the
+// instance's health; the first one in a cycle wins. A StartCycle,
+// selection view or Conversations failure also records a failed
+// membership snapshot for every included conversation, leaves
+// membership rows and included flags unchanged and ends the cycle. A
+// selection view that cannot be built (core's read of it failed) is
+// class internal.
 // Instances are independent: each has its own Runner, and one
 // instance's failure never reaches another.
 //
@@ -79,6 +99,18 @@
 // still counts as successful, so it never makes the ingest path not
 // operational (SR-4.3: a failure in one conversation never stops the
 // others).
+//
+// # List warning (SR-5.3)
+//
+// A connector that implements ingest.ListExclusionReporter is asked,
+// after EndCycle of a cycle whose listing succeeded and was recorded,
+// for the partners its listing left out only because an
+// operator-configured list does not name them. The cycle's health write
+// replaces the instance's stored list warning with them (as poster IDs
+// composed by core; none clears it). A cycle whose listing failed, or
+// that did not list (a StartCycle failure, a selection view that could
+// not be built, a wait to retry authentication), keeps the stored
+// warning. The partners are never logged and never reach health detail.
 //
 // # Health state
 //
@@ -182,6 +214,13 @@ type Settings struct {
 	// PosterRefreshPeriod is how often a full poster refresh runs.
 	// Zero means every cycle. Must not be negative.
 	PosterRefreshPeriod time.Duration
+	// MembershipMaxAge is the deployment's effective membership_max_age:
+	// how old a conversation's last successful membership snapshot may
+	// be, on the core clock, for the selection view
+	// (ingest.SelectionView) to count its members. It is used only for a
+	// connector that implements ingest.ConversationSelector. Zero means
+	// core.DefaultMembershipMaxAge. Must not be negative.
+	MembershipMaxAge time.Duration
 }
 
 // Option tunes NewRunner.
@@ -264,8 +303,11 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	if conn == nil {
 		return nil, errors.New("connector.NewRunner: nil connector")
 	}
-	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 {
-		return nil, errors.New("connector.NewRunner: backfill budget and poster refresh period must not be negative")
+	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 || s.MembershipMaxAge < 0 {
+		return nil, errors.New("connector.NewRunner: backfill budget, poster refresh period and membership maximum age must not be negative")
+	}
+	if s.MembershipMaxAge == 0 {
+		s.MembershipMaxAge = core.DefaultMembershipMaxAge
 	}
 	// The instance composes external IDs as the connector does, so the
 	// message path finds a reply's stored thread root (SR-4.5).
@@ -310,8 +352,10 @@ type CycleReport struct {
 	// cycle. It decides the recorded health state.
 	InstanceError error
 	// Aborted reports that the cycle ended early: an instance-wide
-	// failure of StartCycle or Conversations, an auth failure (or a
-	// cycle waiting to retry authentication), or the context ending.
+	// failure of StartCycle or Conversations, a selection view that
+	// could not be built (class internal; no included flag changes), an
+	// auth failure (or a cycle waiting to retry authentication), or the
+	// context ending.
 	Aborted bool
 	// Conversations are the included conversations' IDs, ascending.
 	Conversations []string
@@ -339,6 +383,14 @@ type CycleReport struct {
 	// Condition is the connector's cycle condition
 	// (ingest.ConditionReporter), or nil. It does not fail the cycle.
 	Condition error
+	// ListExclusionsTaken reports that the cycle took the connector's
+	// list exclusions (ingest.ListExclusionReporter): the connector
+	// implements it and the cycle's listing succeeded. The cycle's health
+	// then replaces the stored list warning with ListExcluded, the native
+	// poster IDs the connector reported; otherwise the stored warning is
+	// kept and ListExcluded is nil.
+	ListExclusionsTaken bool
+	ListExcluded        []string
 	// RateLimited reports that the cycle met a rate limit.
 	RateLimited bool
 	// AuthWaiting reports that the cycle did not reach the connector's
@@ -401,13 +453,13 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.abort(ctx, &rep, err)
 		return rep
 	}
-	convs, err := r.conn.Conversations(ctx)
+	convs, err := r.listConversations(ctx)
 	if err == nil {
 		err = r.ci.SyncConversations(ctx, convs)
 	}
 	if err != nil {
 		r.abort(ctx, &rep, err)
-		r.endCycle(ctx, &rep)
+		r.endCycle(ctx, &rep, false)
 		return rep
 	}
 	ids := make([]string, 0, len(convs))
@@ -457,7 +509,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.backfill(ctx, &rep, ids, backfillDone, cursors)
 	}
 
-	r.endCycle(ctx, &rep)
+	r.endCycle(ctx, &rep, true)
 	if ctx.Err() != nil {
 		rep.Aborted = true
 		return rep
@@ -475,6 +527,22 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	r.recordHealth(ctx, &rep, state)
 	return rep
+}
+
+// listConversations asks the connector for its included conversations.
+// A connector that implements ingest.ConversationSelector is first
+// handed this cycle's selection view, built at the core clock's now
+// under Settings.MembershipMaxAge; when the view cannot be built,
+// neither is called and the error is the listing's.
+func (r *Runner) listConversations(ctx context.Context) ([]ingest.Conversation, error) {
+	if sel, ok := r.conn.(ingest.ConversationSelector); ok {
+		view, err := r.ci.SelectionView(ctx, r.settings.MembershipMaxAge)
+		if err != nil {
+			return nil, err
+		}
+		sel.UseSelectionView(view)
+	}
+	return r.conn.Conversations(ctx)
 }
 
 // stopped reports that the cycle's work must stop: its context ended,
@@ -644,8 +712,11 @@ func (r *Runner) abort(ctx context.Context, rep *CycleReport, err error) {
 }
 
 // endCycle calls EndCycle and records its failure as instance-wide,
-// then takes the connector's cycle condition (ingest.ConditionReporter).
-func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
+// then takes the connector's cycle condition (ingest.ConditionReporter)
+// and, when listed reports that the cycle's listing succeeded and was
+// recorded, its list exclusions (ingest.ListExclusionReporter), which
+// recordHealth writes.
+func (r *Runner) endCycle(ctx context.Context, rep *CycleReport, listed bool) {
 	if err := r.conn.EndCycle(ctx); err != nil {
 		r.instanceError(rep, err)
 	}
@@ -654,6 +725,10 @@ func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
 			rep.Condition = c
 			r.noteError(rep, c)
 		}
+	}
+	if lr, ok := r.conn.(ingest.ListExclusionReporter); ok && listed {
+		rep.ListExclusionsTaken = true
+		rep.ListExcluded = lr.ListExcluded()
 	}
 }
 
@@ -664,11 +739,19 @@ func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
 // class and detail; else state, or rate_limited in place of ok when the
 // cycle met a rate limit. A cycle with no instance-wide failure is a
 // successful cycle. The rate-limited flag is the cycle's, whatever the
-// state.
+// state. The list warning is replaced only when the cycle took the
+// connector's list exclusions (CycleReport.ListExclusionsTaken), whatever
+// the state; otherwise the stored one is kept.
 func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state string) {
 	limited, limit := r.limitState()
 	rep.RateLimited = limited
-	h := core.HealthReport{State: state, FullPosterRefresh: rep.PosterRefresh == PosterRefreshFull, RateLimited: limited}
+	h := core.HealthReport{
+		State:               state,
+		FullPosterRefresh:   rep.PosterRefresh == PosterRefreshFull,
+		RateLimited:         limited,
+		ReplaceListExcluded: rep.ListExclusionsTaken,
+		ListExcluded:        rep.ListExcluded,
+	}
 	switch {
 	case rep.InstanceError != nil:
 		h.State = string(ingest.ClassOf(rep.InstanceError))

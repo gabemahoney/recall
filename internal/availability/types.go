@@ -501,6 +501,27 @@ type ConnectorStatus struct {
 	// audience. Absent when the instance sent no request in the window,
 	// or its connector does not count requests.
 	RequestCounts []ConnectorRequestCount `json:"request_counts,omitempty"`
+
+	// DMListWarning is the instance's DM-list warning (SR-5.3): an
+	// operator-configured list leaves out bots whose DM with the token
+	// owner would otherwise be included. Every caller sees it and its bot
+	// count; the poster IDs inside are admin-only (SR-14.2). Absent when
+	// no bot is excluded.
+	DMListWarning *ConnectorDMListWarning `json:"dm_list_warning,omitempty"`
+}
+
+// ConnectorDMListWarning is one instance's DM-list warning (SR-5.3): the
+// bots its last successful conversation listing left out only because an
+// operator-configured list does not name them.
+type ConnectorDMListWarning struct {
+	// BotCount is the number of bots excluded, at least 1.
+	BotCount int `json:"bot_count"`
+
+	// PosterIDs are the excluded bots' poster IDs, ascending. Admin-only
+	// (SR-14.2), because naming them would reveal that those DMs exist:
+	// core's status scoping removes them for every other audience,
+	// disabled mode included (the key is absent).
+	PosterIDs []string `json:"poster_ids,omitempty"`
 }
 
 // ConnectorRequestCount is one instance's request figures for one source

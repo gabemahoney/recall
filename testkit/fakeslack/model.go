@@ -67,7 +67,24 @@ type User struct {
 	Deleted     bool
 	// BotID is `profile.bot_id` for a bot user; "" otherwise.
 	BotID string
+	// BotFlagAbsent omits `is_bot` from the users.info record, so the
+	// user's bot flag is unknown; IsBot is then ignored.
+	BotFlagAbsent bool
 }
+
+// BotFlag is a user's bot flag as users.info reports it, set by
+// Server.SetBotFlag.
+type BotFlag int
+
+// Bot flags. The zero value is no flag and is refused.
+const (
+	// BotFlagFalse reports `is_bot` false.
+	BotFlagFalse BotFlag = iota + 1
+	// BotFlagTrue reports `is_bot` true.
+	BotFlagTrue
+	// BotFlagAbsent omits `is_bot` (User.BotFlagAbsent).
+	BotFlagAbsent
+)
 
 // Bot is one bot as bots.info reports it.
 type Bot struct {
@@ -79,8 +96,9 @@ type Bot struct {
 }
 
 // Conversation is one conversation of any kind. Members are user IDs;
-// a 1:1 DM's members are its two parties. Name is empty for a 1:1 DM,
-// as in Slack.
+// a 1:1 DM's members are its two parties, so it lists exactly two: two
+// users, or one user twice for that user's self-DM (served as one
+// member). Name is empty for a 1:1 DM, as in Slack.
 type Conversation struct {
 	ID       string
 	Name     string
@@ -271,8 +289,9 @@ func newState(sc Scenario, anchor time.Time) (*state, error) {
 		if c.Kind.TypeName() == "" {
 			return nil, fmt.Errorf("conversation %q: unknown kind %d", c.ID, int(c.Kind))
 		}
+		// Two parties: two users, or one user twice for a self-DM.
 		if c.Kind == KindIM && len(c.Members) != 2 {
-			return nil, fmt.Errorf("conversation %q: a 1:1 DM has exactly two members, got %d", c.ID, len(c.Members))
+			return nil, fmt.Errorf("conversation %q: a 1:1 DM lists exactly two parties (one user twice for a self-DM), got %d", c.ID, len(c.Members))
 		}
 		cs := &convState{Conversation: c, members: map[string]bool{}}
 		for _, m := range c.Members {

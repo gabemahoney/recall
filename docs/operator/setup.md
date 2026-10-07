@@ -1200,7 +1200,10 @@ Each entry under `instances` takes:
 | `kind` | Yes | `jsonl` or `slack`. Any other kind is refused. |
 | `enabled` | No | `true` or `false`. Default `true`. A disabled instance is not run and not shown in status, but it is still configured. |
 | `path` | Yes, for `jsonl` | Absolute path of the JSONL file. A path that does not exist is accepted: the instance reports `source_unavailable` until the file appears. |
-| `channels` | No, `slack` only | The channel allowlist: a list of Slack channel IDs, such as `C0EXAMPLE01`. The instance reads exactly these channels and discovers no other. An ID may not contain `:`; a repeated ID counts once. Absent or `[]` reads nothing. |
+| `channels` | No, `slack` only | The channel allowlist: a list of Slack channel IDs, such as `C0EXAMPLE01`. The instance reads exactly these channels and discovers no other. An ID may not contain `:`; a repeated ID counts once. Absent, `[]` or no value reads no channel; the owner's DMs with bots on `dm_bots_add` can still be read. |
+| `dm_include` | No, `slack` only | `true` or `false`. Default `true`. Whether the token owner's 1:1 DMs with qualifying bots are read at all ([DMs with bots](#dms-with-bots)). With `false`, no DM is read and the two lists below have no effect. |
+| `dm_bots_add` | No, `slack` only | A list of Slack user IDs, such as `U0EXAMPLE01`: bots whose DM with the token owner qualifies even when they are in no allowlisted channel. A repeated ID counts once. |
+| `dm_bots_only` | No, `slack` only | A list of Slack user IDs, as `dm_bots_add`. When present, only these bots' DMs can be read; `[]` is present and admits no bot. Absent means no such limit. |
 | `token_key` | Yes, for `slack` | The secrets-file key that holds the instance's user token ([Step 2](#step-2-install-the-app-and-store-the-token)). A key name, never the token: an ASCII letter or `_` followed by letters, digits and `_`, and never `admin_secret`. |
 | `thread_horizon` | No, `slack` only | Go duration. Default `720h` (30 days). Thread replies are tracked only for parents newer than it ([Thread replies](#thread-replies-the-horizon-and-d)). |
 | `thread_reread_window` | No, `slack` only | Go duration, D. Default equal to the effective `thread_horizon`. Each cycle re-reads the newest D for new thread replies. Never longer than `thread_horizon`. |
@@ -1208,7 +1211,9 @@ Each entry under `instances` takes:
 Any other key, at the top level or in an entry, is refused, and so is a key
 of one kind in an entry of the other.
 
-A `slack` instance `work` reading one channel, with the defaults written out:
+A `slack` instance `work` reading one channel, with the thread defaults written
+out (the DM keys are left out, so the owner's DMs with that channel's bots
+are also read):
 
 ```yaml
 instances:
@@ -1225,9 +1230,13 @@ instances:
 defaults. A `thread_reread_window` longer than `thread_horizon` is refused
 (`reread_window_over_horizon`), as is a `token_key` that is not a valid key
 name (`malformed_token_key`) or names the admin secret's key
-(`token_key_is_admin_key`), and a `channels` entry that is not a valid ID
-(`malformed_channel_id`). The app and the token come first:
-[The Slack connector](#3f-the-slack-connector).
+(`token_key_is_admin_key`), a `channels` entry that is not a valid ID
+(`malformed_channel_id`), a `dm_bots_add` or `dm_bots_only` entry
+that is not a valid user ID (`malformed_user_id`), and a `dm_include`,
+`dm_bots_add` or `dm_bots_only` key written with no value
+(`empty_value`). The DM keys are left out above, so they take their
+defaults (`dm_include: true`, no lists); [DMs with bots](#dms-with-bots) shows them in use. The app and
+the token come first: [The Slack connector](#3f-the-slack-connector).
 
 ### Instance names are permanent
 
@@ -2137,7 +2146,8 @@ recall query "<token>" --mode lexical --principal work:U0EXAMPLE01 --state-dir <
 ## 3f. The Slack connector
 
 A `kind: slack` instance reads the channels on its allowlist from one Slack
-workspace. It polls the Slack Web API with a user token of a recall-owned
+workspace and, unless turned off, the token owner's 1:1 DMs with qualifying
+bots ([DMs with bots](#dms-with-bots)). It polls the Slack Web API with a user token of a recall-owned
 internal Slack app, and it only reads: it writes nothing back to Slack. The
 engineer-facing rules are in the
 [ingester architecture](../architecture/ingester.md#1k-the-slack-connector).
@@ -2248,8 +2258,10 @@ instances:
 ```
 
 A channel's ID is shown at the bottom of the channel's details in Slack.
-Nothing in the config names a user: the token's owner is learnt from Slack
-when the instance authenticates. Restart serve
+Nothing in the config names the token's owner: it is learnt from Slack
+when the instance authenticates. With no DM key written, the instance
+also reads the owner's DMs with bots in its allowlisted channels
+([DMs with bots](#dms-with-bots)). Restart serve
 ([The restart rule](#the-restart-rule)):
 
 ```
@@ -2262,6 +2274,97 @@ and `recall status --state-dir <serve.state_dir>` shows the instance as
 `backfilling` until every channel's history is read, then `ok`. A channel
 the token's owner cannot read shows as `conversation_unavailable` while the
 other channels are read.
+
+### DMs with bots
+
+With `dm_include` on (the default), the instance also reads the token
+owner's 1:1 DMs with bots. A DM is read only when its other party:
+
+1. is a current member of an allowlisted channel, or is on `dm_bots_add`;
+2. is on `dm_bots_only`, when that key is present; and
+3. is reported by Slack as a bot. A user whose bot flag is unknown is not
+   a bot.
+
+So the bots whose DMs are read are (the bots in an allowlisted channel plus
+`dm_bots_add`) limited to `dm_bots_only` when it is present. Nothing else
+is ever read: not group DMs, not DMs between bots (the token owner is not
+in them), not the owner's DMs with humans or with themselves, and not a DM
+with a bot that fails a condition. Those DMs leave no record in recall: no
+conversation, no membership and no poster. DM selection never looks up in
+Slack a human the owner DMs who is in no allowlisted channel and on no list;
+that human leaves no poster record unless they are a member, author or
+mention in an included conversation.
+
+A DM's members are exactly the token owner and the bot, so under
+[`visibility.yaml`](#3d-visibilityyaml) the bot sees its own DM, the token
+owner sees it when listed in `human_callers`, and admin sees it. A grant
+naming the DM's conversation reference would widen that like any grant, so
+grant no DM.
+
+The lists take Slack user IDs, the part after `work:` in a poster ID
+([Find the bot's poster ID](#step-1-find-the-bots-poster-id)). To read the
+DM with a bot that is in no allowlisted channel (`U0EXAMPLE01`), and to read
+no DM other than that bot's and that of `U0EXAMPLE02`, a bot in
+`C0EXAMPLE01`:
+
+```yaml
+instances:
+  - name: work
+    kind: slack
+    channels:
+      - C0EXAMPLE01
+    token_key: slack_work_token
+    dm_include: true
+    dm_bots_add:
+      - U0EXAMPLE01
+    dm_bots_only:
+      - U0EXAMPLE01
+      - U0EXAMPLE02
+```
+
+- **Absent, `[]` and no value differ.** Absent `dm_bots_only` sets no
+  limit; `dm_bots_only: []` admits no bot, so no DM is read; a key written
+  with no value (`dm_bots_only:`) is refused (`empty_value`), because it
+  could mean either. `dm_bots_add: []` adds no bot, like leaving it out.
+- **A repeated ID counts once.** An entry that is not a valid user ID is
+  refused (`malformed_user_id`); see [Invalid or missing file](#invalid-or-missing-file).
+- **`dm_include: false` reads no DM.** Lists given with it are valid and
+  have no effect.
+- **Edits need a restart.** Serve reads `connectors.yaml` only at start
+  ([The restart rule](#the-restart-rule)).
+
+**The DM-list warning.** When `dm_bots_only` leaves out bots whose DM would
+otherwise be read (each is in an allowlisted channel or on `dm_bots_add`,
+and is a bot), status shows a DM-list warning on the instance. Every caller
+sees the number of bots left out (`DM_LIST_WARNING_BOTS` in the table,
+`dm_list_warning.bot_count` in JSON); only admin sees which bots
+(`DM_LIST_EXCLUDED_POSTER`, `dm_list_warning.poster_ids`). The warning does
+not change the instance's state. Either add the bot to `dm_bots_only` and
+restart serve, or accept the exclusion and leave the warning. A bot in no
+allowlisted channel and on neither list, such as an integration bot the
+owner talks to directly, is left out with no warning: add it to
+`dm_bots_add` to read its DM. The fields are in
+[Connector deployment status](../reference/surfaces.md#connector-deployment-status),
+and reading the warning in
+[Connector health and backfilling](upgrade-and-availability.md#connector-health-and-backfilling).
+
+**A DM that stops qualifying keeps its history but loses its reader.** The
+rule is applied every cycle. When a DM stops qualifying (Slack reports the
+other party as not a bot, the bot leaves every allowlisted channel, its
+last allowlisted channel is removed from `channels`, or the bot is dropped
+from a list), the DM is no longer read and nothing is
+deleted. Its membership is no longer refreshed, so once it is older than
+[`membership_max_age`](#membership_max_age-and-the-cross-file-rule) the
+DM's items become admin-only: the bot loses access to its own DM history
+until the DM qualifies again. Before you narrow a list, remove a bot from
+a channel or remove a channel from `channels`, decide whether each bot that
+stops qualifying still needs its DM history.
+
+**Timing.** A DM that qualifies through channel membership is first read in
+the instance's second cycle, because the rule reads the channel membership
+recorded by earlier cycles. After serve has been down longer than
+`membership_max_age`, such DMs are left out for one cycle and read again
+on the next; nothing is deleted.
 
 ### Thread replies: the horizon and D
 
@@ -3383,10 +3486,12 @@ installed to the workspace. This is intentional: sharing an app would couple
 two projects' credential surfaces and expand recall's install footprint to
 scopes it does not need.
 
-**What is never ingested:** Direct messages and group DMs (MPDMs) are out of
-scope. The app manifest deliberately omits `im:history`, `mpim:history`, and
-the corresponding event subscriptions, so DM content is unreachable by
-construction.
+**What the legacy app never ingests:** direct messages and group DMs
+(MPDMs). The legacy app's manifest deliberately omits `im:history`,
+`mpim:history` and the corresponding event subscriptions, so DM content is
+unreachable through the legacy tail by construction. The Slack connector
+reads the token owner's 1:1 DMs with qualifying bots under its own rule
+([DMs with bots](#dms-with-bots)).
 
 ### Step 1 — Create the app from the manifest
 

@@ -228,7 +228,9 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   rate-limit report (`SetRateLimit`), a cycle condition
   (`SetCondition`) and request counts (`WithFakeRequestCounts`,
   `AddRequests`, read back with `CountedRequests`);
-  `testkit.NewFakeReauthConnector` adds the re-authentication hook, and
+  `testkit.NewFakeReauthConnector` adds the re-authentication hook,
+  `testkit.NewFakeSelectingConnector` (`testkit.FakeSelectingConnector`)
+  adds the selection view hook and records every view (`TakeViews`), and
   `SetCallHook` lets a test read state in the middle of a cycle (for
   example health while a rate limit is being waited out). The
   harness and its abilities are described in the `testkit` package
@@ -296,6 +298,17 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     `SlackOptions` or `SlackServeOptions` field, a
     `SlackInstanceOption`, a variant fake scenario), never a second
     harness.
+  - Slack DM tests reuse the fake's DM family
+    (`testkit.SlackDMListFake()`, `fakeslack.DMListScenario`), the DM
+    key options and the DM caller roster (`testkit.SlackDMRoster`)
+    rather than building ad hoc DM fakes; `testkit/doc.go` and the
+    fake's package comment name them. A "never looked up" assertion
+    reads the fake's `users.info` record (`UsersInfoIDs`,
+    `UsersInfoAsked`) next to a premise that some lookup did happen.
+    DM visibility is asserted through Epic 13's per-path runners, with
+    stale membership prepared on the injected clock
+    (`testkit.SlackPrepareClock`, then `SlackHarness.ServeState`),
+    never by waiting.
 
   Where the fake's behaviour mirrors a
   documented Slack detail a connector test depends on (the package

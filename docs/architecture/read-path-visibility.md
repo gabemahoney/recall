@@ -981,8 +981,11 @@ and under a **config error**:
   stored messages.
 - **Per-instance health carries no conversation identity**
   ([ingester.md §1j](ingester.md#health-is-durable-state)), so it is
-  the same for every caller apart from its per-method request counts,
-  which are admin-only (below).
+  the same for every caller apart from its per-method request counts
+  and the poster IDs behind its DM-list warning, which are admin-only
+  (below). The DM-list warning itself and its bot count are
+  service-level: every caller sees them, refused and undeclared callers
+  and disabled mode included.
 
 ### Conversation rows
 
@@ -1023,7 +1026,18 @@ read with an empty set returns no row, never every row.
   - each conversation row's `lag`;
   - each connector instance's per-method request counts
     (`request_counts`); its state, rate-limited flag and thread windows
-    stay.
+    stay;
+  - the poster IDs behind each connector instance's DM-list warning
+    (`dm_list_warning.poster_ids`), because naming the bots a DM list
+    leaves out would reveal that the token owner's DMs with them exist;
+    the warning and its `bot_count` stay. Disabled mode, which shows
+    non-admin callers every row, still withholds them.
+
+  The per-audience key sets are `testkit/status_shapes.go`'s
+  (`DMListWarningKeys`, `DMListWarningKeysAdmin` and the
+  `ConnectorKeys*` sets), which the cross-surface status tests check on
+  CLI and MCP.
+
   The zero audience (no deployment) is never read as open: it gets the
   same withholding and nothing added.
 - **Count redaction covers every caller-facing text.** Status JSON,
@@ -1184,7 +1198,7 @@ either: every page filters by it under the presenter's decision.
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
 | `Status` conversation rows (`Deployment.StatusAudience` → `store.ConversationStatusRows`) | The caller's store restriction in the row read's WHERE; no read for a refused caller | Enforced |
-| `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`, connector `request_counts`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
+| `Status` admin-only fields (upgrade done and total, counted upgrade reasons, row `lag`, connector `request_counts`, DM-list warning `poster_ids`) | `withholdAdminOnly` in `core.Status`, for every audience but admin and open mode | Enforced |
 | Poster conversations (`PosterConversations` / `PosterConversationsStateDir` → `store.ListPosterConversations`) | The caller's store restriction on the conversation's (instance, native ID) in the read's WHERE, before the keyset `LIMIT` | Enforced |
 | Conversation members (`ConversationMembers` / `ConversationMembersStateDir` → `store.ListConversationMembers`) | The same restriction in the member read's WHERE, before the keyset `LIMIT`; one statement for invisible and nonexistent, no existence probe | Enforced |
 | Query and annotate refusal texts, upgrade counts | The read gate's audience, passed to the availability and ingest refusals | Enforced |

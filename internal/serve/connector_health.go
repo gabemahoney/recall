@@ -64,7 +64,10 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 // (config.ConnectorInstanceConfig.ThreadWindows), and its per-method
 // request figures over the last 60 minutes at now, from the durable
 // counts (store.RequestCountSummaries) judged on the wall clock (see
-// ConnectorHealthAt); status scoping keeps those for admin.
+// ConnectorHealthAt); status scoping keeps those for admin. A recorded
+// instance's record carries the poster IDs behind its DM-list warning
+// (store.ConnectorHealth.ListExcluded), whose IDs status scoping also
+// keeps for admin.
 func (c connectorHealthSource) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
 	return c.ConnectorHealthAt(ctx, time.Now())
 }
@@ -110,6 +113,10 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 			rec.State = r.State
 			rec.LastSuccessfulCycleAt = r.LastSuccessfulCycleAt
 			rec.RateLimited = r.RateLimited
+			if len(r.ListExcluded) > 0 {
+				ids := append([]string(nil), r.ListExcluded...)
+				rec.DMListExcluded = &ids
+			}
 			if r.State == string(ingest.ClassMalformedSource) {
 				rec.Line = ingest.HealthDetailLine(r.ErrorDetail)
 			}

@@ -28,8 +28,24 @@ package config
 //	                       rule; no ':', so channelID:ts stays unambiguous).
 //	                       A set: a repeated ID counts once, in first-seen
 //	                       order. Absent, null or [] is an empty allowlist,
-//	                       which is valid (the instance reads no
-//	                       conversation)
+//	                       which is valid: the instance reads no channel,
+//	                       though with dm_include on it can still read the
+//	                       token owner's 1:1 DMs with dm_bots_add bots
+//	    dm_include         slack only: boolean; default true. Whether the
+//	                       token owner's 1:1 DMs with bots are included at
+//	                       all (SR-5.3)
+//	    dm_bots_add        slack only: an optional list of native user IDs,
+//	                       each valid under ident.ValidateComposableNative:
+//	                       bots whose DM qualifies whatever their channel
+//	                       membership. A set, like channels
+//	    dm_bots_only       slack only: an optional list of native user IDs,
+//	                       as dm_bots_add: when set, only these bots' DMs
+//	                       can be included. [] is set and admits no bot.
+//	                       For both lists, absent is told apart from [],
+//	                       and a present key with no value (null) is an
+//	                       empty_value problem, never read as either.
+//	                       Lists given with dm_include: false are valid and
+//	                       have no effect
 //	    token_key          slack only, required: the secrets-file key holding
 //	                       the instance's user token. A valid secrets-file key
 //	                       name (ValidSecretsKey) that is not the admin key
@@ -186,13 +202,14 @@ type ConnectorInstanceConfig struct {
 }
 
 // SlackInstanceConfig is a slack instance's kind-specific settings
-// (SR-3.2), with every default filled in. Later keys (the DM lists, the
-// rescan settings) are added here as fields.
+// (SR-3.2), with every default filled in. Later keys (the rescan
+// settings) are added here as fields.
 type SlackInstanceConfig struct {
 	// Channels is the channel allowlist: native conversation IDs, each
 	// valid under ident.ValidateComposableNative, without repeats, in
 	// first-seen order. Never nil for a slack instance; empty means the
-	// instance reads no conversation.
+	// instance reads no channel, though with DMInclude on it can still
+	// read the token owner's 1:1 DMs with DMBotsAdd bots.
 	Channels []string
 
 	// TokenKey is the secrets-file key holding the instance's user
@@ -209,6 +226,25 @@ type SlackInstanceConfig struct {
 	// the horizon re-read every cycle. Positive and never longer than
 	// ThreadHorizon.
 	ThreadRereadWindow time.Duration
+
+	// DMInclude is dm_include (default true): whether the token owner's
+	// 1:1 DMs with bots are included at all (SR-5.3). When false, the
+	// DM lists have no effect.
+	DMInclude bool
+
+	// DMBotsAdd is dm_bots_add: native user IDs, each valid under
+	// ident.ValidateComposableNative, without repeats, in first-seen
+	// order, of bots whose DM meets the membership condition whatever
+	// their channel membership (SR-5.3 condition 1). Nil when the key is
+	// absent; non-nil (possibly empty) when it is present. An empty list
+	// adds no one, like an absent one.
+	DMBotsAdd []string
+
+	// DMBotsOnly is dm_bots_only: native user IDs, as DMBotsAdd. Nil
+	// when the key is absent (unset: no restriction). Non-nil when it is
+	// present, and then only these bots' DMs can be included (SR-5.3
+	// condition 2): an empty, non-nil list is set and admits no bot.
+	DMBotsOnly []string
 }
 
 // ThreadWindows returns the instance's thread-reply horizon and its
@@ -403,6 +439,9 @@ const (
 	connKeyTokenKey           = "token_key"
 	connKeyThreadHorizon      = "thread_horizon"
 	connKeyThreadRereadWindow = "thread_reread_window"
+	connKeyDMInclude          = "dm_include"
+	connKeyDMBotsAdd          = "dm_bots_add"
+	connKeyDMBotsOnly         = "dm_bots_only"
 )
 
 // connectorsKindKeys lists, per known kind, the kind-specific keys an
@@ -414,6 +453,9 @@ var connectorsKindKeys = map[string]map[string]bool{
 		connKeyTokenKey:           true,
 		connKeyThreadHorizon:      true,
 		connKeyThreadRereadWindow: true,
+		connKeyDMInclude:          true,
+		connKeyDMBotsAdd:          true,
+		connKeyDMBotsOnly:         true,
 	},
 }
 
@@ -682,6 +724,14 @@ type slackDecode struct {
 	tokenKey string
 	horizon  connectorsDuration
 	reread   connectorsDuration
+
+	// dmInclude is dm_include's value when dmIncludeSet.
+	dmInclude    bool
+	dmIncludeSet bool
+	// dmBotsAdd and dmBotsOnly are the decoded lists: nil when the key
+	// is absent (or invalid), non-nil when present.
+	dmBotsAdd  []string
+	dmBotsOnly []string
 }
 
 // settings returns the entry's settings with the defaults applied: the
@@ -692,6 +742,12 @@ func (d *slackDecode) settings() SlackInstanceConfig {
 		Channels:      d.channels,
 		TokenKey:      d.tokenKey,
 		ThreadHorizon: DefaultSlackThreadHorizon,
+		DMInclude:     true,
+		DMBotsAdd:     d.dmBotsAdd,
+		DMBotsOnly:    d.dmBotsOnly,
+	}
+	if d.dmIncludeSet {
+		s.DMInclude = d.dmInclude
 	}
 	if s.Channels == nil {
 		s.Channels = []string{}
@@ -729,7 +785,67 @@ func (p *connectorsParse) walkSlackKey(scope string, k, v *yaml.Node, d *slackDe
 		d.horizon = p.duration(key, k, v)
 	case connKeyThreadRereadWindow:
 		d.reread = p.duration(key, k, v)
+	case connKeyDMInclude:
+		switch {
+		case isEmptyYAMLValue(v):
+			p.add(ConnectorsConfigEmptyValue, key, k)
+		case v.Kind != yaml.ScalarNode || v.ShortTag() != "!!bool":
+			p.add(ConnectorsConfigWrongType, key, v)
+		default:
+			b, err := strconv.ParseBool(strings.ToLower(v.Value))
+			if err != nil {
+				p.add(ConnectorsConfigWrongType, key, v)
+				return
+			}
+			d.dmInclude, d.dmIncludeSet = b, true
+		}
+	case connKeyDMBotsAdd:
+		d.dmBotsAdd = p.walkSlackUserIDs(key, k, v)
+	case connKeyDMBotsOnly:
+		d.dmBotsOnly = p.walkSlackUserIDs(key, k, v)
 	}
+}
+
+// walkSlackUserIDs checks a list of native user IDs (dm_bots_add,
+// dm_bots_only) and returns it without repeats, in first-seen order:
+// non-nil (possibly empty) when the list is valid, nil when it has a
+// problem (already recorded). A present key with no value is an empty
+// value: for dm_bots_only, null could be read either as unset or as an
+// empty list that admits no bot, so neither is guessed; [] is the
+// empty list.
+func (p *connectorsParse) walkSlackUserIDs(key string, k, v *yaml.Node) []string {
+	if isEmptyYAMLValue(v) {
+		p.add(ConnectorsConfigEmptyValue, key, k)
+		return nil
+	}
+	if v.Kind != yaml.SequenceNode {
+		p.add(ConnectorsConfigWrongType, key, v)
+		return nil
+	}
+	before := len(p.found)
+	ids := []string{}
+	seen := map[string]bool{}
+	for i, item := range v.Content {
+		item = resolveAlias(item)
+		itemKey := fmt.Sprintf("%s[%d]", key, i)
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" && item.ShortTag() != "!!null" {
+			p.add(ConnectorsConfigWrongType, itemKey, item)
+			continue
+		}
+		if item.ShortTag() == "!!null" || ident.ValidateComposableNative(item.Value) != nil {
+			p.add(ConnectorsConfigMalformedUserID, itemKey, item)
+			continue
+		}
+		if seen[item.Value] {
+			continue
+		}
+		seen[item.Value] = true
+		ids = append(ids, item.Value)
+	}
+	if len(p.found) != before {
+		return nil
+	}
+	return ids
 }
 
 // walkSlackChannels checks the channel allowlist. A null value is an

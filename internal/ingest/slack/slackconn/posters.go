@@ -40,11 +40,24 @@ type UserInfo struct {
 	Name     string `json:"name"`
 	RealName string `json:"real_name"`
 	Deleted  bool   `json:"deleted"`
-	IsBot    bool   `json:"is_bot"`
-	Profile  struct {
+	// IsBot is is_bot: nil when the answer carries no is_bot (or a null
+	// one), so an absent flag stays unknown (BotFlag) and is never read
+	// as false.
+	IsBot   *bool `json:"is_bot"`
+	Profile struct {
 		DisplayName string `json:"display_name"`
 		RealName    string `json:"real_name"`
 	} `json:"profile"`
+}
+
+// BotFlag is the user's bot flag: true or false as is_bot says, unknown
+// when the answer carries no is_bot. An unknown flag is never a bot
+// (SR-5.3).
+func (u UserInfo) BotFlag() ingest.Flag {
+	if u.IsBot == nil {
+		return ingest.FlagUnknown
+	}
+	return ingest.FlagOf(*u.IsBot)
 }
 
 // CurrentName is the user's name by the precedence (SR-5.5): the
@@ -212,7 +225,8 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // bots.info (bot IDs), in request order, each ID once:
 //
 //   - a user: the name by the precedence (UserInfo.CurrentName; none is
-//     unknown), the bot flag from is_bot, gone from deleted;
+//     unknown), the bot flag from is_bot (unknown when the answer has no
+//     is_bot: UserInfo.BotFlag), gone from deleted;
 //   - a bot ID: the bot's name, the bot flag true, gone from deleted
 //     (after a failed lookup: no name, the bot flag true, gone
 //     unknown).
@@ -228,7 +242,9 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // flag true, no name and gone unknown: the B prefix is Slack's own
 // type tag, so the bot flag is the source's (SR-1.2, SR-5.5), and an
 // empty name and unknown gone leave what recall stored as it was.
-// UnattributedAuthor is omitted without a lookup.
+// UnattributedAuthor is omitted without a lookup. DM selection's
+// lookups (dms.go) fill the directory too, but a report is made only for
+// a requested ID.
 //
 // A lookup that fails for a reason that says nothing about the ID
 // (abortsLookup: the token refused, Slack or the network failing, rate
@@ -256,6 +272,13 @@ func (c *Connector) Posters(ctx context.Context, req ingest.PosterRequest) ([]in
 			out = append(out, rep)
 		}
 	}
+	if req.All {
+		// A full refresh answered: DM selection may ask each partner's
+		// bot flag again, once (dms.go).
+		c.mu.Lock()
+		c.epoch++
+		c.mu.Unlock()
+	}
 	return out, nil
 }
 
@@ -275,5 +298,5 @@ func (c *Connector) posterReport(ctx context.Context, id string, force bool) (in
 	if err != nil || !ok {
 		return ingest.PosterReport{}, false, err
 	}
-	return ingest.PosterReport{ID: id, Name: u.CurrentName(), IsBot: ingest.FlagOf(u.IsBot), Gone: ingest.FlagOf(u.Deleted)}, true, nil
+	return ingest.PosterReport{ID: id, Name: u.CurrentName(), IsBot: u.BotFlag(), Gone: ingest.FlagOf(u.Deleted)}, true, nil
 }

@@ -79,7 +79,10 @@ type JSONLOptions struct {
 	// Clock is the observation clock. Nil means a new TestClock at
 	// ContractEpoch.
 	Clock *TestClock
-	// Settings are the cycle settings. Nil means JSONLDefaultSettings.
+	// Settings are the cycle settings. Nil means JSONLDefaultSettings. A
+	// zero MembershipMaxAge takes the effective membership_max_age of
+	// Options.Visibility, as serve does: its value, or
+	// config.DefaultMembershipMaxAge when unset or absent.
 	Settings *connector.Settings
 	// PageSize is the connector's Fetch page size. Zero means the
 	// connector's default.
@@ -148,6 +151,7 @@ func loadJSONL(tb testing.TB, opt Options) *Handle {
 		stateDir = tb.TempDir()
 	}
 	writeLoadVisibility(tb, stateDir, opt.Visibility)
+	settings = withMembershipMaxAge(settings, stateDir)
 	ensureDefaultFakeModelConfig(tb, stateDir)
 	s, err := store.Open(stateDir)
 	if err != nil {

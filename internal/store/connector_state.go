@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -680,21 +681,40 @@ func (s *Store) FreshCurrentMemberships(ctx context.Context, posterID string, no
 	return out, nil
 }
 
-// freshCurrentMemberships is FreshCurrentMemberships over q.
-func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
-	if maxAge <= 0 {
-		return nil, errors.New("maximum age must be positive")
-	}
-	rows, err := q.QueryContext(ctx, `
-		SELECT c.instance, c.native_id
+// freshCurrentMembershipsFrom is the one statement of the fresh current
+// membership predicate (FreshCurrentMemberships), shared by every read
+// that applies it: the membership rows m, each joined to its
+// conversation's snapshot ms and its conversation c, kept when the row
+// is current and the last successful snapshot is no older than the
+// cutoff. Its one placeholder is the cutoff (freshCutoffArg); a reader
+// appends its own conditions with AND.
+const freshCurrentMembershipsFrom = `
 		FROM memberships m
 		JOIN membership_snapshots ms ON ms.conversation_ref = m.conversation_ref
 		JOIN conversations c ON c.ref = m.conversation_ref
-		WHERE m.poster_id = ?
-		  AND m.is_current = 1
+		WHERE m.is_current = 1
 		  AND ms.last_successful_at IS NOT NULL
-		  AND ms.last_successful_at >= ?
-		ORDER BY m.conversation_ref ASC`, posterID, freshnessCutoff(now, maxAge))
+		  AND ms.last_successful_at >= ?`
+
+// freshCutoffArg is the cutoff argument of freshCurrentMembershipsFrom
+// for now and maxAge, which must be positive.
+func freshCutoffArg(now time.Time, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		return 0, errors.New("maximum age must be positive")
+	}
+	return freshnessCutoff(now, maxAge), nil
+}
+
+// freshCurrentMemberships is FreshCurrentMemberships over q.
+func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, now time.Time, maxAge time.Duration) ([]MemberConversation, error) {
+	cutoff, err := freshCutoffArg(now, maxAge)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.instance, c.native_id`+freshCurrentMembershipsFrom+`
+		  AND m.poster_id = ?
+		ORDER BY m.conversation_ref ASC`, cutoff, posterID)
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +729,94 @@ func freshCurrentMemberships(ctx context.Context, q queryer, posterID string, no
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("rows: %w", err)
+	}
+	return out, nil
+}
+
+// FreshMember is one fresh current member of a conversation, with the
+// poster's stored bot flag.
+type FreshMember struct {
+	// PosterID is the poster ID `<instance>:<native-id>`.
+	PosterID string
+	// IsBot is the stored bot flag; nil while unknown.
+	IsBot *bool
+}
+
+// FreshConversationMembers is one conversation's fresh current members.
+type FreshConversationMembers struct {
+	// Ref is the conversation reference `<instance>:<native-id>`.
+	Ref      string
+	NativeID string
+	// Members are ordered by poster ID ascending (bytewise); never
+	// empty.
+	Members []FreshMember
+}
+
+// InstanceFreshMembers returns, for each conversation of instance whose
+// membership is fresh at now under maxAge, its fresh current members
+// with their stored bot flags (SR-5.3 condition 1 and 3 inputs). A
+// member counts exactly when FreshCurrentMemberships would return that
+// conversation for it: the same predicate (freshCurrentMembershipsFrom)
+// over the same rows, so a complete snapshot gives its current members,
+// an incomplete one the members it listed, and a leaver, a stale or
+// never-successful snapshot, and another instance's conversation give
+// none. Included or not, every conversation of the instance is read: a
+// conversation no longer included keeps its last snapshot, which ages
+// out because its membership is no longer refreshed.
+//
+// Conversations are ordered by reference ascending (bytewise), which
+// within one instance is native ID order; a conversation with no fresh
+// current member is absent. No qualifying conversation gives an empty,
+// non-nil result.
+//
+// The read is one bounded query in a read-only transaction: the
+// instance's conversations (through the conversations (instance,
+// native_id) unique index), each joined to its snapshot and its
+// membership rows, and each member's bot flag read from its poster row,
+// all by primary key. Nothing is cached or written.
+// maxAge must be positive.
+func (s *Store) InstanceFreshMembers(ctx context.Context, instance string, now time.Time, maxAge time.Duration) ([]FreshConversationMembers, error) {
+	cutoff, err := freshCutoffArg(now, maxAge)
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: begin read tx: %w", err)
+	}
+	// Read-only: rollback is the terminator whatever the outcome.
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT c.ref, c.native_id, m.poster_id,
+		       (SELECT p.is_bot FROM posters p WHERE p.id = m.poster_id)`+freshCurrentMembershipsFrom+`
+		  AND c.instance = ?
+		ORDER BY c.ref ASC, m.poster_id ASC`, cutoff, instance)
+	if err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: %w", err)
+	}
+	defer rows.Close()
+	out := make([]FreshConversationMembers, 0)
+	for rows.Next() {
+		var (
+			ref, native, pid string
+			isBot            sql.NullInt64
+		)
+		if err := rows.Scan(&ref, &native, &pid, &isBot); err != nil {
+			return nil, fmt.Errorf("store.InstanceFreshMembers: scan: %w", err)
+		}
+		if n := len(out); n == 0 || out[n-1].Ref != ref {
+			out = append(out, FreshConversationMembers{Ref: ref, NativeID: native})
+		}
+		m := FreshMember{PosterID: pid}
+		if isBot.Valid {
+			v := isBot.Int64 != 0
+			m.IsBot = &v
+		}
+		last := &out[len(out)-1]
+		last.Members = append(last.Members, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store.InstanceFreshMembers: rows: %w", err)
 	}
 	return out, nil
 }
@@ -773,6 +881,12 @@ type ConnectorHealth struct {
 	// RateLimited reports that the instance is being rate limited (it
 	// has a 013 connector_rate_limits row).
 	RateLimited bool
+	// ListExcluded are the poster IDs behind the instance's list warning
+	// (its 014 connector_list_exclusions rows), ascending (bytewise): the
+	// partners its last successful conversation listing left out only
+	// because an operator-configured list does not name them. Nil when
+	// there are none.
+	ListExcluded []string
 }
 
 // HealthUpdate is one write of an instance's health.
@@ -791,6 +905,14 @@ type HealthUpdate struct {
 	// starts, at At) the instance's connector_rate_limits row, false
 	// deletes it.
 	RateLimited bool
+	// ReplaceListExcluded makes the write replace the instance's list
+	// warning posters (014 connector_list_exclusions) with ListExcluded;
+	// an empty ListExcluded clears them. False keeps the stored ones.
+	ReplaceListExcluded bool
+	// ListExcluded are poster IDs of the instance (`<instance>:<native>`,
+	// each parsed with ident.ParsePosterID; duplicates are stored once).
+	// Read only when ReplaceListExcluded is set.
+	ListExcluded []string
 	// At is when the update is made, recorded as the start of a rate
 	// limit that begins with it; zero means the wall clock.
 	At time.Time
@@ -804,13 +926,22 @@ func (u HealthUpdate) Now() time.Time {
 	return u.At
 }
 
-// UpdateConnectorHealth writes an instance's health.
+// UpdateConnectorHealth writes an instance's health. A list-excluded
+// poster ID that is not one of the instance's poster IDs rejects the
+// whole write (the error does not echo it).
 func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u HealthUpdate) error {
 	if strings.TrimSpace(u.State) == "" {
 		return fmt.Errorf("store.UpdateConnectorHealth: state is required")
 	}
 	if err := ident.ValidateInstanceName(instance); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
+	}
+	if u.ReplaceListExcluded {
+		for _, id := range u.ListExcluded {
+			if r, err := ident.ParsePosterID(id); err != nil || r.Instance != instance {
+				return fmt.Errorf("store.UpdateConnectorHealth: a list-excluded poster ID is not a poster ID of the instance")
+			}
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -843,6 +974,20 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 	if err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: rate limit: %w", err)
 	}
+	// The list warning's posters (014): replaced as a whole, only when
+	// the update carries them.
+	if u.ReplaceListExcluded {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM connector_list_exclusions WHERE instance = ?`, instance); err != nil {
+			return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+		}
+		for _, id := range u.ListExcluded {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)
+				ON CONFLICT(instance, poster_id) DO NOTHING`, instance, id); err != nil {
+				return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store.UpdateConnectorHealth: commit: %w", err)
 	}
@@ -854,7 +999,7 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (ConnectorHealth, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
-			r.instance IS NOT NULL
+			r.instance IS NOT NULL, `+listExcludedColumn+`
 		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
 		WHERE h.instance = ?`, instance)
 	h, err := scanHealth(row)
@@ -872,7 +1017,7 @@ func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (Connec
 func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
-			r.instance IS NOT NULL
+			r.instance IS NOT NULL, `+listExcludedColumn+`
 		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance
 		ORDER BY h.instance ASC`)
 	if err != nil {
@@ -893,17 +1038,29 @@ func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, err
 	return out, nil
 }
 
+// listExcludedColumn is the health reads' column of the instance's list
+// warning posters (014): their poster IDs joined by newlines (which no
+// poster ID contains, ident.ValidateNative), or NULL when there are
+// none. It is part of the health statement, so a read sees the posters
+// and the health of one write.
+const listExcludedColumn = `(SELECT group_concat(e.poster_id, char(10)) FROM connector_list_exclusions e WHERE e.instance = h.instance)`
+
 func scanHealth(r rowScanner) (ConnectorHealth, error) {
 	var (
 		h                 ConnectorHealth
 		detail            sql.NullString
 		cycleAt, posterAt sql.NullInt64
 		limited           int64
+		excluded          sql.NullString
 	)
-	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt, &limited); err != nil {
+	if err := r.Scan(&h.Instance, &h.State, &detail, &cycleAt, &posterAt, &limited, &excluded); err != nil {
 		return ConnectorHealth{}, err
 	}
 	h.RateLimited = limited != 0
+	if excluded.Valid && excluded.String != "" {
+		h.ListExcluded = strings.Split(excluded.String, "\n")
+		sort.Strings(h.ListExcluded)
+	}
 	h.ErrorDetail = detail.String
 	if cycleAt.Valid {
 		h.LastSuccessfulCycleAt = time.Unix(cycleAt.Int64, 0).UTC()

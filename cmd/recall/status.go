@@ -69,7 +69,9 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"one row per conversation it can see (in disabled mode, every row); admin sees every row with its lag, and the upgrade progress counts. " +
 			"Status always exits 0, whoever the caller is. " +
 			"For a connector instance that tracks thread replies within a horizon, every caller sees that thread-reply horizon, its per-cycle re-read window " +
-			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute.",
+			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute. " +
+			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
+			"with the number of bots; only admin sees their poster IDs.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -318,24 +320,33 @@ func secondsOrDash(n *int64) string {
 // THREAD_HORIZON and REREAD_WINDOW (the durations as status carries
 // them, "-" when absent) and RATE_LIMITED ("true" or "false"); a block
 // with none of them keeps the four columns, so a JSONL-only table is
-// unchanged. Then, when any entry carries request counts (admin), the
-// request table (renderConnectorRequestTable). An empty block writes
-// nothing, so open mode's table is unchanged.
+// unchanged. When any entry carries a DM-list warning, a last column
+// follows: DM_LIST_WARNING_BOTS, the warning's bot count ("-" for an
+// entry with none); a block with no warning keeps its columns. Then, when
+// any entry carries request counts (admin), the request table
+// (renderConnectorRequestTable), and, when any warning carries poster
+// IDs (admin), the DM-list table (renderConnectorDMListTable). An empty
+// block writes nothing, so open mode's table is unchanged.
 func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) error {
 	if len(conns) == 0 {
 		return nil
 	}
-	extended := false
+	extended, warned := false, false
 	for _, c := range conns {
 		if c.ThreadHorizon != "" || c.ThreadRereadWindow != "" || c.RateLimited {
 			extended = true
-			break
+		}
+		if c.DMListWarning != nil {
+			warned = true
 		}
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	header := "CONNECTOR\tSTATE\tLINE\tLAST_SUCCESSFUL_CYCLE"
 	if extended {
 		header += "\tTHREAD_HORIZON\tREREAD_WINDOW\tRATE_LIMITED"
+	}
+	if warned {
+		header += "\tDM_LIST_WARNING_BOTS"
 	}
 	if _, err := fmt.Fprintln(tw, header); err != nil {
 		return err
@@ -353,6 +364,13 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 		if extended {
 			row += fmt.Sprintf("\t%s\t%s\t%t", dashIfEmpty(c.ThreadHorizon), dashIfEmpty(c.ThreadRereadWindow), c.RateLimited)
 		}
+		if warned {
+			bots := "-"
+			if c.DMListWarning != nil {
+				bots = fmt.Sprint(c.DMListWarning.BotCount)
+			}
+			row += "\t" + bots
+		}
 		if _, err := fmt.Fprintln(tw, row); err != nil {
 			return err
 		}
@@ -360,7 +378,44 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	return renderConnectorRequestTable(w, conns)
+	if err := renderConnectorRequestTable(w, conns); err != nil {
+		return err
+	}
+	return renderConnectorDMListTable(w, conns)
+}
+
+// renderConnectorDMListTable appends the poster IDs behind each DM-list
+// warning (SR-5.3), which only admin's status carries, after the request
+// table: a tab-aligned table with one row per instance and excluded bot,
+// in the block's (instance name, then poster ID) order. No poster IDs
+// write nothing, so every other audience's table carries the warning's
+// count alone.
+func renderConnectorDMListTable(w io.Writer, conns []availability.ConnectorStatus) error {
+	hasIDs := false
+	for _, c := range conns {
+		if c.DMListWarning != nil && len(c.DMListWarning.PosterIDs) > 0 {
+			hasIDs = true
+			break
+		}
+	}
+	if !hasIDs {
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tDM_LIST_EXCLUDED_POSTER"); err != nil {
+		return err
+	}
+	for _, c := range conns {
+		if c.DMListWarning == nil {
+			continue
+		}
+		for _, id := range c.DMListWarning.PosterIDs {
+			if _, err := fmt.Fprintf(tw, "%s\t%s\n", c.Name, id); err != nil {
+				return err
+			}
+		}
+	}
+	return tw.Flush()
 }
 
 // renderConnectorRequestTable appends the per-method request counts

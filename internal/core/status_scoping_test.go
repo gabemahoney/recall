@@ -20,15 +20,16 @@ package core_test
 //     member of nothing visible, admin). Every row checks the elements
 //     every caller sees, then the caller block, the rows (which, and
 //     whether they carry lag), the upgrade counts and the connector
-//     entries' per-method request counts, against
+//     entries' per-method request counts and DM-list warnings, against
 //     expectations computed from fixture constants (the accepted posters'
 //     visible sets through testkit.CallerRosterEntry): refused and
 //     undeclared callers get no row, no count and no lag; accepted
 //     callers their visible rows only, with the zero-count warning only
-//     at zero; admin every row with lag and the counts (upgrade and
-//     request counts); every caller the connector entries' state,
-//     rate-limited flag and thread windows; disabled-mode
-//     non-admin every row without lag or counts, with the identity
+//     at zero; admin every row with lag, the counts (upgrade and
+//     request counts) and the DM-list warnings' poster IDs; every
+//     caller the connector entries' state, rate-limited flag, thread
+//     windows and DM-list warning with its bot count; disabled-mode
+//     non-admin every row without lag, counts or poster IDs, with the identity
 //     enforced mode would give; open mode the provider's status exactly.
 //     The provider axis also carries the Epic 15 outages (SR-14.4): the
 //     embedder down (plain and probe-timeout reason), the database down,
@@ -480,7 +481,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					assertCallerBlockSS(t, got, want)
 					assertRowsSS(t, got, want, adminRows)
 					assertUpgradeSS(t, got, prov.st, want.admin)
-					assertRequestCountsSS(t, got, prov.st, want.admin)
+					assertAdminOnlyConnectorFieldsSS(t, got, prov.st, want.admin)
 				})
 			}
 		}
@@ -496,8 +497,8 @@ func assertEveryCallerSS(t *testing.T, got, prov availability.Status, st statusS
 	if got.Query.State != prov.Query.State || got.Ingest.State != prov.Ingest.State {
 		t.Errorf("path states {%q, %q}, want the provider's {%q, %q}", got.Query.State, got.Ingest.State, prov.Query.State, prov.Ingest.State)
 	}
-	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(withoutRequestCountsSS(got.Connectors), withoutRequestCountsSS(prov.Connectors)) {
-		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v (request counts aside)", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
+	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(withoutAdminOnlySS(got.Connectors), withoutAdminOnlySS(prov.Connectors)) {
+		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v (request counts and DM-list poster IDs aside)", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
 	}
 	if (got.Upgrade == nil) != (prov.Upgrade == nil) || (got.Upgrade != nil && got.Upgrade.InProgress != prov.Upgrade.InProgress) {
 		t.Errorf("upgrade %+v, want the provider's in-progress flag (%+v)", got.Upgrade, prov.Upgrade)
@@ -628,7 +629,9 @@ func e15statusWantServedSS(stName string, prov availability.Status) []string {
 // withConnectorHealthSS returns st with its connector entries (a copy)
 // carrying the request-accounting fields: the rate-limited flag and the
 // thread windows every caller sees, and the per-method request counts
-// that only admin and open mode see (SR-5.2, SR-14.2).
+// that only admin and open mode see (SR-5.2, SR-14.2); and a DM-list
+// warning (SR-5.3), whose count every caller sees and whose poster IDs
+// only admin and open mode see.
 func withConnectorHealthSS(st availability.Status) availability.Status {
 	conns := make([]availability.ConnectorStatus, len(st.Connectors))
 	copy(conns, st.Connectors)
@@ -639,24 +642,33 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 			{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
 			{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},
 		}
+		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
+			testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot),
+		}}
 	}
 	st.Connectors = conns
 	return st
 }
 
-// withoutRequestCountsSS returns a copy of conns with no request counts.
-func withoutRequestCountsSS(conns []availability.ConnectorStatus) []availability.ConnectorStatus {
+// withoutAdminOnlySS returns a copy of conns with no request counts and
+// each DM-list warning's poster IDs dropped (its count kept).
+func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.ConnectorStatus {
 	out := make([]availability.ConnectorStatus, len(conns))
 	copy(out, conns)
 	for i := range out {
 		out[i].RequestCounts = nil
+		if w := out[i].DMListWarning; w != nil {
+			out[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
+		}
 	}
 	return out
 }
 
-// assertRequestCountsSS checks the connector entries' request counts:
-// the provider's on admin's status, none on any other caller's.
-func assertRequestCountsSS(t *testing.T, got, prov availability.Status, admin bool) {
+// assertAdminOnlyConnectorFieldsSS checks the connector entries'
+// admin-only fields: the provider's request counts and DM-list poster IDs
+// on admin's status, none on any other caller's, whose DM-list warning
+// keeps the provider's count.
+func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin bool) {
 	t.Helper()
 	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
 		t.Fatalf("premise: %d connector entries, want the provider's %d (at least one)", len(got.Connectors), len(prov.Connectors))
@@ -668,6 +680,13 @@ func assertRequestCountsSS(t *testing.T, got, prov availability.Status, admin bo
 		}
 		if !reflect.DeepEqual(c.RequestCounts, want) {
 			t.Errorf("connector %s request counts %+v, want %+v", c.Name, c.RequestCounts, want)
+		}
+		wantWarning := prov.Connectors[i].DMListWarning
+		if !admin {
+			wantWarning = &availability.ConnectorDMListWarning{BotCount: wantWarning.BotCount}
+		}
+		if !reflect.DeepEqual(c.DMListWarning, wantWarning) {
+			t.Errorf("connector %s DM-list warning %+v, want %+v", c.Name, c.DMListWarning, wantWarning)
 		}
 	}
 }

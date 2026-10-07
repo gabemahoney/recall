@@ -44,13 +44,15 @@ type wireEdited struct {
 }
 
 type wireUser struct {
-	ID       string          `json:"id"`
-	TeamID   string          `json:"team_id"`
-	Name     string          `json:"name"`
-	Deleted  bool            `json:"deleted"`
-	RealName string          `json:"real_name,omitempty"`
-	IsBot    bool            `json:"is_bot"`
-	Profile  wireUserProfile `json:"profile"`
+	ID       string `json:"id"`
+	TeamID   string `json:"team_id"`
+	Name     string `json:"name"`
+	Deleted  bool   `json:"deleted"`
+	RealName string `json:"real_name,omitempty"`
+	// IsBot is nil only for a user whose bot flag is unknown
+	// (User.BotFlagAbsent), so `is_bot` is omitted; false is sent.
+	IsBot   *bool           `json:"is_bot,omitempty"`
+	Profile wireUserProfile `json:"profile"`
 }
 
 type wireUserProfile struct {
@@ -78,7 +80,8 @@ type wireConversation struct {
 	IsPrivate  bool   `json:"is_private"`
 	IsArchived bool   `json:"is_archived"`
 	IsMember   bool   `json:"is_member"`
-	// User is a 1:1 DM's other party, seen from the token owner.
+	// User is a 1:1 DM's other party, seen from the token owner (the
+	// owner itself for the owner's self-DM).
 	User string `json:"user,omitempty"`
 }
 
@@ -410,13 +413,18 @@ func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
 	if u == nil {
 		return nil, ErrUserNotFound
 	}
+	var isBot *bool
+	if !u.BotFlagAbsent {
+		v := u.IsBot
+		isBot = &v
+	}
 	return map[string]any{"user": wireUser{
 		ID:       u.ID,
 		TeamID:   s.st.team.ID,
 		Name:     u.Username,
 		Deleted:  u.Deleted,
 		RealName: u.RealName,
-		IsBot:    u.IsBot,
+		IsBot:    isBot,
 		Profile: wireUserProfile{
 			DisplayName:           u.DisplayName,
 			DisplayNameNormalized: u.DisplayName,
@@ -595,6 +603,10 @@ func (s *Server) wireConv(cs *convState) wireConversation {
 			if m != s.st.owner {
 				w.User = m
 			}
+		}
+		// The owner's self-DM: its one party is the owner.
+		if w.User == "" && len(cs.members) == 1 && cs.members[s.st.owner] {
+			w.User = s.st.owner
 		}
 	}
 	return w

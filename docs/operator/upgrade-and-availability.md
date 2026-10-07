@@ -253,8 +253,9 @@ In a connector deployment, status shows each enabled instance's health:
 its state (`ok`, `backfilling`, or an error class such as `auth` or
 `rate_limited`), the end of its last successful cycle, whether it is being
 rate limited and, for a Slack instance, its thread horizon and re-read
-window. Health is per instance and names no conversation, so every caller
-sees the same, except the per-method request counts, which only admin sees.
+window, and its DM-list warning when it has one. Health is per instance and
+names no conversation, so every caller sees the same, except the per-method
+request counts and the bots behind a DM-list warning, which only admin sees.
 The fields are in
 [Connector deployment status](../reference/surfaces.md#connector-deployment-status).
 
@@ -291,6 +292,15 @@ The fields are in
   than `membership_max_age` the instance's conversations become admin-only
   for message reads until recovery
   ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
+- **A DM-list warning means `dm_bots_only` is hiding bots.** It appears
+  when `dm_bots_only` leaves out bots whose DM with the token owner would
+  otherwise be included, with the number of such bots. It does not change
+  the instance's state or the ingest path. Every caller sees the count; run status as
+  admin to see which bots (their poster IDs). The DM keys and the operator's
+  options are under [DMs with bots](setup.md#dms-with-bots). The warning updates
+  after each cycle whose DM listing succeeds and clears when no bot is left
+  out; a bot not on `dm_bots_add` that leaves every allowlisted channel
+  stops counting two cycles later.
 - **What does make the ingest path `not_operational`:** an enabled
   instance in `auth` error, or one with no successful cycle within 5
   minutes. The texts are under [Reason strings](#reason-strings).

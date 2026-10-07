@@ -36,7 +36,10 @@ package testkit
 //     AddRequests adds more). Unscripted, each is a no-op, so the fake
 //     behaves as a connector without them. FakeReauthConnector adds the
 //     re-authentication hook (ingest.Reauthenticator), whose absence the
-//     runner also tells apart.
+//     runner also tells apart. FakeSelectingConnector adds the selection
+//     view hook (ingest.ConversationSelector): it logs each hand-over
+//     and keeps the view (TakeViews); the plain fake has no such hook,
+//     so the runner builds no view for it.
 //   - SetCallHook runs a test function after each contract call is
 //     logged (and any rate limit reported), so a test can read state in
 //     the middle of a cycle.
@@ -81,6 +84,9 @@ const (
 	FakeOpEndCycle      FakeOp = "EndCycle"
 	// FakeOpReauthenticate is FakeReauthConnector's Reauthenticate.
 	FakeOpReauthenticate FakeOp = "Reauthenticate"
+	// FakeOpUseSelectionView is FakeSelectingConnector's
+	// UseSelectionView.
+	FakeOpUseSelectionView FakeOp = "UseSelectionView"
 )
 
 // FakeCall is one logged contract call.
@@ -546,6 +552,55 @@ func NewFakeReauthConnector(opts ...FakeConnectorOption) *FakeReauthConnector {
 // Reauthenticate implements ingest.Reauthenticator.
 func (f *FakeReauthConnector) Reauthenticate(context.Context) error {
 	return f.record(FakeCall{Op: FakeOpReauthenticate})
+}
+
+// ---------------------------------------------------------------------
+// Selection view
+// ---------------------------------------------------------------------
+
+// FakeSelectingConnector is a FakeConnector with the optional
+// selection view hook (ingest.ConversationSelector). UseSelectionView
+// is logged as FakeOpUseSelectionView, in order with the other calls,
+// and runs the call hook; it is not a source request, so it is never
+// counted under WithFakeRequestCounts. Every view it is handed is kept
+// for TakeViews. What the fake lists stays scripted (SetConversations):
+// the view does not change it.
+type FakeSelectingConnector struct {
+	*FakeConnector
+	// views are guarded by FakeConnector.mu.
+	views []ingest.SelectionView
+}
+
+var _ ingest.ConversationSelector = (*FakeSelectingConnector)(nil)
+
+// NewFakeSelectingConnector returns a FakeConnector built with opts,
+// with the selection view hook.
+func NewFakeSelectingConnector(opts ...FakeConnectorOption) *FakeSelectingConnector {
+	return &FakeSelectingConnector{FakeConnector: NewFakeConnector(opts...)}
+}
+
+// UseSelectionView implements ingest.ConversationSelector: it logs the
+// call and keeps v.
+func (f *FakeSelectingConnector) UseSelectionView(v ingest.SelectionView) {
+	c := FakeCall{Op: FakeOpUseSelectionView}
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	f.views = append(f.views, v)
+	hook := f.callHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
+}
+
+// TakeViews returns the views handed over since the last TakeViews, in
+// order, and clears them.
+func (f *FakeSelectingConnector) TakeViews() []ingest.SelectionView {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.views
+	f.views = nil
+	return out
 }
 
 // ---------------------------------------------------------------------

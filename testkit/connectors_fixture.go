@@ -527,6 +527,7 @@ func AllConnectorsInvalidFixtures() []ConnectorsFixture {
 		ConnectorsInvalidReservedName(),
 		ConnectorsInvalidDuplicateName(),
 		ConnectorsInvalidSlackChannelID(),
+		ConnectorsInvalidSlackDMBotsAddUserID(),
 		ConnectorsInvalidSlackTokenKeyMalformed(),
 		ConnectorsInvalidSlackTokenKeyAdmin(),
 		ConnectorsInvalidMalformedDuration(),
