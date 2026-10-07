@@ -309,6 +309,35 @@
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
 //
+// # The fake Slack Web API and run-time tokens
+//
+// The fake Slack Web API (SR-18.4) is the leaf package
+// testkit/fakeslack, which imports only the standard library so the
+// Slack packages' own tests, which cannot import testkit, can use it
+// too. Every Slack connector test talks to it; an untagged test never
+// dials real Slack or the network (SR-18.1). fakeslack.Start(tb,
+// fakeslack.Options{Token, Now, PageSize, Scenario}) starts it and
+// registers its Close; Now is the test's TestClock.Now, from which
+// every message ts, phase reveal and request-log time is read. The
+// fake's package comment is the reference for its served methods,
+// scenario families, controls, fault injection (429 with Retry-After,
+// 5xx, token revocation, per-conversation errors), observation points
+// (per-method counters, request log, users.info asked IDs) and how to
+// extend it. Its fixture literals are registered in the SR-10.1
+// deny-set (fakeslack.AllIDLiterals and fakeslack.AllTextLiterals), so
+// tests outside testkit name them only through the fake's constants.
+//
+// Token-shaped values exist only at run time (slack_tokens.go):
+// NewSlackUserToken returns a fresh user token, and
+// NewSlackWrongShapeToken one of the shapes in SlackWrongShapes that
+// the connector's structural check rejects; both are TestSecret values.
+// A secrets file carries them through SecretsFixture.Tokens (keys
+// SecretsTokenKey and SecretsTokenKeyOther); WrittenSecrets.Token reads
+// one back and WrittenSecrets.RotateToken replaces one in place, keeping
+// the file's mode. The fake holds no token constant: a test hands it
+// the run-time value with Reveal, and AcceptToken and RevokeToken change
+// what it accepts.
+//
 // # Parallel isolation
 //
 // Load calls testing.TB.TempDir() for the SQLite state directory (and,

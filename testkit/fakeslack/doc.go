@@ -1,0 +1,203 @@
+// Package fakeslack is a fake Slack Web API for hermetic tests
+// (SR-18.4): an httptest server whose data comes only from the
+// constants and the scenario in this package. Untagged tests reach
+// Slack only through it, never the network (SR-18.1).
+//
+// # Why a leaf package
+//
+// It imports only the standard library. testkit imports
+// internal/ingest/slack, so tests inside the Slack packages cannot
+// import testkit; they, external test packages, testkit and the
+// acceptance tests can all import this package without a cycle.
+//
+// # Starting it
+//
+//	clock := testkit.NewTestClock(time.Time{})
+//	token := testkit.NewSlackUserToken(t)
+//	fake := fakeslack.Start(t, fakeslack.Options{Token: token.Reveal(), Now: clock.Now})
+//	// point the connector at fake.URL()
+//
+// Start registers Close with t.Cleanup. The token is generated at run
+// time by testkit; the fake holds no token constant and never logs,
+// records or echoes a token. URL ends in APIPath, so a method's URL is
+// URL()+method, as with https://slack.com/api/. Requests may be GET or
+// POST with form or query parameters; the token is read from
+// `Authorization: Bearer …` or the `token` parameter.
+//
+// # Methods
+//
+// Methods lists the eight served methods: auth.test,
+// conversations.history, conversations.replies, conversations.members,
+// conversations.info, users.info, bots.info and users.conversations.
+// Responses use Slack's `ok`/`error` envelope, `has_more` and
+// `response_metadata.next_cursor`, and Slack's field names: message
+// `ts`, `thread_ts`, `latest_reply`, `reply_count`, `user`, `bot_id`,
+// `subtype`, `text`, `blocks`, `files`, `user_profile` and `edited`;
+// user `name`, `real_name`, `profile.display_name`, `is_bot` and
+// `deleted`; conversation `name` and the kind flags `is_channel`,
+// `is_group`, `is_private`, `is_im` and `is_mpim`; bot `user_id`.
+//
+//   - Paging: every paged method (history, replies, members,
+//     users.conversations) pages at Options.PageSize (DefaultPageSize,
+//     3, unless set); a request's `limit` can lower it. Cursors are
+//     keyset positions, so a page fetched after a reveal or a member
+//     change never repeats or skips an item that was already there. The
+//     last page has an empty next cursor.
+//   - conversations.history: top-level messages and broadcast replies
+//     inside `oldest`/`latest` (exclusive unless `inclusive`; an absent
+//     `latest` is unbounded). With `latest` sent, or neither bound,
+//     they come newest first and paging walks backwards. With only
+//     `oldest` sent they come oldest first and paging walks forwards
+//     from `oldest`: Slack returns the messages closest to `oldest` in
+//     that case (its legacy history docs: "allowing you to page forward
+//     through history"); the order within a page is undocumented and
+//     the fake picks oldest first, so a connector that depends on page
+//     order is caught. A connector sends explicit bounds and never
+//     depends on page order. A cursor from one walk direction is
+//     ErrInvalidCursor in the other.
+//   - conversations.replies: for `ts` naming a visible top-level
+//     message or any visible reply in its thread (as Slack documents),
+//     every page starts with that root, whatever the bounds, followed
+//     by up to a page of its replies inside the bounds, oldest first.
+//     Slack repeats the root at the head of every page (slackdump strips
+//     it from the second page on), and the root comes on top of the
+//     page size: `limit` counts replies only, so a page holds up to
+//     page size + 1 messages. An unthreaded message returns just
+//     itself. A missing, malformed or unknown `ts` answers
+//     ErrThreadNotFound, as Slack documents ("Value for ts was missing
+//     or invalid"). A root carries `thread_ts`, `reply_count` and
+//     `latest_reply` only while it has a visible reply.
+//   - users.conversations: the conversations `user` (default the token
+//     owner) is in, filtered by `types` (default public_channel) and
+//     `exclude_archived`, sorted by ID. For another user, a non-public
+//     conversation is listed only when the token owner is a member too
+//     (Slack: "Non-public channels are restricted to those where the
+//     calling user shares membership").
+//   - Kind flags follow Slack's conversation object: a private channel
+//     with a LegacyPrivatePrefix (G) ID has `is_channel` false and
+//     `is_group` true, any other private channel `is_channel` true;
+//     every non-public kind has `is_private` true. A conversation's
+//     kind is read from these flags, never from its ID prefix: the
+//     default scenario's private channel is G-prefixed and its group DM
+//     C-prefixed.
+//   - A private channel, 1:1 DM or group DM is visible only while the
+//     token owner is a member; otherwise every channel method answers
+//     ErrChannelNotFound, as for an unknown ID. A public channel is
+//     always visible.
+//   - Errors: ErrNotAuthed (no token), ErrInvalidAuth (any other token),
+//     ErrTokenRevoked, ErrChannelNotFound, ErrUserNotFound,
+//     ErrBotNotFound, ErrThreadNotFound, ErrInvalidCursor and the other
+//     Err constants; ErrUnknownMethod for a method not served.
+//
+// # Clock and data
+//
+// Options.Now is the test's clock (testkit.TestClock.Now). A phase-0
+// message's ts is the clock's reading at Start (Anchor) plus its
+// Message.Offset; a later-phase message's ts is the clock's reading when
+// AdvancePhase reveals it plus its Offset; a posted message's ts is the
+// reading at Post. Each ts is unique within its conversation. Tests name
+// messages by MessageKey constants and read their ts with TS or MustTS.
+//
+// DefaultScenario is the Epic 19 data; its doc lists every family:
+// thread timing relative to D and the horizon (Horizon,
+// ShortRereadWindow, RecentWindow), a message that becomes a parent only
+// when its first reply arrives, a broadcast reply, a thread whose
+// newest replies are file-only then skip-list (so its `latest_reply` is
+// not a stored reply), mention resolution (a known user, a user first
+// resolved through users.info, a user whose lookup fails), skipped
+// messages (a skip-list subtype and a file-only post, top-level and as
+// replies), posters (each name-precedence step, a deleted user, a bot
+// user, a bot with and without a user, a message with both `user` and
+// `bot_id`, a stale embedded profile name), member sets larger than a
+// page, a channel tests leave off the allowlist, and a 1:1 DM and a
+// group DM of the owner. Every ID is a placeholder; every name and text carries Stem
+// and each message's text its MessageToken, so a lexical lookup finds
+// exactly one message. AllIDLiterals and AllTextLiterals feed the
+// no-corpus-literals deny-set.
+//
+// # Controls
+//
+// Each control takes the test's tb and fails it on an unknown key, user,
+// conversation or method. A change is visible on the next request.
+//
+//   - AdvancePhase: reveal the next phase's messages and replies,
+//     keeping each root's `reply_count` and `latest_reply` consistent.
+//   - Post: add a message or reply at the clock's current reading.
+//   - EditText: change a message's source text (and mark it `edited`).
+//   - RenameUser: change a user's display name.
+//   - SetUserLookupError, ClearUserLookupError: make users.info fail or
+//     succeed for an ID.
+//   - SetOwner: change the token owner auth.test reports.
+//   - AddMember, RemoveMember: change a conversation's members.
+//
+// # Fault injection
+//
+// Injected responses are counted and logged like any other request.
+//
+//   - RateLimitNext(method, n, seconds): the next n requests to method
+//     answer HTTP 429 with `Retry-After: seconds` (before the token
+//     check); other methods are unaffected.
+//   - FailNext(method, n, status): the next n requests answer a 5xx.
+//   - RevokeToken: every token accepted so far answers ErrTokenRevoked
+//     on every method, for good. AcceptToken accepts a replacement the
+//     test generated at run time.
+//   - SetConversationError(method, channel, code),
+//     ClearConversationError: method answers code for that conversation
+//     only. method must take a `channel` (conversations.history,
+//     .replies, .members, .info); naming auth.test, users.info,
+//     bots.info or users.conversations fails the test.
+//
+// A request is answered in this order: an unknown method, an armed 429,
+// an armed 5xx, the token check, a per-conversation error, the method.
+//
+// # Observation
+//
+//   - Count(method), Counts, Total: per-method counters of every request
+//     received, whatever the answer. Accounting tests compare the
+//     connector's recorded per-method counts with these.
+//   - Requests: the ordered request log; each entry has the method, the
+//     clock's reading, the asserted parameters (channel, cursor, limit,
+//     oldest, latest, inclusive, ts, user, bot, types) and the HTTP
+//     status and Slack error answered. It never holds a token.
+//   - UsersInfoIDs, UsersInfoAsked: every ID users.info was asked about.
+//   - UnknownMethods: every method called that is not served.
+//
+// # Extending
+//
+// Extension is additive: an existing constant (ID, name, key), an
+// existing scenario entry and each of its attributes (offset, phase,
+// author, subtype, text, files, members), a counter and a control never
+// change value or meaning. Epic 19's self-tests and acceptance tests
+// enumerate the default scenario: ChannelPublic's whole history and
+// its phase-1 set, each thread's replies and `reply_count`, the member
+// sets, and users.conversations for UserOwner and UserDMPartner over
+// every type. So:
+//
+//   - A later Epic (20, 21) puts its data in a variant scenario: an
+//     exported function in this package named for its family (for
+//     example DMListScenario) that starts from DefaultScenario(),
+//     appends, and is passed as Options.Scenario. A variant may add
+//     users, bots, conversations of any Kind, members, messages
+//     (including in existing conversations) and later phases (a
+//     Message.Phase greater than any so far); tests on the default
+//     scenario never see it.
+//   - DefaultScenario itself may gain only what no existing assertion
+//     enumerates: a user, a bot, or a whole new conversation of which
+//     neither UserOwner nor UserDMPartner is a member, with its own
+//     members and messages. Never a message, reply, member or phase in
+//     an existing conversation, a conversation either of those users is
+//     in, or a phase above 1.
+//   - New constants: IDs of the C0EXAMPLE01 shape in a block no other
+//     fixture in the repository uses (this family owns 7x, and 59 for
+//     the absent IDs; check the others by searching the repository);
+//     names and texts carrying Stem; every new ID in AllIDLiterals.
+//   - A message attribute: add a Message field and render it in wire.
+//   - A control or an injection point: add a Server method that changes
+//     state under mu; an injection keyed by method applies to every
+//     served method (a per-conversation one to every method that takes
+//     a `channel`).
+//   - A method: add its name constant to Methods, its handler to
+//     handlers and, when it takes a `channel`, its name to
+//     channelMethods; routing, counting, logging, the token check and
+//     fault injection apply unchanged.
+package fakeslack

@@ -46,6 +46,13 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `runtime.Gosched` yields or a fixed number of retries: each is an
   unstated time budget that host load uses up. The deadline never reads a
   test clock, and no assertion depends on how long the wait took.
+  When the order of goroutines is what is under test and the code
+  exposes no signal to wait on (a pass that returns without telling
+  anyone, a drain cut short that leaves no trace), run the test in a
+  `testing/synctest` bubble and step with `synctest.Wait`, which
+  returns once every other goroutine in the bubble is blocked or has
+  exited, so no step depends on time or host load
+  (`internal/ingest/slack/gaprepair_test.go` does this).
 - **Surface parity is testable.** A capability change that touches CLI
   or MCP behavior should be exercised through the shared runners
   (`testkit`'s `RunCLI`/`RunMCP` query runners with `CheckEquivalence`,
@@ -215,6 +222,57 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   status): it runs real serve through `testkit.StartServe` with a short
   `cycle_interval`, and waits by bounded polling on observable state
   only, never by sleeping a fixed time.
+- **Slack connector tests use the fake Slack Web API (SR-18.4).**
+  Every test of the Slack connector, in process or through serve,
+  talks to `testkit/fakeslack`, never to real Slack or the network
+  (SR-18.1). Start it with `fakeslack.Start(t, fakeslack.Options{...})`,
+  passing a run-time token (`Token`) and the test clock's `Now`;
+  `PageSize` and `Scenario` are optional. The fake's package comment
+  (`testkit/fakeslack/doc.go`) is the reference for its methods,
+  scenario, controls, fault injection, observation and how to extend
+  it; extend it there rather than writing a second fake. Its IDs,
+  names and texts are in the SR-10.1 deny-set
+  (`fakeslack.AllIDLiterals`, `fakeslack.AllTextLiterals`), so a test
+  outside `testkit/` names them only through the fake's constants
+  (`MessageKey` values with `TS`/`MustTS` for a message's ts). Token
+  values follow the run-time secrets rule below:
+  `testkit.NewSlackUserToken`, `testkit.NewSlackWrongShapeToken` with
+  `testkit.SlackWrongShapes`, and for a secrets file
+  `SecretsFixture.Tokens`, `WrittenSecrets.Token` and
+  `WrittenSecrets.RotateToken`. Where the fake's behaviour mirrors a
+  documented Slack detail a connector test depends on (the package
+  comment has the full rules):
+  - `conversations.replies` accepts the ts of the root or of any reply
+    in the thread and returns that thread; the root heads every page,
+    and `limit` counts replies only. A missing, malformed or unknown ts
+    answers `thread_not_found`.
+  - `conversations.history` with only `oldest` pages forward; with
+    `latest`, or no bound, it pages backward. A cursor from one
+    direction is `invalid_cursor` in the other. Connector code always
+    sends explicit bounds and never depends on the page order of
+    history or replies; the fake's order is chosen to catch code that
+    does.
+  - Classify a conversation by the `conversations.info` flags
+    (`is_channel`, `is_group`, `is_im`, `is_mpim`, `is_private`), never
+    by its ID prefix: the default scenario's private channel is
+    G-prefixed and its group DM C-prefixed.
+  - `users.conversations` for a user other than the token owner lists
+    a non-public conversation only when the token owner is a member
+    too.
+  - New data for a later Epic goes in a variant scenario built from
+    `fakeslack.DefaultScenario()` and passed as `Options.Scenario`;
+    the default scenario gains only what no existing assertion
+    enumerates (see "Extending" in the package comment).
+  - A request is answered in this order: an unknown method, an armed
+    429, an armed 5xx, the token check, a per-conversation error, the
+    method. A 429 or 5xx armed for the next N calls therefore hits
+    exactly those N, even with a revoked token.
+  - `RevokeToken` is permanent: a revoked token is never accepted
+    again, and recovery needs a new run-time token passed to
+    `AcceptToken`.
+  - The per-method counters and the request log count every request,
+    including injected 429, 5xx and error answers, so an accounting
+    test compares the connector's recorded counts with them directly.
 - **Derive expected corpus IDs from the loaded fixture, never pin them
   (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
   loaded manifest — the named-constant rule of SR-10.1 does not apply here,

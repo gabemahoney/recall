@@ -1,0 +1,295 @@
+package fakeslack
+
+import (
+	"net/http"
+	"sort"
+	"testing"
+)
+
+// Scenario controls. Each takes the calling test's tb and fails it on
+// misuse (an unknown key, user, conversation or method), so a test
+// never checks an error. Every change is visible on the next request.
+
+// Phase returns the current phase (0 until the first AdvancePhase).
+func (s *Server) Phase() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.phase
+}
+
+// AdvancePhase reveals every message of the next phase, each at the
+// clock's current reading plus its Offset, and returns the new phase.
+// A revealed reply updates its root's `reply_count` and `latest_reply`
+// and, for a root that had none, makes it a thread parent.
+func (s *Server) AdvancePhase(tb testing.TB) int {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.phase++
+	s.st.reveal(s.st.phase, s.now())
+	return s.st.phase
+}
+
+// Post adds m and reveals it at once at the clock's current reading
+// (m.Phase and m.Offset are ignored), returning its ts. m.Key must be
+// new; a reply's Parent must be a revealed top-level message.
+func (s *Server) Post(tb testing.TB, m Message) string {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m.Phase, m.Offset = s.st.phase, 0
+	if p := s.st.msgs[m.Parent]; m.Parent != "" && (p == nil || !p.revealed) {
+		tb.Fatalf("fakeslack.Post %q: parent %q is not a revealed message", m.Key, m.Parent)
+	}
+	if err := s.st.addMessage(m); err != nil {
+		tb.Fatalf("fakeslack.Post: %v", err)
+	}
+	ms := s.st.msgs[m.Key]
+	s.st.place(s.st.convs[m.Channel], ms, s.now().UnixMicro())
+	return formatTS(ms.micros)
+}
+
+// TS returns the ts of the message key names, and false while it is
+// not revealed. It fails tb for an unknown key.
+func (s *Server) TS(tb testing.TB, key MessageKey) (string, bool) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.message(tb, key)
+	if !ms.revealed {
+		return "", false
+	}
+	return formatTS(ms.micros), true
+}
+
+// MustTS returns the ts of a revealed message, failing tb otherwise.
+func (s *Server) MustTS(tb testing.TB, key MessageKey) string {
+	tb.Helper()
+	ts, ok := s.TS(tb, key)
+	if !ok {
+		tb.Fatalf("fakeslack.MustTS: message %q is not revealed", key)
+	}
+	return ts
+}
+
+// Text returns the current source text of the message key names.
+func (s *Server) Text(tb testing.TB, key MessageKey) string {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.message(tb, key).Text
+}
+
+// EditText changes a message's source text and marks it `edited` at
+// the clock's current reading.
+func (s *Server) EditText(tb testing.TB, key MessageKey, text string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.message(tb, key)
+	ms.Text = text
+	ms.editedMicros = s.now().UnixMicro()
+}
+
+// RenameUser sets a user's display name (the first step of the name
+// precedence).
+func (s *Server) RenameUser(tb testing.TB, id, displayName string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.user(tb, id).DisplayName = displayName
+}
+
+// SetUserLookupError makes users.info answer code for id (for example
+// ErrUserNotFound), whether or not id is a scenario user.
+func (s *Server) SetUserLookupError(tb testing.TB, id, code string) {
+	tb.Helper()
+	if id == "" || code == "" {
+		tb.Fatalf("fakeslack.SetUserLookupError: empty user ID or error code")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.lookupErr[id] = code
+}
+
+// ClearUserLookupError lets users.info answer id normally again: the
+// user for a scenario user, ErrUserNotFound otherwise.
+func (s *Server) ClearUserLookupError(tb testing.TB, id string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.st.lookupErr, id)
+}
+
+// SetOwner changes the token owner auth.test reports. Which private
+// conversations the token can see follows the new owner.
+func (s *Server) SetOwner(tb testing.TB, id string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.owner = s.user(tb, id).ID
+}
+
+// AddMember adds a user to a conversation's members.
+func (s *Server) AddMember(tb testing.TB, channel, user string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conv(tb, channel).members[s.user(tb, user).ID] = true
+}
+
+// RemoveMember removes a user from a conversation's members.
+func (s *Server) RemoveMember(tb testing.TB, channel, user string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.conv(tb, channel).members, s.user(tb, user).ID)
+}
+
+// Members returns a conversation's current members, sorted.
+func (s *Server) Members(tb testing.TB, channel string) []string {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cs := s.conv(tb, channel)
+	out := make([]string, 0, len(cs.members))
+	for id := range cs.members {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Fault injection. Every injected response is counted and logged like
+// any other request.
+
+// RateLimitNext makes the next n requests to method answer HTTP 429
+// with `Retry-After: <retryAfterSeconds>` and error ErrRateLimited,
+// before the token check. Other methods are unaffected. Arming again
+// replaces the remaining count.
+func (s *Server) RateLimitNext(tb testing.TB, method string, n, retryAfterSeconds int) {
+	tb.Helper()
+	s.servedMethod(tb, method)
+	if n < 0 || retryAfterSeconds < 0 {
+		tb.Fatalf("fakeslack.RateLimitNext: negative count %d or Retry-After %d", n, retryAfterSeconds)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rateLimits[method] = &armedFault{remaining: n, value: retryAfterSeconds}
+}
+
+// FailNext makes the next n requests to method answer the HTTP status
+// (500 to 599) with error ErrInternal, before the token check.
+func (s *Server) FailNext(tb testing.TB, method string, n, status int) {
+	tb.Helper()
+	s.servedMethod(tb, method)
+	if n < 0 || status < http.StatusInternalServerError || status > 599 {
+		tb.Fatalf("fakeslack.FailNext: count %d or status %d out of range", n, status)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.serverErrs[method] = &armedFault{remaining: n, value: status}
+}
+
+// RevokeToken revokes every token accepted so far: from now on each of
+// them answers ErrTokenRevoked on every method, for good.
+func (s *Server) RevokeToken(tb testing.TB) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for tok := range s.valid {
+		s.revoked[tok] = true
+		delete(s.valid, tok)
+	}
+}
+
+// AcceptToken accepts a replacement token the test generated at run
+// time. A revoked token cannot be accepted again.
+func (s *Server) AcceptToken(tb testing.TB, token string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token == "" || s.revoked[token] {
+		// Never print the value.
+		tb.Fatalf("fakeslack.AcceptToken: the token is empty or was revoked")
+	}
+	s.valid[token] = true
+}
+
+// SetConversationError makes method answer the Slack error code (for
+// example ErrChannelNotFound or ErrNotInChannel) for requests naming
+// channel, after the token check. Other conversations and methods are
+// unaffected. method must take a `channel` (see channelMethods); for
+// one that takes none (auth.test, users.info, bots.info,
+// users.conversations) the error could never fire, so tb fails.
+func (s *Server) SetConversationError(tb testing.TB, method, channel, code string) {
+	tb.Helper()
+	s.channelMethod(tb, "SetConversationError", method)
+	if channel == "" || code == "" {
+		tb.Fatalf("fakeslack.SetConversationError: empty conversation or error code")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.convErrs[method] == nil {
+		s.convErrs[method] = map[string]string{}
+	}
+	s.convErrs[method][channel] = code
+}
+
+// ClearConversationError removes an error SetConversationError set. It
+// fails tb, as SetConversationError does, for a method that takes no
+// `channel`.
+func (s *Server) ClearConversationError(tb testing.TB, method, channel string) {
+	tb.Helper()
+	s.channelMethod(tb, "ClearConversationError", method)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.convErrs[method], channel)
+}
+
+// Lookups shared by the controls; s.mu is held.
+
+func (s *Server) message(tb testing.TB, key MessageKey) *msgState {
+	tb.Helper()
+	ms := s.st.msgs[key]
+	if ms == nil {
+		tb.Fatalf("fakeslack: unknown message %q", key)
+	}
+	return ms
+}
+
+func (s *Server) user(tb testing.TB, id string) *User {
+	tb.Helper()
+	u := s.st.users[id]
+	if u == nil {
+		tb.Fatalf("fakeslack: unknown user %q", id)
+	}
+	return u
+}
+
+func (s *Server) conv(tb testing.TB, id string) *convState {
+	tb.Helper()
+	cs := s.st.convs[id]
+	if cs == nil {
+		tb.Fatalf("fakeslack: unknown conversation %q", id)
+	}
+	return cs
+}
+
+// servedMethod fails tb unless method is served.
+func (s *Server) servedMethod(tb testing.TB, method string) {
+	tb.Helper()
+	if _, ok := handlers[method]; !ok {
+		tb.Fatalf("fakeslack: %q is not a served method", method)
+	}
+}
+
+// channelMethod fails tb unless method is served and takes a
+// `channel`.
+func (s *Server) channelMethod(tb testing.TB, control, method string) {
+	tb.Helper()
+	s.servedMethod(tb, method)
+	if !channelMethods[method] {
+		tb.Fatalf("fakeslack.%s: %q takes no channel, so a per-conversation error could never fire", control, method)
+	}
+}

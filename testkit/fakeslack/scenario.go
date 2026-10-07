@@ -1,0 +1,175 @@
+package fakeslack
+
+import (
+	"time"
+)
+
+const (
+	day    = 24 * time.Hour
+	hour   = time.Hour
+	minute = time.Minute
+)
+
+// text is a scenario message text: the conversation's token, the
+// message's own token, then any extra words (a mention).
+func text(convToken string, key MessageKey, extra ...string) string {
+	s := convToken + " " + MessageToken(key)
+	for _, e := range extra {
+		s += " " + e
+	}
+	return s
+}
+
+// DefaultScenario returns a fresh copy of the Epic 19 workspace:
+//
+//   - users: the token owner; one user per name-precedence step
+//     (display name, real name only, username only, none); a deleted
+//     user; a bot user; a user first known through users.info; a user
+//     whose users.info lookup fails; the owner's 1:1 DM partner;
+//   - bots: one whose bots.info reports a user, one that reports none;
+//   - conversations: a public and a private allowlist candidate with
+//     different member sets larger than one page (the private one a
+//     legacy G-prefixed channel); a channel the owner is in that tests
+//     leave off the allowlist; a 1:1 DM and a C-prefixed group DM of
+//     the owner;
+//   - ChannelPublic's history: FillerCount old fillers (so the full
+//     history spans several pages), a message with a stale embedded
+//     profile name, threads whose parents lie beyond the horizon,
+//     between ShortRereadWindow and the horizon, inside D but older than
+//     RecentWindow, and recent; a broadcast reply; a recent thread
+//     whose newest replies are file-only then skip-list (so its
+//     `latest_reply` is a reply the connector does not store); a message
+//     that becomes a parent only at phase 1; mentions; skipped messages
+//     top-level and as replies; bot-ID-only messages; a message with
+//     both `user` and `bot_id`;
+//   - phase 1: a late reply in every thread, the late root's first
+//     reply, a new top-level message, a new private-channel message.
+func DefaultScenario() Scenario {
+	pub := func(key MessageKey, off time.Duration, user string, extra ...string) Message {
+		return Message{Key: key, Channel: ChannelPublic, Offset: off, User: user, Text: text(TokenPublic, key, extra...)}
+	}
+	reply := func(m Message, parent MessageKey) Message { m.Parent = parent; return m }
+	phase1 := func(m Message) Message { m.Phase, m.Offset = 1, 0; return m }
+
+	var msgs []Message
+	for i := 1; i <= FillerCount; i++ {
+		msgs = append(msgs, pub(FillerKey(i), -60*day+time.Duration(i)*hour, UserDisplay))
+	}
+	stale := pub(MsgStaleProfile, -50*day, UserDisplay)
+	stale.ProfileName = StaleProfileName
+
+	skippedReply := reply(pub(MsgThreadRecentSkippedReply, -1*hour-45*minute, UserNoName, Mention(UserNoName)), MsgThreadRecent)
+	skippedReply.Subtype = SubtypeSkipped
+	fileOnlyReply := reply(Message{Key: MsgThreadRecentFileOnlyReply, Channel: ChannelPublic, Offset: -1*hour - 42*minute, User: UserDisplay,
+		Files: []File{{ID: FileOnlyFileID, Name: MessageToken(MsgThreadRecentFileOnlyReply)}}}, MsgThreadRecent)
+	broadcast := reply(pub(MsgThreadRecentBroadcast, -1*hour-40*minute, UserUsernameOnly), MsgThreadRecent)
+	broadcast.Broadcast = true
+
+	skipped := pub(MsgSkippedSubtype, -6*hour, UserNoName, Mention(UserNoName))
+	skipped.Subtype = SubtypeSkipped
+	fileOnly := Message{Key: MsgFileOnly, Channel: ChannelPublic, Offset: -5*hour - 50*minute, User: UserDisplay,
+		Files: []File{{ID: FileOnlyFileID, Name: MessageToken(MsgFileOnly)}}}
+
+	botWithUser := Message{Key: MsgBotWithUser, Channel: ChannelPublic, Offset: -7 * hour, BotID: BotWithUser,
+		Subtype: SubtypeBotMessage, Text: text(TokenPublic, MsgBotWithUser)}
+	botNoUserText := text(TokenPublic, MsgBotNoUser)
+	botNoUser := Message{Key: MsgBotNoUser, Channel: ChannelPublic, Offset: -6*hour - 50*minute, BotID: BotNoUser,
+		Subtype: SubtypeBotMessage, Text: botNoUserText,
+		Blocks: `[{"type":"section","text":{"type":"mrkdwn","text":"` + botNoUserText + `"}}]`}
+
+	unstoredSkipped := reply(pub(MsgThreadUnstoredLatestSkippedReply, -7*hour-50*minute, UserNoName, Mention(UserNoName)), MsgThreadUnstoredLatest)
+	unstoredSkipped.Subtype = SubtypeSkipped
+	unstoredFileOnly := reply(Message{Key: MsgThreadUnstoredLatestFileOnlyReply, Channel: ChannelPublic, Offset: -7*hour - 52*minute, User: UserDisplay,
+		Files: []File{{ID: FileOnlyFileID, Name: MessageToken(MsgThreadUnstoredLatestFileOnlyReply)}}}, MsgThreadUnstoredLatest)
+
+	userAndBotID := pub(MsgUserAndBotID, -6*hour-40*minute, UserDisplay)
+	userAndBotID.BotID = BotWithUser
+
+	msgs = append(msgs,
+		stale,
+
+		pub(MsgThreadBeyondHorizon, -45*day, UserDisplay),
+		reply(pub(MsgThreadBeyondHorizonReply, -45*day+hour, UserRealOnly), MsgThreadBeyondHorizon),
+		phase1(reply(pub(MsgThreadBeyondHorizonLateReply, 0, UserUsernameOnly), MsgThreadBeyondHorizon)),
+
+		pub(MsgThreadBetween, -20*day, UserRealOnly),
+		reply(pub(MsgThreadBetweenReply, -20*day+hour, UserDisplay), MsgThreadBetween),
+		phase1(reply(pub(MsgThreadBetweenLateReply, 0, UserDisplay), MsgThreadBetween)),
+
+		pub(MsgThreadInsideDOld, -10*day, UserUsernameOnly),
+		reply(pub(MsgThreadInsideDOldReply, -10*day+hour, UserDisplay), MsgThreadInsideDOld),
+		phase1(reply(pub(MsgThreadInsideDOldLateReply, 0, UserRealOnly), MsgThreadInsideDOld)),
+
+		pub(MsgThreadUnstoredLatest, -8*hour, UserRealOnly),
+		reply(pub(MsgThreadUnstoredLatestReply, -7*hour-55*minute, UserUsernameOnly), MsgThreadUnstoredLatest),
+		unstoredFileOnly,
+		unstoredSkipped,
+
+		botWithUser,
+		botNoUser,
+		userAndBotID,
+		skipped,
+		fileOnly,
+		pub(MsgMentionKnown, -5*hour, UserRealOnly, Mention(UserDisplay)),
+		pub(MsgMentionKnownLabel, -4*hour-50*minute, UserDisplay, MentionWithLabel(UserUsernameOnly, MentionLabel)),
+		pub(MsgMentionResolved, -4*hour-40*minute, UserDisplay, Mention(UserMentionResolved)),
+		pub(MsgMentionFailing, -4*hour-30*minute, UserDisplay, Mention(UserMentionFailing)),
+
+		pub(MsgLateRoot, -3*hour, UserRealOnly),
+		phase1(reply(pub(MsgLateRootFirstReply, 0, UserDisplay), MsgLateRoot)),
+
+		pub(MsgThreadRecent, -2*hour, UserDisplay),
+		reply(pub(MsgThreadRecentReply, -1*hour-50*minute, UserRealOnly), MsgThreadRecent),
+		skippedReply,
+		fileOnlyReply,
+		broadcast,
+		phase1(reply(pub(MsgThreadRecentLateReply, 0, UserRealOnly), MsgThreadRecent)),
+
+		phase1(pub(MsgPhaseTopLevel, 0, UserUsernameOnly)),
+
+		Message{Key: MsgPrivateParent, Channel: ChannelPrivate, Offset: -3 * day, User: UserRealOnly, Text: text(TokenPrivate, MsgPrivateParent)},
+		Message{Key: MsgPrivateReply, Channel: ChannelPrivate, Parent: MsgPrivateParent, Offset: -3*day + 10*minute, User: UserUsernameOnly, Text: text(TokenPrivate, MsgPrivateReply)},
+		Message{Key: MsgPrivateDeletedUser, Channel: ChannelPrivate, Offset: -2 * day, User: UserDeleted, Text: text(TokenPrivate, MsgPrivateDeletedUser)},
+		Message{Key: MsgPrivateOwner, Channel: ChannelPrivate, Offset: -1 * day, User: UserOwner, Text: text(TokenPrivate, MsgPrivateOwner)},
+		Message{Key: MsgPrivateLate, Channel: ChannelPrivate, Phase: 1, User: UserUsernameOnly, Text: text(TokenPrivate, MsgPrivateLate)},
+
+		Message{Key: MsgOffAllowlist, Channel: ChannelOffAllowlist, Offset: -1 * day, User: UserDisplay, Text: text(TokenOffAllowlist, MsgOffAllowlist)},
+		Message{Key: MsgDMPartner, Channel: DMOwner, Offset: -1 * day, User: UserDMPartner, Text: text(TokenDM, MsgDMPartner)},
+		Message{Key: MsgDMOwner, Channel: DMOwner, Offset: -23 * hour, User: UserOwner, Text: text(TokenDM, MsgDMOwner)},
+		Message{Key: MsgGroupDM, Channel: GroupDMOwner, Offset: -1 * day, User: UserDisplay, Text: text(TokenGroupDM, MsgGroupDM)},
+	)
+
+	return Scenario{
+		Team:  Team{ID: TeamID, Name: TeamName, Domain: TeamDomain},
+		Owner: UserOwner,
+		Users: []User{
+			{ID: UserOwner, Username: OwnerUsername, RealName: OwnerRealName, DisplayName: OwnerDisplayName},
+			{ID: UserDisplay, Username: DisplayUserUsername, RealName: DisplayUserRealName, DisplayName: DisplayUserDisplayName},
+			{ID: UserRealOnly, Username: RealOnlyUsername, RealName: RealOnlyRealName},
+			{ID: UserUsernameOnly, Username: UsernameOnlyUsername},
+			{ID: UserNoName},
+			{ID: UserDeleted, Username: DeletedUsername, DisplayName: DeletedDisplayName, Deleted: true},
+			{ID: UserBot, Username: BotUserUsername, DisplayName: BotUserDisplayName, IsBot: true, BotID: BotWithUser},
+			{ID: UserMentionResolved, Username: MentionResolvedUsername, DisplayName: MentionResolvedDisplayName},
+			{ID: UserMentionFailing, Username: MentionFailingUsername, DisplayName: MentionFailingDisplayName},
+			{ID: UserDMPartner, Username: DMPartnerUsername, DisplayName: DMPartnerDisplayName},
+		},
+		Bots: []Bot{
+			{ID: BotWithUser, Name: BotWithUserName, UserID: UserBot},
+			{ID: BotNoUser, Name: BotNoUserName},
+		},
+		Conversations: []Conversation{
+			{ID: ChannelPublic, Name: ChannelPublicName, Kind: KindPublic,
+				Members: []string{UserOwner, UserDisplay, UserRealOnly, UserUsernameOnly, UserNoName, UserBot}},
+			{ID: ChannelPrivate, Name: ChannelPrivateName, Kind: KindPrivate,
+				Members: []string{UserOwner, UserRealOnly, UserUsernameOnly, UserDeleted}},
+			{ID: ChannelOffAllowlist, Name: ChannelOffAllowlistName, Kind: KindPublic,
+				Members: []string{UserOwner, UserDisplay, UserRealOnly}},
+			{ID: DMOwner, Kind: KindIM, Members: []string{UserOwner, UserDMPartner}},
+			{ID: GroupDMOwner, Name: GroupDMOwnerName, Kind: KindMPIM,
+				Members: []string{UserOwner, UserDisplay, UserDMPartner}},
+		},
+		Messages:         msgs,
+		UserLookupErrors: map[string]string{UserMentionFailing: ErrUserNotFound},
+	}
+}

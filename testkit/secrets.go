@@ -91,6 +91,20 @@ package testkit
 // 0 otherwise. A test that needs the file to change after it was written
 // (chmod 0644 for "rejected") changes Path itself.
 //
+// Tokens (SecretsFixture.Tokens): every variant that writes a file also
+// writes one `<Key>=<Value>` line per SecretsToken, after the admin
+// entry and any SecretsBadLine entry, so BadLine is unchanged. Keys are
+// testkit constants (SecretsTokenKey, SecretsTokenKeyOther) or any other
+// valid secrets-file key except the admin key, each at most once.
+// Values are run-time TestSecrets (NewSlackUserToken and the
+// wrong-shape generators); a whitespace-only value reads back as empty,
+// because the parser trims values. A file with no Tokens is the
+// "token key missing" case. WrittenSecrets.Tokens records what was
+// written. RotateToken(tb, key, value) rewrites the file with key's line
+// set to value (appended when the key was missing), atomically and at
+// the file's mode, so a reader re-reading the path sees either the old
+// or the new file; for SecretsSymlink it rewrites the link's target.
+//
 // Using the pins:
 //
 //   - in-process (cmd/recall): WrittenSecrets.Setenv(t) applies Env with
@@ -119,10 +133,13 @@ package testkit
 // AssertNoSecrets(tb, location, data, secrets...) fails tb (Errorf, not
 // fatal) when data holds the raw value of any non-zero secret given,
 // reporting only location and the total match count, never a value or
-// the bytes around it. CountSecretMatches is the count alone.
+// the bytes around it. CountSecretMatches is the count alone. Admin
+// secrets and tokens are both TestSecrets, so both are accepted; an
+// empty or whitespace-only value (a wrong-shape token) is never counted,
+// since it would match ordinary output.
 //
 // Not here: the strength classification and load checks themselves
-// (internal/config), and token-shaped values (Epic 19 adds those).
+// (internal/config), and the token-shaped generators (slack_tokens.go).
 
 import (
 	"bytes"
@@ -408,7 +425,21 @@ const (
 	secretsHeaderLine = "# recall secrets (test fixture)"
 	// secretsDirMode is the mode of the directories the writer creates.
 	secretsDirMode os.FileMode = 0o700
+	// SecretsTokenKey and SecretsTokenKeyOther are the secrets-file keys
+	// connector tokens are written under (a connectors.yaml token_key
+	// names one of them).
+	SecretsTokenKey      = "connector_token"
+	SecretsTokenKeyOther = "connector_token_other"
 )
+
+// SecretsToken is one token entry of a secrets file.
+type SecretsToken struct {
+	// Key is the secrets-file key, a testkit constant such as
+	// SecretsTokenKey.
+	Key string
+	// Value is the run-time generated token.
+	Value TestSecret
+}
 
 // SecretsFixture describes the secrets file WriteSecretsFile writes. The
 // zero value is a valid file holding a fresh strong admin secret at the
@@ -428,6 +459,10 @@ type SecretsFixture struct {
 	// ConfigHome is the test-owned XDG_CONFIG_HOME to use. Empty means a
 	// fresh tb.TempDir().
 	ConfigHome string
+
+	// Tokens are written after the admin entry, one line each; none
+	// means the file has no token key.
+	Tokens []SecretsToken
 }
 
 // WrittenSecrets is the secrets file WriteSecretsFile wrote.
@@ -454,6 +489,103 @@ type WrittenSecrets struct {
 	// XDG_CONFIG_HOME=<ConfigHome> and RECALL_SECRETS_FILE=<Path> at an
 	// override, or empty at the default location.
 	Env []string
+
+	// Tokens maps each token key written to its current value; nil when
+	// the variant wrote no file (SecretsAbsent, SecretsDirectory) or no
+	// token.
+	Tokens map[string]TestSecret
+
+	// filePath is the regular file holding the lines (Path, or the
+	// symlink's target); "" when the variant wrote no file.
+	filePath string
+	// lines is the file's current content.
+	lines []string
+}
+
+// Token returns the current value written under key, failing tb when
+// the file has no such key.
+func (w *WrittenSecrets) Token(tb testing.TB, key string) TestSecret {
+	tb.Helper()
+	v, ok := w.Tokens[key]
+	if !ok {
+		tb.Fatalf("testkit.WrittenSecrets.Token: no token under key %q", key)
+	}
+	return v
+}
+
+// RotateToken rewrites the secrets file with key's entry set to value,
+// appending it when the key was missing. The rewrite is atomic (a
+// temporary file in the same directory, renamed over the file) and
+// keeps the file's current mode (read just before the rewrite, so a
+// chmod since the write is kept). It fails tb for a variant that wrote no file
+// or an invalid key.
+func (w *WrittenSecrets) RotateToken(tb testing.TB, key string, value TestSecret) {
+	tb.Helper()
+	if w.filePath == "" {
+		tb.Fatalf("testkit.WrittenSecrets.RotateToken: variant %s wrote no file", w.Variant)
+	}
+	if err := checkTokenKey(key); err != nil {
+		tb.Fatalf("testkit.WrittenSecrets.RotateToken: %v", err)
+	}
+	entry := key + "=" + value.Reveal()
+	lines := append([]string(nil), w.lines...)
+	replaced := false
+	for i, l := range lines {
+		if k, _, ok := strings.Cut(l, "="); ok && k == key && i > 0 {
+			lines[i], replaced = entry, true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, entry)
+	}
+	// The file's current mode, not the mode it was written with: a test
+	// may have chmod-ed it since.
+	info, err := os.Stat(w.filePath)
+	if err != nil {
+		tb.Fatalf("testkit.WrittenSecrets.RotateToken: %v", err)
+	}
+	if err := replaceSecretsFile(w.filePath, lines, info.Mode().Perm()); err != nil {
+		// The error names the path and the operation, never the content.
+		tb.Fatalf("testkit.WrittenSecrets.RotateToken: %v", err)
+	}
+	w.lines = lines
+	if w.Tokens == nil {
+		w.Tokens = map[string]TestSecret{}
+	}
+	w.Tokens[key] = value
+}
+
+// checkTokenKey refuses a token key that is not a valid secrets-file
+// key or is the admin key.
+func checkTokenKey(key string) error {
+	if !config.ValidSecretsKey(key) || key == config.AdminSecretKey {
+		return fmt.Errorf("token key %q is not a valid secrets-file key other than %s", key, config.AdminSecretKey)
+	}
+	return nil
+}
+
+// replaceSecretsFile writes lines to a temporary file beside path at
+// mode and renames it over path.
+func replaceSecretsFile(path string, lines []string, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".secrets-rotate-*")
+	if err != nil {
+		return fmt.Errorf("create temporary file beside %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath) // best effort; the directory is test-owned
+		return fmt.Errorf("close %s: %w", tmpPath, err)
+	}
+	if err := writeSecretsLines(tmpPath, lines, mode); err != nil {
+		_ = os.Remove(tmpPath) // best effort; the directory is test-owned
+		return fmt.Errorf("write %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath) // best effort; the directory is test-owned
+		return fmt.Errorf("rename over %s: %w", path, err)
+	}
+	return nil
 }
 
 // Setenv applies Env to this process for the rest of the test.
@@ -509,6 +641,24 @@ func writeSecretsFile(tb testing.TB, f SecretsFixture) (*WrittenSecrets, error) 
 	}
 	w.Env = secretsEnv(w.ConfigHome, override)
 
+	// Tokens are checked for every variant, but recorded in w.Tokens
+	// only by a variant that writes a file holding them.
+	var tokenLines []string
+	var tokens map[string]TestSecret
+	for _, t := range f.Tokens {
+		if err := checkTokenKey(t.Key); err != nil {
+			return nil, err
+		}
+		if _, dup := tokens[t.Key]; dup {
+			return nil, fmt.Errorf("token key %q given twice", t.Key)
+		}
+		if tokens == nil {
+			tokens = map[string]TestSecret{}
+		}
+		tokens[t.Key] = t.Value
+		tokenLines = append(tokenLines, t.Key+"="+t.Value.Reveal())
+	}
+
 	admin := config.AdminSecretKey + "=" + w.AdminSecret.Reveal()
 	lines := []string{secretsHeaderLine, admin}
 	mode := SecretsFileMode
@@ -519,9 +669,11 @@ func writeSecretsFile(tb testing.TB, f SecretsFixture) (*WrittenSecrets, error) 
 		return w, os.Mkdir(w.Path, secretsDirMode)
 	case SecretsSymlink:
 		target := filepath.Join(tb.TempDir(), config.SecretsFileName)
+		lines = append(lines, tokenLines...)
 		if err := writeSecretsLines(target, lines, mode); err != nil {
 			return nil, err
 		}
+		w.filePath, w.lines, w.Tokens = target, lines, tokens
 		return w, os.Symlink(target, w.Path)
 	case SecretsNoAdminKey:
 		lines[1] = SecretsUnusedKey + "=" + strongSecretText(tb)
@@ -538,7 +690,12 @@ func writeSecretsFile(tb testing.TB, f SecretsFixture) (*WrittenSecrets, error) 
 		lines = append(lines, admin)
 		w.BadLine = SecretsBadLine
 	}
-	return w, writeSecretsLines(w.Path, lines, mode)
+	lines = append(lines, tokenLines...)
+	if err := writeSecretsLines(w.Path, lines, mode); err != nil {
+		return w, err
+	}
+	w.filePath, w.lines, w.Tokens = w.Path, lines, tokens
+	return w, nil
 }
 
 // writeSecretsLines writes lines to path at exactly mode (chmod after
@@ -579,11 +736,12 @@ func startServeSecrets(tb testing.TB, opts ServeOptions) (*WrittenSecrets, error
 }
 
 // CountSecretMatches returns how many times the raw values of the
-// non-zero secrets occur in data, summed over secrets.
+// non-zero secrets occur in data, summed over secrets. An empty or
+// whitespace-only value is skipped.
 func CountSecretMatches(data []byte, secrets ...TestSecret) int {
 	n := 0
 	for _, s := range secrets {
-		if s.IsZero() || s.Reveal() == "" {
+		if s.IsZero() || strings.TrimSpace(s.Reveal()) == "" {
 			continue
 		}
 		n += bytes.Count(data, []byte(s.Reveal()))
