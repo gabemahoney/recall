@@ -1,0 +1,69 @@
+# Slack app manifest for recall's Slack connector (an instance of
+# `kind: slack` in connectors.yaml).
+#
+# This is the recall-owned internal app the Slack connector reads
+# through. The connector authenticates with this app's user token
+# (prefix xoxp-, stored in the secrets file under the instance's
+# token_key) and polls the Slack Web API. It reads only; it writes
+# nothing back to Slack. It is separate from the legacy Socket Mode
+# ingest app defined in slack-app-manifest.yml, which it does not
+# replace or change.
+#
+# What this app deliberately does not have:
+#   - No bot user and no bot scopes: every call is made with the user
+#     token, so the connector sees exactly what the installing user
+#     can see.
+#   - No event subscriptions and no Socket Mode: the connector polls
+#     the Web API instead of receiving pushed events.
+#   - No interactivity, no slash commands, no redirect URLs: the app
+#     exposes no surface of its own.
+#   - Token rotation off: the connector holds one long-lived user
+#     token.
+#   - No app-level token (NOT expressible in the manifest schema).
+#     Slack's manifest format has no field for app-level tokens; the
+#     connector never uses one, so none is created after the app is
+#     made from this file.
+#   - No distribution. org_deploy_enabled is false, so the app stays
+#     in the one workspace it is installed in. The manifest schema has
+#     no public-distribution field; the app is never distributed
+#     publicly and never listed anywhere.
+#
+# User scopes (all read-only; the exact set, nothing more):
+#   - channels:history, groups:history
+#       conversations.history and conversations.replies in the
+#       allowlisted public and private channels: message history and
+#       thread replies.
+#   - channels:read, groups:read
+#       conversations.info (channel names), conversations.members
+#       (channel membership) and users.conversations for public and
+#       private channels.
+#   - users:read
+#       users.info (poster and mentioned-user names, bot and deleted
+#       flags) and bots.info (bot-ID-only posters).
+#   - im:history
+#       conversations.history and conversations.replies in the token
+#       owner's 1:1 DMs that the instance's DM rules include.
+#   - im:read
+#       users.conversations and conversations.info for the token
+#       owner's 1:1 DMs, to find each DM and its other member.
+#
+# No mpim scope (group DMs are never read), no write scope, and no bot
+# scope. auth.test, which identifies the token owner at start-up,
+# needs no scope.
+display_information:
+  name: recall connector
+  description: Read-only Slack connector for the recall semantic-search service, polling the Web API with a user token.
+oauth_config:
+  scopes:
+    user:
+      - channels:history
+      - groups:history
+      - channels:read
+      - groups:read
+      - users:read
+      - im:history
+      - im:read
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
