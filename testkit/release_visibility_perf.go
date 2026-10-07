@@ -158,6 +158,14 @@ const visibilityPerfDeadlineMargin = 2 * time.Minute
 // visibilityPerfDirPattern names the test-owned directory under Parent.
 const visibilityPerfDirPattern = "recall-visperf-"
 
+// visibilityPerfRemoveWait bounds, in wall-clock time, how long one
+// removal pass retries while a writer that is still unwinding keeps
+// adding files; visibilityPerfRemovePoll separates the retries.
+const (
+	visibilityPerfRemoveWait = 10 * time.Second
+	visibilityPerfRemovePoll = 50 * time.Millisecond
+)
+
 // VisibilityPerfModes are the query modes measured by default, in
 // order.
 var VisibilityPerfModes = []coretype.RetrievalMode{
@@ -506,19 +514,33 @@ func gib(b uint64) string { return fmt.Sprintf("%.2f GB", float64(b)/float64(dra
 // runs while the run may still be unwinding, and the deferred and
 // tb.Cleanup passes follow it), and until stop is called SIGINT, SIGTERM
 // and SIGHUP cancel the run, remove dir and are re-raised with their
-// default action.
+// default action. A pass that cannot remove dir within
+// visibilityPerfRemoveWait reports dir and the last error: through
+// tb.Logf on the deferred and tb.Cleanup passes, and on stderr on the
+// signal path, which can run after tb has finished.
 func ownVisibilityPerfDir(tb testing.TB, dir string, cancel context.CancelFunc) (remove, stop func()) {
 	var mu sync.Mutex
-	remove = func() {
+	// removeErr returns nil once a pass removes dir, or the last
+	// RemoveAll error when visibilityPerfRemoveWait passes first.
+	removeErr := func() error {
 		mu.Lock()
 		defer mu.Unlock()
 		// A writer that is still unwinding can create a file between
-		// passes; a few passes settle it.
-		for i := 0; i < 3; i++ {
-			if err := os.RemoveAll(dir); err == nil {
-				return
+		// passes, so retry until a pass succeeds, bounded by wall-clock
+		// time: a fixed count of short retries is used up before a slow
+		// writer on a loaded host stops.
+		deadline := time.Now().Add(visibilityPerfRemoveWait)
+		for {
+			err := os.RemoveAll(dir)
+			if err == nil || !time.Now().Before(deadline) {
+				return err
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(visibilityPerfRemovePoll)
+		}
+	}
+	remove = func() {
+		if err := removeErr(); err != nil {
+			tb.Logf("visibility perf: could not remove %s within %s: %v", dir, visibilityPerfRemoveWait, err)
 		}
 	}
 	tb.Cleanup(remove)
@@ -530,8 +552,12 @@ func ownVisibilityPerfDir(tb testing.TB, dir string, cancel context.CancelFunc) 
 		select {
 		case sig := <-sigs:
 			cancel()
-			remove()
+			// Stop relaying first, so a second signal during the removal
+			// retries takes its default action.
 			signal.Stop(sigs)
+			if err := removeErr(); err != nil {
+				fmt.Fprintf(os.Stderr, "visibility perf: could not remove %s within %s: %v\n", dir, visibilityPerfRemoveWait, err)
+			}
 			if s, ok := sig.(syscall.Signal); ok {
 				_ = syscall.Kill(os.Getpid(), s)
 			}

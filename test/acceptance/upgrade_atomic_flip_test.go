@@ -70,7 +70,8 @@ const (
 	atomicFlipCorpusSize = 8
 
 	// atomicFlipReadyBudget bounds the wait for the engine to reach
-	// the gate.
+	// the gate, and then the wait for the observer's pre-release
+	// snapshots.
 	atomicFlipReadyBudget = 20 * time.Second
 
 	// atomicFlipCompleteBudget bounds the wait for post-release
@@ -81,6 +82,11 @@ const (
 	// atomicity-observer goroutine. Very tight (2ms) so a flip tx
 	// completing in a few ms is observed by multiple polls.
 	atomicFlipPollInterval = 2 * time.Millisecond
+
+	// atomicFlipPreReleaseSnapshots is how many pre-release
+	// (active=OLD, in-progress=true) snapshots the observer must have
+	// captured before the test releases the gate.
+	atomicFlipPreReleaseSnapshots = 5
 )
 
 // TestUpgrade_AtomicFlip_NoObservableMixedState drives the SR-4.2
@@ -177,6 +183,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	var snapMu sync.Mutex
 	var snapshots []flipSnapshot
 	var mixedStateSnapshots []flipSnapshot
+	var oldInProgSnapshots int
 
 	go func() {
 		defer close(snapDone)
@@ -191,6 +198,9 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 			s := readFlipSnapshotNoFatal(insp.DB())
 			snapMu.Lock()
 			snapshots = append(snapshots, s)
+			if s.activeOK && s.activeModelID == oldModel && s.inProgress {
+				oldInProgSnapshots++
+			}
 			// Torn states: (active=NEW, in-progress=true) or
 			// (active=OLD, in-progress=false) — either would falsify
 			// the single-tx atomicity.
@@ -214,16 +224,59 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 		}
 	}()
 
-	// Let the observer collect a handful of pre-release snapshots
-	// so the sequence has demonstrable coverage of the "before"
-	// shape.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the observer has collected a handful of pre-release
+	// snapshots so the sequence has demonstrable coverage of the
+	// "before" shape. The engine is parked at the gate, so that shape
+	// holds until the release below; the wait is bounded by wall-clock
+	// time rather than a fixed sleep, which a loaded host can pass
+	// before the observer is ever scheduled. Every failure here stops
+	// and joins the observer first, so it is not left reading the DB.
+	//
+	// observerProgress reports the pre-release count, the total
+	// snapshot count and the last snapshot, so a failure tells "no
+	// snapshot yet" apart from "reads failing" (zero-value snapshots)
+	// and "wrong shape".
+	observerProgress := func() (pre, total int, last string) {
+		snapMu.Lock()
+		defer snapMu.Unlock()
+		last = "none"
+		if n := len(snapshots); n > 0 {
+			last = fmt.Sprintf("%+v", snapshots[n-1])
+		}
+		return oldInProgSnapshots, len(snapshots), last
+	}
+	preDeadline := time.Now().Add(atomicFlipReadyBudget)
+	for {
+		select {
+		case <-snapDone:
+			// The observer has already returned (snapDone is closed);
+			// the cancel only releases snapCtx.
+			snapCancel()
+			pre, total, last := observerProgress()
+			t.Fatalf("atomicity observer exited before %d pre-release (active=%q, in-progress=true) snapshots: captured %d pre-release of %d total; last snapshot %s\n--- subprocess output ---\n%s",
+				atomicFlipPreReleaseSnapshots, oldModel, pre, total, last, buf.String())
+		default:
+		}
+		if pre, _, _ := observerProgress(); pre >= atomicFlipPreReleaseSnapshots {
+			break
+		}
+		if !time.Now().Before(preDeadline) {
+			snapCancel()
+			<-snapDone
+			pre, total, last := observerProgress()
+			t.Fatalf("atomicity observer captured %d pre-release (active=%q, in-progress=true) snapshots of %d total within %s; want ≥%d; last snapshot %s\n--- subprocess output ---\n%s",
+				pre, oldModel, total, atomicFlipReadyBudget, atomicFlipPreReleaseSnapshots, last, buf.String())
+		}
+		time.Sleep(atomicFlipPollInterval)
+	}
 
 	// -----------------------------------------------------------------
 	// Phase D: release. Create the gate file → engine finishes the
 	// flip transaction and runs the deletion pass.
 	// -----------------------------------------------------------------
 	if err := os.WriteFile(gatePath, []byte("go\n"), 0o600); err != nil {
+		snapCancel()
+		<-snapDone
 		t.Fatalf("create pause-before-flip gate: %v", err)
 	}
 
