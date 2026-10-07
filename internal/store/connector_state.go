@@ -272,7 +272,16 @@ func (s *Store) RecordIngestProgress(ctx context.Context, ref, cursor string, ba
 	if at.IsZero() {
 		at = s.now()
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	if err := recordIngestProgressTx(ctx, s.db, ref, cursor, backfillComplete, at); err != nil {
+		return fmt.Errorf("store.RecordIngestProgress: %w", err)
+	}
+	return nil
+}
+
+// recordIngestProgressTx is RecordIngestProgress's statement, on a
+// handle or inside a caller's transaction (RecordIngestPage).
+func recordIngestProgressTx(ctx context.Context, x sqlExecutor, ref, cursor string, backfillComplete bool, at time.Time) error {
+	_, err := x.ExecContext(ctx, `
 		INSERT INTO conversation_ingest_state
 			(conversation_ref, cursor, backfill_complete, last_successful_sync_at, last_error_class)
 		VALUES (?, ?, ?, ?, NULL)
@@ -282,10 +291,8 @@ func (s *Store) RecordIngestProgress(ctx context.Context, ref, cursor string, ba
 			last_successful_sync_at = excluded.last_successful_sync_at,
 			last_error_class = NULL`,
 		ref, nullString(cursor), boolInt(backfillComplete), at.Unix(),
-	); err != nil {
-		return fmt.Errorf("store.RecordIngestProgress: %w", err)
-	}
-	return nil
+	)
+	return err
 }
 
 // RecordIngestError records a failed sync step for a conversation:

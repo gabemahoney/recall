@@ -31,7 +31,15 @@ package testkit
 // token rotation in the secrets file and queue draining, and reads the
 // stored outcome: health, conversations, ingest states, stored counts,
 // items and a lexical lookup under testkit's explicit open-visibility
-// decision (OpenVisibility).
+// decision (OpenVisibility), and admin status (AdminStatus): core's
+// status with the admin audience, as both status surfaces build it, for
+// the run-time admin secret in the harness's secrets file.
+//
+// The harness clock moves only when the test moves it. Requests do not
+// move it unless SlackOptions.RequestClockStep is set: each Web API
+// request then advances it by that step as it is sent, so a cycle takes
+// clock time and the runner's backfill budget can end it early (a
+// multi-cycle backfill).
 //
 // # Served: StartSlackServe
 //
@@ -55,9 +63,13 @@ package testkit
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"net/http"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
@@ -117,6 +129,13 @@ type SlackOptions struct {
 	// Clock) and before the connector is built, at Load and at every
 	// Restart.
 	Client func(*slackconn.ClientConfig)
+
+	// RequestClockStep, when positive, advances Clock by this step as
+	// each Web API request is sent (wrapping the client's Transport,
+	// after Client has run), so a cycle's requests take clock time and
+	// Settings.BackfillBudget can end a backfill cycle early. Zero
+	// leaves the clock still during a cycle. Must not be negative.
+	RequestClockStep time.Duration
 }
 
 // SlackHarness drives the Slack connector of a Handle loaded with
@@ -150,7 +169,11 @@ type SlackHarness struct {
 	// order, across restarts.
 	Reports []connector.CycleReport
 
-	client func(*slackconn.ClientConfig)
+	client      func(*slackconn.ClientConfig)
+	requestStep time.Duration
+	// connectors is the instance's connectors.yaml, written into the
+	// state directory by AdminStatus.
+	connectors ConnectorsFixture
 }
 
 // loadSlack is Load's Slack path.
@@ -162,6 +185,9 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 	so := *opt.Slack
 	if so.Cycles < 0 {
 		tb.Fatalf("testkit.Load: SlackOptions.Cycles must not be negative")
+	}
+	if so.RequestClockStep < 0 {
+		tb.Fatalf("testkit.Load: SlackOptions.RequestClockStep must not be negative")
 	}
 	if so.TokenKey == "" {
 		so.TokenKey = SecretsTokenKey
@@ -178,7 +204,7 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
-	instance := slackInstanceConfig(tb, so.TokenKey, so.Instance)
+	instance, connectors := slackInstanceConfig(tb, so.TokenKey, so.Instance)
 	fake, fakeToken := startSlackFake(tb, so.Fake, so.Clock.Now)
 	secrets := WriteSecretsFile(tb, SecretsFixture{Tokens: slackSecretsTokens(so.TokenKey, so.Token, fakeToken, so.NoToken)})
 
@@ -202,6 +228,8 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 		Gate:         &FakeIngestGate{},
 		Settings:     settings,
 		client:       so.Client,
+		requestStep:  so.RequestClockStep,
+		connectors:   connectors,
 	}
 	h.Slack = sh
 	sh.build(tb)
@@ -225,8 +253,8 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 }
 
 // slackInstanceConfig renders ConnectorsSlack with tokenKey and opts
-// and returns its one instance as config parses it.
-func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOption) config.ConnectorInstanceConfig {
+// and returns its one instance as config parses it, and the fixture.
+func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOption) (config.ConnectorInstanceConfig, ConnectorsFixture) {
 	tb.Helper()
 	fixture := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(tokenKey)}, opts...)...)
 	cfg, err := config.ParseConnectorsConfig(config.ConnectorsConfigFileName, fixture.Data)
@@ -236,7 +264,7 @@ func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOpt
 	if len(cfg.Instances) != 1 || cfg.Instances[0].Slack == nil {
 		tb.Fatalf("testkit: Slack instance: the fixture holds %d instances, want one slack instance", len(cfg.Instances))
 	}
-	return cfg.Instances[0]
+	return cfg.Instances[0], fixture
 }
 
 // startSlackFake starts the fake with a fresh run-time user token and
@@ -286,6 +314,9 @@ func (s *SlackHarness) build(tb testing.TB) {
 	if s.client != nil {
 		s.client(&cfg.Client)
 	}
+	if s.requestStep > 0 {
+		cfg.Client.Transport = clockStepTransport{clock: s.Clock, step: s.requestStep, next: cfg.Client.Transport}
+	}
 	conn, err := slackconn.New(cfg)
 	if err != nil {
 		tb.Fatalf("testkit.SlackHarness: connector: %v", err)
@@ -295,6 +326,23 @@ func (s *SlackHarness) build(tb testing.TB) {
 		tb.Fatalf("testkit.SlackHarness: runner: %v", err)
 	}
 	s.Core, s.Connector, s.Runner = cc, conn, r
+}
+
+// clockStepTransport advances the clock by step as each request is
+// sent, then hands it to next (nil: http.DefaultTransport).
+type clockStepTransport struct {
+	clock *TestClock
+	step  time.Duration
+	next  http.RoundTripper
+}
+
+func (t clockStepTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.clock.Advance(t.step)
+	next := t.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return next.RoundTrip(r)
 }
 
 // slackSecretsFileToken reads key from the secrets file at path at each
@@ -391,18 +439,52 @@ func (s *SlackHarness) IngestState(tb testing.TB, conversationID string) (st cor
 }
 
 // StoredCount returns the number of items stored for a conversation of
-// the instance.
+// the instance: its items' source is the instance and their scope the
+// conversation's native ID (SR-1.1).
 func (s *SlackHarness) StoredCount(tb testing.TB, conversationID string) int64 {
 	tb.Helper()
-	ref, err := s.Instance().ConversationRef(conversationID)
-	if err != nil {
+	if _, err := s.Instance().ConversationRef(conversationID); err != nil {
 		tb.Fatalf("testkit.SlackHarness.StoredCount: %v", err)
 	}
-	n, err := s.h.Store.CountItems(context.Background(), store.ListFilter{Source: s.InstanceName, Scope: ref})
+	n, err := s.h.Store.CountItems(context.Background(), store.ListFilter{Source: s.InstanceName, Scope: conversationID})
 	if err != nil {
 		tb.Fatalf("testkit.SlackHarness.StoredCount: %v", err)
 	}
 	return n
+}
+
+// AdminStatus returns status as the admin sees it (SR-14.2): core's
+// status scoping (core.Status, which both status surfaces call) for the
+// caller declaring the run-time admin secret of the harness's secrets
+// file, over the instance's deployment. It writes the instance's
+// connectors.yaml into the state directory, and an empty visibility.yaml
+// when there is none, so the deployment resolves as `recall status`
+// resolves it there. No path status provider is wired, so the query
+// and ingest paths read not operational; the caller block and the
+// conversation rows are the admin's. Row ages are on the harness clock.
+func (s *SlackHarness) AdminStatus(tb testing.TB) availability.Status {
+	tb.Helper()
+	ctx := context.Background()
+	dir := s.h.StateDir
+	s.connectors.Write(tb, dir)
+	if _, err := os.Stat(config.VisibilityConfigPath(dir)); errors.Is(err, fs.ErrNotExist) {
+		if err := VisibilityEmpty().WriteTo(dir); err != nil {
+			tb.Fatalf("testkit.SlackHarness.AdminStatus: visibility.yaml: %v", err)
+		}
+	} else if err != nil {
+		tb.Fatalf("testkit.SlackHarness.AdminStatus: visibility.yaml: %v", err)
+	}
+	d, err := core.ResolveDeploymentStateDirReadOnly(ctx, dir)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.AdminStatus: deployment: %v", err)
+	}
+	loaded, err := config.LoadSecretsFile(s.Secrets.Path, config.SecretsLoadOptions{StateDir: dir})
+	if err != nil || loaded == nil {
+		tb.Fatalf("testkit.SlackHarness.AdminStatus: secrets file: loaded %v, err %v", loaded != nil, err)
+	}
+	d.AdminSecret = loaded.AdminSecret()
+	d.Clock = s.Clock
+	return core.Status(ctx, nil, d.StatusAudience(ctx, s.h.Store, core.DeclareCaller(s.Secrets.AdminSecret.Reveal())))
 }
 
 // Items returns every stored item of the instance, by external ID.

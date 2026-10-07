@@ -15,8 +15,9 @@ exist:
   directory's deployment mode and when message reads and annotate are
   refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
   health decides the ingest path in status (§1j), the Slack
-  connector's access, Web API client, pacing and conversation listing
-  and the connectors' base-URL override (§1k), and connector ingest
+  connector's access, Web API client, pacing, conversation listing,
+  channel history, backfill and thread tracking and the connectors'
+  base-URL override (§1k), and connector ingest
   during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
   gap-repair companion and the slackdump cold-start backfill keep the
@@ -49,8 +50,11 @@ loud:
   duplicates an item, and what a malformed line stops; and, for the
   Slack connector, where its token comes from and who it belongs to,
   why it polls, how fast it may call each method and what a 429 does,
-  which conversations it lists, and how a test points a served
-  instance at a fake;
+  which conversations it lists, how it backfills a channel and follows
+  its threads, what each later cycle emits and why it never
+  re-delivers a fetched message, which replies it does not track (the
+  horizon gap) and why, and how a test points a served instance at a
+  fake;
 - for the legacy tail: (a) when gap repair fires, (b) how a downtime
   edit is detected, and (c) how a downtime delete is detected.
 
@@ -120,6 +124,20 @@ request ([The cycle](#the-cycle)). It cannot fail, and a connector
 forgets a change once `Posters` has reported it. Without it, a changed
 poster that `recall` has not otherwise observed is refreshed only at
 the next full refresh.
+
+**Thread state (optional).** A connector that fetches a thread's
+replies only when the thread has moved since recall last fetched it
+may implement `ingest.ThreadTracker`. The runner calls its one method,
+`UseThreadState`, once when it is built, handing it core's read-only
+`ingest.ThreadState`: the per-root marks (`ingest.ThreadMark`, the
+latest reply fetched in each thread) of a conversation's roots in a
+time range. The connector never writes marks. It returns new ones with
+a page in `FetchResult.ThreadMarks`, and may set
+`FetchResult.PruneThreadsBefore` to drop the thread state of roots
+older than a time; the runner records both with the page's cursor
+([Cursors and catch-up](#cursors-and-catch-up)). The marks record what
+recall fetched, not the source's history, so the connector still
+keeps none.
 
 ### 1.2 The four outputs
 
@@ -452,7 +470,13 @@ and
 [`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql).
 Both add new tables only. Migrations 001 to 006 are byte-unchanged,
 and no existing table is rebuilt or altered, so a version-6 database
-migrates forward with every row intact.
+migrates forward with every row intact. Two later migrations add to
+connector state in the same additive way:
+[`011_thread_key_index.sql`](../../internal/store/migrations/011_thread_key_index.sql)
+and
+[`012_thread_state.sql`](../../internal/store/migrations/012_thread_state.sql)
+(below). Migrations 009 and 010 belong to the read path
+([read-path-visibility.md](read-path-visibility.md)).
 `internal/store/schema_test.go` pins this. Each migration's header
 lists which rules the schema enforces and which it deliberately leaves
 to the application. Read the headers for the full set; this section
@@ -530,6 +554,49 @@ and
 list which rules the schema enforces and which it leaves to the
 application, and why.
 
+### The thread-key index (011)
+
+- **`items_by_thread_key`**: a partial index on items by (source,
+  scope, thread key), where the thread key is read from the item's
+  metadata ([Thread keys](#thread-keys)). It serves the two lookups by
+  thread key, so neither reads a whole conversation.
+- **Only rows with a key.** The index covers only items whose metadata
+  is valid JSON and carries a thread key. Legacy and unthreaded items
+  add no entries, and an item whose metadata is not JSON is never
+  passed to the JSON function, so its insert still succeeds.
+- **Why derived, not a column.** The key stays derived from the one
+  stored metadata value, so the insert and the late-root re-key need
+  no second write that could drift from it.
+- **The application's rule.** SQLite uses such an index only when a
+  statement spells the same expression and guard. The store's lookups
+  by thread key keep them verbatim, and a store test pins both to the
+  index.
+
+### Per-root thread state (012)
+
+- **`connector_thread_state`**: one row per (conversation, thread
+  root) inside the connector's thread-reply horizon, holding the root's
+  time and the root's mark: the latest reply recall has fetched in
+  that thread, which may be a reply the connector skips, or the latest
+  reply the source reports for a thread whose replies up to it no
+  longer exist. Rows are
+  source-neutral (native message IDs of one conversation, compared
+  only by time). The reply time is kept to the nanosecond because
+  several replies can share one second.
+- **Why it exists.** A connector that polls threads fetches a thread's
+  replies only when the source says the thread moved past what recall
+  fetched, and that must survive a restart. The Slack connector's use
+  is in [Thread state: the mark](#thread-state-the-mark).
+- **Application-enforced rules.** A mark only moves forward. It is
+  written only by the runner, with a page's cursor and in one
+  transaction, after every message of the page is stored, so it never
+  passes a reply recall could store and has not. Rows exist only for
+  roots inside the horizon: the rows of older roots are pruned, which
+  removes thread state only, never an item.
+
+Connectors reach thread state only through the contract
+(`ingest.ThreadState`, §1.1), never the store (§1.6).
+
 ### Lifetimes
 
 - Posters, names and memberships are never deleted. Item deletion,
@@ -549,6 +616,8 @@ application, and why.
   false.
 - Per connector item data lives exactly as long as its item (see
   `connector_items` above).
+- A thread-state row lives while its root is inside the horizon and
+  is pruned after; deleting an item never removes one.
 
 ---
 
@@ -664,10 +733,13 @@ never cut short by it.
 Each conversation has one durable, opaque cursor in
 `conversation_ingest_state` (§1c), stored verbatim and never
 interpreted by `recall`. After a page, core stores its cursor
-(`ConnectorInstance.RecordProgress`) only once every message in the
+(`ConnectorInstance.RecordPageProgress`) only once every message in the
 page is stored, and marks backfill complete when the page reports
-`CaughtUp`. A failed page leaves the cursor where it was, and the page
-is fetched again next cycle.
+`CaughtUp`. The page's thread marks and thread-state pruning (§1.1)
+are recorded in the same transaction, so a mark never moves without
+its replies stored. A failed page, or one the ingest gate refuses,
+leaves the cursor and every mark where they were, and the page is
+fetched again next cycle.
 
 After any outage, whether of serve, a sidecar, or an upgrade window,
 the next cycles resume from the stored cursors and ingest everything
@@ -1237,12 +1309,16 @@ items, the chunker skips items already covered by a chunk
 reply stored after its thread's chunk was written is keyed with the
 root's ID but is chunked outside that chunk.
 
-**Limit: finding a root of stored replies scans the conversation.**
-For every new message that is not a reply, core asks whether a stored
-item of the same (source, scope) already carries its ID as thread key.
-That lookup reads the metadata of every item in the scope, because no
-index covers the thread key. Its cost grows with the conversation's
-size.
+**Finding the replies of a root is one index search.** For every new
+message that is not a reply, core asks whether a stored item of the
+same (source, scope) already carries its ID as thread key, and a root
+stored after its replies dissolves exactly those replies' chunks.
+Migration 011 indexes connector items by (source, scope, thread key)
+(§1c), so both lookups are one index search whatever the
+conversation's size. Without it each lookup reads the metadata of
+every item in the conversation, and a newest-first backfill, which
+makes almost every message such a lookup, would cost time quadratic
+in the conversation's size.
 
 ---
 
@@ -1562,10 +1638,10 @@ on the other. The legacy tail's token variables
 (`RECALL_SLACK_APP_TOKEN`, `RECALL_SLACK_BOT_TOKEN`,
 `RECALL_SLACK_TOKEN`) play no part in the connector.
 
-The connector currently lists conversations only. It reads no messages,
-membership or posters: `Fetch` returns a page that makes no progress,
-`Membership` fails as `internal` (so the runner leaves membership rows
-unchanged), and `Posters` reports nothing.
+The connector lists conversations and reads their history and threads
+([Channel history](#channel-history-the-walk)). It does not yet read
+membership or posters: `Membership` fails as `internal` (so the runner
+leaves membership rows unchanged), and `Posters` reports nothing.
 
 ### Configuration
 
@@ -1704,6 +1780,180 @@ The full code list is `slackconn.ErrorCodeClasses`.
   reads fail and its membership ages out, rather than vanishing.
 - **Any other failure is instance-wide.** It fails the conversation
   listing and so the cycle (§1d).
+
+### Messages: mapping and the fetched count
+
+Each Slack message maps to one contract message
+([`slackconn/mapping.go`](../../internal/ingest/slack/slackconn/mapping.go)):
+
+- **IDs.** The message ID is the message's `ts`; the conversation is
+  the channel's native ID. The external ID is `channelID:ts`, composed
+  by the legacy mapping's own helper (`slack.ExternalID`), so both
+  paths spell it the same way ([Connector external IDs](#connector-external-ids)).
+- **Thread root.** A reply's root is its `thread_ts`. A message whose
+  `thread_ts` equals its own `ts` is a root keyed by its own `ts`.
+  Slack gives a parent a `thread_ts` only once it has its first reply,
+  so a message fetched before that has no root; when its first reply
+  is stored, core re-keys it as a late root, which is not an edit
+  ([Thread keys](#thread-keys)).
+- **Author.** The user ID, or the bot ID when there is no user.
+- **Text.** The raw source text, from which core decides edits (§1d).
+
+**One definition of "skipped".** The closed skip list of subtypes and
+the no-content rule (a message with no text, such as a file-only post)
+are one exported predicate in the legacy mapping
+([`mapping.go`](../../internal/ingest/slack/mapping.go),
+`slack.IsSkippedMessage`), which the legacy mappers and gap repair
+also use. A skipped message is never emitted, so it is never stored
+and never counted. It is the only exclusion from the fetched count
+(§1c): every other message the connector fetches is emitted, so
+fetched equals stored when nothing is lost.
+
+A `ts` or `thread_ts` that does not parse, and a message with neither
+a user nor a bot ID, fail the conversation's step as
+`malformed_source`; the detail names the method, never the value.
+
+A reply also sent to the channel appears both in history and in its
+thread with the same `ts`, so it maps to the same message either way;
+core stores it once and counts it once.
+
+### Channel history: the walk
+
+The backfill and every later cycle read a conversation the same way:
+a **walk** over history, newest first
+([`slackconn/history.go`](../../internal/ingest/slack/slackconn/history.go)).
+
+- **One `Fetch` is one step.** Either one `conversations.history`
+  page, or every `conversations.replies` page of one queued thread.
+  Each history page sends explicit `oldest` and `latest` timestamp
+  bounds; the next page's `latest` is the oldest `ts` of the page
+  before, so the walk never depends on the order of messages within a
+  page. Slack's paging cursor is used only inside one thread's fetch
+  and is never stored, because it need not survive a restart.
+- **The cursor is the walk.** The stored cursor is versioned JSON
+  holding the conversation's high-water mark (the newest history `ts`
+  recall has fetched), the walk's bounds and the threads still queued.
+  The runner stores it only after the step's messages are stored
+  (§1d), so a restart resumes the walk with no gap; a step stored
+  without its cursor is fetched again, and idempotent re-delivery
+  stores nothing twice.
+- **The budget.** Because a step is a whole thread, a backfill cycle
+  can overrun the backfill budget (§1d) by one thread rather than one
+  HTTP page.
+- **A deleted thread.** A thread Slack answers `thread_not_found` for
+  (its root was deleted meanwhile) yields nothing and leaves the
+  queue, so it cannot wedge the conversation. Its root's mark moves to
+  the parent's `latest_reply` ([Thread state: the
+  mark](#thread-state-the-mark)), so the thread is not asked for again
+  until `latest_reply` advances.
+
+### Backfill
+
+A conversation with no stored cursor is backfilled over its **full
+history**, as far back as Slack returns it. Every top-level message
+that is not skipped is emitted, and every thread parent found is
+queued for **all its replies, whatever the parent's age**. When the
+history is exhausted and no thread is queued, the walk reports
+`CaughtUp` and the conversation is backfill-complete. The newest
+history `ts` the backfill read becomes the high-water mark, so a
+message posted while the backfill ran is newer than it and the first
+later cycle picks it up.
+
+During the backfill a reply also sent to the channel is emitted from
+history and again with its thread. Suppressing one copy could lose the
+reply when its root is not in history; the cost is one `unchanged`
+outcome per such reply.
+
+### Each later cycle: the newest D
+
+Once a conversation's backfill is complete, each cycle starts one
+**pass**: a walk over the newest D (`thread_reread_window`), up to the
+present. When the high-water mark is older than D (after downtime),
+the pass reads back to the mark instead, so every top-level message
+newer than it is read whatever its age: that is the catch-up after
+downtime ([Cursors and catch-up](#cursors-and-catch-up)). A pass interrupted by an error resumes from its stored cursor
+next cycle rather than restarting.
+
+**The emission rule.** A pass re-reads the newest D to observe thread
+activity, but emits only messages recall has not fetched:
+
+- top-level messages newer than the high-water mark, each new parent
+  with all its replies;
+- for an already-fetched parent inside D, the replies newer than its
+  thread mark (below), fetched only when Slack's `latest_reply` for
+  the parent has moved past the mark. A parent whose `latest_reply`
+  has not moved costs no `conversations.replies` request. A parent
+  that has replies and no mark is a message that gained its first
+  reply after it was fetched: its replies are fetched and core re-keys
+  it as a late root;
+- a reply also sent to the channel, newer than the high-water mark,
+  whose root lies before D (the pass follows the threads inside D
+  itself), unless the root's mark already covers it.
+
+The per-cycle path never re-delivers a message recall has fetched, so
+a source edit or delete of a fetched message is not seen by this path;
+a later rescan is the only path that re-delivers fetched messages.
+Rationale: edit and delete semantics then live in one place, a top-level
+edit inside D is never counted twice, and no cycle hashes D's worth of
+messages.
+
+**D and the horizon.** `thread_horizon` defaults to 30 days, and D
+defaults to the effective horizon and never exceeds it (the loader
+refuses a longer window, [Configuration](#configuration)). At the
+defaults every thread inside the horizon is followed every cycle.
+
+### Thread state: the mark
+
+Per-root thread state (§1c, migration 012) records, for each thread
+root inside the horizon, the **mark**: the newest reply recall has
+fetched in that thread.
+
+- **The mark is the newest reply fetched, skipped replies included.**
+  A thread whose newest reply is skipped (a skip-list subtype or a
+  file-only post) then has a mark equal to its `latest_reply` and is
+  not fetched again; counting only stored replies would re-fetch it
+  every cycle. A fetch that returns nothing newer leaves the mark
+  unchanged, except as below.
+- **A whole-thread read moves it to `latest_reply`.** When a thread
+  fetch has read the whole thread (its last page reports no more, or
+  Slack answers `thread_not_found`) and the parent's `latest_reply` is
+  newer than the newest reply fetched, the mark moves to
+  `latest_reply`. Its newest replies were deleted, or Slack no longer
+  serves the thread, so no reply up to `latest_reply` exists to store;
+  without this the parent would be fetched again every cycle for up to
+  D. The thread is then fetched again only when `latest_reply`
+  advances. The queued threads in the cursor carry `latest_reply`, so
+  the rule survives a restart. It does not apply when paging stopped
+  early (more pages reported with an empty or repeated paging cursor),
+  since unread replies could lie before `latest_reply`, nor when
+  `latest_reply` is later than the request's `latest` bound (recall's
+  clock behind Slack's), since replies up to it were not asked for.
+- **It moves only after its replies are stored.** The connector reads
+  marks through core (`ingest.ThreadState`, §1.1) and returns new ones
+  with the step that fetched the replies; the runner records them with
+  that step's cursor, in one transaction, only after every message of
+  the step is stored. A gate refusal, a failed step or a crash
+  therefore never moves a mark past a reply recall could store and has
+  not, and a mark never moves backwards. A mark may name a reply
+  recall never stored: a skipped one, or one Slack reports in
+  `latest_reply` but no longer serves.
+- **Only roots inside the horizon have one.** A root older than the
+  horizon (measured when the walk began) gets no mark, and when a walk
+  ends the thread state of roots that have left the horizon is pruned.
+  Pruning removes thread state only, never an item.
+
+### The horizon gap
+
+After the backfill, a new reply to an already-fetched parent older
+than D is **not tracked**: no pass fetches that parent's thread, and
+once the parent is older than the horizon its thread state is pruned. Such a reply
+reaches recall only if it is also sent to the channel, where it
+appears in history. This is an accepted invariant, not a defect:
+Slack reports a thread's new activity only on the parent's history
+entry, so following every old thread would mean re-reading the whole
+history every cycle, a request cost that grows without bound. The
+horizon bounds each cycle's reads to the newest D, and backfill still
+fetches every thread's replies once, whatever the parent's age.
 
 ### The base-URL override
 
@@ -2280,3 +2530,11 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D44  | Every Slack request goes through one client that calls only the tier table's methods, counts every request per method, paces each method to at most its tier floor in any one-minute window and honours `Retry-After` per method; the half-floor steady-state target is measured, not enforced; the tier table in code is the one source of rates (§1k). | Request accounting is exact by construction, and a burst or a 429 on one method waits instead of exceeding Slack's limits or stalling the other methods. |
 | D45  | The included conversations are exactly the `channels` allowlist, described by `conversations.info` and classified by its kind flags only; an allowlisted DM or group DM is never read (§1k). | Nothing outside the allowlist is read, and an ID prefix can never misclassify a conversation. |
 | D46  | `RECALL_CONNECTOR_BASE_URL` is read once by serve, must be a loopback-IP `http` URL or serve refuses to start, is never passed by the supervisor and is stripped from inherited test environments (§1k). | A test can point a served instance at a fake while no deployed process can be redirected off-host. |
+| D47  | Connector items are indexed by (source, scope, thread key) with a partial index derived from the metadata (valid JSON with a thread key only), not a dedicated column (§1c, §1g). | Finding a root's stored replies is one index search, not a scan of the conversation, so a newest-first backfill is not quadratic; non-JSON metadata still inserts and the key has one write path. |
+| D48  | The Slack connector reads history as a walk: one `Fetch` is one history page with explicit timestamp bounds or one whole thread; the stored cursor is versioned JSON holding the high-water mark, the walk's bounds and the queued threads, never a Slack paging cursor (§1k). | A restart resumes with no gap and no duplicate; a backfill cycle overruns its budget by at most one thread. |
+| D49  | Backfill reads a conversation's full history and fetches every thread's replies, whatever the parent's age (§1k). | Everything Slack still holds is ingested once; the horizon limits only later tracking. |
+| D50  | The per-cycle path emits only messages recall has not fetched: top-level messages newer than the high-water mark (with their replies), replies newer than a root's mark for parents inside D whose `latest_reply` moved, and new channel-broadcast replies whose root is before D; it never re-delivers a fetched message, and a later rescan is the only path that does (§1k). | Edit and delete semantics live in one place, no edit inside D is counted twice, and no cycle hashes D's worth of messages. |
+| D51  | A root's mark is the newest reply fetched, skipped replies included, or the parent's `latest_reply` when a fetch read the whole thread (or got `thread_not_found`) and found nothing that new, except when paging stopped early or `latest_reply` is past the request's `latest` bound; kept only for roots inside the horizon, and recorded by the runner with the page's cursor only after the page's messages are stored (§1c, §1k). | A gate refusal or crash never skips a reply, and a thread whose newest reply is skipped, deleted or no longer served is not re-fetched every cycle. |
+| D52  | `thread_reread_window` (D) defaults to the effective `thread_horizon` (30 days by default) and never exceeds it (§1k). | At the defaults every thread inside the horizon is followed every cycle; a longer window would read threads whose state is pruned. |
+| D53  | After backfill, a new reply to an already-fetched parent older than D is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history every cycle; the horizon bounds each cycle's reads. |
+| D54  | The only exclusion from the fetched count is the shared skip predicate in the legacy `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition for both Slack paths, so fetched equals stored when nothing is lost. |

@@ -91,6 +91,24 @@ func (s *Server) EditText(tb testing.TB, key MessageKey, text string) {
 	ms.editedMicros = s.now().UnixMicro()
 }
 
+// HideReply stops serving a revealed reply, as if it was deleted, while
+// its root keeps the `reply_count` and `latest_reply` that count it: the
+// state a thread is in when its replies are gone but the parent still
+// reports them. conversations.replies leaves the reply out (a `ts`
+// naming it answers ErrThreadNotFound) and conversations.history leaves
+// it out when it is a broadcast reply. TS and MustTS still return its
+// ts. It fails tb for a top-level or unrevealed message.
+func (s *Server) HideReply(tb testing.TB, key MessageKey) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.message(tb, key)
+	if ms.Parent == "" || !ms.revealed {
+		tb.Fatalf("fakeslack.HideReply: %q is not a revealed reply", key)
+	}
+	ms.hidden = true
+}
+
 // RenameUser sets a user's display name (the first step of the name
 // precedence).
 func (s *Server) RenameUser(tb testing.TB, id, displayName string) {

@@ -190,6 +190,62 @@ type FetchResult struct {
 	// CaughtUp reports that there is nothing more to fetch right now:
 	// a backfilling conversation has reached the present.
 	CaughtUp bool
+	// ThreadMarks are per-root thread marks to advance (see
+	// ThreadMark). The runner records them, with Cursor, only once
+	// every message in the page is stored, so a mark never passes a
+	// reply recall has not stored; a page that fails or that the
+	// ingest gate refuses records none. A mark only moves forward: one
+	// whose LatestReplyTime is not after the stored mark's changes
+	// nothing. Only a connector that implements ThreadTracker sets it.
+	ThreadMarks []ThreadMark
+	// PruneThreadsBefore, when not zero, drops the thread state of the
+	// conversation's roots whose RootTime is before it (roots that
+	// have left the connector's tracking horizon), with Cursor. Thread
+	// state only: no item is touched.
+	PruneThreadsBefore time.Time
+}
+
+// ThreadMark is the thread state of one thread root (SR-2.2): the
+// latest reply recall has fetched in that thread. Source-neutral: IDs
+// are native message IDs of one conversation, and only the times are
+// compared.
+type ThreadMark struct {
+	// RootID is the root's native message ID. Required.
+	RootID string
+	// RootTime is the root's timestamp. Required. Thread state is read
+	// by root time (ThreadState) and pruned by it
+	// (FetchResult.PruneThreadsBefore).
+	RootTime time.Time
+	// LatestReplyID is the native message ID of the latest reply
+	// fetched in the thread, which may be a reply the connector skips
+	// and so never emits: what was fetched, not what was stored.
+	// Required.
+	LatestReplyID string
+	// LatestReplyTime is that reply's timestamp, the mark's order: a
+	// mark moves only to a later LatestReplyTime. Required.
+	LatestReplyTime time.Time
+}
+
+// ThreadState reads the per-root thread state recall holds for one
+// connector instance. Core implements it over the store and the cycle
+// runner hands it to a connector that implements ThreadTracker; the
+// connector never writes it directly (it returns marks in
+// FetchResult.ThreadMarks), so marks advance only after the replies up
+// to them are stored.
+type ThreadState interface {
+	// ThreadMarks returns the stored marks of conversationID's roots
+	// whose RootTime is within [from, to], compared at whole seconds
+	// (a root in the same second as either bound is included), in no
+	// particular order. A conversation with none returns none.
+	ThreadMarks(ctx context.Context, conversationID string, from, to time.Time) ([]ThreadMark, error)
+}
+
+// ThreadTracker is an optional interface for a Connector that keeps
+// per-root thread state (SR-2.2), for example to fetch only the
+// replies of threads that moved since recall last fetched them. The
+// runner calls UseThreadState once, when it is built, before any cycle.
+type ThreadTracker interface {
+	UseThreadState(ThreadState)
 }
 
 // Connector is the source-agnostic connector contract (SR-4.1). The

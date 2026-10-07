@@ -73,9 +73,57 @@
 // as conversation_unavailable with a fixed detail, after any rate limit
 // seen in the cycle.
 //
-// Messages, membership and posters are not read yet (later Tasks of
-// Epic 19): Fetch returns a page that makes no progress, Membership
-// fails with class internal, and Posters reports nothing.
+// # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
+//
+// Messages map to contract messages as mapping.go describes: the ID is
+// the ts, the external ID channelID:ts (the legacy mapping's
+// slack.ExternalID), a reply's thread root its thread_ts, a root's its
+// own ts. Skipped messages (slack.IsSkippedMessage: the closed skip
+// list and the no-content rule) are never emitted, so they are the only
+// messages left out of the fetched count.
+//
+// Each Fetch is one step of a walk over history (history.go): one
+// conversations.history page, bounded by explicit oldest and latest
+// timestamps, newest first; or every conversations.replies page of one
+// queued thread. The cursor holds the walk, so a restart resumes it
+// with no gap, and never holds a Slack paging cursor.
+//
+//   - Backfill (a conversation with no cursor): the walk reads the full
+//     history and queues every thread parent it finds, whatever its age,
+//     for all its replies. Roots inside the thread horizon get a thread
+//     mark. The newest history ts it read becomes the conversation's
+//     high-water mark, and CaughtUp ends the backfill.
+//   - Every later cycle (a steady-state pass): the walk re-reads the
+//     newest D (thread_reread_window), extended back to the high-water
+//     mark when that is older (catch-up after downtime). It emits only
+//     messages recall has not fetched: top-level messages newer than
+//     the high-water mark, with all their replies; replies newer than a
+//     root's mark, fetched only for a parent inside D whose
+//     latest_reply moved past the mark (or that has replies and no
+//     mark, as a message that gains its first reply: core re-keys it
+//     as a root, which is not an edit); and a reply also sent to the
+//     channel whose root lies before D, unless the root's mark covers
+//     it. It never re-delivers a message recall fetched, so an edit or
+//     delete is not seen here: that is the rescan's (Epic 21). A parent
+//     older than D is not followed, and the marks of roots older than
+//     the horizon are pruned: replies to them are not tracked after
+//     backfill, the documented horizon gap.
+//
+// A root's mark is the newest reply fetched in its thread, skipped
+// replies included (a thread whose newest reply is a skip-list or
+// file-only message would otherwise be fetched again every cycle). When
+// a whole-thread fetch finds no reply as new as the parent's
+// latest_reply (those replies were deleted) or Slack no longer has the
+// thread (thread_not_found), the mark is that latest_reply, for the
+// same reason; no reply up to it exists to store. It is returned with
+// the page that emits the replies before it, and the runner records it
+// only after that page is stored, so it never passes a reply recall
+// could store and has not. Thread state is read through
+// core (ingest.ThreadTracker, ingest.ThreadState); this package never
+// sees the store.
+//
+// Membership and posters are not read yet (later Tasks of Epic 19):
+// Membership fails with class internal, and Posters reports nothing.
 //
 // # Package rules
 //

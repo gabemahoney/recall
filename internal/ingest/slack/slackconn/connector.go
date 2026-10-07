@@ -8,6 +8,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack"
 )
 
 // Fixed details of the conversation_unavailable report (EndCycle).
@@ -58,10 +59,14 @@ type Connector struct {
 	unavailable *ingest.Error
 	// limited is the last rate limit seen this cycle, or nil.
 	limited *ingest.Error
+	// threads is core's read side of the per-root thread state
+	// (UseThreadState), or nil before the runner hands it over.
+	threads ingest.ThreadState
 }
 
 var (
-	_ ingest.Connector = (*Connector)(nil)
+	_ ingest.Connector     = (*Connector)(nil)
+	_ ingest.ThreadTracker = (*Connector)(nil)
 )
 
 // New builds a connector. It sends nothing; the first StartCycle
@@ -189,12 +194,6 @@ func (c *Connector) Posters(_ context.Context, _ ingest.PosterRequest) ([]ingest
 	return nil, nil
 }
 
-// Fetch reads no messages yet: it returns an empty page at the given
-// cursor, which the runner counts as no progress.
-func (c *Connector) Fetch(_ context.Context, _ string, cursor string) (ingest.FetchResult, error) {
-	return ingest.FetchResult{Cursor: cursor}, nil
-}
-
 // EndCycle reports the cycle's last rate limit, if any (rate_limited
 // with its retry hint), else its first unavailable allowlisted
 // conversation (conversation_unavailable with a fixed detail), else
@@ -211,11 +210,14 @@ func (c *Connector) EndCycle(_ context.Context) error {
 	return nil
 }
 
-// ExternalID composes a message's external ID, channelID:ts (SR-1.3).
+// ExternalID composes a message's external ID, channelID:ts (SR-1.3),
+// with the legacy mapping's helper (slack.ExternalID), after checking
+// that both parts are composable native IDs.
 func (c *Connector) ExternalID(conversationID, messageID string) (string, error) {
-	ext, err := ident.ExternalID(conversationID, messageID)
-	if err != nil {
-		return "", &ingest.Error{Class: ingest.ClassMalformedSource, Detail: "malformed conversation or message ID", Err: err}
+	for _, id := range []string{conversationID, messageID} {
+		if err := ident.ValidateComposableNative(id); err != nil {
+			return "", &ingest.Error{Class: ingest.ClassMalformedSource, Detail: "malformed conversation or message ID", Err: err}
+		}
 	}
-	return ext, nil
+	return slack.ExternalID(conversationID, messageID), nil
 }

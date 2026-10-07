@@ -66,7 +66,8 @@
 //     itself. A missing, malformed or unknown `ts` answers
 //     ErrThreadNotFound, as Slack documents ("Value for ts was missing
 //     or invalid"). A root carries `thread_ts`, `reply_count` and
-//     `latest_reply` only while it has a visible reply.
+//     `latest_reply` only while it has a visible reply (a reply hidden
+//     by HideReply still counts).
 //   - users.conversations: the conversations `user` (default the token
 //     owner) is in, filtered by `types` (default public_channel) and
 //     `exclude_archived`, sorted by ID. For another user, a non-public
@@ -124,6 +125,8 @@
 //     keeping each root's `reply_count` and `latest_reply` consistent.
 //   - Post: add a message or reply at the clock's current reading.
 //   - EditText: change a message's source text (and mark it `edited`).
+//   - HideReply: stop serving a reply, as if deleted, while its root's
+//     `reply_count` and `latest_reply` still count it.
 //   - RenameUser: change a user's display name.
 //   - SetUserLookupError, ClearUserLookupError: make users.info fail or
 //     succeed for an ID.

@@ -5,8 +5,8 @@ package fakeslack_test
 // every paged method (the replies root heading every page, the forward
 // history walk with only `oldest`, cursors refused across walk
 // directions), the oldest/latest/inclusive bounds, thread fields
-// (`reply_count`, `latest_reply`) across a phase advance and a posted
-// reply, users.conversations visibility of another user's non-public
+// (`reply_count`, `latest_reply`) across a phase advance, a posted
+// reply and a hidden reply, users.conversations visibility of another user's non-public
 // conversations, run-time timestamps from the test clock, the auth answers and
 // revocation, 429/5xx injection, per-conversation errors, the
 // observation points (counters, request log, users.info record, unknown
@@ -1281,6 +1281,82 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 	}
 }
 
+func TestControls_HideReplyKeepsTheRootsThreadFields(t *testing.T) {
+	t.Parallel()
+	const posted fakeslack.MessageKey = "selftest-posted-after-hide"
+	without := func(all []string, drop ...string) []string {
+		return slices.DeleteFunc(slices.Clone(all), func(ts string) bool { return slices.Contains(drop, ts) })
+	}
+	cases := []struct {
+		name   string
+		root   fakeslack.MessageKey
+		hide   []fakeslack.MessageKey
+		post   bool
+		latest fakeslack.MessageKey
+		count  int
+	}{
+		// The newest reply is also a broadcast reply in history.
+		{name: "the newest of several", root: fakeslack.MsgThreadRecent,
+			hide: []fakeslack.MessageKey{fakeslack.MsgThreadRecentBroadcast}, latest: fakeslack.MsgThreadRecentBroadcast, count: 4},
+		{name: "the only reply", root: fakeslack.MsgThreadInsideDOld,
+			hide: []fakeslack.MessageKey{fakeslack.MsgThreadInsideDOldReply}, latest: fakeslack.MsgThreadInsideDOldReply, count: 1},
+		{name: "then a reply is posted", root: fakeslack.MsgThreadInsideDOld,
+			hide: []fakeslack.MessageKey{fakeslack.MsgThreadInsideDOldReply}, post: true, latest: posted, count: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, fakeslack.Options{})
+			thread := threadTS(t, r.fake, tc.root)
+			hidden := tsOf(t, r.fake, tc.hide...)
+			for _, k := range tc.hide {
+				r.fake.HideReply(t, k)
+			}
+			want := without(thread, hidden...)
+			if tc.post {
+				r.clock.Advance(time.Minute)
+				want = append(want, r.fake.Post(t, fakeslack.Message{Key: posted, Channel: fakeslack.ChannelPublic, Parent: tc.root,
+					User: fakeslack.UserDisplay, Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(posted)}))
+			}
+
+			// The root still counts the hidden replies.
+			got := rootState(t, r, tc.root)
+			if w := (threadState{threadTS: thread[0], latest: r.fake.MustTS(t, tc.latest), count: tc.count}); got != w {
+				t.Errorf("root thread fields %+v, want %+v", got, w)
+			}
+			// conversations.replies serves the rest, the root heading
+			// every page.
+			rootTS := thread[0]
+			served := walk(r.c, fakeslack.MethodConversationsReplies, messageTS,
+				fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, rootTS)
+			if got := append([]string{rootTS}, without(served.items, rootTS)...); !slices.Equal(got, want) {
+				t.Errorf("replies served %v, want %v", got, want)
+			}
+			// A hidden reply is neither a thread handle nor in history.
+			hist := walk(r.c, fakeslack.MethodConversationsHistory, messageTS, fakeslack.ParamChannel, fakeslack.ChannelPublic).items
+			for _, ts := range hidden {
+				if a := r.c.call(fakeslack.MethodConversationsReplies, fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, ts); a.Error != fakeslack.ErrThreadNotFound {
+					t.Errorf("replies naming the hidden reply %s: error %q, want %q", ts, a.Error, fakeslack.ErrThreadNotFound)
+				}
+				if slices.Contains(hist, ts) {
+					t.Errorf("history still shows the hidden reply %s", ts)
+				}
+			}
+		})
+	}
+
+	// Other threads are untouched.
+	r := newRig(t, fakeslack.Options{})
+	r.fake.HideReply(t, fakeslack.MsgThreadRecentBroadcast)
+	if got := rootState(t, r, fakeslack.MsgThreadInsideDOld); got.latest != r.fake.MustTS(t, fakeslack.MsgThreadInsideDOldReply) || got.count != 1 {
+		t.Errorf("another thread's fields %+v changed", got)
+	}
+	if !slices.Contains(walk(r.c, fakeslack.MethodConversationsHistory, messageTS, fakeslack.ParamChannel, fakeslack.ChannelPublic).items,
+		r.fake.MustTS(t, fakeslack.MsgThreadRecent)) {
+		t.Errorf("history no longer shows the root of the hidden reply")
+	}
+}
+
 func TestUsersConversations_NonPublicListedOnlyWhenTheOwnerIsAMember(t *testing.T) {
 	t.Parallel()
 	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
@@ -1633,6 +1709,9 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 		{"Post under an unrevealed parent", func(tb testing.TB) {
 			r.fake.Post(tb, fakeslack.Message{Key: "selftest-orphan", Channel: fakeslack.ChannelPublic, Parent: fakeslack.MsgPhaseTopLevel, User: fakeslack.UserDisplay})
 		}},
+		{"HideReply of an unknown key", func(tb testing.TB) { r.fake.HideReply(tb, "selftest-no-such-key") }},
+		{"HideReply of a top-level message", func(tb testing.TB) { r.fake.HideReply(tb, fakeslack.MsgThreadRecent) }},
+		{"HideReply of an unrevealed reply", func(tb testing.TB) { r.fake.HideReply(tb, fakeslack.MsgThreadRecentLateReply) }},
 		{"Post with an existing key", func(tb testing.TB) {
 			r.fake.Post(tb, fakeslack.Message{Key: fakeslack.MsgLateRoot, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay})
 		}},

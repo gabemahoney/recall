@@ -249,7 +249,17 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     `TestClock`, writes the token to a 0600 test-owned secrets file
     (re-read at each authentication, as serve does) and returns
     `Handle.Slack`, which drives cycles (`Cycle`, `Cycles`, `Restart`,
-    `RotateToken`) and reads health, conversations and items.
+    `RotateToken`) and reads health, conversations and items, and
+    admin status (`AdminStatus`: core's status with the admin
+    audience, for the run-time admin secret in the harness's secrets
+    file).
+  - The harness clock moves only when the test moves it, so by default
+    a cycle takes no clock time and the backfill budget never ends a
+    backfill cycle early. A test of a backfill spread over several
+    cycles sets `SlackOptions.RequestClockStep`: each Web API request
+    then advances the clock by that step as it is sent, so the budget
+    (`Settings.BackfillBudget`) bites. Use it rather than a hand-written
+    clock-advancing `Transport`.
   - Served: `testkit.StartSlackServe(t, testkit.SlackServeOptions{...})`
     runs the same instance in a real serve pointed at the fake. A
     served test reaches the fake only through

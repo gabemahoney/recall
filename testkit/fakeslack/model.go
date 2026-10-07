@@ -189,6 +189,9 @@ type msgState struct {
 	revealed bool
 	// editedMicros is the time of the last EditText, 0 if never edited.
 	editedMicros int64
+	// hidden is set by HideReply: the reply is no longer served, while
+	// its root's `reply_count` and `latest_reply` still count it.
+	hidden bool
 }
 
 // convState is one conversation's run-time state.
@@ -361,7 +364,9 @@ func (st *state) sortedConvs() []*convState {
 	return out
 }
 
-// replies returns the visible replies of root, oldest first.
+// replies returns the visible replies of root, oldest first, hidden
+// ones (HideReply) included: the replies the root's `reply_count` and
+// `latest_reply` count.
 func (st *state) replies(cs *convState, root MessageKey) []*msgState {
 	var out []*msgState
 	for _, ms := range cs.msgs {
@@ -370,6 +375,18 @@ func (st *state) replies(cs *convState, root MessageKey) []*msgState {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].micros < out[j].micros })
+	return out
+}
+
+// servedReplies returns the replies of root conversations.replies
+// serves: replies without the hidden ones, oldest first.
+func (st *state) servedReplies(cs *convState, root MessageKey) []*msgState {
+	var out []*msgState
+	for _, ms := range st.replies(cs, root) {
+		if !ms.hidden {
+			out = append(out, ms)
+		}
+	}
 	return out
 }
 

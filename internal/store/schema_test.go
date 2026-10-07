@@ -1314,11 +1314,14 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 }
 
 // TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
-// (237ea59) database and a pre-latch (version 8) database, each with a
-// row in every table it holds, open through Open and reach the latest
-// version with exactly a fresh database's tables, every row, rowid,
-// AUTOINCREMENT counter and schema object intact (no table rebuilt),
-// and the enforcement latch unset. A reopen is a no-op.
+// (237ea59) database, a pre-latch (version 8) database, a database
+// before the thread-key index (version 10) and one before the thread
+// state (version 11), each with a row in every table it holds, open
+// through Open and reach the latest version with exactly a fresh
+// database's tables, every row, rowid, AUTOINCREMENT counter and schema
+// object intact (no table rebuilt; at version 11 the thread-key index
+// too), and the enforcement latch as it was: unset when the database
+// predates it, its row kept when set. A reopen is a no-op.
 func TestSchema_ForwardMigration(t *testing.T) {
 	latest := latestMigrationVersion(t)
 	freshTables := csTableNames(t, openStoreB(t).DB())
@@ -1327,9 +1330,12 @@ func TestSchema_ForwardMigration(t *testing.T) {
 		version int
 		tables  []string // every non-shadow table at version
 		seed    func(t *testing.T, db *sql.DB)
+		latch   bool // the seed sets the enforcement latch
 	}{
-		{"237ea59 database (version 6)", 6, csPreexistingTables, csSeedVersion6},
-		{"pre-latch database (version 8)", csPreLatchVersion, csPreLatchTables(), csSeedPreLatch},
+		{"237ea59 database (version 6)", 6, csPreexistingTables, csSeedVersion6, false},
+		{"pre-latch database (version 8)", csPreLatchVersion, csPreLatchTables(), csSeedPreLatch, false},
+		{"pre-thread-key-index database (version 10)", cs011Version - 1, csPreThreadTables(), csSeedPreThread, true},
+		{"pre-thread-state database (version 11)", cs011Version, csPreThreadTables(), csSeedPreThread, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1361,7 +1367,9 @@ func TestSchema_ForwardMigration(t *testing.T) {
 			}
 			migrated := csTakeSnapshot(t, s1.DB(), freshTables)
 			csAssertPreserved(t, before, migrated)
-			csAssertLatchUnset(t, s1)
+			if !tc.latch {
+				csAssertLatchUnset(t, s1)
+			}
 			if err := s1.Close(); err != nil {
 				t.Fatalf("Close s1: %v", err)
 			}
@@ -2096,6 +2104,328 @@ func TestSchema010_RerunIsIdempotent(t *testing.T) {
 				t.Fatalf("InsertItem: %v", err)
 			}
 			cs010AssertCounts(t, s2.DB(), map[string]int64{"unit-test/chan-a": 3, "unit-test/chan-b": 1})
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Migrations 011 (the thread-key index) and 012 (per-root thread state)
+// — SR-2.1, SR-2.2, SR-4.5, SR-5.4.
+//
+// 011: the partial expression index on a fresh database; its build over
+// the rows of a version-10 database, including metadata that is not
+// JSON; a re-run over its own objects. 012: the table, its columns and
+// index on a fresh database; the primary key, foreign key, CHECKs and
+// NOT NULLs its header lists as schema-enforced, and the forward-only
+// mark it leaves to the application. Both headers' unenforced
+// constraints are present. The forward migration from versions 10 and
+// 11 with every row intact is TestSchema_ForwardMigration. The plan and
+// answers of the thread-key lookups are thread_keys_test.go; the
+// thread-state accessors are thread_state_test.go.
+// ---------------------------------------------------------------------
+
+// The version and objects 011 and 012 add.
+const (
+	cs011Version = 11
+	cs011Index   = "items_by_thread_key"
+	cs012Table   = "connector_thread_state"
+	cs012Index   = "connector_thread_state_by_root_time"
+)
+
+// csPreThreadTables lists every non-shadow table a version-10 or -11
+// database holds: the pre-latch tables and those 009 and 010 add.
+func csPreThreadTables() []string {
+	tables := append(csPreLatchTables(), csLatchTable, cs010Table)
+	sort.Strings(tables)
+	return tables
+}
+
+// csSeedPreThread writes at least one row into every table of a
+// version-10 or -11 database through raw SQL, with cs011SeedItems'
+// threaded items (010's triggers fill the counts table).
+func csSeedPreThread(t *testing.T, db *sql.DB) {
+	t.Helper()
+	csSeedPreLatch(t, db)
+	csExec(t, db, `INSERT INTO enforcement_latch (id, set_at) VALUES (1, 1700000300)`)
+	cs011SeedItems(t, db)
+}
+
+// cs011Keys are the thread keys cs011SeedItems writes.
+const (
+	cs011Key      = "1700000400.000100"
+	cs011KeyOther = "1700000400.000200"
+)
+
+// cs011SeedItems writes connector items through raw SQL into the
+// primary conversation: a reply keyed cs011Key, an unthreaded item,
+// one whose metadata is not JSON and one whose metadata is a JSON list;
+// and a reply keyed cs011KeyOther in another conversation.
+func cs011SeedItems(t *testing.T, db *sql.DB) {
+	t.Helper()
+	keyed := func(key string) string {
+		raw, err := json.Marshal(map[string]string{coretype.MetaThreadKey: key})
+		if err != nil {
+			t.Fatalf("marshal metadata: %v", err)
+		}
+		return string(raw)
+	}
+	rows := []struct{ scope, metadata string }{
+		{csConvNative, keyed(cs011Key)},
+		{csConvNative, `{}`},
+		{csConvNative, "not json at all"},
+		{csConvNative, `["` + coretype.MetaThreadKey + `"]`},
+		{"C0SCHEMA02", keyed(cs011KeyOther)},
+	}
+	for i, r := range rows {
+		csExec(t, db, `INSERT INTO items (source, external_id, scope, timestamp, text, metadata_json) VALUES (?, ?, ?, ?, 'threaded', ?)`,
+			csInstance, fmt.Sprintf("%s:%d", r.scope, 1_700_000_400+i), r.scope, int64(1_700_000_400+i), r.metadata)
+	}
+}
+
+// csIntegrityOK fails unless PRAGMA integrity_check, which compares
+// every index entry with its row, reports ok.
+func csIntegrityOK(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if got := csDumpRows(t, db, `PRAGMA integrity_check`); !reflect.DeepEqual(got, [][]any{{"ok"}}) {
+		t.Fatalf("integrity_check = %v, want ok", got)
+	}
+}
+
+// csIndexKeys returns an index's key columns in order; an expression
+// key is "<expr>".
+func csIndexKeys(t *testing.T, db *sql.DB, index string) []string {
+	t.Helper()
+	var keys []string
+	for _, r := range csDumpRows(t, db, `SELECT cid, name FROM pragma_index_xinfo('`+index+`') WHERE key = 1 ORDER BY seqno`) {
+		if r[0].(int64) == -2 {
+			keys = append(keys, "<expr>")
+			continue
+		}
+		keys = append(keys, r[1].(string))
+	}
+	return keys
+}
+
+// csIndexOn returns the table an index is on and whether it is
+// partial, fataling when the index does not exist.
+func csIndexOn(t *testing.T, db *sql.DB, index string) (table string, partial bool) {
+	t.Helper()
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?`, index).Scan(&table); err != nil {
+		t.Fatalf("index %s: %v", index, err)
+	}
+	var p int64
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT partial FROM pragma_index_list(?) WHERE name = ?`, table, index).Scan(&p); err != nil {
+		t.Fatalf("index_list of %s for %s: %v", table, index, err)
+	}
+	return table, p == 1
+}
+
+// TestSchema011_FreshMigrate covers 011 on a fresh database: a partial
+// index on items keyed by source, scope and the thread-key expression,
+// and the latest user_version.
+func TestSchema011_FreshMigrate(t *testing.T) {
+	db := openStoreB(t).DB()
+	if tbl, partial := csIndexOn(t, db, cs011Index); tbl != "items" || !partial {
+		t.Errorf("index %s: on %q, partial %v; want a partial index on items", cs011Index, tbl, partial)
+	}
+	if got, want := csIndexKeys(t, db, cs011Index), []string{"source", "scope", "<expr>"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("index %s keys %v, want %v", cs011Index, got, want)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema011_ForwardMigrationIndexesExistingRows: a version-10
+// database whose items include metadata that is not JSON and a JSON
+// list opens through Open (building the index over those rows does not
+// fail), the index is consistent with every row, and the thread-key
+// lookup finds the pre-existing reply only in its own conversation.
+func TestSchema011_ForwardMigrationIndexesExistingRows(t *testing.T) {
+	dir := t.TempDir()
+	pre := rawOpenMigratedTo(t, dir, cs011Version-1)
+	cs011SeedItems(t, pre)
+	if err := pre.Close(); err != nil {
+		t.Fatalf("close version-10 db: %v", err)
+	}
+
+	s := openStoreBAt(t, dir)
+	defer s.Close()
+	csIntegrityOK(t, s.DB())
+	ctx := context.Background()
+	for _, tc := range []struct {
+		scope, key string
+		want       bool
+	}{
+		{csConvNative, cs011Key, true},
+		{csConvNative, cs011KeyOther, false},
+		{"C0SCHEMA02", cs011KeyOther, true},
+		{"C0SCHEMA02", cs011Key, false},
+	} {
+		got, err := s.ThreadKeyHasReply(ctx, csInstance, tc.scope, tc.key)
+		if err != nil || got != tc.want {
+			t.Errorf("ThreadKeyHasReply(%s, %s) = %v, %v; want %v, nil", tc.scope, tc.key, got, err, tc.want)
+		}
+	}
+}
+
+// TestSchema012_FreshMigrate covers 012 on a fresh database: the thread
+// state table with exactly its documented columns and no row, its
+// foreign key to conversations, its root-time index, and the latest
+// user_version.
+func TestSchema012_FreshMigrate(t *testing.T) {
+	db := openStoreB(t).DB()
+	if !tableExists(t, db, cs012Table) {
+		t.Fatalf("expected table %q", cs012Table)
+	}
+	want := []string{"conversation_ref", "latest_reply_id", "latest_reply_ns", "root_at", "root_id"}
+	if got := columnNames(t, db, cs012Table); !reflect.DeepEqual(got, want) {
+		t.Errorf("%s columns %v, want %v", cs012Table, got, want)
+	}
+	if n := roCount(t, db, cs012Table); n != 0 {
+		t.Errorf("%s holds %d rows on a fresh database, want 0", cs012Table, n)
+	}
+	fks := csDumpRows(t, db, `SELECT "table", "from", "to" FROM pragma_foreign_key_list('`+cs012Table+`')`)
+	if want := [][]any{{"conversations", "conversation_ref", "ref"}}; !reflect.DeepEqual(fks, want) {
+		t.Errorf("%s foreign keys %v, want %v", cs012Table, fks, want)
+	}
+	if tbl, partial := csIndexOn(t, db, cs012Index); tbl != cs012Table || partial {
+		t.Errorf("index %s: on %q, partial %v; want a full index on %s", cs012Index, tbl, partial, cs012Table)
+	}
+	if got, want := csIndexKeys(t, db, cs012Index), []string{"conversation_ref", "root_at"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("index %s keys %v, want %v", cs012Index, got, want)
+	}
+	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
+	}
+}
+
+// TestSchema012_Constraints covers what 012's header lists as
+// schema-enforced (one mark per root, the foreign key to conversations,
+// root and reply IDs never empty, every column NOT NULL) and what it
+// leaves to the application: a mark moved back, a deleted row and a
+// root no item backs are not refused by the schema.
+func TestSchema012_Constraints(t *testing.T) {
+	db, _ := csSeededStore(t)
+	csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind, included) VALUES (?, ?, 'C0SCHEMA02', 'public_channel', 1)`,
+		csConv2, csInstance)
+	insert := `INSERT INTO connector_thread_state (conversation_ref, root_id, root_at, latest_reply_id, latest_reply_ns) VALUES (?, ?, ?, ?, ?)`
+	csExec(t, db, insert, csConv, "1700000000.000100", 1700000000, "1700000060.000100", int64(1700000060000100000))
+	notNull := "NOT NULL constraint failed: " + cs012Table + "."
+	csRunCases(t, db, []csCase{
+		{"second mark for the same root", insert, []any{csConv, "1700000000.000100", 1700000000, "1700000120.000100", 1},
+			"UNIQUE constraint failed: connector_thread_state.conversation_ref, connector_thread_state.root_id"},
+		{"same root ID in another conversation", insert, []any{csConv2, "1700000000.000100", 1700000000, "1700000120.000100", 1}, ""},
+		{"another root in the same conversation", insert, []any{csConv, "1700000001.000100", 1700000001, "1700000120.000100", 1}, ""},
+		{"a conversation recall does not know", insert, []any{csInstance + ":C0SCHEMA09", "1700000000.000100", 1700000000, "1700000120.000100", 1},
+			"FOREIGN KEY constraint failed"},
+		{"empty root ID", insert, []any{csConv, "", 1700000000, "1700000120.000100", 1}, "CHECK constraint failed"},
+		{"empty latest reply ID", insert, []any{csConv, "1700000002.000100", 1700000002, "", 1}, "CHECK constraint failed"},
+		{"no conversation", insert, []any{nil, "1700000002.000100", 1700000002, "1700000120.000100", 1}, notNull + "conversation_ref"},
+		{"no root ID", insert, []any{csConv, nil, 1700000002, "1700000120.000100", 1}, notNull + "root_id"},
+		{"no root time", insert, []any{csConv, "1700000002.000100", nil, "1700000120.000100", 1}, notNull + "root_at"},
+		{"no latest reply ID", insert, []any{csConv, "1700000002.000100", 1700000002, nil, 1}, notNull + "latest_reply_id"},
+		{"no latest reply time", insert, []any{csConv, "1700000002.000100", 1700000002, "1700000120.000100", nil}, notNull + "latest_reply_ns"},
+		{"a mark moved back is not refused", `UPDATE connector_thread_state SET latest_reply_ns = latest_reply_ns - 1`, nil, ""},
+		{"a row deleted is not refused", `DELETE FROM connector_thread_state`, nil, ""},
+		{"a root no item backs is not refused", insert, []any{csConv, "1600000000.000100", 1600000000, "1600000060.000100", 1}, ""},
+	})
+}
+
+// TestSchema011And012_RerunIsIdempotent covers a re-run of 011 and 012
+// over their own objects: a database whose user_version was set back
+// below them reopens with every item and thread-state row and both
+// migrations' objects unchanged (same SQL, not rebuilt), the index
+// consistent and the stored mark read back.
+func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
+	for _, back := range []int{cs011Version, cs011Version - 1} {
+		t.Run(fmt.Sprintf("user_version set back to %d", back), func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			s1 := openStoreBAt(t, dir)
+			csSeedConnectorRows(t, s1.DB())
+			cs011SeedItems(t, s1.DB())
+			mark := ThreadMark{
+				ConversationRef: csConv, RootID: "1700000000.000100", RootAt: time.Unix(1_700_000_000, 0).UTC(),
+				LatestReplyID: "1700000060.000100", LatestReplyAt: time.Unix(1_700_000_060, 100_000).UTC(),
+			}
+			if moved, err := s1.AdvanceThreadMark(ctx, mark); err != nil || !moved {
+				t.Fatalf("AdvanceThreadMark = %v, %v; want moved", moved, err)
+			}
+			csExec(t, s1.DB(), fmt.Sprintf(`PRAGMA user_version = %d`, back))
+			tables := []string{"items", cs012Table}
+			before := csTakeSnapshot(t, s1.DB(), tables)
+			if err := s1.Close(); err != nil {
+				t.Fatalf("Close s1: %v", err)
+			}
+
+			s2 := openStoreBAt(t, dir)
+			defer s2.Close()
+			if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+				t.Fatalf("user_version after the re-run: got %d want %d", v, want)
+			}
+			csAssertPreserved(t, before, csTakeSnapshot(t, s2.DB(), tables))
+			csIntegrityOK(t, s2.DB())
+			got, err := s2.ThreadMarks(ctx, csConv, mark.RootAt, mark.RootAt)
+			if err != nil || !reflect.DeepEqual(got, []ThreadMark{mark}) {
+				t.Fatalf("ThreadMarks after the re-run = %+v, %v; want [%+v]", got, err, mark)
+			}
+		})
+	}
+}
+
+// TestSchema011And012_HeadersDocumentUnenforcedConstraints: each
+// migration's header carries a DELIBERATELY UNENFORCED CONSTRAINT entry
+// for every rule the schema leaves to the application.
+func TestSchema011And012_HeadersDocumentUnenforcedConstraints(t *testing.T) {
+	const marker = "DELIBERATELY UNENFORCED CONSTRAINT:"
+	cases := []struct {
+		file  string
+		rules []string // a phrase of each entry, in header order
+	}{
+		{"011_thread_key_index.sql", []string{
+			"spells the JSON path as the literal '$.thread_key'",
+			"never written with INSERT OR REPLACE",
+		}},
+		{"012_thread_state.sql", []string{
+			"a mark only moves forward",
+			"a mark never passes a reply that recall has not stored",
+			"rows exist only for roots inside the connector's thread-reply horizon",
+			"the schema cannot check that against items",
+		}},
+	}
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	byName := map[string]string{}
+	for _, m := range ms {
+		byName[m.name] = m.sql
+	}
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			src, ok := byName[tc.file]
+			if !ok {
+				t.Fatalf("migration %s is not embedded", tc.file)
+			}
+			// The header as prose: comment markers dropped, lines joined.
+			var words []string
+			for _, line := range strings.Split(src, "\n") {
+				if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "--"); ok {
+					words = append(words, strings.Fields(rest)...)
+				}
+			}
+			entries := strings.Split(strings.Join(words, " "), marker)[1:]
+			if len(entries) != len(tc.rules) {
+				t.Fatalf("%d %q entries, want %d", len(entries), marker, len(tc.rules))
+			}
+			for i, rule := range tc.rules {
+				if !strings.Contains(entries[i], rule) {
+					t.Errorf("entry %d does not document %q:\n%s", i+1, rule, entries[i])
+				}
+			}
 		})
 	}
 }

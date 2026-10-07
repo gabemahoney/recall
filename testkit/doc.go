@@ -122,10 +122,12 @@
 // SlackOptions.Cycles in-process cycles through the cycle runner and the
 // real core sink, and sets Handle.Slack to the SlackHarness: Cycle,
 // Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
-// reads Health, Conversations, IngestState, StoredCount, Items and
-// Lexical (under OpenVisibility); Fake, Connector (its Client's counts
-// and Owner) and Clock are exposed. SlackOptions.Client adjusts the Web
-// API client's configuration. StartSlackServe runs the same instance in
+// reads Health, Conversations, IngestState, StoredCount, Items,
+// Lexical (under OpenVisibility) and AdminStatus (core's status for the
+// run-time admin secret); Fake, Connector (its Client's counts and
+// Owner) and Clock are exposed. SlackOptions.Client adjusts the Web API
+// client's configuration, and SlackOptions.RequestClockStep makes each
+// request advance the clock, so the backfill budget can end a cycle. StartSlackServe runs the same instance in
 // a real serve pointed at the fake through ServeOptions.ConnectorBaseURL,
 // the only way a test-spawned serve gets the connector base-URL override
 // (sanitisedServeEnv strips an inherited one). Both take additive options

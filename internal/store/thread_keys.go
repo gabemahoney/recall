@@ -74,9 +74,15 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// threadKeyPath is the JSON path of the thread key in metadata_json.
-// The key is plain [a-z_], so it needs no quoting in the path.
-const threadKeyPath = "$." + coretype.MetaThreadKey
+// threadKeyMatch is the WHERE term that matches an item carrying the
+// bound thread key. It is spelled exactly as migration 011's partial
+// index items_by_thread_key is (the literal JSON path, never a bound
+// parameter, and the json_valid guard verbatim), so SQLite searches
+// that index on (source, scope, key) instead of reading the metadata of
+// every item of the conversation; json_valid comes first, so metadata
+// that is not JSON never reaches json_extract. The key is plain [a-z_],
+// so it needs no quoting in the path.
+const threadKeyMatch = "json_valid(metadata_json) AND json_extract(metadata_json, '$." + coretype.MetaThreadKey + "') = ?"
 
 // ThreadRootRekey names a stored message that a newly admitted reply
 // names as its thread root.
@@ -96,19 +102,18 @@ type ThreadRootRekey struct {
 // own message ID. No timestamp bound applies: a reply may be older than
 // its root.
 //
-// The query scans the (source, scope) prefix of items_by_scope_time and
-// reads every item's metadata: O(items in the scope) per new message
-// that is not a reply. An index on the thread key is a known
-// performance follow-up, recorded on the Slack connector Epic.
+// The query is one search of migration 011's partial index
+// items_by_thread_key on (source, scope, key): its cost does not grow
+// with the conversation, and items that carry no thread key (or whose
+// metadata is not JSON) are not in the index at all.
 func (s *Store) ThreadKeyHasReply(ctx context.Context, source, scope, threadKey string) (bool, error) {
 	var one int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM items
 		WHERE source = ? AND scope = ?
-		  AND json_valid(metadata_json)
-		  AND json_extract(metadata_json, ?) = ?
+		  AND `+threadKeyMatch+`
 		LIMIT 1`,
-		source, scope, threadKeyPath, threadKey,
+		source, scope, threadKey,
 	).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -124,6 +129,8 @@ func (s *Store) ThreadKeyHasReply(ctx context.Context, source, scope, threadKey 
 // thread key is threadKey (see "Root stored after its replies" in the
 // file comment). It writes no pending row: the caller's insert enqueues
 // the root's PendingChunk. It reports how many chunks were dissolved.
+// The replies are found with one search of items_by_thread_key, as in
+// ThreadKeyHasReply.
 func regroupThreadTx(ctx context.Context, tx *sql.Tx, source, scope, threadKey string, rootID int64) (int, error) {
 	const op = "store.regroupThread"
 	if threadKey == "" {
@@ -132,9 +139,8 @@ func regroupThreadTx(ctx context.Context, tx *sql.Tx, source, scope, threadKey s
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id FROM items
 		WHERE source = ? AND scope = ? AND id <> ?
-		  AND json_valid(metadata_json)
-		  AND json_extract(metadata_json, ?) = ?`,
-		source, scope, rootID, threadKeyPath, threadKey,
+		  AND `+threadKeyMatch,
+		source, scope, rootID, threadKey,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("%s: find replies: %w", op, err)

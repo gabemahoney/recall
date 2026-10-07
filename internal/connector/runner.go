@@ -39,6 +39,17 @@
 // stored cursors; re-delivery is idempotent in core, so nothing is
 // duplicated.
 //
+// # Thread state
+//
+// A connector that implements ingest.ThreadTracker is handed, when the
+// runner is built, core's read side of its per-root thread state
+// (ingest.ThreadState). The marks it returns with a page
+// (FetchResult.ThreadMarks) and the page's pruning
+// (FetchResult.PruneThreadsBefore) are recorded in the same transaction
+// as the page's cursor, after every message of the page is stored: a
+// mark never passes a reply that is not stored, and a page that fails
+// or that the ingest gate refuses moves no mark.
+//
 // # Ingest gate
 //
 // Message emission passes through core.IngestSink's gate. While it
@@ -151,6 +162,11 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	r := &Runner{cc: cc, ci: ci, conn: conn, settings: s}
 	for _, o := range opts {
 		o(r)
+	}
+	// A connector that tracks threads reads its per-root thread state
+	// through core; it writes marks only with a page (see page).
+	if tt, ok := conn.(ingest.ThreadTracker); ok {
+		tt.UseThreadState(ci)
 	}
 	return r, nil
 }
@@ -547,8 +563,8 @@ func (r *Runner) backfill(ctx context.Context, rep *CycleReport, ids []string, d
 }
 
 // page fetches and stores one page of a conversation. ok is false when
-// the page failed or the gate refused; the cursor is then not
-// advanced.
+// the page failed or the gate refused; the cursor and the page's
+// thread marks are then not recorded.
 func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) (ingest.FetchResult, bool) {
 	res, err := r.conn.Fetch(ctx, id, cursor)
 	if err != nil {
@@ -576,7 +592,9 @@ func (r *Runner) page(ctx context.Context, rep *CycleReport, id, cursor string) 
 		}
 		rep.Messages[outcome]++
 	}
-	if err := r.ci.RecordProgress(ctx, id, res.Cursor, res.CaughtUp); err != nil {
+	// The cursor, the page's thread marks and its thread-state pruning
+	// are recorded together, only now that every message is stored.
+	if err := r.ci.RecordPageProgress(ctx, id, res); err != nil {
 		r.conversationError(ctx, rep, id, err)
 		return ingest.FetchResult{}, false
 	}

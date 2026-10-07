@@ -12,7 +12,10 @@ package core
 //     upgrade window (SR-4.4);
 //   - connector state (this file): conversations and their included
 //     flag, per-conversation ingest state and cursors, the posters
-//     observed since the last refresh, and instance health.
+//     observed since the last refresh, and instance health;
+//   - per-root thread state (connector_thread_state.go): the read side
+//     handed to a thread-tracking connector, and the page write that
+//     records a page's thread marks with its cursor.
 //
 // Every timestamp comes from the injected Clock (WithConnectorClock).
 

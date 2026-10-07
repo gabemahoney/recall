@@ -256,7 +256,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 	}
 	var items []*msgState
 	for _, ms := range cs.msgs {
-		if !ms.revealed || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
+		if !ms.revealed || ms.hidden || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
 			continue
 		}
 		if hasCursor && (forward && ms.micros <= after || !forward && ms.micros >= after) {
@@ -328,7 +328,7 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 		return nil, code
 	}
 	var items []*msgState
-	for _, ms := range s.st.replies(cs, root.Key) {
+	for _, ms := range s.st.servedReplies(cs, root.Key) {
 		if !b.contains(ms.micros) || (hasCursor && ms.micros <= after) {
 			continue
 		}
@@ -356,7 +356,7 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 // top-level), or nil when cs has no visible message at ts.
 func (s *Server) threadRoot(cs *convState, ts int64) *msgState {
 	for _, ms := range cs.msgs {
-		if !ms.revealed || ms.micros != ts {
+		if !ms.revealed || ms.hidden || ms.micros != ts {
 			continue
 		}
 		if ms.Parent == "" {
