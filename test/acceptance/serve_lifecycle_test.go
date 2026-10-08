@@ -13,7 +13,8 @@ package acceptance
 //  1. Startup readiness — the MCP Streamable HTTP listener is
 //     reachable within a bounded readiness timeout. MCP readiness is
 //     proven by an HTTP-level probe the SDK handler itself answers,
-//     not a bare TCP dial.
+//     sent only once serve holds the port (startReadyServe), not a
+//     bare TCP dial.
 //  2. Graceful shutdown — SIGTERM yields exit 0 and the MCP HTTP
 //     listener stops answering (dial refused, or a clean transport
 //     error). No listener is leaked.
@@ -113,11 +114,12 @@ func requireRecallBin(t *testing.T) string {
 }
 
 // pickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port. Racy in principle (another
-// parallel test or process might take the port between close and
-// re-bind); a stolen port shows up as a startup-failure log line,
-// which the test does surface. Tests that assert a port is NOT
-// accepting stay serial, so no parallel test can bind it meanwhile.
+// the listener, and returns the port: one nothing listens on at that
+// moment, for a test that dials a port nothing must answer on. Tests
+// that assert a port is NOT accepting stay serial, so no parallel test
+// of this package can bind it meanwhile; another test process, a :0
+// listener or an outgoing connection still can (b.zjo). Serve's port
+// never comes from here: startServe picks it with testkit.PickServePort.
 func pickFreePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -258,16 +260,24 @@ func hermeticCLIEnv(t *testing.T) []string {
 
 // startServe launches `recall serve` and returns the *exec.Cmd, the
 // buffered stderr for post-mortem, and the MCP loopback port plus its
-// Streamable HTTP base URL. The MCP port is picked from the free-port
-// helper and passed to the subprocess via --mcp-port; callers use the
-// returned port/URL for HTTP-level readiness probing and for the
-// bound-then-refused shutdown assertions. The subprocess inherits the
-// sanitised serveEnv() with any extra KEY=VALUE strings appended so
-// the test seams (RECALL_SHUTDOWN_GRACE) can be set per scenario
-// without leaking into the other tests.
+// Streamable HTTP base URL. The MCP port comes from
+// testkit.PickServePort (below the kernel's ephemeral range, and never
+// picked before in this process, so neither a relaunch nor a later test
+// reuses it) and is passed to the subprocess via --mcp-port; callers use
+// the returned port/URL for the bound-then-refused shutdown assertions. The
+// subprocess inherits the sanitised serveEnv() with any extra
+// KEY=VALUE strings appended so the test seams (RECALL_SHUTDOWN_GRACE)
+// can be set per scenario without leaking into the other tests.
+//
+// startServe does not wait for serve: a caller that needs the MCP
+// surface up uses startReadyServe, never startServe plus its own probe
+// of the port.
 func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...string) (*exec.Cmd, *safeBuffer, int, string) {
 	t.Helper()
-	mcpPort := pickFreePort(t)
+	mcpPort, err := testkit.PickServePort()
+	if err != nil {
+		t.Fatalf("pick serve's MCP port: %v", err)
+	}
 	mcpURL := mcpBaseURL(mcpPort)
 	buf := &safeBuffer{}
 	cmd := exec.CommandContext(ctx, requireRecallBin(t),
@@ -293,6 +303,39 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 	return cmd, buf, mcpPort, mcpURL
 }
 
+// startReadyServe is startServe followed by waitForReadiness: it
+// returns only once the launched serve holds its MCP port and answers
+// there, so the returned port and URL reach this test's serve and no
+// other process. A serve that loses its picked port to another process
+// (testkit.ServePortLost) is killed and launched again on a fresh port,
+// up to testkit.ServeStartAttempts launches; any other readiness
+// failure, or a lost port on every launch, fails the test. Mirrors
+// testkit.StartServe.
+func startReadyServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...string) (*exec.Cmd, *safeBuffer, int, string) {
+	t.Helper()
+	var lost []int
+	for {
+		cmd, buf, mcpPort, mcpURL := startServe(t, ctx, stateDir, extraEnv...)
+		err := waitForReadiness(cmd, mcpPort, serveReadinessTimeout)
+		if err == nil {
+			return cmd, buf, mcpPort, mcpURL
+		}
+		// Gone before another launch runs on its state directory, and
+		// before its output is read.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if !testkit.ServePortLost(err, buf.String(), mcpPort) {
+			t.Fatalf("readiness on MCP port %d: %v\n--- subprocess output ---\n%s", mcpPort, err, buf.String())
+		}
+		lost = append(lost, mcpPort)
+		if len(lost) == testkit.ServeStartAttempts {
+			t.Fatalf("serve lost its MCP port on all %d launches (ports %v): %v\n--- last subprocess output ---\n%s",
+				testkit.ServeStartAttempts, lost, err, buf.String())
+		}
+		t.Logf("serve lost MCP port %d to another process; launching again on a fresh port", mcpPort)
+	}
+}
+
 // safeBuffer is a race-safe io.Writer used to capture the
 // subprocess's combined output. Even though we only read after Wait
 // returns, exec's fd goroutines can still write concurrently while
@@ -315,27 +358,30 @@ func (b *safeBuffer) String() string {
 	return string(b.buf)
 }
 
-// waitForReadiness polls the MCP Streamable HTTP surface (an
-// HTTP-level probe the SDK handler itself answers) until it is ready
-// or the timeout elapses. Returns nil once the surface is reachable,
-// or an error if it never came up.
+// waitForReadiness waits until serve (cmd) holds the listener on its
+// MCP port and the MCP Streamable HTTP surface there answers an
+// HTTP-level probe the SDK handler itself answers, or serve exits, or
+// the timeout elapses (testkit.WaitPortOwned). Returns nil once the
+// surface is up; otherwise the error wraps testkit.ErrProcessExited
+// when serve exited first, and testkit.ErrPortLost only while serve is
+// still running at the deadline, holding no listener on the port while
+// another process holds one. Whether an exited serve lost its port is
+// read from its output (testkit.ServePortLost).
 //
 // The MCP check is deliberately NOT a bare TCP dial: the SDK
 // Streamable HTTP handler is only meaningfully up once it answers an
 // HTTP request. mcpHandlerAnswers POSTs an MCP-shaped body and treats
 // ANY handler-originated HTTP response (any status code) as ready;
 // only a transport-level failure (dial refused, no response) is "not
-// yet ready". This mirrors testkit.waitForServeReadiness.
-func waitForReadiness(mcpURL string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+// yet ready". Any answer counts only because the probe is sent while
+// serve holds the port, never before: another process that took the
+// port answers too (b.wi1). This mirrors testkit's waitServeReadiness.
+func waitForReadiness(cmd *exec.Cmd, mcpPort int, timeout time.Duration) error {
 	probeClient := &http.Client{Timeout: 200 * time.Millisecond}
-	for time.Now().Before(deadline) {
-		if mcpHandlerAnswers(probeClient, mcpURL) {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("readiness timeout: mcp not ready")
+	mcpURL := mcpBaseURL(mcpPort)
+	return testkit.WaitPortOwned(cmd.Process.Pid, mcpPort, timeout, func() bool {
+		return mcpHandlerAnswers(probeClient, mcpURL)
+	})
 }
 
 // mcpHandlerAnswers issues one MCP-shaped POST at the Streamable HTTP
@@ -405,13 +451,7 @@ func TestServeLifecycle_Startup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cmd, buf, mcpPort, mcpURL := startServe(t, ctx, stateDir)
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
+	cmd, _, mcpPort, _ := startReadyServe(t, ctx, stateDir)
 
 	// Graceful shutdown via SIGTERM; cmd.Cancel does the send.
 	cancel()
@@ -439,17 +479,13 @@ func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 	// Detached ctx: we want to drive shutdown via an explicit signal,
 	// not via the parent ctx cancel (which would race with our
 	// assertion sequence).
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	cmd, buf, mcpPort, _ := startReadyServe(t, context.Background(), stateDir)
 	defer func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
 	}()
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM: %v", err)
@@ -490,7 +526,7 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 	// 1ns forces the Phase 2 timer to be already-expired by the time
 	// the select is entered; time.NewTimer panics on d<=0 so 1ns is
 	// the smallest legal value that still asserts the branch.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir,
+	cmd, buf, mcpPort, _ := startReadyServe(t, context.Background(), stateDir,
 		"RECALL_SHUTDOWN_GRACE=1ns",
 	)
 	defer func() {
@@ -499,10 +535,6 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 			_ = cmd.Wait()
 		}
 	}()
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM: %v", err)
@@ -546,10 +578,17 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 // not-accepting check.
 func TestServeLifecycle_StartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
-	mcpPort := pickFreePort(t)
 
-	// Occupy the chosen MCP port for the duration of the test so the
-	// subprocess's MCP bind is guaranteed to fail.
+	// Occupy an MCP port for the duration of the test so the
+	// subprocess's MCP bind is guaranteed to fail. The port comes from
+	// the serve band (testkit.PickServePort), not :0: once the blocker
+	// closes, the kernel hands it to no :0 listener or outgoing
+	// connection, and no picker in this process returns it again, so
+	// nothing else answers there at the not-accepting check.
+	mcpPort, err := testkit.PickServePort()
+	if err != nil {
+		t.Fatalf("pick an MCP port to occupy: %v", err)
+	}
 	blocker, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", mcpPort))
 	if err != nil {
 		t.Fatalf("occupy MCP port %d: %v", mcpPort, err)
@@ -633,17 +672,13 @@ func TestServeLifecycle_NoRESTSurface(t *testing.T) {
 	t.Parallel()
 	stateDir := prepareStateDir(t)
 
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	cmd, buf, mcpPort, mcpURL := startReadyServe(t, context.Background(), stateDir)
 	defer func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
 	}()
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
 
 	// Half 1: exactly one listening socket, on loopback:mcpPort.
 	listeners, err := listeningSockets(cmd.Process.Pid)

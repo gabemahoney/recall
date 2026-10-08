@@ -69,6 +69,16 @@ meaningful. Coverage comes from cases, not test count.
       signal or polls an observable condition under a `time.Now`
       deadline; no fixed sleep, yield count or retry count stands in for
       it; see [test-writing-guide.md](test-writing-guide.md).
+- [ ] **A subprocess's port is banded and its readiness checks
+      ownership.** Serve starts through `testkit.StartServe` or
+      `startReadyServe`; a test that launches serve itself picks its port
+      with `testkit.PickServePort`, and a supervised child's port comes
+      from `testkit.PickSupervisorPort`. No port a subprocess binds comes
+      from `testkit.PickFreePort` or `pickFreePort`. A harness that hands
+      a picked port to a subprocess probes it only while the subprocess
+      holds its listener (`testkit.WaitPortOwned`), never with a probe
+      that accepts any answer on the port; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the
       `busy_timeout` `_pragma` before every other pragma; see

@@ -34,8 +34,10 @@ package drainrun_test
 //
 // Every production path is pinned to a test-owned directory
 // (testkit.PinProductionPaths); no test reads the real ~/.config or
-// ~/.local/share. Ports are ephemeral; the production MCP port is only
-// ever passed as a value to be refused.
+// ~/.local/share. The fixture's MCP port comes from the serve band
+// (testkit.PickServePort), since Run's port-in-use check binds it; other
+// ports are held :0 listeners. The production MCP port is only ever
+// passed as a value to be refused.
 
 import (
 	"bytes"
@@ -104,7 +106,7 @@ type fixture struct {
 
 // newFixture pins every production path to a test-owned directory and
 // returns a Config that would pass every check: a new state directory
-// in an empty test-owned parent, a free ephemeral MCP port, both fake
+// in an empty test-owned parent, a free serve-band MCP port, both fake
 // sidecars healthy, and ample free space. Run tests break one input.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -116,9 +118,12 @@ func newFixture(t *testing.T) *fixture {
 		tei:    testkit.StartFakeTEIServer(t),
 		llama:  testkit.StartFakeLlamaServer(t),
 	}
-	port, err := testkit.PickFreePort()
+	// No subprocess binds it (every Run here stops before serve), but
+	// Run's port-in-use check binds it, so it must not be in the
+	// ephemeral range another process can be handed meanwhile.
+	port, err := testkit.PickServePort()
 	if err != nil {
-		t.Fatalf("pick a free port: %v", err)
+		t.Fatalf("pick a serve port: %v", err)
 	}
 	f.cfg = drainrun.Config{
 		RecallBin:        standInBinary(t),

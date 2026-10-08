@@ -511,6 +511,30 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
   A `go test` timeout exits without running `t.Cleanup`, so without it the
   child keeps running after the test binary is gone.
+- **A subprocess's port comes from its band, and the subprocess is ready
+  only once it holds the port.** Start serve through `testkit.StartServe`
+  (or `startReadyServe` in `test/acceptance/`): it picks the port, waits
+  for serve to own it and launches again on a fresh port if serve loses
+  it. A test that launches serve itself picks the port with
+  `testkit.PickServePort`, and one that writes a supervised child's port
+  uses `testkit.PickSupervisorPort` (or
+  `testkit.WithSupervisorFreePorts`). Never use `testkit.PickFreePort` or
+  any other bind-`:0`-then-close helper for a port a subprocess will
+  bind: a port in the kernel's ephemeral range can go to any `:0`
+  listener or outgoing connection before the subprocess binds it. The
+  two pickers draw from separate bands below that range, save in the
+  fallback the `testkit/port_bands.go` header describes. A banded port
+  can still be taken, rarely, so a harness probes the port only while
+  the subprocess holds its listener there (`testkit.WaitPortOwned`;
+  drainrun gates on the same socket-table read,
+  `supervise.LoopbackListeners` and `supervise.ListenersOwnedBy`), never
+  with a probe that accepts any answer. `PickFreePort` is for a port
+  nothing must answer on. A test that needs a port occupied binds
+  `127.0.0.1:0` itself and holds the listener. The headers of
+  `testkit/port_ownership.go` and `testkit/port_bands.go` explain the
+  race and the band layout. The supervisor applies the same ownership
+  rule to its own children
+  ([supervisor.md — Readiness and port ownership](../architecture/supervisor.md#5-readiness-and-port-ownership)).
 - **A database opened by hand sets `busy_timeout` first.** Test code
   that opens recall's database with its own DSN rather than `store.Open`
   (such as `rawOpenMigratedTo` in `internal/store/schema_test.go` or

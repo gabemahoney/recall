@@ -10,7 +10,7 @@ package testkit
 // XDG_DATA_HOME, RECALL_STATE_DIR), so the loop's control directory, lock,
 // log and stop marker are the harness's ControlDir, the supervisor it
 // runs is the harness's hook binary, and serve is the harness's fake on
-// its PickFreePort port. The kit:
+// its PickSupervisorPort port. The kit:
 //
 //   - writes the tracked loop script and start command (the embedded
 //     deploy bytes) into a test-owned bin directory, beside a `recall`

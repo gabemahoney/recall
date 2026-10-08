@@ -35,9 +35,9 @@ package acceptance
 //
 // All URLs are composed from the shared helpers (pickFreePort +
 // mcpBaseURL); no host/port literals appear here. The harness
-// (requireRecallBin / startServe / prepareStateDir / waitForReadiness /
-// mcpPortAccepting) is reused from serve_lifecycle_test.go and the SDK
-// dial goes through the canonical testkit.DialMCPHTTP helper.
+// (startMCPServe / waitWithTimeout / mcpPortAccepting) is reused from
+// mcp_helpers_test.go and serve_lifecycle_test.go, and the SDK dial
+// goes through the canonical testkit.DialMCPHTTP helper.
 
 import (
 	"context"

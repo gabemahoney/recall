@@ -76,7 +76,13 @@ func TestDrainTooling_SmokeSameSeedSameCountsAndCleanTeardown(t *testing.T) {
 	runOnce := func(name string) drainrun.Result {
 		t.Helper()
 		stateDir := filepath.Join(parent, name)
-		port := pickFreePort(t)
+		// The driver's serve binds the port seconds after launch, and
+		// never relaunches: a serve-band port is one no :0 listener or
+		// outgoing connection takes meanwhile.
+		port, err := testkit.PickServePort()
+		if err != nil {
+			t.Fatalf("pick the test serve's MCP port: %v", err)
+		}
 		if port == config.DefaultMCPPort {
 			t.Fatalf("picked the production MCP port %d", port)
 		}

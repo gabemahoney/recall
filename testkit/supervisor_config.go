@@ -19,8 +19,9 @@ package testkit
 //     are test-owned and never created: config-time validation does not
 //     look at them. Their ports, when written, are
 //     SupervisorFixtureEmbedderPort and SupervisorFixtureChunkerPort, below
-//     the ephemeral range PickFreePort draws serve's port from, so they
-//     never clash with it.
+//     the ephemeral range PickFreePort draws from and never returned by
+//     PickServePort or PickSupervisorPort, so they never clash with a
+//     picked port.
 //   - A config that starts children (the supervisor harness's) points
 //     both sidecar binaries at the fake child
 //     (WithSupervisorSidecarBinary) and puts every child on its own free
@@ -47,8 +48,6 @@ package testkit
 
 import (
 	"fmt"
-	"math/rand"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -67,13 +66,16 @@ import (
 const (
 	// SupervisorFixtureMCPPort is serve.mcp_port in the full variant. It
 	// is never bound by the config tests; a test that starts a child
-	// passes WithSupervisorMCPPort(PickFreePort()) instead.
+	// passes WithSupervisorMCPPort(PickSupervisorPort()), or
+	// WithSupervisorFreePorts, instead.
 	SupervisorFixtureMCPPort = 39217
 
 	// SupervisorFixtureEmbedderPort and SupervisorFixtureChunkerPort are
 	// embedder.port and chunker.port in the variants that write them. They
-	// are below the Linux ephemeral port range, so a PickFreePort serve
-	// port never equals either, and are not the production defaults.
+	// are below the Linux ephemeral port range, so a PickFreePort port
+	// never equals either, PickServePort and PickSupervisorPort never
+	// return either (pickerAvoidedPorts), and they are not the production
+	// defaults.
 	SupervisorFixtureEmbedderPort = 29218
 	SupervisorFixtureChunkerPort  = 29219
 
@@ -649,7 +651,7 @@ type supervisorConfigOptions struct {
 // WithSupervisorMCPPort sets serve.mcp_port for every variant whose
 // problem is not the port: the full-based variants write port instead of
 // SupervisorFixtureMCPPort, and Minimal and IntervalOnly add it. Use it
-// with PickFreePort when the config starts a child. A port equal to a
+// with PickSupervisorPort when the config starts a child. A port equal to a
 // fixture sidecar port fails the test.
 func WithSupervisorMCPPort(port int) SupervisorConfigOption {
 	return func(o *supervisorConfigOptions) { o.mcpPort = port }
@@ -755,88 +757,6 @@ func pickSupervisorFreePorts(o *supervisorConfigOptions) error {
 		*slot = p
 	}
 	return nil
-}
-
-// Supervisor child ports.
-//
-// A supervised child's port is free when the config is written but is
-// bound only later, and again after every relaunch. A port from the
-// kernel's ephemeral range (what PickFreePort returns) can meanwhile
-// become the local end of some outgoing connection (the supervisors'
-// own readiness probes make many), which makes the child's bind fail and
-// a test that counts launches flaky. PickSupervisorPort therefore draws
-// from the unprivileged ports just below that range, which the kernel
-// never hands out on its own.
-const (
-	// supervisorPortSpan is how many ports below the ephemeral range
-	// PickSupervisorPort draws from.
-	supervisorPortSpan = 10000
-
-	// supervisorPortAttempts bounds PickSupervisorPort's tries.
-	supervisorPortAttempts = 200
-
-	// ephemeralRangeFile holds the kernel's ephemeral port range;
-	// ephemeralRangeDefaultLow is its usual lower end.
-	ephemeralRangeFile       = "/proc/sys/net/ipv4/ip_local_port_range"
-	ephemeralRangeDefaultLow = 32768
-)
-
-var (
-	supervisorPortsMu sync.Mutex
-	// supervisorPortsUsed holds every port PickSupervisorPort returned in
-	// this process, so two harnesses never share one.
-	supervisorPortsUsed = map[int]bool{}
-)
-
-// supervisorPortsAvoided are ports PickSupervisorPort never returns: the
-// production defaults (serve, embedder, chunker) and the fixture sidecar
-// ports.
-var supervisorPortsAvoided = map[int]bool{
-	config.DefaultMCPPort:         true,
-	config.DefaultEmbedderPort:    true,
-	config.DefaultChunkerPort:     true,
-	SupervisorFixtureEmbedderPort: true,
-	SupervisorFixtureChunkerPort:  true,
-}
-
-// PickSupervisorPort returns a port for a supervised child: below the
-// kernel's ephemeral range, never a production or fixture port, never
-// returned before in this process, and bindable on 127.0.0.1 and the
-// wildcard address right now.
-func PickSupervisorPort() (int, error) {
-	high := ephemeralRangeDefaultLow
-	if data, err := os.ReadFile(ephemeralRangeFile); err == nil {
-		if f := strings.Fields(string(data)); len(f) == 2 {
-			if low, err := strconv.Atoi(f[0]); err == nil && low > supervisorPortSpan+1024 {
-				high = low
-			}
-		}
-	}
-	low := high - supervisorPortSpan
-	supervisorPortsMu.Lock()
-	defer supervisorPortsMu.Unlock()
-	for i := 0; i < supervisorPortAttempts; i++ {
-		p := low + rand.Intn(supervisorPortSpan)
-		if supervisorPortsUsed[p] || supervisorPortsAvoided[p] || !supervisorPortBindable(p) {
-			continue
-		}
-		supervisorPortsUsed[p] = true
-		return p, nil
-	}
-	return 0, fmt.Errorf("no free supervisor port in %d-%d after %d attempts", low, high-1, supervisorPortAttempts)
-}
-
-// supervisorPortBindable reports whether a listener can be bound on port
-// on both 127.0.0.1 and the wildcard address.
-func supervisorPortBindable(port int) bool {
-	for _, host := range []string{"127.0.0.1", ""} {
-		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-		if err != nil {
-			return false
-		}
-		_ = l.Close()
-	}
-	return true
 }
 
 // supervisorDoc is a supervisor config as rendered YAML scalars. A field

@@ -302,8 +302,10 @@ them. See [Error handling](engineering-best-practices.md#error-handling).
 - **Fakes.** Process-level tests run the supervisor against one fake child
   program that plays each role from its arguments (serve, the embedder or the
   chunker) and answers HTTP, including the sidecar health endpoints, on a
-  test-owned free port. Tests point `embedder.binary` and `chunker.binary` at
-  it; a foreign fake holding a sidecar port stands in for an unknown holder.
+  test-owned port from the supervisor band (`testkit.PickSupervisorPort`;
+  the `testkit/port_bands.go` header gives the band layout). Tests point
+  `embedder.binary` and `chunker.binary` at it; a foreign fake holding a
+  sidecar port stands in for an unknown holder.
 - **The test-build hook.** Three link-time values, set only by test
   builds, replace serve's executable (recall's own), the program run as
   `nvidia-smi` for the device listing, and the stop grace. Production

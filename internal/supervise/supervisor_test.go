@@ -4,7 +4,7 @@ package supervise_test
 // Every test runs `recall supervise run | stop | restart` from the testkit
 // hook binary against the fake child (as serve and as both healthy
 // sidecars), in test-owned XDG, config, state and control directories, on
-// PickFreePort ports; testkit's harness reaps every process in cleanup.
+// PickSupervisorPort ports; testkit's harness reaps every process in cleanup.
 // Covered here:
 //
 //   - serve relaunch after a SIGKILL (production first delay, within 10 s),

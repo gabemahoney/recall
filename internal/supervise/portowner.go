@@ -10,7 +10,9 @@ package supervise
 // its /proc/<pid>/fd entries is the link "socket:[<inode>]". A child owns
 // its port when it, or a process in the process group it leads (every
 // child the supervisor starts leads its own group), holds a LISTEN socket
-// on that port.
+// on that port that a connection to 127.0.0.1:<port> reaches
+// (LoopbackListenerOwnedBy); PortOwnedBy counts a listener on any local
+// address.
 //
 // Only processes whose fd directory the caller can read are seen as
 // owners, so a listener held by another user's process is never owned by
@@ -51,11 +53,11 @@ type PortListener struct {
 	Inode uint64
 }
 
-// acceptsLoopbackV4 reports whether a connection to 127.0.0.1 on the
+// AcceptsLoopbackV4 reports whether a connection to 127.0.0.1 on the
 // listener's port can reach this socket: a bind to 127.0.0.1, to the IPv4
 // wildcard, to the IPv4-mapped 127.0.0.1, or to the IPv6 wildcard (a
 // dual-stack socket).
-func (l PortListener) acceptsLoopbackV4() bool {
+func (l PortListener) AcceptsLoopbackV4() bool {
 	a := l.Addr.Unmap()
 	return a == netip.AddrFrom4([4]byte{127, 0, 0, 1}) || a.IsUnspecified()
 }
@@ -63,8 +65,8 @@ func (l PortListener) acceptsLoopbackV4() bool {
 // PortListeners returns the listening TCP sockets (IPv4 and IPv6, any
 // local address) on port. An empty result means nothing listens on it.
 //
-// Readiness reads it through childOwnsLoopbackListener; the sidecar
-// port-conflict check reads it through PortListening.
+// Readiness reads it through LoopbackListeners (LoopbackListenerOwnedBy);
+// the sidecar port-conflict check reads it through PortListening.
 func PortListeners(port int) ([]PortListener, error) {
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", port)
@@ -95,11 +97,31 @@ func PortListeners(port int) ([]PortListener, error) {
 	return out, nil
 }
 
+// LoopbackListeners returns the listening TCP sockets on port that a
+// connection to 127.0.0.1:port reaches (PortListener.AcceptsLoopbackV4):
+// the PortListeners subset a readiness probe of that address can talk
+// to. A listener on another address (127.0.0.2, ::1) is left out. An
+// empty result means nothing such a connection reaches listens on port;
+// the error is PortListeners'.
+func LoopbackListeners(port int) ([]PortListener, error) {
+	ls, err := PortListeners(port)
+	if err != nil {
+		return nil, err
+	}
+	reachable := ls[:0]
+	for _, l := range ls {
+		if l.AcceptsLoopbackV4() {
+			reachable = append(reachable, l)
+		}
+	}
+	return reachable, nil
+}
+
 // PortListening reports whether anything listens on TCP port.
 //
 // The supervisor calls it before every sidecar launch: any listener there
 // is a port conflict, since no process of the sidecar's is recorded at a
-// launch. Readiness uses childOwnsLoopbackListener instead.
+// launch. Readiness uses LoopbackListenerOwnedBy instead.
 func PortListening(port int) (bool, error) {
 	ls, err := PortListeners(port)
 	return len(ls) > 0, err
@@ -110,18 +132,38 @@ func PortListening(port int) (bool, error) {
 // other process (including one the caller cannot inspect) is not owned
 // by pid.
 //
-// Readiness uses childOwnsLoopbackListener instead, which counts only
+// Readiness uses LoopbackListenerOwnedBy instead, which counts only
 // listeners a connection to 127.0.0.1:port reaches.
 func PortOwnedBy(port, pid int) (bool, error) {
 	ls, err := PortListeners(port)
 	if err != nil {
 		return false, err
 	}
-	return ownsAny(pid, ls), nil
+	return ListenersOwnedBy(pid, ls), nil
 }
 
-// ownsAny reports whether pid or its process group holds one of ls.
-func ownsAny(pid int, ls []PortListener) bool {
+// LoopbackListenerOwnedBy reports whether pid, or a process in the process
+// group pid leads, holds one of LoopbackListeners(port) — the socket a
+// readiness probe of 127.0.0.1:port talks to. A listener on another
+// address (127.0.0.2, ::1) does not count, nor does one held by any other
+// process.
+//
+// The error is PortListeners' when the socket tables cannot be read (no
+// /proc, as on darwin); ownership is then unknown and the result is false,
+// so a caller that gates on it fails closed.
+func LoopbackListenerOwnedBy(port, pid int) (bool, error) {
+	ls, err := LoopbackListeners(port)
+	if err != nil {
+		return false, err
+	}
+	return ListenersOwnedBy(pid, ls), nil
+}
+
+// ListenersOwnedBy reports whether pid, or a process in the process group
+// pid leads, holds one of ls (from one PortListeners or LoopbackListeners
+// read). A caller that needs more than ownership from that read, such as
+// whether another process holds the port, reads once and asks here.
+func ListenersOwnedBy(pid int, ls []PortListener) bool {
 	if pid <= 0 || len(ls) == 0 {
 		return false
 	}
@@ -143,21 +185,12 @@ func ownsAny(pid int, ls []PortListener) bool {
 	return false
 }
 
-// childOwnsLoopbackListener reports whether pid or its process group
-// holds a listening socket on port that a connection to 127.0.0.1:port
-// reaches — the socket a readiness probe talks to.
+// childOwnsLoopbackListener is LoopbackListenerOwnedBy for a child's
+// readiness, with socket tables that cannot be read counting as not
+// owned: where ownership cannot be read, no child is ever ready.
 func childOwnsLoopbackListener(pid, port int) bool {
-	ls, err := PortListeners(port)
-	if err != nil {
-		return false
-	}
-	reachable := ls[:0:0]
-	for _, l := range ls {
-		if l.acceptsLoopbackV4() {
-			reachable = append(reachable, l)
-		}
-	}
-	return ownsAny(pid, reachable)
+	owned, err := LoopbackListenerOwnedBy(port, pid)
+	return err == nil && owned
 }
 
 // holdsSocket reports whether pid has an open fd on one of the socket

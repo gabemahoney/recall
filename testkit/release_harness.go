@@ -19,9 +19,9 @@ package testkit
 //   - polls the surviving surfaces' status until every reachable check
 //     agrees on "operational" (bounded by ReleaseHarnessOptions.
 //     ReadinessTimeout);
-//   - the MCP surface binds a random ephemeral loopback port propagated
-//     through the harness handle so parallel release runs (e.g. developer
-//     + CI) do not collide;
+//   - the MCP surface binds a random free loopback port (StartServe's
+//     PickServePort) propagated through the harness handle so parallel
+//     release runs (e.g. developer + CI) do not collide;
 //   - teardown kills the recall subprocess (inherited from ServeHarness.
 //     Close) AND removes the temp state dir (a Cleanup this file
 //     registers).

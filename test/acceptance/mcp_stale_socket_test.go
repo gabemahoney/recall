@@ -27,7 +27,7 @@ package acceptance
 //
 // The test drives the REAL recall binary through the same subprocess
 // harness the lifecycle suite uses (requireRecallBin / prepareStateDir
-// / startServe / waitForReadiness / pickFreePort) plus the MCP dial
+// / startReadyServe) plus the MCP dial
 // helper (dialMCPHTTP / callRecallQuery). No fakes on the code path
 // under test.
 
@@ -209,7 +209,10 @@ func runStaleSocketScenario(t *testing.T, stateDir, stalePath string, before sta
 	// Detached ctx: shutdown is driven by an explicit SIGTERM below so
 	// the readiness / MCP-call / fingerprint sequence is not raced by a
 	// parent-ctx cancel.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	//
+	// (1) Startup genuinely unimpeded: the MCP surface is up within budget
+	// (startReadyServe fails the test otherwise).
+	cmd, buf, mcpPort, mcpURL := startReadyServe(t, context.Background(), stateDir)
 	killed := false
 	defer func() {
 		if !killed && cmd.ProcessState == nil {
@@ -217,11 +220,6 @@ func runStaleSocketScenario(t *testing.T, stateDir, stalePath string, before sta
 			_ = cmd.Wait()
 		}
 	}()
-
-	// (1) Startup genuinely unimpeded: the MCP surface is up within budget.
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
 
 	// (2) An MCP HTTP client completes a real tool call — the MCP
 	// surface is not merely bound, it serves.
