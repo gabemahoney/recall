@@ -107,7 +107,10 @@
 #   RECALL_TEST_LOOP_LOG_CAP_BYTES     per-file log cap (default 4000000)
 #
 # Requires bash 5.1 or newer (wait -n -p), flock(1) and setsid(1) from
-# util-linux (setsid is used by the start command), and coreutils.
+# util-linux (setsid is used by the start command), and coreutils. It reads
+# /proc/<pid>/stat of the supervisor it launched, so it notices that
+# supervisor's exit even when bash itself has lost track of it (see
+# wait_supervisor); without /proc it relies on wait -n alone.
 
 set -u
 
@@ -386,16 +389,81 @@ fi
 
 # --- supervision ----------------------------------------------------------
 
+# proc_stat PID: set REPLY to "PPID START" for PID, its parent's PID and
+# its start time in clock ticks since boot (fields 4 and 22 of
+# /proc/PID/stat), or to "" when they cannot be read (no such process, or
+# a failed read). Builtins only: it runs no command and expands no command
+# substitution (see wait_supervisor for why that matters).
+proc_stat() {
+	local stat fields
+	REPLY=""
+	{ read -r stat < "/proc/$1/stat"; } 2> /dev/null || return 0
+	# The command name (field 2) is parenthesised and may hold spaces and
+	# parentheses; fields 3 on follow the last ')'.
+	{ read -r -a fields <<< "${stat##*)}"; } 2> /dev/null
+	if [ -n "${fields[1]:-}" ] && [ -n "${fields[19]:-}" ]; then
+		REPLY="${fields[1]} ${fields[19]}"
+	fi
+}
+
+# supervisor_gone: true once the supervisor the loop launched has exited
+# and bash has reaped it: its /proc entry no longer exists (a zombie keeps
+# its entry; testing for the entry takes no file descriptor), or the entry
+# now names another process, one whose parent is not the loop or whose
+# start time differs (the PID was reused). False while it runs or is an
+# unreaped zombie (wait -n reports those), and false while its entry
+# exists but cannot be read (say the loop is out of file descriptors):
+# only a definite answer counts, so a running supervisor is never taken
+# for gone, and the next poll asks again. Always false without /proc,
+# which leaves the exit to wait -n alone.
+#
+# The supervisor's start time is recorded at the first check after launch
+# that can read its entry. The loop has no other child whenever it checks,
+# so a process whose parent is the loop is the supervisor, alive or a
+# zombie.
+supervisor_gone() {
+	[ -n "$have_proc" ] || return 1
+	[ -e "/proc/$supervisor_pid" ] || return 0
+	proc_stat "$supervisor_pid"
+	[ -n "$REPLY" ] || return 1
+	[ "${REPLY%% *}" = "$$" ] || return 0
+	if [ -z "$supervisor_start" ]; then
+		supervisor_start=${REPLY#* }
+	fi
+	[ "${REPLY#* }" != "$supervisor_start" ]
+}
+
 # wait_supervisor: wait for the supervisor to exit, checking the log cap
 # every poll interval; set supervisor_status to its exit status (128+n
-# when killed by signal n). wait -n -p reports which of the supervisor
-# and the poll sleeper finished, so the supervisor's PID is never probed
-# after it may have been reused.
+# when killed by signal n).
+#
+# wait -n -p reports which of the supervisor and the poll sleeper
+# finished, but on its own it can miss a supervisor killed by a signal.
+# bash reaps a child as soon as its SIGCHLD arrives, whatever it is doing,
+# and drops a reaped background job that was killed by a signal from its
+# job table the next time it checks for finished jobs: when it starts to
+# expand a command substitution (it parses the substitution's text then;
+# every caller of file_size expands one) and when a foreground command
+# ends (rotate_log runs several). So a supervisor killed before the loop
+# starts to expand a command substitution, or before or while it runs a
+# foreground command, is dropped at once; one killed while a substitution
+# runs is not, until the next substitution or foreground command. Once
+# it is dropped, wait -n answers "no such job" for it and reports only the
+# sleeper, so the loop would poll forever and never relaunch. So before
+# each wait the loop checks the process it launched (supervisor_gone, by
+# parent and start time, so a reused PID is never taken for it); once it
+# is gone, a plain wait returns its status at once, since bash keeps the
+# statuses of the background processes it reaped.
 wait_supervisor() {
 	local done_pid status
 	ms_to_sleep "$poll_ms"
 	local slice=$REPLY
 	while :; do
+		if supervisor_gone; then
+			wait "$supervisor_pid"
+			supervisor_status=$?
+			return
+		fi
 		sleep "$slice" 9>&- &
 		sleeper_pid=$!
 		done_pid=""
@@ -450,6 +518,13 @@ backoff_wait() {
 	done
 }
 
+# Non-empty when this system has /proc (the loop's own entry exists), so
+# supervisor_gone can tell a gone supervisor from a missing /proc.
+have_proc=""
+if [ -e "/proc/$$/stat" ]; then
+	have_proc=1
+fi
+
 next_delay_ms=$initial_delay_ms
 while :; do
 	if stop_marker_set; then
@@ -467,6 +542,8 @@ while :; do
 	launched_us=$REPLY
 	env -u PWD -u OLDPWD -u SHLVL -u _ "$recall_bin" supervise run < /dev/null >> "$output" 2>&1 9>&- &
 	supervisor_pid=$!
+	# Recorded by supervisor_gone at its first readable check.
+	supervisor_start=""
 	log "launched recall supervise run (pid $supervisor_pid)"
 
 	wait_supervisor

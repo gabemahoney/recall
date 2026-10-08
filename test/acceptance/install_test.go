@@ -291,10 +291,15 @@ var installLoopTiming = testkit.RespawnLoopTiming{
 
 // Wall-clock bounds for the cases that run a respawn loop.
 const (
-	installLoopEventBound = 10 * time.Second
-	installServeBound     = 10 * time.Second
-	// installLoopRelaunchBound: the scaled cap plus scheduling slack.
-	installLoopRelaunchBound = 5 * time.Second
+	// installLoopEventBound and installServeBound are backstops on a wait
+	// for one loop log event or exit and for serve's state, far beyond
+	// what any takes on a loaded host.
+	installLoopEventBound = time.Minute
+	installServeBound     = time.Minute
+	// installLoopRelaunchSlack is added to the backoff the loop logged
+	// with a supervisor's exit before calling the relaunch late (a loaded
+	// host's scheduling of the backoff wait and the launch).
+	installLoopRelaunchSlack = 10 * time.Second
 )
 
 // installTempMarker is in the name of every temp file install writes
@@ -740,12 +745,16 @@ func TestInstallReplacesLoopScriptUnderRunningLoop(t *testing.T) {
 		t.Errorf("stop marker set = %t (err %v) after the install; install must never touch it", set, err)
 	}
 
-	// The loop still relaunches its supervisor, which adopts serve.
-	killedAt := time.Now()
+	// The loop still relaunches its supervisor, once the backoff it logs
+	// with the exit has passed, and the new one adopts serve.
 	k.KillSupervisor(sup)
-	relaunched := k.WaitSupervisorLaunch(launches, installLoopEventBound)
-	if elapsed := time.Since(killedAt); elapsed > installLoopRelaunchBound {
-		t.Errorf("supervisor relaunched %s after the kill; want within %s", elapsed, installLoopRelaunchBound)
+	exit := k.WaitSupervisorExit(sup, installLoopEventBound)
+	if exit.Backoff != installLoopTiming.InitialDelay {
+		t.Errorf("loop logged backoff %s after the kill, want the initial delay %s", exit.Backoff, installLoopTiming.InitialDelay)
+	}
+	relaunched := k.WaitSupervisorRelaunch(exit, installLoopRelaunchSlack)
+	if n := len(k.SupervisorLaunches()); n != launches+1 {
+		t.Errorf("%d supervisor launches after the kill; want 1", n-launches)
 	}
 	h.WaitState("serve adopted by the relaunched supervisor", installServeBound, func(st supervise.State) bool {
 		cs := st.Children[supervise.ChildServe]

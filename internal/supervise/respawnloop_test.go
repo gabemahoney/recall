@@ -10,15 +10,24 @@ package supervise_test
 // serve on a PickSupervisorPort port, and reaps every loop, supervisor and serve
 // it started in cleanup. Direct loops run with scaled test timing (the
 // RECALL_TEST_LOOP_* overrides); no test waits a production delay longer
-// than the 2 s initial one. Covered here:
+// than the 2 s initial one. A relaunch is awaited within the backoff the
+// loop logged with the supervisor's exit (plus scheduling slack), counted
+// from that exit line, not from a kill; other waits are backstops.
+// Covered here:
 //
-//   - a second loop on the same lock exits at once (exit 3) and starts
-//     nothing;
-//   - a SIGKILLed supervisor is relaunched within the scaled bound and
-//     adopts serve: serve's PID is unchanged and exactly one serve runs;
+//   - a second loop on the same lock exits at once (exit 3, within the
+//     loop's short lock wait) and starts nothing;
+//   - a SIGKILLed supervisor's exit is logged with the initial backoff,
+//     it is relaunched once that has passed, and the new one adopts serve:
+//     serve's PID is unchanged and exactly one serve runs;
+//   - a supervisor killed while the loop rotates its log (a tail stand-in
+//     holds the rotation until the loop has reaped it) is noticed every
+//     time: its exit is logged and it is relaunched, and the loop never
+//     loses track of it ("no such job");
 //   - backoff on config refusal: growing delays capped at the (scaled)
-//     cap, never a tight spin; with no override the start line shows the
-//     production defaults (2s, cap 2m0s, reset 5m0s);
+//     cap, each relaunch following its logged delay, never a tight spin;
+//     with no override the start line shows the production defaults (2s,
+//     cap 2m0s, reset 5m0s);
 //   - explicit stop (`recall supervise stop`) ends the loop, the
 //     supervisor and serve, with the supervisor running or with the loop
 //     waiting in backoff; nothing respawns and the lock is released;
@@ -70,8 +79,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -96,15 +107,21 @@ var loopTiming = testkit.RespawnLoopTiming{
 
 // Wall-clock bounds.
 const (
-	// loopEventBound bounds a wait for one loop log event or exit.
-	loopEventBound = 10 * time.Second
+	// loopEventBound is a backstop on a wait for one loop log event or
+	// exit, far beyond what any takes on a loaded host. A wait whose
+	// window follows the loop's own schedule derives it instead (a
+	// relaunch: the logged backoff plus loopSchedulingSlack).
+	loopEventBound = time.Minute
 
-	// loopAtOnceBound: a refused second loop exits within this.
-	loopAtOnceBound = 5 * time.Second
+	// loopSchedulingSlack is added to a delay the loop waits (a logged
+	// backoff, its lock wait) before calling what follows it late: a
+	// loaded host's scheduling of the wait's sleeps and of what the loop
+	// runs next.
+	loopSchedulingSlack = 10 * time.Second
 
-	// loopSchedulingSlack is added to a scaled delay before calling a
-	// relaunch late.
-	loopSchedulingSlack = 3 * time.Second
+	// loopLongDelay is a backoff far longer than loopEventBound: a loop
+	// that ends within a wait did not wait it out.
+	loopLongDelay = 10 * time.Minute
 
 	// loopWatchWindow outlasts several scaled backoff delays: a relaunch
 	// that was going to happen has happened.
@@ -150,16 +167,12 @@ func loopRequireHolds(t *testing.T, k *testkit.RespawnLoopKit, pid int, want boo
 	}
 }
 
-// loopBackoffRe matches a loop log line recording a supervisor exit and
-// the backoff that follows.
-var loopBackoffRe = regexp.MustCompile(`supervisor \(pid (\d+)\) (exited with status (\d+)|was killed by signal \d+[^;]*) after [^;]+; backoff ([^,]+), next launch at `)
-
-// loopBackoffs returns every backoff delay logged, in order, and the
-// exit outcome before each.
-func loopBackoffs(log string) (delays, outcomes []string) {
-	for _, m := range loopBackoffRe.FindAllStringSubmatch(log, -1) {
-		delays = append(delays, m[4])
-		outcomes = append(outcomes, m[2])
+// loopBackoffs returns every backoff delay the live loop log records, in
+// order, and the exit outcome before each.
+func loopBackoffs(k *testkit.RespawnLoopKit) (delays []time.Duration, outcomes []string) {
+	for _, e := range k.SupervisorExits() {
+		delays = append(delays, e.Backoff)
+		outcomes = append(outcomes, e.Outcome)
 	}
 	return delays, outcomes
 }
@@ -172,14 +185,16 @@ func TestRespawnLoopSecondLoopExitsAtOnce(t *testing.T) {
 	launches := len(k.SupervisorLaunches())
 	records := len(h.FakeRecords())
 
-	began := time.Now()
+	// At once: within the loop's own short lock wait (plus scheduling),
+	// never queued behind the first loop, which holds the lock throughout.
+	lockWait, err := time.ParseDuration(loopScriptValue(t, deploy.RespawnLoopScript(), "LOCK_WAIT_SECS") + "s")
+	if err != nil {
+		t.Fatalf("loop script LOCK_WAIT_SECS: %v", err)
+	}
 	second := k.StartLoop(loopTiming)
-	code := second.Wait(t, loopAtOnceBound)
+	code := second.Wait(t, lockWait+loopSchedulingSlack)
 	if code != testkit.RespawnLoopExitLocked {
 		t.Errorf("second loop exited %d, want %d (lock held)\noutput: %s", code, testkit.RespawnLoopExitLocked, second.Output())
-	}
-	if elapsed := time.Since(began); elapsed > loopAtOnceBound {
-		t.Errorf("second loop took %s to exit; want at once", elapsed)
 	}
 	if out := second.Output(); !strings.Contains(out, testkit.RespawnLoopLockedFragment) || !strings.Contains(out, k.LockPath) {
 		t.Errorf("second loop's stderr %q does not say another loop holds %s", out, k.LockPath)
@@ -210,24 +225,26 @@ func TestRespawnLoopRelaunchesKilledSupervisor(t *testing.T) {
 	k := testkit.NewRespawnLoopKit(h)
 	loop, first, serve := loopStartRunning(t, h, k)
 
+	// The loop logs the exit and relaunches once the logged backoff has
+	// passed (the window counts from the exit line: the killed supervisor
+	// may take a while to exit on a loaded host).
 	killedAt := time.Now()
 	k.KillSupervisor(first)
-	second := k.WaitSupervisorLaunch(1, loopEventBound)
-	elapsed := time.Since(killedAt)
+	exit := k.WaitSupervisorExit(first, loopEventBound)
+	if want := fmt.Sprintf("was killed by signal %d (SIGKILL)", syscall.SIGKILL); exit.Outcome != want {
+		t.Errorf("loop logged supervisor pid %d's exit as %q, want %q", first, exit.Outcome, want)
+	}
+	if exit.Backoff != loopTiming.InitialDelay {
+		t.Errorf("loop logged backoff %s after the kill, want the initial delay %s", exit.Backoff, loopTiming.InitialDelay)
+	}
+	second := k.WaitSupervisorRelaunch(exit, loopSchedulingSlack)
 	if second == first {
 		t.Fatalf("relaunched supervisor has the killed pid %d", first)
 	}
-	if bound := loopTiming.MaxDelay + loopSchedulingSlack; elapsed > bound {
-		t.Errorf("supervisor relaunched %s after the kill; want within the scaled bound %s", elapsed, bound)
-	}
-	if elapsed < loopTiming.InitialDelay {
+	if elapsed := time.Since(killedAt); elapsed < loopTiming.InitialDelay {
 		t.Errorf("supervisor relaunched %s after the kill; want after the backoff delay %s", elapsed, loopTiming.InitialDelay)
 	}
-	log := k.Log()
-	if want := fmt.Sprintf("supervisor (pid %d) was killed by signal %d (SIGKILL)", first, syscall.SIGKILL); !strings.Contains(log, want) {
-		t.Errorf("loop log does not record %q:\n%s", want, log)
-	}
-	if delays, _ := loopBackoffs(log); len(delays) != 1 || delays[0] != loopTiming.InitialDelay.String() {
+	if delays, _ := loopBackoffs(k); len(delays) != 1 || delays[0] != loopTiming.InitialDelay {
 		t.Errorf("logged backoffs %v; want one of %s", delays, loopTiming.InitialDelay)
 	}
 
@@ -263,15 +280,12 @@ func TestRespawnLoopBacksOffOnConfigRefusal(t *testing.T) {
 		ResetAfter:   time.Minute,
 		Poll:         50 * time.Millisecond,
 	}
-	wantDelays := []string{"100ms", "200ms", "400ms", "400ms", "400ms", "400ms"}
+	ms := time.Millisecond
+	wantDelays := []time.Duration{100 * ms, 200 * ms, 400 * ms, 400 * ms, 400 * ms, 400 * ms}
 	// The backoffs between launch 1 and launch len(wantDelays)+1.
 	var minSpan time.Duration
 	for _, d := range wantDelays {
-		dd, err := time.ParseDuration(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		minSpan += dd
+		minSpan += d
 	}
 
 	h := testkit.NewSupervisorHarness(t)
@@ -289,17 +303,21 @@ func TestRespawnLoopBacksOffOnConfigRefusal(t *testing.T) {
 		}
 	}
 
-	k.WaitSupervisorLaunch(len(wantDelays), loopEventBound)
+	// Launch by launch: each refusing supervisor's exit (however long its
+	// run takes), then the relaunch within the backoff the loop logged.
+	sup := k.WaitSupervisorLaunch(0, loopEventBound)
+	for range wantDelays {
+		sup = k.WaitSupervisorRelaunch(k.WaitSupervisorExit(sup, loopEventBound), loopSchedulingSlack)
+	}
 	if span := time.Since(began); span < minSpan {
 		t.Errorf("%d launches within %s of the loop's start; the backoffs between them alone take %s (a spin?)", len(wantDelays)+1, span, minSpan)
 	}
-	log := k.Log()
-	delays, outcomes := loopBackoffs(log)
+	delays, outcomes := loopBackoffs(k)
 	if len(delays) < len(wantDelays) {
-		t.Fatalf("logged backoffs %v; want at least %v\nloop log:\n%s", delays, wantDelays, log)
+		t.Fatalf("logged backoffs %v; want at least %v\nloop log:\n%s", delays, wantDelays, k.Log())
 	}
-	if got := strings.Join(delays[:len(wantDelays)], " "); got != strings.Join(wantDelays, " ") {
-		t.Errorf("backoffs %s; want %s (doubling from the initial delay, capped)", got, strings.Join(wantDelays, " "))
+	if got := delays[:len(wantDelays)]; !slices.Equal(got, wantDelays) {
+		t.Errorf("backoffs %v; want %v (doubling from the initial delay, capped)", got, wantDelays)
 	}
 	for i, o := range outcomes {
 		if o != "exited with status 1" {
@@ -382,12 +400,12 @@ func TestRespawnLoopExplicitStop(t *testing.T) {
 		t.Parallel()
 		// A delay far longer than the test waits: only the marker check
 		// during backoff can end the loop in time.
-		timing := testkit.RespawnLoopTiming{InitialDelay: time.Minute, MaxDelay: time.Minute, ResetAfter: time.Minute, Poll: 50 * time.Millisecond}
+		timing := testkit.RespawnLoopTiming{InitialDelay: loopLongDelay, MaxDelay: loopLongDelay, ResetAfter: time.Minute, Poll: 50 * time.Millisecond}
 		h := testkit.NewSupervisorHarness(t)
 		h.BreakConfig(testkit.SupervisorVariantMissing)
 		k := testkit.NewRespawnLoopKit(h)
 		loop := k.StartLoop(timing)
-		k.WaitLog("backoff 1m0s, next launch", loopEventBound)
+		k.WaitLog("backoff "+loopLongDelay.String()+", next launch", loopEventBound)
 
 		stoppedAt := time.Now()
 		res := h.RunCLI(supCLIBound, "supervise", "stop")
@@ -664,17 +682,19 @@ func TestRespawnLoopRestartStepAsOneCommand(t *testing.T) {
 	// after stop returns, the old loop is still in backoff holding the
 	// lock and notices the marker only at its next poll slice. The start
 	// command must wait for it rather than clear the marker under it.
-	timing := testkit.RespawnLoopTiming{InitialDelay: time.Minute, MaxDelay: time.Minute, ResetAfter: time.Minute, Poll: 1500 * time.Millisecond}
+	timing := testkit.RespawnLoopTiming{InitialDelay: loopLongDelay, MaxDelay: loopLongDelay, ResetAfter: time.Minute, Poll: 1500 * time.Millisecond}
 	h := testkit.NewSupervisorHarness(t)
 	k := testkit.NewRespawnLoopKit(h)
 	old := k.StartLoop(timing)
 	k.WaitStarted(old, loopEventBound)
 	sup := k.WaitSupervisorLaunch(0, loopEventBound)
 	serve := h.WaitServeRunning(supStartupBound)
-	// The killed supervisor leaves serve running and the loop in its
-	// one-minute backoff.
+	// The killed supervisor leaves serve running and the loop in its long
+	// backoff.
 	k.KillSupervisor(sup)
-	k.WaitLog("backoff 1m0s, next launch", loopEventBound)
+	if exit := k.WaitSupervisorExit(sup, loopEventBound); exit.Backoff != loopLongDelay {
+		t.Fatalf("loop logged backoff %s after the kill, want %s\nloop log:\n%s", exit.Backoff, loopLongDelay, k.Log())
+	}
 
 	res := k.RunRestartCommand()
 	if res.ExitCode != 0 || res.Loop == nil || !strings.Contains(res.Stdout, testkit.RespawnLoopStartedFragment) {
@@ -1172,6 +1192,103 @@ func TestRespawnLoopLogCap(t *testing.T) {
 			t.Errorf("live loop log holds no writer line after rotations; the writer must keep appending at the new end:\n%s", live)
 		}
 	})
+}
+
+// TestRespawnLoopNoticesSupervisorKilledDuringLogRotation: a supervisor
+// that dies while the loop copy-truncates its log is still noticed, every
+// time. bash reaps it while it waits for the rotation's tail, a foreground
+// command, and drops it from its job table once tail ends (bash drops a
+// supervisor killed before or while a foreground command runs; see
+// wait_supervisor in the script), so wait -n alone would answer "no such
+// job" for it and the loop would poll forever, never logging the exit or
+// relaunching. A test-owned writer stands in for
+// recall: once the test lets a launch go, it writes past the small test
+// cap at once, so the loop rotates at its next poll. A tail stand-in first
+// on the loop's PATH holds that rotation, once armed, until the test has
+// killed the supervisor and seen the loop reap it, so every kill lands
+// inside a rotation.
+func TestRespawnLoopNoticesSupervisorKilledDuringLogRotation(t *testing.T) {
+	t.Parallel()
+	const kills = 10
+	realTail, err := exec.LookPath("tail")
+	if err != nil {
+		t.Fatalf("find tail: %v", err)
+	}
+	dir := t.TempDir()
+	pathDir := filepath.Join(dir, "path")
+	if err := os.Mkdir(pathDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A launch waits for go.<its pid>, so its output cannot rotate the
+	// loop's launch line out of the live log before the test reads it.
+	// Both stand-ins stop waiting once the loop that ran them is gone.
+	burst := strings.Repeat("writer output "+strings.Repeat("x", 80)+"\n", 2*loopTestLogCap/80)
+	scripts := map[string]string{
+		filepath.Join(dir, "recall-writer"): "#!/bin/sh\n# test-owned stand-in for recall supervise run: once the test lets this launch go, writes past the loop log's cap, then idles until killed\n" +
+			"while [ ! -e '" + dir + "/go.'$$ ]; do kill -0 \"$PPID\" 2> /dev/null || exit 1; sleep 0.02; done\nprintf '%s' '" + burst + "'\nexec sleep 600\n",
+		// Armed by the hold file (holding the round number), it claims
+		// that rotation (held.<round>) and runs the real tail only once
+		// the test writes release.<round>.
+		filepath.Join(pathDir, "tail"): "#!/bin/sh\n# test-owned stand-in for tail: holds an armed rotation until the test releases it\n" +
+			"d='" + dir + "'\nif [ -e \"$d/hold\" ] && r=$(cat \"$d/hold\") && mv \"$d/hold\" \"$d/held.$r\" 2> /dev/null; then\n" +
+			"\twhile [ ! -e \"$d/release.$r\" ]; do kill -0 \"$PPID\" 2> /dev/null || exit 1; sleep 0.01; done\nfi\nexec '" + realTail + "' \"$@\"\n",
+	}
+	for path, content := range scripts {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	path, _ := h.LookupEnv("PATH")
+	loop := k.StartLoopBinary(filepath.Join(dir, "recall-writer"),
+		testkit.RespawnLoopTiming{InitialDelay: 20 * time.Millisecond, MaxDelay: 40 * time.Millisecond, ResetAfter: time.Minute, Poll: 50 * time.Millisecond},
+		loopCapEnv, "PATH="+pathDir+":"+path)
+	touch := func(name, content string) {
+		t.Helper()
+		if err := testkit.WriteFileAtomic(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sup := k.WaitSupervisorLaunch(0, loopEventBound)
+	for round := 0; round < kills; round++ {
+		arm := strconv.Itoa(round)
+		touch("hold", arm)
+		touch("go."+strconv.Itoa(sup), "")
+		held := filepath.Join(dir, "held."+arm)
+		deadline := time.Now().Add(loopEventBound)
+		for _, err := os.Stat(held); err != nil; _, err = os.Stat(held) {
+			if loop.Exited() || !time.Now().Before(deadline) {
+				t.Fatalf("round %d: the loop never rotated its log after supervisor pid %d wrote past the cap (loop exited %t)\nloop log:\n%s\noutput: %s",
+					round, sup, loop.Exited(), k.Log(), loop.Output())
+			}
+			time.Sleep(loopCapPoll)
+		}
+
+		// The loop reaps the killed supervisor while it waits for tail.
+		k.KillSupervisor(sup)
+		deadline = time.Now().Add(loopEventBound)
+		for st, err := testkit.ReadProcStat(sup); err == nil && (st.State == 'Z' || st.State == 'X'); st, err = testkit.ReadProcStat(sup) {
+			if !time.Now().Before(deadline) {
+				t.Fatalf("round %d: the loop did not reap supervisor pid %d within %s", round, sup, loopEventBound)
+			}
+			time.Sleep(loopCapPoll)
+		}
+		touch("release."+arm, "")
+
+		exit := k.WaitSupervisorExit(sup, loopEventBound)
+		if want := fmt.Sprintf("was killed by signal %d (SIGKILL)", syscall.SIGKILL); exit.Outcome != want {
+			t.Errorf("round %d: loop logged supervisor pid %d's exit as %q, want %q", round, sup, exit.Outcome, want)
+		}
+		sup = k.WaitSupervisorRelaunch(exit, loopSchedulingSlack)
+	}
+	if out := loop.Output(); strings.Contains(out, "no such job") {
+		t.Errorf("loop lost track of a supervisor it launched:\n%s", out)
+	}
+	if !loop.Alive() || !k.SupervisorAlive(sup) {
+		t.Errorf("loop alive %t, its last supervisor %d alive %t; want both running", loop.Alive(), sup, k.SupervisorAlive(sup))
+	}
 }
 
 // TestRespawnLoopStartCommandRefusesArguments: the start command takes no

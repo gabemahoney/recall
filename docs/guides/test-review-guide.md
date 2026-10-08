@@ -68,7 +68,10 @@ meaningful. Coverage comes from cases, not test count.
 - [ ] **Waits are bounded by wall-clock time.** A wait blocks on a
       signal or polls an observable condition under a `time.Now`
       deadline; no fixed sleep, yield count or retry count stands in for
-      it; see [test-writing-guide.md](test-writing-guide.md).
+      it. A window set by the code's own schedule (a logged backoff) is
+      counted from the observed event that opens it, and "B follows A" is
+      checked by log order, not a latency bound; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **A subprocess's port is banded and its readiness checks
       ownership.** Serve starts through `testkit.StartServe` or
       `startReadyServe`; a test that launches serve itself picks its port
