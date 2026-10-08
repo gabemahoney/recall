@@ -32,8 +32,8 @@ package acceptance
 // rendered form, once the values that can hold a count's digits by
 // chance (redactionUnrelated) are masked. Open-mode upgrade reporting,
 // where the counts stay, is pinned by status_upgrade_in_progress_test.go
-// and the offline-window tests, unchanged. Which caller sees which conversation during the
-// window is the visibility matrix's job.
+// and the offline-window tests, unchanged. Which caller sees which
+// conversation during the window is the visibility matrix's job.
 
 import (
 	"context"
@@ -49,8 +49,8 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// The seeded upgrade progress: six-digit counts, distinctive enough to
-// scan for once redactionUnrelated is masked.
+// The seeded upgrade progress: counts distinctive enough to scan for
+// once redactionUnrelated is masked.
 const (
 	redactionSeedDone  = 271828
 	redactionSeedTotal = 314159
@@ -58,13 +58,16 @@ const (
 
 // redactionUnrelated are the values in an output that can hold a seeded
 // count's digits by chance, masked in this order before the scan: any
-// UUID (the random request_id of every refusal, on both surfaces), then
-// any number longer than the counts (a snapshot's age_seconds, which
-// grows with the wall clock). Neither is a count, so masking them hides
-// no leak.
+// UUID (the random request_id a query refusal prints, on both surfaces;
+// annotate and caller refusals print none), then any number with more
+// digits than the longer seed (a snapshot's age_seconds, which grows
+// with the wall clock). The width derives from the seeds, so a bare
+// count is never masked whatever its length. Neither is a count, so
+// masking them hides no leak.
 var redactionUnrelated = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`),
-	regexp.MustCompile(`[0-9]{7,}`),
+	regexp.MustCompile(fmt.Sprintf(`[0-9]{%d,}`,
+		max(len(fmt.Sprint(redactionSeedDone)), len(fmt.Sprint(redactionSeedTotal)))+1)),
 }
 
 // redactionProgress is the seeded row as availability reads it.
