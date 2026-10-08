@@ -103,6 +103,14 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot
   age are compared across surfaces within `StatusAgeTolerance`, which
   `CheckStatusEquivalence` applies; every other value compares exactly.
+  A test that compares status read from a running serve on both
+  surfaces keeps serve's state still between the reads (a
+  `cycle_interval` long enough that only the cycle the test waited for
+  runs, or a cycle held in a long Retry-After wait), or else clears
+  every stamp a cycle writes before comparing: each connector's
+  `last_successful_cycle_at` and each row's snapshot `last_attempt_at`
+  and `last_successful_at` and `last_sync_at`, not only the one seen to
+  diverge.
   In process, a status test scopes `core.Status` with the audience
   `core.Deployment.StatusAudience` builds on a resolved deployment, and
   injects the time `lag` and snapshot age are measured at through
@@ -308,7 +316,13 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     DM visibility is asserted through Epic 13's per-path runners, with
     stale membership prepared on the injected clock
     (`testkit.SlackPrepareClock`, then `SlackHarness.ServeState`),
-    never by waiting.
+    never by waiting. A test that then waits for a served cycle
+    recorded after the last prepared one gives `SlackPrepareClock` one
+    cycle step more span than it advances the clock, so the
+    preparation ends a cycle step before the wall clock: cycle times
+    are stored to the second, and a served cycle stamped in the same
+    second as the last prepared one does not pass it, leaving the wait
+    for serve's next cycle.
   - The harness runs the trailing rescan by default, as serve does:
     the first rescan follows the first steady-state pass after `Load`
     or `Restart`, and a later one becomes due only when the test moves
