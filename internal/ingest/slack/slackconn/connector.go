@@ -32,16 +32,20 @@ type Config struct {
 	Channels []string
 
 	// ThreadHorizon and ThreadRereadWindow are thread_horizon and D,
-	// with defaults applied (D at most the horizon).
+	// with defaults applied (D at most the horizon). With D shorter than
+	// the horizon and the rescan on, the part of the horizon older than
+	// D is re-read once per RescanPeriod (the Q32 band, band.go); the
+	// connector never changes either value.
 	ThreadHorizon      time.Duration
 	ThreadRereadWindow time.Duration
 
 	// RescanWindow and RescanPeriod are rescan_window and rescan_period,
 	// with defaults applied: the trailing rescan (rescan.go) re-reads the
 	// newest RescanWindow of every included conversation once per
-	// RescanPeriod. Both zero means the connector runs no rescan (a
-	// caller that wants only the per-cycle path); otherwise both must be
-	// positive. internal/config always supplies positive values.
+	// RescanPeriod. Both zero means the connector runs no rescan and no
+	// Q32 band re-read (a caller that wants only the per-cycle path);
+	// otherwise both must be positive. internal/config always supplies
+	// positive values.
 	RescanWindow time.Duration
 	RescanPeriod time.Duration
 

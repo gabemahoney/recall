@@ -42,7 +42,8 @@ package slackconn_test
 // (history_thread_marks_test.go); the trailing rescan (its own tests
 // next to rescan.go; tests here that pin per-cycle request counts or
 // "never re-delivered" run with SlackOptions.NoRescan) and the Q32
-// re-read; store-level thread state (internal/store).
+// band re-read (band_test.go); store-level thread state
+// (internal/store).
 
 import (
 	"encoding/json"

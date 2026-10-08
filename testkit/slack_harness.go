@@ -83,8 +83,11 @@ package testkit
 // Instance. The first rescan follows the first steady-state pass after
 // Load or Restart; later ones are due once per rescan_period on the
 // harness Clock, so a test advances Clock between cycles to make one
-// due. SlackOptions.NoRescan builds the in-process connector without
-// it, for tests of the per-cycle path alone.
+// due. With thread_reread_window (D) shorter than the horizon
+// (SlackThreadRereadWindow), the Q32 band re-read runs on the same
+// schedule, before each rescan. SlackOptions.NoRescan builds the
+// in-process connector without either, for tests of the per-cycle path
+// alone.
 //
 // # Extending
 //
@@ -178,11 +181,13 @@ type SlackOptions struct {
 	RequestClockStep time.Duration
 
 	// NoRescan builds the connector with no trailing rescan (its
-	// slackconn.Config rescan settings zero), at Load and at every
-	// Restart, for a test that pins the per-cycle path alone (Epic 19's
-	// "an already-fetched message is never re-delivered"). The instance's
-	// rescan_window and rescan_period are still parsed and shown in
-	// status. False, the default, runs the rescan as serve does.
+	// slackconn.Config rescan settings zero), and so with no Q32 band
+	// re-read either (it rides the rescan's schedule), at Load and at
+	// every Restart, for a test that pins the per-cycle path alone (Epic
+	// 19's "an already-fetched message is never re-delivered"). The
+	// instance's rescan_window and rescan_period are still parsed and
+	// shown in status. False, the default, runs the rescan (and, with D
+	// shorter than the horizon, the band) as serve does.
 	NoRescan bool
 }
 

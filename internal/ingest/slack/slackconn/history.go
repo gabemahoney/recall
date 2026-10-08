@@ -68,6 +68,10 @@ type cursorState struct {
 	// It is set only on a conversation whose backfill is complete, when
 	// a steady-state pass ends.
 	Rescan *rescanState `json:"rescan,omitempty"`
+	// Band is the Q32 band re-read in progress (band.go), or nil: a walk
+	// over the part of the thread horizon older than D, set with Rescan
+	// when D is shorter than the horizon and run before it.
+	Band *walkState `json:"band,omitempty"`
 }
 
 // walkState is one walk in progress.
@@ -147,14 +151,19 @@ type historyAnswer struct {
 // rescan follows it (rescan.go): a steady-state pass that ends while a
 // rescan is due, or while the cursor holds one in progress, hands over
 // to the rescan, whose steps the following Fetch calls of the cycle
-// run, and the rescan's last step reports CaughtUp.
+// run, and the rescan's last step reports CaughtUp. With D shorter than
+// the horizon the rescan is preceded by the Q32 band re-read (band.go),
+// started with it and run the same way.
 func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
 	st, err := decodeCursor(cursor)
 	if err != nil {
 		return ingest.FetchResult{}, err
 	}
 	now := c.client.clock.Now()
-	if st.Walk == nil && st.Rescan != nil && c.walkedThisCycle(conversationID) {
+	if st.Walk == nil && (st.Band != nil || st.Rescan != nil) && c.walkedThisCycle(conversationID) {
+		if st.Band != nil {
+			return c.bandStep(ctx, conversationID, st, now)
+		}
 		return c.rescanStep(ctx, conversationID, st)
 	}
 	if st.Walk == nil {
@@ -198,12 +207,18 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 			// The backfill's end: CaughtUp ends the backfill, and the
 			// first rescan follows the first steady-state pass.
 		case !c.rescanEnabled():
-			st.Rescan = nil
+			st.Rescan, st.Band = nil, nil
 		default:
-			if st.Rescan == nil && c.rescanDue(conversationID, now) {
-				st.Rescan = c.startRescan(now)
+			if !c.bandEnabled() {
+				// D is the whole horizon: no band, even one a cursor
+				// written under a shorter D still holds.
+				st.Band = nil
 			}
-			if st.Rescan != nil {
+			if st.Rescan == nil && st.Band == nil && c.rescanDue(conversationID, now) {
+				st.Rescan = c.startRescan(now)
+				st.Band = c.startBand(now)
+			}
+			if st.Rescan != nil || st.Band != nil {
 				res.CaughtUp = false
 			}
 		}
@@ -373,8 +388,9 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 			}
 			w.Pending = append(w.Pending, pendingThread{Root: m.TS, After: mark.LatestReplyID, LatestReply: m.LatestReply})
 		}
-		// An already-fetched parent older than D is not followed: the
-		// horizon gap, and the Q32 re-read of a later Epic.
+		// An already-fetched parent older than D is not followed here:
+		// inside the horizon the Q32 band re-read follows it once per
+		// rescan_period (band.go); beyond it, the horizon gap.
 	}
 	if !ans.HasMore || minTS >= before {
 		w.Done = true

@@ -62,8 +62,8 @@ package slackconn_test
 // (history_threads_test.go); core's render-on-change seam
 // (internal/core); raw-hash semantics (Epic 9's core tests); the
 // presence diff in isolation (internal/core); the rescan's requests in
-// the per-method counts (accounting_test.go); the Q32 re-read (a later
-// Task).
+// the per-method counts (accounting_test.go); the Q32 band re-read
+// (band_test.go).
 
 import (
 	"context"

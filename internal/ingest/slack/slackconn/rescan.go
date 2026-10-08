@@ -10,9 +10,11 @@ package slackconn
 // A rescan is part of a conversation's walk sequence (history.go): it
 // is attached to the cursor when a steady-state pass ends and the
 // rescan is due, and every later Fetch of the same cycle is one step of
-// it, until it is done and Fetch reports CaughtUp. A step is one
-// rescan history page, or one tracked thread's replies (every
-// conversations.replies page of it). Each step re-delivers every
+// it, until it is done and Fetch reports CaughtUp. With D shorter than
+// the thread horizon, the Q32 band re-read (band.go) is attached with
+// it and its steps run first; the rescan's own steps are unchanged. A
+// step is one rescan history page, or one tracked thread's replies
+// (every conversations.replies page of it). Each step re-delivers every
 // message it read that the connector does not skip, so core's raw-text
 // hash rule decides edits, and reports presence (ingest.PresenceReport)
 // for the range it read completely, so core deletes what is gone:

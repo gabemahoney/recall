@@ -89,6 +89,18 @@ package acceptance
 // and no request figure. What the rescan does is the connector's tests'
 // concern.
 //
+// D below the horizon (SR-14.3, SR-5.2's Q32 rule, SR-5.4; Epic 21 AC 2,
+// status half): an instance whose thread_reread_window
+// (testkit.ConnectorsSlackRereadWindow) is below its thread_horizon
+// (fakeslack.Horizon), prepared in process until one rescan period has
+// passed on the harness clock and the part of the horizon older than D
+// has been re-read, then served. After serve's own cycle every caller
+// above sees the configured D and the unchanged configured horizon as
+// distinct values (the thread-window keys and table columns), the
+// instance in state ok and the ingest path operational, equal on CLI
+// --json and MCP: the fallback never blocks anything and relaxes nothing
+// silently. What the re-read finds is the connector's tests' concern.
+//
 // DM-list warning (SR-5.3, SR-14.2, SR-14.3; Epic 20 AC 3): one served
 // deployment of the Slack DM caller roster, whose dm_bots_only leaves
 // out one otherwise-qualifying bot, prepared in process and read after
@@ -128,6 +140,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -908,16 +921,19 @@ type slackStatusView struct {
 	state       string
 	rateLimited bool
 	keys        []string
+	// horizon and reread are the thread horizon and D the instance
+	// shows.
+	horizon, reread time.Duration
 	// rescanWindow and rescanPeriod are the rescan settings the instance
 	// shows.
 	rescanWindow, rescanPeriod time.Duration
 }
 
-// assertRescanJSON checks that one surface's raw connector entry holds
-// rescan_window and rescan_period with exactly the duration strings of
-// window and period, so neither carries a conversation or a request
-// figure.
-func assertRescanJSON(t *testing.T, what string, entry json.RawMessage, window, period time.Duration) {
+// assertSettingsJSON checks that one surface's raw connector entry holds
+// thread_horizon, thread_reread_window, rescan_window and rescan_period
+// with exactly the duration strings of v's settings, so none carries a
+// conversation or a request figure.
+func assertSettingsJSON(t *testing.T, what string, entry json.RawMessage, v slackStatusView) {
 	t.Helper()
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(entry, &fields); err != nil {
@@ -927,8 +943,10 @@ func assertRescanJSON(t *testing.T, what string, entry json.RawMessage, window, 
 		key  string
 		want time.Duration
 	}{
-		{testkit.ConnectorFieldRescanWindow, window},
-		{testkit.ConnectorFieldRescanPeriod, period},
+		{testkit.ConnectorFieldThreadHorizon, v.horizon},
+		{testkit.ConnectorFieldThreadRereadWindow, v.reread},
+		{testkit.ConnectorFieldRescanWindow, v.rescanWindow},
+		{testkit.ConnectorFieldRescanPeriod, v.rescanPeriod},
 	} {
 		var got string
 		if err := json.Unmarshal(fields[f.key], &got); err != nil || got != f.want.String() {
@@ -940,9 +958,10 @@ func assertRescanJSON(t *testing.T, what string, entry json.RawMessage, window, 
 // assertSlackStatus reads status declaring c on both surfaces (CLI
 // --json, MCP) and the CLI table, requires the surfaces to agree, and
 // checks the instance's entry against v on each: its key set (the
-// request block admin's alone), state, rate-limited flag, thread windows
-// and rescan window and period; and the table's columns and instance
-// row, with the request table for admin only. It returns the CLI status.
+// request block admin's alone), state, rate-limited flag, thread horizon
+// and D, and rescan window and period; and the table's columns and
+// instance row, with the request table for admin only. It returns the
+// CLI status.
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
 	t.Helper()
 	raw := map[string][]byte{}
@@ -971,16 +990,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			t.Fatalf("%s: connector block %s; want one entry (err %v)", what, b, err)
 		}
 		assertJSONKeys(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], "", v.keys)
-		assertRescanJSON(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], v.rescanWindow, v.rescanPeriod)
+		assertSettingsJSON(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], v)
 		if c.accepted && (st.Caller == nil || st.Caller.State != availability.CallerAccepted) {
 			t.Errorf("%s: caller block %+v; want accepted", what, st.Caller)
 		}
 		e := st.Connectors[0]
 		if e.Name != testkit.ConnectorsInstanceWork || e.State != v.state || e.RateLimited != v.rateLimited ||
-			e.ThreadHorizon != slackStatusHorizon.String() || e.ThreadRereadWindow != slackStatusReread.String() ||
+			e.ThreadHorizon != v.horizon.String() || e.ThreadRereadWindow != v.reread.String() ||
 			e.RescanWindow != v.rescanWindow.String() || e.RescanPeriod != v.rescanPeriod.String() {
 			t.Errorf("%s: entry %+v; want %s in state %q, rate limited %v, horizon %s, D %s, rescan window %s, period %s",
-				what, e, testkit.ConnectorsInstanceWork, v.state, v.rateLimited, slackStatusHorizon, slackStatusReread, v.rescanWindow, v.rescanPeriod)
+				what, e, testkit.ConnectorsInstanceWork, v.state, v.rateLimited, v.horizon, v.reread, v.rescanWindow, v.rescanPeriod)
 		}
 	}
 	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
@@ -1003,13 +1022,13 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			requests++
 		case len(f) == len(columns) && f[0] == testkit.ConnectorsInstanceWork:
 			rows++
-			if f[1] != v.state || cell(f, testkit.ConnectorTableColumnThreadHorizon) != slackStatusHorizon.String() ||
-				cell(f, testkit.ConnectorTableColumnRereadWindow) != slackStatusReread.String() ||
+			if f[1] != v.state || cell(f, testkit.ConnectorTableColumnThreadHorizon) != v.horizon.String() ||
+				cell(f, testkit.ConnectorTableColumnRereadWindow) != v.reread.String() ||
 				cell(f, testkit.ConnectorTableColumnRescanWindow) != v.rescanWindow.String() ||
 				cell(f, testkit.ConnectorTableColumnRescanPeriod) != v.rescanPeriod.String() ||
 				cell(f, testkit.ConnectorTableColumnRateLimited) != fmt.Sprint(v.rateLimited) {
 				t.Errorf("CLI status table (%s): instance row %q; want state %s, windows %s %s, rescan %s %s, rate limited %v",
-					c.name, line, v.state, slackStatusHorizon, slackStatusReread, v.rescanWindow, v.rescanPeriod, v.rateLimited)
+					c.name, line, v.state, v.horizon, v.reread, v.rescanWindow, v.rescanPeriod, v.rateLimited)
 			}
 		}
 	}
@@ -1020,9 +1039,91 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	return statuses[testkit.StatusSurfaceCLI]
 }
 
+// slackBandCycleStep is the harness clock's step between two in-process
+// cycles of the D-below-the-horizon preparation: serve's default
+// cycle_interval.
+const slackBandCycleStep = config.DefaultConnectorCycleInterval
+
+// slackTSTime parses a Slack ts ("seconds.micros"); ok is false when ts
+// is not one.
+func slackTSTime(ts string) (at time.Time, ok bool) {
+	sec, micros, found := strings.Cut(ts, ".")
+	s, errS := strconv.ParseInt(sec, 10, 64)
+	u, errU := strconv.ParseInt(micros, 10, 64)
+	if !found || len(micros) != 6 || errS != nil || errU != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(s, u*int64(time.Microsecond/time.Nanosecond)), true
+}
+
+// bandHistoryRequests counts the conversations.history requests of reqs
+// that read the part of the horizon older than D (the Q32 band): oldest
+// is the start of the horizon and latest at or before the start of D, on
+// the request's clock reading. The per-cycle pass's requests read up to
+// the present, so none of them is counted.
+func bandHistoryRequests(reqs []fakeslack.Request, horizon, reread time.Duration) int {
+	n := 0
+	for _, r := range reqs {
+		oldest, okO := slackTSTime(r.Oldest)
+		latest, okL := slackTSTime(r.Latest)
+		if r.Method == fakeslack.MethodConversationsHistory && okO && okL &&
+			oldest.Equal(r.At.Add(-horizon)) && !latest.After(r.At.Add(-reread)) {
+			n++
+		}
+	}
+	return n
+}
+
+// prepareSlackBandServe prepares in process, on a clock that ends one
+// cycle step before the wall clock, an instance whose D
+// (testkit.ConnectorsSlackRereadWindow) is below its horizon
+// (fakeslack.Horizon), with the configured rescan settings: a backfill
+// cycle, the first steady-state cycle (with the first rescan), then, one
+// rescan period later, a cycle in which the rescan is due again and the
+// band is re-read. Every cycle must succeed. It then serves that state in
+// enforced mode and returns the serve and the last successful cycle the
+// preparation recorded. Cycle times are stored to the second, so the
+// step left before the wall clock keeps serve's first cycle, which can
+// end within a second of the preparation, recorded after it.
+func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, time.Time) {
+	t.Helper()
+	horizon, reread := fakeslack.Horizon, testkit.ConnectorsSlackRereadWindow
+	clock := testkit.SlackPrepareClock(3*slackBandCycleStep + testkit.ConnectorsSlackRescanPeriod)
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instance: []testkit.SlackInstanceOption{
+			testkit.SlackThreadHorizon(horizon), testkit.SlackThreadRereadWindow(reread),
+			testkit.SlackRescan(testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod),
+		},
+		Clock: clock,
+	}})
+	sh := h.Slack
+	var band int
+	for _, step := range []time.Duration{slackBandCycleStep, slackBandCycleStep, testkit.ConnectorsSlackRescanPeriod} {
+		clock.Advance(step)
+		n := len(sh.Fake.Requests())
+		if rep := sh.Cycle(t); rep.InstanceError != nil {
+			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
+		}
+		band = bandHistoryRequests(sh.Fake.Requests()[n:], horizon, reread)
+	}
+	if band == 0 {
+		t.Fatalf("premise: the cycle one rescan period (%s) after the first rescan read no history older than D (%s) inside the horizon (%s)",
+			testkit.ConnectorsSlackRescanPeriod, reread, horizon)
+	}
+	prepared, _ := connectorEntry(sh.AdminStatus(t), testkit.ConnectorsInstanceWork)
+	if prepared.State != testkit.ConnectorStateOK || prepared.LastSuccessfulCycleAt == nil {
+		t.Fatalf("premise: the prepared instance is not ok with a successful cycle: %+v", prepared)
+	}
+	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: env})
+	if err != nil {
+		t.Fatalf("SlackHarness.ServeState: %v", err)
+	}
+	return srv, *prepared.LastSuccessfulCycleAt
+}
+
 // TestStatus_CrossSurfaceSlackHealth reads a served Slack instance's
 // health as every caller (SR-14.2, SR-14.3; Epic 19 AC 4 and 5 at the
-// status surfaces), in two states that hold still while status is read:
+// status surfaces), in three states that hold still while status is read:
 //
 //   - rate limited (enforced mode): a 429 with a long Retry-After holds a
 //     cycle in its wait; every caller sees state rate_limited with the
@@ -1033,7 +1134,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 //     first cycle is refused and the next is minutes away; every caller
 //     sees state auth with the windows, the ingest path not operational
 //     with the fixed reason naming the instance and no conversation, and
-//     admin alone the request block, equal to the fake's counters.
+//     admin alone the request block, equal to the fake's counters;
+//   - D below the horizon (enforced mode): prepared in process with D
+//     (testkit.ConnectorsSlackRereadWindow) below the horizon
+//     (fakeslack.Horizon) and the configured rescan settings, through a
+//     backfill, the first rescan and, one rescan period later, a cycle
+//     that re-reads the horizon older than D (a premise read from the
+//     fake's request log), then served; after serve's own cycle every
+//     caller sees state ok, the ingest path operational and the configured
+//     D and horizon, distinct, unchanged by the fallback (SR-5.2's Q32
+//     rule; Epic 21 AC 2, status half).
 //
 // The rate-limited instance leaves rescan_window and rescan_period out
 // of connectors.yaml, so every caller sees the defaults (7 days, 15
@@ -1065,6 +1175,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited,
+				horizon: slackStatusHorizon, reread: slackStatusReread,
 				rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
 			if c.admin {
 				v.keys = testkit.ConnectorKeysSlackRateLimitedAdmin
@@ -1103,6 +1214,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded,
+				horizon: slackStatusHorizon, reread: slackStatusReread,
 				rescanWindow: testkit.ConnectorsSlackRescanWindow, rescanPeriod: testkit.ConnectorsSlackRescanPeriod}
 			if c.admin {
 				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
@@ -1116,6 +1228,34 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 				if got, want := requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts(); !maps.Equal(got, want) {
 					t.Errorf("admin request counts %v; want the fake's counters %v", got, want)
 				}
+			}
+		}
+	})
+
+	t.Run("D below the horizon after a rescan period, enforced", func(t *testing.T) {
+		t.Parallel()
+		if testkit.ConnectorsSlackRereadWindow >= fakeslack.Horizon {
+			t.Fatalf("premise: D %s is not below the horizon %s", testkit.ConnectorsSlackRereadWindow, fakeslack.Horizon)
+		}
+		srv, prepared := prepareSlackBandServe(t, env)
+		callers := slackStatusCallers(t, srv)
+		admin := callers[0].caller
+		// Serve's own cycle re-snapshots the memberships the prepared
+		// clock aged, so the bot member is accepted.
+		waitSlackEntry(t, ctx, srv, admin, "a served cycle after the prepared ones, state ok", func(e availability.ConnectorStatus) bool {
+			return e.State == testkit.ConnectorStateOK && e.LastSuccessfulCycleAt != nil && e.LastSuccessfulCycleAt.After(prepared)
+		})
+
+		for _, c := range callers {
+			v := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
+				horizon: fakeslack.Horizon, reread: testkit.ConnectorsSlackRereadWindow,
+				rescanWindow: testkit.ConnectorsSlackRescanWindow, rescanPeriod: testkit.ConnectorsSlackRescanPeriod}
+			if c.admin {
+				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
+			}
+			st := assertSlackStatus(t, ctx, srv, c, v)
+			if st.Ingest.State != availability.StateOperational || st.Ingest.Reason != "" {
+				t.Errorf("%s: ingest path %+v; want operational with no reason", c.name, st.Ingest)
 			}
 		}
 	})

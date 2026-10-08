@@ -171,9 +171,10 @@
 //     channel whose root lies before D, unless the root's mark covers
 //     it. It never re-delivers a message recall fetched, so an edit or
 //     delete is not seen here: that is the trailing rescan's (below). A
-//     parent older than D is not followed, and the marks of roots older
-//     than the horizon are pruned: replies to them are not tracked after
-//     backfill, the documented horizon gap.
+//     parent older than D is not followed by the pass (inside the
+//     horizon, the Q32 band re-read below follows it), and the marks of
+//     roots older than the horizon are pruned: replies to them are not
+//     tracked after backfill, the documented horizon gap.
 //
 // A root's mark is the newest reply fetched in its thread, skipped
 // replies included (a thread whose newest reply is a skip-list or
@@ -222,6 +223,23 @@
 // Slack says it has more but sends no message inside the bounds ends
 // the rescan's history pass without reporting the part not yet read,
 // which the next rescan reads again.
+//
+// # Q32 fallback (SR-5.4, SR-5.2)
+//
+// When D is shorter than the horizon, the part of the horizon older
+// than D (the band) is re-read once per rescan_period, on the rescan's
+// per-conversation schedule (band.go): the band re-read starts with each
+// rescan and its steps run before the rescan's. It re-reads the
+// history between the start of the horizon and the start of D and
+// fetches the replies of every thread there whose latest_reply moved
+// past its mark, emitting only what recall has not fetched and moving
+// the marks as the per-cycle pass does, so a late reply to a parent in
+// the band is findable within the rescan period plus one cycle. It
+// sends no presence report and re-delivers nothing, so edits and
+// deletes in the band are never picked up there. With D equal to the
+// horizon, or with no rescan (both rescan settings zero), it sends no
+// request. The connector never changes D, the horizon or the pacing: a
+// configuration whose re-reads exceed the budget still runs.
 //
 // # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
 //
