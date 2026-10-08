@@ -55,8 +55,8 @@ import (
 )
 
 const (
-	// devShortBound is the readiness_bound where serve must start
-	// degraded because the embedder never launches.
+	// devShortBound is the readiness_bound of the unlisted-override case,
+	// where serve starts degraded because the embedder never launches.
 	devShortBound = 2 * time.Second
 
 	// devHungTimeout is the listing timeout of the hung-stand-in case.
@@ -775,12 +775,16 @@ func TestSupervisorEmbedderNotStartedWithoutUsableDevice(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := testkit.NewSupervisorHarness(t,
-				testkit.WithSupervisorHarnessVariant(tc.variant),
-				testkit.WithSupervisorHarnessReadinessBound(devShortBound),
-				testkit.WithSupervisorHarnessDeviceListing(tc.listing))
-			h.StartSupervisor()
-			serve := h.WaitServeRunning(supStartupBound + devShortBound)
+			// The chunker must be ready before the short bound expires for
+			// the degraded start to name the embedder alone; on a host too
+			// slow for that the case runs again with a longer bound.
+			run := startDegradedRun(t, supervise.ChildChunker, func(bound time.Duration) startDegradedAttempt {
+				return startDegradedOn(t, testkit.NewSupervisorHarness(t,
+					testkit.WithSupervisorHarnessVariant(tc.variant),
+					testkit.WithSupervisorHarnessReadinessBound(bound),
+					testkit.WithSupervisorHarnessDeviceListing(tc.listing)), bound)
+			})
+			h, serve := run.h, run.st.Children[supervise.ChildServe]
 			if !serve.StartedDegraded || strings.Join(serve.MissingSidecars, ",") != supervise.ChildEmbedder {
 				t.Errorf("serve started_degraded %v missing_sidecars %v; want a degraded start naming only the embedder", serve.StartedDegraded, serve.MissingSidecars)
 			}

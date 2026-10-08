@@ -31,7 +31,15 @@ package testkit
 //     running `... supervise run` whose executable is one the kit's loops
 //     run: the hook binary, the `recall` beside a loop script the kit
 //     started, or a binary given to StartLoopBinary; a real supervisor
-//     elsewhere on the machine never qualifies).
+//     elsewhere on the machine never qualifies);
+//   - reads the supervisor exit lines and the backoffs they name
+//     (SupervisorExits, WaitSupervisorExit), and waits for the relaunch
+//     that follows one within
+//     that backoff plus slack, counted from when the exit line was read
+//     (WaitSupervisorRelaunch). A relaunch window is derived this way, not
+//     counted from a kill: a killed supervisor can take a while to exit
+//     on a loaded host (another of its threads finishing a write), and the
+//     loop's backoff starts only at the exit.
 //
 // nvidia-smi: every supervisor a kit's loop runs is the harness's hook
 // binary (or a test-owned StartLoopBinary stand-in, never a production
@@ -141,6 +149,9 @@ const (
 var (
 	respawnLoopStartedRe  = regexp.MustCompile(`recall respawn loop: started \(pid (\d+)\)`)
 	respawnLoopLaunchedRe = regexp.MustCompile(`recall respawn loop: launched recall supervise run \(pid (\d+)\)`)
+	// respawnLoopExitRe matches a supervisor exit followed by a backoff:
+	// pid, outcome, backoff delay (parseExits reads it).
+	respawnLoopExitRe = regexp.MustCompile(`recall respawn loop: supervisor \(pid (\d+)\) (exited with status \d+|was killed by signal \d+[^;]*) after [^;]+; backoff ([^,]+), next launch at [^\n]*`)
 )
 
 // RespawnLoopTiming is the loop's test-only timing. A zero field sets no
@@ -593,6 +604,119 @@ func (k *RespawnLoopKit) WaitSupervisorLaunch(n int, timeout time.Duration) int 
 		}
 		time.Sleep(respawnLoopWaitPoll)
 	}
+}
+
+// RespawnLoopExit is a supervisor exit the loop logged together with the
+// backoff it waits before its next launch.
+type RespawnLoopExit struct {
+	PID int
+	// Line is the log line from "recall respawn loop:" on; Outcome is its
+	// "exited with status N" or "was killed by signal N (SIGNAME)" part.
+	Line, Outcome string
+	// Backoff is the delay the loop waits before its next launch.
+	Backoff time.Duration
+	// SeenAt is when the kit read the line (from WaitSupervisorExit: first
+	// read it). The loop's backoff began before it.
+	SeenAt time.Time
+}
+
+// SupervisorExits returns every supervisor exit the live loop log records
+// with the backoff that follows it, oldest first, each seen now.
+func (k *RespawnLoopKit) SupervisorExits() []RespawnLoopExit {
+	k.tb.Helper()
+	return k.parseExits(k.Log(), time.Now())
+}
+
+// parseExits returns every supervisor exit line in log, oldest first,
+// each seen at seen.
+func (k *RespawnLoopKit) parseExits(log string, seen time.Time) []RespawnLoopExit {
+	k.tb.Helper()
+	var exits []RespawnLoopExit
+	for _, m := range respawnLoopExitRe.FindAllStringSubmatch(log, -1) {
+		pid, err := strconv.Atoi(m[1])
+		if err != nil {
+			k.tb.Fatalf("loop exit line %q: pid %q: %v", m[0], m[1], err)
+		}
+		backoff, err := time.ParseDuration(m[3])
+		if err != nil {
+			k.tb.Fatalf("loop exit line %q: backoff %q is not a duration: %v", m[0], m[3], err)
+		}
+		exits = append(exits, RespawnLoopExit{PID: pid, Line: m[0], Outcome: m[2], Backoff: backoff, SeenAt: seen})
+	}
+	return exits
+}
+
+// WaitSupervisorExit waits until the loop log records supervisor pid's
+// exit (the first exit line for pid after pid's last launch line) and the
+// backoff that follows, and returns it. timeout is a backstop for however
+// long the supervisor takes to exit; at it the test fails, showing the
+// loop log and the output of every loop the test started directly.
+func (k *RespawnLoopKit) WaitSupervisorExit(pid int, timeout time.Duration) RespawnLoopExit {
+	k.tb.Helper()
+	launched := fmt.Sprintf("launched recall supervise run (pid %d)\n", pid)
+	deadline := time.Now().Add(timeout)
+	for {
+		log := k.Log()
+		from := strings.LastIndex(log, launched)
+		if from < 0 {
+			from = 0 // its launch line was rotated out of the live log
+		}
+		for _, exit := range k.parseExits(log[from:], time.Now()) {
+			if exit.PID == pid {
+				return exit
+			}
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("loop log records no exit of supervisor pid %d followed by a backoff within %s\nloop log:\n%s%s",
+				pid, timeout, k.Log(), k.directOutputs())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
+// WaitSupervisorRelaunch waits for the first supervisor launch the loop
+// logs after exit's line and returns its PID once its identity is recorded
+// or it is gone (as WaitSupervisorLaunch does). The window follows the
+// loop's backoff schedule: it opens when exit's line was read and lasts
+// exit.Backoff plus slack, which covers a loaded host scheduling the
+// backoff wait and the launch. The test fails if the window closes first,
+// or if exit's line has left the live log (a rotation).
+func (k *RespawnLoopKit) WaitSupervisorRelaunch(exit RespawnLoopExit, slack time.Duration) int {
+	k.tb.Helper()
+	window := exit.Backoff + slack
+	deadline := exit.SeenAt.Add(window)
+	for {
+		log := k.Log()
+		i := strings.Index(log, exit.Line)
+		if i < 0 {
+			k.tb.Fatalf("supervisor pid %d's exit line %q is no longer in the live loop log\nloop log:\n%s", exit.PID, exit.Line, log)
+		}
+		if m := respawnLoopLaunchedRe.FindStringSubmatch(log[i+len(exit.Line):]); m != nil {
+			pid, err := strconv.Atoi(m[1])
+			if err != nil {
+				k.tb.Fatalf("loop launch line %q: %v", m[0], err)
+			}
+			k.scan()
+			return pid
+		}
+		if !time.Now().Before(deadline) {
+			k.tb.Fatalf("loop log has no supervisor launch within %s (backoff %s + slack %s) of reading supervisor pid %d's exit\nloop log:\n%s%s",
+				window, exit.Backoff, slack, exit.PID, log, k.directOutputs())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
+// directOutputs returns, for a failure message, the output of every loop
+// the test started directly ("" when there is none).
+func (k *RespawnLoopKit) directOutputs() string {
+	var b strings.Builder
+	for _, l := range k.Loops() {
+		if l.Direct() {
+			fmt.Fprintf(&b, "\nloop pid %d output:\n%s", l.PID, l.Output())
+		}
+	}
+	return b.String()
 }
 
 // SupervisorIdentity returns supervisor pid's recorded identity ("" when

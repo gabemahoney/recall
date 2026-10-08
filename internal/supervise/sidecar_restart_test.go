@@ -3,13 +3,16 @@ package supervise_test
 // Scope: each sidecar's own supervision (SR-16.2, SR-16.4, Epic 4 AC 1),
 // table-driven over the embedder and the chunker. A real supervisor (the
 // testkit hook binary) runs the fake as serve and as both sidecars;
-// asserted from the fakes' records and the durable child state:
+// asserted from the fakes' records, the durable child state and the
+// supervisor log:
 //
-//   - a killed sidecar is relaunched after the production first delay,
-//     within the first-relaunch bound, with its exit and restart in its
-//     record; repeated failure puts it in backoff with growing
-//     consecutive failures; serve and the other sidecar keep their PIDs
-//     throughout and serve is never signalled or relaunched;
+//   - a killed sidecar is relaunched after the production first delay:
+//     the supervisor logs its exit with that delay as the backoff and
+//     launches it within the backoff plus scheduling slack of the exit
+//     line, with its exit and restart in its record; repeated failure
+//     puts it in backoff with growing consecutive failures; serve and the
+//     other sidecar keep their PIDs throughout and serve is never
+//     signalled or relaunched;
 //   - a supervisor SIGKILLed while the sidecars run is replaced by one
 //     that adopts them: no second sidecar launch, never recorded as a
 //     port conflict or not started, serve's PID unchanged, the embedder's
@@ -94,8 +97,9 @@ func TestSupervisorRelaunchesKilledSidecarLeavingServe(t *testing.T) {
 
 			killedAt := time.Now()
 			h.KillFakeOf(child, first.PID)
-			second := h.WaitChild(child, "relaunched with a new pid", supRelaunchBound, func(cs supervise.ChildState) bool {
-				return cs.PID > 0 && cs.PID != first.PID
+			relaunched := supRequireFirstRelaunchLogged(t, h, child, first.PID)
+			second := h.WaitChild(child, "relaunched as the logged pid", supRelaunchBound, func(cs supervise.ChildState) bool {
+				return cs.PID == relaunched
 			})
 			if elapsed := time.Since(killedAt); elapsed < supervise.FirstRestartDelay {
 				t.Errorf("%s relaunched %s after the kill; want the production first delay %s", child, elapsed, supervise.FirstRestartDelay)
@@ -255,7 +259,7 @@ func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
 			t.Parallel()
 			// A bound far beyond every wait here: a serve held for it would
 			// time the waits out.
-			const bound = time.Minute
+			const bound = 10 * time.Minute
 			h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessReadinessBound(bound))
 			h.StartSupervisor()
 			before := h.WaitAllRunning(supStartupBound)
@@ -272,7 +276,6 @@ func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
 				return cs.PID > 0 && cs.PID != before.Children[child].PID && cs.State == supervise.ChildWaiting
 			})
 
-			killedAt := time.Now()
 			h.KillFake(first.PID)
 			var held []string
 			serve := h.WaitServe("relaunched with a new pid", supRelaunchBound, func(cs supervise.ChildState) bool {
@@ -281,9 +284,6 @@ func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
 				}
 				return cs.PID > 0 && cs.PID != first.PID
 			})
-			if elapsed := time.Since(killedAt); elapsed >= bound {
-				t.Errorf("serve relaunched %s after the kill; want at once, not held for readiness_bound %s", elapsed, bound)
-			}
 			if len(held) > 0 {
 				t.Errorf("serve was recorded %q while relaunching; a serve already launched once is never held again", held[0])
 			}

@@ -39,7 +39,8 @@ package testkit
 // NewSupervisorHarness, so it runs before the test's temp dirs are
 // removed, including on failure) SIGKILLs the harness's direct children,
 // then every recorded fake still alive with its recorded identity, and
-// waits until each is gone. Nothing is ever signalled by name or pattern.
+// waits until each is gone; Reap does the same at once, for a harness a
+// test abandons early. Nothing is ever signalled by name or pattern.
 //
 // Per-child access: the methods named ...Of take a child name
 // (supervise.ChildServe, ChildEmbedder, ChildChunker); the older methods
@@ -82,8 +83,11 @@ const (
 	// supervisorHarnessPoll is how often waits re-check.
 	supervisorHarnessPoll = 50 * time.Millisecond
 
-	// supervisorReapWait bounds the wait for a killed process to go.
-	supervisorReapWait = 10 * time.Second
+	// supervisorReapWait is a backstop on a wait for a killed process to
+	// go, far beyond what that takes on a loaded host (a SIGKILLed process
+	// can take a while to exit while another of its threads finishes a
+	// write to slow storage).
+	supervisorReapWait = time.Minute
 
 	// supervisorReapQuietPasses is how many consecutive cleanup scans must
 	// find no live fake before cleanup stops scanning: a fake the
@@ -1017,6 +1021,16 @@ func writeFakeExit(tb testing.TB, dir string, pid, code int) {
 	if err := WriteFileAtomic(supervisorfake.ExitCommandPath(dir, pid), []byte(strconv.Itoa(code)), 0o644); err != nil {
 		tb.Fatalf("command fake pid %d to exit: %v", pid, err)
 	}
+}
+
+// Reap does at once what the harness's cleanup does (reap): every process
+// the harness started or observed is killed and gone when it returns, so
+// their ports and load are freed. A test that abandons a harness before
+// it ends (to run the case again on a fresh one) calls it; the cleanup
+// still runs and finds nothing left.
+func (h *SupervisorHarness) Reap() {
+	h.tb.Helper()
+	h.reap()
 }
 
 // reap is the harness's cleanup: SIGKILL every direct child, then every

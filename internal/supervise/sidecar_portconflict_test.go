@@ -23,6 +23,9 @@ package supervise_test
 // how the status surfaces show a port conflict (the status tests).
 
 import (
+	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +34,36 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// conflictAttemptSlack is how late after its scheduled next attempt a
-// relaunch may happen and still be that attempt (the next one is at least
-// a doubled delay later).
-const conflictAttemptSlack = time.Second
+// conflictNextAttemptRe matches the supervisor log message recording a
+// sidecar held back under the backoff; group 1 is its next attempt.
+var conflictNextAttemptRe = regexp.MustCompile(` not launched \(.*\); backoff [^,]+, next attempt at (\S+)$`)
+
+// conflictRequireLaunchedAt fails unless the supervisor log shows child's
+// launch pid made by the attempt scheduled for next: the last time the
+// supervisor held child back it scheduled that attempt, and the launch
+// follows. (Timing the launch against next could not tell a late attempt
+// from the following one on a loaded host.)
+func conflictRequireLaunchedAt(t *testing.T, h *testkit.SupervisorHarness, child string, pid int, next time.Time) {
+	t.Helper()
+	msgs := startLogMessages(h)
+	held := -1
+	for i, m := range msgs {
+		if strings.HasPrefix(m, child+" not launched (") {
+			held = i
+		}
+	}
+	launch := slices.IndexFunc(msgs, startLogIs(fmt.Sprintf("%s: launched pid %d", child, pid)))
+	var scheduled time.Time
+	if held >= 0 {
+		if m := conflictNextAttemptRe.FindStringSubmatch(msgs[held]); m != nil {
+			scheduled, _ = time.Parse(time.RFC3339Nano, m[1])
+		}
+	}
+	if held < 0 || !scheduled.Equal(next) || launch < held {
+		t.Errorf("%s launch pid %d (log line %d) is not the attempt at %s: the last hold-back (log line %d) scheduled %s\nsupervisor log:\n%s",
+			child, pid, launch, next, held, scheduled, h.SupervisorLog())
+	}
+}
 
 // conflictKillLead is how far away the recorded next attempt must be
 // when the test kills the holder: far longer than killing and reaping it
@@ -62,24 +91,36 @@ func TestSupervisorSidecarPortHeldByUnknownProcess(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessReadinessBound(startShortBound))
-			port := h.EmbedderPort
-			if tc.child == supervise.ChildChunker {
-				port = h.ChunkerPort
-			}
-			holder := h.StartForeignFake(port)
-			sup := h.StartSupervisor()
-
-			// Every state read on the way to serve's degraded start shows
-			// the sidecar refused: never launched, never ready.
-			var seen []string
-			st := h.WaitState("serve running after the bound, sidecar refused", supStartupBound+startShortBound, func(st supervise.State) bool {
-				cs := st.Children[tc.child]
-				if cs.PID != 0 || cs.ReadyAt != nil || cs.State == supervise.ChildRunning || cs.State == supervise.ChildWaiting {
-					seen = append(seen, string(cs.State))
+			// The other sidecar must be ready before the short bound expires
+			// for the degraded start to name this one alone; on a host too
+			// slow for that the case runs again with a longer bound.
+			var (
+				port   int
+				holder *testkit.ForeignFake
+				// seen: every state read on the way to serve's degraded
+				// start shows the sidecar refused: never launched, never
+				// ready.
+				seen []string
+			)
+			run := startDegradedRun(t, restartOther(tc.child), func(bound time.Duration) startDegradedAttempt {
+				h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessReadinessBound(bound))
+				port = h.EmbedderPort
+				if tc.child == supervise.ChildChunker {
+					port = h.ChunkerPort
 				}
-				return cs.State == supervise.ChildPortConflict && st.Children[supervise.ChildServe].State == supervise.ChildRunning
+				holder = h.StartForeignFake(port)
+				sup := h.StartSupervisor()
+				seen = nil
+				st := h.WaitState("serve running after the bound, sidecar refused", supStartupBound+bound, func(st supervise.State) bool {
+					cs := st.Children[tc.child]
+					if cs.PID != 0 || cs.ReadyAt != nil || cs.State == supervise.ChildRunning || cs.State == supervise.ChildWaiting {
+						seen = append(seen, string(cs.State))
+					}
+					return cs.State == supervise.ChildPortConflict && st.Children[supervise.ChildServe].State == supervise.ChildRunning
+				})
+				return startDegradedAttempt{h: h, sup: sup, st: st}
 			})
+			h, sup, st := run.h, run.sup, run.st
 			if len(seen) > 0 {
 				t.Errorf("%s recorded launched or ready (%v) while an unknown process held its port", tc.child, seen)
 			}
@@ -151,9 +192,7 @@ func TestSupervisorSidecarPortHeldByUnknownProcess(t *testing.T) {
 				}
 			}
 			launched := h.WaitChildRunning(tc.child, time.Until(next)+supStartupBound)
-			if lag := launched.StartedAt.Sub(next); lag > conflictAttemptSlack {
-				t.Errorf("%s launched at %s; want on the next attempt at %s", tc.child, launched.StartedAt, next)
-			}
+			conflictRequireLaunchedAt(t, h, tc.child, launched.PID, next)
 			if launched.Adopted {
 				t.Errorf("%s recorded adopted; the supervisor launched it", tc.child)
 			}

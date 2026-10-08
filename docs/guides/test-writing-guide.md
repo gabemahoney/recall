@@ -52,6 +52,22 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   `runtime.Gosched` yields or a fixed number of retries: each is an
   unstated time budget that host load uses up. The deadline never reads a
   test clock, and no assertion depends on how long the wait took.
+  A deadline is a backstop, far beyond what the code needs (a minute, not
+  a second). A window the code's own schedule sets is counted from the
+  observed event that opens it, not from the test's action: a relaunch is
+  awaited for the logged backoff plus slack from the logged exit, not
+  from the kill (`RespawnLoopKit.WaitSupervisorExit` and
+  `WaitSupervisorRelaunch` for the loop log; `supWaitExitLogged` and
+  `supWaitRelaunchLogged` in `internal/supervise/supervisor_test.go` for
+  the supervisor log). A claim that B happens because of A (serve
+  launches once both sidecars are ready) is checked by the order of the
+  log lines recording A and B, never by a latency bound between them.
+  When an outcome hinges on a race the test does not control (a healthy
+  sidecar's readiness against a short `readiness_bound`), read from the
+  log which way it went and, after reaping that run's processes
+  (`SupervisorHarness.Reap`), run again with a longer bound under a
+  deadline, rather than assert a result load can flip (`startDegradedRun`
+  in `internal/supervise/sidecar_start_test.go`).
   When the order of goroutines is what is under test and the code
   exposes no signal to wait on (a pass that returns without telling
   anyone, a drain cut short that leaves no trace), run the test in a

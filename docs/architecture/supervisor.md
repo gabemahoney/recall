@@ -333,13 +333,17 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
 `deploy/recall-supervise-start`), written for recall and depending on no
 other program's scripts or files.
 
-- **Single instance.** The loop takes a non-blocking exclusive `flock` on
-  `loop.lock` in the control directory (§3) before anything else and holds it
-  for life. A second loop exits at once and starts nothing, so the start
-  command and the autostart entry are idempotent. The lock is separate from
-  `supervisor.lock`: the supervisor's own single-instance rule stays intact
-  when a supervisor runs without the loop. The lock file is never removed, so
-  two loops can never lock two different files at the same path.
+- **Single instance.** The loop takes an exclusive `flock` on `loop.lock` in
+  the control directory (§3) before anything else, waiting at most half a
+  second, and holds it for life. A second loop gives up after that wait and
+  starts nothing, so the start command and the autostart entry are
+  idempotent. Rationale for the wait: the start command probes the lock
+  (taking and releasing it at once) while it waits for a new loop to take
+  it, and that brief hold must not make the new loop give up. The lock is
+  separate from `supervisor.lock`: the supervisor's own single-instance rule
+  stays intact when a supervisor runs without the loop. The lock file is
+  never removed, so two loops can never lock two different files at the same
+  path.
 - **The lock is never inherited.** The lock descriptor is closed for every
   command the loop runs, the supervisor above all. Rationale: children
   outlive the supervisor by design (§4); if one held the lock, an orphaned
@@ -350,9 +354,33 @@ other program's scripts or files.
   each run shorter than 5 minutes, capped at 2 minutes; a run of 5 minutes or
   more resets it. The same shape as the child policy (§6) bounds a killed
   supervisor's absence to 2 minutes and keeps a supervisor that refuses its
-  config from spinning. The loop learns which process ended from
-  `wait -n -p`, so it never probes a dead supervisor's PID, which may have
-  been reused (hence bash 5.1).
+  config from spinning.
+- **Every supervisor exit is noticed.** The loop waits with `wait -n -p` for
+  whichever of the supervisor and its poll sleeper ends first (hence
+  bash 5.1). That alone can miss a supervisor killed by a signal (`SIGTERM`
+  as much as `SIGKILL`): bash reaps it as soon as its `SIGCHLD` arrives, and
+  drops it from its job table the next time it checks for finished jobs,
+  which is when it starts to expand a command substitution and when a
+  foreground command ends (the log-cap check expands one, rotation runs
+  foreground commands). A supervisor killed before the loop starts a
+  `$(...)`, or before or while a foreground command runs, is dropped then;
+  one killed while a substitution runs is dropped at the next substitution
+  or foreground command. Once it is dropped, `wait -n` reports only the
+  sleeper and the loop would never relaunch. So before each wait the loop
+  checks the supervisor's `/proc/<pid>/stat`, knowing it by parent PID and
+  start time. The start time is recorded at the first check that can read
+  the entry, and only when the entry's parent is the loop (the loop has no
+  other child when it checks). The supervisor counts as gone only on a
+  definite answer: the entry is missing, its parent is not the loop, or its
+  start time differs (the PID was reused). An entry that exists but cannot
+  be read is never taken as gone; the next poll asks again. Once it is gone,
+  a plain `wait` on the PID returns the exit status bash kept, and the exit
+  takes the normal relaunch path. Rationale: parent and start time keep a
+  reused PID from being taken for the supervisor, a definite answer keeps a
+  running supervisor from being taken for gone, and the check uses bash
+  builtins only (no command, no command substitution), so it cannot itself
+  cause the drop. Where there is no `/proc` the loop relies on `wait -n`
+  alone.
 - **Explicit stop.** The loop is never signalled by `recall supervise stop`;
   stop sets the marker (§3) and stops the supervisor (§9). The loop checks
   the marker before each launch, after each supervisor exit and every poll
