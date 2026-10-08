@@ -24,7 +24,9 @@ bring recall back: the desktop session's autostart runs the start command
 (see [Autostart at login](#autostart-at-login)), the start command starts the
 respawn loop, the loop starts the supervisor, and the supervisor starts the
 embedder, the chunker and `recall serve`. Then run the
-[post-provisioning check](#post-provisioning-check).
+[post-provisioning check](#post-provisioning-check) and the
+[GPU proof](#gpu-proof), reading the embedder log as in
+[After a pod resume](#after-a-pod-resume).
 
 ### Rebuilding the GPU embedding binary
 
@@ -395,8 +397,10 @@ chunker:
   args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
 
-`chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, see
-[§5](#5-chunking-sidecar-chunker)) and cap its memory and threads:
+`chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, plus
+`--device none` only when llama-server's `--help` lists `--device`; drop
+it from the examples otherwise, see [§5](#5-chunking-sidecar-chunker)) and
+cap its memory and threads:
 
 - `--ctx-size 8192`: without it, llama-server sizes its context as the
   model's training context times its automatic slot count, which for this
@@ -526,7 +530,7 @@ recall status --state-dir <serve.state_dir>
 ```
 
 A healthy start shows a heartbeat no older than `heartbeat_staleness` and
-every child `running`:
+every child `running`. With no exits recorded, it reads:
 
 ```
 supervisor: running, last heartbeat <time>
@@ -535,6 +539,10 @@ chunker   running  0                   -          -
 embedder  running  0                   -          device MIG-<uuid> (GPU 0, MIG device 0)
 serve     running  0                   -          -
 ```
+
+`RESTARTS_LAST_HOUR` and `LAST_EXIT` are kept across supervisor restarts,
+so after earlier runs a healthy start shows the restarts of the last hour
+and each child's last recorded exit instead of `0` and `-`.
 
 A child shows `waiting` until it answers its health check (see
 [Children and start order](#children-and-start-order)). A launched
@@ -549,7 +557,9 @@ read other states:
 |---|---|
 | `supervisor: running` | The supervisor is alive and beating |
 | `supervisor: not_running, ... stopped at <time>` | Stopped on purpose (`recall supervise stop`, or a signal to the supervisor) |
-| `supervisor: not_running, last heartbeat <time>` with no stop time | The heartbeat is stale: the supervisor died. The respawn loop relaunches it within 2 minutes. If it stays stale longer, read `loop.log` (see [Logs](#logs)) for why, and run the start command in case no loop is running |
+| `supervisor: not_running, last heartbeat <time>` with no stop time | The heartbeat is stale: the supervisor died. The child rows show the last state it recorded, which nothing has checked since. The respawn loop relaunches it within 2 minutes. If it stays stale longer, read `loop.log` (see [Logs](#logs)) for why, and run the start command in case no loop is running |
+| A child's `LAST_EXIT` `exited while the supervisor was down (status unknown) at <time>` | At its start the supervisor found the child's recorded process gone, as after a pod resume. It relaunched the child under the restart backoff; nothing else is needed once the row reads `running` |
+| A child's `LAST_EXIT` `status unknown: adopted at <time>` | The child was [adopted](#relaunch-and-adoption) by a relaunched supervisor and later stopped; a supervisor that did not start a process cannot read its exit status |
 | serve `not_started`, `DETAIL` `waiting for the sidecars to become ready` | serve is held until both sidecars are ready or `readiness_bound` expires |
 | serve `DETAIL` `started degraded, not ready: <sidecar>[, <sidecar>]` | serve's current process was launched while the named sidecars were not ready. It serves what it can (with the embedder down, see [Query modes while the query path is down](upgrade-and-availability.md#query-modes-while-the-query-path-is-down)) and recovers on its own once they are back |
 | A child `backoff`, `DETAIL` `backoff <delay>, next attempt at <time>` | The child exited and waits to be relaunched (see [Relaunch and adoption](#relaunch-and-adoption)) |
@@ -596,6 +606,45 @@ port (default `8080`).
    to the deployment's owner and stops nothing: recall keeps running and
    ingesting. Record the reading in the rollout notes or the ticket, never in
    a tracked file.
+
+#### MCP attach check
+
+A fresh MCP client session reaches serve through the stdio bridge,
+[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio). Status does
+not report serve's MCP port; confirm that serve listens on
+`serve.mcp_port` (default `7318`) before you attach. The `Process` column
+names `recall`:
+
+```
+ss -ltnp 'sport = :<serve.mcp_port>'
+```
+
+Then start a one-shot session from a new, empty directory that no bot uses
+as its working directory, with `--strict-mcp-config`, so the session loads
+only the config you give it. Set `D` to the directory's absolute path. Give
+the prompt right after `-p`: `--mcp-config` and `--allowedTools` each take a
+list of values, so a prompt placed after them is read as one more value.
+Read stdin from `/dev/null`: with no terminal on stdin, `claude -p` otherwise
+waits for piped input before it starts.
+
+```
+D=<absolute path of a new, empty directory>
+mkdir "$D"
+cat > "$D/recall-check.json" <<'EOF'
+{"mcpServers":{"recall":{"command":"recall","args":["mcp-stdio","--mcp-port","7318"]}}}
+EOF
+(cd "$D" && claude -p "what does recall_status say?" \
+   --strict-mcp-config --mcp-config "$D/recall-check.json" \
+   --allowedTools "mcp__recall__recall_status,mcp__recall__recall_query" < /dev/null)
+rm "$D/recall-check.json"
+rmdir "$D"
+```
+
+Replace `7318` with `serve.mcp_port` if you changed it. In open mode the
+answer reports the query path `operational`, the supervisor `running` and
+every child `running`; the ingest path stays `not_operational` until a
+source is configured. With connector instances configured, verify each bot
+as in [Bot onboarding step 5](#step-5-verify-from-a-neutral-directory).
 
 #### Admin status check
 
@@ -814,6 +863,19 @@ and each child's state, restarts in the last hour and last exit. It works
 while serve is down. The fields are in the
 [surface reference](../reference/surfaces.md#supervisor-block).
 
+Status shows no process IDs. To find a child's PID, read it from the state
+file, or take the `pid=` of the process listening on the child's port:
+
+```
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["children"][sys.argv[2]].get("pid"))' \
+  <serve.state_dir>/supervisor/state.json embedder
+ss -ltnp 'sport = :<embedder.port>'
+```
+
+Use `serve`, `embedder` or `chunker` as the child name, and the matching
+`serve.mcp_port`, `embedder.port` or `chunker.port`. A child that is not
+running has no `pid` in the state file, so the first command prints `None`.
+
 ### Children and start order
 
 The supervisor starts its children in this order:
@@ -901,8 +963,12 @@ process is never signalled.
   supervisor relaunches it after a backoff: 2 s after the first quick exit,
   doubling with each further consecutive quick exit (2 s, 4 s, 8 s, 16 s,
   32 s, 64 s), capped at 2 minutes. A child that ran for at least 5 minutes
-  before exiting starts again from 2 s. Each decision is one line in
-  `supervisor.log`:
+  before exiting starts again from 2 s, and so does a child you restart
+  with `recall supervise restart <child>`. Nothing else resets the count:
+  it is kept in the supervisor's state file across supervisor restarts,
+  `recall supervise stop` and the start command, so a child that exits
+  quickly after a fresh start can wait up to 2 minutes. Each decision is one
+  line in `supervisor.log`:
 
   ```
   <child> exited (<exit description>); backoff <delay>, next attempt at <time>
@@ -1010,8 +1076,10 @@ Resolution order (first non-empty wins):
 3. Default: `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, otherwise
    `$HOME/.local/share/recall`
 
-The directory is created automatically if it does not exist. All subsequent
-paths in this guide are written relative to the chosen state directory. Its
+The directory is created automatically if it does not exist. `recall status`
+also creates an empty `recall.db` in a state directory that has none. All
+subsequent paths in this guide are written relative to the chosen state
+directory. Its
 root holds the database (`recall.db`), [`model_config.yaml`](#2-model_configyaml)
 and, when connector instances are configured,
 [`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format).
@@ -2099,7 +2167,8 @@ declaration. Use one of two forms:
 The flag semantics are in the surface reference under
 [Caller declaration](../reference/surfaces.md#caller-declaration) and
 [`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio).
-`--mcp-port` must equal serve's port.
+`--mcp-port` must equal serve's port (to confirm it, see the
+[MCP attach check](#mcp-attach-check)).
 
 ### Step 3: write the entry in a per-bot scope
 
@@ -2147,14 +2216,20 @@ bot's live session. Verify from a neutral directory, with
 and a config that declares the bot's poster ID:
 
 ```
-mkdir -p <neutral-dir> && cd <neutral-dir>
-cat > recall-verify.json <<'EOF'
+D=<absolute path of a new, empty directory>
+mkdir "$D"
+cat > "$D/recall-verify.json" <<'EOF'
 {"mcpServers":{"recall":{"command":"recall","args":["mcp-stdio","--mcp-port","7318","--principal","work:U0EXAMPLE01"]}}}
 EOF
-claude -p --strict-mcp-config --mcp-config recall-verify.json \
-  --allowedTools mcp__recall__recall_query \
-  "Call recall_query with text '<a token from one of the bot's conversations>' and intent 'onboarding check', then list the scope of every hit."
+(cd "$D" && claude -p "Call recall_query with text '<a token from one of the bot's conversations>' and intent 'onboarding check', then list the scope of every hit." \
+   --strict-mcp-config --mcp-config "$D/recall-verify.json" \
+   --allowedTools mcp__recall__recall_query < /dev/null)
+rm "$D/recall-verify.json"
+rmdir "$D"
 ```
+
+The prompt comes right after `-p` and stdin is `/dev/null`, as in the
+[MCP attach check](#mcp-attach-check), which gives the reasons.
 
 A correct result shows hits only from conversations the bot is a member
 of (plus its grants). Content known to exist only in a conversation the
@@ -2889,6 +2964,31 @@ Check before step 1:
   process you cannot identify as your own: tell the deployment's owner, or
   set a free port in `supervisor.yaml`.
 
+First, if `<serve.state_dir>` already holds a database that recorded an
+`embedding_model` other than `Qwen/Qwen3-Embedding-0.6B`, for example the
+bare name `Qwen3-Embedding-0.6B` without the `<org>/` prefix, the
+first supervised start treats this as a model change and re-embeds
+everything (see the [upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does)).
+Use a fresh state directory, or accept that upgrade knowingly. To keep the
+same state directory but start with a fresh database, move the old one
+aside before the first start, while no recall process runs: rename
+`recall.db`, and its `recall.db-wal` and `recall.db-shm` when present, to a
+dated name in the same directory, never deleting them:
+
+```
+for f in recall.db recall.db-wal recall.db-shm; do
+  [ -e "<serve.state_dir>/$f" ] && mv -n -- "<serve.state_dir>/$f" "<serve.state_dir>/$f.aside-<date>"
+done
+```
+
+Next, write `model_config.yaml` (§2) into the state directory with the hub
+ID that `embedder.model_id` gets below, and create `<recall sidecar dir>`:
+
+```
+mkdir -p <recall sidecar dir> <serve.state_dir>
+echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > <serve.state_dir>/model_config.yaml
+```
+
 Then fill in `supervisor.yaml` (see [Config file](#config-file)) for the
 layout above. Leave `embedder.runtime_lib_dir` and `embedder.device` unset,
 set the embedder's dtype and batch arguments (see
@@ -2908,21 +3008,6 @@ chunker:
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
   args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
 ```
-
-Write `model_config.yaml` (§2) into the state directory with the same hub
-ID, and create `<recall sidecar dir>`:
-
-```
-mkdir -p <recall sidecar dir> <serve.state_dir>
-echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > <serve.state_dir>/model_config.yaml
-```
-
-If `<serve.state_dir>` already holds a database that recorded a different
-`embedding_model`, for example a bare name without the `<org>/` prefix
-such as `Qwen3-Embedding-0.6B`, the
-first supervised start treats this as a model change and re-embeds
-everything (see the [upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does)).
-Use a fresh state directory, or accept that upgrade knowingly.
 
 ### Disk pre-flight
 
@@ -3019,12 +3104,14 @@ newline, and the snapshot holds the model's files:
 
 ```
 wc -c < "$repo/refs/main"
-ls -R "$repo/snapshots"
+ls -RA "$repo/snapshots"
 ```
 
-The first command prints `40`. If a download was interrupted before
-`refs/main` was written, remove the partial model by its exact path and run
-the step again:
+The first command prints `40`. The second lists every file, dotfiles such
+as `.gitattributes` included, under one directory named after the commit;
+record that commit in the rollout notes or the ticket. If a download was
+interrupted before `refs/main` was written, remove the partial model by its
+exact path and run the step again:
 
 ```
 rm -rf -- "$repo"
@@ -3051,7 +3138,7 @@ The step is done when the [GPU proof](#gpu-proof) has passed and is recorded.
    embedder is not running (before the start below; when running the step
    again, after `recall supervise stop`): run plain `nvidia-smi`, and record
    how many lines `embedder.log` already holds. The log is appended to
-   across launches with no per-launch marker, so the proof reads only the
+   across launches, so the proof reads only the
    lines after this mark (0 when there is no log yet). Run the proof in the
    same shell, or note the value and set `embedder_log_mark` to it again:
 
@@ -3208,12 +3295,22 @@ gguf_repo=Qwen/Qwen2.5-7B-Instruct-GGUF
 ls -l "$chunker_dir"
 ```
 
-`chunker.model` already names the first part. Launch the chunker at once
-instead of waiting for its next backoff attempt:
+`chunker.model` already names the first part. Record the chunker log's
+line count, then launch the chunker. While the supervisor started in step 2
+is still running, launch it at once instead of waiting for its next backoff
+attempt:
 
 ```
 chunker_log_mark=$(wc -l 2>/dev/null < <log_dir>/chunker.log || echo 0)
 recall supervise restart chunker
+```
+
+If the supervisor is stopped (`recall supervise restart` exits 1 with
+`no recall supervisor is running`), start it instead; it launches the
+chunker with the other children:
+
+```
+~/.local/bin/recall-supervise-start
 ```
 
 The chunker shows `waiting` while the model loads, then `running`. Then
@@ -3231,13 +3328,14 @@ three must pass.
    [Logs](#logs)) is appended to across launches, so earlier launches' lines
    stay in it. Read only the lines written after `embedder_log_mark`, the
    line count recorded with the "before" reading (step 2.2). If the log has
-   rotated since then (it now holds fewer lines than the mark), read the
-   whole current file instead:
+   rotated since then (it now holds fewer lines than the mark), the launch's
+   lines moved to the rotated files, `embedder.log.1` to `embedder.log.3`
+   (see [Logs](#logs)). The command then reads all four files together,
+   oldest first, from the last `Args {` line on: TEI writes one at the start
+   of every launch.
 
    ```
-   embedder_log_lines=$(wc -l < <log_dir>/embedder.log)
-   if [ "$embedder_log_lines" -lt "$embedder_log_mark" ]; then embedder_log_from=1; else embedder_log_from=$((embedder_log_mark + 1)); fi
-   tail -n +"$embedder_log_from" <log_dir>/embedder.log \
+   if [ "$(wc -l < <log_dir>/embedder.log)" -lt "$embedder_log_mark" ]; then cat <log_dir>/embedder.log.3 <log_dir>/embedder.log.2 <log_dir>/embedder.log.1 <log_dir>/embedder.log 2>/dev/null | tac | sed '/Args {/q' | tac; else tail -n +"$((embedder_log_mark + 1))" <log_dir>/embedder.log; fi \
      | grep -E 'Starting .* on Cuda|on Cpu|Could not find a compatible CUDA device|Using CPU instead'
    ```
 
@@ -3245,6 +3343,11 @@ three must pass.
    `on Cuda` line means the launch did not get that far; more than one means
    the embedder was launched more than once since the mark, so check its
    restarts in status and `supervisor.log` before taking the proof again.
+   The line ends in `Cuda(CudaDevice(DeviceId(<n>)))`. `<n>` is TEI's own
+   handle for the device it opened, not a GPU or MIG index: the embedder sees
+   only the one device the supervisor chose, so the line can read
+   `DeviceId(1)` while status shows `GPU 0, MIG device 0`. Identify the
+   device from status, as in check 2, never from this number.
 
    The `on Cuda` line alone is not a pass: TEI logs it before it warms up
    the model, and warm-up can still fail on the GPU. The same lines after
@@ -3289,6 +3392,36 @@ three must pass.
    curl -fsS http://127.0.0.1:<embedder.port>/embed -H 'Content-Type: application/json' -d '{"inputs":"recall GPU proof"}' \
      | python3 -c 'import json,sys; print(len(json.load(sys.stdin)[0]))'
    ```
+
+#### After a pod resume
+
+After a [pod resume](#pod-resume) the embedder was launched at boot, before
+any "before" reading could be taken, so take the proof against its current
+launch:
+
+- **The log.** TEI writes one `Args {` line at the start of every launch,
+  so check 1 reads the current launch's lines from the last `Args {` line
+  on, instead of from a mark. The command reads `embedder.log.3`,
+  `embedder.log.2`, `embedder.log.1` and `embedder.log` together, oldest
+  first, so it also finds the launch after the log rotated:
+
+  ```
+  cat <log_dir>/embedder.log.3 <log_dir>/embedder.log.2 <log_dir>/embedder.log.1 <log_dir>/embedder.log 2>/dev/null | tac | sed '/Args {/q' | tac \
+    | grep -E 'Args \{|Starting .* on Cuda|on Cpu|Could not find a compatible CUDA device|Using CPU instead'
+  ```
+
+  The first line printed must be the `Args {` line. Its timestamp must be
+  after the resume and just after the last `embedder: launched pid <pid>`
+  line in `supervisor.log`, whose `<pid>` is the embedder's current PID
+  (see [Supervised state directory](#supervised-state-directory)). Judge
+  the lines after it, and the launch's warm-up and `Ready` lines (run the
+  command without the `grep` to see them), as check 1 does.
+- **The device's memory.** With no reading from before the launch, the
+  device's used memory in plain `nvidia-smi` must be at least roughly the
+  model's size (about 1.2 GB), well above an idle device's: the MIG
+  device's row in the "MIG devices" table, or for a whole GPU, its
+  `Memory-Usage` in the upper table.
+- **The test embed** is check 3, unchanged.
 
 ### Provisioning rules
 
