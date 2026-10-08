@@ -25,16 +25,24 @@ package acceptance
 //
 // # SlowEmbed pacing
 //
-// RECALL_FAKE_SLOW_MS=200ms per Embed call slows the re-embed loop
-// enough that the durable Done counter advances observably between
-// the T1 and T2 fan-outs. A corpus of 10 items + 1 chunk = 11
-// entries under D1's 32-cap yields one batch (Done increments per
-// batch commit — 0 → 11), so we cannot observe two intermediate
-// Done values inside one batch. To force two intermediate commits
-// we use 40 items + 1 chunk = 41 entries (two batches → intermediate
-// Done=32 commit followed by Done=41 at the batch boundary before
-// the flip). That guarantees the two-instant progress-advance
-// property is exercisable.
+// RECALL_FAKE_SLOW_MS (progressParitySlowMs, 2s per Embed call, one
+// call per batch) slows the re-embed loop so that T1, read as soon as
+// the upgrade is in progress, lands before the last batch commits.
+// Done increments per batch commit under D1's 32-cap, so the corpus
+// is progressParityCorpusSize items + 1 chunk = 66 entries: three
+// batches (Done 0 -> 32 -> 64 -> 66).
+//
+// # T2 at the pre-flip gate
+//
+// The flip follows the last batch commit at once, and after it both
+// surfaces agree there is no upgrade at all. So T2 is not read on a
+// race with the flip: serve runs with the pre-flip pause gate
+// (upgrade.PauseBeforeFlipEnvVar), T2 waits for the engine to park
+// there (Done == Total, still in progress) and reads both surfaces
+// with the upgrade held in progress however long the reads take, and
+// only then does the test release the gate and wait for the flip
+// (b.w1m: a CLI status read slowed by host load landed after the
+// flip).
 //
 // # No sleeps
 //
@@ -47,6 +55,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +64,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -88,8 +99,8 @@ const (
 // the SR-4.2 cross-surface parity contract at two instants during a
 // SlowEmbed-paced upgrade.
 //
-// Serial: each CLI-then-MCP read must not straddle a 2s batch commit and T2
-// must land before the upgrade ends; parallel load slows the reads.
+// Serial: T1's CLI-then-MCP read must not straddle a 2s batch commit and
+// must land before the last one; parallel load slows the reads.
 func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
@@ -115,10 +126,14 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	llmSrv := startFakeLlamaServer(t)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)
 
+	// The flip waits for this file, so the upgrade stays in progress
+	// until T2 has been read.
+	gatePath := filepath.Join(dir, "progress-parity.gate")
 	baseEnv := []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
 		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", progressParitySlowMs),
+		upgrade.PauseBeforeFlipEnvVar + "=" + gatePath,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
 
@@ -160,15 +175,12 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	assertUpgradeInProgressWithReason(t, "T1", t1)
 
 	// -----------------------------------------------------------------
-	// Wait for durable Done to advance past T1's captured value. The
-	// intermediate batch commit (Done=32 at the boundary of D1's
-	// first batch) is the deterministic advance signal — SlowEmbed's
-	// per-call pacing guarantees enough headroom to observe it.
+	// Wait for the engine to finish the re-embed and park at the
+	// pre-flip gate: durable Done == Total with InProgress=true, past
+	// any Done T1 read before the last batch commit. The upgrade then
+	// stays in progress, its row still, however long T2's reads take.
 	// -----------------------------------------------------------------
-	t1Done := t1.Upgrade.Done
-	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
-		return r.InProgress && r.Done > t1Done
-	}, fmt.Sprintf("Done>%d", t1Done), h.Output)
+	waitForPauseAtFlipGate(t, rootCtx, insp.DB(), wantTotal, h.Output)
 
 	// -----------------------------------------------------------------
 	// Instant T2 — second cross-surface fan-out. Same responsiveness
@@ -194,10 +206,13 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	}
 
 	// -----------------------------------------------------------------
-	// Post-completion: wait for row absent, then confirm parity
-	// under the "no upgrade" shape — Query operational, Upgrade
-	// cleared, both surfaces agree.
+	// Post-completion: release the gate, wait for row absent, then
+	// confirm parity under the "no upgrade" shape — Query operational,
+	// Upgrade cleared, both surfaces agree.
 	// -----------------------------------------------------------------
+	if err := os.WriteFile(gatePath, []byte("go\n"), 0o600); err != nil {
+		t.Fatalf("write pause-before-flip gate: %v", err)
+	}
 	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
 		return !r.InProgress
 	}, "InProgress=false (post-completion)", h.Output)

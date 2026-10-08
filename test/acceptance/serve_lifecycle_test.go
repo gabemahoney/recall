@@ -306,10 +306,11 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 // startReadyServe is startServe followed by waitForReadiness: it
 // returns only once the launched serve holds its MCP port and answers
 // there, so the returned port and URL reach this test's serve and no
-// other process. A serve that loses its picked port to another process
-// (testkit.ServePortLost) is killed and launched again on a fresh port,
-// up to testkit.ServeStartAttempts launches; any other readiness
-// failure, or a lost port on every launch, fails the test. Mirrors
+// other process. A serve whose readiness fails is stopped (stopServe)
+// before its output is read. One that lost its picked port to another
+// process (testkit.ServePortLost) is launched again on a fresh port, up
+// to testkit.ServeStartAttempts launches; any other readiness failure,
+// or a lost port on every launch, fails the test. Mirrors
 // testkit.StartServe.
 func startReadyServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...string) (*exec.Cmd, *safeBuffer, int, string) {
 	t.Helper()
@@ -321,9 +322,12 @@ func startReadyServe(t *testing.T, ctx context.Context, stateDir string, extraEn
 			return cmd, buf, mcpPort, mcpURL
 		}
 		// Gone before another launch runs on its state directory, and
-		// before its output is read.
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		// before its output is read. The full serveShutdownTimeout, as
+		// testkit's ServeHarness.Close allows: a serve whose bind was
+		// refused prints the refusal only as it exits, after tearing
+		// down its runtime, which a loaded host can stretch past the
+		// readiness deadline; killing it first would lose that line.
+		stopServe(cmd, serveShutdownTimeout)
 		if !testkit.ServePortLost(err, buf.String(), mcpPort) {
 			t.Fatalf("readiness on MCP port %d: %v\n--- subprocess output ---\n%s", mcpPort, err, buf.String())
 		}
@@ -333,6 +337,31 @@ func startReadyServe(t *testing.T, ctx context.Context, stateDir string, extraEn
 				testkit.ServeStartAttempts, lost, err, buf.String())
 		}
 		t.Logf("serve lost MCP port %d to another process; launching again on a fresh port", mcpPort)
+	}
+}
+
+// stopServe stops a started serve and waits for it to exit: SIGTERM,
+// then up to timeout before SIGKILL (waitOrKill). Reports whether the
+// SIGKILL was needed.
+func stopServe(cmd *exec.Cmd, timeout time.Duration) (killed bool) {
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	killed, _ = waitOrKill(cmd, timeout)
+	return killed
+}
+
+// waitOrKill waits up to timeout for cmd to exit; if it has not, it
+// SIGKILLs cmd and waits for that exit. Reports whether the SIGKILL was
+// needed, and returns the Wait error verbatim (nil for a clean
+// exit-zero, *exec.ExitError otherwise).
+func waitOrKill(cmd *exec.Cmd, timeout time.Duration) (killed bool, err error) {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+		return false, err
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		return true, <-done
 	}
 }
 
@@ -365,8 +394,11 @@ func (b *safeBuffer) String() string {
 // surface is up; otherwise the error wraps testkit.ErrProcessExited
 // when serve exited first, and testkit.ErrPortLost only while serve is
 // still running at the deadline, holding no listener on the port while
-// another process holds one. Whether an exited serve lost its port is
-// read from its output (testkit.ServePortLost).
+// another process holds one. Whether serve lost its port otherwise is
+// read from its output once it has been stopped (testkit.ServePortLost):
+// serve reports its bind refused as it exits, which on a loaded host can
+// be after the deadline, and a socket bound to the port without
+// listening shows as no listener in the socket-table read.
 //
 // The MCP check is deliberately NOT a bare TCP dial: the SDK
 // Streamable HTTP handler is only meaningfully up once it answers an
@@ -959,21 +991,15 @@ func truncate(b []byte, n int) string {
 	return string(b[:n]) + "…"
 }
 
-// waitWithTimeout runs cmd.Wait in a goroutine and t.Fatals if it
-// doesn't return within timeout. Returns the Wait error verbatim (nil
+// waitWithTimeout waits for cmd to exit (waitOrKill) and t.Fatals if it
+// had to be killed after timeout. Returns the Wait error verbatim (nil
 // for a clean exit-zero, *exec.ExitError otherwise) so the caller can
 // decode exit codes.
 func waitWithTimeout(t *testing.T, cmd *exec.Cmd, timeout time.Duration) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
-		<-done
+	killed, err := waitOrKill(cmd, timeout)
+	if killed {
 		t.Fatalf("subprocess did not exit within %s", timeout)
-		return nil
 	}
+	return err
 }

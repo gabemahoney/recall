@@ -135,7 +135,9 @@ package acceptance
 //
 // Every top-level test runs in parallel and owns its deployments;
 // read-only rows share a deployment, mutating scenarios own one, and
-// every wait is the harness's bounded status polling.
+// every wait is the harness's bounded status polling. Deadlines are set
+// where the work runs, after any wait for a parallel slot, never in a
+// parent for its parallel subtests (matrixContext).
 
 import (
 	"context"
@@ -159,7 +161,8 @@ import (
 )
 
 const (
-	// matrixTimeout bounds one top-level matrix test.
+	// matrixTimeout bounds the matrix work a test or subtest runs on one
+	// context (matrixContext).
 	matrixTimeout = 6 * time.Minute
 
 	// matrixPageK is the page size of every pagination walk: small
@@ -201,7 +204,16 @@ const (
 	bulletGrantKnown  = "grant_does_not_make_an_unknown_or_gone_poster_known"
 )
 
-// matrixContext is a test's context, cancelled after its subtests ran.
+// matrixContext is a context with a deadline matrixTimeout from now, for
+// the matrix work t runs next, cancelled when t ends. A subtest that
+// calls t.Parallel waits there for a free slot (TestMain caps
+// -parallel), and a t.Run whose subtests are parallel returns only once
+// they have all waited for a slot and run, so a deadline set before
+// either kind of wait runs down while the test does nothing (b.w1m).
+// Each test and subtest therefore takes its own after its last such
+// wait, right after t.Parallel in a parallel subtest, and never hands it
+// to a parallel subtest or uses it after a t.Run with parallel
+// subtests.
 func matrixContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), matrixTimeout)
@@ -445,15 +457,16 @@ func rawPage(o testkit.MatrixOutcome) string {
 	return raw
 }
 
-// forEachRead runs fn as one parallel subtest per mode and surface.
-func forEachRead(t *testing.T, fn func(t *testing.T, mode coretype.RetrievalMode, surface string)) {
+// forEachRead runs fn as one parallel subtest per mode and surface, on
+// a context the subtest takes once it runs (matrixContext).
+func forEachRead(t *testing.T, fn func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string)) {
 	t.Helper()
 	for _, mode := range testkit.MatrixModes {
 		t.Run(string(mode), func(t *testing.T) {
 			for _, surface := range matrixSurfaces {
 				t.Run(surface, func(t *testing.T) {
 					t.Parallel()
-					fn(t, mode, surface)
+					fn(t, matrixContext(t), mode, surface)
 				})
 			}
 		})
@@ -689,7 +702,6 @@ func matrixBullet(e testkit.CallerRosterEntry, m testkit.MatrixMembership) strin
 // deployment per roster group.
 func TestVisibilityMatrix_Roster(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	roster := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
 	for _, rg := range testkit.MatrixRosterGroups(roster) {
 		t.Run(rg.Name, func(t *testing.T) {
@@ -697,7 +709,7 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 			opts := rg.Options()
 			opts.QueryLog = true
 			d := testkit.StartVisibilityMatrix(t, opts)
-			g := newMatrixRosterGroup(t, ctx, d)
+			g := newMatrixRosterGroup(t, matrixContext(t), d)
 			entries := rg.Entries
 			if rg.Membership == testkit.MatrixMembershipStale {
 				entries = append(slices.Clone(entries), testkit.RosterAdmin)
@@ -719,15 +731,15 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 								t.Parallel()
 								switch {
 								case e.Refusal != "":
-									runRefusedRow(t, ctx, g, e)
+									runRefusedRow(t, g, e)
 								default:
-									runAcceptedRow(t, ctx, g, e, !e.Admin() || rg.Membership == testkit.MatrixMembershipFresh)
+									runAcceptedRow(t, g, e, !e.Admin() || rg.Membership == testkit.MatrixMembershipFresh)
 								}
 							})
 						}
 						if b == bulletDM {
 							t.Run("DM_read_by_every_accepted_caller_of_the_group", func(t *testing.T) {
-								runDMReads(t, ctx, d, entries)
+								runDMReads(t, d, entries)
 							})
 						}
 					})
@@ -740,7 +752,7 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 				}
 			}
 			t.Run("no_declared_value_or_secret_in_query_log_invocation_log_or_serve_log", func(t *testing.T) {
-				assertNothingDeclaredLogged(t, ctx, d, declared)
+				assertNothingDeclaredLogged(t, matrixContext(t), d, declared)
 			})
 		})
 	}
@@ -749,12 +761,12 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 // runAcceptedRow reads every path as e (admin or an accepted caller):
 // exactly its visible items, the chunk legs, the counts, and annotate
 // (skipped for admin on the stale deployment).
-func runAcceptedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e testkit.CallerRosterEntry, annotate bool) {
+func runAcceptedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry, annotate bool) {
 	d := g.d
 	c := d.Caller(e)
 	visible := matrixVisibleItems(d, e)
 	chunked := matrixChunkedTokens()
-	forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+	forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 		req := matrixRequest(mode, c)
 		pages := matrixWalk(t, ctx, d, surface, req)
 		wantTokens, wantItems := e.VisibleTokens(), visible
@@ -811,12 +823,12 @@ func runAcceptedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e t
 		})
 	})
 	if annotate {
-		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, ctx, g, e) })
+		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, matrixContext(t), g, e) })
 	}
-	t.Run("membership_reads", func(t *testing.T) { runMembershipRows(t, ctx, d, e, testkit.MatrixMemberships()) })
-	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, ctx, d, e) })
+	t.Run("membership_reads", func(t *testing.T) { runMembershipRows(t, d, e, testkit.MatrixMemberships()) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e) })
 	if e.Name == testkit.RosterBotFresh.Name {
-		t.Run("AC2_paste", func(t *testing.T) { logMembershipAC2(t, ctx, d, c) })
+		t.Run("AC2_paste", func(t *testing.T) { logMembershipAC2(t, matrixContext(t), d, c) })
 	}
 }
 
@@ -855,7 +867,7 @@ func assertChunkLeg(t *testing.T, d *testkit.MatrixDeployment, e testkit.CallerR
 // caller of entries, on every mode and surface: its two members (bot
 // one and the human, both in the fixture's member set) and admin reach
 // exactly its items; every other accepted caller gets an empty page.
-func runDMReads(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, entries []testkit.CallerRosterEntry) {
+func runDMReads(t *testing.T, d *testkit.MatrixDeployment, entries []testkit.CallerRosterEntry) {
 	dm := itemIDs(d.ConversationItems(testkit.JSONLDM)...)
 	dmToken := testkit.RosterConversationToken(testkit.JSONLDM)
 	for _, e := range entries {
@@ -867,7 +879,7 @@ func runDMReads(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 			if slices.Contains(e.VisibleTokens(), dmToken) {
 				want = dm
 			}
-			forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+			forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 				pages := matrixWalk(t, ctx, d, surface, matrixScopedRequest(mode, testkit.JSONLDM, d.Caller(e)))
 				if got, wantTokens := d.Tokens(t, pages...), keepTokens(e.VisibleTokens(), []string{dmToken}); !slices.Equal(got, wantTokens) {
 					t.Errorf("DM read reached %v; want %v", got, wantTokens)
@@ -981,6 +993,7 @@ func runAnnotateRows(t *testing.T, ctx context.Context, g *matrixRosterGroup, e 
 			for _, tgt := range targets {
 				t.Run(tgt.name, func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					ref := form.ref(tgt.it)
 					outs := d.Annotate(t, ctx, ref, c)
 					if tgt.visible {
@@ -1025,7 +1038,7 @@ func runAnnotateRows(t *testing.T, ctx context.Context, g *matrixRosterGroup, e 
 // the refused entry e on both surfaces: each gets e.Refusal and nothing
 // else. A wrong secret's every outcome is byte-identical to an unknown
 // poster ID's.
-func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
+func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
 	d := g.d
 	c := d.Caller(e)
 	declared := ""
@@ -1041,7 +1054,7 @@ func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e te
 			t.Errorf("%s on %s: the wrong secret's outcome differs from an unknown poster ID's", what, o.Surface)
 		}
 	}
-	forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+	forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 		read := func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 			return matrixQuery(t, ctx, d, surface, matrixRequest(mode, c))
 		}
@@ -1052,6 +1065,7 @@ func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e te
 			for _, surface := range matrixSurfaces {
 				t.Run(string(mode)+"/"+surface, func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					read := func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 						return matrixQuery(t, ctx, d, surface, testkit.SurfaceRequest{Cursor: g.adminCursor[mode], Caller: c})
 					}
@@ -1065,6 +1079,7 @@ func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e te
 		for _, form := range matrixAnnotateForms {
 			t.Run(form.name, func(t *testing.T) {
 				t.Parallel()
+				ctx := matrixContext(t)
 				outs := d.Annotate(t, ctx, form.ref(probe), c)
 				var asUnknown map[string]testkit.MatrixOutcome
 				for _, s := range matrixSurfaces {
@@ -1083,8 +1098,8 @@ func runRefusedRow(t *testing.T, ctx context.Context, g *matrixRosterGroup, e te
 			})
 		}
 	})
-	t.Run("membership_reads", func(t *testing.T) { runRefusedMembership(t, ctx, g, e) })
-	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, ctx, d, e) })
+	t.Run("membership_reads", func(t *testing.T) { runRefusedMembership(t, g, e) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e) })
 }
 
 // assertNothingDeclaredLogged checks that no declared value and neither
@@ -1197,7 +1212,7 @@ func walkKeys(pages []testkit.PosterResult) []string {
 // exactly the visible count (more_beyond_budget false); conversation
 // members byte-identical across surfaces, and, for a conversation e
 // cannot see, byte-identical to a nonexistent conversation's page.
-func runMembershipRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry, m testkit.MembershipSet) {
+func runMembershipRows(t *testing.T, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry, m testkit.MembershipSet) {
 	c := d.Caller(e)
 	scope := e.MembershipScope()
 	t.Run("poster_conversations", func(t *testing.T) {
@@ -1205,6 +1220,7 @@ func runMembershipRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeplo
 			first := matrixSurfaces[i%len(matrixSurfaces)]
 			t.Run(poster, func(t *testing.T) {
 				t.Parallel()
+				ctx := matrixContext(t)
 				want := m.ExpectedPosterConversations(poster, scope)
 				pages := membershipWalk(t, ctx, d, conversationsOf(poster), c, first)
 				var got []testkit.MembershipConversation
@@ -1226,11 +1242,11 @@ func runMembershipRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeplo
 		}
 	})
 	t.Run("conversation_members", func(t *testing.T) {
-		nonexistent := d.Posters(t, ctx, membersOf(testkit.MembershipNonexistentConversationRef), c)
+		nonexistent := d.Posters(t, matrixContext(t), membersOf(testkit.MembershipNonexistentConversationRef), c)
 		for _, conv := range m.Conversations() {
 			t.Run(conv, func(t *testing.T) {
 				t.Parallel()
-				res := d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(conv)), c)
+				res := d.Posters(t, matrixContext(t), membersOf(testkit.JSONLConversationRef(conv)), c)
 				if err := testkit.CheckPosterEquivalence(res); err != nil {
 					t.Error(err)
 				}
@@ -1393,7 +1409,7 @@ func runStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeploymen
 // continuing an admin-issued cursor, as the refused entry e on both
 // surfaces: each gets e.Refusal and nothing else, and a wrong secret's
 // every result is byte-identical to an unknown poster ID's.
-func runRefusedMembership(t *testing.T, ctx context.Context, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
+func runRefusedMembership(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
 	d := g.d
 	c := d.Caller(e)
 	declared := ""
@@ -1414,6 +1430,7 @@ func runRefusedMembership(t *testing.T, ctx context.Context, g *matrixRosterGrou
 	for _, rd := range reads {
 		t.Run(rd.name, func(t *testing.T) {
 			t.Parallel()
+			ctx := matrixContext(t)
 			res := d.Posters(t, ctx, rd.req, c)
 			for _, s := range matrixSurfaces {
 				assertPosterRefusal(t, rd.name, res[s], e.Refusal, declared, secrets...)
@@ -1446,7 +1463,6 @@ func scenarioTokens(members map[string][]string, native string) []string {
 // every mode on both surfaces once the next cycle applied the script.
 func TestVisibilityMatrix_Scenario(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	bot1 := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))
 	bot2 := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotTwo))
@@ -1476,7 +1492,7 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		for _, poster := range []string{bot1ID, humanID} {
 			t.Run("conversations_of_"+poster, func(t *testing.T) {
 				t.Parallel()
-				for s, r := range d.Posters(t, ctx, conversationsOf(poster), bot1) {
+				for s, r := range d.Posters(t, matrixContext(t), conversationsOf(poster), bot1) {
 					if got, want := r.MembershipKeys(), m.PosterConversations(poster, scope); r.Rejected() || !slices.Equal(got, want) {
 						t.Errorf("%s: the conversations of %s as bot one: %q %s; want %q", s, poster, got, r.ErrText, want)
 					}
@@ -1486,7 +1502,7 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		for _, conv := range mainFixtureConversations() {
 			t.Run("members_of_"+conv, func(t *testing.T) {
 				t.Parallel()
-				res := d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(conv)), bot1)
+				res := d.Posters(t, matrixContext(t), membersOf(testkit.JSONLConversationRef(conv)), bot1)
 				if err := testkit.CheckPosterEquivalence(res); err != nil {
 					t.Error(err)
 				}
@@ -1499,11 +1515,11 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		}
 		t.Run("status_rows", func(t *testing.T) {
 			t.Parallel()
-			assertStatusRows(t, ctx, d, bot1, availability.CallerAccepted, bot1ID, matrixRowRefs(visible))
+			assertStatusRows(t, matrixContext(t), d, bot1, availability.CallerAccepted, bot1ID, matrixRowRefs(visible))
 		})
 	}
 	// bot one's reads reach exactly the conversations it is a member of.
-	botOneReads := func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+	botOneReads := func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 		t.Helper()
 		got := d.Tokens(t, matrixSinglePage(t, ctx, d, surface, matrixRequest(mode, bot1)))
 		if want := scenarioTokens(members, testkit.JSONLBotOne); !slices.Equal(got, want) {
@@ -1513,7 +1529,7 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 	// emptyPage checks that bot one's read scoped to native is an empty
 	// page, byte-identical apart from request_id to the page for a
 	// nonexistent conversation.
-	emptyPage := func(t *testing.T, mode coretype.RetrievalMode, surface, native string) {
+	emptyPage := func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface, native string) {
 		t.Helper()
 		o := matrixQuery(t, ctx, d, surface, matrixScopedRequest(mode, native, bot1))
 		p := requirePage(t, "non-member read", o)
@@ -1529,12 +1545,12 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 	}
 
 	t.Run("AC1_member_finds_its_conversation_nonmember_gets_an_empty_page", func(t *testing.T) {
-		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+		forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 			page := matrixSinglePage(t, ctx, d, surface, matrixScopedRequest(mode, testkit.JSONLChannelTwo, bot2))
 			if got, want := d.Tokens(t, page), []string{testkit.JSONLTokenChannelTwo}; !slices.Equal(got, want) {
 				t.Errorf("member bot two reached %v; want %v", got, want)
 			}
-			emptyPage(t, mode, surface, testkit.JSONLChannelTwo)
+			emptyPage(t, ctx, mode, surface, testkit.JSONLChannelTwo)
 		})
 		// Unscoped, channel two's token on its own: the lexical legs match
 		// only channel two's chunk and messages, so the member reaches them
@@ -1544,6 +1560,7 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 			for _, surface := range matrixSurfaces {
 				t.Run(surface, func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					tok := testkit.JSONLTokenChannelTwo
 					page := matrixSinglePage(t, ctx, d, surface, matrixItemLegRequest(tok, bot2))
 					if got, want := d.Tokens(t, page), []string{tok}; !slices.Equal(got, want) {
@@ -1569,13 +1586,13 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 
 	t.Run("membership_reads_and_status_rows_before_the_scripts", botOneMembership)
 
-	d.AppendScript(t, ctx, testkit.JSONLScriptJoin)
+	d.AppendScript(t, matrixContext(t), testkit.JSONLScriptJoin)
 	members[testkit.JSONLChannelTwo] = testkit.JSONLChannelTwoMembersAfterJoin
 	t.Run("AC2_join_exposes_the_conversation_to_membership_reads_and_status_rows", botOneMembership)
 	t.Run("AC2_join_exposes_older_history_on_the_next_query", func(t *testing.T) {
 		older := itemIDs(d.ConversationItems(testkit.JSONLChannelTwo)...)
-		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
-			botOneReads(t, mode, surface)
+		forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
+			botOneReads(t, ctx, mode, surface)
 			got := constituentIDs(matrixSinglePage(t, ctx, d, surface, matrixScopedRequest(mode, testkit.JSONLChannelTwo, bot1)))
 			if !maps.Equal(got, older) {
 				t.Errorf("bot one's channel two read reached items %v; want its history before the join %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(older)))
@@ -1583,21 +1600,21 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		})
 	})
 
-	d.AppendScript(t, ctx, testkit.JSONLScriptLeave)
+	d.AppendScript(t, matrixContext(t), testkit.JSONLScriptLeave)
 	members[testkit.JSONLChannelOne] = testkit.JSONLChannelOneMembersAfterLeave
 	t.Run("AC2_leave_removes_the_conversation_from_membership_reads_and_status_rows", func(t *testing.T) {
 		botOneMembership(t)
 		want := testkit.MatrixMemberships().With(testkit.JSONLChannelOne, testkit.JSONLChannelOneMembersAfterLeave).ConversationMembers(testkit.JSONLChannelOne, testkit.MembershipScopeAll())
-		for s, r := range d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)), d.Admin()) {
+		for s, r := range d.Posters(t, matrixContext(t), membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne)), d.Admin()) {
 			if got := r.MembershipKeys(); r.Rejected() || !slices.Equal(got, want) {
 				t.Errorf("%s: admin's members of channel one after the leave %q %s; want %q", s, got, r.ErrText, want)
 			}
 		}
 	})
 	t.Run("AC2_leave_removes_access_on_the_next_query", func(t *testing.T) {
-		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
-			botOneReads(t, mode, surface)
-			emptyPage(t, mode, surface, testkit.JSONLChannelOne)
+		forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
+			botOneReads(t, ctx, mode, surface)
+			emptyPage(t, ctx, mode, surface, testkit.JSONLChannelOne)
 		})
 	})
 
@@ -1611,9 +1628,9 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 			{"B_to_A", testkit.JSONLScriptRenameBack, testkit.JSONLBotOneName},
 			{"A_to_B_to_A_in_one_append", testkit.JSONLScriptRename, testkit.JSONLBotOneName},
 		} {
-			d.AppendScript(t, ctx, step.script)
+			d.AppendScript(t, matrixContext(t), step.script)
 			t.Run(step.name, func(t *testing.T) {
-				for s, r := range d.Posters(t, ctx, testkit.PosterRequest{Op: testkit.PosterOpGet, PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne)}, bot1) {
+				for s, r := range d.Posters(t, matrixContext(t), testkit.PosterRequest{Op: testkit.PosterOpGet, PosterID: testkit.JSONLPosterID(testkit.JSONLBotOne)}, bot1) {
 					if r.Record == nil || r.Record.CurrentName == nil || *r.Record.CurrentName != step.want {
 						t.Fatalf("premise: %s poster get of bot one: %s%s; want current name %q", s, r.Output, r.ErrText, step.want)
 					}
@@ -1621,7 +1638,7 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 				forEachRead(t, botOneReads)
 				t.Run("membership_reads_and_status_rows", func(t *testing.T) {
 					botOneMembership(t)
-					for s, r := range d.Posters(t, ctx, membersOf(testkit.JSONLConversationRef(testkit.JSONLDM)), bot1) {
+					for s, r := range d.Posters(t, matrixContext(t), membersOf(testkit.JSONLConversationRef(testkit.JSONLDM)), bot1) {
 						if r.MembersPage == nil {
 							t.Fatalf("%s: the DM's members as bot one refused: %s", s, r.ErrText)
 						}
@@ -1636,18 +1653,19 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 		}
 	})
 
-	d.AppendScript(t, ctx, testkit.JSONLScriptGoingGone)
+	d.AppendScript(t, matrixContext(t), testkit.JSONLScriptGoingGone)
 	t.Run("bot_reported_gone_is_refused_on_the_next_query", func(t *testing.T) {
-		for s, r := range d.Posters(t, ctx, testkit.PosterRequest{Op: testkit.PosterOpGet, PosterID: testkit.JSONLPosterID(testkit.JSONLBotTwo)}, bot2) {
+		for s, r := range d.Posters(t, matrixContext(t), testkit.PosterRequest{Op: testkit.PosterOpGet, PosterID: testkit.JSONLPosterID(testkit.JSONLBotTwo)}, bot2) {
 			if r.Record == nil || r.Record.Gone == nil || !*r.Record.Gone {
 				t.Fatalf("premise: %s poster get of bot two: %s%s; want gone", s, r.Output, r.ErrText)
 			}
 		}
-		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+		forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 			o := matrixQuery(t, ctx, d, surface, matrixRequest(mode, bot2))
 			assertMatrixRefusal(t, string(mode)+" read", o, core.RefusalCallerNotRecognized, testkit.JSONLPosterID(testkit.JSONLBotTwo), d.Secrets.AdminSecret)
 		})
 		t.Run("membership_reads_and_status_rows", func(t *testing.T) {
+			ctx := matrixContext(t)
 			for _, req := range []testkit.PosterRequest{conversationsOf(bot2ID), membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelTwo))} {
 				for _, s := range matrixSurfaces {
 					assertPosterRefusal(t, string(req.Op), d.PosterOn(t, ctx, s, req, bot2), core.RefusalCallerNotRecognized, bot2ID, d.Secrets.AdminSecret)
@@ -1683,7 +1701,6 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 // surfaces (SR-8.8 under enforcement).
 func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	presenter := testkit.RosterBotFresh
 	bot1 := d.Caller(presenter)
@@ -1699,6 +1716,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 		for _, mode := range testkit.MatrixModes {
 			t.Run(string(mode), func(t *testing.T) {
 				t.Parallel()
+				ctx := matrixContext(t)
 				wantTokens := presenter.VisibleTokens()
 				own := matrixVisibleItems(d, presenter)
 				for _, is := range issuers {
@@ -1764,6 +1782,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 					presentedOn := other(issuedOn)
 					t.Run(is.name+"/"+rd.name+"/issued_on_"+issuedOn+"_replayed_on_"+presentedOn, func(t *testing.T) {
 						t.Parallel()
+						ctx := matrixContext(t)
 						k := 1
 						req := rd.req
 						req.K = &k
@@ -1789,6 +1808,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 	})
 
 	t.Run("cursor_of_one_operation_rejected_by_every_other", func(t *testing.T) {
+		ctx := matrixContext(t)
 		k := 1
 		queryCursor := requirePage(t, "query issue", d.QueryMCP(t, ctx, testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse), K: &k, Caller: bot1})).NextCursor
 		list := d.Posters(t, ctx, testkit.PosterRequest{Op: testkit.PosterOpList, K: &k}, bot1)[testkit.StatusSurfaceMCP]
@@ -1809,10 +1829,10 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 		targets := []struct {
 			op, tool string
 			decode   func(string) error
-			present  func(t *testing.T, cursor string) map[string]cursorBindingSurface
+			present  func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface
 		}{
 			{"query", toolQuery, func(c string) error { _, err := core.DecodeCursor(c); return err },
-				func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
 					out := map[string]cursorBindingSurface{}
 					for s, o := range d.Query(t, ctx, testkit.SurfaceRequest{Cursor: cursor, Caller: bot1}) {
 						text, payload := o.CLI.Stderr, o.CLI.Stdout != ""
@@ -1824,11 +1844,11 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 					return out
 				}},
 			{"poster list", toolPosterList, func(c string) error { _, err := core.DecodePosterListCursor(c); return err },
-				func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
 					return posterBinding(d.Posters(t, ctx, testkit.PosterRequest{Op: testkit.PosterOpList, Cursor: cursor}, bot1))
 				}},
 			{"poster lookup", lookupOp.Tool, func(c string) error { _, err := core.DecodePosterLookupCursor(c); return err },
-				func(t *testing.T, cursor string) map[string]cursorBindingSurface {
+				func(t *testing.T, ctx context.Context, cursor string) map[string]cursorBindingSurface {
 					return posterBinding(d.Posters(t, ctx, testkit.PosterRequest{Op: testkit.PosterOpLookup, Cursor: cursor}, bot1))
 				}},
 		}
@@ -1839,6 +1859,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 				}
 				t.Run(strings.ReplaceAll(is.op, " ", "_")+"_cursor_presented_to_"+strings.ReplaceAll(tgt.op, " ", "_"), func(t *testing.T) {
 					t.Parallel()
+					ctx := matrixContext(t)
 					derr := tgt.decode(is.cursor)
 					var cerr *core.CursorError
 					if !errorsAsCursor(derr, &cerr) {
@@ -1848,7 +1869,7 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 						testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + cerr.Error(),
 						testkit.StatusSurfaceMCP: tgt.tool + ": cursor: " + cerr.Error(),
 					}
-					got := tgt.present(t, is.cursor)
+					got := tgt.present(t, ctx, is.cursor)
 					for s, w := range want {
 						if g, ok := got[s]; !ok || !g.rejected || g.payload || g.text != w {
 							t.Errorf("%s: %+v; want rejected with no payload and text %q", s, g, w)
@@ -1928,16 +1949,15 @@ func restartWithoutVisibility(t *testing.T, d *testkit.MatrixDeployment) {
 // membership reads are refused, and admin's keep working.
 func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
 	gone := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLGoneBot))
 	t.Run("refused_query_writes_one_query_log_row_while_the_log_is_on/gone_bot", func(t *testing.T) {
-		refusedRowDelta(t, ctx, d, gone, core.RefusalCallerNotRecognized, 1)
+		refusedRowDelta(t, matrixContext(t), d, gone, core.RefusalCallerNotRecognized, 1)
 	})
 	restartWithoutVisibility(t, d)
 	bot1 := d.Caller(testkit.RosterBotFresh)
 	t.Run("refused_query_writes_one_query_log_row_while_the_log_is_on/visibility_config_missing", func(t *testing.T) {
-		refusedRowDelta(t, ctx, d, bot1, core.RefusalVisibilityConfigMissing, 1)
+		refusedRowDelta(t, matrixContext(t), d, bot1, core.RefusalVisibilityConfigMissing, 1)
 	})
 
 	tg := newMatrixTargets(t, d)
@@ -1945,7 +1965,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 	t.Run("AC5_non-admin_reads_refused", func(t *testing.T) {
 		for _, e := range nonAdmin {
 			t.Run(e.Name, func(t *testing.T) {
-				forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+				forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 					o := matrixQuery(t, ctx, d, surface, matrixRequest(mode, d.Caller(e)))
 					assertMatrixRefusal(t, string(mode)+" read", o, core.RefusalVisibilityConfigMissing, e.Poster, d.Secrets.AdminSecret)
 				})
@@ -1956,6 +1976,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		for _, form := range matrixAnnotateForms {
 			t.Run(form.name, func(t *testing.T) {
 				t.Parallel()
+				ctx := matrixContext(t)
 				probe := tg.probe[testkit.JSONLChannelOne]
 				outs := d.Annotate(t, ctx, form.ref(probe), bot1)
 				for _, s := range matrixSurfaces {
@@ -1968,7 +1989,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		}
 	})
 	t.Run("AC5_admin_reads_keep_working", func(t *testing.T) {
-		forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+		forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 			req := matrixRequest(mode, d.Admin())
 			k := matrixSinglePageK
 			req.K = &k
@@ -1983,6 +2004,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		})
 	})
 	t.Run("AC5_admin_annotate_keeps_working", func(t *testing.T) {
+		ctx := matrixContext(t)
 		for _, form := range matrixAnnotateForms {
 			t.Run(form.name, func(t *testing.T) {
 				it := tg.write[testkit.JSONLChannelOne]
@@ -2003,6 +2025,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		for _, e := range nonAdmin {
 			t.Run(e.Name, func(t *testing.T) {
 				t.Parallel()
+				ctx := matrixContext(t)
 				for _, req := range membershipReads {
 					for s, r := range d.Posters(t, ctx, req, d.Caller(e)) {
 						assertPosterRefusal(t, string(req.Op)+" on "+s, r, core.RefusalVisibilityConfigMissing, e.Poster, d.Secrets.AdminSecret)
@@ -2012,6 +2035,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		}
 	})
 	t.Run("AC5_admin_membership_reads_keep_working", func(t *testing.T) {
+		ctx := matrixContext(t)
 		m := testkit.MatrixMemberships()
 		for _, req := range membershipReads {
 			want := membershipKeysFor(m, req, testkit.MembershipScopeAll())
@@ -2027,7 +2051,7 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		for _, e := range callers {
 			t.Run(e.Name, func(t *testing.T) {
 				t.Parallel()
-				assertPosterListWorks(t, ctx, d, d.Caller(e))
+				assertPosterListWorks(t, matrixContext(t), d, d.Caller(e))
 			})
 		}
 	})
@@ -2035,14 +2059,14 @@ func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 		for _, e := range callers {
 			t.Run(e.Name, func(t *testing.T) {
 				t.Parallel()
-				if got := len(d.Status(t, ctx, d.Caller(e))); got != len(matrixSurfaces) {
+				if got := len(d.Status(t, matrixContext(t), d.Caller(e))); got != len(matrixSurfaces) {
 					t.Errorf("status answered on %d surfaces; want %d", got, len(matrixSurfaces))
 				}
 			})
 		}
 	})
 	t.Run("no_declared_value_or_secret_in_query_log_invocation_log_or_serve_log", func(t *testing.T) {
-		assertNothingDeclaredLogged(t, ctx, d, []string{testkit.RosterBotFresh.Poster, testkit.RosterUnknownPoster.Poster, testkit.JSONLPosterID(testkit.JSONLGoneBot)})
+		assertNothingDeclaredLogged(t, matrixContext(t), d, []string{testkit.RosterBotFresh.Poster, testkit.RosterUnknownPoster.Poster, testkit.JSONLPosterID(testkit.JSONLGoneBot)})
 	})
 }
 
@@ -2097,7 +2121,6 @@ func rosterEntryDeclaring(t *testing.T, declares testkit.RosterDeclares) testkit
 // and CLI poster reads and status keep working.
 func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	states := []struct {
 		name string
 		// apply writes the config; it returns the files the refusal
@@ -2186,6 +2209,7 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 				for _, mode := range testkit.MatrixModes {
 					t.Run(string(mode)+"/cli", func(t *testing.T) {
 						t.Parallel()
+						ctx := matrixContext(t)
 						refusedForAll(t, func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 							return d.QueryCLI(t, ctx, matrixRequest(mode, c))
 						})
@@ -2197,12 +2221,16 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 				for _, form := range matrixAnnotateForms {
 					t.Run(form.name+"/cli", func(t *testing.T) {
 						t.Parallel()
+						ctx := matrixContext(t)
 						refusedForAll(t, func(c testkit.SurfaceCaller) testkit.MatrixOutcome {
 							return d.Annotate(t, ctx, form.ref(it), c)[testkit.StatusSurfaceCLI]
 						})
 					})
 				}
+				// Runs once the parallel annotates above have all run.
 				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), matrixTimeout)
+					defer cancel()
 					if hasRefusalTag(t, ctx, d.StateDir, it) {
 						t.Errorf("a refused annotate wrote %q", testkit.RefusalAnnotateTag)
 					}
@@ -2215,6 +2243,7 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 				} {
 					t.Run(string(req.Op)+"/cli", func(t *testing.T) {
 						t.Parallel()
+						ctx := matrixContext(t)
 						var first testkit.PosterResult
 						for i, e := range callers {
 							r := d.PosterOn(t, ctx, testkit.StatusSurfaceCLI, req, d.Caller(e))
@@ -2238,7 +2267,7 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 				for _, e := range callers {
 					t.Run(e.Name, func(t *testing.T) {
 						t.Parallel()
-						assertPosterListWorks(t, ctx, d, d.Caller(e))
+						assertPosterListWorks(t, matrixContext(t), d, d.Caller(e))
 					})
 				}
 			})
@@ -2246,7 +2275,7 @@ func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
 				for _, e := range callers {
 					t.Run(e.Name, func(t *testing.T) {
 						t.Parallel()
-						if _, ok := d.Status(t, ctx, d.Caller(e))[testkit.StatusSurfaceCLI]; !ok {
+						if _, ok := d.Status(t, matrixContext(t), d.Caller(e))[testkit.StatusSurfaceCLI]; !ok {
 							t.Errorf("CLI status gave no answer")
 						}
 					})
@@ -2298,7 +2327,6 @@ func storeExternalIDs(t *testing.T, ctx context.Context, stateDir string) []stri
 // status, and its content reaches no caller, admin included.
 func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	callers := []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh}
 	// before is admin's items per mode, from the roster, before any
@@ -2324,8 +2352,9 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			line := d.AppendMalformedRecord(t, ctx, tc.rec)
+			line := d.AppendMalformedRecord(t, matrixContext(t), tc.rec)
 			t.Run("refused_as_malformed_with_its_line_in_status", func(t *testing.T) {
+				ctx := matrixContext(t)
 				for _, e := range callers {
 					for s, st := range d.Status(t, ctx, d.Caller(e)) {
 						found := false
@@ -2344,13 +2373,13 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 				}
 			})
 			t.Run("content_reachable_by_no_caller", func(t *testing.T) {
-				for _, ext := range storeExternalIDs(t, ctx, d.StateDir) {
+				for _, ext := range storeExternalIDs(t, matrixContext(t), d.StateDir) {
 					if strings.Contains(ext, tc.id) {
 						t.Errorf("the store holds item %s from the refused record", ext)
 					}
 				}
 				t.Run("admin", func(t *testing.T) {
-					forEachRead(t, func(t *testing.T, mode coretype.RetrievalMode, surface string) {
+					forEachRead(t, func(t *testing.T, ctx context.Context, mode coretype.RetrievalMode, surface string) {
 						p := matrixSinglePage(t, ctx, d, surface, matrixRequest(mode, d.Admin()))
 						if got := constituentIDs(p); !maps.Equal(got, before[mode]) {
 							t.Errorf("items %v; want those before the append %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(before[mode])))
@@ -2363,7 +2392,7 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 					})
 				})
 			})
-			d.RepairSource(t, ctx)
+			d.RepairSource(t, matrixContext(t))
 		})
 	}
 }
@@ -2380,7 +2409,6 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 // warning line.
 func TestVisibilityMatrix_DisabledMode_MembershipReads(t *testing.T) {
 	t.Parallel()
-	ctx := matrixContext(t)
 	disabled := testkit.VisibilityDisabled()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{Visibility: &disabled})
 	m := testkit.MatrixMemberships()
@@ -2402,6 +2430,7 @@ func TestVisibilityMatrix_DisabledMode_MembershipReads(t *testing.T) {
 	for _, e := range callers {
 		t.Run(e.Name, func(t *testing.T) {
 			t.Parallel()
+			ctx := matrixContext(t)
 			for _, req := range reads {
 				res := d.Posters(t, ctx, req, d.Caller(e))
 				want := membershipKeysFor(m, req, all)

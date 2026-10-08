@@ -898,7 +898,8 @@ func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixtu
 }
 
 // waitSlackEntry polls admin's CLI status until the instance's entry
-// satisfies ok.
+// satisfies ok, for up to connectorWaitTimeout. It fails naming what
+// ended the wait: its own timeout, or ctx ending first.
 func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool) {
 	t.Helper()
 	deadline := time.Now().Add(connectorWaitTimeout)
@@ -908,7 +909,11 @@ func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, 
 		if err == nil && found && ok(e) {
 			return
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("waiting for %s: the test's context ended (%v) before it was reached; last entry %+v (err %v)\n--- serve output ---\n%s",
+				what, context.Cause(ctx), e, err, srv.Output.String())
+		}
+		if time.Now().After(deadline) {
 			t.Fatalf("waiting for %s: not reached within %s; last entry %+v (err %v)\n--- serve output ---\n%s",
 				what, connectorWaitTimeout, e, err, srv.Output.String())
 		}
@@ -1155,14 +1160,18 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 // absent for every non-admin caller on both surfaces and in the CLI
 // table, which shows the windows' and rescan settings' columns to
 // everyone.
+//
+// Each case sets its own deadline once it runs: the cases are parallel
+// subtests that wait for a free slot after this function returns, so a
+// deadline set here would run down while they wait (b.w1m).
 func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
-	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-	t.Cleanup(cancel)
 
 	t.Run("rate limited, enforced", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+		t.Cleanup(cancel)
 		srv := startSlackStatusServe(t, env, testkit.VisibilityEmpty(), testkit.SlackCycleInterval(config.MinConnectorCycleInterval))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
@@ -1194,6 +1203,8 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("auth after a revocation, disabled", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+		t.Cleanup(cancel)
 		if testkit.ConnectorsSlackRescanWindow == slackStatusDefaultRescanWindow || testkit.ConnectorsSlackRescanPeriod == slackStatusDefaultRescanPeriod {
 			t.Fatalf("premise: the configured rescan settings %s, %s equal a default", testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod)
 		}
@@ -1234,6 +1245,8 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("D below the horizon after a rescan period, enforced", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
+		t.Cleanup(cancel)
 		if testkit.ConnectorsSlackRereadWindow >= fakeslack.Horizon {
 			t.Fatalf("premise: D %s is not below the horizon %s", testkit.ConnectorsSlackRereadWindow, fakeslack.Horizon)
 		}

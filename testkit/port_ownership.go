@@ -44,9 +44,11 @@ var (
 	// subprocess still running and holding no listener on the port while
 	// another process holds one: the subprocess cannot bind it. Once the
 	// subprocess has exited, WaitPortOwned never wraps it, since another
-	// holder then does not say why the subprocess exited; a harness that
-	// reads the subprocess's own output to tell (ServePortLost) wraps it
-	// itself, as StartServe does.
+	// holder then does not say why the subprocess exited. Nor does it for
+	// a holder that binds the port without listening, which the
+	// socket-table read shows as no listener. A harness that reads the
+	// subprocess's own output to tell (ServePortLost) wraps it itself, as
+	// StartServe does.
 	ErrPortLost = errors.New("another process holds the port")
 
 	// ErrProcessExited marks a wait that ended because the subprocess
@@ -125,7 +127,9 @@ func LoopbackPortHolder(pid, port int) (PortHolder, error) {
 //     port and pid holds none: wraps ErrPortLost.
 //   - pid still running at the deadline otherwise (it holds the port but
 //     ready never passed, nothing holds the port, or the socket tables
-//     could not be read): wraps neither.
+//     could not be read): wraps neither. "Nothing" includes a socket
+//     bound to the port without listening, which can still refuse pid's
+//     bind; a caller reads pid's own output for that too (ServePortLost).
 func WaitPortOwned(pid, port int, timeout time.Duration, ready func() bool) error {
 	deadline := time.Now().Add(timeout)
 	for {
