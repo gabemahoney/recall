@@ -40,8 +40,15 @@ package config_test
 //     or nothing in it, a non-list channels, a malformed, empty or
 //     non-positive horizon or D, D longer than the horizon (default or
 //     explicit; the text names both keys; reported for the right entry
-//     of several), and the rescan keys of a later Epic, a slack key on a
-//     jsonl entry and path on a slack entry, all unknown keys.
+//     of several), and a slack key on a jsonl entry and path on a slack
+//     entry, both unknown keys.
+//   - The slack rescan keys (SR-3.2, SR-5.4: rescan_window,
+//     rescan_period), valid: neither given (exactly 7 days and 15
+//     minutes), each alone (the other keeps its default), both, and a
+//     window past the horizon with a period past the window (no
+//     cross-key rule). Invalid: a malformed, zero, negative, empty or
+//     non-scalar value of each key, a zero period beside a valid
+//     window, and each key on a jsonl entry, an unknown key there.
 //   - The slack DM keys (SR-3.2, SR-5.3: dm_include, dm_bots_add,
 //     dm_bots_only), valid: none given (dm_include true, both lists
 //     unset, which is nil and told apart from an empty list), dm_include
@@ -96,6 +103,8 @@ const (
 	documentedMinCycleInterval   = time.Second
 	documentedPosterRefresh      = 30 * time.Minute
 	documentedSlackThreadHorizon = 30 * 24 * time.Hour
+	documentedSlackRescanWindow  = 7 * 24 * time.Hour
+	documentedSlackRescanPeriod  = 15 * time.Minute
 
 	// documentedPermanenceGuidance is the stable part of the
 	// name-permanence guidance (SR-1.1).
@@ -117,14 +126,12 @@ const (
 	keyTokenKey           = "token_key"
 	keyThreadHorizon      = "thread_horizon"
 	keyThreadRereadWindow = "thread_reread_window"
+	keyRescanWindow       = "rescan_window"
+	keyRescanPeriod       = "rescan_period"
 	keyDMInclude          = "dm_include"
 	keyDMBotsAdd          = "dm_bots_add"
 	keyDMBotsOnly         = "dm_bots_only"
 )
-
-// laterEpicSlackKeys are the slack keys SR-3.2 names that a later Epic
-// adds (the rescan settings): unknown keys until then.
-var laterEpicSlackKeys = []string{"rescan_window", "rescan_period"}
 
 // documentedBudget is the documented default backfill_budget: half the
 // effective cycle interval.
@@ -346,7 +353,8 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	horizon := testkit.ConnectorsSlackThreadHorizon
 	// settings is the minimal instance's decoded settings changed by
 	// edit: the default allowlist and token key, the documented
-	// 30-day horizon and D equal to it, dm_include true and both DM
+	// 30-day horizon and D equal to it, the documented 7-day rescan
+	// window and 15-minute rescan period, dm_include true and both DM
 	// lists unset (nil).
 	settings := func(edit func(*config.SlackInstanceConfig)) *config.SlackInstanceConfig {
 		s := config.SlackInstanceConfig{
@@ -354,6 +362,8 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 			TokenKey:           testkit.SecretsTokenKey,
 			ThreadHorizon:      documentedSlackThreadHorizon,
 			ThreadRereadWindow: documentedSlackThreadHorizon,
+			RescanWindow:       documentedSlackRescanWindow,
+			RescanPeriod:       documentedSlackRescanPeriod,
 			DMInclude:          true,
 		}
 		if edit != nil {
@@ -374,6 +384,11 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	withDM := func(include bool, add, only []string) func(*config.SlackInstanceConfig) {
 		return func(s *config.SlackInstanceConfig) { s.DMInclude, s.DMBotsAdd, s.DMBotsOnly = include, add, only }
 	}
+	// withRescan sets the decoded rescan window and period.
+	withRescan := func(window, period time.Duration) func(*config.SlackInstanceConfig) {
+		return func(s *config.SlackInstanceConfig) { s.RescanWindow, s.RescanPeriod = window, period }
+	}
+	rescanWindow, rescanPeriod := testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod
 	src := filepath.Join(t.TempDir(), "source.jsonl")
 	noChannelsEntry := slackEntry(work)
 	noChannelsEntry.Channels = nil
@@ -387,9 +402,35 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 		wantEnabled   []string
 	}{
 		{
-			name:          "minimal instance takes the 30-day horizon, D equal to it, dm_include true and no DM list",
+			name:          "minimal instance takes the 30-day horizon, D equal to it, a 7-day rescan every 15 minutes, dm_include true and no DM list",
 			fixture:       testkit.ConnectorsSlack(),
 			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
+		},
+		{
+			name:          "rescan_window alone is kept and rescan_period stays at its default",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackRescanWindow(rescanWindow)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withRescan(rescanWindow, documentedSlackRescanPeriod)))},
+		},
+		{
+			name:          "rescan_period alone is kept and rescan_window stays at its default",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackRescanPeriod(rescanPeriod)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withRescan(documentedSlackRescanWindow, rescanPeriod)))},
+		},
+		{
+			name:          "both rescan keys are kept",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackRescan(rescanWindow, rescanPeriod)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withRescan(rescanWindow, rescanPeriod)))},
+		},
+		{
+			// No cross-key rule binds the rescan keys: a window past the
+			// thread horizon and a period longer than the window load.
+			name: "rescan_window past the horizon and rescan_period past the window are accepted",
+			fixture: testkit.ConnectorsSlack(testkit.SlackThreadHorizon(horizon),
+				testkit.SlackRescan(horizon+time.Nanosecond, horizon+2*time.Nanosecond)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(func(s *config.SlackInstanceConfig) {
+				s.ThreadHorizon, s.ThreadRereadWindow = horizon, horizon
+				s.RescanWindow, s.RescanPeriod = horizon+time.Nanosecond, horizon+2*time.Nanosecond
+			}))},
 		},
 		{
 			name:          "dm_include true is the default",
@@ -598,6 +639,18 @@ func connectorsInvalidCases() []testkit.ConnectorsFixture {
 			fixtures = append(fixtures, f)
 		}
 	}
+	// The rescan-key variants, likewise. The unknown-key one (a
+	// rescan_window on a jsonl entry) leaves the key name unplanted, but
+	// an unknown key's name is not echoed either.
+	for _, f := range testkit.AllConnectorsInvalidSlackRescanFixtures() {
+		if listed[f.Name] {
+			continue
+		}
+		if f.Problem == config.ConnectorsConfigUnknownKey {
+			f.Planted = append(append([]string(nil), f.Planted...), keyRescanWindow)
+		}
+		fixtures = append(fixtures, f)
+	}
 	return append(append(fixtures,
 		invalid("missing-name", config.ConnectorsConfigRequiredKeyMissing, entryKey(0, keyName),
 			testkit.ConnectorsSpec{Instances: one(testkit.ConnectorsInstanceSpec{Kind: jsonl, Path: src})}, src),
@@ -733,15 +786,61 @@ func slackInvalidCases() []testkit.ConnectorsFixture {
 		},
 	}
 	cases = append(cases, slackDMInvalidCases(invalid, entry)...)
-	// The rescan keys of a later Epic are unknown keys; the key name is
-	// not echoed, as for any unknown key.
-	for _, key := range laterEpicSlackKeys {
-		cases = append(cases, invalid("slack-later-key-"+key, config.ConnectorsConfigUnknownKey, keyInstances+"[0]",
-			entry(func(e *testkit.SlackInstanceSpec) {
-				e.Extra = []testkit.ConnectorsField{quotedField(key, fakeslack.UserBot)}
-			}), key, fakeslack.UserBot))
-	}
+	cases = append(cases, slackRescanInvalidCases(invalid, entry)...)
 	return cases
+}
+
+// slackRescanInvalidCases are the rescan-key rows (rescan_window,
+// rescan_period) the testkit variants do not cover (those are a
+// malformed rescan_window, a zero and a negative rescan_period, and
+// rescan_window on a jsonl entry), built with slackInvalidCases'
+// invalid and entry helpers. Between them every refused class of both
+// keys has a row: malformed, zero, negative, empty and a wrong type,
+// and each key on a jsonl entry.
+func slackRescanInvalidCases(
+	invalid func(string, config.ConnectorsConfigProblem, string, []testkit.SlackInstanceSpec, ...string) testkit.ConnectorsFixture,
+	entry func(func(*testkit.SlackInstanceSpec)) []testkit.SlackInstanceSpec,
+) []testkit.ConnectorsFixture {
+	rescan := func(window, period string) []testkit.SlackInstanceSpec {
+		return entry(func(e *testkit.SlackInstanceSpec) { e.RescanWindow, e.RescanPeriod = window, period })
+	}
+	raw := func(field testkit.ConnectorsField) []testkit.SlackInstanceSpec {
+		return entry(func(e *testkit.SlackInstanceSpec) { e.Extra = []testkit.ConnectorsField{field} })
+	}
+	rw, rp := entryKey(0, keyRescanWindow), entryKey(0, keyRescanPeriod)
+	zero := testkit.ConnectorsPlantZeroDuration
+	negative := testkit.ConnectorsPlantNonPositiveDuration
+	malformed := testkit.ConnectorsPlantMalformedDuration
+	// listed is the planted rescan value as a one-entry list: a wrong
+	// type for a duration.
+	listed := "[" + strconv.Quote(testkit.ConnectorsPlantSlackRescanValue) + "]"
+
+	return []testkit.ConnectorsFixture{
+		invalid("slack-rescan-window-zero", config.ConnectorsConfigNonPositiveDuration, rw, rescan(zero, ""), zero),
+		invalid("slack-rescan-window-negative", config.ConnectorsConfigNonPositiveDuration, rw, rescan(negative, ""), negative),
+		invalid("slack-rescan-window-empty", config.ConnectorsConfigEmptyValue, rw, raw(testkit.ConnectorsField{Key: keyRescanWindow})),
+		invalid("slack-rescan-window-not-scalar", config.ConnectorsConfigWrongType, rw,
+			raw(testkit.ConnectorsField{Key: keyRescanWindow, Value: listed}), testkit.ConnectorsPlantSlackRescanValue),
+		invalid("slack-rescan-period-malformed", config.ConnectorsConfigMalformedDuration, rp, rescan("", malformed), malformed),
+		invalid("slack-rescan-period-empty", config.ConnectorsConfigEmptyValue, rp, raw(testkit.ConnectorsField{Key: keyRescanPeriod})),
+		invalid("slack-rescan-period-not-scalar", config.ConnectorsConfigWrongType, rp,
+			raw(testkit.ConnectorsField{Key: keyRescanPeriod, Value: listed}), testkit.ConnectorsPlantSlackRescanValue),
+		// A valid rescan_window does not hide a bad rescan_period.
+		invalid("slack-rescan-period-zero-beside-window", config.ConnectorsConfigNonPositiveDuration, rp,
+			rescan(testkit.ConnectorsSlackRescanWindow.String(), zero), zero),
+		// rescan_period on a jsonl entry is an unknown key, reported at
+		// the entry (the testkit variant covers rescan_window); the key
+		// name is not echoed, as for any unknown key.
+		{
+			Name: "jsonl-rescan-period-key",
+			Data: testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{{
+				Name: testkit.ConnectorsInstanceWork, Kind: config.ConnectorKindJSONL, Path: testkit.ConnectorsPlantSourcePath,
+				Extra: []testkit.ConnectorsField{quotedField(keyRescanPeriod, testkit.ConnectorsPlantSlackRescanValue)},
+			}}}.Render(),
+			Problem: config.ConnectorsConfigUnknownKey, Key: keyInstances + "[0]",
+			Planted: []string{keyRescanPeriod, testkit.ConnectorsPlantSlackRescanValue, testkit.ConnectorsPlantSourcePath},
+		},
+	}
 }
 
 // slackDMInvalidCases are the DM-key rows the testkit variants do not
@@ -898,8 +997,21 @@ var connectorsLineMarkers = map[string]string{
 	"slack-reread-over-horizon-second-entry": keyThreadRereadWindow, // the second entry's D
 	"slack-path-key":                         keyPath + ":",
 	"slack-key-on-jsonl-entry":               keyTokenKey + ":",
-	"slack-later-key-rescan_window":          "rescan_window",
-	"slack-later-key-rescan_period":          "rescan_period",
+
+	// Rescan-key rows: the testkit variants, then slackRescanInvalidCases.
+	"slack-rescan-window-malformed":          keyRescanWindow,
+	"slack-rescan-period-zero":               keyRescanPeriod,
+	"slack-rescan-period-negative":           keyRescanPeriod,
+	"jsonl-rescan-key":                       keyRescanWindow + ":",
+	"slack-rescan-window-zero":               keyRescanWindow,
+	"slack-rescan-window-negative":           keyRescanWindow,
+	"slack-rescan-window-empty":              keyRescanWindow,
+	"slack-rescan-window-not-scalar":         keyRescanWindow,
+	"slack-rescan-period-malformed":          keyRescanPeriod,
+	"slack-rescan-period-empty":              keyRescanPeriod,
+	"slack-rescan-period-not-scalar":         keyRescanPeriod,
+	"slack-rescan-period-zero-beside-window": keyRescanPeriod,
+	"jsonl-rescan-period-key":                keyRescanPeriod + ":",
 
 	// DM-key rows: the testkit variants, then slackDMInvalidCases.
 	"slack-dm-bots-add-user-id":              testkit.ConnectorsPlantSlackUserID,

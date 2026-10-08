@@ -18,8 +18,9 @@ exist:
   refused ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)), how serve runs every enabled instance and how their
   health decides the ingest path in status (§1j), the Slack
   connector's access, Web API client, pacing, conversation listing,
-  channel history, backfill and thread tracking, posters, attribution,
-  membership and mention rendering, and the connectors'
+  channel history, backfill and thread tracking, the trailing rescan,
+  posters, attribution, membership and mention rendering, and the
+  connectors'
   base-URL override (§1k), and connector ingest
   during an upgrade window (§7.1).
 - **The legacy Slack paths.** The Slack Socket Mode tail, its
@@ -37,7 +38,9 @@ loud:
   reports only the present; the cycle order and why it is that order;
   what the backfill budget bounds; why re-delivering a message is
   harmless; how a connector edit is detected and why the optional
-  render step never turns a rename into one; what each error class
+  render step never turns a rename into one; how a connector whose
+  source never states a delete gets one applied, and which stored items
+  such a delete can reach; what each error class
   means and how far a failure reaches; what thread key a message gets
   and why a root stored before its replies is re-keyed without being
   edited; where `connectors.yaml` lives and when it is read, how its
@@ -59,8 +62,13 @@ loud:
   why it polls, how fast it may call each method and what a 429 does,
   which conversations it lists, how it backfills a channel and follows
   its threads, what each later cycle emits and why it never
-  re-delivers a fetched message, which replies it does not track (the
-  horizon gap) and why, where poster names come from and what a full
+  re-delivers a fetched message, which part of the thread horizon it
+  re-reads every cycle and which once per rescan period, and within
+  what bound a late reply becomes findable, which replies it does not
+  track (the horizon gap) and why, how the trailing rescan detects an edit or a
+  delete inside its window, when each is reflected, why older ones
+  never are and what the rescan does to the fetched count and the
+  request counts, where poster names come from and what a full
   poster refresh costs, who authors a bot's message or one with no
   author, how membership is read, how a mention is rendered and when
   it is rendered again, and how a test points a served instance at a
@@ -156,6 +164,42 @@ older than a time; the runner records both with the page's cursor
 ([Cursors and catch-up](#cursors-and-catch-up)). The marks record what
 recall fetched, not the source's history, so the connector still
 keeps none.
+
+**Presence reports (optional).** A source that never states a delete
+(a polling source learns of one only by the message's absence) can
+still have its deletes applied. A connector that has just read a
+range of one conversation completely may attach an
+`ingest.PresenceReport` for it to the page, in `FetchResult.Presence`.
+A report says which messages are in the range now:
+
+- **A range is top level or one thread's.** A top-level range
+  (`ThreadRootID` empty) covers the conversation's messages within
+  `[From, To]`, both bounds included, that reply to no other message:
+  roots in, replies out. A thread range (`ThreadRootID` set) covers
+  that root's replies within `[From, To]`, the root itself out. A
+  thread the source no longer has is reported with no present ID.
+- **The present set omits skipped messages.** `Present` lists the
+  native IDs of every message of the range the connector would emit.
+  A message it skips is left out, so its stored item, if any, is
+  deleted. An ID outside the range, or of the other kind, protects
+  nothing and harms nothing.
+- **Only a range read whole, at the bounds asked for.** The page that
+  carries a report has read every message of its range, and `From` and
+  `To` are the bounds the connector asked its source for, never the
+  time the report is applied. A connector that read a range over
+  several pages reports it with the page that completes it, or splits
+  it into ranges each read whole.
+- **Core decides the deletes, with window discipline.** Core deletes
+  every stored item of the instance, the conversation and the range's
+  kind that lies inside the range and is not named, through the
+  message path's delete; an item outside the range is never a
+  candidate ([Presence-derived deletes](#presence-derived-deletes)).
+  The connector never sees the store and keeps no history: it reports
+  the present, as every output does (§1.3).
+
+A connector whose source states its deletes, or that never re-reads a
+range, sets none. The rules are in the `PresenceReport` comment in
+[`connector.go`](../../internal/ingest/connector.go).
 
 **Selection view (optional).** A connector that decides which
 conversations to include from `recall`'s own membership data may
@@ -950,9 +994,12 @@ interpreted by `recall`. After a page, core stores its cursor
 page is stored, and marks backfill complete when the page reports
 `CaughtUp`. The page's thread marks and thread-state pruning (§1.1)
 are recorded in the same transaction, so a mark never moves without
-its replies stored. A failed page, or one the ingest gate refuses,
-leaves the cursor and every mark where they were, and the page is
-fetched again next cycle.
+its replies stored. The page's presence reports (§1.1) are applied
+after its messages are stored and before its cursor is recorded. A
+failed page, or one the ingest gate refuses, leaves the cursor and
+every mark where they were, and the page is fetched again next cycle;
+a report applied with a page whose cursor was then not recorded is
+applied again with the page, and deletes nothing more.
 
 After any outage, whether of serve, a sidecar, or an upgrade window,
 the next cycles resume from the stored cursors and ingest everything
@@ -1029,6 +1076,52 @@ raw text's hash must be kept. The legacy gap-repair path compares
 hashes computed on the fly instead; see
 [§4.5](#45-edit-detection--hash-based-reconciliation-legacy-gap-repair-no-persisted-hash).
 
+### Presence-derived deletes
+
+The runner hands each presence report of a stored page (§1.1) to
+`ConnectorInstance.ApplyPresence`
+([`internal/core/connector_presence.go`](../../internal/core/connector_presence.go)),
+after every message of the page is stored and before its cursor is
+recorded. The decision is generic: core knows only the range, the
+conversation, the thread key each item was stored with
+([Thread keys](#thread-keys)) and the instance's external-ID
+composition, and has no source-specific code.
+
+- **Candidates are inside the range only.** A candidate is a connector
+  item of the instance and the report's conversation (never a legacy
+  item) whose stored time lies inside `[From, To]`. For a top-level
+  report it is an item that is no reply (no thread key, or its own
+  message ID as thread key); for a thread report, an item whose
+  thread key is the report's root, other than the root. Items in other
+  conversations or instances, outside the range, or under another
+  root are never touched, however the report was built.
+- **Whole seconds.** Item times are stored at whole seconds, so an item
+  counts as inside only when its whole second is. An item whose second
+  straddles a bound is left alone, never deleted. A connector whose
+  source times are finer starts `From` on a whole second and ends `To`
+  one nanosecond before one, so no message of the range is left out.
+- **The absent are deleted through the message path.** A candidate the
+  report does not name is deleted exactly like a `MessageDelete`
+  ([The message path](#the-message-path)): one delete-propagate row
+  and the conversation's fetched count − 1, in one transaction, and
+  nothing when a delete is already recorded for the item. A repeated
+  report therefore changes nothing. The runner counts the deletes in
+  the cycle report (`PresenceDeleted`).
+- **Gated like a message.** A report is a message emission: core
+  checks the ingest gate before it reads anything and again before
+  each delete (§7.1). A refused report deletes nothing more; each
+  delete already recorded is complete, and the connector reports the
+  range again later.
+- **Refused like a message.** A report with an invalid conversation,
+  root or present ID, a missing bound or `From` after `To` is
+  `malformed_source` and deletes nothing; a report for a conversation
+  that is not included is refused (`core.ErrConversationNotIncluded`).
+  A failed report fails its page as a message does
+  ([Errors and isolation](#errors-and-isolation)).
+
+The candidates are read through a read-only store query
+(`store.ConnectorItemsInRange`); there is no schema of its own.
+
 ### Errors and isolation
 
 A failure in one conversation never stops other conversations, and a
@@ -1045,10 +1138,10 @@ own runner, and `RunAll` runs them independently. Serve does not use
 | A cycle condition (`CycleCondition`, §1.1)                                 | The instance's health state, the condition's class and detail, unless an instance-wide failure or `backfilling` outranks it (under `backfilling` its detail is still recorded). | None: the cycle is still successful.                                  |
 | `Membership` with no report, or an invalid membership report               | That conversation's snapshot: a failed attempt with its class. Membership rows unchanged.                                                | Other conversations continue.                                         |
 | `Membership` with a partial report                                         | The report's rows, as for a successful report. That conversation's snapshot: a failed attempt with its class; the last successful snapshot time and completeness unchanged. | Other conversations continue.                                         |
-| `Fetch`, an invalid message, a render-step error, or a store failure while storing a page | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
+| `Fetch`, an invalid message, a render-step error, a failed presence report, or a store failure while storing a page | That conversation's last error class in its ingest state. The cursor does not move.                                                      | That conversation is skipped for the rest of the cycle; others continue. |
 
-A message whose conversation ID differs from the conversation being
-fetched is `malformed_source`.
+A message or presence report whose conversation ID differs from the
+conversation being fetched is `malformed_source`.
 
 **Health.** Each instance has one health row (`connector_health`,
 §1c). Its state is the first that applies, in this order:
@@ -1879,6 +1972,11 @@ For each enabled instance, sorted by name, status shows:
   serve restart the one-shot `recall status` shows the new values while
   serve's `recall_status` still shows, and serve still runs with, the
   old ones, exactly as for the enabled set (D37);
+- **rescan window and period**, for an instance whose kind runs a
+  trailing rescan ([The trailing rescan](#the-trailing-rescan)): its
+  `rescan_window` and `rescan_period`, read from the configuration
+  (`config.ConnectorInstanceConfig.RescanWindows`) exactly as the
+  thread windows are, and shown to every caller;
 - **request counts** per source method, admin only: the requests in
   the last 60 minutes and the busiest single minute
   ([Request accounting](#request-accounting)), read from
@@ -1890,7 +1988,7 @@ For each enabled instance, sorted by name, status shows:
   row, so one read sees one write.
 
 An enabled instance with no health row yet shows its name, and its
-thread windows and request counts when it has them.
+thread windows, rescan settings and request counts when it has them.
 
 The block carries no conversation or member identity, and no poster
 identity except the DM-list warning's poster IDs. Every caller sees the
@@ -2033,7 +2131,11 @@ The connector lists the allowlisted channels and the token owner's
 1:1 DMs with qualifying bots
 ([Which DMs are included](#which-dms-are-included)), reads their
 history and threads
-([Channel history](#channel-history-the-walk)), reports posters from
+([Channel history](#channel-history-the-walk)), re-reads their newest
+stretch for edits and deletes
+([The trailing rescan](#the-trailing-rescan)), follows the threads
+older than D once per rescan period when D is below the horizon
+([The older band](#the-older-band-the-q32-fallback)), reports posters from
 `users.info` and `bots.info` ([Posters and the
 directory](#posters-and-the-directory)), reads membership from
 `conversations.members` ([Membership from
@@ -2044,8 +2146,8 @@ renders user mentions through the contract's render step
 ### Configuration
 
 The `slack` kind's keys (`channels`, `token_key`, `thread_horizon`,
-`thread_reread_window`, `dm_include`, `dm_bots_add`, `dm_bots_only`)
-are checked by the same loader and error rules as every other key
+`thread_reread_window`, `rescan_window`, `rescan_period`, `dm_include`,
+`dm_bots_add`, `dm_bots_only`) are checked by the same loader and error rules as every other key
 (§1h). Their invariants:
 
 - **One native-ID rule.** Each `channels` entry must pass
@@ -2065,7 +2167,14 @@ are checked by the same loader and error rules as every other key
   secret. The secrets file's own parser ignores keys it does not use,
   which is why these checks live in `connectors.yaml`'s loader.
 - **`thread_reread_window` never exceeds `thread_horizon`.** Both are
-  positive; the window defaults to the effective horizon.
+  positive; the window defaults to the effective horizon. A shorter
+  window moves the part of the horizon older than it to a once-per-period
+  re-read ([The older band](#the-older-band-the-q32-fallback)).
+- **The rescan keys stand alone.** `rescan_window` (default 7 days,
+  `config.DefaultSlackRescanWindow`) and `rescan_period` (default 15
+  minutes, `config.DefaultSlackRescanPeriod`) are positive durations
+  bounded by no other key. Serve always gives the connector both, so
+  every served Slack instance runs the rescan.
 
 Each rule is reported with its problem kind and key, and none echoes a
 value (§1h). Five kinds are specific to these rules: a malformed
@@ -2075,12 +2184,14 @@ invalid `token_key` name is `malformed_token_key`, a `token_key`
 naming the admin key is `token_key_is_admin_key`, and a window longer
 than the horizon is `reread_window_over_horizon`. The rest use the
 generic kinds: an absent or empty `token_key` is
-`required_key_missing`; a bad `thread_horizon` or
-`thread_reread_window` is `malformed_duration` or
-`non_positive_duration`; a DM key with no value is `empty_value`; and
-a `dm_include` that is not a boolean, a DM list that is not a list or
-an entry that is not a string is `wrong_type`. The DM keys in a
-`jsonl` entry are `unknown_key`.
+`required_key_missing`; a bad `thread_horizon`,
+`thread_reread_window`, `rescan_window` or `rescan_period` is
+`malformed_duration` or `non_positive_duration`; a DM key or one of
+these four duration keys with no value is `empty_value`; a duration
+key that is not a scalar is `wrong_type`; and a `dm_include` that is
+not a boolean, a DM list that is not a list or an entry that is not a
+string is `wrong_type`. The DM keys and the rescan keys in a `jsonl` entry are
+`unknown_key`.
 
 ### The connector app
 
@@ -2416,7 +2527,10 @@ a **walk** over history, newest first
   and is never stored, because it need not survive a restart.
 - **The cursor is the walk.** The stored cursor is versioned JSON
   holding the conversation's high-water mark (the newest history `ts`
-  recall has fetched), the walk's bounds and the threads still queued.
+  recall has fetched), the walk's bounds and the threads still queued,
+  and any trailing rescan or older-band re-read in progress
+  ([The trailing rescan](#the-trailing-rescan),
+  [The older band](#the-older-band-the-q32-fallback)).
   The runner stores it only after the step's messages are stored
   (§1d), so a restart resumes the walk with no gap; a step stored
   without its cursor is fetched again, and idempotent re-delivery
@@ -2475,8 +2589,12 @@ activity, but emits only messages recall has not fetched:
   itself), unless the root's mark already covers it.
 
 The per-cycle path never re-delivers a message recall has fetched, so
-a source edit or delete of a fetched message is not seen by this path,
-and no other connector path re-delivers fetched messages.
+a source edit or delete of a fetched message is not seen by this path;
+the trailing rescan is the path that re-delivers fetched messages to
+detect edits and deletes ([The trailing rescan](#the-trailing-rescan)).
+The older band re-delivers only incidentally, in two narrow cases core
+takes as `unchanged`
+([The older band](#the-older-band-the-q32-fallback)).
 Rationale: edit and delete semantics then live in one place, a top-level
 edit inside D is never counted twice, and no cycle hashes D's worth of
 messages.
@@ -2484,7 +2602,10 @@ messages.
 **D and the horizon.** `thread_horizon` defaults to 30 days, and D
 defaults to the effective horizon and never exceeds it (the loader
 refuses a longer window, [Configuration](#configuration)). At the
-defaults every thread inside the horizon is followed every cycle.
+defaults every thread inside the horizon is followed every cycle. With
+D below the horizon, the pass follows the threads inside D and the
+part of the horizon older than D is followed once per `rescan_period`
+([The older band](#the-older-band-the-q32-fallback)).
 
 ### Thread state: the mark
 
@@ -2529,15 +2650,213 @@ fetched in that thread.
 ### The horizon gap
 
 After the backfill, a new reply to an already-fetched parent older
-than D is **not tracked**: no pass fetches that parent's thread, and
-once the parent is older than the horizon its thread state is pruned. Such a reply
+than the horizon is **not tracked**: no pass fetches that parent's
+thread (the pass follows the threads inside D), no older-band re-read
+reaches it (the band follows those between D and the horizon,
+[The older band](#the-older-band-the-q32-fallback)), and its thread
+state is pruned. Such a reply
 reaches recall only if it is also sent to the channel, where it
 appears in history. This is an accepted invariant, not a defect:
 Slack reports a thread's new activity only on the parent's history
 entry, so following every old thread would mean re-reading the whole
-history every cycle, a request cost that grows without bound. The
-horizon bounds each cycle's reads to the newest D, and backfill still
+history, a request cost that grows without bound. D bounds each
+cycle's reads and the horizon each period's, and backfill still
 fetches every thread's replies once, whatever the parent's age.
+
+### The trailing rescan
+
+The per-cycle path never re-delivers a fetched message, so it never
+sees an edit or a delete. The trailing rescan does, for messages and
+thread replies posted inside `rescan_window`
+([`slackconn/rescan.go`](../../internal/ingest/slack/slackconn/rescan.go)).
+
+- **What it re-reads.** The conversation's history over one range:
+  from the start of the window (the rescan's start minus
+  `rescan_window`, rounded up to a whole second) to one minute before
+  the rescan began, on a whole second. Then the replies inside the
+  same range of every thread whose root is inside the thread horizon
+  and either has thread state whose latest fetched reply is inside the
+  window (parents older than the window included) or was found by the
+  rescan's own history pages (a tombstoned parent included). A thread
+  whose root is beyond the horizon is skipped.
+- **How often, and where in the cycle.** Each included conversation,
+  channels and included DMs alike, is rescanned once per
+  `rescan_period`, measured from the start of its last rescan that
+  ended, on the injected clock. A due rescan runs in the cycle's
+  polling step (§1d), right after that conversation's steady-state
+  pass, as further `Fetch` steps of the same conversation: one step is
+  one history page or one thread's replies, and the last step reports
+  `CaughtUp`. A conversation still backfilling is never rescanned; its
+  first rescan follows its first steady-state pass. With D below the
+  horizon the older-band re-read shares this schedule: it starts with
+  each rescan and its steps run first, then the rescan's own, which it
+  leaves unchanged ([The older band](#the-older-band-the-q32-fallback)).
+- **The schedule is in memory; the progress is in the cursor.** The
+  first rescan after the process starts is due at each conversation's
+  first steady-state pass, so a restart only brings the next rescan
+  sooner, never later. A rescan in progress is held in the stored
+  cursor, so one cut short by a restart or a failed step is finished
+  in a later cycle, whatever the schedule says.
+- **Edits are decided by the raw-text hash.** Every message and reply
+  the rescan reads that the connector does not skip is re-delivered,
+  and core decides
+  ([Connector edit detection](#connector-edit-detection)): an
+  unchanged one queues nothing, a changed one is one edit-propagate
+  row, and one `recall` does not hold is stored as new. A changed
+  message is rendered again with the names current then; an unchanged
+  one never is ([Mentions](#mentions)).
+- **Deletes are decided by absence.** Each range the rescan has read
+  completely goes with its page as a presence report (§1.1). A range,
+  top-level or thread, is read completely only when Slack answers
+  `has_more` false and no `next_cursor`; a `has_more` false answer
+  that carries a cursor is followed. Every
+  history page reports the whole seconds it has read completely as a
+  top-level range, and every thread reports its replies inside the
+  window as that root's thread range. Core deletes the stored items of
+  the range the report does not name
+  ([Presence-derived deletes](#presence-derived-deletes)). A parent
+  deleted while it has replies, which Slack keeps as a tombstone, is
+  skipped, so it is absent from its top-level range: its item is
+  deleted and its replies are kept. A thread Slack no longer has
+  (`thread_not_found`) is an empty thread range, so its stored replies
+  inside the window are deleted; it is not a conversation error.
+- **An interrupted pass derives no deletes.** A step that fails (an
+  error, a gate refusal, a page core could not store) reports nothing
+  and is done again in a later cycle, and a thread whose paging ends
+  early reports no range. Slack's `ratelimited` answer interrupts a
+  step; an HTTP 429 is waited out inside the call
+  ([One client, counted and paced](#one-client-counted-and-paced)).
+- **The fetched count.** Each delete takes the conversation's fetched
+  count down once, like any delete, so the count stays the messages
+  fetched and not since seen deleted (§1c). A re-delivered message
+  adds nothing to it.
+- **When a change is reflected.** An edit or delete inside the window
+  is reflected within about one `rescan_period` plus one
+  `cycle_interval`, 17 minutes at the defaults. That is the shape of
+  the schedule: a rescan is due a period after the last one started,
+  and a due rescan waits for the conversation's next steady-state
+  pass, which comes once per cycle. The range ends one minute before
+  the rescan began, so a message posted while the rescan reads (Slack's
+  clock a little behind `recall`'s, or a message reaching history
+  late) is never inside a reported range; the per-cycle path fetches
+  it, and the next rescan covers it.
+- **Its cost is counted and its emissions gated.** Every request goes
+  through the counted, paced client and appears in the per-method
+  counts ([One client, counted and paced](#one-client-counted-and-paced),
+  [Request accounting](#request-accounting)). Its messages and
+  presence reports pass the ingest gate like any other (§7.1).
+- **Its timing is proven hermetically.** The schedule and the ranges
+  are read on the connector's injected clock, so tests drive them with
+  the fake Slack and a test clock, never by waiting.
+
+Unlike the legacy tail's gap repair
+([§4.6](#46-delete-detection--external-id--window-discipline)), which
+runs at every reconnect over the gap since its high-water mark and
+decides deletes itself from a store lister, the rescan runs on a
+schedule over a fixed trailing window, and core decides its deletes
+from presence reports, so the connector never sees the store.
+
+**Gaps, accepted.**
+
+- **Edits and deletes older than the window are never picked up.**
+  Re-reading the whole history every period would cost requests
+  without bound; the window bounds the rescan's cost, as D bounds the
+  per-cycle path's.
+- **Replies under a parent beyond the horizon are never rescanned**,
+  the same limit as [The horizon gap](#the-horizon-gap).
+- **A second full of messages is never reported.** When one second
+  holds as many history messages as a page (200), no history page
+  reads that second completely, so it is in no reported range and a
+  delete inside it is missed.
+- **A page with more to read but nothing in bounds ends the history
+  pass.** When a history page says Slack has more (`has_more` true, or
+  a `next_cursor`) but returns no message inside the page's bounds,
+  the rescan's history pass ends with no presence report for the part
+  not yet read, so a delete there is missed until the next rescan
+  reads it again. Ranges reported by earlier pages still stand, and
+  the thread pass still runs.
+
+Nothing is ever deleted wrongly.
+
+### The older band: the Q32 fallback
+
+When D is below the horizon, each cycle's pass re-reads only the
+newest D, and the rest of the horizon, the **older band**, is re-read
+the same way once per `rescan_period`
+([`slackconn/band.go`](../../internal/ingest/slack/slackconn/band.go)).
+**Lag gives way, never coverage**: lowering D makes each cycle cheaper,
+every thread inside the horizon stays followed, and only the latency
+for a thread older than D changes, from one cycle to one rescan
+period plus one cycle.
+
+| A new reply to an already-fetched parent | Becomes findable |
+|---|---|
+| inside D | within one `cycle_interval` (the pass) |
+| between D and the horizon | within one `rescan_period` plus one `cycle_interval`, about 17 minutes at the defaults (the band) |
+| beyond the horizon | never, unless it is also sent to the channel ([The horizon gap](#the-horizon-gap)) |
+
+- **Inert by default.** D defaults to the horizon, so there is no band
+  and no extra request until an operator lowers D; D never exceeds the
+  horizon ([Configuration](#configuration)). A band left in a cursor
+  written under a shorter D is dropped at the next pass once D equals
+  the horizon.
+- **What it re-reads.** History between the start of the horizon and
+  the start of D, both exclusive and measured when the band began,
+  newest first, paged like every walk
+  ([Channel history](#channel-history-the-walk)); then the replies of
+  every parent there whose `latest_reply` moved past its thread mark,
+  or that has replies and no mark (a message that gained its first
+  reply after it was fetched). A parent whose `latest_reply` has not
+  moved costs no `conversations.replies` request. Its history paging
+  ends as the rescan's does: when Slack reports no more by both
+  `has_more` and `next_cursor`, or on a page with more to read and no
+  message inside its bounds.
+- **What it emits.** Only messages recall has not fetched, by the
+  pass's emission rule ([Each later cycle](#each-later-cycle-the-newest-d)):
+  a history page emits nothing, because the pass before it has read
+  back to the high-water mark, and a thread step emits the replies
+  newer than the mark and moves the mark after they are stored
+  ([Thread state: the mark](#thread-state-the-mark)). It sends no
+  presence report and does not look for edits, so edits and deletes
+  are the trailing rescan's, inside `rescan_window`. It re-delivers a
+  fetched message in two cases only: a reply also sent to the channel
+  under a root in the band, which the pass emitted without moving the
+  root's mark, comes again with its thread; and a resumed band
+  re-fetches threads below the current horizon (next bullet). Core
+  takes such a copy as `unchanged`: no edit work and no change to the
+  fetched count (an edit made since is applied as an edit).
+- **When it runs.** On the trailing rescan's per-conversation schedule
+  ([The trailing rescan](#the-trailing-rescan)): it starts with each
+  due rescan, after the conversation's steady-state pass, and its steps
+  run before the rescan's. Never during backfill. Serve always runs the
+  rescan, so every served instance with D below the horizon re-reads
+  its band. Rationale for the order: when D is shorter than
+  `rescan_window`, the rescan re-delivers a new reply in the band but
+  moves no mark, so a band run after it would fetch that reply again;
+  run first, the band moves the mark.
+- **A failed step resumes, with its bounds.** A step that fails (an
+  error, Slack's `ratelimited`, an auth failure, a gate refusal, a page
+  core could not store) leaves the stored cursor unchanged; the band
+  resumes in the next cycle after that cycle's pass, whatever the
+  schedule says, and keeps the bounds it began with, so it may read
+  below the current horizon: by one cycle or so, or, after a restart
+  that follows downtime, by as much as the downtime (at most the
+  horizon minus D). That cycle's pass has already pruned the marks of
+  the parents there, so the band re-fetches their whole threads and
+  stores marks that the next pass prunes again; the replies are
+  re-deliveries core takes as `unchanged`. The runner's per-conversation
+  isolation keeps the failure to that conversation (§1d).
+- **Its cost is counted.** Every request goes through the counted,
+  paced client and appears in the per-method counts
+  ([One client, counted and paced](#one-client-counted-and-paced),
+  [Request accounting](#request-accounting)).
+- **Recall never tunes itself.** Nothing changes D, the horizon or the
+  pacing on its own. A configuration whose re-reads exceed the request
+  budget still runs, paced to the floor, and blocks nothing; the
+  operator measures the fit from the counts. Status shows the horizon
+  and D for every caller
+  ([Health is durable state](#health-is-durable-state)); there is no
+  separate flag for the band.
 
 ### Posters and the directory
 
@@ -2700,12 +3019,16 @@ written
   mentioned poster therefore causes no edit, no re-render and no
   lookup; the stored text keeps the name at rendering time, while the
   poster's names accrue as usual (§1e).
-- **A mention left raw stays raw.** Core renders a message again, with
-  the names current then, whenever a connector delivers it with changed
-  raw text. The Slack connector never re-delivers a message it has
-  already fetched ([Each later cycle](#each-later-cycle-the-newest-d)),
-  so a Slack message is rendered once and a mention left raw then is
-  never retried.
+- **Re-rendered only when the raw text changes.** A source edit
+  renders the message again, with the names current then, and retries
+  any mention left raw. The per-cycle path never re-delivers a fetched
+  message ([Each later cycle](#each-later-cycle-the-newest-d)), so such
+  an edit reaches the render step through the trailing rescan
+  ([The trailing rescan](#the-trailing-rescan)), while the message is
+  inside `rescan_window`. The older band can also, rarely, re-deliver a
+  fetched reply, and an edit made since is applied as an edit
+  ([The older band](#the-older-band-the-q32-fallback), D75). A mention
+  left raw in a message that is never edited stays raw.
 
 ### The base-URL override
 
@@ -3194,7 +3517,9 @@ differently.
   do nothing: no page is fetched, no message is stored and no cursor
   moves. If the window opens part-way through a page, core refuses
   the next message before any store read or write, the page's cursor
-  is not stored, and the cycle emits no more messages.
+  is not stored, and the cycle emits no more messages. A presence
+  report is gated the same way, so no delete is derived from it during
+  the window ([Presence-derived deletes](#presence-derived-deletes)).
 - **Catch-up afterwards comes from the cursors.** Once the window
   ends, the next cycles resume from the stored cursors. A page cut
   short by the window is fetched again, and idempotent re-delivery
@@ -3288,12 +3613,12 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D47  | Connector items are indexed by (source, scope, thread key) with a partial index derived from the metadata (valid JSON with a thread key only), not a dedicated column (§1c, §1g). | Finding a root's stored replies is one index search, not a scan of the conversation, so a newest-first backfill is not quadratic; non-JSON metadata still inserts and the key has one write path. |
 | D48  | The Slack connector reads history as a walk: one `Fetch` is one history page with explicit timestamp bounds or one whole thread; the stored cursor is versioned JSON holding the high-water mark, the walk's bounds and the queued threads, never a Slack paging cursor (§1k). | A restart resumes with no gap and no duplicate; a backfill cycle overruns its budget by at most one thread. |
 | D49  | Backfill reads a conversation's full history and fetches every thread's replies, whatever the parent's age (§1k). | Everything Slack still holds is ingested once; the horizon limits only later tracking. |
-| D50  | The per-cycle path emits only messages recall has not fetched: top-level messages newer than the high-water mark (with their replies), replies newer than a root's mark for parents inside D whose `latest_reply` moved, and new channel-broadcast replies whose root is before D; it never re-delivers a fetched message (§1k). | Edit and delete semantics live in one place, no edit inside D is counted twice, and no cycle hashes D's worth of messages. |
+| D50  | The per-cycle path emits only messages recall has not fetched: top-level messages newer than the high-water mark (with their replies), replies newer than a root's mark for parents inside D whose `latest_reply` moved, and new channel-broadcast replies whose root is before D; it never re-delivers a fetched message, and the trailing rescan is the path that does, to detect edits and deletes (the older band's incidental re-deliveries aside, D75) (§1k). | Edit and delete semantics live in one place, no edit inside D is counted twice, and no cycle hashes D's worth of messages. |
 | D51  | A root's mark is the newest reply fetched, skipped replies included, or the parent's `latest_reply` when a fetch read the whole thread (or got `thread_not_found`) and found nothing that new, except when paging stopped early or `latest_reply` is past the request's `latest` bound; kept only for roots inside the horizon, and recorded by the runner with the page's cursor only after the page's messages are stored (§1c, §1k). | A gate refusal or crash never skips a reply, and a thread whose newest reply is skipped, deleted or no longer served is not re-fetched every cycle. |
 | D52  | `thread_reread_window` (D) defaults to the effective `thread_horizon` (30 days by default) and never exceeds it (§1k). | At the defaults every thread inside the horizon is followed every cycle; a longer window would read threads whose state is pruned. |
-| D53  | After backfill, a new reply to an already-fetched parent older than D is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history every cycle; the horizon bounds each cycle's reads. |
+| D53  | After backfill, a new reply to an already-fetched parent older than the horizon is not tracked, and thread state of roots older than the horizon is pruned: the horizon gap, an accepted invariant (§1k). Between D and the horizon, the older band follows such parents (D75). | Slack reports thread activity only on the parent's history entry, so tracking every old thread would mean re-reading full history; D bounds each cycle's reads and the horizon each period's. |
 | D54  | The only exclusion from the fetched count is the shared skip predicate in the legacy `mapping.go` (closed skip list and no-content rule); every other fetched message is emitted (§1k). | "Skipped" has one definition for both Slack paths, so fetched equals stored when nothing is lost. |
-| D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
+| D55  | The render step is an optional contract interface (`ingest.MessageRenderer`) that core, not the connector, invokes: only after the ingest gate admits a message, only when it is new or its raw-text hash changed; the hash stays on the raw text; an empty result keeps the default text and an error stores nothing (§1.1, §1d). | Re-deliveries (the trailing rescan's included) can never re-render or turn a rename into an edit, whatever the connector does; sources without derived text are untouched. |
 | D56  | Slack mentions are resolved before the message is stored: an unknown user is looked up through `users.info` inside the render step; only a failed lookup leaves the raw mention; a lookup with no answer at all fails the conversation's step so the page is fetched again (§1k). | A stored rendering changes only with the raw text, so an unresolved mention would otherwise stay unsearchable by name; an outage is retried instead of stored. |
 | D57  | Slack posters come from `users.info` and `bots.info` into an in-memory directory; a full refresh looks every known poster up again once per `poster_refresh_period` and is the only path for renames; any other lookup is made only for an ID new to the directory; a failed lookup is not repeated within a cycle, and a lookup with no answer at all fails the whole refresh so it is retried next cycle (§1k). | Steady-state cost is bounded by new IDs plus one lookup per known poster per period; an outage never drops posters or counts a refresh that did not happen. |
 | D58  | A Slack message's author is its `user` when set, else its bot's user when `bots.info` reports one, else the bot ID; a message with neither is authored by the fixed native ID `unattributed`, stored and counted, never looked up; the author name at ingest is the directory's current name at emission (§1k). | Every non-skipped message is stored and none blocks its conversation; names never come from historical profiles embedded in messages. |
@@ -3309,3 +3634,8 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D68  | A connector that selects from `recall`'s membership data receives a read-only selection view (`ingest.SelectionView`) from the runner each cycle, built by core with the read path's fresh-membership predicate under the effective `membership_max_age` (§1.1). | Connectors never import the store, and a connector's selection and a caller's visible set can never judge freshness differently. |
 | D69  | The Slack connector includes a 1:1 DM of the token owner only when its partner is a fresh member of an allowlisted channel or on `dm_bots_add`, then on `dm_bots_only` when set, then has a true bot flag (unknown is not a bot); `users.info` is asked only about partners past the first condition, the stored flag first, once after each full poster refresh, and a selection lookup never creates a poster; any other DM is never listed and leaves no record (§1k). | Bots get their DMs with the owner indexed and visible to the two parties, while a human partner is never looked up and no human, group or bot-to-bot DM is read or recorded. |
 | D70  | A connector's operator-list exclusions (`ingest.ListExclusionReporter`; for Slack, the bots `dm_bots_only` leaves out whose DM would otherwise be included) are stored per instance in `connector_list_exclusions` (014) with the cycle's health, replaced only after a successful, recorded listing and cleared when empty; status shows the warning and count to every caller and the poster IDs to admin only (§1c, §1d, §1j, §1k). | The operator learns that a list is hiding bots that would otherwise qualify, durably and identically on both surfaces, without a non-admin caller learning which DMs exist; a failed listing never clears a true warning, and no record is created for a left-out partner. |
+| D71  | A connector whose source never states a delete attaches presence reports (`ingest.PresenceReport`) to the page that completes a range: a top-level or one thread's range with the IDs present now, skipped messages left out; core deletes, through the message path's delete and behind the ingest gate, only the instance's items of that conversation and kind whose whole stored second lies inside the range and that the report does not name; the runner applies reports after the page's messages are stored and before its cursor (§1.1, §1d). | The connector still never sees the store or keeps history; an item outside a completely read range is never a candidate, a straddling second is never deleted, and a failed, refused or repeated report deletes nothing wrongly. |
+| D72  | The Slack connector's trailing rescan re-reads each included conversation's history over `rescan_window` (7 days by default), and the window's replies of roots inside the horizon whose latest fetched reply is in the window or that its pages found, once per `rescan_period` (15 minutes by default) per conversation, right after a steady-state pass and never during backfill; it re-delivers what it reads for the raw-text hash and reports each completely read range for deletes; its schedule is in memory and its progress in the cursor (§1k). | Edits and deletes inside the window are reflected within about a period plus a cycle, while the request cost stays bounded by the window; a restart only brings a rescan sooner, and an interrupted rescan derives no deletes and is finished later. |
+| D73  | Edits and deletes older than `rescan_window`, and replies under parents beyond the horizon, are never picked up; the rescan's ranges end one minute before it began (§1k). | Re-reading all history every period would cost requests without bound; the trailing minute keeps a message posted mid-read out of every reported range, so it is never deleted for being unread. |
+| D74  | Status shows each rescanning instance's `rescan_window` and `rescan_period` from its configuration to every caller, and omits them for an instance whose kind runs no rescan (§1j). | Every caller learns how far back edits and deletes are picked up and how soon, without any conversation being named. |
+| D75  | With `thread_reread_window` (D) below `thread_horizon`, the Slack connector re-reads the older band, the horizon older than D, once per `rescan_period` on the trailing rescan's per-conversation schedule, before the rescan's own steps: history over the band and the replies of every thread whose `latest_reply` moved past its mark or that has replies and no mark, emitting only unfetched messages and no presence report, save two harmless re-deliveries core takes as unchanged (a reply also sent to the channel that the pass emitted, and the threads a resumed band re-reads below the current horizon, whose marks the next pass prunes again); with D equal to the horizon (the default) there is no band and no extra request; recall never changes D, the horizon or the pacing (§1k). | Lag gives way, never coverage: a lowered D keeps every thread inside the horizon followed, a late reply between D and the horizon findable within a period plus a cycle; band first keeps the rescan's re-delivery the only one, and edits and deletes stay the rescan's alone. |

@@ -23,7 +23,8 @@ package availability_test
 // grace), auth, the error classes and backfilling that leave the ingest
 // path operational, two instances, precedence against the existing
 // conditions, the legacy tail reason, the health block's content (the
-// rate-limited flag, thread windows and request counts included), and
+// rate-limited flag, thread windows, rescan window and period and
+// request counts included), and
 // the reason text. Which instances reach the aggregator (enabled only)
 // and when the tail signal does not apply are decided in internal/serve
 // (connector_health_test.go); the block's wire shape is pinned in
@@ -816,6 +817,50 @@ func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T
 	// The flag on a recorded, fresh instance leaves the path operational.
 	if got := availability.AggregateConnectors(healthyStatus(), connResult(limited)).Ingest; got != operational {
 		t.Errorf("rate limited, fresh: Ingest = %+v, want operational", got)
+	}
+}
+
+// TestAggregateConnectors_RescanWindowAndPeriod pins the rescan fields
+// of the block (SR-5.4, SR-14.3): the configured rescan window and
+// period as Go durations, recorded health or not, each mapped on its
+// own, and neither for a record whose kind runs no rescan (zero).
+func TestAggregateConnectors_RescanWindowAndPeriod(t *testing.T) {
+	t.Parallel()
+	lastOK := connNow.Add(-time.Minute)
+	recorded := func(window, period time.Duration) availability.ConnectorHealthRecord {
+		rec := connRec(instWork, availability.ConnectorStateOK, time.Minute)
+		rec.RescanWindow, rec.RescanPeriod = window, period
+		return rec
+	}
+	unrecorded := func(window, period time.Duration) availability.ConnectorHealthRecord {
+		rec := unrecordedRec(instWork)
+		rec.RescanWindow, rec.RescanPeriod = window, period
+		return rec
+	}
+	ok := func(window, period string) availability.ConnectorStatus {
+		return availability.ConnectorStatus{Name: instWork, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: &lastOK,
+			RescanWindow: window, RescanPeriod: period}
+	}
+	cases := []struct {
+		name string
+		rec  availability.ConnectorHealthRecord
+		want availability.ConnectorStatus
+	}{
+		{"recorded, both set", recorded(7*24*time.Hour, 15*time.Minute), ok("168h0m0s", "15m0s")},
+		{"unrecorded, both set", unrecorded(72*time.Hour, 10*time.Minute),
+			availability.ConnectorStatus{Name: instWork, RescanWindow: "72h0m0s", RescanPeriod: "10m0s"}},
+		{"window only", recorded(90*time.Second, 0), ok("1m30s", "")},
+		{"period only", recorded(0, 30*time.Second), ok("", "30s")},
+		{"no rescan: both omitted", recorded(0, 0), ok("", "")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := availability.AggregateConnectors(healthyStatus(), connResult(tc.rec))
+			if want := []availability.ConnectorStatus{tc.want}; !reflect.DeepEqual(got.Connectors, want) {
+				t.Fatalf("Connectors =\n %+v\nwant\n %+v", got.Connectors, want)
+			}
+		})
 	}
 }
 

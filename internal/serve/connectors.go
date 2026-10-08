@@ -352,6 +352,8 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 			Channels:           sc.Channels,
 			ThreadHorizon:      sc.ThreadHorizon,
 			ThreadRereadWindow: sc.ThreadRereadWindow,
+			RescanWindow:       sc.RescanWindow,
+			RescanPeriod:       sc.RescanPeriod,
 			DMInclude:          sc.DMInclude,
 			DMBotsAdd:          sc.DMBotsAdd,
 			DMBotsOnly:         sc.DMBotsOnly,

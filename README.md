@@ -181,10 +181,22 @@ when the message was posted.
 
 For a Slack connector instance, replies to threads older than the thread-reply
 horizon (`thread_horizon`, 30 days by default) are not tracked: the backfill
-fetches every thread's replies once, and after that each cycle picks up new
-replies only in threads inside the re-read window (`thread_reread_window`, at
-most the horizon and equal to it by default), unless a reply is also sent to
-the channel.
+fetches every thread's replies once, and after that a new reply to a thread
+older than the horizon reaches recall only if it is also sent to the channel.
+
+For a Slack connector instance, edits and deletes of messages older than the
+rescan window are never picked up. A trailing rescan re-reads the last
+`rescan_window` (7 days by default) once per `rescan_period` (15 minutes by
+default), so an edit or delete inside the window shows within the rescan
+period plus one cycle (`cycle_interval`, 2 minutes by default): about 17
+minutes at the defaults.
+
+D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
+picks up new replies in threads inside D, which is at most the horizon and
+equal to it by default. Under the Q32 fallback, D is shorter than the horizon,
+and a reply to a thread older than D is findable within the rescan period plus
+one cycle, about 17 minutes at the defaults; threads inside the horizon are
+still all followed.
 
 ## Release validation
 

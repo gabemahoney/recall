@@ -1206,14 +1206,17 @@ Each entry under `instances` takes:
 | `dm_bots_only` | No, `slack` only | A list of Slack user IDs, as `dm_bots_add`. When present, only these bots' DMs can be read; `[]` is present and admits no bot. Absent means no such limit. |
 | `token_key` | Yes, for `slack` | The secrets-file key that holds the instance's user token ([Step 2](#step-2-install-the-app-and-store-the-token)). A key name, never the token: an ASCII letter or `_` followed by letters, digits and `_`, and never `admin_secret`. |
 | `thread_horizon` | No, `slack` only | Go duration. Default `720h` (30 days). Thread replies are tracked only for parents newer than it ([Thread replies](#thread-replies-the-horizon-and-d)). |
-| `thread_reread_window` | No, `slack` only | Go duration, D. Default equal to the effective `thread_horizon`. Each cycle re-reads the newest D for new thread replies. Never longer than `thread_horizon`. |
+| `thread_reread_window` | No, `slack` only | Go duration, D. Default equal to the effective `thread_horizon`. Each cycle re-reads the newest D for new thread replies; with D shorter than the horizon, the rest of the horizon is re-read once per `rescan_period`. Never longer than `thread_horizon` ([How D is set](#how-d-is-set)). |
+| `rescan_window` | No, `slack` only | Go duration. Default `168h` (7 days). How far back the trailing rescan re-reads messages and thread replies for edits and deletes ([Freshness: the trailing rescan](#freshness-the-trailing-rescan)). |
+| `rescan_period` | No, `slack` only | Go duration. Default `15m`. How often each conversation is rescanned. |
 
 Any other key, at the top level or in an entry, is refused, and so is a key
-of one kind in an entry of the other.
+of one kind in an entry of the other, such as `rescan_window` on a `jsonl`
+instance (`unknown_key`).
 
-A `slack` instance `work` reading one channel, with the thread defaults written
-out (the DM keys are left out, so the owner's DMs with that channel's bots
-are also read):
+A `slack` instance `work` reading one channel, with the thread and rescan
+defaults written out (the DM keys are left out, so the owner's DMs with that
+channel's bots are also read):
 
 ```yaml
 instances:
@@ -1224,10 +1227,17 @@ instances:
     token_key: slack_work_token
     thread_horizon: 720h
     thread_reread_window: 720h
+    rescan_window: 168h
+    rescan_period: 15m
 ```
 
-`thread_horizon` and `thread_reread_window` can be left out to take these
-defaults. A `thread_reread_window` longer than `thread_horizon` is refused
+`thread_horizon`, `thread_reread_window`, `rescan_window` and `rescan_period`
+can be left out to take these defaults. Each must be a positive Go duration:
+a value that does not parse is refused (`malformed_duration`), as is zero or
+a negative value (`non_positive_duration`), a key written with no value
+(`empty_value`) and a list or map (`wrong_type`). `rescan_window` and
+`rescan_period` are not bounded by any other key. A `thread_reread_window`
+longer than `thread_horizon` is refused
 (`reread_window_over_horizon`), as is a `token_key` that is not a valid key
 name (`malformed_token_key`) or names the admin secret's key
 (`token_key_is_admin_key`), a `channels` entry that is not a valid ID
@@ -1481,12 +1491,30 @@ the lookup results.
 For a [Slack connector](#3f-the-slack-connector) instance, replies to threads
 older than the thread-reply horizon (`thread_horizon`, 30 days by default)
 are not tracked. The backfill fetches every thread's replies once, whatever
-the thread's age. After that, each cycle follows only the threads whose
-parent lies inside the re-read window D (`thread_reread_window`), so with D
-shorter than the horizon the tracked window is D. A later reply to an older
-thread reaches recall only if it is also sent to the channel. Status shows
-both windows for each instance
+the thread's age. After that, a new reply to a thread older than the horizon
+reaches recall only if it is also sent to the channel. Status shows the
+horizon for each instance
 ([Thread replies: the horizon and D](#thread-replies-the-horizon-and-d)).
+
+### Edits and deletes older than the rescan window
+
+For a [Slack connector](#3f-the-slack-connector) instance, edits and deletes
+of messages older than the rescan window are never picked up. A trailing
+rescan re-reads each conversation's last `rescan_window` (7 days by default)
+once per `rescan_period` (15 minutes by default), so an edit or delete inside
+the window shows within the rescan period plus one `cycle_interval`, about
+17 minutes at the defaults
+([Freshness: the trailing rescan](#freshness-the-trailing-rescan)).
+
+### Replies to threads older than D
+
+D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
+picks up new replies in threads whose parent lies inside the newest D. D is
+never longer than the horizon and equals it by default. Under the Q32
+fallback, D is shorter than the horizon, and a reply to a thread older than D
+is findable within the rescan period plus one cycle, about 17 minutes at the
+defaults. Every thread inside the horizon is still followed
+([How D is set](#how-d-is-set)).
 
 ### Visibility is not a defence against a hostile bot
 
@@ -2372,12 +2400,111 @@ The backfill reads each channel's full history and fetches every thread's
 replies, whatever the thread's age. After that, each cycle re-reads the
 newest D of each channel (`thread_reread_window`) and fetches the new
 replies of every thread there. `thread_horizon` defaults to 30 days and D
-to the horizon; set either in [`connectors.yaml`](#instances). Replies to
+to the horizon; set either in [`connectors.yaml`](#instances). With D
+shorter than the horizon, the rest of the horizon is re-read once per
+`rescan_period` ([How D is set](#how-d-is-set)). Replies to
 threads older than the horizon are not tracked
 ([Replies to old threads are not tracked](#replies-to-old-threads-are-not-tracked)).
 Status shows both windows for every instance, in the `THREAD_HORIZON` and
 `REREAD_WINDOW` columns (`thread_horizon` and `thread_reread_window` in
 JSON), as Go durations: `720h0m0s` is 30 days.
+
+### Freshness: the trailing rescan
+
+The per-cycle reads pick up new messages and new replies; the trailing
+rescan picks up edits and deletes. Once per `rescan_period` (default `15m`),
+each included conversation, channels and DMs alike, has its last
+`rescan_window` (default `168h`, 7 days) of messages and thread replies read
+again: an edit replaces the searchable text, and a message deleted in Slack
+is deleted from recall. A conversation is rescanned only once its backfill is
+complete.
+
+- **The bound.** An edit or delete inside the window shows within the
+  rescan period plus one cycle: about 17 minutes at the defaults (`15m`
+  plus a `cycle_interval` of `2m`). A shorter `rescan_period` or
+  `cycle_interval` shortens the bound and costs more requests per hour; a
+  longer `rescan_window` reaches older edits and deletes and costs more
+  requests per rescan.
+- **The cost.** Each rescan reads `conversations.history` over the window
+  and `conversations.replies` for the threads with replies in it. Its
+  requests count toward the [request budget](#the-request-budget) and
+  appear in the [request counts](#reading-the-request-counts).
+- **The gaps.** Edits and deletes of messages older than the window are
+  never picked up
+  ([Edits and deletes older than the rescan window](#edits-and-deletes-older-than-the-rescan-window)).
+  Replies under a parent older than the horizon are not rescanned
+  ([Replies to old threads are not tracked](#replies-to-old-threads-are-not-tracked)).
+- **Status.** Every caller sees both settings for each instance, in the
+  `RESCAN_WINDOW` and `RESCAN_PERIOD` columns (`rescan_window` and
+  `rescan_period` in JSON), as Go durations: `168h0m0s` and `15m0s` at the
+  defaults.
+
+Set either key in [`connectors.yaml`](#instances) and restart serve
+([The restart rule](#the-restart-rule)). `recall status` reads
+`connectors.yaml` itself, so it shows a new value even before serve
+restarts. Serve runs with the new value once
+`recall supervise restart serve` printed
+`serve restarted: pid <old> -> pid <new>` and the supervisor block shows
+serve `running`; `recall_status` over MCP shows serve's own values.
+
+### How D is set
+
+D (`thread_reread_window`) defaults to the full horizon, so each cycle
+re-reads every thread inside the horizon. Leave it there unless the request
+counts show that the per-cycle re-read does not fit the budget.
+
+1. **Read the counts after backfill.** Once every included conversation's
+   backfill is complete, read the per-method request counts as admin and
+   compare them with the [request budget](#the-request-budget)
+   ([The budget measurement](#the-budget-measurement)). The per-cycle
+   re-read shows in `conversations.history` and `conversations.replies`.
+2. **Lower D only if it does not fit.** Set `thread_reread_window` to the
+   largest value that fits, preferably at least `168h` (7 days), and never
+   above `thread_horizon`: a longer D is refused
+   (`reread_window_over_horizon`). For instance `work`:
+
+   ```yaml
+   instances:
+     - name: work
+       kind: slack
+       channels:
+         - C0EXAMPLE01
+       token_key: slack_work_token
+       thread_reread_window: 168h
+   ```
+
+   Coverage does not change: the part of the horizon older than D is
+   re-read once per `rescan_period`, so a reply to a thread older than D
+   but inside the horizon lands within the rescan period plus one cycle,
+   about 17 minutes at the defaults, instead of within a cycle
+   ([Replies to threads older than D](#replies-to-threads-older-than-d)).
+3. **Restart serve.** The new D applies only after a serve restart
+   ([The restart rule](#the-restart-rule)):
+
+   ```
+   recall supervise restart serve
+   ```
+
+4. **Confirm it in status.** `recall status --state-dir <serve.state_dir>`
+   shows the new D in the `REREAD_WINDOW` column (`thread_reread_window`
+   in JSON). It reads `connectors.yaml` itself, so it shows the new D even
+   before serve restarts. Serve runs with the new D once step 3 printed
+   `serve restarted: pid <old> -> pid <new>` and the supervisor block
+   shows serve `running`; `recall_status` over MCP shows serve's own
+   values:
+
+   ```
+   CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED
+   work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false
+   ```
+
+5. **Read the counts again.** After lowering D, wait about an hour after
+   the restart before reading the counts again, so that the 60-minute
+   counts hold only requests made with the new D.
+
+recall never changes D, the horizon or the budget on its own. Record the
+counts that led to a D in the ticket or the rollout notes, never in the
+repo.
 
 ### Rate limits
 
@@ -2429,9 +2556,16 @@ only for threads with new replies. `users.info` and `bots.info` are called
 for a poster recall has not looked up since serve started, and a mentioned
 user is looked up only when recall does not yet know the name. `auth.test`
 is called once when the instance first authenticates and once per
-authentication retry. To compare a per-cycle cost with the 60-minute
-limits, multiply it by the cycles per hour: 30 at the default
-`cycle_interval` of `2m`.
+authentication retry. Once per `rescan_period`, each included conversation
+also costs its rescan's requests
+([Freshness: the trailing rescan](#freshness-the-trailing-rescan)) and,
+with D shorter than the horizon, the re-read of the horizon older than D
+([How D is set](#how-d-is-set)). To compare these costs with the 60-minute
+limits, multiply each by how often it runs in an hour: a per-cycle cost by
+the cycles per hour, 30 at the default `cycle_interval` of `2m`, and a
+per-period cost (the rescan plus the re-read of the horizon older than D)
+by the periods per hour, 4 at the default `rescan_period` of `15m`. This is
+arithmetic on the defaults, not a measurement.
 
 ### Reading the request counts
 
@@ -2472,13 +2606,15 @@ in [Connector deployment status](../reference/surfaces.md#connector-deployment-s
 ### The budget measurement
 
 **Operator-only** ([Running the Slack budget measurement](#running-the-slack-budget-measurement)).
-Once every included channel's backfill is `complete` in the
+Once every included conversation's backfill is `complete` in the
 [admin status check](#admin-status-check), let the instance run for at
 least 60 minutes, then read the request counts as admin. For each method,
 compare `last_60_minutes` with its steady-state limit and `busiest_minute`
 with its floor ([Rate limits](#rate-limits)). A 60-minute window that
 contains a full poster refresh is part of steady state. Record the counts
 and the comparison in the ticket or the rollout notes, never in the repo.
+When the per-cycle thread re-read does not fit, lower D
+([How D is set](#how-d-is-set)).
 
 ---
 

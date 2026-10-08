@@ -204,6 +204,71 @@ type FetchResult struct {
 	// have left the connector's tracking horizon), with Cursor. Thread
 	// state only: no item is touched.
 	PruneThreadsBefore time.Time
+	// Presence are the presence reports of the ranges this page
+	// completed (see PresenceReport). Optional: a connector whose source
+	// states its deletes, or that never re-reads a range, sets none. The
+	// runner applies them after every message in the page is stored and
+	// before it records Cursor, so a page that fails or that the ingest
+	// gate refuses applies none; a report whose application fails fails
+	// the page, which is fetched again. Every report's ConversationID
+	// must be the fetched conversation.
+	Presence []PresenceReport
+}
+
+// PresenceReport says which messages are present, now, in one range of
+// one conversation that the connector has just read completely from its
+// source (SR-5.4, SR-2.2). It is how a connector whose source never
+// states a delete (a polling connector that learns of a delete only by
+// a message's absence) gets recall to delete it, without seeing the
+// store: core deletes every stored item of the instance and
+// conversation inside the range that the report does not name, through
+// the same path as a MessageDelete (one delete-propagate row, the
+// fetched count decremented once; a repeated report changes nothing).
+// The connector reports the present only; recall keeps the history.
+//
+// A range is one of two kinds:
+//
+//   - top level (ThreadRootID empty): the conversation's messages whose
+//     timestamp is within [From, To] and that reply to no other
+//     message (thread roots included, replies excluded);
+//   - thread (ThreadRootID set): the replies of that thread root whose
+//     timestamp is within [From, To] (the root itself excluded). A
+//     thread the source no longer has is reported with no Present ID.
+//
+// Only stored items of the instance's conversation ConversationID
+// whose whole stored timestamp is inside the range are candidates: for
+// a top-level range, those that are no reply (no thread key, or their
+// own message ID as thread key, SR-4.5); for a thread range, those
+// whose thread key is ThreadRootID, other than the root. Items in other
+// conversations or instances, outside the range, or (for a thread
+// range) under another root are never touched. Recall stores item times
+// at whole seconds, so an item counts as inside only when its whole
+// second is: a connector whose source times are finer starts From on a
+// whole second and ends To one nanosecond before one, so no message of
+// the range is left out.
+//
+// A connector reports a range only when it has read every message of
+// it in the page that carries the report (a range read over several
+// pages is reported by the page that completes it, or split into ranges
+// each read whole). From and To are the bounds the connector asked its
+// source for, never the time the report is applied, so a message
+// posted while the report waits is never inside it. The report has no
+// history field.
+type PresenceReport struct {
+	// ConversationID is the native conversation ID. Required.
+	ConversationID string
+	// ThreadRootID is the native message ID of the thread root whose
+	// replies the range covers; empty for a top-level range.
+	ThreadRootID string
+	// From and To bound the range, both included. Required; From must
+	// not be after To.
+	From, To time.Time
+	// Present are the native message IDs of every message of the range
+	// that the connector would emit: a message the connector skips (and
+	// so never emits) is left out, so its item, if any, is deleted. An
+	// ID outside the range, or of the other kind, protects nothing and
+	// harms nothing. Order and repeats do not matter.
+	Present []string
 }
 
 // ThreadMark is the thread state of one thread root (SR-2.2): the

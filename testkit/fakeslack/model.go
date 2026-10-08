@@ -222,6 +222,11 @@ type msgState struct {
 	// hidden is set by HideReply: the reply is no longer served, while
 	// its root's `reply_count` and `latest_reply` still count it.
 	hidden bool
+	// deleted is set by DeleteMessage and DeleteThread: the message is
+	// gone at the source. A deleted reply is neither served nor counted;
+	// a deleted top-level message that still has replies is served as a
+	// tombstone (state.tombstone), any other is not served at all.
+	deleted bool
 }
 
 // convState is one conversation's run-time state.
@@ -409,12 +414,12 @@ func (st *state) sortedConvs() []*convState {
 }
 
 // replies returns the visible replies of root, oldest first, hidden
-// ones (HideReply) included: the replies the root's `reply_count` and
-// `latest_reply` count.
+// ones (HideReply) included and deleted ones (DeleteMessage) left out:
+// the replies the root's `reply_count` and `latest_reply` count.
 func (st *state) replies(cs *convState, root MessageKey) []*msgState {
 	var out []*msgState
 	for _, ms := range cs.msgs {
-		if ms.revealed && ms.Parent == root {
+		if ms.revealed && !ms.deleted && ms.Parent == root {
 			out = append(out, ms)
 		}
 	}
@@ -432,6 +437,19 @@ func (st *state) servedReplies(cs *convState, root MessageKey) []*msgState {
 		}
 	}
 	return out
+}
+
+// tombstone reports whether ms is a deleted top-level message that
+// still has replies: Slack keeps such a parent as a tombstone (subtype
+// SubtypeTombstone) so its thread stays readable.
+func (st *state) tombstone(cs *convState, ms *msgState) bool {
+	return ms.deleted && ms.Parent == "" && len(st.replies(cs, ms.Key)) > 0
+}
+
+// served reports whether ms is served at all: revealed, not hidden, and
+// not deleted unless it is a tombstone.
+func (st *state) served(cs *convState, ms *msgState) bool {
+	return ms.revealed && !ms.hidden && (!ms.deleted || st.tombstone(cs, ms))
 }
 
 // canSee reports whether the current token owner can read cs: a public

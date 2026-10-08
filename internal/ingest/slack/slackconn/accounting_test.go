@@ -21,7 +21,13 @@ package slackconn_test
 //   - never per conversation: one figure per method, summed over the
 //     conversations, and in admin status the request block's entries
 //     carry only testkit.RequestCountKeys and the conversation rows only
-//     testkit.ConversationKeysAdmin.
+//     testkit.ConversationKeysAdmin;
+//   - the trailing rescan's calls (Epic 21 AC 3): over cycles spanning
+//     two rescans of a source that does not change, the fake's log shows
+//     conversations.replies calls for roots whose latest_reply never
+//     advanced, which the per-cycle path alone (SlackOptions.NoRescan)
+//     never makes, in both channels, and the recorded figures equal the
+//     fake's counters and log for every method, one figure per method.
 //
 // Not here: who may see the counts on the status surfaces
 // (test/acceptance/cross_surface_status_test.go); the runner's flush
@@ -288,5 +294,65 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 		if keys := slices.Sorted(maps.Keys(row)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.ConversationKeysAdmin))) {
 			t.Errorf("row %d keys %v; want %v (no request count per conversation)", i, keys, testkit.ConversationKeysAdmin)
 		}
+	}
+}
+
+func TestAccounting_RescanCallsAreCounted(t *testing.T) {
+	t.Parallel()
+	// The same cycles with and without the rescan: after the backfill the
+	// source does not change, so no root's latest_reply advances and every
+	// later conversations.replies call is the rescan's.
+	repliesAfterBackfill := func(t *testing.T, noRescan bool) (*testkit.SlackHarness, []fakeslack.Request) {
+		t.Helper()
+		s := loadSlack(t, testkit.SlackOptions{Cycles: 1, NoRescan: noRescan})
+		n := len(s.Fake.Requests())
+		// The first steady pass and its rescan, then a rescan period plus
+		// one cycle: a second rescan.
+		nextCycle(t, s)
+		runFor(t, s, rescanBound(s))
+		var out []fakeslack.Request
+		for _, q := range s.Fake.Requests()[n:] {
+			if q.Method == fakeslack.MethodConversationsReplies {
+				out = append(out, q)
+			}
+		}
+		return s, out
+	}
+	if _, perCycle := repliesAfterBackfill(t, true); len(perCycle) != 0 {
+		t.Fatalf("premise: the per-cycle path alone sent %d conversations.replies calls after the backfill; want none", len(perCycle))
+	}
+	s, rescan := repliesAfterBackfill(t, false)
+	if first := s.Fake.Requests()[0].At; first.Before(core.RequestWindowStart(s.Clock.Now())) {
+		t.Fatalf("premise: the first request (%v) left the window by %v", first, s.Clock.Now())
+	}
+
+	// Rescan calls for roots in both channels, at least two rounds of
+	// them (one per rescan), each on a minute of its own.
+	perChannel := map[string]int{}
+	minutes := map[time.Time]bool{}
+	for _, q := range rescan {
+		perChannel[q.Channel]++
+		minutes[q.At.UTC().Truncate(time.Minute)] = true
+	}
+	for _, ch := range allowlisted {
+		if perChannel[ch] == 0 {
+			t.Errorf("the rescan sent no conversations.replies call for %s's threads; calls per channel %v", ch, perChannel)
+		}
+	}
+	if len(minutes) < 2 {
+		t.Errorf("rescan conversations.replies calls in %d minute(s); want one rescan's calls in each of at least two", len(minutes))
+	}
+
+	// The recorded figures include them: equal to the fake's counters and
+	// log for every method, and one figure per method, summed over the
+	// conversations.
+	got := wantFiguresEqualTheFake(t, s, "after two rescans")
+	for m, f := range got {
+		if n := s.Fake.Count(m); f.Last60Minutes != n {
+			t.Errorf("%s: %d recorded; the fake's counter is %d", m, f.Last60Minutes, n)
+		}
+	}
+	if r := got[fakeslack.MethodConversationsReplies]; r.Last60Minutes < len(rescan) {
+		t.Errorf("conversations.replies recorded %+v; want at least the rescan's %d calls", r, len(rescan))
 	}
 }

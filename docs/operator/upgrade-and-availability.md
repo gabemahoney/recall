@@ -253,7 +253,8 @@ In a connector deployment, status shows each enabled instance's health:
 its state (`ok`, `backfilling`, or an error class such as `auth` or
 `rate_limited`), the end of its last successful cycle, whether it is being
 rate limited and, for a Slack instance, its thread horizon and re-read
-window, and its DM-list warning when it has one. Health is per instance and
+window, its rescan window and rescan period, and its DM-list warning when
+it has one. Health is per instance and
 names no conversation, so every caller sees the same, except the per-method
 request counts and the bots behind a DM-list warning, which only admin sees.
 The fields are in

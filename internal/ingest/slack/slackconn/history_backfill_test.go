@@ -31,8 +31,10 @@ package slackconn_test
 //
 // Not here: the per-cycle thread tracking, the emission rule and the
 // horizon gap (history_threads_test.go); Epic 9's generic budget and
-// cursor rules; bot attribution (posters_test.go); store-level thread
-// state and the thread-key index (internal/store).
+// cursor rules; bot attribution (posters_test.go); the trailing rescan
+// (its own tests next to rescan.go; the tests here that count every
+// request or every created item run with SlackOptions.NoRescan);
+// store-level thread state and the thread-key index (internal/store).
 
 import (
 	"errors"
@@ -222,7 +224,11 @@ func requestsOf(reqs []fakeslack.Request, method, channel string) []fakeslack.Re
 
 func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, multiCycleOptions())
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	o := multiCycleOptions()
+	o.NoRescan = true
+	s := loadSlack(t, o)
 	cycles := backfillAll(t, s, 60, nil)
 	if cycles < 2 {
 		t.Fatalf("premise: the backfill took %d cycle(s); want several, so the budget split it", cycles)
@@ -325,7 +331,11 @@ func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 
 func TestBackfill_RestartMidBackfillNoDuplicateNoGap(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, multiCycleOptions())
+	// NoRescan: this test isolates the per-cycle path; the trailing
+	// rescan is covered by its own tests next to rescan.go.
+	o := multiCycleOptions()
+	o.NoRescan = true
+	s := loadSlack(t, o)
 	restarts := 0
 	backfillAll(t, s, 60, func() {
 		s.Restart(t)

@@ -1466,6 +1466,8 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldRateLimited,
 		testkit.ConnectorFieldThreadHorizon,
 		testkit.ConnectorFieldThreadRereadWindow,
+		testkit.ConnectorFieldRescanWindow,
+		testkit.ConnectorFieldRescanPeriod,
 		testkit.ConnectorFieldRequestCounts,
 		testkit.ConnectorFieldDMListWarning,
 	}

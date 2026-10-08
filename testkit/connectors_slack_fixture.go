@@ -11,7 +11,8 @@ package testkit
 // (fakeslack.ChannelPublic, fakeslack.ChannelPrivate) and reading its
 // token from SecretsTokenKey, with every other key at its default.
 // SlackInstanceOption values change it additively: a later Epic adds an
-// option (its DM keys, its rescan keys) rather than a new builder, and
+// option (its DM keys, its rescan keys: SlackRescanWindow,
+// SlackRescanPeriod and SlackRescan) rather than a new builder, and
 // SlackExtra renders any further raw key.
 //
 // The invalid variants each break one rule and record the problem kind
@@ -54,6 +55,19 @@ package testkit
 //   - ConnectorsInvalidJSONLDMKey: a DM key on a jsonl entry
 //     (config.ConnectorsConfigUnknownKey).
 //
+// The rescan keys (rescan_window, rescan_period) have one invalid
+// variant per validation class, all listed by
+// AllConnectorsInvalidSlackRescanFixtures:
+//
+//   - ConnectorsInvalidSlackRescanWindowMalformed: a rescan_window that
+//     is not a Go duration (config.ConnectorsConfigMalformedDuration);
+//   - ConnectorsInvalidSlackRescanPeriodZero: a zero rescan_period
+//     (config.ConnectorsConfigNonPositiveDuration);
+//   - ConnectorsInvalidSlackRescanPeriodNegative: a negative
+//     rescan_period (config.ConnectorsConfigNonPositiveDuration);
+//   - ConnectorsInvalidJSONLRescanKey: rescan_window on a jsonl entry
+//     (config.ConnectorsConfigUnknownKey).
+//
 // Each plants the allowlisted channel IDs too, so a "never echoed"
 // check covers them. The Slack-key variants, and of the DM variants
 // only ConnectorsInvalidSlackDMBotsAddUserID (the one variant of its
@@ -74,6 +88,8 @@ const (
 	connectorsKeyTokenKey           = "token_key"
 	connectorsKeyThreadHorizon      = "thread_horizon"
 	connectorsKeyThreadRereadWindow = "thread_reread_window"
+	connectorsKeyRescanWindow       = "rescan_window"
+	connectorsKeyRescanPeriod       = "rescan_period"
 	connectorsKeyDMInclude          = "dm_include"
 	connectorsKeyDMBotsAdd          = "dm_bots_add"
 	connectorsKeyDMBotsOnly         = "dm_bots_only"
@@ -102,6 +118,10 @@ type SlackInstanceSpec struct {
 	// duration strings, or a planted malformed value).
 	ThreadHorizon      string
 	ThreadRereadWindow string
+	// RescanWindow and RescanPeriod are rescan_window and rescan_period,
+	// rendered verbatim like the thread windows.
+	RescanWindow string
+	RescanPeriod string
 	// DMInclude renders dm_include when non-nil.
 	DMInclude *bool
 	// DMBotsAdd and DMBotsOnly are rendered as lists: nil omits the
@@ -110,8 +130,8 @@ type SlackInstanceSpec struct {
 	DMBotsAdd  []string
 	DMBotsOnly []string
 	// Extra are further raw lines of the entry, after the others: the
-	// seam for keys a later Epic adds (rescan settings) and for
-	// unknown-key and malformed-value cases.
+	// seam for keys a later Epic adds and for unknown-key and
+	// malformed-value cases.
 	Extra []ConnectorsField
 }
 
@@ -144,6 +164,8 @@ func (s SlackInstanceSpec) Entry() ConnectorsInstanceSpec {
 	add(connectorsKeyTokenKey, s.TokenKey)
 	add(connectorsKeyThreadHorizon, s.ThreadHorizon)
 	add(connectorsKeyThreadRereadWindow, s.ThreadRereadWindow)
+	add(connectorsKeyRescanWindow, s.RescanWindow)
+	add(connectorsKeyRescanPeriod, s.RescanPeriod)
 	if s.DMInclude != nil {
 		in.Extra = append(in.Extra, ConnectorsField{Key: connectorsKeyDMInclude, Value: strconv.FormatBool(*s.DMInclude)})
 	}
@@ -192,6 +214,27 @@ func SlackThreadRereadWindow(d time.Duration) SlackInstanceOption {
 	return func(b *connectorsSlackBuild) { b.spec.ThreadRereadWindow = d.String() }
 }
 
+// SlackRescanWindow sets rescan_window. Without this option the key is
+// absent (default config.DefaultSlackRescanWindow).
+func SlackRescanWindow(d time.Duration) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) { b.spec.RescanWindow = d.String() }
+}
+
+// SlackRescanPeriod sets rescan_period. Without this option the key is
+// absent (default config.DefaultSlackRescanPeriod).
+func SlackRescanPeriod(d time.Duration) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) { b.spec.RescanPeriod = d.String() }
+}
+
+// SlackRescan sets both rescan keys, rescan_window and rescan_period:
+// the Slack harness's rescan option, for SlackOptions.Instance
+// (in-process) and SlackServeOptions.Instance (served) alike.
+func SlackRescan(window, period time.Duration) SlackInstanceOption {
+	return func(b *connectorsSlackBuild) {
+		b.spec.RescanWindow, b.spec.RescanPeriod = window.String(), period.String()
+	}
+}
+
 // SlackDMInclude sets dm_include. Without this option the key is
 // absent (default true).
 func SlackDMInclude(include bool) SlackInstanceOption {
@@ -234,7 +277,8 @@ func SlackExtra(fields ...ConnectorsField) SlackInstanceOption {
 // ConnectorsSlack is one enabled slack instance, ConnectorsInstanceWork,
 // allowlisting ConnectorsSlackChannels and reading SecretsTokenKey,
 // with every other key at its default (thread_horizon 30 days, D equal
-// to it), changed by opts.
+// to it, rescan_window 7 days, rescan_period 15 minutes), changed by
+// opts.
 func ConnectorsSlack(opts ...SlackInstanceOption) ConnectorsFixture {
 	b := connectorsSlackBuild{spec: SlackInstanceSpec{
 		Name:     ConnectorsInstanceWork,
@@ -394,6 +438,56 @@ func ConnectorsInvalidJSONLDMKey() ConnectorsFixture {
 	}
 	return connectorsInvalid("jsonl-dm-key", config.ConnectorsConfigUnknownKey, connectorsEntryKey(0, ""),
 		ConnectorsSpec{Instances: []ConnectorsInstanceSpec{in}}, ConnectorsPlantSourcePath, ConnectorsPlantSlackUserScalar)
+}
+
+// ConnectorsInvalidSlackRescanWindowMalformed has a rescan_window that
+// is not a Go duration.
+func ConnectorsInvalidSlackRescanWindowMalformed() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.RescanWindow = ConnectorsPlantMalformedDuration
+	return connectorsSlackInvalid("slack-rescan-window-malformed", config.ConnectorsConfigMalformedDuration,
+		connectorsEntryKey(0, connectorsKeyRescanWindow), in, ConnectorsPlantMalformedDuration)
+}
+
+// ConnectorsInvalidSlackRescanPeriodZero has a zero rescan_period.
+func ConnectorsInvalidSlackRescanPeriodZero() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.RescanPeriod = ConnectorsPlantZeroDuration
+	return connectorsSlackInvalid("slack-rescan-period-zero", config.ConnectorsConfigNonPositiveDuration,
+		connectorsEntryKey(0, connectorsKeyRescanPeriod), in, ConnectorsPlantZeroDuration)
+}
+
+// ConnectorsInvalidSlackRescanPeriodNegative has a negative
+// rescan_period.
+func ConnectorsInvalidSlackRescanPeriodNegative() ConnectorsFixture {
+	in := connectorsSlackPlantedEntry(ConnectorsInstanceWork)
+	in.RescanPeriod = ConnectorsPlantNonPositiveDuration
+	return connectorsSlackInvalid("slack-rescan-period-negative", config.ConnectorsConfigNonPositiveDuration,
+		connectorsEntryKey(0, connectorsKeyRescanPeriod), in, ConnectorsPlantNonPositiveDuration)
+}
+
+// ConnectorsInvalidJSONLRescanKey has rescan_window on a jsonl entry,
+// where it is an unknown key, reported at the entry.
+func ConnectorsInvalidJSONLRescanKey() ConnectorsFixture {
+	in := ConnectorsInstanceSpec{
+		Name:  ConnectorsInstanceWork,
+		Kind:  config.ConnectorKindJSONL,
+		Path:  ConnectorsPlantSourcePath,
+		Extra: []ConnectorsField{{Key: connectorsKeyRescanWindow, Value: strconv.Quote(ConnectorsPlantSlackRescanValue)}},
+	}
+	return connectorsInvalid("jsonl-rescan-key", config.ConnectorsConfigUnknownKey, connectorsEntryKey(0, ""),
+		ConnectorsSpec{Instances: []ConnectorsInstanceSpec{in}}, ConnectorsPlantSourcePath, ConnectorsPlantSlackRescanValue)
+}
+
+// AllConnectorsInvalidSlackRescanFixtures returns every rescan-key
+// invalid variant, one per validation class.
+func AllConnectorsInvalidSlackRescanFixtures() []ConnectorsFixture {
+	return []ConnectorsFixture{
+		ConnectorsInvalidSlackRescanWindowMalformed(),
+		ConnectorsInvalidSlackRescanPeriodZero(),
+		ConnectorsInvalidSlackRescanPeriodNegative(),
+		ConnectorsInvalidJSONLRescanKey(),
+	}
 }
 
 // AllConnectorsInvalidSlackDMFixtures returns every DM-key invalid

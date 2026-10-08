@@ -56,6 +56,13 @@ package config
 //	                       slack only: D, positive duration no longer than
 //	                       the effective thread_horizon; default equal to
 //	                       the effective thread_horizon
+//	    rescan_window      slack only: positive duration; default
+//	                       DefaultSlackRescanWindow (7 days): how far back
+//	                       the trailing rescan re-reads (SR-5.4)
+//	    rescan_period      slack only: positive duration; default
+//	                       DefaultSlackRescanPeriod (15 minutes): how often
+//	                       the trailing rescan runs. Neither rescan key is
+//	                       bounded by another key
 //	cycle_interval         duration, at least MinConnectorCycleInterval;
 //	                       default DefaultConnectorCycleInterval. It must
 //	                       also be less than visibility.yaml's effective
@@ -133,6 +140,17 @@ const ConnectorKindSlack = "slack"
 // horizon.
 const DefaultSlackThreadHorizon = 30 * 24 * time.Hour
 
+// Default trailing-rescan settings of a slack instance (SR-3.2, SR-5.4).
+const (
+	// DefaultSlackRescanWindow is the default rescan_window: how far back
+	// from now the trailing rescan re-reads.
+	DefaultSlackRescanWindow = 7 * 24 * time.Hour
+
+	// DefaultSlackRescanPeriod is the default rescan_period: how often
+	// the trailing rescan runs.
+	DefaultSlackRescanPeriod = 15 * time.Minute
+)
+
 // Connector cycle defaults and bounds (SR-3.2).
 const (
 	// DefaultConnectorCycleInterval is the default cycle_interval.
@@ -202,8 +220,7 @@ type ConnectorInstanceConfig struct {
 }
 
 // SlackInstanceConfig is a slack instance's kind-specific settings
-// (SR-3.2), with every default filled in. Later keys (the rescan
-// settings) are added here as fields.
+// (SR-3.2), with every default filled in.
 type SlackInstanceConfig struct {
 	// Channels is the channel allowlist: native conversation IDs, each
 	// valid under ident.ValidateComposableNative, without repeats, in
@@ -226,6 +243,15 @@ type SlackInstanceConfig struct {
 	// the horizon re-read every cycle. Positive and never longer than
 	// ThreadHorizon.
 	ThreadRereadWindow time.Duration
+
+	// RescanWindow is rescan_window: the trailing rescan re-reads the
+	// messages and thread replies posted within this long of now, so
+	// their edits and deletes are picked up (SR-5.4). Always positive.
+	RescanWindow time.Duration
+
+	// RescanPeriod is rescan_period: how often the trailing rescan runs.
+	// Always positive.
+	RescanPeriod time.Duration
 
 	// DMInclude is dm_include (default true): whether the token owner's
 	// 1:1 DMs with bots are included at all (SR-5.3). When false, the
@@ -257,6 +283,17 @@ func (c ConnectorInstanceConfig) ThreadWindows() (horizon, reread time.Duration,
 		return 0, 0, false
 	}
 	return c.Slack.ThreadHorizon, c.Slack.ThreadRereadWindow, true
+}
+
+// RescanWindows returns the instance's trailing-rescan window and
+// period, with ok true, for a kind that runs a trailing rescan; ok is
+// false (and both zero) for any other kind. It is the kind-neutral
+// accessor status reads (SR-14.3).
+func (c ConnectorInstanceConfig) RescanWindows() (window, period time.Duration, ok bool) {
+	if c.Slack == nil {
+		return 0, 0, false
+	}
+	return c.Slack.RescanWindow, c.Slack.RescanPeriod, true
 }
 
 // Configured reports whether any instance is configured, enabled or
@@ -439,6 +476,8 @@ const (
 	connKeyTokenKey           = "token_key"
 	connKeyThreadHorizon      = "thread_horizon"
 	connKeyThreadRereadWindow = "thread_reread_window"
+	connKeyRescanWindow       = "rescan_window"
+	connKeyRescanPeriod       = "rescan_period"
 	connKeyDMInclude          = "dm_include"
 	connKeyDMBotsAdd          = "dm_bots_add"
 	connKeyDMBotsOnly         = "dm_bots_only"
@@ -453,6 +492,8 @@ var connectorsKindKeys = map[string]map[string]bool{
 		connKeyTokenKey:           true,
 		connKeyThreadHorizon:      true,
 		connKeyThreadRereadWindow: true,
+		connKeyRescanWindow:       true,
+		connKeyRescanPeriod:       true,
 		connKeyDMInclude:          true,
 		connKeyDMBotsAdd:          true,
 		connKeyDMBotsOnly:         true,
@@ -724,6 +765,9 @@ type slackDecode struct {
 	tokenKey string
 	horizon  connectorsDuration
 	reread   connectorsDuration
+	// rescanWindow and rescanPeriod are rescan_window and rescan_period.
+	rescanWindow connectorsDuration
+	rescanPeriod connectorsDuration
 
 	// dmInclude is dm_include's value when dmIncludeSet.
 	dmInclude    bool
@@ -735,13 +779,16 @@ type slackDecode struct {
 }
 
 // settings returns the entry's settings with the defaults applied: the
-// horizon defaults to DefaultSlackThreadHorizon, and D to the effective
-// horizon.
+// horizon defaults to DefaultSlackThreadHorizon, D to the effective
+// horizon, and the rescan window and period to DefaultSlackRescanWindow
+// and DefaultSlackRescanPeriod.
 func (d *slackDecode) settings() SlackInstanceConfig {
 	s := SlackInstanceConfig{
 		Channels:      d.channels,
 		TokenKey:      d.tokenKey,
 		ThreadHorizon: DefaultSlackThreadHorizon,
+		RescanWindow:  DefaultSlackRescanWindow,
+		RescanPeriod:  DefaultSlackRescanPeriod,
 		DMInclude:     true,
 		DMBotsAdd:     d.dmBotsAdd,
 		DMBotsOnly:    d.dmBotsOnly,
@@ -758,6 +805,12 @@ func (d *slackDecode) settings() SlackInstanceConfig {
 	s.ThreadRereadWindow = s.ThreadHorizon
 	if d.reread.set {
 		s.ThreadRereadWindow = d.reread.value
+	}
+	if d.rescanWindow.set {
+		s.RescanWindow = d.rescanWindow.value
+	}
+	if d.rescanPeriod.set {
+		s.RescanPeriod = d.rescanPeriod.value
 	}
 	return s
 }
@@ -785,6 +838,10 @@ func (p *connectorsParse) walkSlackKey(scope string, k, v *yaml.Node, d *slackDe
 		d.horizon = p.duration(key, k, v)
 	case connKeyThreadRereadWindow:
 		d.reread = p.duration(key, k, v)
+	case connKeyRescanWindow:
+		d.rescanWindow = p.duration(key, k, v)
+	case connKeyRescanPeriod:
+		d.rescanPeriod = p.duration(key, k, v)
 	case connKeyDMInclude:
 		switch {
 		case isEmptyYAMLValue(v):

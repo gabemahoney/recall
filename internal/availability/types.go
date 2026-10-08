@@ -493,6 +493,15 @@ type ConnectorStatus struct {
 	ThreadHorizon      string `json:"thread_horizon,omitempty"`
 	ThreadRereadWindow string `json:"thread_reread_window,omitempty"`
 
+	// RescanWindow is the instance's trailing-rescan window: edits and
+	// deletes of messages and thread replies younger than it are picked
+	// up, older ones never are (SR-5.4). RescanPeriod is how often the
+	// rescan runs. Both are durations in Go's form, from the instance's
+	// configuration, shown to every caller. Absent for an instance whose
+	// kind runs no rescan (a JSONL instance).
+	RescanWindow string `json:"rescan_window,omitempty"`
+	RescanPeriod string `json:"rescan_period,omitempty"`
+
 	// RequestCounts are the instance's requests to its source per
 	// method (SR-5.2): the requests in the last 60 minutes and the
 	// busiest single minute among them, one entry per method with at

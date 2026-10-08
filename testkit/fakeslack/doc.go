@@ -68,7 +68,16 @@
 //     ErrThreadNotFound, as Slack documents ("Value for ts was missing
 //     or invalid"). A root carries `thread_ts`, `reply_count` and
 //     `latest_reply` only while it has a visible reply (a reply hidden
-//     by HideReply still counts).
+//     by HideReply still counts, a deleted one does not).
+//   - Deletes: a deleted message (DeleteMessage) is served by neither
+//     method and is no conversations.replies handle (ErrThreadNotFound),
+//     except a deleted parent that still has replies: Slack keeps it as
+//     a tombstone, served in history and at the head of its replies with
+//     subtype SubtypeTombstone, text TombstoneText, `hidden` true, its
+//     thread fields and no author. A deleted thread (DeleteThread) is
+//     gone whole: its root and replies are not served, and
+//     conversations.replies naming any of them answers
+//     ErrThreadNotFound.
 //   - users.conversations: the conversations `user` (default the token
 //     owner) is in, filtered by `types` (default public_channel) and
 //     `exclude_archived`, sorted by ID. For another user, a non-public
@@ -139,6 +148,17 @@
 // message, and a single item is never chunked, so a test that needs a
 // DM's chunks adds messages with Post.
 //
+// RescanScenario is the rescan variant (Epic 21): the default scenario
+// plus ChannelPublic messages placed against RescanWindow (the default
+// rescan_window): a top-level message, two threads and a reply under a
+// parent older than the window, all inside it; a message mentioning
+// UserMentionFailing inside it; a top-level message and a reply
+// between the window and ShortRereadWindow; and two replies inside the
+// window under the parent beyond Horizon. A test edits a message's
+// text to EditedToken, so the old and the new text are each found by
+// their own token. Its doc also names the existing data of the Q32 band
+// (ShortRereadWindow as the test D, MsgThreadBetween and its replies).
+//
 // # Controls
 //
 // Each control takes the test's tb and fails it on an unknown key, user,
@@ -148,6 +168,11 @@
 //     keeping each root's `reply_count` and `latest_reply` consistent.
 //   - Post: add a message or reply at the clock's current reading.
 //   - EditText: change a message's source text (and mark it `edited`).
+//   - MarkEdited: mark a message `edited` and keep its text (an edit
+//     that saved the same text).
+//   - DeleteMessage: delete a message or a reply at the source; a parent
+//     that still has replies becomes a tombstone and its replies stay.
+//   - DeleteThread: delete a parent and all its replies at once.
 //   - HideReply: stop serving a reply, as if deleted, while its root's
 //     `reply_count` and `latest_reply` still count it.
 //   - RenameUser: change a user's display name.

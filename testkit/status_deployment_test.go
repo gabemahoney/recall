@@ -141,9 +141,9 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 // connectorStatusFixture returns a connector-deployment status whose
 // block has an ok entry and a malformed_source entry with a line, both
 // with a last successful cycle, the second also rate limited with
-// thread windows, two request counts and admin's DM-list warning (its
-// count and two poster IDs), so each entry field the walker names is
-// populated.
+// thread windows, the rescan window and period, two request counts and
+// admin's DM-list warning (its count and two poster IDs), so each entry
+// field the walker names is populated.
 func connectorStatusFixture() availability.Status {
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	later := at.Add(time.Minute)
@@ -156,6 +156,7 @@ func connectorStatusFixture() availability.Status {
 			{
 				Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later,
 				RateLimited: true, ThreadHorizon: (720 * time.Hour).String(), ThreadRereadWindow: (24 * time.Hour).String(),
+				RescanWindow: ConnectorsSlackRescanWindow.String(), RescanPeriod: ConnectorsSlackRescanPeriod.String(),
 				RequestCounts: []availability.ConnectorRequestCount{
 					{Method: fakeslack.MethodAuthTest, Last60Minutes: 2, BusiestMinute: 1},
 					{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 9, BusiestMinute: 4},
@@ -178,6 +179,10 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 	other := at.Add(2 * time.Second)
 	// fixturePosterIDs is the fixture's DM-list poster IDs as the
 	// diagnostic quotes them.
+	// rescanWindow and rescanPeriod are the fixture's rescan settings as
+	// the diagnostic quotes them.
+	rescanWindow := `"` + ConnectorsSlackRescanWindow.String() + `"`
+	rescanPeriod := `"` + ConnectorsSlackRescanPeriod.String() + `"`
 	fixturePosterIDs := `["` + SlackPosterID(fakeslack.UserDMBotOnlyExcluded) + `" "` + SlackPosterID(fakeslack.UserDMBotRoster) + `"]`
 	cases := []struct {
 		name     string
@@ -256,6 +261,30 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 			mutate:   func(s *availability.Status) { s.Connectors[1].ThreadRereadWindow = (time.Hour).String() },
 			wantPath: c1 + ConnectorFieldThreadRereadWindow,
 			wantVals: []string{`"24h0m0s"`, `"1h0m0s"`},
+		},
+		{
+			name:     "rescan window",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RescanWindow = ConnectorsSlackRescanPeriod.String() },
+			wantPath: c1 + ConnectorFieldRescanWindow,
+			wantVals: []string{rescanWindow, rescanPeriod},
+		},
+		{
+			name:     "rescan window absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RescanWindow = "" },
+			wantPath: c1 + ConnectorFieldRescanWindow,
+			wantVals: []string{rescanWindow, `""`},
+		},
+		{
+			name:     "rescan period",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RescanPeriod = ConnectorsSlackRescanWindow.String() },
+			wantPath: c1 + ConnectorFieldRescanPeriod,
+			wantVals: []string{rescanPeriod, rescanWindow},
+		},
+		{
+			name:     "rescan period absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].RescanPeriod = "" },
+			wantPath: c1 + ConnectorFieldRescanPeriod,
+			wantVals: []string{rescanPeriod, `""`},
 		},
 		{
 			name:     "request counts absent on one surface",
