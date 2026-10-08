@@ -37,8 +37,9 @@ package acceptance
 // criterion and per further property:
 //
 //   - AC3: status is equivalent on both surfaces (CheckStatusEquivalence,
-//     the connector block's cycle stamp aside, which serve's 1s cycle
-//     moves between two reads); query and ingest are not_operational with
+//     the connector block's cycle stamp and the conversation rows'
+//     snapshot and sync stamps aside, which serve's 1s cycle moves
+//     between two reads); query and ingest are not_operational with
 //     the embedder reason; the served-modes element is exactly browse
 //     and lexical, and the CLI table prints its line.
 //   - AC1: fresh browse and lexical are served on both surfaces with
@@ -305,19 +306,30 @@ func degradedRequest(mode coretype.RetrievalMode, text string, k int, c testkit.
 	return req
 }
 
-// withoutCycleStamp returns st with each connector's last successful
-// cycle cleared: serve's 1s cycle moves it between the CLI and the MCP
-// read, and nothing else in the block.
-func withoutCycleStamp(st availability.Status) availability.Status {
+// withoutCycleStamps returns st with the stamps serve's 1s cycle moves
+// between the CLI and the MCP read cleared: each connector's last
+// successful cycle and, on each conversation row, the membership
+// snapshot's last attempt and last success and the last sync (every
+// cycle snapshots and syncs every conversation, embedder down or not).
+// Nothing else in those blocks moves; the snapshot age compares within
+// StatusAgeTolerance as CheckStatusEquivalence applies it.
+func withoutCycleStamps(st availability.Status) availability.Status {
 	st.Connectors = slices.Clone(st.Connectors)
 	for i := range st.Connectors {
 		st.Connectors[i].LastSuccessfulCycleAt = nil
+	}
+	st.Conversations = slices.Clone(st.Conversations)
+	for i := range st.Conversations {
+		row := &st.Conversations[i]
+		row.Snapshot.LastAttemptAt = nil
+		row.Snapshot.LastSuccessfulAt = nil
+		row.LastSyncAt = nil
 	}
 	return st
 }
 
 // degradedStatus reads status declaring c on both surfaces and requires
-// them equivalent (CheckStatusEquivalence, the cycle stamp aside).
+// them equivalent (CheckStatusEquivalence, the cycle's stamps aside).
 func degradedStatus(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment, c testkit.SurfaceCaller) map[string]availability.Status {
 	t.Helper()
 	sts := d.Status(t, ctx, c)
@@ -325,7 +337,7 @@ func degradedStatus(t *testing.T, ctx context.Context, d *testkit.DegradedDeploy
 		t.Fatalf("status came back on %d surfaces; want %d", len(sts), len(matrixSurfaces))
 	}
 	for s, st := range sts {
-		sts[s] = withoutCycleStamp(st)
+		sts[s] = withoutCycleStamps(st)
 	}
 	if err := testkit.CheckStatusEquivalence(sts); err != nil {
 		t.Errorf("status: %v", err)
