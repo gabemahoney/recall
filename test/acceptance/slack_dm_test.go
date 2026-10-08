@@ -137,14 +137,17 @@ type slackDMDeployment struct {
 }
 
 // prepareSlackDMDeployment prepares the roster deployment in process on
-// a clock that ends at wall time: cycles one cycle_interval apart over a
-// full poster-refresh period (a full refresh at the start and one at its
-// end), the queues drained; then serves the state.
+// a clock that ends one cycle step before the wall clock: cycles one
+// cycle_interval apart over a full poster-refresh period (a full refresh
+// at the start and one at its end), the queues drained; then serves the
+// state. Cycle times are stored to the second, so the step left before
+// the wall clock keeps serve's first cycle, which can end within a second
+// of the preparation, recorded after it (waitSlackDMServedCycle).
 func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 	t.Helper()
 	refresh := testkit.SlackDefaultSettings.PosterRefreshPeriod
 	span := refresh + slackDMCycleStep
-	clock := testkit.SlackPrepareClock(span)
+	clock := testkit.SlackPrepareClock(span + slackDMCycleStep)
 	start := clock.Now()
 	vis := testkit.SlackDMVisibility(slackDMServedMaxAge)
 	h := testkit.Load(t, testkit.Options{
