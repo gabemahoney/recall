@@ -1264,9 +1264,10 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 // DM-list warning on the status surfaces (TestStatus_CrossSurfaceDMListWarning).
 const (
 	// dmListWarningCycles bounds the in-process cycles that prepare the
-	// warning; the clock starts that many cycle steps before the wall
-	// clock, inside membership_max_age, so the prepared memberships are
-	// fresh when serve reads them.
+	// warning; the clock starts one cycle step more than that before the
+	// wall clock (see prepareDMListWarningServe), inside
+	// membership_max_age, so the prepared memberships are fresh when serve
+	// reads them.
 	dmListWarningCycles = 4
 
 	// dmListWarningCycleInterval is the served instance's cycle_interval:
@@ -1293,15 +1294,19 @@ type dmListRead struct {
 	table    []byte
 }
 
-// prepareDMListWarningServe prepares, in process on a clock that ends
-// before wall time, the DM caller roster's deployment (dm_bots_only the
-// two partner bots, so the otherwise-qualifying fakeslack.
-// UserDMBotOnlyExcluded is left out) until admin's status carries the
-// DM-list warning, then serves that state. It returns the serve and the
-// last successful cycle the preparation recorded.
+// prepareDMListWarningServe prepares, in process on a clock that ends at
+// least one cycle step before the wall clock, the DM caller roster's
+// deployment (dm_bots_only the two partner bots, so the
+// otherwise-qualifying fakeslack.UserDMBotOnlyExcluded is left out) until
+// admin's status carries the DM-list warning, then serves that state. It
+// returns the serve and the last successful cycle the preparation
+// recorded. Cycle times are stored to the second, so the step left before
+// the wall clock, even when the warning needs every cycle, keeps serve's
+// first cycle, which can end within a second of the preparation, recorded
+// after it.
 func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
 	t.Helper()
-	clock := testkit.SlackPrepareClock(dmListWarningCycles * slackDMCycleStep)
+	clock := testkit.SlackPrepareClock((dmListWarningCycles + 1) * slackDMCycleStep)
 	vis := testkit.SlackDMVisibility(0)
 	h := testkit.Load(t, testkit.Options{
 		Visibility: &vis,
