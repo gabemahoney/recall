@@ -1229,9 +1229,9 @@ and the JSON excerpt:
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when no cycle has succeeded. |
 | `connectors[].rate_limited` | `true` while the instance is being rate limited: from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none. Shown whatever `state` is, since `backfilling`, `conversation_unavailable` or another error class outranks `rate_limited` there. Absent when not rate limited. Table: `RATE_LIMITED`, `true` or `false`. |
 | `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon`, as a Go duration (`720h0m0s` for 30 days): thread state is kept only for roots newer than it, and replies to threads older than it are not tracked ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `THREAD_HORIZON`. |
-| `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. After backfill, a new reply to a thread whose root is older than D reaches recall only if it is also sent to the channel ([Privacy and limits](#replies-to-old-threads-are-not-tracked)). Table: `REREAD_WINDOW`. |
-| `connectors[].rescan_window` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_window`, as a Go duration (`168h0m0s` for the 7-day default). How far back the rescan re-reads messages and thread replies for source edits and deletes. Absent for a `kind: jsonl` instance. Table: `RESCAN_WINDOW`, `-` for an instance without one, a column present only when some instance has a rescan window or period. |
-| `connectors[].rescan_period` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_period`, how often each conversation is rescanned, as a Go duration (`15m0s` by default). An edit or delete inside the window shows within about this period plus one `cycle_interval`. Absent for a `kind: jsonl` instance. Table: `RESCAN_PERIOD`, under the same rule as `RESCAN_WINDOW`. |
+| `connectors[].thread_reread_window` | `kind: slack` only: the configured `thread_reread_window` (D), the newest stretch of history each cycle re-reads for thread activity, as a Go duration. Equal to `thread_horizon` by default; when it is shorter, see [Replies to threads older than D](#replies-to-threads-older-than-d). Table: `REREAD_WINDOW`. |
+| `connectors[].rescan_window` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_window`, as a Go duration (`168h0m0s` for the 7-day default). How far back the rescan re-reads messages and thread replies for source edits and deletes ([Edits and deletes older than the rescan window](#edits-and-deletes-older-than-the-rescan-window)). Absent for a `kind: jsonl` instance. Table: `RESCAN_WINDOW`, `-` for an instance without one, a column present only when some instance has a rescan window or period. |
+| `connectors[].rescan_period` | For an instance that runs a trailing rescan (`kind: slack`): the configured `rescan_period`, how often each conversation is rescanned, as a Go duration (`15m0s` by default). An edit or delete inside the window shows within about this period plus one `cycle_interval` ([Edits and deletes older than the rescan window](#edits-and-deletes-older-than-the-rescan-window)). Absent for a `kind: jsonl` instance. Table: `RESCAN_PERIOD`, under the same rule as `RESCAN_WINDOW`. |
 | `connectors[].request_counts` | Admin only: one entry per source method the instance called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method. Never per conversation. Absent for every other caller, and when the instance sent no request in the window. The counts are recorded at the end of each cycle, so during a cycle they do not yet include that cycle's requests. Table: the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. |
 | `connectors[].request_counts[].method` | The source method, for `kind: slack` the Web API method. |
 | `connectors[].request_counts[].last_60_minutes` | The method's requests in the window, every request counted whatever its answer. |
@@ -2737,11 +2737,32 @@ was renamed shows the new name. `current_name` shows the poster's name now.
 For a `kind: slack` connector instance, replies to threads older than the
 thread-reply horizon (`thread_horizon`, 30 days by default) are not tracked.
 The backfill fetches every thread's replies once, whatever the thread's age;
-after that each cycle picks up new replies only in threads whose parent lies
-inside the re-read window D (`thread_reread_window`, never longer than the
-horizon and equal to it by default). A later reply to an older thread is
-found only if it was also sent to the channel. Status shows both windows per
-instance ([`connectors[].thread_horizon`](#connector-deployment-status)).
+after that a new reply to a thread older than the horizon is found only if it
+was also sent to the channel. Status shows the horizon per instance
+([`connectors[].thread_horizon`](#connector-deployment-status)).
+
+### Edits and deletes older than the rescan window
+
+For a `kind: slack` connector instance, edits and deletes of messages older
+than the rescan window are never picked up. A trailing rescan re-reads each
+conversation's last `rescan_window` (7 days by default), messages and thread
+replies, once per `rescan_period` (15 minutes by default): an edit replaces
+the searchable text, and a message deleted at the source is deleted from
+recall, within the rescan period plus one `cycle_interval`, about 17 minutes
+at the defaults. Status shows both settings per instance
+([`connectors[].rescan_window`](#connector-deployment-status)).
+
+### Replies to threads older than D
+
+D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
+picks up new replies in threads whose parent lies inside the newest D. D is
+never longer than the horizon and equals it by default. Under the Q32
+fallback, D is shorter than the horizon, and a reply to a thread older than D
+is findable within the rescan period plus one cycle, about 17 minutes at the
+defaults: the part of the horizon older than D is re-read once per
+`rescan_period`, so every thread inside the horizon is still followed. Status
+shows D per instance
+([`connectors[].thread_reread_window`](#connector-deployment-status)).
 
 ---
 

@@ -2186,10 +2186,11 @@ than the horizon is `reread_window_over_horizon`. The rest use the
 generic kinds: an absent or empty `token_key` is
 `required_key_missing`; a bad `thread_horizon`,
 `thread_reread_window`, `rescan_window` or `rescan_period` is
-`malformed_duration` or `non_positive_duration`; a DM key with no
-value is `empty_value`; and a `dm_include` that is not a boolean, a DM
-list that is not a list or an entry that is not a string is
-`wrong_type`. The DM keys and the rescan keys in a `jsonl` entry are
+`malformed_duration` or `non_positive_duration`; a DM key or one of
+these four duration keys with no value is `empty_value`; a duration
+key that is not a scalar is `wrong_type`; and a `dm_include` that is
+not a boolean, a DM list that is not a list or an entry that is not a
+string is `wrong_type`. The DM keys and the rescan keys in a `jsonl` entry are
 `unknown_key`.
 
 ### The connector app
@@ -3022,10 +3023,12 @@ written
   renders the message again, with the names current then, and retries
   any mention left raw. The per-cycle path never re-delivers a fetched
   message ([Each later cycle](#each-later-cycle-the-newest-d)), so such
-  an edit reaches the render step only through the trailing rescan
-  ([The trailing rescan](#the-trailing-rescan)), and only while the
-  message is inside `rescan_window`. A mention left raw in a message
-  that is never edited stays raw.
+  an edit reaches the render step through the trailing rescan
+  ([The trailing rescan](#the-trailing-rescan)), while the message is
+  inside `rescan_window`. The older band can also, rarely, re-deliver a
+  fetched reply, and an edit made since is applied as an edit
+  ([The older band](#the-older-band-the-q32-fallback), D75). A mention
+  left raw in a message that is never edited stays raw.
 
 ### The base-URL override
 
