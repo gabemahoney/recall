@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/supervise"
 )
 
 // sandboxDirName is the directory inside the test state directory that
@@ -36,6 +37,11 @@ type testServe struct {
 	logFile *os.File
 	exited  chan struct{}
 	waitErr error
+
+	// readLoopbackListeners is the socket-table read readiness gates on;
+	// nil means supervise.LoopbackListeners. A test sets it to make the
+	// read fail while a real listener answers on the port.
+	readLoopbackListeners func(port int) ([]supervise.PortListener, error)
 }
 
 // serveEnv is the test serve's whole environment, built from scratch:
@@ -156,24 +162,50 @@ func (s *testServe) logTail(n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// waitReady waits until the test serve's MCP surface answers an HTTP
-// request, the test serve exits, ctx ends, or timeout elapses.
+// waitReady waits until the test serve holds the listener on its MCP
+// port and its MCP surface there answers an HTTP request, the test serve
+// exits, ctx ends, or timeout elapses. The port is probed only while the
+// test serve held it at the last read, and an answer from a socket the
+// test serve lost or never held never counts. Where the socket tables
+// cannot be read (no /proc, as on darwin), the test serve never holds
+// the port, so the wait fails at the deadline saying so.
 func (s *testServe) waitReady(ctx context.Context, port int, timeout time.Duration) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d", port)
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	deadline := time.Now().Add(timeout)
+	exitedErr := func() error {
+		return fmt.Errorf("the test serve %s before its MCP surface came up", s.exitDescription())
+	}
 	for {
 		if s.hasExited() {
-			return fmt.Errorf("the test serve %s before its MCP surface came up", s.exitDescription())
+			return exitedErr()
 		}
-		if mcpAnswers(ctx, client, url) {
-			if s.hasExited() {
-				return fmt.Errorf("the test serve %s; port %d is answered by another process", s.exitDescription(), port)
+		owned, otherHolds, readErr := s.portHolders(port)
+		if owned && mcpAnswers(ctx, client, url) {
+			// Held again after the answer, so the answer was the test
+			// serve's. A read error here is not held; the next pass reads
+			// again and reports it at the deadline.
+			if again, _, _ := s.portHolders(port); again {
+				if s.hasExited() {
+					return exitedErr()
+				}
+				return nil
 			}
-			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the test serve's MCP surface on port %d did not come up within %s", port, timeout)
+			// The test serve may have exited since the check above; that
+			// is an exit, not a port another process holds.
+			if s.hasExited() {
+				return exitedErr()
+			}
+			notUp := fmt.Sprintf("the test serve's MCP surface on port %d did not come up within %s", port, timeout)
+			switch {
+			case readErr != nil:
+				return fmt.Errorf("%s: could not read the socket tables to tell whether the test serve holds the port, so it never counts as ready: %w", notUp, readErr)
+			case otherHolds:
+				return fmt.Errorf("%s: another process holds the port", notUp)
+			}
+			return errors.New(notUp)
 		}
 		select {
 		case <-ctx.Done():
@@ -184,9 +216,33 @@ func (s *testServe) waitReady(ctx context.Context, port int, timeout time.Durati
 	}
 }
 
+// portHolders reads, once, who holds a listener a connection to
+// 127.0.0.1:port reaches (supervise.LoopbackListeners, the read the
+// supervisor's own readiness makes), which is the one the probe talks
+// to: owned is the test serve holding one (supervise.ListenersOwnedBy),
+// otherHolds another process holding one while the test serve holds
+// none. Both answers come from the same read, so a port the test serve
+// took between two reads is never blamed on another process. Where the
+// socket tables cannot be read it fails closed: the error is returned
+// and neither holds the port.
+func (s *testServe) portHolders(port int) (owned, otherHolds bool, err error) {
+	read := s.readLoopbackListeners
+	if read == nil {
+		read = supervise.LoopbackListeners
+	}
+	ls, err := read(port)
+	if err != nil {
+		return false, false, err
+	}
+	if supervise.ListenersOwnedBy(s.pid(), ls) {
+		return true, false, nil
+	}
+	return false, len(ls) > 0, nil
+}
+
 // mcpAnswers posts one MCP initialize request and reports whether any
 // HTTP response came back: the handler answering at all means the
-// surface is up.
+// surface is up (once portHolders says the test serve holds the port).
 func mcpAnswers(ctx context.Context, client *http.Client, url string) bool {
 	body := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)

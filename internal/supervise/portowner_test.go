@@ -1,8 +1,11 @@
 package supervise_test
 
 // Scope: port ownership read from the kernel (portowner.go):
-// PortListeners, PortListening and PortOwnedBy. Owners are this test
-// process (an in-process listener) and foreign fakes the testkit harness
+// PortListeners, PortListening, PortOwnedBy, and the readiness reads
+// LoopbackListeners and LoopbackListenerOwnedBy (only listeners a
+// connection to 127.0.0.1 reaches; an invalid port's error passed
+// through, owning nothing). Owners are this test
+// process (in-process listeners) and foreign fakes the testkit harness
 // starts and reaps, alone in their own process group or as members of
 // another fake's group. Ownership readers never signal anything; every
 // process here is the harness's, killed in its cleanup.
@@ -14,6 +17,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,6 +27,11 @@ import (
 
 // portListenBound bounds the wait for a fake's listener to appear.
 const portListenBound = 10 * time.Second
+
+// closedListenerBound bounds the wait for a closed in-process listener
+// to leave the socket tables: a forked child of a parallel test holds a
+// copy of it only until that child execs.
+const closedListenerBound = 5 * time.Second
 
 // portOf returns a listener's TCP port.
 func portOf(t *testing.T, ln net.Listener) int {
@@ -46,6 +55,16 @@ func portRequireOwned(t *testing.T, port, pid int, want bool, who string) {
 	}
 }
 
+// portRequireLoopbackOwned fails unless LoopbackListenerOwnedBy(port,
+// this process) reports want with no error.
+func portRequireLoopbackOwned(t *testing.T, port int, want bool) {
+	t.Helper()
+	got, err := supervise.LoopbackListenerOwnedBy(port, os.Getpid())
+	if err != nil || got != want {
+		t.Errorf("LoopbackListenerOwnedBy(%d, this process) = %v, %v; want %v, nil", port, got, err, want)
+	}
+}
+
 // portRequireListening fails unless PortListening(port) reports want.
 func portRequireListening(t *testing.T, port int, want bool) {
 	t.Helper()
@@ -60,12 +79,18 @@ func portRequireListening(t *testing.T, port int, want bool) {
 
 func TestPortOwnership_InProcessListenerThenClosed(t *testing.T) {
 	t.Parallel()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	// A banded port, not a :0 one: once the listener closes, the kernel
+	// never hands it to another process's :0 listener or outgoing
+	// connection while the test checks that nothing listens there.
+	port, err := testkit.PickSupervisorPort()
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatalf("pick a port: %v", err)
+	}
+	ln, err := net.Listen("tcp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)).String())
+	if err != nil {
+		t.Fatalf("listen on 127.0.0.1:%d: %v", port, err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	port := portOf(t, ln)
 
 	ls, err := supervise.PortListeners(port)
 	if err != nil {
@@ -79,19 +104,32 @@ func TestPortOwnership_InProcessListenerThenClosed(t *testing.T) {
 	}
 	portRequireListening(t, port, true)
 	portRequireOwned(t, port, os.Getpid(), true, "this process")
+	portRequireLoopbackOwned(t, port, true)
 
 	if err := ln.Close(); err != nil {
 		t.Fatalf("close listener: %v", err)
 	}
-	ls, err = supervise.PortListeners(port)
-	if err != nil {
-		t.Fatalf("PortListeners(%d) after close: %v", port, err)
-	}
-	if len(ls) != 0 {
-		t.Errorf("PortListeners(%d) after close = %+v; want none", port, ls)
+	// A child another test of this process has forked but not yet exec'd
+	// holds a copy of the listener's descriptor until it execs, so the
+	// listener can outlive the close briefly: wait until it is gone.
+	deadline := time.Now().Add(closedListenerBound)
+	for {
+		ls, err = supervise.PortListeners(port)
+		if err != nil {
+			t.Fatalf("PortListeners(%d) after close: %v", port, err)
+		}
+		if len(ls) == 0 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("PortListeners(%d) = %+v %s after this process closed its only listener there; want none",
+				port, ls, closedListenerBound)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	portRequireListening(t, port, false)
 	portRequireOwned(t, port, os.Getpid(), false, "this process after close")
+	portRequireLoopbackOwned(t, port, false)
 }
 
 func TestPortOwnership_IPv6Listener(t *testing.T) {
@@ -118,12 +156,145 @@ func TestPortOwnership_IPv6Listener(t *testing.T) {
 		t.Fatalf("PortListeners(%d) = %+v; want one listener on %s", port, ls, want)
 	}
 	portRequireOwned(t, port, os.Getpid(), true, "this process")
+	if want == netip.IPv6Loopback() {
+		// A connection to 127.0.0.1 never reaches ::1, so readiness does
+		// not count this process's own listener there.
+		portRequireLoopbackOwned(t, port, false)
+	}
+}
+
+// TestPortOwnership_LoopbackListeners pins which of a port's listeners a
+// connection to 127.0.0.1:port reaches (LoopbackListeners): one on
+// 127.0.0.1 or a wildcard, never one on 127.0.0.2 or ::1. Every listener
+// is this process's, so LoopbackListenerOwnedBy follows the same rule
+// while PortOwnedBy counts them all. A port no case listens on at
+// 127.0.0.1 or a wildcard is reserved at 127.0.0.1 by a bound socket
+// that never listens, so no other process can listen where a connection
+// to 127.0.0.1 lands.
+func TestPortOwnership_LoopbackListeners(t *testing.T) {
+	t.Parallel()
+	loopback4 := netip.MustParseAddr("127.0.0.1")
+	other4 := netip.MustParseAddr("127.0.0.2")
+	loopback6 := netip.IPv6Loopback()
+	hasLoopback6 := false
+	if ln, err := net.Listen("tcp6", "[::1]:0"); err == nil {
+		hasLoopback6 = true
+		_ = ln.Close()
+	}
+	cases := []struct {
+		name string
+		// pickNetwork and pick listen on pick:0 and fix the port; an
+		// empty pickNetwork reserves 127.0.0.1 on a kernel-chosen port.
+		pickNetwork string
+		pick        netip.Addr
+		// beside listen on the same port next to pick.
+		beside []netip.Addr
+		// want is the addresses LoopbackListeners keeps.
+		want []netip.Addr
+	}{
+		{"127.0.0.1 kept beside 127.0.0.2 and ::1", "tcp4", loopback4, []netip.Addr{other4, loopback6}, []netip.Addr{loopback4}},
+		{"IPv4 wildcard kept beside ::1", "tcp4", netip.IPv4Unspecified(), []netip.Addr{loopback6}, []netip.Addr{netip.IPv4Unspecified()}},
+		{"dual-stack IPv6 wildcard kept", "tcp", netip.IPv6Unspecified(), nil, []netip.Addr{netip.IPv6Unspecified()}},
+		{"127.0.0.2 and ::1 left out", "", netip.Addr{}, []netip.Addr{other4, loopback6}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var port int
+			var held []netip.Addr
+			if c.pickNetwork == "" {
+				port = reserveLoopbackPort(t)
+			} else {
+				ln, err := net.Listen(c.pickNetwork, netip.AddrPortFrom(c.pick, 0).String())
+				if err != nil {
+					if c.pick.Is6() {
+						t.Skipf("no IPv6 wildcard listener here: %v", err)
+					}
+					t.Fatalf("listen %s %s:0: %v", c.pickNetwork, c.pick, err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				port = portOf(t, ln)
+				held = append(held, c.pick)
+			}
+			for _, a := range c.beside {
+				if a == loopback6 && !hasLoopback6 {
+					t.Logf("no ::1 here; the case runs without its ::1 listener")
+					continue
+				}
+				network := "tcp4"
+				if a.Is6() {
+					network = "tcp6"
+				}
+				ln, err := net.Listen(network, netip.AddrPortFrom(a, uint16(port)).String())
+				if err != nil {
+					t.Fatalf("listen %s beside on port %d: %v", a, port, err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				held = append(held, a)
+			}
+
+			all, err := supervise.PortListeners(port)
+			if err != nil {
+				t.Fatalf("PortListeners(%d): %v", port, err)
+			}
+			for _, a := range held {
+				if !hasListenerOn(all, a) {
+					t.Fatalf("PortListeners(%d) = %+v; want this process's listener on %s among them", port, all, a)
+				}
+			}
+			got, err := supervise.LoopbackListeners(port)
+			if err != nil {
+				t.Fatalf("LoopbackListeners(%d): %v", port, err)
+			}
+			ok := len(got) == len(c.want)
+			for _, a := range c.want {
+				ok = ok && hasListenerOn(got, a)
+			}
+			if !ok {
+				t.Errorf("LoopbackListeners(%d) = %+v; want exactly one listener on each of %v (port's listeners: %+v)", port, got, c.want, all)
+			}
+			portRequireLoopbackOwned(t, port, len(c.want) > 0)
+			portRequireOwned(t, port, os.Getpid(), len(held) > 0, "this process")
+		})
+	}
+}
+
+// hasListenerOn reports whether ls holds a listener on addr with a socket
+// inode.
+func hasListenerOn(ls []supervise.PortListener, addr netip.Addr) bool {
+	for _, l := range ls {
+		if l.Addr == addr && l.Inode != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// reserveLoopbackPort binds a socket to 127.0.0.1 on a kernel-chosen port
+// without listening, without SO_REUSEADDR, until the test ends, and
+// returns the port: no process can listen on 127.0.0.1 or a wildcard
+// there meanwhile, while a listener on another address can.
+func reserveLoopbackPort(t *testing.T) int {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatalf("bind 127.0.0.1:0: %v", err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatalf("getsockname: %v", err)
+	}
+	return sa.(*syscall.SockaddrInet4).Port
 }
 
 func TestPortOwnership_FakeInItsOwnGroup(t *testing.T) {
 	t.Parallel()
 	h := testkit.NewSupervisorHarness(t)
-	port, err := testkit.PickFreePort()
+	port, err := testkit.PickSupervisorPort()
 	if err != nil {
 		t.Fatalf("pick a port: %v", err)
 	}
@@ -144,7 +315,7 @@ func TestPortOwnership_FakeInItsOwnGroup(t *testing.T) {
 func TestPortOwnership_ProcessGroupMember(t *testing.T) {
 	t.Parallel()
 	h := testkit.NewSupervisorHarness(t)
-	port, err := testkit.PickFreePort()
+	port, err := testkit.PickSupervisorPort()
 	if err != nil {
 		t.Fatalf("pick a port: %v", err)
 	}
@@ -189,6 +360,15 @@ func TestPortOwnership_InvalidPortsAndPIDs(t *testing.T) {
 		}
 		if _, err := supervise.PortOwnedBy(port, os.Getpid()); err == nil {
 			t.Errorf("PortOwnedBy(%d, ...) returned no error", port)
+		}
+		_, want := supervise.PortListeners(port)
+		if ls, err := supervise.LoopbackListeners(port); err == nil || ls != nil || (want != nil && err.Error() != want.Error()) {
+			t.Errorf("LoopbackListeners(%d) = %+v, %v; want nil and PortListeners' error %v", port, ls, err, want)
+		}
+		// Ownership unknown is not owned, so readiness gated on it fails
+		// closed.
+		if owned, err := supervise.LoopbackListenerOwnedBy(port, os.Getpid()); err == nil || owned {
+			t.Errorf("LoopbackListenerOwnedBy(%d, this process) = %v, %v; want false and an error", port, owned, err)
 		}
 	}
 

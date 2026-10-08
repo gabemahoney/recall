@@ -331,9 +331,9 @@ func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureRecallBinary: %v", err)
 	}
-	mcpPort, err := testkit.PickFreePort()
+	mcpPort, err := testkit.PickServePort()
 	if err != nil {
-		t.Fatalf("PickFreePort: %v", err)
+		t.Fatalf("PickServePort: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), upgradeRoutingReadinessTimeout)
 	defer cancel()

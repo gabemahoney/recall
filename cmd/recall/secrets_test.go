@@ -731,7 +731,9 @@ func startExposureDeployment(t *testing.T, admin testkit.TestSecret, loopEnv ...
 		t.Fatalf("the supervisor wrote no control record: %v", err)
 	}
 
-	port, err := testkit.PickFreePort()
+	// Pinned, so StartServe cannot relaunch on another port: pick it from
+	// the serve band, where no :0 listener or outgoing connection takes it.
+	port, err := testkit.PickServePort()
 	if err != nil {
 		t.Fatalf("pick serve port: %v", err)
 	}

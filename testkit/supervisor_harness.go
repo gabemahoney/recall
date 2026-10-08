@@ -10,10 +10,11 @@ package testkit
 //   - a supervisor config from WriteSupervisorConfig (the full variant by
 //     default) with both sidecar binaries pointing at the fake child and
 //     serve.mcp_port, embedder.port and chunker.port three distinct free
-//     ephemeral ports (WithSupervisorFreePorts), so serve's state
-//     directory and log directory are test-owned and the supervisor runs
-//     all three children as fakes: healthy sidecars become ready at once
-//     and serve starts as soon as both are;
+//     ports below the ephemeral range (WithSupervisorFreePorts,
+//     PickSupervisorPort), so serve's state directory and log directory
+//     are test-owned and the supervisor runs all three children as fakes:
+//     healthy sidecars become ready at once and serve starts as soon as
+//     both are;
 //   - test-owned HOME, TMPDIR, XDG_CONFIG_HOME (the fixture),
 //     XDG_STATE_HOME (so the control directory is test-owned),
 //     XDG_DATA_HOME, XDG_CACHE_HOME and RECALL_STATE_DIR (so nothing
@@ -129,8 +130,8 @@ type SupervisorHarness struct {
 	Root string
 
 	// Port is serve.mcp_port; EmbedderPort and ChunkerPort are
-	// embedder.port and chunker.port (all PickFreePort, distinct; 0 for a
-	// refused variant that writes none).
+	// embedder.port and chunker.port (all PickSupervisorPort, distinct; 0
+	// for a refused variant that writes none).
 	Port, EmbedderPort, ChunkerPort int
 
 	// Config is the supervisor config fixture in use (BreakConfig
@@ -872,8 +873,10 @@ func (f *ForeignFake) Kill(tb testing.TB) {
 
 // StartForeignFake starts a fake directly (role "foreign", its own fake
 // directory under Root) leading its own process group. With port > 0 it
-// waits until the fake answers HTTP there, failing the test if it cannot
-// bind. It never runs under a supervisor; cleanup kills it.
+// waits until the fake holds the listener there and answers HTTP
+// (WaitPortOwned), failing the test if it cannot bind, for example
+// because another process holds the port. It never runs under a
+// supervisor; cleanup kills it.
 func (h *SupervisorHarness) StartForeignFake(port int) *ForeignFake {
 	h.tb.Helper()
 	return h.StartForeignFakeInGroup(port, 0)
@@ -906,17 +909,9 @@ func (h *SupervisorHarness) StartForeignFakeInGroup(port, pgid int) *ForeignFake
 	}()
 	f.Identity = waitFakeRecord(h.tb, f.Dir, f.PID).Identity
 	if port > 0 {
-		deadline := time.Now().Add(supervisorRecordWait)
-		for !supervise.ReadinessProbe(context.Background(), port) {
-			select {
-			case <-f.done:
-				h.tb.Fatalf("foreign fake pid %d exited before answering on port %d (port taken?)", f.PID, port)
-			default:
-			}
-			if !time.Now().Before(deadline) {
-				h.tb.Fatalf("foreign fake pid %d did not answer on port %d within %s", f.PID, port, supervisorRecordWait)
-			}
-			time.Sleep(supervisorHarnessPoll)
+		answers := func() bool { return supervise.ReadinessProbe(context.Background(), port) }
+		if err := WaitPortOwned(f.PID, port, supervisorRecordWait, answers); err != nil {
+			h.tb.Fatalf("foreign fake pid %d never held and answered on port %d: %v", f.PID, port, err)
 		}
 	}
 	return f

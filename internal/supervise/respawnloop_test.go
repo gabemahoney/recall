@@ -7,7 +7,7 @@ package supervise_test
 // points them at the SupervisorHarness's test-owned HOME, XDG and control
 // directories (so the loop's lock, log and stop marker are test-owned),
 // runs the harness's hook binary as `recall supervise run` and the fake as
-// serve on a PickFreePort port, and reaps every loop, supervisor and serve
+// serve on a PickSupervisorPort port, and reaps every loop, supervisor and serve
 // it started in cleanup. Direct loops run with scaled test timing (the
 // RECALL_TEST_LOOP_* overrides); no test waits a production delay longer
 // than the 2 s initial one. Covered here:

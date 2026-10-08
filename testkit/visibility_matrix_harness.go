@@ -584,7 +584,7 @@ func (d *MatrixDeployment) StartExpectingRefusal(tb testing.TB) MatrixServeRefus
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: build recall binary: %v", err)
 	}
-	port, err := PickFreePort()
+	port, err := PickServePort()
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: %v", err)
 	}

@@ -33,8 +33,9 @@ package testkit
 //
 // Nothing in this file asserts via testing.TB.Fatalf on wire behaviour:
 // the executors return (page, err) so a test can pin its own diagnostic.
-// The one place we accept a testing.TB is for build-cache warmup and
-// t.Cleanup wiring — consistent with the rest of testkit (see Load).
+// The one place we accept a testing.TB is for build-cache warmup, a
+// StartServe retry's log line and t.Cleanup wiring — consistent with the
+// rest of testkit (see Load).
 //
 // # SQLite discipline
 //
@@ -75,15 +76,22 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/mcp"
 )
 
 // Default readiness / shutdown timeouts. Mirrored from the acceptance
 // suite's serve_lifecycle_test.go constants so a suite that shares a
 // harness with the lifecycle tests sees identical behaviour.
 const (
-	// DefaultReadinessTimeout bounds the wait for the MCP loopback
-	// Streamable HTTP surface to answer at the HTTP level after Start.
+	// DefaultReadinessTimeout bounds the wait, per launch, for serve to
+	// hold its MCP loopback port and answer there at the HTTP level.
 	DefaultReadinessTimeout = 15 * time.Second
+
+	// ServeStartAttempts bounds the launches of serve on an unpinned MCP
+	// port, by StartServe and the acceptance suite's startReadyServe: each
+	// launch that loses its port to another process (ServePortLost) is
+	// retried on a fresh port.
+	ServeStartAttempts = 3
 
 	// DefaultShutdownTimeout bounds the SIGTERM → Wait window on Close.
 	// Generous so a wedged subprocess still exits within one test-scope
@@ -199,9 +207,15 @@ type ServeOptions struct {
 	// ShutdownTimeout overrides DefaultShutdownTimeout when non-zero.
 	ShutdownTimeout time.Duration
 
-	// MCPPort pins the MCP loopback port. Zero means "pick a free
-	// ephemeral port from :0"; pinning is useful for the startup-
-	// failure scenario where a test pre-occupies the port.
+	// MCPPort pins the MCP loopback port. Zero means "pick a free port
+	// below the kernel's ephemeral range" (PickServePort), picked again
+	// when serve loses it to another process (see StartServe). A pinned
+	// port is never replaced: losing it (ServePortLost) is an error
+	// wrapping ErrPortLost, which is also how a test that pre-occupies
+	// the port sees serve's startup failure. A serve on a pinned port
+	// that exits for any other reason is an error wrapping
+	// ErrProcessExited and not ErrPortLost, even if another process holds
+	// the port by then.
 	MCPPort int
 
 	// Connectors, when non-nil, is the connectors.yaml fixture (see
@@ -249,7 +263,9 @@ type ServeHarness struct {
 	StateDir string
 	// MCPPort is the resolved MCP loopback port and MCPURL is the
 	// base URL the SDK Streamable HTTP client points its Endpoint at
-	// (the transport mounts its handler at the root path).
+	// (the transport mounts its handler at the root path). When
+	// StartServe returns, Cmd's process holds the listener on MCPPort
+	// (LoopbackPortHolder).
 	MCPPort int
 	MCPURL  string
 	BinPath string
@@ -369,13 +385,16 @@ func EnsureRecallBinary() (string, error) {
 }
 
 // PickFreePort binds :0 on loopback, reads the resolved port, closes
-// the listener, and returns the port. Racy in principle: another
-// parallel test or process might take the port between close and
-// re-bind. The window is small, so this holds up under the parallel
-// acceptance suite; if the port is stolen the subprocess fails startup
-// and the caller observes it via readiness timeout. Tests that need the
-// port to stay unbound (e.g. asserting nothing accepts on it) stay
-// serial, so no parallel test can bind it meanwhile.
+// the listener, and returns the port. The port comes from the kernel's
+// ephemeral range and is free only at that moment (see
+// port_ownership.go): any listener on :0 and any outgoing connection can
+// be handed it next. A harness that launches serve picks its port with
+// PickServePort instead (StartServe does), and one that launches a
+// supervised child with PickSupervisorPort: both draw from below the
+// ephemeral range (port_bands.go). Tests that need the port to stay
+// unbound (e.g. asserting nothing accepts on it) stay serial, so no
+// parallel test of their package can bind it meanwhile; another process
+// still can.
 func PickFreePort() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -390,9 +409,41 @@ func PickFreePort() (int, error) {
 
 // StartServe launches `recall serve` against opts.StateDir, waits for
 // the MCP surface to become reachable, and returns a ServeHarness. tb is
-// used only for build-cache warmup logging and a t.Cleanup that calls
-// Close(); it is NOT used to fatal on wire behaviour. All errors are
-// returned to the caller.
+// used only for build-cache warmup logging, retry logging and a
+// t.Cleanup that calls Close(); it is NOT used to fatal on wire
+// behaviour. All errors are returned to the caller.
+//
+// An unpinned MCP port (ServeOptions.MCPPort zero) is picked with
+// PickServePort, for the first launch and for every relaunch: it lies
+// below the kernel's ephemeral range, so no listener on :0 and no
+// outgoing connection is handed it while serve starts up, and it was
+// never picked before in this process, so a relaunch never reuses a
+// lost port. Another test process can still take it before serve binds
+// it, rarely; the readiness wait and the relaunch below cover that.
+//
+// Readiness is WaitPortOwned: serve's process must hold the listener on
+// its MCP port before the port is probed. The probe is sent only while
+// serve held the port at the last read, and an answer from a socket
+// serve lost or never held never counts, so readiness never passes on
+// another process's answer. A serve that exits first fails readiness at
+// once. When serve loses an unpinned port to another process
+// (ServePortLost: it exits reporting its bind of the port refused as in
+// use, or it is still running at the deadline while another process
+// holds the port and serve holds none), StartServe stops it and launches
+// again on a fresh port, up to ServeStartAttempts launches in all. A
+// lost pinned port (ServeOptions.MCPPort) is returned at once. Any other
+// readiness failure is returned at once without another launch.
+//
+// When a readiness wait fails, the returned error wraps ErrPortLost
+// exactly when ServePortLost judged that launch's port lost: a pinned
+// port lost, or an unpinned port lost on every launch. It also wraps
+// ErrProcessExited when that serve exited (its bind refused as in use).
+// A serve that exits for any other reason, even while another process
+// holds its port, returns an error wrapping ErrProcessExited and not
+// ErrPortLost; a serve still running at the deadline without having lost
+// its port returns one wrapping neither. A failure to pick a port or to
+// start serve wraps neither sentinel; after an earlier launch lost its
+// port, the error names the ports lost.
 //
 // The subprocess env is sanitised: RECALL_EMBEDDER, RECALL_TEI_ENDPOINT,
 // RECALL_LLM_ENDPOINT, RECALL_FAKE_CONCEPT_TABLE, and RECALL_QUERY_LOG
@@ -408,19 +459,20 @@ func PickFreePort() (int, error) {
 // launch; its pins are appended after opts.Env).
 func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	tb.Helper()
+	return startServe(tb, opts, PickServePort)
+}
+
+// startServe is StartServe with pickPort choosing each unpinned MCP
+// port in place of PickServePort, so a test can hand serve a port
+// another process holds.
+func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) (*ServeHarness, error) {
+	tb.Helper()
 	if opts.StateDir == "" {
 		return nil, errors.New("testkit.StartServe: ServeOptions.StateDir is required")
 	}
 	bin, err := EnsureRecallBinary()
 	if err != nil {
 		return nil, fmt.Errorf("build recall binary: %w", err)
-	}
-	mcpPort := opts.MCPPort
-	if mcpPort == 0 {
-		mcpPort, err = PickFreePort()
-		if err != nil {
-			return nil, err
-		}
 	}
 	readiness := opts.ReadinessTimeout
 	if readiness == 0 {
@@ -459,6 +511,65 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		env = append(env, secrets.Env...)
 	}
 
+	attempts := ServeStartAttempts
+	if opts.MCPPort != 0 {
+		attempts = 1
+	}
+	var lost []int
+	// relaunchContext keeps the ports earlier launches lost on a failure
+	// to pick a port or start serve again.
+	relaunchContext := func(err error) error {
+		if len(lost) > 0 {
+			return fmt.Errorf("relaunch after serve lost MCP port(s) %v: %w", lost, err)
+		}
+		return err
+	}
+	for {
+		mcpPort := opts.MCPPort
+		if mcpPort == 0 {
+			if mcpPort, err = pickPort(); err != nil {
+				return nil, relaunchContext(err)
+			}
+		}
+		h, err := launchServe(bin, opts, env, secrets, mcpPort, shutdown)
+		if err != nil {
+			return nil, relaunchContext(err)
+		}
+		err = waitServeReadiness(h, readiness)
+		if err == nil {
+			tb.Cleanup(func() { _ = h.Close() })
+			return h, nil
+		}
+		// A serve that is still starting is stopped before anything else
+		// runs on its state directory.
+		_ = h.Close()
+		output := h.Output.String()
+		if !ServePortLost(err, output, mcpPort) {
+			// Never wraps ErrPortLost: WaitPortOwned wraps it only for a
+			// serve still running, which ServePortLost then counts as lost.
+			return nil, fmt.Errorf("readiness: %w (subprocess output: %s)", err, output)
+		}
+		lost = append(lost, mcpPort)
+		if !errors.Is(err, ErrPortLost) {
+			// Serve exited, its own output reporting its bind refused as in
+			// use; WaitPortOwned does not wrap ErrPortLost for an exited
+			// process, so the judgement is wrapped here.
+			err = fmt.Errorf("%w: serve's bind of 127.0.0.1:%d was refused as in use: %w", ErrPortLost, mcpPort, err)
+		}
+		switch {
+		case opts.MCPPort != 0:
+			return nil, fmt.Errorf("readiness: pinned MCP port %d: %w (subprocess output: %s)", mcpPort, err, output)
+		case len(lost) == attempts:
+			return nil, fmt.Errorf("readiness: serve lost its MCP port on all %d launches (ports %v): %w (subprocess output: %s)",
+				attempts, lost, err, output)
+		}
+		tb.Logf("testkit.StartServe: serve lost MCP port %d to another process; launching again on a fresh port", mcpPort)
+	}
+}
+
+// launchServe starts `recall serve` on mcpPort and returns its harness;
+// it does not wait for readiness.
+func launchServe(bin string, opts ServeOptions, env []string, secrets *WrittenSecrets, mcpPort int, shutdown time.Duration) (*ServeHarness, error) {
 	buf := &SafeBuffer{}
 	cmd := exec.Command(bin,
 		"--state-dir", opts.StateDir,
@@ -479,7 +590,7 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start recall serve: %w", err)
 	}
-	h := &ServeHarness{
+	return &ServeHarness{
 		StateDir:        opts.StateDir,
 		MCPPort:         mcpPort,
 		MCPURL:          fmt.Sprintf("http://127.0.0.1:%d", mcpPort),
@@ -489,13 +600,40 @@ func StartServe(tb testing.TB, opts ServeOptions) (*ServeHarness, error) {
 		Cmd:             cmd,
 		Output:          buf,
 		shutdownTimeout: shutdown,
+	}, nil
+}
+
+// ServePortLost reports whether a failed readiness wait (WaitPortOwned's
+// error, err) of a serve launched on MCP port means serve lost that port
+// to another process, so a harness launches serve again on a fresh port
+// and its error wraps ErrPortLost; output is serve's combined output,
+// read after it has exited.
+//
+//   - Serve exited (err wraps ErrProcessExited, and never ErrPortLost):
+//     lost only if serve's own output reports its bind of the port refused
+//     as in use (internal/mcp's "mcp: bind 127.0.0.1:<port>: ... address
+//     already in use"; the colon after the port keeps port 4600 from
+//     matching 46007). Another process holding the port after serve
+//     exited, which err's message names, does not count: serve may have
+//     refused to start for another reason, such as its config, and
+//     another launch on the same state directory would refuse the same
+//     way. Since err does not wrap ErrPortLost here, a harness wraps it
+//     itself when this reports true (StartServe does).
+//   - Serve still running at the deadline: lost if another process held
+//     the port and serve held none (err wraps ErrPortLost).
+//
+// Any other failure is not a lost port.
+func ServePortLost(err error, output string, port int) bool {
+	if !errors.Is(err, ErrProcessExited) {
+		return errors.Is(err, ErrPortLost)
 	}
-	if err := waitForServeReadiness(h.MCPURL, readiness); err != nil {
-		_ = h.Close()
-		return nil, fmt.Errorf("readiness: %w (subprocess output: %s)", err, buf.String())
+	bind := "bind " + net.JoinHostPort(mcp.LoopbackHost, fmt.Sprintf("%d", port)) + ":"
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, bind) && strings.Contains(line, syscall.EADDRINUSE.Error()) {
+			return true
+		}
 	}
-	tb.Cleanup(func() { _ = h.Close() })
-	return h, nil
+	return false
 }
 
 // Close signals SIGTERM to the subprocess and waits up to the harness's
@@ -1231,9 +1369,10 @@ func sanitisedServeEnv() []string {
 	return out
 }
 
-// waitForServeReadiness polls the MCP Streamable HTTP surface (an
-// HTTP-level probe the SDK handler itself answers) until it is ready
-// or the deadline elapses.
+// waitServeReadiness waits until h's serve process holds its MCP port
+// and the MCP Streamable HTTP surface there answers an HTTP-level probe
+// the SDK handler itself answers (WaitPortOwned), or serve exits, or
+// the timeout elapses.
 //
 // The MCP check is deliberately NOT a bare TCP dial: the SDK
 // Streamable HTTP handler is only meaningfully up once it answers an
@@ -1241,21 +1380,15 @@ func sanitisedServeEnv() []string {
 // handler-originated HTTP response (any status code — the handler
 // answers 400/405/406/200 depending on headers, all of which prove
 // the handler is mounted and serving) as ready. Only a connection-
-// level failure (dial refused, no response) is "not yet ready".
-func waitForServeReadiness(mcpURL string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	mcpReady := false
+// level failure (dial refused, no response) is "not yet ready". Any
+// answer counts only because WaitPortOwned sends the probe only while
+// serve held the port at the last read, and counts it only if serve
+// still holds the port after it.
+func waitServeReadiness(h *ServeHarness, timeout time.Duration) error {
 	probeClient := &http.Client{Timeout: 200 * time.Millisecond}
-	for time.Now().Before(deadline) {
-		if mcpHandlerAnswers(probeClient, mcpURL) {
-			mcpReady = true
-		}
-		if mcpReady {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("readiness timeout: mcp=%v", mcpReady)
+	return WaitPortOwned(h.Cmd.Process.Pid, h.MCPPort, timeout, func() bool {
+		return mcpHandlerAnswers(probeClient, h.MCPURL)
+	})
 }
 
 // mcpHandlerAnswers issues one MCP-shaped POST at the Streamable HTTP

@@ -9,7 +9,7 @@ package acceptance
 // a structural half, and owns the package-scope loopback helpers
 // (nonLoopbackUnicastIPs, assertProcNetTCPLoopbackOnly,
 // readGoNonTestSources — defined at the foot of this file) plus
-// pickFreePort, startServe, waitForReadiness from serve_lifecycle.
+// startReadyServe from serve_lifecycle.
 //
 // # Behavioral (TestMCPLoopback_Behavioral)
 //
@@ -18,9 +18,9 @@ package acceptance
 //  1. Loopback probe: an MCP-level HTTP request at
 //     http://127.0.0.1:P (mcpHandlerAnswers) must succeed — we prove
 //     the surface is actually SPEAKING MCP on loopback, not merely
-//     that a socket accepts a bare TCP dial. waitForReadiness already
-//     gates on this, and we re-assert it as the positive baseline
-//     before probing the negative half.
+//     that a socket accepts a bare TCP dial. startReadyServe already
+//     gates on this (while serve holds P), and we re-assert it as the
+//     positive baseline before probing the negative half.
 //  2. Enumerate the host's non-loopback, non-link-local unicast IPs.
 //     For each, dial <ip>:P with a short deadline → must fail (a
 //     "connection refused" RST is the intended outcome; a timeout on
@@ -104,7 +104,7 @@ func TestMCPLoopback_Behavioral(t *testing.T) {
 	// Detached ctx; teardown is driven via SIGTERM in a deferred
 	// cleanup so the assertion path doesn't race the parent-ctx cancel
 	// wiring startServe registers.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir)
+	cmd, buf, mcpPort, mcpURL := startReadyServe(t, context.Background(), stateDir)
 	defer func() {
 		if cmd.ProcessState != nil {
 			return
@@ -112,10 +112,6 @@ func TestMCPLoopback_Behavioral(t *testing.T) {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		_ = waitWithTimeout(t, cmd, serveShutdownTimeout)
 	}()
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		t.Fatalf("readiness: %v\n--- subprocess output ---\n%s", err, buf.String())
-	}
 
 	// (a) Positive baseline: an MCP-level probe on loopback answers.
 	// This is stronger than a bare TCP dial — it proves the SDK

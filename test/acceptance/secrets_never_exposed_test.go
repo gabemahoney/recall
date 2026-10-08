@@ -529,9 +529,10 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 		// The declaration flags themselves are the subject here, and no
 		// runner can carry two declarations or declare on serve, so the
 		// argv is built by hand. The secret is only ever in the named
-		// variable; the literal is the unknown ID. The free port is
-		// never bound: serve refuses before it starts.
-		port, err := testkit.PickFreePort()
+		// variable; the literal is the unknown ID. The port is picked as
+		// every serve's is (testkit.PickServePort) but never bound:
+		// serve refuses before it starts.
+		port, err := testkit.PickServePort()
 		if err != nil {
 			t.Fatalf("pick port: %v", err)
 		}

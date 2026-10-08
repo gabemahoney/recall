@@ -5,13 +5,15 @@ package acceptance
 // t3.o7w.w7.kw.y1 — recall_annotate behavior). Owned by tw-query.
 //
 // The helpers here layer on top of serve_lifecycle_test.go's binary
-// harness (requireRecallBin / startServe / prepareStateDir /
-// pickFreePort / waitForReadiness / mcpBaseURL). What they add:
+// harness (requireRecallBin / startReadyServe / prepareStateDir /
+// mcpBaseURL). What they add:
 //
 //   - startMCPServe: launch `recall serve` against a testkit state
-//     dir (with an ephemeral --mcp-port picked by startServe), wait
+//     dir (with an --mcp-port startServe picks, testkit.PickServePort), wait
 //     for the MCP surface to come up via the HTTP-level readiness
-//     probe, dial the MCP Streamable HTTP endpoint, hand back an
+//     probe, sent only once serve holds the port (startReadyServe,
+//     which relaunches serve on a fresh port if another process took
+//     it), dial the MCP Streamable HTTP endpoint, hand back an
 //     initialized *sdk.ClientSession, and register t.Cleanup that
 //     closes the session and drains the subprocess. Every MCP test
 //     uses this — the SDK client is not usable until the HTTP
@@ -103,9 +105,10 @@ const mcpSubprocessShutdown = 15 * time.Second
 // *sdk.ClientSession plus enough context for a failure post-mortem.
 // t.Cleanup tears down the session and the subprocess.
 //
-// startServe picks the ephemeral --mcp-port and returns both the
-// port and its loopback base URL; startMCPServe threads those through
-// the HTTP-level readiness wait and the SDK dial.
+// startReadyServe picks the --mcp-port (testkit.PickServePort), waits until serve
+// holds it and answers there, and returns both the port and its
+// loopback base URL; startMCPServe threads those through the SDK dial,
+// so the session always reaches this test's serve.
 //
 // The state dir is prepared via testkit.Load with h.Close() called
 // before the subprocess starts so SQLite is not double-opened —
@@ -117,7 +120,7 @@ func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 }
 
 // startMCPServeEnv is startMCPServe with extra KEY=VALUE env strings threaded
-// through startServe into the `recall serve` subprocess (os/exec last-wins, so
+// through startReadyServe into the `recall serve` subprocess (os/exec last-wins, so
 // each entry overrides any same-key value in the sanitised serveEnv base). The
 // invocation-log suites use it to launch a LOGGING-ON server
 // (config.QueryLogEnvVar=config.QueryLogOn — the recorder rides the SR-7 query-
@@ -137,13 +140,7 @@ func startMCPServeEnv(t *testing.T, extraEnv []string, opts ...testkit.Options) 
 	// Detached ctx: we drive shutdown deterministically in t.Cleanup
 	// via SIGTERM rather than by parent-ctx cancel — the ctx-cancel
 	// path in startServe would race the CallTool sequences.
-	cmd, buf, mcpPort, mcpURL := startServe(t, context.Background(), stateDir, extraEnv...)
-
-	if err := waitForReadiness(mcpURL, serveReadinessTimeout); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("%v\n--- subprocess output ---\n%s", err, buf.String())
-	}
+	cmd, buf, mcpPort, mcpURL := startReadyServe(t, context.Background(), stateDir, extraEnv...)
 
 	session, err := dialMCPHTTP(t, mcpURL)
 	if err != nil {

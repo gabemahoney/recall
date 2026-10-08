@@ -164,9 +164,12 @@ func TestCommand_SignalTearsDownAndExits5(t *testing.T) {
 			llama := testkit.StartFakeLlamaServer(t)
 			parent := t.TempDir()
 			stateDir := filepath.Join(parent, "drain-state")
-			port, err := testkit.PickFreePort()
+			// The driver subprocess binds the MCP port (its port-in-use
+			// check) and launches the stand-in serve on it, so it comes
+			// from the serve band.
+			port, err := testkit.PickServePort()
 			if err != nil {
-				t.Fatalf("pick a free port: %v", err)
+				t.Fatalf("pick a serve port: %v", err)
 			}
 			const messages, conversations = 10, 2
 			// The command reads the real free space; skip rather than
