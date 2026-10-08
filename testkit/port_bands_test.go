@@ -308,8 +308,8 @@ func listenOn127002Alone(t *testing.T) int {
 // TestPickPortIn_PortHeldNow pins the bind probe the pickers pass,
 // portBindable, on ports this test holds (never a recall stack's): a
 // port another socket holds right now is not picked, whether the socket
-// listens on 127.0.0.1, is bound there without listening (as the local
-// end of an outgoing connection is), or listens on 127.0.0.2 only, where
+// listens on 127.0.0.1, is bound there and never listens or connects
+// (bindWithoutListening), or listens on 127.0.0.2 only, where
 // only the wildcard bind is refused. The probe is portBindable with a
 // record of the ports it was asked about, which shows the refusal came
 // from the probe and not from the used or avoided sets.

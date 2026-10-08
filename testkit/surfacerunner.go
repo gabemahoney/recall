@@ -212,10 +212,11 @@ type ServeOptions struct {
 	// when serve loses it to another process (see StartServe). A pinned
 	// port is never replaced: losing it (ServePortLost) is an error
 	// wrapping ErrPortLost, which is also how a test that pre-occupies
-	// the port sees serve's startup failure. A serve on a pinned port
-	// that exits for any other reason is an error wrapping
-	// ErrProcessExited and not ErrPortLost, even if another process holds
-	// the port by then.
+	// the port sees serve's startup failure, whether serve had exited by
+	// the readiness deadline or was still shutting down after its
+	// refused bind. A serve on a pinned port that exits for any other
+	// reason is an error wrapping ErrProcessExited and not ErrPortLost,
+	// even if another process holds the port by then.
 	MCPPort int
 
 	// Connectors, when non-nil, is the connectors.yaml fixture (see
@@ -426,18 +427,21 @@ func PickFreePort() (int, error) {
 // serve held the port at the last read, and an answer from a socket
 // serve lost or never held never counts, so readiness never passes on
 // another process's answer. A serve that exits first fails readiness at
-// once. When serve loses an unpinned port to another process
-// (ServePortLost: it exits reporting its bind of the port refused as in
-// use, or it is still running at the deadline while another process
-// holds the port and serve holds none), StartServe stops it and launches
-// again on a fresh port, up to ServeStartAttempts launches in all. A
-// lost pinned port (ServeOptions.MCPPort) is returned at once. Any other
-// readiness failure is returned at once without another launch.
+// once. A failed wait stops serve (SIGTERM, then a wait for its exit)
+// before its output is read. When serve loses an unpinned port to
+// another process (ServePortLost: its output reports its bind of the
+// port refused as in use, whether it had exited by the deadline or was
+// still tearing down then, or it is still running at the deadline while
+// another process holds the port and serve holds none), StartServe
+// launches again on a fresh port, up to ServeStartAttempts launches in
+// all. A lost pinned port (ServeOptions.MCPPort) is returned at once.
+// Any other readiness failure is returned at once without another
+// launch.
 //
 // When a readiness wait fails, the returned error wraps ErrPortLost
 // exactly when ServePortLost judged that launch's port lost: a pinned
 // port lost, or an unpinned port lost on every launch. It also wraps
-// ErrProcessExited when that serve exited (its bind refused as in use).
+// ErrProcessExited exactly when that serve had exited by the deadline.
 // A serve that exits for any other reason, even while another process
 // holds its port, returns an error wrapping ErrProcessExited and not
 // ErrPortLost; a serve still running at the deadline without having lost
@@ -551,9 +555,13 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 		}
 		lost = append(lost, mcpPort)
 		if !errors.Is(err, ErrPortLost) {
-			// Serve exited, its own output reporting its bind refused as in
-			// use; WaitPortOwned does not wrap ErrPortLost for an exited
-			// process, so the judgement is wrapped here.
+			// Serve's own output reports its bind refused as in use, which
+			// WaitPortOwned cannot see: it never wraps ErrPortLost once serve
+			// has exited, nor for a serve still running at the deadline (its
+			// teardown after the refusal outlasting the wait) while no other
+			// process listens on the port, as when a socket holds it bound
+			// without listening. So the judgement is wrapped here; err keeps
+			// ErrProcessExited exactly when serve had exited.
 			err = fmt.Errorf("%w: serve's bind of 127.0.0.1:%d was refused as in use: %w", ErrPortLost, mcpPort, err)
 		}
 		switch {
@@ -609,23 +617,34 @@ func launchServe(bin string, opts ServeOptions, env []string, secrets *WrittenSe
 // and its error wraps ErrPortLost; output is serve's combined output,
 // read after it has exited.
 //
-//   - Serve exited (err wraps ErrProcessExited, and never ErrPortLost):
-//     lost only if serve's own output reports its bind of the port refused
-//     as in use (internal/mcp's "mcp: bind 127.0.0.1:<port>: ... address
-//     already in use"; the colon after the port keeps port 4600 from
-//     matching 46007). Another process holding the port after serve
-//     exited, which err's message names, does not count: serve may have
-//     refused to start for another reason, such as its config, and
-//     another launch on the same state directory would refuse the same
-//     way. Since err does not wrap ErrPortLost here, a harness wraps it
-//     itself when this reports true (StartServe does).
+// The port is lost when serve's own output reports its bind of the port
+// refused as in use (internal/mcp's "mcp: bind 127.0.0.1:<port>: ...
+// address already in use"; the colon after the port keeps port 4600 from
+// matching 46007), whether serve had exited by the deadline or was still
+// running then. Serve prints that line only as it exits, after tearing
+// down its runtime, and a loaded host can stretch that teardown past the
+// deadline. A socket bound to the port without listening shows as no
+// listener in the socket-table read, so serve's output is the only sign
+// of that holder. When this reports true and err does not wrap
+// ErrPortLost, a harness wraps it itself (StartServe does).
+//
+// Otherwise:
+//
+//   - Serve exited (err wraps ErrProcessExited): not lost, even if err
+//     also wraps ErrPortLost or names another process holding the port
+//     after serve exited. Serve may have refused to start for another
+//     reason, such as its config, and another launch on the same state
+//     directory would refuse the same way.
 //   - Serve still running at the deadline: lost if another process held
 //     the port and serve held none (err wraps ErrPortLost).
 //
 // Any other failure is not a lost port.
 func ServePortLost(err error, output string, port int) bool {
-	if !errors.Is(err, ErrProcessExited) {
-		return errors.Is(err, ErrPortLost)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrPortLost) && !errors.Is(err, ErrProcessExited) {
+		return true
 	}
 	bind := "bind " + net.JoinHostPort(mcp.LoopbackHost, fmt.Sprintf("%d", port)) + ":"
 	for _, line := range strings.Split(output, "\n") {

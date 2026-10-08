@@ -568,7 +568,13 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   the subprocess holds its listener there (`testkit.WaitPortOwned`;
   drainrun gates on the same socket-table read,
   `supervise.LoopbackListeners` and `supervise.ListenersOwnedBy`), never
-  with a probe that accepts any answer. `PickFreePort` is for a port
+  with a probe that accepts any answer. A socket bound to the port
+  without listening shows in no socket-table read yet still refuses
+  serve's bind, and serve reports the refusal only as it exits, which
+  load can push past the readiness deadline. So a harness stops a serve
+  whose readiness failed with `SIGTERM` and a bounded wait for its exit,
+  never a bare kill, and only then judges from its output whether the
+  port was lost (`testkit.ServePortLost`). `PickFreePort` is for a port
   nothing must answer on. A test that needs a port occupied binds
   `127.0.0.1:0` itself and holds the listener. The headers of
   `testkit/port_ownership.go` and `testkit/port_bands.go` explain the
@@ -603,6 +609,15 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   the CPU quota the tests run under, and an uncapped run overloads the
   machine until CLI runs hit their own deadlines. An explicit `-parallel`
   flag is used as given.
+- **A parallel subtest creates its own deadline.** Create a context
+  deadline where the work it bounds runs: in a parallel subtest, right
+  after `t.Parallel()`. Never create one in a parent and hand it to
+  `t.Parallel()` subtests, and never use one after a `t.Run` whose
+  subtests are parallel. Parallel subtests start only after the parent's
+  body returns and then wait for a `-parallel` slot, and such a `t.Run`
+  returns only once they have all run, so a deadline set before either
+  wait runs down while nothing happens (`matrixContext` in
+  `test/acceptance/visibility_matrix_test.go`).
 
 ## Running
 

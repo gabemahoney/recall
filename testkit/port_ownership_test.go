@@ -6,8 +6,8 @@ package testkit
 // A picked port can be taken before serve binds it. These
 // tests take the port on purpose, either with a request-counting HTTP
 // listener (another test's listener) or with a socket bound to the port
-// without listening (the local end of an outgoing connection), and pin
-// that:
+// that never listens or connects (which shows as no listener in the
+// socket-table read), and pin that:
 //
 //   - StartServe never reports ready on another process's answer: it
 //     probes serve's port only while serve held it at the last read, so
@@ -24,9 +24,11 @@ package testkit
 //     that holds nothing while another process listens;
 //   - LoopbackPortHolder counts only listeners a connection to 127.0.0.1
 //     reaches, the pid's as much as any other process's;
-//   - ServePortLost counts an exit as a lost port only when serve's
-//     output reports its own port's bind refused as in use, and a
-//     running serve only when the wait wraps ErrPortLost.
+//   - ServePortLost counts a failed wait as a lost port when serve's
+//     output reports its own port's bind refused as in use, whether
+//     serve had exited by the deadline or was still running then (its
+//     teardown after the refusal outlasting the wait), and otherwise
+//     only for a serve still running whose wait wraps ErrPortLost.
 //
 // The serve cases run the real recall binary over a Load-prepared state
 // directory. Against a readiness that accepts any answer on the port and
@@ -78,14 +80,19 @@ var listeningThief = portThief{"another process listens on it", func(t *testing.
 
 // boundThief binds the port without listening on it: no listener shows
 // on the port and nothing answers there, yet serve's bind is refused as
-// in use. Only serve's exit output tells that the port was lost.
+// in use. Only serve's output tells that the port was lost, and serve
+// prints it as it exits, which on a loaded host can be after the
+// readiness deadline: the wait then ends with serve still running and
+// the port held by nothing.
 var boundThief = portThief{"another process has it bound without listening", func(t *testing.T) (int, func() int64) {
 	return bindWithoutListening(t), func() int64 { return 0 }
 }}
 
 // bindWithoutListening binds a TCP socket to 127.0.0.1 on a
-// kernel-chosen port, as the local end of an outgoing connection is
-// bound, and returns the port. It holds the port until the test ends.
+// kernel-chosen port, never listening or connecting on it, and returns
+// the port. Such a socket refuses another bind of the port as in use,
+// yet shows as no listener in the socket-table read. It holds the port
+// until the test ends.
 func bindWithoutListening(t *testing.T) int {
 	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
@@ -548,13 +555,17 @@ func TestLoopbackPortHolder(t *testing.T) {
 }
 
 // TestServePortLost pins which failed readiness waits count as serve
-// losing its port: another process held it at the deadline while serve
-// still ran, or serve exited reporting its own port's bind refused as in
-// use. Once serve has exited only its output counts, never ErrPortLost
-// or another holder in the error. The bind line is serve's
+// losing its port: serve's output reports its own port's bind refused as
+// in use, whether serve had exited by the deadline or was still running
+// then (a loaded host can stretch serve's teardown after the refusal
+// past the deadline, and a socket bound without listening shows as no
+// listener in the socket-table read, so the wait's error names no
+// holder), or another process held the port at the deadline while serve
+// still ran. Once serve has exited only its output counts, never
+// ErrPortLost or another holder in the error. The bind line is serve's
 // startup-failure line around a real refused net.Listen error; the
-// bound-without-listening cases of TestStartServe_PortTakenByAnotherProcess
-// match serve's actual output.
+// bound-without-listening cases of
+// TestStartServe_PortTakenByAnotherProcess match serve's actual output.
 func TestServePortLost(t *testing.T) {
 	t.Parallel()
 	held := listenLoopback(t, "tcp", "127.0.0.1:0")
@@ -572,6 +583,9 @@ func TestServePortLost(t *testing.T) {
 	// held its port.
 	exitedOtherHolds := fmt.Errorf("pid 1: %w (%s holds %s)", ErrProcessExited, PortHeldByOther, addr)
 	exitedAndLost := fmt.Errorf("pid 1: %w: %w", ErrProcessExited, ErrPortLost)
+	// WaitPortOwned's error for a pid still running at the deadline with
+	// nothing listening on its port: it wraps neither sentinel.
+	timedOut := fmt.Errorf("pid 1 not ready on %s within 15s (port held by %s)", addr, PortHeldByNone)
 	const otherRefusal = "refused: invalid configuration\n"
 	cases := []struct {
 		name   string
@@ -588,7 +602,13 @@ func TestServePortLost(t *testing.T) {
 		{"exited without a bind error", exited, otherRefusal, held, false},
 		{"exited without a bind error while another process held the port", exitedOtherHolds, otherRefusal, held, false},
 		{"exited without a bind error, error wrapping ErrPortLost too", exitedAndLost, otherRefusal, held, false},
-		{"timed out with a refused bind in its output", errors.New("not ready within 15s"), inUse, held, false},
+		// Serve still tearing down after its refused bind at the deadline,
+		// against a socket bound without listening (b.w1m).
+		{"timed out with a refused bind in its output", timedOut, "starting\n" + inUse + "\n", held, true},
+		{"timed out after a refused bind of a longer port with its digits as prefix", timedOut, inUse, held / 10, false},
+		{"timed out after its bind failed otherwise", timedOut, bindLine(held, syscall.EACCES), held, false},
+		{"timed out without a bind error", timedOut, otherRefusal, held, false},
+		{"no failure, with a refused bind in its output", nil, inUse, held, false},
 	}
 	for _, c := range cases {
 		if got := ServePortLost(c.err, c.output, c.port); got != c.want {

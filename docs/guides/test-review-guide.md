@@ -72,6 +72,11 @@ meaningful. Coverage comes from cases, not test count.
       counted from the observed event that opens it, and "B follows A" is
       checked by log order, not a latency bound; see
       [test-writing-guide.md](test-writing-guide.md).
+- [ ] **Parallel subtests create their own deadlines.** A context
+      deadline is created where its work runs (right after `t.Parallel()`
+      in a parallel subtest), never in a parent and handed to parallel
+      subtests, nor used after a `t.Run` whose subtests are parallel; see
+      [test-writing-guide.md](test-writing-guide.md).
 - [ ] **A subprocess's port is banded and its readiness checks
       ownership.** Serve starts through `testkit.StartServe` or
       `startReadyServe`; a test that launches serve itself picks its port
@@ -80,7 +85,9 @@ meaningful. Coverage comes from cases, not test count.
       from `testkit.PickFreePort` or `pickFreePort`. A harness that hands
       a picked port to a subprocess probes it only while the subprocess
       holds its listener (`testkit.WaitPortOwned`), never with a probe
-      that accepts any answer on the port; see
+      that accepts any answer on the port, and judges a failed readiness
+      from serve's output (`testkit.ServePortLost`) only after stopping
+      it with `SIGTERM` and a bounded wait, never a bare kill; see
       [test-writing-guide.md](test-writing-guide.md).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the

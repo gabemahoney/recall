@@ -163,8 +163,8 @@ func startMCPServeEnv(t *testing.T, extraEnv []string, opts ...testkit.Options) 
 }
 
 // teardown closes the SDK session (best-effort — a failed session
-// close should not mask a genuine test error) and signals the
-// subprocess to exit. Bounded by mcpSubprocessShutdown so a wedged
+// close should not mask a genuine test error) and stops the
+// subprocess (stopServe). Bounded by mcpSubprocessShutdown so a wedged
 // server never hangs `go test`.
 func (mt *mcpTest) teardown(t *testing.T) {
 	t.Helper()
@@ -174,14 +174,7 @@ func (mt *mcpTest) teardown(t *testing.T) {
 	if mt.Cmd == nil || mt.Cmd.ProcessState != nil {
 		return
 	}
-	_ = mt.Cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan error, 1)
-	go func() { done <- mt.Cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(mcpSubprocessShutdown):
-		_ = mt.Cmd.Process.Kill()
-		<-done
+	if stopServe(mt.Cmd, mcpSubprocessShutdown) {
 		t.Logf("mcp subprocess did not exit within %s; killed\n--- subprocess output ---\n%s",
 			mcpSubprocessShutdown, mt.Output.String())
 	}
