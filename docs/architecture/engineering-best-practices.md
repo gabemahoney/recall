@@ -423,22 +423,22 @@ through a named environment variable (`--principal-env`), never argv.
 
 **Rule:** Every artifact a test run or an Apiary run writes must have a named
 owner that removes it, or must live in a single reused location that cannot
-accumulate. The development host's home filesystem is finite and shared by
-other bots; test scratch that assumes a cleaner that isn't there fills it and
-takes down unrelated work. (The incident that motivated this rule: a 49 GB home
-filesystem shared by seven bots, filled by leaked temp dirs.)
+accumulate. Treat the development host's home filesystem as finite and shared
+with other bots: test scratch that assumes a cleaner that isn't there fills
+it and takes down unrelated work, and leaked temp dirs alone are enough to
+fill it.
 
 ### The environment fact this section exists for
 
-`os.TempDir()` / `$TMPDIR` on our hosts does **not** resolve to a
-reboot-cleared tmpfs. It resolves onto the **home filesystem** (`/tmp` and
-`~/.horde-tmp` are the same directory here) with **no reaper** — nothing ever
-deletes what lands there. Any code or habit that assumes "$TMPDIR is reaped by
-the OS" is wrong on this machine and leaks until the disk is full.
+`os.TempDir()` / `$TMPDIR` need **not** resolve to a reboot-cleared tmpfs. On
+a development host it may resolve onto the **home filesystem** (`/tmp` itself
+may be a directory there) with **no reaper** — nothing ever deletes what lands
+there. Any code or habit that assumes "$TMPDIR is reaped by the OS" leaks on
+such a host until the disk is full.
 
 ### Temp dirs in test code
 
-- **Never assume `$TMPDIR` is reaped.** It is not (see above).
+- **Never assume `$TMPDIR` is reaped.** It may not be (see above).
 - **Every `os.MkdirTemp` must have an owner that removes it** — `t.Cleanup`,
   a package `TestMain` that removes after `m.Run()`, or a `defer`. A
   per-invocation random dir with no remover is a leak, full stop.
@@ -516,13 +516,15 @@ scope too, not just the Go suites' temp trees.
   analysis files written to `/tmp` during grooming/implementation runs must be
   deleted once the run that produced them is done. They accumulate silently
   and no skill otherwise removes them.
-- **`/tmp/claude-1000` is live session state for all bots and must NEVER be
-  touched by any sweep.** It is not scratch — it is running-session state.
-  Exclude it explicitly from every cleanup command.
-- **Sweeps target only exact self-created prefixes.** `/tmp` (=
-  `~/.horde-tmp`) is shared by seven bots. Other repos own `postinstall-test-*`,
-  `config-test-*`, `archive-test-*`, and `~/.cache/go-build` — never sweep
-  those. Match the specific prefix your own run created and nothing broader.
+- **The agent harness's live session-state directory must NEVER be touched
+  by any sweep,** even when it sits under `/tmp`. It is not scratch — every
+  running agent session on the host keeps its state there. Exclude it
+  explicitly from every cleanup command.
+- **Sweeps target only exact self-created prefixes.** `/tmp` and `$TMPDIR`
+  are shared by every bot and repo on the host. Other repos own their own
+  prefixes, and the Go build cache (`~/.cache/go-build`) serves every Go
+  project on the host — never sweep those. Match the specific prefix your
+  own run created and nothing broader.
 
 ### Eval-output retention rule
 
