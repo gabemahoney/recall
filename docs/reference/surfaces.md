@@ -110,7 +110,7 @@ fresh-query refusal, apart from a
 text. `off` suppresses all capture writes; the query still runs and returns a
 schema-identical response (the page-level `request_id` is still minted). What is
 recorded, the privacy implication, and how to inspect the log are documented in
-the [operator setup guide](../operator/setup.md#11-query-log-recall_query_log).
+the [operator setup guide](../operator/setup.md#8-query-log-recall_query_log).
 The poster reads and the membership reads are not queries and write no
 `query_log` rows (see
 [Poster availability and logging](#poster-availability-and-logging) and
@@ -586,7 +586,7 @@ Without `--poster` the line is not printed.
 **Query log.** `query_log.filters_json` records the poster filter value as
 supplied, under the key `Poster`; the resolved poster set is not recorded
 (see the
-[operator setup guide](../operator/setup.md#11-query-log-recall_query_log)).
+[operator setup guide](../operator/setup.md#8-query-log-recall_query_log)).
 
 ##### Filters on chunk envelopes
 
@@ -2112,9 +2112,10 @@ would let an agent trigger it accidentally. On the CLI it stays an operator
 command, and in a connector deployment the admin check above restricts it to
 the operator's own caller.
 
-This command is intended for use after adding a channel to the disallow list;
-it resets the channel's backfill high-water mark so a subsequent re-add
-re-ingests from origin.
+This command is intended for use after adding a channel to the legacy tail's
+[channel disallow list](../operator/setup.md#channel-disallow-list), which
+the Slack connector does not use; it resets the channel's backfill
+high-water mark so a subsequent re-add re-ingests from origin.
 
 ---
 
@@ -2604,7 +2605,7 @@ recall_query: internal error: unexpected server fault; the request failed and it
 
 The fault's details never reach the caller; `recall serve` logs them, with a
 stack, to its stderr (see the
-[operator setup guide](../operator/setup.md#9-starting-recall-serve)). The
+[operator setup guide](../operator/setup.md#6-starting-recall-serve)). The
 resident process keeps serving every other call. An internal error is not a
 rejection and writes no `invocation_log` row.
 

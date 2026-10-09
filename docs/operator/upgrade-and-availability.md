@@ -475,7 +475,10 @@ status` process itself for the CLI. It is the same check `recall serve` uses to
 decide whether to start the tail. A one-shot `recall status` run from a shell
 that exports either token therefore applies the tail signal, and, having no
 live tail, reports `ingest tail unavailable`, even when supervised serve runs
-without the tokens.
+without the tokens. A new install sets neither: the Slack connector needs
+only its user token in the secrets file
+([legacy appendix](setup.md#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)).
+If a shell exports either, unset it there.
 
 These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so

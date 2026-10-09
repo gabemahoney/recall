@@ -84,7 +84,9 @@ Two Slack apps exist, each with its own manifest:
 
 - the legacy Socket Mode tail's app,
   [slack-app-manifest.yml](../../slack-app-manifest.yml), set up in
-  [Operator setup §6](../operator/setup.md#6-slack-app-provisioning);
+  the operator setup guide's
+  [legacy appendix](../operator/setup.md#appendix-legacy-socket-mode-tail-not-needed-for-new-installs)
+  (not needed for new installs);
 - the Slack connector's recall-owned internal app,
   [slack-connector-app-manifest.yml](../../slack-connector-app-manifest.yml),
   set up in
