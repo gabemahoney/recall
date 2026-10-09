@@ -70,10 +70,12 @@ import (
 const RequiredEmbeddingDim = store.EmbeddingDim
 
 // DefaultWorkerStopTimeout bounds each worker's Stop call during
-// Runtime.Close. Fifteen seconds gives an in-flight embed/chunk/
-// summary attempt time to complete cleanly (embed is typically
-// sub-second, summary can be several) without wedging an operator
-// waiting on the process to exit.
+// Runtime.Close. It caps how long a worker may take to stop (requeue
+// any claimed row and exit) once the ctx passed to OpenRuntime is
+// cancelled; it is not sized to let an in-flight embed/chunk/summary
+// attempt finish (see Runtime.Close). Close moves on from a worker
+// that overruns it, so each wedged worker adds at most this much to
+// Close.
 const DefaultWorkerStopTimeout = 15 * time.Second
 
 // stoppable is the shared minimal shape of every background worker
@@ -264,7 +266,10 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 // The workerStopTimeout is applied per worker. On a wedged worker,
 // the timeout budget elapses and Close moves on to the next — the
 // serve process exits with a bounded delay rather than blocking
-// forever.
+// forever. Callers should cancel the ctx passed to OpenRuntime before
+// Close; otherwise each embed, chunk, summary and propagate worker's
+// Stop waits for its in-flight attempt to finish, up to
+// workerStopTimeout.
 func (rt *Runtime) Close() error {
 	if rt == nil || rt.closed {
 		return nil

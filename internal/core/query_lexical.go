@@ -22,99 +22,107 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// queryLexical runs a text+lexical request. Called by Query when the
-// resolved mode is RetrievalModeLexical; expects req.hasText() to be
-// true (Query.resolveMode enforces this).
-func queryLexical(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction) ([]coretype.Envelope, error) {
-	return queryLexicalImpl(ctx, s, req, restr, false, 0)
-}
-
-// queryLexicalAny is the OR-token variant of queryLexical used SOLELY
-// by hybrid's lexical leg (see query_hybrid.go). Behavior differs from
-// queryLexical in exactly one dimension: the store call is
-// LexicalSearchAny (FTS5 tokens joined with OR) instead of
-// LexicalSearch (implicit AND). Everything else — filter shape, pair
-// predicate rejection in Go, k-cap discipline, envelope mode label —
-// is byte-identical.
+// lexicalLeg is the item lexical leg of one query, ranked at any depth by
+// rank (the itemLegs contract, item_legs.go). Pure lexical mode builds it
+// with anyToken=false, the AND path (E2 exact-token contract); hybrid's
+// lexical leg builds it with anyToken=true, routing to LexicalSearchAny.
+// The Mode label on emitted envelopes is RetrievalModeLexical in both
+// cases — hybrid re-labels via fusion.
 //
 // Why the hybrid leg needs OR: RRF (SR-5.1) expects each leg to
 // produce a ranked recall population that BM25 can order by
 // token-overlap density. Pure lexical mode remains AND (E2 exact-token
 // contract). Decision recorded on t2.o7w.id.ot.
-func queryLexicalAny(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, error) {
-	return queryLexicalImpl(ctx, s, req, restr, true, retrievalLimit)
-}
-
-// queryLexicalImpl is the shared body of queryLexical and
-// queryLexicalAny. anyToken=false is the pure lexical AND path (E2
-// exact-token contract) and MUST stay byte-identical to the pre-E4
-// behavior; anyToken=true routes to LexicalSearchAny for hybrid's
-// lexical leg. The Mode label on emitted envelopes is
-// RetrievalModeLexical in both cases — hybrid re-labels via fusion.
 //
 // restr (the converted visibility decision) rides on the ListFilter, so
 // the store applies it in the same WHERE as MATCH: invisible items are
 // never ranked and never take a LIMIT or k slot.
-func queryLexicalImpl(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, anyToken bool, retrievalLimit int) ([]coretype.Envelope, error) {
-	k, err := validateK(req.K)
-	if err != nil {
-		return nil, err
-	}
-	if retrievalLimit > 0 {
-		k = retrievalLimit
-	}
+type lexicalLeg struct {
+	filter   Filter
+	text     string
+	lf       store.ListFilter
+	anyToken bool
+	// ranked caches the deepest store fetch, made with LIMIT rankedK (no
+	// LIMIT on the pairs path). The ranking is a total order (score DESC,
+	// item-ID DESC), so a shallower depth is a prefix of it and re-ranking
+	// shallower reads nothing. full records that ranked is the whole
+	// match set.
+	ranked  []store.LexicalHit
+	rankedK int
+	full    bool
+}
 
+// newLexicalLeg builds the item lexical leg for req. It reads nothing;
+// the store is queried by rank.
+func newLexicalLeg(req QueryRequest, restr store.ConversationRestriction, anyToken bool) *lexicalLeg {
+	return &lexicalLeg{
+		filter: req.Filter,
+		text:   req.Text,
+		lf: store.ListFilter{
+			Source:          req.Filter.source,
+			Scope:           req.Filter.scope,
+			After:           req.Filter.after,
+			Before:          req.Filter.before,
+			Author:          req.Filter.author,
+			Authors:         req.Filter.storeAuthors(),
+			WithAnnotations: req.Filter.HasPairs(),
+			Conversations:   restr,
+		},
+		anyToken: anyToken,
+	}
+}
+
+// rank returns the leg's top k matches as lexical envelopes, in ranking
+// order, and whether they are every match (no deeper rank can return
+// more).
+func (l *lexicalLeg) rank(ctx context.Context, s *store.Store, k int) ([]coretype.Envelope, bool, error) {
 	envelopes := make([]coretype.Envelope, 0)
 
 	// Trivial-empty short-circuit mirrors browse: an After>Before filter
 	// is valid but carries no items by construction.
-	if req.Filter.TrivialEmpty() {
-		return envelopes, nil
+	if l.filter.TrivialEmpty() {
+		return envelopes, true, nil
 	}
 
-	lf := store.ListFilter{
-		Source:          req.Filter.source,
-		Scope:           req.Filter.scope,
-		After:           req.Filter.after,
-		Before:          req.Filter.before,
-		Author:          req.Filter.author,
-		Authors:         req.Filter.storeAuthors(),
-		WithAnnotations: req.Filter.HasPairs(),
-		Conversations:   restr,
+	if !l.full && k > l.rankedK {
+		// Without pair predicates the store's LIMIT is the final cap. With
+		// pair predicates we can't push a LIMIT: pairs are evaluated in Go
+		// and might reject rows, so we read the full ranked population
+		// (limit=0 → no LIMIT clause) and cap after filtering. Matches
+		// browse's pair-predicate branch and honors SR-5.2: k is applied
+		// against the filtered candidate population, never truncated before
+		// pair filtering had a chance to reject non-matching rows above it.
+		limit := k
+		if l.filter.HasPairs() {
+			limit = 0
+		}
+		var (
+			hits []store.LexicalHit
+			err  error
+		)
+		if l.anyToken {
+			hits, err = s.LexicalSearchAny(ctx, l.text, l.lf, limit)
+		} else {
+			hits, err = s.LexicalSearch(ctx, l.text, l.lf, limit)
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("core.lexicalLeg.rank: lexical search: %w", err)
+		}
+		l.ranked, l.rankedK = hits, k
+		l.full = limit == 0 || len(hits) < limit
 	}
 
-	// Without pair predicates the store's LIMIT is the final cap. With
-	// pair predicates we can't push a LIMIT: pairs are evaluated in Go
-	// and might reject rows, so we read the full ranked population
-	// (limit=0 → no LIMIT clause) and cap after filtering. Matches
-	// browse's pair-predicate branch and honors SR-5.2: k is applied
-	// against the filtered candidate population, never truncated before
-	// pair filtering had a chance to reject non-matching rows above it.
-	limit := k
-	if req.Filter.HasPairs() {
-		limit = 0
-	}
-
-	var hits []store.LexicalHit
-	if anyToken {
-		hits, err = s.LexicalSearchAny(ctx, req.Text, lf, limit)
-	} else {
-		hits, err = s.LexicalSearch(ctx, req.Text, lf, limit)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("core.queryLexical: lexical search: %w", err)
-	}
-
-	for _, h := range hits {
-		if !req.Filter.matchesItem(h.Item) {
+	for _, h := range l.ranked {
+		if !l.filter.matchesItem(h.Item) {
 			continue
 		}
-		envelopes = append(envelopes, lexicalEnvelope(h))
-		if len(envelopes) >= k {
-			break
+		if len(envelopes) == k {
+			// A (k+1)-th passing match exists.
+			return envelopes, false, nil
 		}
+		envelopes = append(envelopes, lexicalEnvelope(h))
 	}
-	return envelopes, nil
+	return envelopes, l.full, nil
 }
 
 // lexicalEnvelope maps one store.LexicalHit to the SR-5.5 envelope for

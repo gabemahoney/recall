@@ -203,9 +203,10 @@ func serveEnv() []string {
 		config.SecretsFileEnvVar: {},
 		// RECALL_STATE_DIR is stripped and XDG_DATA_HOME re-pinned below to
 		// the read-only testkit.HarnessDataHome(), so a child that resolves
-		// the default state directory (an unknown command is rejected before
-		// cobra parses --state-dir) can never land on the developer's real
-		// ~/.local/share/recall. Mirrors testkit.sanitisedServeEnv.
+		// the default state directory (one run without --state-dir, whose
+		// rejection row goes to the default) can never land on the
+		// developer's real ~/.local/share/recall. Mirrors
+		// testkit.sanitisedServeEnv.
 		config.StateDirEnvVar: {},
 		"XDG_DATA_HOME":       {},
 		// The connectors' base-URL override (config.ConnectorBaseURLEnvVar)
@@ -242,13 +243,19 @@ func serveEnv() []string {
 // XDG_DATA_HOME / HOME fallbacks behind it, XDG_STATE_HOME (the supervisor
 // control directory) and XDG_CACHE_HOME. XDG_CONFIG_HOME stays on serveEnv's
 // read-only harness config home. Use it for any recall child launched without
-// --state-dir, or whose rejection fires before cobra parses --state-dir (an
-// unknown command): the CLI invocation-log write then resolves the state dir
-// from the environment and, under the inherited env, would land a row in the
-// developer's real $HOME/.local/share/recall/recall.db.
+// --state-dir: its CLI invocation-log write (an unknown command's, say)
+// resolves the state dir from the environment and, under the inherited env,
+// would land a row in the developer's real $HOME/.local/share/recall/recall.db.
 func hermeticCLIEnv(t *testing.T) []string {
 	t.Helper()
-	root := t.TempDir()
+	return hermeticCLIEnvIn(t.TempDir())
+}
+
+// hermeticCLIEnvIn is hermeticCLIEnv over a caller-owned root, for a test
+// that inspects the tree afterwards: nothing is created under root until a
+// child writes there, so an empty root proves the child wrote to none of the
+// pinned default locations.
+func hermeticCLIEnvIn(root string) []string {
 	return append(serveEnv(),
 		"HOME="+filepath.Join(root, "home"),
 		"XDG_DATA_HOME="+filepath.Join(root, "data"),

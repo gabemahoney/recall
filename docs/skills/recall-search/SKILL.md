@@ -1,0 +1,149 @@
+---
+name: recall-search
+description: Answer a question about past conversations (Slack messages, threads, who said what, when) with one well-chosen `recall query` call. Use when the user asks what was said, decided, mentioned or worked on, by whom, or when.
+---
+
+# recall-search
+
+`recall` indexes past conversations. Your goal: answer the user's question with
+**one** well-chosen read-only `recall query`, plus at most one justified
+follow-up. Every extra call costs time and context; pick the shape up front.
+
+## Invocation rules
+
+- Binary: `~/.local/bin/recall` (the live `recall serve` is on `127.0.0.1:7318`).
+- Read-only: use only `recall query` (and `recall poster lookup` if a name is
+  ambiguous). Never run `recall ingest …`, `recall annotate`, `recall supervise`
+  or `recall secrets`. Never read recall's secrets file.
+- **Declare the caller on every call** with your own poster ID:
+  `--principal work:U0EXAMPLE01`. Without it a connector deployment
+  refuses with `caller identity missing`; an unknown ID gets `caller not
+  recognized`. You only see conversations your poster is a member of.
+- **Always pass `--intent "<the user's question, verbatim>"`** on a fresh query.
+  It has no ranking effect; it records why the query ran (and is required on
+  the MCP `recall_query` tool).
+- One command per shell call, absolute path, no `cd`. Add `--json` when you need
+  fields (`total_matching`, `matched_posters`, `cursor`, `timestamp_range`).
+
+## Step 1: pick the mode from the question
+
+| Question shape | Query shape | Why |
+|---|---|---|
+| Named project term / feature, often capitalized ("Topics", "Waggle"); "do we have X?", "what about X?" | `"<Term>" --mode lexical`, bare word, **first**, before reading code or docs | A name, not a topic. These usually ask about a past request or decision; padding the name with extra words in hybrid buries it |
+| Exact token / ID / error code / literal string | `"<TOKEN>" --mode lexical`, token alone | Extra words dilute BM25; hybrid's semantic leg buries the literal hit under near-topic items |
+| "Every mention of X", "all the times Y came up" | `"<term>" --mode lexical`, **no** `--scope` the question didn't name | Filters exclude silently; enumeration needs full coverage |
+| Topical / persona: "what does X talk about", "what did we decide about Y" | `"<topic seed words>" --mode hybrid` (+ `--poster`/`--author`) | Lexical leg catches must-match terms, semantic leg catches paraphrase |
+| "Most recent N", "latest", "what did X post recently" | **no text** (browse) + filters, `--k N` | Browse is newest-first; ranked order is relevance, not recency |
+| "What are we working on right now" (topic + recency) | hybrid text + `--half-life-days 14` | Decay favours recent hits but still ranks; ignored if `--after`/`--before` set |
+
+Key mechanics:
+
+- **No text = browse = newest-first truncation at `--k`.** Nothing older than the
+  newest k is shown, however on-topic. The table ends with
+  `--- showing newest N of TOTAL matching` (`total_matching` in JSON). If TOTAL
+  ≫ N and the question is topical, you used the wrong shape: add query text.
+- **Ranked modes are filter-first.** Every filter narrows the population
+  *before* ranking, and ranking then spans that population's entire history.
+- Text with no `--mode` is semantic. Prefer naming the mode explicitly.
+- `--mode browse` with text ignores the text.
+
+## Step 2: filters (all ANDed)
+
+- **People.** `--poster "<name or poster ID>"` matches any name the poster has
+  ever had (exact, case/accent-insensitive) and reports `matched_posters`
+  (`--- matched posters:` line). Empty → no poster matched: retry with
+  `--author <exact ID>` or resolve with `recall poster lookup "<name>"`. Several
+  matches → pick one `poster_id` and pass it as the `--poster` value. Use
+  `--author <ID>` directly when you already hold the exact author ID.
+- **Place.** `--scope <conversation ID>` (e.g. `C0EXAMPLE01`) only when the
+  question names the conversation. `--source slack` rarely needed.
+- **Time.** `--after`/`--before` take RFC3339 (`2026-09-01T00:00:00Z`),
+  inclusive. Use them when the question names a window ("last week", "in
+  September"); resolve relative dates against today's date.
+- **Metadata.** `--filter <key>[=<value>]` (repeatable): `mentions=<poster ID>`
+  (who was @-mentioned), `thread_key` (threaded messages), `conversation_kind=dm`,
+  bare key = key present. Matches ingest metadata or annotations.
+
+## Step 3: size k
+
+- Default `--k 25`; max 1000. `--max-total` (default 100) caps the whole cursor chain.
+- Exact token: `--k 5`–`10`. Most recent N: `--k N`. Persona/topical: `--k 30`.
+  Enumeration: `--k 50`+ and raise `--max-total` if you need more than 100.
+- A chunk envelope (several adjacent messages) counts as one result.
+
+## Step 4: read the output
+
+- Table rows: `TIMESTAMP SCOPE AUTHOR TEXT ITEM`. Chunks show a time range.
+- **`--- posters by item:`** maps each row's ITEM to its authors:
+  `<poster ID> (at ingest "<name then>"; current "<name now>")`. Chunk rows have
+  no single AUTHOR, so this block is how you attribute them. Quote
+  `current` when naming people; `at ingest` can be an older name.
+- In JSON, `matched_constituents` lists the messages that actually matched or
+  passed filters; `constituents` includes surrounding context. Count hits from
+  `matched_constituents`.
+- Scores: lexical/semantic are ≤ 0 (closer to 0 is better); hybrid is a small
+  positive RRF score. Browse score is always 0. Don't compare across modes.
+- Trailers: `--- more results available; resume with --cursor <token>`,
+  `--- (no more results)`, or `--- delivery budget (max-total) reached` (raise
+  `--max-total` and re-run if you need completeness).
+
+## Paging
+
+Continue with `--cursor <token>` **alone** (plus `--principal`, `--json`).
+Adding any fresh flag (`--k`, `--mode`, `--intent`, text, filters) is rejected:
+`--cursor is exclusive with fresh-query parameters; remove: --k`. Page only for
+enumeration questions or when the answer clearly continues; for "top" answers
+the first page is the answer. If `has_more` is false there is no cursor.
+
+## When one follow-up is justified
+
+1. Browse returned `showing newest N of TOTAL` with TOTAL ≫ N on a topical
+   question → re-run with text and `--mode hybrid`.
+2. `matched_posters` is empty or lists several posters → resolve, re-run once.
+3. Lexical returned nothing for a paraphrased concept → re-run `--mode hybrid`.
+4. Persona question with no obvious seed words → one browse of the person to
+   discover topics, then one hybrid query seeded with those topics.
+5. `embedding backend unavailable` → semantic/hybrid are down; re-run as
+   `--mode lexical` (hybrid never auto-downgrades).
+
+Otherwise answer from what you have and say what the query covered (mode,
+filters, window, result count).
+
+## Worked examples (validated read-only; times are wall clock)
+
+```bash
+# 1. Exact token — "Who hit ECONNREFUSED, and when?"  (3 hits, 0.76 s)
+~/.local/bin/recall query "ECONNREFUSED" --mode lexical --k 10 \
+  --intent "Who hit ECONNREFUSED, and when?" --principal work:U0EXAMPLE01
+
+# 2. Enumeration + paging — "Every mention of the embedder"  (20 + 9, 0.68 s + 0.73 s)
+~/.local/bin/recall query "embedder" --mode lexical --k 20 --max-total 200 \
+  --intent "Every mention of the embedder" --principal work:U0EXAMPLE01
+~/.local/bin/recall query --cursor <token> --principal work:U0EXAMPLE01
+
+# 3. Persona — "What does <Name> talk about?"  (30 hits, matched_posters=1, 0.84 s)
+~/.local/bin/recall query "<topic seed words>" --poster "<Name>" --mode hybrid \
+  --k 30 --intent "What does <Name> talk about?" --principal work:U0EXAMPLE01
+
+# 4. Most recent N — "Last 10 messages in <channel>?"  (10 of 1867, 0.66 s)
+~/.local/bin/recall query --scope C0EXAMPLE01 --k 10 \
+  --intent "What were the last 10 messages in <channel>?" --principal work:U0EXAMPLE01
+
+# 5. When, bounded window — "Which day in mid-September did the embedding sidecar move to the GPU?"  (15 hits, 0.76 s)
+~/.local/bin/recall query "GPU embedding sidecar" --mode hybrid \
+  --after 2026-09-15T00:00:00Z --before 2026-09-25T23:59:59Z --k 15 \
+  --intent "Which day in mid-September did the embedding sidecar move to the GPU?" --principal work:U0EXAMPLE01
+#    Answer from the earliest relevant TIMESTAMP, not the top-ranked row.
+
+# 6. Topic + recency — "What are we working on right now?"  (20 hits, 0.77 s)
+~/.local/bin/recall query "current work priorities next steps" --mode hybrid \
+  --half-life-days 14 --k 20 --intent "What are we working on right now?" \
+  --principal work:U0EXAMPLE01
+```
+
+Anti-patterns: `"ECONNREFUSED build failure error" --mode hybrid` (diluted, buried);
+`--author <ID> --k 30` with no text for a persona question (newest-30 only);
+`"<topic>" --mode hybrid` for "latest" (relevance order); an invented `--scope`
+on an enumeration (silently drops other conversations).
+Answering "Do we have Topics?" from repo docs, then `"topics feature list browse topics" --mode hybrid`
+(missed; bare `"topics" --mode lexical` found the request at once).

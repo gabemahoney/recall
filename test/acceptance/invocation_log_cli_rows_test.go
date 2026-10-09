@@ -59,13 +59,32 @@ package acceptance
 // value of every variable --principal-env names, is generated at run time
 // and asserted absent from raw_input and error_text. The flags' own
 // acceptance and rejection texts are pinned in cmd/recall, not here.
+//
+// # Where the row lands (b.gqy)
+//
+// TestInvocationLogCLI_RowOnlyInFlagStateDir pins the row's state dir: a
+// rejected command carrying --state-dir X records its row in X and in no
+// fallback (RECALL_STATE_DIR, the default), including the shapes cobra
+// rejects before it parses the flag (an unknown command, a flag error ahead
+// of --state-dir), and a --state-dir with no usable value (empty, or a path
+// no directory can be created at) records nothing anywhere. Text that only
+// looks like --state-dir in a fully parsed command line (another flag's
+// value, a positional after `--`) is not the flag: that row goes to the
+// environment's state dir, never X. Its children run under a
+// hermetic temp HOME and XDG tree (hermeticCLIEnvIn), never the developer's.
+// The choice itself, case by case, is unit-tested in
+// cmd/recall/rejection_state_dir_test.go.
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -98,22 +117,25 @@ type recallCLIResult struct {
 // compare against exactly the slice it handed in. Extra env KEY=VALUE strings
 // (e.g. a per-case posture) may be appended and likewise win last.
 //
-// config.StateDirEnvVar is ALSO pinned to stateDir. Most shapes carry the
-// --state-dir flag the funnel reads, but an UNKNOWN COMMAND fails in cobra's
-// Find BEFORE the root's persistent --state-dir flag is parsed, so at the
-// funnel that flag value is empty and the write resolves the state dir from the
-// environment instead. Pinning RECALL_STATE_DIR to the same directory keeps
-// the row hermetic to this run's state dir on BOTH resolution paths — the
-// flag path and the env fallback resolve identically.
+// The --state-dir flag is the run's ONLY state-dir source: serveEnv() strips
+// RECALL_STATE_DIR and pins the default under the read-only
+// testkit.HarnessDataHome(), so a row the funnel wrote anywhere but the flag's
+// directory (an unknown command, which cobra rejects before it parses the
+// flag, included) is lost, and the one-row assertions fail.
 func runRecallCLI(t *testing.T, stateDir string, argv []string, extraEnv ...string) recallCLIResult {
 	t.Helper()
-	args := append([]string{"--state-dir", stateDir}, argv...)
+	env := append(serveEnv(), config.QueryLogEnvVar+"="+config.QueryLogOn)
+	return runRecallArgv(t, append(env, extraEnv...), append([]string{"--state-dir", stateDir}, argv...))
+}
+
+// runRecallArgv runs the real recall binary once with exactly env and args,
+// and captures the exit code plus the full stdout and stderr. runRecallCLI
+// builds on it; a case that must place --state-dir itself (or omit it) calls
+// it directly.
+func runRecallArgv(t *testing.T, env, args []string) recallCLIResult {
+	t.Helper()
 	cmd := exec.Command(requireRecallBin(t), args...)
-	env := append(serveEnv(),
-		config.StateDirEnvVar+"="+stateDir,
-		config.QueryLogEnvVar+"="+config.QueryLogOn,
-	)
-	cmd.Env = append(env, extraEnv...)
+	cmd.Env = env
 	var stdout, stderr safeBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -351,6 +373,138 @@ func TestInvocationLogCLI_SuccessWritesZeroRows(t *testing.T) {
 	}
 	if len(rows) != 0 {
 		t.Errorf("invocation_log has %d row(s), want 0; a successful command records nothing", len(rows))
+	}
+}
+
+// rowPlace is where TestInvocationLogCLI_RowOnlyInFlagStateDir expects a
+// case's one invocation_log row.
+type rowPlace int
+
+const (
+	// rowInFlagDir: exactly one row, in the directory --state-dir names.
+	rowInFlagDir rowPlace = iota
+	// rowNowhere: --state-dir has no usable value, so no row is written.
+	rowNowhere
+	// rowInFallback: the invocation sets no --state-dir (argv has none, or
+	// only text the full parse took as something else); its row goes to the
+	// environment's state dir, inside the hermetic root, and X is never
+	// created.
+	rowInFallback
+)
+
+// TestInvocationLogCLI_RowOnlyInFlagStateDir is the b.gqy witness: a
+// rejected command that carries --state-dir X writes its row in X and
+// nowhere else, in the bare and the `=` form, even where cobra rejects the
+// command before it parses the flag (an unknown command on either side of
+// the flag, a flag error ahead of it). A --state-dir with no usable value
+// (trailing with nothing after it, `--state-dir=`, an empty argument, the
+// missing value being the rejection itself, or a path no directory can be
+// created at) writes no row anywhere rather than fall back. A command line
+// cobra parses to the end, where the --state-dir text is another flag's
+// value or a positional after `--`, has no --state-dir: its row goes to the
+// fallback and X is never created.
+//
+// Every case runs under two environment legs: RECALL_STATE_DIR unset, so the
+// default resolves under the pinned XDG_DATA_HOME, and RECALL_STATE_DIR set
+// to a separate directory. HOME, the XDG homes and that directory all sit in
+// one fresh root (hermeticCLIEnvIn), and nothing may appear under it unless
+// the row belongs in the fallback: a row written to either fallback would
+// create a state dir and recall.db there. X is a fresh path outside the
+// root, which a run with --state-dir X itself creates. The control case runs
+// without --state-dir and shows that a fallback write does land under the
+// root, so the empty root is a real check.
+func TestInvocationLogCLI_RowOnlyInFlagStateDir(t *testing.T) {
+	t.Parallel()
+	const unknown = "this-command-does-not-exist"
+	const parse, validation = core.RejectionCLIParse, core.RejectionCLIValidation
+	// fileParent is a regular file, so no state dir can be created under it.
+	fileParent := filepath.Join(t.TempDir(), "state-parent-is-a-file")
+	if err := os.WriteFile(fileParent, []byte("x"), 0o600); err != nil {
+		t.Fatalf("create file-parent %q: %v", fileParent, err)
+	}
+	cases := []struct {
+		name string
+		// argv builds the post-binary argv around X, a fresh path; a case
+		// with no usable --state-dir value ignores it.
+		argv func(x string) []string
+		want rowPlace
+		// class is the rejection's class, asserted on the row it writes.
+		class core.RejectionClass
+	}{
+		{"unknown_command_then_bare_flag", func(x string) []string { return []string{unknown, "--state-dir", x} }, rowInFlagDir, parse},
+		{"unknown_command_then_equals_flag", func(x string) []string { return []string{unknown, "--state-dir=" + x} }, rowInFlagDir, parse},
+		{"bare_flag_then_unknown_command", func(x string) []string { return []string{"--state-dir", x, unknown} }, rowInFlagDir, parse},
+		{"equals_flag_then_unknown_command", func(x string) []string { return []string{"--state-dir=" + x, unknown} }, rowInFlagDir, parse},
+		{"unknown_flag_before_bare_flag", func(x string) []string { return []string{"query", "--nope", "--state-dir", x} }, rowInFlagDir, parse},
+		{"invalid_flag_value_before_equals_flag", func(x string) []string { return []string{"query", "--k", "banana", "--state-dir=" + x} }, rowInFlagDir, parse},
+		{"trailing_bare_flag_without_value", func(string) []string { return []string{unknown, "--state-dir"} }, rowNowhere, parse},
+		{"equals_flag_with_empty_value", func(string) []string { return []string{unknown, "--state-dir="} }, rowNowhere, parse},
+		{"bare_flag_with_empty_argument", func(string) []string { return []string{unknown, "--state-dir", ""} }, rowNowhere, parse},
+		{"missing_value_is_the_rejection", func(string) []string { return []string{"query", "--state-dir"} }, rowNowhere, parse},
+		{"empty_equals_flag_before_unknown_flag", func(string) []string { return []string{"query", "--state-dir=", "--nope"} }, rowNowhere, parse},
+		{"uncreatable_flag_dir_before_parse", func(string) []string { return []string{unknown, "--state-dir", filepath.Join(fileParent, "sub")} }, rowNowhere, parse},
+		{"control_no_flag", func(string) []string { return []string{unknown} }, rowInFallback, parse},
+		{"text_in_another_flags_value", func(x string) []string { return []string{"query", "--intent", "--state-dir=" + x, "--k", "0", "hello"} }, rowInFallback, validation},
+		{"text_after_double_dash", func(x string) []string { return []string{"query", "--", "--state-dir", x} }, rowInFallback, parse},
+	}
+	legs := []struct {
+		name   string
+		envDir bool
+	}{
+		{"state_dir_env_unset", false},
+		{"state_dir_env_set", true},
+	}
+	for _, leg := range legs {
+		for _, tc := range cases {
+			t.Run(leg.name+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				env := append(hermeticCLIEnvIn(root), config.QueryLogEnvVar+"="+config.QueryLogOn)
+				if !leg.envDir {
+					// Last wins, and an empty RECALL_STATE_DIR resolves as unset.
+					env = append(env, config.StateDirEnvVar+"=")
+				}
+				x := filepath.Join(t.TempDir(), "flag-state")
+				argv := tc.argv(x)
+				res := runRecallArgv(t, env, argv)
+				if res.exitCode == 0 {
+					t.Fatalf("exit code = 0; want non-zero for a rejection\n--- stderr ---\n%s", res.stderr)
+				}
+				raw, err := json.Marshal(argv)
+				if err != nil {
+					t.Fatalf("marshal argv: %v", err)
+				}
+				written := slices.Sorted(maps.Keys(testkit.SnapshotDir(t, root).Entries))
+				switch tc.want {
+				case rowInFlagDir:
+					if len(written) != 0 {
+						t.Errorf("a rejection with --state-dir wrote outside it, under the hermetic HOME/XDG/RECALL_STATE_DIR root:\n%s",
+							strings.Join(written, "\n"))
+					}
+					assertOneCLIRowRaw(t, x, string(raw), res, tc.class)
+				case rowNowhere:
+					errorTextFromStderr(t, res.stderr) // the rejection was still reported
+					if len(written) != 0 {
+						t.Errorf("a --state-dir without a usable value wrote a fallback, under the hermetic HOME/XDG/RECALL_STATE_DIR root:\n%s",
+							strings.Join(written, "\n"))
+					}
+				case rowInFallback:
+					if _, err := os.Stat(x); err == nil {
+						t.Errorf("%s exists, but the invocation set no --state-dir; argv text that is not the flag picked the state dir", x)
+					}
+					var dbs []string
+					for _, p := range written {
+						if filepath.Base(p) == config.DBFileName {
+							dbs = append(dbs, p)
+						}
+					}
+					if len(dbs) != 1 {
+						t.Fatalf("no --state-dir: found %d %s under the root, want 1; written:\n%s",
+							len(dbs), config.DBFileName, strings.Join(written, "\n"))
+					}
+					assertOneCLIRowRaw(t, filepath.Dir(filepath.Join(root, dbs[0])), string(raw), res, tc.class)
+				}
+			})
+		}
 	}
 }
 

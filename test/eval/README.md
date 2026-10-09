@@ -186,10 +186,12 @@ the planner, not the operator, picks `--max-total`, so no sweep is
 possible. `N` must be `>= 1` when provided; a negative value is rejected.
 
 The override is deliberately a **budget** force, not a "depth" knob.
-Today retrieval depth `== maxTotal + 1`, so forcing the budget is the only
-way to reach a given depth; once depth and budget are separable (post-b.wxp)
-a depth override gets its own flag, and this one keeps meaning exactly
-"every invocation runs with this `--max-total`".
+Today retrieval depth is derived from the budget (`maxTotal + 1` envelopes;
+the ranked item legs go deeper on a chunked store until their hits fold into
+that many), so forcing the budget is the only way to reach a given depth;
+once depth and budget are separable (post-b.wxp) a depth override gets its
+own flag, and this one keeps meaning exactly "every invocation runs with
+this `--max-total`".
 
 **Planner conflict aborts the whole run.** Two kinds of plan conflict with an
 active force, and either one stops the run with an error naming every

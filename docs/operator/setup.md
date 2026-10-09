@@ -394,7 +394,7 @@ embedder:
 chunker:
   binary: <absolute path of llama-server>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
 `chunker.args` must keep the chunker on the CPU (`--n-gpu-layers 0`, plus
@@ -402,17 +402,19 @@ chunker:
 it from the examples otherwise, see [§5](#5-chunking-sidecar-chunker)) and
 cap its memory and threads:
 
-- `--ctx-size 8192`: without it, llama-server sizes its context as the
+- `--ctx-size 16384`: without it, llama-server sizes its context as the
   model's training context times its automatic slot count, which for this
-  model is tens of GB of RAM. A chunking request larger than the context
-  is refused; recall then splits it into smaller requests and logs it
-  (see [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines)).
+  model is tens of GB of RAM. Do not go below 16384. A chunking request
+  larger than the context is refused (`request (<n> tokens) exceeds the
+  available context size` in `chunker.log`); recall then splits it into
+  smaller requests and logs it (see
+  [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines)).
 - `--parallel 1`: keeps the whole context in one slot.
 - `--threads 8`: without it, llama-server can start one thread per CPU it
   detects, which in a VM or container may be the physical host's count.
   Size it to your host, well under its CPU count.
 
-With these caps the chunker uses about 6 GB of RAM.
+With these caps the chunker uses about 7 GB of RAM.
 
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB MIG device. With no `embedder.args`, TEI runs float16 at its
@@ -2803,7 +2805,7 @@ model layers on the GPU. `chunker.args` must therefore include
 
 ```yaml
 chunker:
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
 Confirm a CPU-only, capped start after the chunker reaches `running`.
@@ -2832,7 +2834,7 @@ Then, with `<pid>` the chunker's PID (the `pid=` in
    grep -i cuda /proc/<pid>/maps
    ```
 
-3. `GET /props` reports the configured caps: `n_ctx` 8192 and
+3. `GET /props` reports the configured caps: `n_ctx` 16384 and
    `total_slots` 1:
 
    ```
@@ -2841,7 +2843,7 @@ Then, with `<pid>` the chunker's PID (the `pid=` in
    ```
 
 4. The chunker's memory is well under the host's memory limit: its `VmRSS`
-   is roughly the model's size plus a few hundred MB (about 6 GB with the
+   is roughly the model's size plus a GB or two (about 7 GB with the
    caps above), not tens of GB:
 
    ```
@@ -2991,8 +2993,8 @@ file:
 | Placeholder | What it is |
 |-------------|------------|
 | `<recall sidecar dir>` | A recall-owned directory for the models and, if fetched, the CUDA runtime. Put it outside the state directory and outside every checkout, on the filesystem that holds the state directory |
-| `<embedder binary>` | The GPU build of TEI's `text-embeddings-router` already on the host (`embedder.binary`) |
-| `<chunker binary>` | llama-server already on the host (`chunker.binary`) |
+| `<embedder binary>` | The GPU build of TEI's `text-embeddings-router` already on the host (`embedder.binary`); the README's install step 3 shows which build fits which GPU and how to build it |
+| `<chunker binary>` | llama-server already on the host (`chunker.binary`), such as llama.cpp's prebuilt CPU release archive (README install step 3) |
 | `<serve.state_dir>` | The supervised state directory (see [Supervised state directory](#supervised-state-directory)) |
 | `<log_dir>` | The supervisor's log directory (see [Logs](#logs)) |
 
@@ -3082,7 +3084,7 @@ embedder:
 chunker:
   binary: <chunker binary>
   model: <recall sidecar dir>/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
-  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "8192", "--parallel", "1", "--threads", "8"]
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 ```
 
 ### Disk pre-flight
@@ -4256,6 +4258,15 @@ deployment are not rejections: they write no
 flag on `recall serve`, `recall supervise` or `recall secrets`) are
 `cli_validation` rows.
 
+**A CLI row goes to the invocation's state directory.** When argv carries
+`--state-dir`, a CLI rejection's row is written only in the directory it
+names, wherever the flag sits and even when the rejection — an unknown
+command, an unknown flag — came before the flag was parsed;
+`RECALL_STATE_DIR` and the default never apply. Only an
+invocation without `--state-dir` records its row in the directory
+`RECALL_STATE_DIR` or the default resolves (§1). A `--state-dir` with an
+empty or missing value writes no row anywhere.
+
 **The install step writes no row.** Rejections of the hidden
 [`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
 (and of its `recall install` group) are classified `cli_parse` or
@@ -4271,12 +4282,13 @@ unmarshal (the SDK screens the request shape before the receiving middleware, an
 the stdio bridge rejects it locally without forwarding) are turned away before the
 dispatch hook observes them, so none writes an `invocation_log` row.
 
-**Absence is ambiguous.** A rejection that produced no row can mean any of four
+**Absence is ambiguous.** A rejection that produced no row can mean any of five
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
 = `off`), the write was attempted and failed (a non-fatal write failure is
 swallowed — see the query-log non-fatality note above), the rejection was one
-of the pre-dispatch MCP cases that never reaches the hook, or it was a rejection
-of the install step above. Do not read a missing
+of the pre-dispatch MCP cases that never reaches the hook, it was a rejection
+of the install step above, or it was a CLI rejection whose `--state-dir` was
+empty or missing its value. Do not read a missing
 row as proof an invocation was accepted.
 
 **JSON-RPC code and data are not stored.** For an MCP dispatch rejection only the

@@ -6,7 +6,7 @@ package acceptance
 //
 // Every scenario runs the REAL core.QueryPage against the shared
 // chunker-drained handle so any regression that surfaces here points
-// straight at the shipped query pipeline (chunkifyEnvelopes,
+// straight at the shipped query pipeline (the chunkify fold,
 // dedupChunkVsConstituent, browseQuery). Nothing here reaches into
 // unexported helpers — the SR-5.5 contract is a wire contract, so the
 // assertion surface is the envelope struct itself.
@@ -274,8 +274,8 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
 // scope=standup so browse's contract "always singletons, never
 // chunks" holds; the mirror-direction chunk case is exercised by
 // TokenChunkable + author filter where per-constituent BM25 stays
-// even across items, leaving item-ID tiebreak in charge. Since
-// chunkifyEnvelopes uses the SMALLEST constituent ID for the chunk's
+// even across items, leaving item-ID tiebreak in charge. Since the
+// chunkify fold uses the SMALLEST constituent ID for the chunk's
 // tiebreak, the chunk trails S1/S2 (whose IDs are strictly greater).
 func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T) {
 	t.Parallel()

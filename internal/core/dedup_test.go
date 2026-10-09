@@ -1,8 +1,8 @@
 package core
 
-// Unit-level pins for dedupChunkVsConstituent (SR-5.4). The
-// chunkifyEnvelopes pipeline folds every ranked constituent hit into
-// its chunk envelope BEFORE dedup runs, so the "chunk vs its own
+// Unit-level pins for dedupChunkVsConstituent (SR-5.4). The chunkify
+// fold (foldItemHits) folds every ranked constituent hit into its
+// chunk envelope BEFORE dedup runs, so the "chunk vs its own
 // constituent as a separate singleton in the same list" collision is
 // unreachable through the shipped query pipeline today (see
 // internal/core/dedup.go's doc-comment). The behavior is nonetheless

@@ -4,7 +4,7 @@ package core
 //
 // # Purpose
 //
-// The existing chunkifyEnvelopes stage (chunkify.go) promotes item hits to
+// The chunkify fold (foldItemHits; chunkify.go) promotes item hits to
 // their containing chunk. That path misses items whose vocabulary does NOT
 // match the query but whose CHUNK TEXT does (the b.56k vocabulary-mismatch
 // failure). This file adds DIRECT chunk retrieval: FTS on chunk rows and/or
@@ -18,11 +18,11 @@ package core
 //
 //   - Lexical mode: appendChunkLexicalHits adds FTS chunk hits after item hits
 //     have been collected and chunkified.
-//   - Semantic mode: the caller (querySemantic) shares a SINGLE EmbedOne call
-//     with the chunk semantic leg via appendChunkSemanticHits — satisfying
-//     TestSR9_ExactlyOneEmbedderCallPerSemanticQuery.
-//   - Hybrid mode: queryHybrid returns the query vector to Query, which then
-//     calls appendChunkLexicalHits (OR semantics) and appendChunkSemanticHits
+//   - Semantic mode: the item semantic leg (semanticLeg) shares its SINGLE
+//     EmbedOne call with the chunk semantic leg via appendChunkSemanticHits —
+//     satisfying TestSR9_ExactlyOneEmbedderCallPerSemanticQuery.
+//   - Hybrid mode: Query takes the query vector from hybridLegs' semantic leg
+//     and calls appendChunkLexicalHits (OR semantics) and appendChunkSemanticHits
 //     — sharing the single embed call that already served the item semantic leg.
 //
 // # Fusion with item hits
@@ -109,8 +109,11 @@ package core
 // chunkRetrievalK is coordinated with the caller-supplied retrievalLimit.
 // When retrievalLimit > 0 (paginated), chunkRetrievalK = retrievalLimit.
 // When retrievalLimit == 0 (single-shot), chunkRetrievalK = k (the per-
-// request k after DefaultK/MaxK resolution). This keeps chunk depth matched
-// to item depth instead of the spike's hardcoded 30.
+// request k after DefaultK/MaxK resolution). This matches chunk depth to
+// the item legs' base depth instead of the spike's hardcoded 30. The item
+// legs may then be deepened past it (foldItemHits, b.vwm); the chunk legs
+// are not, because their hits are chunks and the depth already counts
+// envelopes (Query).
 //
 // # Backfill guarantee
 //
@@ -135,7 +138,7 @@ import (
 
 // appendChunkLexicalHits adds direct FTS chunk hits to the envelope list,
 // deduplicating against chunk envelopes already present (from the item→chunk
-// fold in chunkifyEnvelopes). The anyToken flag controls the FTS match
+// chunkify fold, foldItemHits). The anyToken flag controls the FTS match
 // semantics: true = OR (all callers — lexical and hybrid — pass true for
 // recall-oriented chunk matching); false = AND is never used by callers but
 // remains available for completeness. All production call sites pass true:
@@ -161,7 +164,7 @@ import (
 // constituent (cf), but the token-precision intersection can still
 // suppress a hit, so the ranked list is fetched uncapped and hydrated k
 // hits at a time until k slots fill or the list runs out. That mirrors
-// queryLexicalImpl's cap-after-filtering, and hydration stops as soon as k
+// the item lexical leg's cap-after-filtering, and hydration stops as soon as k
 // slots fill.
 //
 // restr, the converted visibility decision (SR-12.4 item 7), restricts
@@ -208,7 +211,7 @@ func appendChunkLexicalHits(
 	}
 
 	// Build the set of smallest-constituent-IDs for chunk envelopes already
-	// in envs (from the item→chunk fold in chunkifyEnvelopes) so we don't
+	// in envs (from the item→chunk chunkify fold, foldItemHits) so we don't
 	// double-count the same chunk.
 	existingChunkMinIDs := existingChunkMinIDSet(envs)
 
@@ -265,7 +268,8 @@ func appendChunkLexicalWindow(
 	}
 
 	// Chunks already represented in envs (same smallest constituent ID →
-	// same chunk, already folded by chunkifyEnvelopes) are not re-emitted.
+	// same chunk, already folded by the chunkify fold, foldItemHits) are not
+	// re-emitted.
 	isDup := func(chunkID int64) bool {
 		_, dup := existingChunkMinIDs[smallestInt64(allChunks[chunkID].ConstituentItemIDs)]
 		return dup
@@ -382,9 +386,10 @@ func appendChunkSemanticHits(
 	cf *store.ConstituentFilter,
 	restr store.ConversationRestriction,
 ) ([]coretype.Envelope, error) {
-	// Resolve the KNN candidate chunk IDs before ranking, as querySemantic
-	// resolves its candidate items: chunk-level source, scope and time-span
-	// overlap, plus cf's per-constituent restriction when set. The KNN ranks
+	// Resolve the KNN candidate chunk IDs before ranking, as the item
+	// semantic leg resolves its candidate items: chunk-level source, scope
+	// and time-span overlap, plus cf's per-constituent restriction when
+	// set. The KNN ranks
 	// only these candidates, so with cf set every returned chunk has a
 	// passing constituent and admission below suppresses none; with
 	// --after / --before alone it can (file header, "Depth caveat").
@@ -488,7 +493,7 @@ func appendChunkSemanticHits(
 
 // existingChunkMinIDSet returns the set of smallest-constituent-IDs for
 // all chunk envelopes already in envs. Used to skip new chunk hits that
-// are already represented via the item→chunk fold in chunkifyEnvelopes.
+// are already represented via the item→chunk chunkify fold (foldItemHits).
 //
 // The smallest constituent ID is the stable, unique per-chunk key used
 // throughout the pagination pipeline (smallestConstituentID in

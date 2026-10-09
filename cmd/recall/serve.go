@@ -280,8 +280,20 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 			// Close is idempotent; ensure we never leak the store
-			// even if a panic escapes the coordinator.
-			defer func() { _ = rt.Close() }()
+			// even if a panic escapes the coordinator. runCtx is
+			// cancelled first so every early-return path (a startup
+			// error below) tears down like the signal path: in-flight
+			// worker attempts are cut short instead of each Stop
+			// waiting out its DefaultWorkerStopTimeout. The deferred
+			// cancelRun above runs after this one (LIFO), too late to
+			// do that. Close's error is dropped: it only runs here
+			// when the command is already returning, either with an
+			// earlier error or after a Phase 1 / Phase 2 exit has
+			// called Close itself, which makes this call a no-op.
+			defer func() {
+				cancelRun()
+				_ = rt.Close()
+			}()
 
 			// SR-13 deployment, resolved ONCE for the process lifetime
 			// from the config validated above: a valid file declaring an
@@ -496,8 +508,16 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Wait for the tail to stop before returning: on the early
+			// return below (StartConnectors failing) this runs before
+			// the deferred close above; on the Phase 1 / Phase 2 exits
+			// it runs after their own rt.Close. Tail.Run returns only
+			// when runCtx is cancelled (or on a terminal error), so
+			// cancel first: without it the early return, which has not
+			// cancelled runCtx, would block here forever.
 			defer func() {
 				if tailStopped != nil {
+					cancelRun()
 					<-tailStopped
 				}
 			}()
@@ -595,9 +615,16 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			for {
 				select {
 				case err := <-runDone:
-					// Host returned on its own — surface the error (if
-					// any) after tearing down the runtime. Close is
+					// Host returned on its own (a startup failure such
+					// as a refused MCP bind, or a steady-state surface
+					// error) — surface the error (if any) after tearing
+					// down the runtime. Cancel runCtx first, as every
+					// Phase 2 exit does, so the workers, connector
+					// scheduler, tail and upgrade engine stop their
+					// in-flight work rather than Close waiting up to
+					// DefaultWorkerStopTimeout per worker. Close is
 					// idempotent so the deferred close above is a no-op.
+					cancelRun()
 					if closeErr := rt.Close(); closeErr != nil && err == nil {
 						err = closeErr
 					}

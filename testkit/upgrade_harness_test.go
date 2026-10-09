@@ -13,8 +13,7 @@ package testkit
 //   - ReadActiveModelIDFromDB / CountEmbeddingsByModel / ReadUpgradeStateRow
 //     return correct values against a seeded corpus.
 //   - Kill / StatusSnapshot / SpawnStandaloneCLI are the subprocess-
-//     lifecycle helpers; SpawnStandaloneCLI's env keeps an unknown
-//     command's state-dir fallback inside a test-owned directory.
+//     lifecycle helpers.
 //
 // # Subprocess-scope tests
 //
@@ -27,7 +26,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -295,58 +293,6 @@ func TestSpawnStandaloneCLI_Version(t *testing.T) {
 	}
 	if len(out) == 0 {
 		t.Errorf("expected non-empty --help output; got empty")
-	}
-}
-
-// TestSpawnStandaloneCLI_UnknownCommandStaysInTestOwnedStateDir: an
-// unknown command is rejected before cobra parses --state-dir, so the
-// CLI invocation-log write resolves the state directory from the
-// environment. With only the base env, that is the read-only
-// HarnessDataHome(), which stays empty: no state dir, no database. The
-// control leg pins RECALL_STATE_DIR through env and shows the same
-// invocation does write a database there, so the empty data home is
-// the pin at work, not a write path that never runs.
-func TestSpawnStandaloneCLI_UnknownCommandStaysInTestOwnedStateDir(t *testing.T) {
-	logOn := config.QueryLogEnvVar + "=" + config.QueryLogOn
-	cases := []struct {
-		name   string
-		envDir bool
-		wantDB bool
-	}{
-		{name: "base env", envDir: false, wantDB: false},
-		{name: "RECALL_STATE_DIR pinned via env", envDir: true, wantDB: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			flagDir := t.TempDir()
-			env := []string{logOn}
-			envStateDir := filepath.Join(t.TempDir(), "env-state")
-			if tc.envDir {
-				env = append(env, config.StateDirEnvVar+"="+envStateDir)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-
-			code, out, err := SpawnStandaloneCLI(ctx, flagDir, env, "no-such-command")
-			if err != nil {
-				t.Fatalf("SpawnStandaloneCLI: %v", err)
-			}
-			if code == 0 {
-				t.Fatalf("unknown command exited 0\noutput:\n%s", out)
-			}
-
-			entries, err := os.ReadDir(HarnessDataHome())
-			if err != nil {
-				t.Fatalf("read harness data home: %v", err)
-			}
-			if len(entries) != 0 {
-				t.Fatalf("harness data home holds %d entries after an unknown command, want none", len(entries))
-			}
-			_, statErr := os.Stat(filepath.Join(envStateDir, config.DBFileName))
-			if gotDB := statErr == nil; gotDB != tc.wantDB {
-				t.Fatalf("env state dir database present = %v, want %v (stat: %v)", gotDB, tc.wantDB, statErr)
-			}
-		})
 	}
 }
 

@@ -3,108 +3,348 @@
 `recall` is a local semantic-search service. `recall serve` runs the resident
 process that hosts the MCP surface and drives the ingest workers.
 
-## Install and run
+## Install
 
-Install the binary (requires Go, git and make). Run this from a checkout whose
-HEAD is `main`'s commit with no changes to tracked files:
+These steps take a fresh Linux x86_64 machine with an NVIDIA GPU (a whole GPU
+or a MIG slice) to a Slack workspace your bots can search. Run every command
+in bash, as the user that will run recall. Each step links to its section of
+the full [operator guide](docs/operator/setup.md). Placeholders:
+`C0EXAMPLE01` is a Slack channel ID, `U0EXAMPLE01` a Slack user ID, `work` the
+connector instance name and `<bot dir>` a bot's working directory. Set these
+in every shell you use:
 
 ```
+SIDECARS="$HOME/.local/share/recall-sidecars"  # models and sidecar binaries
+STATE="$HOME/.local/share/recall"              # recall's default state directory
+```
+
+### 1. Prerequisites
+
+- **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils, git,
+  make, curl, python3, tar with xz, openssl and `ss` (Ubuntu 22.04 has all).
+- **Go 1.26** (`go.mod` names 1.26.1), with `~/.local/bin` on `PATH`:
+
+  ```
+  curl -fsSL https://go.dev/dl/go1.26.1.linux-amd64.tar.gz | sudo tar -C /usr/local -xz
+  echo 'export PATH="/usr/local/go/bin:$HOME/.local/bin:$PATH"' >> ~/.profile && . ~/.profile && go version
+  ```
+
+- **NVIDIA driver** for compute capability 7.5 or newer (R570+ on Blackwell).
+  The first command must print a path, since the supervisor's `PATH` is only
+  `/usr/local/bin:/usr/bin:/bin`:
+
+  ```
+  env -i PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v nvidia-smi'
+  nvidia-smi -L && nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+  ```
+
+- **CUDA runtime** 12.x (12.8+ on Blackwell). A host with only the driver's
+  libraries fetches the four the embedder needs, without root, in step 4.
+- **Disk and memory:** 17 GB free for `$SIDECARS` and `$STATE` (6.6 GB of
+  models, 1 GB of CUDA runtime if fetched, the 8 GB floor recall keeps free,
+  and about 0.5 GB of database per 50,000 messages; see
+  [Disk pre-flight](docs/operator/setup.md#disk-pre-flight)). 16 GB of RAM or
+  more: the chunker takes about 7 GB, the embedder 3 GB plus 3 GB on its GPU.
+
+### 2. Install recall
+
+```
+git clone https://github.com/gabemahoney/semantic-search.git recall && cd recall
 make install
+go version -m ~/.local/bin/recall | grep vcs
 ```
 
-`recall` lands in `~/.local/bin`, which must be on `PATH`. Install refuses,
-and changes nothing, when HEAD is not `main`'s commit or tracked files have
-changes. Read back the commit the installed binary was built from:
+`vcs.revision` equals `git rev-parse main` and `vcs.modified` is `false`. This
+installs `recall` and the supervisor scripts in `~/.local/bin`, an autostart
+entry, `~/.config/recall/supervisor.yaml` and an empty `$STATE/visibility.yaml`
+([Install](docs/operator/setup.md#install)).
+
+### 3. Get the sidecar binaries
+
+**Embedder:** the GPU build of TEI's `text-embeddings-router` v1.9.4, built
+with Rust (rustup), `gcc`, `pkg-config`, `libssl-dev` and a CUDA toolkit
+(`nvcc`). The build machine needs no GPU, but its glibc must not be newer than
+the target's. Pick the row for your `compute_cap`:
+
+| GPU | `compute_cap` | `CUDA_COMPUTE_CAP` | Feature | Toolkit |
+|-----|---------------|--------------------|---------|---------|
+| Turing (T4, RTX 20xx) | 7.5 | `75` | `candle-cuda-turing` | 12.2+ |
+| Ampere, Ada Lovelace, Hopper (A100, A10, L4, L40, H100) | 8.0, 8.6, 8.9, 9.0 | `80`, `86`, `89`, `90` | `candle-cuda` | 12.2+ |
+| Blackwell (RTX PRO 6000, RTX 50xx) | 12.0 | `120` | `candle-cuda-volta` | 12.8+ |
+
+`candle-cuda-volta` is the build without flash attention, whose kernels do
+not build for 12.0. That build on a MIG slice is the one proven live; for
+other GPUs see [TEI's README](https://github.com/huggingface/text-embeddings-inference).
 
 ```
-go version -m ~/.local/bin/recall
+git clone https://github.com/huggingface/text-embeddings-inference && cd text-embeddings-inference && git checkout v1.9.4
+export CUDA_COMPUTE_CAP=<from the table>
+cargo build --release --bin text-embeddings-router --no-default-features -F <feature> -F http -F dynamic-linking
+mkdir -p "$SIDECARS/bin" && cp target/release/text-embeddings-router "$SIDECARS/bin/"
 ```
 
-A clean install shows `vcs.revision` equal to `git rev-parse main` and
-`vcs.modified=false`.
-
-Install also creates an empty `visibility.yaml` in recall's state directory
-when none exists and no connector has ever been configured there. It never
-overwrites an existing one. In a connector deployment it never recreates a
-missing one; it warns instead.
-
-recall's supervisor runs `recall serve` and its two model sidecars: the
-embedding sidecar on the GPU (default port 8080) and the chunking sidecar on
-the CPU (default port 8081). `make install` also installs the supervisor's
-start command beside `recall`, an autostart entry that runs it at login, and
-its config file, `~/.config/recall/supervisor.yaml`. The config sets the supervised
-serve's state directory and port and the sidecars' binaries and models. The
-installed file leaves the `embedder` and `chunker` paths and
-`embedder.model_id` empty, and the supervisor refuses it until you fill them
-in. Once the models are provisioned and the paths filled in, the supervisor
-launches both sidecars from that file, then `recall serve`, and relaunches
-each one when it exits.
-
-Tell `recall` which embedding model to expect, by the same hub ID as
-`embedder.model_id`. State lives in `~/.local/share/recall` by default; to
-use another directory, set `serve.state_dir` in `supervisor.yaml` and pass
-the same path to other commands with `--state-dir`:
+**Chunker:** llama.cpp's prebuilt CPU `llama-server`
+([§5](docs/operator/setup.md#5-chunking-sidecar-chunker)); build `b11026` is
+proven live. Keep `--device none` in step 5 only if the second line prints
+more than 0:
 
 ```
-mkdir -p ~/.local/share/recall
-echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > ~/.local/share/recall/model_config.yaml
+curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b11026/llama-b11026-bin-ubuntu-x64.tar.gz | tar -xz -C "$SIDECARS"
+"$SIDECARS/llama-b11026/llama-server" --help | grep -c -- '--device'
 ```
 
-Start the supervisor:
+### 4. Fetch the models and, if needed, the CUDA runtime
+
+Details: [Provisioning](docs/operator/setup.md#provisioning). The embedding
+model's `refs/main` is written last; if it is missing, run the block again:
+
+```
+model_id=Qwen/Qwen3-Embedding-0.6B; repo="$SIDECARS/hub/models--Qwen--Qwen3-Embedding-0.6B"
+( set -euo pipefail
+  commit=$(curl -fsS "https://huggingface.co/api/models/$model_id/revision/main" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+  curl -fsS "https://huggingface.co/api/models/$model_id/revision/$commit" \
+    | python3 -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' \
+    | while IFS= read -r f; do mkdir -p "$(dirname "$repo/snapshots/$commit/$f")"
+        curl -fsSL --retry 3 -o "$repo/snapshots/$commit/$f" "https://huggingface.co/$model_id/resolve/$commit/$f"; done
+  mkdir -p "$repo/refs" && printf %s "$commit" > "$repo/refs/main" )
+# The chunking model, in two parts that are never merged:
+mkdir -p "$SIDECARS/chunker" && for p in qwen2.5-7b-instruct-q5_k_m-0000{1,2}-of-00002.gguf; do
+  [ -e "$SIDECARS/chunker/$p" ] || { curl -fsSL --retry 3 -o "$SIDECARS/chunker/$p.partial" \
+    "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/$p" && mv "$SIDECARS/chunker/$p.partial" "$SIDECARS/chunker/$p"; }; done
+```
+
+Check the embedder's CUDA libraries:
+
+```
+env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$SIDECARS/bin/text-embeddings-router" | grep -E 'cudart|cublas|curand|compat|not found'
+```
+
+If a line reads `not found`, or the runtime is older than 12.8 on Blackwell,
+fetch the four libraries (any release from 12.8 on) and set `runtime_lib_dir`
+in step 5. Never use a `compat` directory
+([CUDA runtime](docs/operator/setup.md#step-3-cuda-runtime-only-if-step-2-failed)):
+
+```
+rt="$SIDECARS/cuda-runtime"; dl="$SIDECARS/cuda-download"; base=https://developer.download.nvidia.com/compute/cuda/redist
+( set -euo pipefail; mkdir -p "$rt" "$dl"
+  curl -fsS "$base/redistrib_12.8.1.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d[k]["linux-x86_64"]["relative_path"] for k in ("cuda_cudart","libcublas","libcurand")))' \
+    | while IFS= read -r p; do curl -fsSL --retry 3 -o "$dl/$(basename "$p")" "$base/$p"; done
+  tar -xJf "$dl"/cuda_cudart-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcudart.so.12*'
+  tar -xJf "$dl"/libcublas-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcublas.so.12*' '*/lib/libcublasLt.so.12*'
+  tar -xJf "$dl"/libcurand-*.tar.xz -C "$rt" --strip-components=2 --wildcards '*/lib/libcurand.so.10*'
+  rm -- "$dl"/*.tar.xz && rmdir -- "$dl" )
+```
+
+### 5. Fill in `supervisor.yaml`
+
+The supervisor refuses the installed template until the `embedder` and
+`chunker` keys are filled in. This writes the whole file:
+
+```
+cat > ~/.config/recall/supervisor.yaml <<EOF
+serve:
+  mcp_port: 7318
+embedder:
+  binary: $SIDECARS/bin/text-embeddings-router
+  model: $SIDECARS/hub
+  model_id: Qwen/Qwen3-Embedding-0.6B
+  # runtime_lib_dir: $SIDECARS/cuda-runtime   # only if step 4 fetched it
+  # device: MIG-<uuid>                         # default: the first MIG device, else the first GPU
+  args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
+chunker:
+  binary: $SIDECARS/llama-b11026/llama-server
+  model: $SIDECARS/chunker/qwen2.5-7b-instruct-q5_k_m-00001-of-00002.gguf
+  args: ["--n-gpu-layers", "0", "--device", "none", "--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
+EOF
+```
+
+Without `embedder.args` the flashless build fails its warm-up with a
+`CUDA_ERROR`. `--ctx-size 16384` is the minimum: at 8192 long conversations
+overflow the chunker's context and chunking stalls. Keep `--threads` well under
+`nproc` ([Config file](docs/operator/setup.md#config-file)).
+
+### 6. Write `model_config.yaml`
+
+Its `embedding_model` equals `embedder.model_id` ([§2](docs/operator/setup.md#2-model_configyaml)):
+
+```
+mkdir -p "$STATE" && echo 'embedding_model: Qwen/Qwen3-Embedding-0.6B' > "$STATE/model_config.yaml"
+```
+
+### 7. Start and check health
 
 ```
 ~/.local/bin/recall-supervise-start
-```
-
-The MCP Streamable HTTP surface comes up on `127.0.0.1:7318` (loopback only).
-Stdio MCP clients attach to a running `recall serve` via `recall mcp-stdio`.
-Check health and query at any time:
-
-```
 recall status
-recall query "what are we working on right now?"
 ```
 
-Stop the supervisor and everything it started; nothing is relaunched until
-the next start:
+Within a few minutes status shows `supervisor: running`, `chunker`,
+`embedder` and `serve` all `running`, and the query path `operational`. serve's
+MCP surface listens on `127.0.0.1:7318` only; stdio clients attach through
+`recall mcp-stdio`. Then
+prove the embedder runs on the GPU and check the model identity and chunker:
 
 ```
-recall supervise stop
+grep -E 'on Cuda|on Cpu|Using CPU instead|Warming up|Ready|DriverError|CUDA_ERROR' "$STATE/logs/embedder.log"
+curl -fsS http://127.0.0.1:8080/embed -H 'Content-Type: application/json' -d '{"inputs":"recall GPU proof"}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)[0]))'
+nvidia-smi
+curl -fsS http://127.0.0.1:8080/info | python3 -c 'import json,sys; print(json.load(sys.stdin)["model_id"])'
+sed -n 's/^embedding_model: *//p' "$STATE/model_config.yaml"
+curl -fsS http://127.0.0.1:8081/props | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["default_generation_settings"]["n_ctx"], p["total_slots"])'
 ```
 
-Supervised serve runs without the Slack tail; run `recall serve` in the
-foreground when you need it. Install restarts nothing. After every
-`make install`, stop and start the supervisor to run the new version:
+The log shows `Starting ... on Cuda`, `Warming up model` and `Ready`, with no
+`Using CPU instead`, `DriverError` or `CUDA_ERROR` line. The embed prints
+`1024`. The device in the embedder's status row (its row in the "MIG devices"
+table on a MIG slice) uses about 2.5 GB or more. The next two lines print the
+same hub ID, and the last prints `16384 1`
+([Health check](docs/operator/setup.md#health-check),
+[GPU proof](docs/operator/setup.md#gpu-proof)). The supervisor reads
+`supervisor.yaml` only at start and `make install` restarts nothing, so after
+either run `recall supervise stop`, then the start command.
+
+### 8. Create the Slack app and get the user token
+
+1. At [api.slack.com/apps](https://api.slack.com/apps), choose **Create New
+   App**, **From an app manifest**, pick the workspace and paste
+   `slack-connector-app-manifest.yml` from the repo root. Add no scope and no
+   app-level token, and never turn on token rotation.
+2. Under **OAuth & Permissions**, install the app as the user whose access
+   recall should have (a workspace admin may need to approve it). Copy the
+   **User OAuth Token**, which starts `xoxp-`. recall sees what that user sees
+   ([The Slack connector](docs/operator/setup.md#3f-the-slack-connector)).
+
+### 9. Write the secrets file
+
+One file holds the admin secret and the Slack token. It must be a regular
+file you own, mode 600, outside every git repository and outside `$STATE`, or
+recall loads none of it. Paste the token at the prompt; it is not echoed:
 
 ```
-recall supervise stop
-~/.local/bin/recall-supervise-start
+f="${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env"
+mkdir -p "$(dirname "$f")" && ( umask 077 && : >> "$f" ) && chmod 600 "$f"
+printf 'admin_secret=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$f"
+read -rs -p 'Slack user token: ' tok && printf 'slack_work_token=%s\n' "$tok" >> "$f"; unset tok; echo
+stat -c '%A %U %F' "$f"
 ```
 
-The legacy Slack tail streams messages in real time while `recall serve`
-runs, with a one-shot backfill on first start; both require Slack
-credentials. Connector instances declared in `connectors.yaml` at the root of
-the state directory (the `jsonl` kind reads a file in recall's JSONL format;
-the `slack` kind polls a Slack workspace's allowlisted channels, plus the
-token owner's 1:1 DMs with bots in those channels or on its `dm_bots_add` list and
-never group DMs or DMs with other humans, with a user token from recall's
-secrets file) run inside `recall serve` on a fixed cycle. Once any instance has been
-configured, the state directory is a connector deployment: every query,
-annotate and membership read (`recall poster conversations`,
-`recall conversation members`) is scoped to the declared caller by
-`visibility.yaml` at the root of the state directory (see Caller declaration
-below). `recall status` answers every caller but shows each one only the
-conversations it can see, `recall poster list`, `recall poster get`,
-`recall poster lookup` and their MCP tools keep working for every caller, and
-the `recall ingest …` commands run only as admin.
+Run each `printf` line once (a repeated key makes the file `rejected`). `stat`
+prints `-rw-------`, your user and `regular file`. Some platforms reset file
+permissions on reboot: re-run `stat` after every reboot and `chmod 600 "$f"` if
+needed ([Secrets file and admin](docs/operator/setup.md#3c-secrets-file-and-admin)).
 
-An edit to `connectors.yaml` or `visibility.yaml` reaches `recall serve` only
-after serve is restarted; one-shot CLI commands apply it on their next
-invocation. Under the supervisor:
+### 10. Declare the Slack instance in `connectors.yaml`
+
+An instance makes the state directory a connector deployment for good: every
+message read must then declare its caller. Confirm step 2's file exists first
+(`ls -l "$STATE/visibility.yaml"`). A channel's ID is at the bottom of its details in Slack;
+a bot's user ID is under **Copy member ID** in its profile.
+
+```
+cat > "$STATE/connectors.yaml" <<'EOF'
+instances:
+  - name: work                 # permanent once it has ingested; 1-32 of a-z 0-9 - _; never "slack"
+    kind: slack
+    token_key: slack_work_token
+    channels:                  # the allowlist: only these channels are read
+      - C0EXAMPLE01
+      - C0EXAMPLE02
+    dm_bots_only:              # optional: of your 1:1 DMs with bots, read only these bots'
+      - U0EXAMPLE01
+EOF
+```
+
+By default your 1:1 DMs with bots in an allowlisted channel are read;
+`dm_bots_add` adds bots in no allowlisted channel and `dm_include: false` reads
+no DM. Group DMs and DMs with humans are never read
+([Instances](docs/operator/setup.md#instances),
+[DMs with bots](docs/operator/setup.md#dms-with-bots)).
+
+### 11. Restart serve and check the backfill
 
 ```
 recall supervise restart serve
+recall status
 ```
+
+Status shows `mode: enforced`, `admin secret: present` and the instance
+`backfilling`, then `ok`. For per-conversation progress, act as admin; the
+secret never goes on a command line:
+
+```
+f="${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env"
+ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" recall status --principal-env ADMIN_CALLER
+```
+
+`FETCHED` equals `STORED` once a conversation's `BACKFILL` is `complete`
+([Admin status check](docs/operator/setup.md#admin-status-check)). If Slack's
+request budget is exceeded, lower `thread_reread_window` ([How D is set](docs/operator/setup.md#how-d-is-set)).
+
+### 12. Give each bot its own MCP entry
+
+Each bot declares its own poster ID, `<instance>:<Slack user ID>`, and sees
+only its own conversations. List the bots recall knows:
+
+```
+recall poster list --bot --source work --include-gone=false
+```
+
+Add each entry at **local** scope in the bot's own directory, never `user` or
+`project` scope, where every bot would share one identity. If the bot's
+sessions use their own `CLAUDE_CONFIG_DIR`, set it on each `claude` command and
+back up `.claude.json` there instead:
+
+```
+cp -p ~/.claude.json ~/.claude.json.bak
+(cd <bot dir> && claude mcp add --scope local recall -- "$HOME/.local/bin/recall" mcp-stdio --mcp-port 7318 --principal work:U0EXAMPLE01)
+(cd <bot dir> && claude mcp get recall)
+```
+
+`claude mcp get` shows `Scope: Local config`; never run `claude mcp list` in a
+bot's directory, which starts every server it lists. Restart the bot. The
+first check returns hits only from that bot's conversations; the second is
+refused with `caller identity missing`:
+
+```
+recall query "<a word from one of the bot's channels>" --mode lexical --principal work:U0EXAMPLE01
+recall query "<the same word>" --mode lexical
+```
+
+Details: [Bot onboarding](docs/operator/setup.md#3e-bot-onboarding).
+
+### 13. Install the recall-search skill per bot
+
+[The skill](docs/skills/recall-search/SKILL.md) teaches an agent to answer
+questions about past conversations with one well-chosen `recall query`. From
+the recall checkout, copy it into each bot's directory with its poster ID:
+
+```
+b=<bot dir>; id=work:U0EXAMPLE01
+mkdir -p "$b/.claude/skills/recall-search"
+sed "s/work:U0EXAMPLE01/$id/g" docs/skills/recall-search/SKILL.md > "$b/.claude/skills/recall-search/SKILL.md"
+```
+
+Never install it user-wide (`~/.claude/skills`, or `skills` in a shared
+`CLAUDE_CONFIG_DIR`): a personal skill overrides every project's copy, so all
+bots would declare one ID. In a git repository, add
+`.claude/skills/recall-search/` to `<bot dir>/.git/info/exclude`.
+
+### 14. Troubleshooting
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Slack refused the token, or none was found. Check that `token_key` names the key in the secrets file, the token starts `xoxp-` (a rotating app's `xoxe.xoxp-` fails) and status shows `admin secret: present` (else the file was not loaded). A fixed token is picked up within about 5 minutes, without a restart. |
+| `admin secret: rejected`; stderr `secrets file "<path>" not loaded: group or other permission bits are set` | `chmod 600` the file, then `recall supervise restart serve`. Re-check after every reboot. Other problems are named on the same line; `insecure` means the secret was not made with step 9's command. |
+| Chunking stalls; `chunker.log` has `exceeds the available context size` | Set `--ctx-size 16384` or more in `chunker.args`, then `recall supervise stop` and start again. |
+| `caller identity missing` | No caller was declared. Pass `--principal <instance>:<ID>`, or check the bot's entry with `claude mcp get recall` in its directory and restart the bot. |
+| `caller not recognized` | The ID is not a known bot of a configured instance; take it from `recall poster list --bot`. |
+| `visibility config missing` | Write an empty `$STATE/visibility.yaml`, then `recall supervise restart serve`. |
+| Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5) and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
+| A child shows `port_conflict` | Another process holds the port; find it with `ss -ltnp 'sport = :8080'`. |
+| No child starts | `~/.local/state/recall/supervisor/loop.log` has `supervisor config "<path>" refused: <problem>`; fix that key. |
+
+More: [Health check](docs/operator/setup.md#health-check),
+[Secrets file states](docs/operator/setup.md#secrets-file-states).
 
 ## Caller declaration
 

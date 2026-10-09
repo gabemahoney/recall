@@ -5,8 +5,8 @@ package main
 // Every test in this package runs the CLI in process, and a few re-exec
 // the test binary. The CLI resolves the state directory as --state-dir,
 // else RECALL_STATE_DIR, else $XDG_DATA_HOME/recall, else
-// $HOME/.local/share/recall (config.ResolveStateDir). A rejection that
-// fires before cobra parses --state-dir (an unknown command) records its
+// $HOME/.local/share/recall (config.ResolveStateDir). A rejection of an
+// invocation without --state-dir (an unknown command, say) records its
 // invocation-log row in the state directory the ENVIRONMENT resolves, so
 // under the developer's inherited env it would land in their real
 // ~/.local/share/recall/recall.db. isolate() pins HOME to a temp dir for
