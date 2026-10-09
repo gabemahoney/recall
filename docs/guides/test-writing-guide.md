@@ -75,6 +75,15 @@ sidecar ports, where a developer's real sidecars may be listening (see the
   returns once every other goroutine in the bubble is blocked or has
   exited, so no step depends on time or host load
   (`internal/ingest/slack/gaprepair_test.go` does this).
+  A tool call through the `recall mcp-stdio` bridge can come back as the
+  bridge's own `recall serve unavailable, retrying` tool error while the
+  bridge dials serve, even with serve up on a loaded host. Acceptance tests
+  call tools with `callTool` (`test/acceptance/mcp_stdio_test.go`) or
+  `callToolRaw` (`test/acceptance/mcp_helpers_test.go`), which call again
+  on the same session while that is the answer, for up to a minute. A step
+  that must observe the outage makes exactly one call with `callToolOnce`
+  (as `assertServeUnavailable` in
+  `test/acceptance/mcp_stdio_failure_test.go` does).
 - **Surface parity is testable.** A capability change that touches CLI
   or MCP behavior should be exercised through the shared runners
   (`testkit`'s `RunCLI`/`RunMCP` query runners with `CheckEquivalence`,
@@ -549,6 +558,9 @@ sidecar ports, where a developer's real sidecars may be listening (see the
 - **A spawned long-lived process dies with the test process.** A helper
   that starts a `recall serve` or another process meant to outlive one call
   sets `SysProcAttr.Pdeathsig` to `SIGKILL` (as `testkit.StartServe` does).
+  A `recall mcp-stdio` bridge is one: it exits only when its stdin closes,
+  never because serve is unreachable (`spawnBridgeCapturingStderr` in
+  `test/acceptance/mcp_stdio_test.go` sets it).
   A `go test` timeout exits without running `t.Cleanup`, so without it the
   child keeps running after the test binary is gone.
 - **A subprocess's port comes from its band, and the subprocess is ready

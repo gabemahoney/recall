@@ -22,7 +22,7 @@ package acceptance
 // pinned in mcp_stdio_transparency_test.go.
 //
 // Deliberately NOT asserted here (accepted deviations per mcpstdio.go):
-// serverInfo/capabilities (the bridge's local mirror answers
+// serverInfo/capabilities (the bridge's local server answers
 // initialize), tools/list listChanged, _meta propagation, SDK session
 // internals, retry counts, or transport frames. Healthy-path annotate
 // mutation parity is NOT required either — the bridge carries no
@@ -30,9 +30,10 @@ package acceptance
 // mcp_annotate_test.go; this file pins the deterministic error path,
 // which is state-independent.
 //
-// The bridge's own failure/exit posture (unreachable target, upstream
-// loss, exit-status attribution) lives in mcp_stdio_failure_test.go,
-// which reuses the spawn seam (spawnBridge / bridgeSession) below.
+// The bridge's own availability and exit posture (serve down at start,
+// serve restarts, upstream loss, exit status) lives in
+// mcp_stdio_failure_test.go, which reuses the spawn seam
+// (spawnBridgeCapturingStderr / bridgeSession) below.
 //
 // # Caller declaration through the bridge (SR-11.1, SR-11.5)
 //
@@ -43,18 +44,24 @@ package acceptance
 // the resident serve:
 //
 //   - forwarding: for the literal and the named-variable forms, every
-//     upstream request the bridge makes (initialize, tools/list, each
-//     tools/call, its standalone stream and its closing request) carries
+//     upstream request the bridge makes (from its first tool call on: the
+//     handshake, each tools/call, its standalone stream and its closing
+//     request; tools/list is answered locally) carries
 //     mcp.PrincipalHeader with exactly the declared value; with no
 //     declaration, or a named variable that is unset or empty, no request
 //     carries the header at all;
+//   - reattach: after serve restarts behind the recording proxy, the
+//     session the bridge attaches next carries the declaration on its
+//     handshake, its standalone stream and its closing request too;
 //   - tools/list through the bridge is identical with and without a
 //     declaration, and no tool has an identity input;
 //   - the declaration never leaves for another server: when the upstream
 //     answers 302 to a second loopback server, at the handshake or in the
-//     middle of a session, the bridge follows no redirect and the second
-//     server receives no request (the declared value is a run-time admin
-//     secret, carried by the named-variable form);
+//     middle of a session, the bridge follows no redirect, the second
+//     server receives no request, and a tool call gets the bridge's
+//     "recall serve unavailable" tool error (the declared value is a
+//     run-time admin secret, carried by the named-variable form, and is in
+//     neither the bridge's stderr nor that result);
 //   - a declared value that cannot be an HTTP header value is refused at
 //     start with mcp.UnrepresentablePrincipalText, the value is not
 //     echoed, stdout stays empty and nothing is dialled;
@@ -85,6 +92,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,12 +120,18 @@ const (
 )
 
 // bridgeDialTimeout bounds the stdio bridge's initialize handshake. The
-// bridge itself dials the resident surface (already proven reachable by
-// the harness readiness wait) before it serves anything on stdout, so
-// this budget is the SDK-side round-trip plus the bridge's own upstream
-// Connect — kept generous relative to mcpClientDialTimeout because two
-// handshakes are chained (stdio client -> bridge -> resident).
+// bridge answers initialize itself, without dialling the resident
+// surface, so this budget is a freshly started process's first stdio
+// round trip; it is generous relative to mcpClientDialTimeout because the
+// process starts inside it.
 const bridgeDialTimeout = 15 * time.Second
+
+// bridgeTerminateDuration is how long closing a bridge's session waits
+// for the bridge to exit after its stdin closes before the SDK's
+// CommandTransport sends SIGTERM (its own default is 5s). Generous, so a
+// slow exit on a loaded host is never turned into a signal exit that
+// mcp_stdio_failure_test.go's exit-status checks would misread.
+const bridgeTerminateDuration = bridgeOutageDeadline
 
 // toolCallTimeout bounds a single CallTool on either transport in the
 // parity suite. A healthy loopback round-trip is milliseconds; this is a
@@ -129,10 +143,11 @@ const toolCallTimeout = 10 * time.Second
 // bridgeSession bundles the artifacts a bridge-driven test needs: the
 // live stdio *sdk.ClientSession and the *exec.Cmd of the spawned
 // `recall mcp-stdio` process. The Cmd is exposed deliberately — the
-// failure suite (mcp_stdio_failure_test.go) owns the Cmd/Wait so it can
-// attribute the bridge's exit status when the upstream surface is torn
-// down out from under it. The parity suite here just drives the Session
-// and lets t.Cleanup tear the transport (and thus the subprocess) down.
+// failure suite (mcp_stdio_failure_test.go) reads its ProcessState once
+// closing the session has reaped the bridge, to check its exit status;
+// it never calls Wait itself, which the transport owns. The parity suite
+// here just drives the Session and lets t.Cleanup tear the transport
+// (and thus the subprocess) down.
 type bridgeSession struct {
 	Session *sdk.ClientSession
 	Cmd     *exec.Cmd
@@ -153,11 +168,15 @@ type bridgeSession struct {
 // producing a bridge that dials a bogus target.
 //
 // mcp.CommandTransport.Connect calls Cmd.Start(), and the SDK session's
-// Close drives Cmd.Wait via the transport's stdin-close teardown. So the
-// parity suite registers a t.Cleanup that closes the session (normal
-// teardown). The failure suite, which needs to observe the bridge's exit
-// status after killing the resident, takes the returned Cmd and drives
-// its own lifecycle — see mcp_stdio_failure_test.go.
+// Close drives Cmd.Wait via the transport's stdin-close teardown,
+// waiting bridgeTerminateDuration for the exit before any signal. So
+// every bridge gets a t.Cleanup that closes the session (normal
+// teardown); a test that checks the bridge's exit status closes it
+// first and then reads the returned Cmd's ProcessState — see
+// mcp_stdio_failure_test.go.
+//
+// The bridge answers initialize itself, so a bridge spawned against a
+// port nothing serves connects too.
 func spawnBridge(t *testing.T, stateDir string, mcpPort int) *bridgeSession {
 	t.Helper()
 	return spawnBridgeDeclaring(t, stateDir, mcpPort, bridgeDeclaration{})
@@ -275,8 +294,12 @@ func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl
 	if stderr != nil {
 		cmd.Stderr = stderr
 	}
+	// The bridge outlives every serve outage and exits only when its stdin
+	// closes, so it dies with the test process, which a go test timeout
+	// ends without running t.Cleanup.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 
-	transport := &sdk.CommandTransport{Command: cmd}
+	transport := &sdk.CommandTransport{Command: cmd, TerminateDuration: bridgeTerminateDuration}
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    "recall-acceptance-stdio-client",
 		Version: "0.1.0",
@@ -303,15 +326,12 @@ func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl
 // fatalling on a transport-level error. Both the HTTP and stdio sessions
 // go through it so the two transports are exercised through byte-for-byte
 // identical call code — any divergence is in the transport, not the
-// harness.
+// harness. Like callToolRaw, it calls again while the stdio bridge answers
+// that serve is unavailable, so a bridge's first call, or its first after
+// serve came back, gets serve's answer on the same session.
 func callTool(t *testing.T, session *sdk.ClientSession, name string, args map[string]any) *sdk.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
-	defer cancel()
-	res, err := session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      name,
-		Arguments: args,
-	})
+	res, err := callToolRaw(t, session, name, args)
 	if err != nil {
 		t.Fatalf("%s CallTool: %v", name, err)
 	}
@@ -633,12 +653,18 @@ const (
 	bridgeNamedVarCaller = testkit.PosterPagingWorkBotID + " (bot)\tqu\u00e9"
 )
 
-// upstreamRequest is one request the recording proxy saw: its method and
-// every value of mcp.PrincipalHeader it carried (nil when absent).
+// upstreamRequest is one request the recording proxy saw: its method,
+// its MCP session ID ("" for a request that opens a session) and every
+// value of mcp.PrincipalHeader it carried (nil when absent).
 type upstreamRequest struct {
 	Method    string
+	Session   string
 	Principal []string
 }
+
+// mcpSessionHeader carries a Streamable HTTP session's ID on every request
+// after the one that opened the session.
+const mcpSessionHeader = "Mcp-Session-Id"
 
 // recordingProxy is a loopback HTTP server between a bridge and the
 // resident serve. It records every request it receives and, when it has
@@ -673,7 +699,7 @@ func startRecordingProxy(t *testing.T, target string) *recordingProxy {
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values(mcp.PrincipalHeader)
 		p.mu.Lock()
-		p.seen = append(p.seen, upstreamRequest{Method: r.Method, Principal: slices.Clone(values)})
+		p.seen = append(p.seen, upstreamRequest{Method: r.Method, Session: r.Header.Get(mcpSessionHeader), Principal: slices.Clone(values)})
 		p.mu.Unlock()
 		forward.ServeHTTP(w, r)
 	}))
@@ -716,9 +742,10 @@ type declarationForwardingCase struct {
 
 // TestMCPStdio_DeclarationForwarding pins SR-11.1 for the bridge: each
 // bridge attaches to one open-mode resident through its own recording
-// proxy and drives initialize, tools/list and several tool calls, then
-// closes. Every recorded request carries mcp.PrincipalHeader equal to the
-// declared value, once; with no declaration, or a named variable unset
+// proxy at its first tool call, after initialize and tools/list, drives
+// several tool calls, then closes. Every recorded request carries
+// mcp.PrincipalHeader equal to the declared value, once; with no
+// declaration, or a named variable unset
 // or empty, no request carries the header. The tools/list each bridge
 // served is then compared across the cases.
 func TestMCPStdio_DeclarationForwarding(t *testing.T) {
@@ -833,6 +860,60 @@ func assertUpstreamPrincipal(t *testing.T, reqs []upstreamRequest, want string) 
 	}
 }
 
+// TestMCPStdio_DeclarationForwardedOnReattach pins SR-11.1 across a
+// reattach: a bridge declaring a literal caller attaches to serve
+// through a recording proxy at its first tool call, serve restarts on
+// the same port, and the next call, on the same stdio session, is served
+// through a session the bridge attached after the restart. Every request
+// the proxy saw carries the declaration once, and that later session's
+// requests include POSTs, its standalone stream's GET and its closing
+// DELETE.
+func TestMCPStdio_DeclarationForwardedOnReattach(t *testing.T) {
+	t.Parallel()
+	stateDir := prepareStateDir(t)
+	first, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("testkit.StartServe: %v", err)
+	}
+	proxy := startRecordingProxy(t, first.MCPURL)
+	bridge := spawnBridgeDeclaring(t, stateDir, proxy.port(t), declareLiteral(bridgeLiteralCaller))
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+
+	if err := first.Close(); err != nil {
+		t.Fatalf("stop serve: %v", err)
+	}
+	if _, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, MCPPort: first.MCPPort}); err != nil {
+		t.Fatalf("testkit.StartServe again on port %d: %v", first.MCPPort, err)
+	}
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+	// Close the session so the bridge exits and the attached session's
+	// closing request is recorded too.
+	_ = bridge.Session.Close()
+
+	reqs := proxy.requests()
+	assertUpstreamPrincipal(t, reqs, bridgeLiteralCaller)
+	var sessions []string
+	methods := map[string][]string{}
+	for _, r := range reqs {
+		if r.Session == "" {
+			continue
+		}
+		if _, seen := methods[r.Session]; !seen {
+			sessions = append(sessions, r.Session)
+		}
+		methods[r.Session] = append(methods[r.Session], r.Method)
+	}
+	if len(sessions) < 2 {
+		t.Fatalf("the proxy saw %d upstream session(s); want another attached after serve restarted", len(sessions))
+	}
+	last := methods[sessions[len(sessions)-1]]
+	for _, m := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+		if !slices.Contains(last, m) {
+			t.Errorf("the session attached after serve restarted sent no %s (it sent %v)", m, last)
+		}
+	}
+}
+
 // redirectingUpstream is a loopback server between a bridge and its
 // upstream. Until redirect is set it forwards every request unchanged to
 // its target (or, with no target, answers 502); once set it answers every
@@ -911,43 +992,48 @@ const redirectDeadline = 30 * time.Second
 // never carries its declaration to another server. The declared value
 // is a run-time admin secret, set in the named variable only.
 //
-//   - at the handshake: the upstream answers the first request with 302;
-//     the bridge exits non-zero with nothing on stdout and the secret
-//     nowhere in stderr;
-//   - mid-session: the upstream forwards to a resident serve until the
-//     session is up, then answers every request with 302; a tool call and
-//     the session's close go through it.
+//   - at the handshake: the upstream answers every request with 302, so
+//     the bridge's dial never completes; a tool call is the bridge's
+//     "recall serve unavailable" tool error, stderr reports the failed
+//     dial, closing stdin exits 0, and the secret is in neither stderr nor
+//     the result;
+//   - mid-session: the upstream forwards to a resident serve until a
+//     first tool call has attached the bridge's upstream session, then
+//     answers every request with 302; the next tool call (the
+//     unavailable tool error) and the session's close go through it.
 //
-// In both, the redirect target receives no request.
+// In both, the upstream sees the declaration and the redirect target
+// receives no request.
 func TestMCPStdio_DeclarationNotRedirected(t *testing.T) {
 	t.Parallel()
 	t.Run("at the handshake", func(t *testing.T) {
 		secret := testkit.NewAdminSecret(t)
-		decl := declareNamedVar(secret.Reveal())
 		up := startRedirectingUpstream(t, "")
 		up.redirect.Store(true)
+		var stderr safeBuffer
+		bridge := spawnBridgeCapturingStderr(t, t.TempDir(), up.front.port(t), declareNamedVar(secret.Reveal()), &stderr)
 
-		bin, err := testkit.EnsureRecallBinary()
+		// Once: the call must come back unavailable (callTool would call
+		// again until the redirecting upstream answered, which it never
+		// does). Its error is not shown, as it may hold the secret.
+		res, err := callToolOnce(bridge.Session, toolStatus, map[string]any{})
 		if err != nil {
-			t.Fatalf("testkit.EnsureRecallBinary: %v", err)
+			t.Fatalf("tool call through a redirecting upstream: transport error; want the %q tool error", bridgeUnavailableText)
 		}
-		var stdout, stderr bytes.Buffer
-		cmd := exec.Command(bin, decl.command(t.TempDir(), up.front.port(t))...)
-		cmd.Env = decl.env(hermeticCLIEnv(t))
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start recall %s: %v", bridgeSubcommand, err)
+		// The result is checked for the secret before anything about it is
+		// shown, and its text is never shown.
+		testkit.AssertNoSecrets(t, "tool result", []byte(mustMarshal(t, "tool result", res)), secret)
+		if !res.IsError || !strings.HasPrefix(textOf(res), bridgeUnavailableText) {
+			t.Errorf("tool call through a redirecting upstream: is_error %v, text begins %q: %v; want the %q tool error",
+				res.IsError, bridgeUnavailableText, strings.HasPrefix(textOf(res), bridgeUnavailableText), bridgeUnavailableText)
 		}
-		waitErr := ownedWait(t, cmd, redirectDeadline)
-
-		if code := bridgeExitCode(waitErr); code == 0 {
-			t.Errorf("exit code 0; want non-zero: the upstream never answered the handshake")
+		// Closing waits for the bridge to exit, so its stderr is complete;
+		// stderr is not shown, as it may hold the secret.
+		closeBridgeExpectExit0(t, bridge, nil)
+		testkit.AssertNoSecrets(t, "bridge stderr", []byte(stderr.String()), secret)
+		if !strings.Contains(stderr.String(), bridgeCannotReachText) {
+			t.Errorf("bridge stderr (%d bytes) lacks %q; want the failed dial reported", len(stderr.String()), bridgeCannotReachText)
 		}
-		if stdout.Len() != 0 {
-			t.Errorf("stdout holds %d byte(s); want empty (it is the MCP transport)", stdout.Len())
-		}
-		testkit.AssertNoSecrets(t, "bridge stderr", stderr.Bytes(), secret)
 		assertDeclarationStayed(t, up, secret.Reveal())
 	})
 
@@ -960,8 +1046,10 @@ func TestMCPStdio_DeclarationNotRedirected(t *testing.T) {
 		up := startRedirectingUpstream(t, harness.MCPURL)
 		var stderr safeBuffer
 		bridge := spawnBridgeCapturingStderr(t, harness.StateDir, up.front.port(t), declareNamedVar(secret.Reveal()), &stderr)
-		if tools := listTools(t, "stdio bridge", bridge.Session); len(tools) == 0 {
-			t.Fatalf("the bridge mirrored no tools before the redirect")
+		// The bridge dials on its first tool call: this one attaches the
+		// upstream session through the front, before the redirect.
+		if res := callTool(t, bridge.Session, toolStatus, map[string]any{}); res.IsError {
+			t.Fatalf("%s before the redirect returned a tool error; want the session attached", toolStatus)
 		}
 
 		before := len(up.front.requests())
@@ -969,10 +1057,12 @@ func TestMCPStdio_DeclarationNotRedirected(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
 		res, err := bridge.Session.CallTool(ctx, &sdk.CallToolParams{Name: toolStatus, Arguments: map[string]any{}})
 		cancel()
-		// The call must not succeed through the redirect; whether it comes
-		// back as a tool error or a transport error is the SDK's choice.
-		if err == nil && (res == nil || !res.IsError) {
-			t.Errorf("%s succeeded although every upstream request now answers 302", toolStatus)
+		// The call must not succeed through the redirect: the bridge drops
+		// the session the 302 broke, cannot dial a new one, and answers
+		// with its unavailable tool error.
+		if err != nil || res == nil || !res.IsError || !strings.HasPrefix(textOf(res), bridgeUnavailableText) {
+			t.Errorf("%s once every upstream request answers 302: err %v, is_error %v; want the %q tool error",
+				toolStatus, err != nil, res != nil && res.IsError, bridgeUnavailableText)
 		}
 		closed := make(chan struct{})
 		go func() { _ = bridge.Session.Close(); close(closed) }()

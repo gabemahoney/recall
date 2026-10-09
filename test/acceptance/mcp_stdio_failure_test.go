@@ -1,58 +1,53 @@
 package acceptance
 
-// mcp_stdio_failure_test.go — the `recall mcp-stdio` bridge's FAILURE and
-// EXIT posture (E2 Task 7 subtask t3.8ym.ak.7e.zt; SR-2.3 / SR-2.4).
-// Scope: the two observable-outcome failure contracts the bridge must
-// honour, exercised against the real recall binary as a subprocess:
+// mcp_stdio_failure_test.go — the `recall mcp-stdio` bridge's
+// AVAILABILITY and EXIT posture against the real binary (E2 Task 7
+// subtask t3.8ym.ak.7e.zt; bug b.5ja). Scope: a bridge outlives every
+// outage of the resident `recall serve` on its port, never needs its
+// stdio client to reconnect, and exits 0 when that client disconnects:
 //
-//   - Unreachable target: with nothing listening on the target port, the
-//     bridge exits non-zero with a clear, actionable stderr error and
-//     emits NOTHING MCP-shaped on stdout (no initialize, no empty/partial
-//     session). The dial is bounded (DefaultUpstreamConnectTimeout is
-//     10s), so a hang is a regression — a generous named deadline caps it.
-//   - Mid-session upstream loss: with a live resident `recall serve` and a
-//     stdio client attached through the bridge (one successful tool call
-//     proves the session live), killing the resident tears the upstream
-//     session out from under the bridge. Once the SDK's default retry
-//     budget is spent the bridge closes its stdio session (the attached
-//     client surfaces session-closed / connection-error, never a hang or a
-//     malformed partial result) and the bridge process exits non-zero,
-//     attributable to the upstream drop rather than test teardown.
+//   - Boot order and restart (the b.5ja regression): a bridge started
+//     while nothing serves its port answers initialize and tools/list at
+//     once, with the very tool list serve advertises once it is up; a tool
+//     call is the "recall serve unavailable, retrying" tool error naming
+//     the endpoint, the bridge stays up, and stderr's "cannot reach" line
+//     names the endpoint and says how to fix that. serve then starts on
+//     that port and the next call on the same stdio session succeeds;
+//     serve restarts (SIGTERM, then a new serve on the same port) and the
+//     next call succeeds again. Closing stdin exits 0.
+//   - Mid-session loss: serve is killed (SIGKILL) under an attached
+//     session; the next call is the unavailable tool error and the stdio
+//     session stays up; serve starts again on the same port and the next
+//     call succeeds on the same session; stderr reports the lost session
+//     and then the reattachment. Closing stdin exits 0.
 //
-// Deliberately NOT asserted here (outcomes only, per the ticket): retry
-// counts, backoff timing, or any SDK session internals. Cross-transport
-// PARITY (that decoded tool results match across HTTP and stdio) lives in
-// mcp_stdio_test.go, which also owns the shared spawn seam this file
-// reuses (spawnBridge / bridgeSession, the bridge* flag/tool constants,
-// and callTool).
+// "The next call succeeds" means serve answers it on the same stdio
+// session: callTool calls again while the bridge answers unavailable,
+// because a call waits only a few seconds for the bridge's dial, which a
+// loaded host can outlast. A call that must see the outage is made once
+// (assertServeUnavailable).
 //
-// # Exit-status attribution (the care point, PM-approved)
+// Deliberately NOT asserted: retry counts, backoff timing, how long a
+// call waits, or SDK session internals; cmd/recall/mcpstdio_test.go pins
+// the bridge's state machine in process. Cross-transport parity and the
+// caller declaration live in mcp_stdio_test.go, which owns the spawn seam
+// this file reuses (spawnBridgeCapturingStderr / bridgeSession, the
+// bridge* flag constants and callTool), and in
+// mcp_stdio_transparency_test.go.
 //
-// go-sdk's mcp.CommandTransport.Connect calls Cmd.Start(), and a client
-// Session.Close() drives Cmd.Wait() via the transport's stdin-close
-// teardown (pipeRWC.Close). To attribute the bridge's non-zero exit to the
-// upstream drop — not to our own teardown — each test OWNS its Cmd.Wait():
+// # Exit status and staying up
 //
-//   - Unreachable test: no SDK at all. A plain exec.Cmd of the real binary
-//     with byte buffers on stdout/stderr, run to completion under our own
-//     bounded Wait. The exit status is unambiguously the bridge's.
-//   - Mid-session test: the SDK owns the Cmd. go-sdk's CommandTransport
-//     drives the ONE Cmd.Wait() through its stdin-close teardown
-//     (pipeRWC.Close), and — importantly — its background readIncoming
-//     goroutine ALSO triggers that same teardown asynchronously the moment
-//     the bridge's stdout closes. So a second, hand-rolled Cmd.Wait() in
-//     the test races the SDK's (confirmed by -race). We therefore do NOT
-//     call Cmd.Wait() ourselves. Instead we drive exit attribution through
-//     the transport: the exit error from the bridge's Cmd.Wait() is cached
-//     inside the SDK connection (inFlightState.closeErr) and surfaced as
-//     the error returned by session.Close(). That returned error IS the
-//     *exec.ExitError, so the bridge's non-zero exit is attributable to the
-//     upstream drop without a second Wait. The Once in the transport means
-//     spawnBridge's t.Cleanup Session.Close() is a harmless idempotent
-//     re-call.
+// go-sdk's mcp.CommandTransport owns the bridge's Cmd: Connect starts it,
+// and closing the session closes its stdin and waits for its exit
+// (Cmd.Wait), sending SIGTERM only after bridgeTerminateDuration. So a
+// test reads the exit status from Cmd.ProcessState once the session's
+// Close has returned (closeBridgeExpectExit0), never by calling Cmd.Wait
+// itself, which would race the transport's own Wait. Until the test
+// closes the session, a background session.Wait() that returns
+// (watchBridgeExit) means the bridge closed its stdio side by itself —
+// the exit b.5ja was about — and assertBridgeUp fails on it.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os/exec"
@@ -67,120 +62,95 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// unreachableExitDeadline caps the unreachable-target scenario end to end.
-// The bridge's upstream connect is bounded by DefaultUpstreamConnectTimeout
-// (10s); against a port with nothing listening the dial refuses in
-// milliseconds, so this budget is a hang-detector, not a value we wait out.
-// Generous relative to the 10s connect bound so a cold binary build plus
-// -race scheduling never wedges the assertion, hard-capped so a regressed
-// hang fails loud instead of stalling the suite.
-const unreachableExitDeadline = 30 * time.Second
+// Fragments of what the bridge says while serve is unreachable: the tool
+// error a call gets (it begins with bridgeUnavailableText and names the
+// endpoint) and the stderr line of a failed dial.
+const (
+	bridgeUnavailableText = "recall serve unavailable, retrying"
+	bridgeCannotReachText = "cannot reach the recall MCP surface"
+)
 
-// midSessionExitDeadline caps how long we wait for the bridge to exit
-// AFTER the resident is killed. The SDK's default reconnect budget (a
-// small number of attempts with seconds-scale backoff) must be spent
-// before the bridge tears down its stdio session and exits, so this is
-// generous — but hard-capped so a bridge that never notices the upstream
-// drop (and hangs its stdio serving forever) fails the test rather than
-// hanging the suite. Outcome only: we never assert the retry count.
-const midSessionExitDeadline = 60 * time.Second
+// Fragments of the bridge's stderr lines for a session attached (the
+// first, or one after a lost one: "reattached" holds it too), an attached
+// session lost, and a fresh one attached after it.
+const (
+	bridgeAttachedText    = "attached to recall serve"
+	bridgeLostSessionText = "lost the recall serve session"
+	bridgeReattachedText  = "reattached to recall serve"
+)
 
-// midSessionCallTimeout bounds one post-kill client CallTool. After the
-// resident dies the call must surface a transport/session error (or the
-// bridge's stdio session must already be closed) within this window — a
-// call that neither returns a result nor an error inside it is the "hang"
-// regression the test guards against. Comfortably longer than a healthy
-// loopback round-trip.
-const midSessionCallTimeout = 20 * time.Second
+// bridgeOutageDeadline bounds each wait in the bridge tests for an
+// observable state — a stderr line, serve's answer to a call made through
+// a bridge (callToolRaw), the bridge's exit after its stdin closes — and
+// is also the bridge transport's bridgeTerminateDuration. A backstop far
+// beyond what the bridge needs.
+const bridgeOutageDeadline = time.Minute
 
-// TestMCPStdioFailure_UnreachableTarget pins SR-2.3 against the REAL
-// binary end to end (the in-process cmd/recall test covers the same
-// contract through Execute; this proves it survives a real spawn). With
-// nothing listening on a freshly-picked free port, `recall mcp-stdio
-// --mcp-port <port>` must:
-//
-//   - exit non-zero within unreachableExitDeadline (no hang),
-//   - write an actionable error to stderr that names the unreachable
-//     endpoint AND points at the fix (`recall serve` + --mcp-port),
-//   - leave stdout completely empty (stdout is the MCP transport; a
-//     partial/empty MCP session must never leak on the failure path).
-//
-// We own the exec.Cmd and its Wait directly (no SDK), so the non-zero exit
-// is unambiguously the bridge's own — see the file docstring's attribution
-// note.
-//
-// Serial: a parallel test could bind the picked port before the bridge dials
-// it.
-func TestMCPStdioFailure_UnreachableTarget(t *testing.T) {
-	bin, err := testkit.EnsureRecallBinary()
+// bridgePoll is how often a bridge wait re-reads stderr or calls again.
+const bridgePoll = 20 * time.Millisecond
+
+// TestMCPStdioFailure_BootOrderAndRestart is the b.5ja regression test:
+// the bots' bridges started at boot before serve was up exited at once,
+// and their host never restarted them. Here the bridge starts on a port
+// nothing serves yet, and its one stdio session lives through serve's
+// start and a restart (see the file comment).
+func TestMCPStdioFailure_BootOrderAndRestart(t *testing.T) {
+	t.Parallel()
+	port, err := testkit.PickServePort()
 	if err != nil {
-		t.Fatalf("testkit.EnsureRecallBinary: %v", err)
+		t.Fatalf("testkit.PickServePort: %v", err)
 	}
+	stateDir := prepareStateDir(t)
+	var stderr safeBuffer
+	bridge := spawnBridgeCapturingStderr(t, stateDir, port, bridgeDeclaration{}, &stderr)
+	exited := watchBridgeExit(bridge)
 
-	// A free port with nothing bound: PickFreePort closes its probe
-	// listener before returning, so the dial refuses fast.
-	port, err := testkit.PickFreePort()
+	// serve down: initialize has been answered (spawn), and so is
+	// tools/list.
+	downTools := mustMarshal(t, "bridge tools/list (serve down)", listTools(t, "stdio bridge", bridge.Session))
+	assertServeUnavailable(t, bridge.Session, port)
+	line := stderrLine(waitBridgeStderr(t, &stderr, bridgeCannotReachText), bridgeCannotReachText)
+	endpoint := mcp.LoopbackHost + ":" + strconv.Itoa(port)
+	if !strings.Contains(line, endpoint) || !strings.Contains(line, "`recall serve`") || !strings.Contains(line, bridgeMCPPortFlag) {
+		t.Errorf("stderr's %q line should name %s and suggest starting `recall serve` with the same %s; got:\n%s", bridgeCannotReachText, endpoint, bridgeMCPPortFlag, line)
+	}
+	assertBridgeUp(t, exited, "while serve was down")
+
+	// serve starts on the bridge's port.
+	first, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, MCPPort: port})
 	if err != nil {
-		t.Fatalf("testkit.PickFreePort: %v", err)
+		t.Fatalf("testkit.StartServe on the bridge's port %d: %v", port, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	defer cancel()
+	httpSession, err := testkit.DialMCPHTTP(ctx, first.MCPURL)
+	if err != nil {
+		t.Fatalf("testkit.DialMCPHTTP %q: %v", first.MCPURL, err)
+	}
+	serveTools := mustMarshal(t, "serve tools/list", listTools(t, "HTTP", httpSession))
+	_ = httpSession.Close()
+	if downTools != serveTools {
+		t.Errorf("tools/list the bridge answered with serve down differs from serve's own\n--- bridge (serve down) ---\n%s\n--- serve ---\n%s", downTools, serveTools)
+	}
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+	assertBridgeUp(t, exited, "once serve was up")
 
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(bin,
-		bridgeSubcommand,
-		bridgeMCPPortFlag, strconv.Itoa(port),
-	)
-	// No --state-dir here, so the environment is the child's only state-dir
-	// source; keep it off the developer's real default (hermeticCLIEnv).
-	cmd.Env = hermeticCLIEnv(t)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start recall %s: %v", bridgeSubcommand, err)
+	// serve restarts on the same port.
+	if err := first.Close(); err != nil {
+		t.Fatalf("stop serve: %v", err)
 	}
+	if _, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, MCPPort: port}); err != nil {
+		t.Fatalf("testkit.StartServe again on port %d: %v", port, err)
+	}
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+	assertBridgeUp(t, exited, "after serve restarted")
 
-	waitErr := ownedWait(t, cmd, unreachableExitDeadline)
-
-	// Non-zero exit: the bridge failed the dial and propagated it.
-	if code := bridgeExitCode(waitErr); code == 0 {
-		t.Fatalf("unreachable target: exit code = 0, want non-zero\n--- stderr ---\n%s", stderr.String())
-	}
-
-	// stdout is reserved for the MCP transport; the fail-fast path must
-	// leave it empty (no initialize, no partial/empty session).
-	if out := stdout.String(); out != "" {
-		t.Errorf("unreachable target: stdout must be empty (it is the MCP transport), got %q", out)
-	}
-
-	// Actionable stderr substance (assert substance, not full prose): it
-	// names the unreachable endpoint (host:port) and points at the fix.
-	errText := stderr.String()
-	target := mcp.LoopbackHost + ":" + strconv.Itoa(port)
-	if !strings.Contains(errText, target) {
-		t.Errorf("stderr should name the unreachable endpoint %q; got:\n%s", target, errText)
-	}
-	if !strings.Contains(errText, "cannot reach the recall MCP surface") {
-		t.Errorf("stderr should explain the surface is unreachable; got:\n%s", errText)
-	}
-	if !strings.Contains(errText, "recall serve") || !strings.Contains(errText, bridgeMCPPortFlag) {
-		t.Errorf("stderr should suggest starting `recall serve` with a matching %s; got:\n%s", bridgeMCPPortFlag, errText)
-	}
+	closeBridgeExpectExit0(t, bridge, &stderr)
 }
 
-// TestMCPStdioFailure_MidSessionUpstreamLoss pins SR-2.4. A live resident
-// `recall serve` is started via the StartServe harness; a stdio client is
-// attached through the bridge (spawnBridge, using the resident's RESOLVED
-// MCPPort). One successful tool call proves the session live. We then kill
-// the resident serve subprocess — the harness seam — and assert the two
-// observable outcomes:
-//
-//   - the attached client's next interaction surfaces a session-closed /
-//     connection error (or the session's Wait returns), never a hang and
-//     never a malformed partial result; AND
-//   - the bridge process exits non-zero within midSessionExitDeadline,
-//     attributable to the upstream drop (we captured its exit via our own
-//     Wait before any teardown could touch it).
-//
-// Outcomes only: no retry-count or backoff assertions.
+// TestMCPStdioFailure_MidSessionUpstreamLoss pins that a bridge outlives
+// the loss of its attached session (see the file comment): serve is
+// killed with SIGKILL, so nothing closes the session first.
 func TestMCPStdioFailure_MidSessionUpstreamLoss(t *testing.T) {
 	t.Parallel()
 	stateDir := prepareStateDir(t)
@@ -188,132 +158,139 @@ func TestMCPStdioFailure_MidSessionUpstreamLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)
 	}
-	if harness.MCPPort <= 0 {
-		t.Fatalf("harness MCPPort = %d; expected a resolved non-zero port before spawning bridge", harness.MCPPort)
+	port := harness.MCPPort
+	if port <= 0 {
+		t.Fatalf("harness MCPPort = %d; expected a resolved non-zero port before spawning bridge", port)
 	}
+	var stderr safeBuffer
+	bridge := spawnBridgeCapturingStderr(t, harness.StateDir, port, bridgeDeclaration{}, &stderr)
+	exited := watchBridgeExit(bridge)
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
 
-	bridge := spawnBridge(t, harness.StateDir, harness.MCPPort)
-
-	// Prove the session is live: one successful tool call through the
-	// bridge to the resident. recall_status needs no arguments and
-	// succeeds against a healthy resident.
-	live := callTool(t, bridge.Session, toolStatus, map[string]any{})
-	if live == nil {
-		t.Fatalf("pre-kill %s returned nil result; expected a live session", toolStatus)
-	}
-	if live.IsError {
-		t.Fatalf("pre-kill %s reported IsError=true; expected a healthy resident: %s", toolStatus, textOf(live))
-	}
-
-	// A background reader for the session's Wait: it returns when the
-	// bridge closes its stdio session (its upstream retry budget spent) —
-	// our single, non-teardown-triggering signal that the loss propagated
-	// to the client AND that the transport has reaped the bridge process.
-	// Crucially we do NOT call session.Close() and do NOT call Cmd.Wait()
-	// ourselves: session.Close() would close stdin and drive the bridge
-	// down the CLEAN stdio-client-disconnect path (exit 0), masking the
-	// upstream-loss exit; a hand-rolled Cmd.Wait() races the transport's
-	// own Wait (confirmed by -race). session.Wait() only observes the
-	// natural close and, when it returns, the transport's readIncoming
-	// teardown has already run the one Cmd.Wait() — so ProcessState holds
-	// the bridge's OWN exit code.
-	sessionWait := make(chan error, 1)
-	go func() { sessionWait <- bridge.Session.Wait() }()
-
-	// Kill the resident out from under the bridge (harness seam).
+	// Kill serve under the session, and reap it so its port is free.
 	if err := harness.Cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill resident serve: %v", err)
 	}
+	_ = harness.Close()
+	assertServeUnavailable(t, bridge.Session, port)
+	assertBridgeUp(t, exited, "after serve was killed")
 
-	// Observable outcome #1: the attached client surfaces the loss — a
-	// subsequent CallTool returns a session/connection error (or a tool
-	// error), never a hang and never a malformed partial success result.
-	assertClientObservesLoss(t, bridge.Session)
-
-	// Observable outcome #2: the bridge closes its stdio session and the
-	// process exits non-zero within the bounded deadline, attributable to
-	// the upstream drop. session.Wait() returning is the close signal;
-	// ProcessState then carries the bridge's own exit status.
-	select {
-	case <-sessionWait:
-		state := bridge.Cmd.ProcessState
-		if state == nil {
-			t.Fatalf("mid-session loss: session closed but bridge ProcessState nil; cannot attribute exit")
-		}
-		if state.ExitCode() == 0 {
-			t.Fatalf("mid-session loss: bridge exit code = 0, want non-zero (upstream drop)\n--- resident output ---\n%s", harness.Output.String())
-		}
-	case <-time.After(midSessionExitDeadline):
-		_ = bridge.Cmd.Process.Kill()
-		<-sessionWait
-		t.Fatalf("mid-session loss: bridge did not close its stdio session / exit within %s after the resident was killed; upstream-loss teardown regressed into a hang", midSessionExitDeadline)
+	// serve starts again on the same port.
+	if _, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, MCPPort: port}); err != nil {
+		t.Fatalf("testkit.StartServe again on port %d: %v", port, err)
 	}
+	_ = decodeStatus(t, callTool(t, bridge.Session, toolStatus, map[string]any{}))
+	assertBridgeUp(t, exited, "after serve started again")
+
+	log := waitBridgeStderr(t, &stderr, bridgeReattachedText)
+	lost := strings.Index(log, bridgeLostSessionText)
+	if lost < 0 || lost > strings.Index(log, bridgeReattachedText) {
+		t.Errorf("stderr should report the lost session (%q) and then the reattachment (%q); got:\n%s", bridgeLostSessionText, bridgeReattachedText, log)
+	}
+	closeBridgeExpectExit0(t, bridge, &stderr)
 }
 
-// assertClientObservesLoss drives the attached stdio client after the
-// resident has been killed and fails the test unless the loss is surfaced
-// to the client without a hang and without a malformed partial result. A
-// fresh CallTool must resolve to one of:
-//
-//   - a transport/session error (the stdio session closed under it), or
-//   - a tool-error result (the bridge surfaced the loss as IsError),
-//
-// both of which mean "surfaced". A CallTool that returns a SUCCESS result
-// after the resident is gone is a malformed partial result and fails; a
-// call that neither returns nor errors within the bound is the hang the
-// test guards against.
-//
-// This intentionally does NOT call session.Close() (which would drive the
-// bridge down its clean stdio-disconnect path and mask the upstream-loss
-// exit — see the caller) and does NOT call Cmd.Wait() (which races the
-// transport's own Wait).
-func assertClientObservesLoss(t *testing.T, session *sdk.ClientSession) {
+// assertServeUnavailable makes one recall_status call through the bridge
+// (callToolOnce: callTool would call again until serve answered) and
+// fails unless it is the bridge's tool error for an unreachable serve:
+// IsError, text beginning bridgeUnavailableText and naming
+// 127.0.0.1:port.
+func assertServeUnavailable(t *testing.T, session *sdk.ClientSession, port int) {
 	t.Helper()
-
-	callCh := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), midSessionCallTimeout)
-		defer cancel()
-		res, err := session.CallTool(ctx, &sdk.CallToolParams{
-			Name:      toolStatus,
-			Arguments: map[string]any{},
-		})
-		if err != nil {
-			callCh <- err // transport/session error: surfaced.
-			return
-		}
-		if res == nil {
-			callCh <- errors.New("CallTool returned nil result and nil error")
-			return
-		}
-		if res.IsError {
-			callCh <- nil // tool-error result: surfaced.
-			return
-		}
-		callCh <- errUnexpectedSuccess
-	}()
-
-	select {
-	case err := <-callCh:
-		if errors.Is(err, errUnexpectedSuccess) {
-			t.Fatalf("post-kill %s returned a SUCCESS result; expected a session-closed/connection error, not a malformed partial result", toolStatus)
-		}
-		// A tool-error result (nil here) or a transport error both mean the
-		// loss was surfaced without a hang.
-		return
-	case <-time.After(midSessionCallTimeout + 5*time.Second):
-		t.Fatalf("post-kill client interaction neither returned nor errored within bound; upstream loss was not surfaced (hang)")
+	res, err := callToolOnce(session, toolStatus, map[string]any{})
+	if err != nil {
+		t.Fatalf("%s through the bridge with serve down: %v; want the unavailable tool error", toolStatus, err)
+	}
+	text := textOf(res)
+	endpoint := mcp.LoopbackHost + ":" + strconv.Itoa(port)
+	if !res.IsError || !strings.HasPrefix(text, bridgeUnavailableText) || !strings.Contains(text, endpoint) {
+		t.Fatalf("result (is_error %v) = %q; want the %q tool error naming %s", res.IsError, text, bridgeUnavailableText, endpoint)
 	}
 }
 
-// errUnexpectedSuccess marks a post-kill CallTool that returned a
-// non-error result — a malformed partial result the test must reject.
-var errUnexpectedSuccess = errors.New("post-kill CallTool returned a success result")
+// watchBridgeExit returns a channel closed once the bridge's stdio
+// session ends (its Wait returns): until the test closes the session,
+// that is the bridge closing its stdio side by itself.
+func watchBridgeExit(bridge *bridgeSession) <-chan struct{} {
+	exited := make(chan struct{})
+	go func() {
+		_ = bridge.Session.Wait()
+		close(exited)
+	}()
+	return exited
+}
+
+// assertBridgeUp fails if the bridge has closed its stdio session by
+// itself.
+func assertBridgeUp(t *testing.T, exited <-chan struct{}, when string) {
+	t.Helper()
+	select {
+	case <-exited:
+		t.Fatalf("the bridge closed its stdio session %s; it must stay up until its client disconnects", when)
+	default:
+	}
+}
+
+// waitBridgeStderr waits until the bridge's stderr holds want, and
+// returns it. Stderr is written by the bridge's dial loop, which can
+// report a state just after a call has seen it, so it is waited for.
+func waitBridgeStderr(t *testing.T, stderr *safeBuffer, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(bridgeOutageDeadline)
+	for {
+		log := stderr.String()
+		if strings.Contains(log, want) {
+			return log
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bridge stderr did not hold %q within %s; got:\n%s", want, bridgeOutageDeadline, log)
+		}
+		time.Sleep(bridgePoll)
+	}
+}
+
+// stderrLine returns the first line of log that holds fragment, or "".
+func stderrLine(log, fragment string) string {
+	for line := range strings.Lines(log) {
+		if strings.Contains(line, fragment) {
+			return line
+		}
+	}
+	return ""
+}
+
+// closeBridgeExpectExit0 closes the stdio session — the bridge's stdin —
+// and fails unless the bridge then exits 0 (see the file comment).
+// stderr is shown on failure; pass nil when it may hold a secret.
+func closeBridgeExpectExit0(t *testing.T, bridge *bridgeSession, stderr *safeBuffer) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() {
+		_ = bridge.Session.Close() // the exit status is read below
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * bridgeOutageDeadline):
+		t.Fatalf("closing the stdio session did not return within %s", 2*bridgeOutageDeadline)
+	}
+	state := bridge.Cmd.ProcessState
+	if state == nil {
+		t.Fatalf("the bridge's process state is unknown after its session closed")
+	}
+	if code := state.ExitCode(); code != 0 {
+		log := "(not shown)"
+		if stderr != nil {
+			log = stderr.String()
+		}
+		t.Fatalf("bridge exit code %d (%s) after its stdin closed; want 0\n--- bridge stderr ---\n%s", code, state, log)
+	}
+}
 
 // ownedWait runs cmd.Wait() in a goroutine and returns its error, or
 // fatals if it does not return within timeout (killing the process so the
-// goroutine unblocks). Used by the unreachable test, which owns its Cmd
-// with no SDK in the picture.
+// goroutine unblocks). For a test that owns its Cmd, with no SDK
+// transport in the picture.
 func ownedWait(t *testing.T, cmd *exec.Cmd, timeout time.Duration) error {
 	t.Helper()
 	done := make(chan error, 1)
@@ -324,7 +301,7 @@ func ownedWait(t *testing.T, cmd *exec.Cmd, timeout time.Duration) error {
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
 		<-done
-		t.Fatalf("recall %s did not exit within %s; fail-fast dial regressed into a hang", bridgeSubcommand, timeout)
+		t.Fatalf("recall %s did not exit within %s", bridgeSubcommand, timeout)
 		return nil // unreachable
 	}
 }

@@ -169,17 +169,20 @@ func withFlagPF(args, flag []string, before bool) []string {
 }
 
 // acceptingCommandsPF lists every command that accepts the flags, as argv
-// after `--state-dir DIR`. port is a closed loopback port for mcp-stdio.
+// after `--state-dir DIR`. port is a loopback port nothing listens on, for
+// mcp-stdio: runPF runs it with stdin at EOF, so the bridge writes its
+// startup line and exits 0 without dialling (it dials only for a tool
+// call), and the outcome compared is that start and exit.
 func acceptingCommandsPF(port int) map[string][]string {
 	return map[string][]string{
-		"query":                 {"query"},
-		"annotate":              {"annotate", "1", "--tag", "pf"},
-		"status":                {"status"},
-		"poster list":           {"poster", "list"},
-		"poster get":            {"poster", "get", testkit.ContractPosterID},
-		"poster lookup":         {"poster", "lookup", testkit.NameLookupQueryMycc},
-		"ingest slack forget":   {"ingest", "slack", "forget", testkit.NonexistentConversation},
-		"mcp-stdio unreachable": {"mcp-stdio", "--mcp-port", fmt.Sprint(port)},
+		"query":                   {"query"},
+		"annotate":                {"annotate", "1", "--tag", "pf"},
+		"status":                  {"status"},
+		"poster list":             {"poster", "list"},
+		"poster get":              {"poster", "get", testkit.ContractPosterID},
+		"poster lookup":           {"poster", "lookup", testkit.NameLookupQueryMycc},
+		"ingest slack forget":     {"ingest", "slack", "forget", testkit.NonexistentConversation},
+		"mcp-stdio, stdin at EOF": {"mcp-stdio", "--mcp-port", fmt.Sprint(port)},
 	}
 }
 

@@ -23,7 +23,10 @@ this guide can be done by an agent.
 bring recall back: the desktop session's autostart runs the start command
 (see [Autostart at login](#autostart-at-login)), the start command starts the
 respawn loop, the loop starts the supervisor, and the supervisor starts the
-embedder, the chunker and `recall serve`. Then run the
+embedder, the chunker and `recall serve`. Bots get recall back on their own
+once serve is up, even when they start first
+([Bots across serve restarts and reboots](#bots-across-serve-restarts-and-reboots)).
+Then run the
 [post-provisioning check](#post-provisioning-check) and the
 [GPU proof](#gpu-proof), reading the embedder log as in
 [After a pod resume](#after-a-pod-resume).
@@ -523,6 +526,17 @@ command exits 1 with
 The global `--state-dir` flag does not apply to any `recall supervise`
 command; passing it is refused (see [State directory](#supervised-state-directory)).
 
+#### Bots across serve restarts and reboots
+
+A bot's recall MCP entry runs the stdio bridge,
+[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio), which waits
+for serve and never exits because serve is down. A bot started before serve,
+as at boot, and a bot kept running across `recall supervise restart serve`
+or a supervisor stop and start, gets recall once serve is up, with no
+`/mcp` reconnect and no bot restart. Until then its recall tool calls return
+`recall serve unavailable, retrying: …`; they succeed within a few seconds of
+serve's row reading `running`.
+
 ### Health check
 
 After a start, check the supervisor and serve through the supervised state
@@ -649,6 +663,8 @@ answer reports the query path `operational`, the supervisor `running` and
 every child `running`; the ingest path stays `not_operational` until a
 source is configured. With connector instances configured, verify each bot
 as in [Bot onboarding step 5](#step-5-verify-from-a-neutral-directory).
+An answer quoting `recall serve unavailable, retrying` means serve did not
+answer on that port: check the `ss` line above and the port in the config.
 
 #### Admin status check
 
@@ -2212,6 +2228,10 @@ The operator restarts the bot so its sessions load the new entry (an
 restart, run `claude mcp get recall` in the bot's directory again to confirm
 the entry is still there: a live bot session also writes the MCP client's
 config.
+
+This is the only restart the entry needs. Serve restarts and reboots need no
+bot restart or reconnect
+([Bots across serve restarts and reboots](#bots-across-serve-restarts-and-reboots)).
 
 ### Step 5: verify from a neutral directory
 

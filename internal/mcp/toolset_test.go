@@ -4,10 +4,13 @@ package mcp
 // source of truth for BOTH registration and membership (SR-4.1). This
 // file is the drift guard that pins that invariant end-to-end:
 //
-//   - the set of names a real in-process server advertises via tools/list
-//     equals the canonical collection EXACTLY, in both directions, so a
-//     tool registered without joining the collection (or a name added to
-//     the collection without a registration) fails here;
+//   - Tools, the list a real in-process server registers and the stdio
+//     bridge advertises without asking serve (cmd/recall/mcpstdio.go),
+//     names the canonical collection in order, and the server's tools/list
+//     is exactly Tools, descriptor for descriptor, so a tool registered
+//     without joining the collection (or a name added to the collection
+//     without a registration) fails here; each call of Tools returns fresh
+//     descriptors;
 //   - the in-package membership predicate (isRegisteredTool) agrees with
 //     the collection — every member is registered, a mutated spelling is
 //     not;
@@ -24,41 +27,15 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
+	"slices"
 	"sort"
 	"testing"
 	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// TestToolset_ListMatchesCanonicalCollection drives a real in-process
-// server (the same newSDKServer path the HTTP transport uses) and asserts
-// the tools/list name set is EXACTLY the canonical collection. Set
-// equality is checked in both directions: a name advertised but not in
-// toolNames, or a name in toolNames but not advertised, fails. This is the
-// registration↔collection drift guard — a hypothetical new tool wired
-// into registrations without joining toolNames would not be registered
-// (newSDKServer iterates toolNames), and a name added to toolNames without
-// a registrations entry would panic at construction; either way the
-// advertised set can never quietly diverge from the collection.
-func TestToolset_ListMatchesCanonicalCollection(t *testing.T) {
-	session, _ := newEnforcementSession(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	res, err := session.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-
-	advertised := make([]string, 0, len(res.Tools))
-	for _, tool := range res.Tools {
-		advertised = append(advertised, tool.Name)
-	}
-
-	if !equalStringSets(advertised, toolNames) {
-		t.Fatalf("tools/list drift: advertised %v, canonical collection %v", sorted(advertised), sorted(toolNames))
-	}
-}
 
 // TestToolset_MembershipPredicateMatchesCollection pins isRegisteredTool as
 // a faithful membership check over the canonical collection: every member
@@ -113,6 +90,71 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 		}
 		seen[name] = struct{}{}
 	}
+}
+
+// TestToolset_ToolsIsWhatTheServerLists drives a real in-process server
+// (the same newSDKServer path the HTTP transport uses) and pins Tools as
+// the advertised list: its names are toolNames in order, and the server's
+// tools/list holds exactly as many tools, each descriptor (name,
+// description, input schema) byte for byte, after JSON normalisation, the
+// one Tools returns. So the stdio bridge, which advertises Tools while
+// serve is down, lists what serve lists, and the advertised set never
+// quietly diverges from the collection: a tool wired in without joining
+// toolNames is not registered (newSDKServer iterates Tools), and a name in
+// toolNames without a descriptor or handler panics at construction. A
+// change to one call's descriptors does not reach the next call's.
+func TestToolset_ToolsIsWhatTheServerLists(t *testing.T) {
+	session, _ := newEnforcementSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+
+	tools := Tools()
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	if !slices.Equal(names, toolNames) {
+		t.Fatalf("Tools names %v; want toolNames in order %v", names, toolNames)
+	}
+	if len(res.Tools) != len(tools) {
+		t.Errorf("tools/list holds %d tools; want the %d of Tools", len(res.Tools), len(tools))
+	}
+	if got, want := normalisedTools(t, tools), normalisedTools(t, res.Tools); !maps.Equal(got, want) {
+		t.Errorf("Tools differs from the server's tools/list\n--- Tools ---\n%v\n--- tools/list ---\n%v", got, want)
+	}
+
+	tools[0].Description += " (changed by the caller)"
+	if again := Tools(); again[0].Description == tools[0].Description {
+		t.Errorf("a change to one Tools result reached the next call's %q descriptor; want fresh descriptors", again[0].Name)
+	}
+}
+
+// normalisedTools renders each tool as JSON decoded and re-encoded (so
+// object keys are sorted and a raw schema compares with a decoded one),
+// keyed by name.
+func normalisedTools(t *testing.T, tools []*sdk.Tool) map[string]string {
+	t.Helper()
+	out := make(map[string]string, len(tools))
+	for _, tool := range tools {
+		raw, err := json.Marshal(tool)
+		if err != nil {
+			t.Fatalf("marshal tool %q: %v", tool.Name, err)
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			t.Fatalf("decode tool %q: %v", tool.Name, err)
+		}
+		norm, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("re-encode tool %q: %v", tool.Name, err)
+		}
+		out[tool.Name] = string(norm)
+	}
+	return out
 }
 
 // equalStringSets reports whether a and b contain the same names as sets —

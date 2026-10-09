@@ -154,8 +154,8 @@ and background chunk/embed workers.
 
 `recall serve` is the only subcommand that runs the resident service. Every
 other subcommand is one-shot, except two long-lived ones: `recall mcp-stdio`, a
-bridge attached to a running `recall serve` (it starts no resident service of
-its own), and `recall supervise run`, which runs no service itself but
+bridge that forwards tool calls to `recall serve` (it starts no resident
+service of its own), and `recall supervise run`, which runs no service itself but
 launches `recall serve` and its two sidecars (the embedder and the chunker)
 as children and keeps them running (see
 [`recall supervise`](#recall-supervise-cli-only)).
@@ -200,24 +200,34 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
                  [--principal <id> | --principal-env <VAR>]
 ```
 
-Bridge a stdio MCP client to a running `recall serve` MCP surface. The bridge
-attaches to the resident process at `127.0.0.1:<--mcp-port>` and re-serves that
-MCP session over its own stdin/stdout, so a standard stdio MCP client drives the
-same eight tools against live resident state. The tool set is mirrored verbatim
-from the resident process at attach time, so the poster and membership tools
-are mirrored like every other tool; the bridge carries no tool logic of its
-own.
+Bridge a stdio MCP client to the `recall serve` MCP surface at
+`127.0.0.1:<--mcp-port>`. The bridge serves the MCP surface over its own
+stdin/stdout and forwards every tool call to the resident process, so a
+standard stdio MCP client drives the same eight tools against live resident
+state. The bridge carries no tool logic of its own:
+
+- **`initialize` and `tools/list` are answered by the bridge itself**, from the
+  tool set built into the `recall` binary, the same descriptors `recall serve`
+  registers. Its `tools/list` is therefore identical to serve's for the same
+  build, poster and membership tools included, and it is answered whether or
+  not serve is running.
+- **`tools/call` is forwarded by name**, with its arguments unchanged, and
+  serve's result or error comes back unchanged. When the bridge and serve are
+  different builds, the bridge still lists its own build's tools and serve
+  decides what it accepts: a tool serve does not have gets serve's
+  unknown-tool error.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--mcp-port` | `7318` | Port of the running `recall serve` MCP surface to attach to (same default and loopback bind as the [`recall serve`](#recall-serve) `--mcp-port` row). Must equal the port `recall serve` was given explicitly: there is no ephemeral-port discovery and no port file. |
+| `--mcp-port` | `7318` | Port of the `recall serve` MCP surface the bridge forwards to (same default and loopback bind as the [`recall serve`](#recall-serve) `--mcp-port` row). Must equal the port `recall serve` was given explicitly: there is no ephemeral-port discovery and no port file. |
 | `--state-dir` | See operator setup guide | Global flag (or `RECALL_STATE_DIR`). Selects the shared state directory the resident process serves; the bridge does not open the state directory itself. |
 | `--principal <id>` | None | Global flag. The caller's declaration, sent upstream as the `X-Recall-Principal` header (see below). Exclusive with `--principal-env`. |
 | `--principal-env <VAR>` | None | Global flag. Names the environment variable that holds the declaration. Exclusive with `--principal`. |
 
 **Caller declaration.** The bridge resolves the
 [declaration](#caller-declaration) once, at start, and sends it as the
-`X-Recall-Principal` header on every upstream request of the session. The
+`X-Recall-Principal` header on every upstream request of every session it
+opens with serve, the first and each one after a serve restart alike. The
 header goes only to the configured loopback endpoint,
 `127.0.0.1:<--mcp-port>`: the bridge never follows a redirect, so the
 declaration (a poster ID or the admin secret) is never carried to another
@@ -239,23 +249,76 @@ recall: mcp-stdio: the declared caller cannot be sent in the X-Recall-Principal 
 ```
 
 **Fixed matching-port requirement.** `--mcp-port` must equal the explicit
-`--mcp-port` the running `recall serve` was started with. There is no ephemeral
+`--mcp-port` given to `recall serve`. There is no ephemeral
 port support and no port file: an ephemeral serve port cannot be discovered, so
-both commands must be given the same explicit port.
+both commands must be given the same explicit port. A bridge whose port no
+serve listens on never attaches: every tool call gets the unavailable tool
+error below.
 
-**Failure behaviors:**
+**Availability.** The bridge never exits because `recall serve` is
+unreachable: not at start, not mid-session, not after any deadline. It can be
+started before serve (at boot, say) and lives through any number of serve
+restarts, and its stdio client never has to reconnect.
 
-- **Resident process not running.** The bridge dials loopback before serving
-  anything on stdout. If no resident process answers at `127.0.0.1:<--mcp-port>`,
-  it prints a clear actionable error to stderr naming that dial target, exits
-  non-zero, and writes nothing MCP-shaped to stdout. Connection establishment is
-  bounded (a squatter that accepts TCP but never answers HTTP is cut off after a
-  10s connect deadline).
-- **Mid-session upstream loss.** If the resident MCP session is lost while the
-  bridge is serving, the SDK's bounded retry budget is applied; once that budget
-  is spent the stdio MCP session closes (the attached client observes
-  session-closed) and the bridge exits non-zero. No reconnection loop is layered
-  on top of the SDK's.
+- **Start.** The bridge serves stdin/stdout at once, whether or not serve is
+  running, and answers `initialize` and `tools/list` itself. It contacts serve
+  only from the first `tools/call` on.
+- **Attaching.** The first `tools/call` starts a background loop that attaches
+  to serve and keeps it attached until the bridge exits. A failed attempt is
+  retried after 250 ms, the wait doubling up to 5 s, so a serve that comes up
+  is attached within 5 s, or at once when a tool call asks. An attempt that
+  has not attached within 10 s counts as failed, so a process that accepts
+  TCP on the port but never answers is reported like any other failure. Its
+  connection is not dropped: the next attempt waits on that same connection
+  rather than opening another, so at most one is ever under way.
+- **Serve down.** A `tools/call` made while no session is attached waits at
+  most about 3 s for an attempt, then returns a tool result with `isError`
+  set (a tool error, not a JSON-RPC error, so the model sees it and can call
+  again):
+
+  ```
+  recall serve unavailable, retrying: cannot reach the recall MCP surface at http://127.0.0.1:<port> (<cause>). The bridge reconnects by itself; call the tool again shortly. If this persists, start `recall serve` with the same --mcp-port as this bridge.
+  ```
+
+  `<cause>` says why serve could not be reached: the latest error (with
+  nothing listening, one ending in `connect: connection refused`; for an
+  attempt with no answer after 10 s, `connection not established within 10s`),
+  or `it has not answered yet` while an attempt is still waiting for an
+  answer and none has failed since the bridge last attached.
+  The call never reaches serve, so it writes no `query_log` or
+  `invocation_log` row.
+- **Serve restarts mid-session.** When the attached session is lost (serve
+  stops, or a forwarded call fails at the connection level), the bridge
+  attaches a fresh session, sending the caller declaration again, and the
+  next call goes through it. A session that stayed attached 5 s or more is
+  redialled at once, and the retry wait starts again at 250 ms. One lost
+  sooner is redialled only after the retry wait, which keeps doubling, so a
+  serve that drops every session soon after accepting it is not redialled in
+  a tight loop; a tool call cuts the wait short. A call that fails at the
+  connection level is retried once on a fresh session; every recall tool is a
+  read or the idempotent annotate, but a `recall_query` that serve was running
+  when it died may run twice and appear twice in `query_log`.
+- **Exit.** The bridge exits 0 when its stdio client disconnects (stdin
+  closes). It does not wait for an attempt still under way, so a process
+  that accepts TCP on the port but never answers does not hold the exit up.
+  Any other exit is a refusal at start, with exit 1, before anything is
+  served on stdout: the unsendable declaration above, both `--principal` and
+  `--principal-env` (see [Caller declaration](#caller-declaration)), or a bad
+  flag or argument.
+
+**stderr.** stdout belongs to the MCP transport; diagnostics go to stderr, one
+line at start and then one per state change, never one per retry. The cannot
+reach line is written once per outage:
+
+```
+recall mcp-stdio: serving MCP over stdin/stdout; recall serve endpoint http://127.0.0.1:<port>
+recall mcp-stdio: cannot reach the recall MCP surface at http://127.0.0.1:<port> (<cause>); recall serve unavailable, retrying in the background until it answers (start `recall serve` with the same --mcp-port as this bridge)
+recall mcp-stdio: attached to recall serve at http://127.0.0.1:<port>
+recall mcp-stdio: lost the recall serve session at http://127.0.0.1:<port> (<cause>); reconnecting
+recall mcp-stdio: reattached to recall serve at http://127.0.0.1:<port>
+```
+
+None of these lines, and no tool error, contains the caller declaration.
 
 **Attach example.** Configure the bridge as an MCP client `command` entry so the
 client launches it on demand:
@@ -271,8 +334,9 @@ client launches it on demand:
 }
 ```
 
-The referenced `recall serve` must already be running with a matching explicit
-`--mcp-port`.
+The client may launch the bridge before `recall serve` is up; tool calls
+succeed once serve runs with a matching explicit `--mcp-port` (see
+**Availability** above).
 
 To declare a caller, add `--principal-env` and the variable's name to `args`
 and set the variable in the environment the MCP client launches the bridge
@@ -2166,9 +2230,9 @@ The MCP surface is served over two transports:
   `127.0.0.1:<--mcp-port>` (default port `7318`). The bind host is structurally
   hard-coded to `127.0.0.1`; no flag, environment variable, or config can expose
   it off-loopback.
-- **The `recall mcp-stdio` bridge**, which attaches to that loopback listener
-  and re-serves the same session over stdin/stdout for stdio MCP clients (see
-  [`recall mcp-stdio`](#recall-mcp-stdio)).
+- **The `recall mcp-stdio` bridge**, which serves the same tools over
+  stdin/stdout for stdio MCP clients and forwards every tool call to that
+  loopback listener (see [`recall mcp-stdio`](#recall-mcp-stdio)).
 
 Both transports carry the same eight tools via the official
 `modelcontextprotocol/go-sdk`, and the tool tables below apply identically to
@@ -3020,7 +3084,8 @@ matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
 - **No query log.** The poster operations write no `query_log` rows, and
   their results carry no `request_id`. Their rejections are recorded in
   `invocation_log` under the existing classes, as the table below shows.
-- **The stdio bridge** mirrors the poster tools like every other tool.
+- **The stdio bridge** lists and forwards the poster tools like every other
+  tool.
 
 ### Poster errors
 
@@ -3195,7 +3260,8 @@ result. `results` is `[]` on an empty page. Neither page carries
   their pages carry no `request_id`. Their rejections are recorded in
   `invocation_log` under the existing classes, as the table below shows; a
   caller refusal writes no row.
-- **The stdio bridge** mirrors the membership tools like every other tool.
+- **The stdio bridge** lists and forwards the membership tools like every
+  other tool.
 
 ### Membership errors
 
