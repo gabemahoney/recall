@@ -54,14 +54,15 @@ const fakeEventBuffer = 8
 
 // sendTimeout bounds any test-side channel operation so a wedged
 // supervisor turns into a t.Fatalf, not a hung `go test`. It's a
-// safety net — the happy path never approaches it.
-const sendTimeout = 2 * time.Second
+// safety net, a minute rather than a second so host load never uses
+// it up: the happy path never approaches it.
+const sendTimeout = time.Minute
 
 // stateSettleTimeout bounds bounded-polling assertions that observe an
 // atomic transition (TailConnected true→false, goroutine count return
 // to baseline). Same purpose as sendTimeout: never hit on the happy
 // path, hit means a real deadlock.
-const stateSettleTimeout = 2 * time.Second
+const stateSettleTimeout = time.Minute
 
 type fakeSocket struct {
 	events chan socketmode.Event
@@ -203,6 +204,30 @@ func waitRunReturn(t *testing.T, runDone <-chan error) error {
 	}
 }
 
+// sendObserved queues ev on fake and returns once the tail has
+// forwarded it on Tail.Events. The tail runs observeEvent (the
+// TailConnected update and the OnConnect hook) before the forward, so
+// on return every effect of ev is in place and a test can assert on
+// it directly, without polling. A test using it reads Tail.Events
+// only through it (no drain), so it sees each forward in order.
+func sendObserved(t *testing.T, tail *Tail, fake *fakeSocket, ev socketmode.Event) {
+	t.Helper()
+	fake.send(t, ev)
+	timer := time.NewTimer(stateSettleTimeout)
+	defer timer.Stop()
+	select {
+	case got, ok := <-tail.Events():
+		if !ok {
+			t.Fatalf("Tail.Events closed before the tail forwarded event type=%q", ev.Type)
+		}
+		if got.Type != ev.Type {
+			t.Fatalf("tail forwarded event type=%q, want %q (events are forwarded in arrival order)", got.Type, ev.Type)
+		}
+	case <-timer.C:
+		t.Fatalf("timed out waiting for the tail to forward event type=%q", ev.Type)
+	}
+}
+
 // drain consumes Tail.Events on a background goroutine so a full fan-
 // out buffer does not stall the supervisor. Tail.Run closes its events
 // channel on exit (sync.Once) so the drain goroutine exits naturally
@@ -254,6 +279,13 @@ func disconnectEvent() socketmode.Event {
 
 func connectionErrorEvent() socketmode.Event {
 	return socketmode.Event{Type: socketmode.EventTypeConnectionError}
+}
+
+// connectingEvent returns a socketmode.Event of the Connecting type,
+// which slack-go emits before every dial of a SocketConnection, the
+// first one and each of its own redials included.
+func connectingEvent() socketmode.Event {
+	return socketmode.Event{Type: socketmode.EventTypeConnecting}
 }
 
 // ---------------------------------------------------------------------
@@ -770,6 +802,154 @@ func TestTail_OnConnectFiresPerReconnect(t *testing.T) {
 	fakes[cycles-1].Stop()
 	if err := waitRunReturn(t, runDone); err != nil {
 		t.Fatalf("Run returned: %v", err)
+	}
+}
+
+// TestTail_SlackGoEventSequences_OnConnectOncePerConnect — b.taw.
+// slack-go (v0.29.0) redials on its own inside one SocketConnection,
+// on the same ctx, after a Slack `disconnect` request, a ping timeout
+// or an unexpected close, and for such a redial emits only Connecting
+// and then Connected. Each case feeds one fake SocketConnection a
+// sequence of slack-go events and checks, after each event, the
+// TailConnected signal and the number of OnConnect calls so far: every
+// successful connect, those redials included, fires OnConnect exactly
+// once, a failed dial fires nothing, and TailConnected is false from
+// each Connecting until the dial's Connected. Every OnConnect receives
+// the same connection ctx, still live, and the factory is called once,
+// so no case goes through the supervisor's own reconnect.
+func TestTail_SlackGoEventSequences_OnConnectOncePerConnect(t *testing.T) {
+	type step struct {
+		ev socketmode.EventType
+		// Expected TailConnected and OnConnect call count once the
+		// tail has handled ev.
+		connected  bool
+		onConnects int
+	}
+	cases := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "first connect fires OnConnect once",
+			steps: []step{
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnected, true, 1},
+				{socketmode.EventTypeHello, true, 1},
+			},
+		},
+		{
+			name: "first dial fails, the retry connects: OnConnect fires once",
+			steps: []step{
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnectionError, false, 0},
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnected, true, 1},
+			},
+		},
+		{
+			name: "slack-go redials after a disconnect request, ping timeout or unexpected close: each fires OnConnect",
+			steps: []step{
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnected, true, 1},
+				{socketmode.EventTypeHello, true, 1},
+				{socketmode.EventTypeConnecting, false, 1},
+				{socketmode.EventTypeConnected, true, 2},
+				{socketmode.EventTypeHello, true, 2},
+				{socketmode.EventTypeConnecting, false, 2},
+				{socketmode.EventTypeConnected, true, 3},
+			},
+		},
+		{
+			name: "slack-go redial whose first dial fails: OnConnect fires once for it",
+			steps: []step{
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnected, true, 1},
+				{socketmode.EventTypeConnecting, false, 1},
+				{socketmode.EventTypeConnectionError, false, 1},
+				{socketmode.EventTypeConnecting, false, 1},
+				{socketmode.EventTypeConnected, true, 2},
+			},
+		},
+		{
+			name: "slack-go redial after a forwarded incoming error: OnConnect fires once for it",
+			steps: []step{
+				{socketmode.EventTypeConnecting, false, 0},
+				{socketmode.EventTypeConnected, true, 1},
+				{socketmode.EventTypeIncomingError, false, 1},
+				{socketmode.EventTypeConnecting, false, 1},
+				{socketmode.EventTypeConnected, true, 2},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSocket()
+			var factoryCalls atomic.Int32
+			scripted := scriptedFactory(fake)
+			factory := func() (SocketConnection, error) {
+				factoryCalls.Add(1)
+				return scripted()
+			}
+
+			// OnConnect runs on the tail's event goroutine; the mutex
+			// hands what it recorded to the test goroutine.
+			var mu sync.Mutex
+			var hookCtxs []context.Context
+			var hookCtxErrs []error
+			onConnects := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(hookCtxs)
+			}
+			opts := tinyBackoffOptions(func(ctx context.Context) {
+				mu.Lock()
+				defer mu.Unlock()
+				hookCtxs = append(hookCtxs, ctx)
+				hookCtxErrs = append(hookCtxErrs, ctx.Err())
+			}, 0)
+
+			tail, err := NewTail(factory, opts)
+			if err != nil {
+				t.Fatalf("NewTail: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runDone := make(chan error, 1)
+			go func() { runDone <- tail.Run(ctx) }()
+
+			for i, s := range tc.steps {
+				sendObserved(t, tail, fake, socketmode.Event{Type: s.ev})
+				if got := tail.TailConnected(); got != s.connected {
+					t.Errorf("step %d (%s): TailConnected = %v, want %v", i, s.ev, got, s.connected)
+				}
+				if got := onConnects(); got != s.onConnects {
+					t.Errorf("step %d (%s): OnConnect calls = %d, want %d", i, s.ev, got, s.onConnects)
+				}
+			}
+
+			if n := factoryCalls.Load(); n != 1 {
+				t.Errorf("factory calls = %d, want 1 (every event comes from one SocketConnection)", n)
+			}
+			mu.Lock()
+			for i := range hookCtxs {
+				if hookCtxs[i] != hookCtxs[0] {
+					t.Errorf("OnConnect call %d got a different ctx from call 0; want the same connection ctx (slack-go redials inside one SocketConnection)", i)
+				}
+				if hookCtxErrs[i] != nil {
+					t.Errorf("OnConnect call %d got a ctx already done (%v); want it live", i, hookCtxErrs[i])
+				}
+			}
+			mu.Unlock()
+
+			cancel()
+			if err := waitRunReturn(t, runDone); err != nil {
+				t.Fatalf("Run returned: %v", err)
+			}
+			if tail.TailConnected() {
+				t.Errorf("TailConnected still true after shutdown")
+			}
+		})
 	}
 }
 

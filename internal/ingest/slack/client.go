@@ -47,9 +47,10 @@ import (
 )
 
 // SocketConnection is the transport seam the tail's supervised run
-// loop drives. One connection = one Socket Mode session; the tail
-// constructs a fresh SocketConnection per (re)connect attempt via a
-// SocketFactory.
+// loop drives. The tail gets a fresh SocketConnection from its
+// SocketFactory for the first connect and for each supervisor
+// reconnect. slack-go's own redials stay inside one SocketConnection,
+// so one connection may be several Socket Mode sessions.
 //
 // Semantics mirror socketmode.Client:
 //
@@ -81,10 +82,13 @@ type SocketConnection interface {
 	Events() <-chan socketmode.Event
 }
 
-// SocketFactory builds a fresh SocketConnection for a (re)connect
-// attempt. The tail calls the factory each time it needs to dial —
-// this way credential rotation, WebSocket URL refresh, and per-attempt
-// jitter all live inside the factory and the tail stays agnostic.
+// SocketFactory builds a fresh SocketConnection. The tail's supervisor
+// calls it for the first connect and for each supervisor reconnect
+// (including the one after an upgrade-window pause) — this way
+// credential rotation, WebSocket URL refresh, and per-attempt jitter
+// all live inside the factory and the tail stays agnostic. slack-go's
+// own redials do not call the factory: they stay inside one
+// SocketConnection, which may thus be several Socket Mode sessions.
 //
 // The factory returns an error when construction fails before any
 // network I/O (e.g. an internal misconfiguration). Network-level

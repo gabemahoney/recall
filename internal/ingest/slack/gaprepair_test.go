@@ -30,6 +30,15 @@ package slack
 //     fresh pass on the latest reconnect's ctx fetches the gap again
 //     before the still-buffered live events are dispatched (b.xbc). A
 //     reconnect during that fresh pass hands over again.
+//   - slack-go's own redial inside one tail connection (Connecting,
+//     then Connected, on the same SocketConnection) after a pass has
+//     completed, driven through a real Tail wired to the repairer as
+//     serve wires it, is a reconnect like any other: the composite
+//     health signal reads false from its Connecting, its Connected
+//     clears GapRepairComplete and starts a fresh pass that fetches the
+//     gap again, and both read true only once that pass has completed
+//     (b.taw). A redial during a pass reaches the repairer as a
+//     reconnect on the pass's own ctx, a case of the b.xbc tests.
 //   - A connection that closes during the drain does not cut short the
 //     dispatch in flight, which finishes or runs out of time
 //     (drainDispatchTimeout), and does not wedge the repairer: the next
@@ -1353,6 +1362,104 @@ func TestGapRepairer_ReconnectDuringHandedOverPassRepairsAgain(t *testing.T) {
 		if !rig.repairer.GapRepairComplete() {
 			t.Errorf("GapRepairComplete = false after the last pass repaired every channel and drained; want true")
 		}
+	})
+}
+
+// ---------------------------------------------------------------------
+// TestGapRepairer_SlackGoRedialAfterPassRepairsAgain — b.taw. slack-go
+// redials on its own inside one SocketConnection (after a Slack
+// `disconnect` request, a ping timeout or an unexpected close) and
+// emits only Connecting and then Connected for it, on the same
+// connection ctx. The repairer is wired to a real Tail over a fake
+// SocketConnection as serve wires them (Tail.OnConnect is the
+// repairer's OnConnect, and the repairer's Run consumes Tail.Events).
+// The redial comes in steady state: the first connect's pass has
+// completed and the composite health signal reads true. From the
+// redial's Connecting the health signal reads false; its Connected
+// clears GapRepairComplete and starts a fresh pass, which fetches the
+// gap again and buffers a live event that arrives meanwhile; only once
+// that pass has returned do GapRepairComplete and the health signal
+// read true again, with the event stored. A redial that skipped
+// OnConnect would leave both reading true over the unfetched gap. A
+// redial during a pass reaches the repairer as a reconnect on the
+// pass's own ctx, a case of
+// TestGapRepairer_ReconnectDuringPassRepairsAgain. Runs in a synctest
+// bubble (see the file comment, Waiting).
+// ---------------------------------------------------------------------
+
+func TestGapRepairer_SlackGoRedialAfterPassRepairsAgain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		hold := make(chan struct{}) // holds the redial's pass in the lister
+		rig := buildOrchRig(t,
+			withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
+			withListerHolds(nil, hold),
+		)
+		for range 2 {
+			rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+		}
+		fake := newFakeSocket()
+		tail, err := NewTail(scriptedFactory(fake), tinyBackoffOptions(rig.repairer.OnConnect, 0))
+		if err != nil {
+			t.Fatalf("NewTail: %v", err)
+		}
+		health := NewHealth(tail, rig.repairer)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tailDone := make(chan error, 1)
+		go func() { tailDone <- tail.Run(ctx) }()
+		go rig.repairer.Run(ctx, tail.Events())
+
+		fake.send(t, connectingEvent())
+		fake.send(t, connectedEvent())
+		synctest.Wait() // the first connect's pass repaired and returned
+		if n := rig.lister.listCalls(); n != 1 || !health.IngestHealthy() {
+			t.Fatalf("test-setup: eligible-channel List calls = %d, IngestHealthy = %v once the first connect's pass returned; want 1, true", n, health.IngestHealthy())
+		}
+
+		// slack-go redials on the same SocketConnection.
+		fake.send(t, connectingEvent())
+		synctest.Wait() // the tail handled the Connecting
+		if tail.TailConnected() || health.IngestHealthy() {
+			t.Errorf("TailConnected = %v, IngestHealthy = %v while slack-go redials; want both false", tail.TailConnected(), health.IngestHealthy())
+		}
+
+		fake.send(t, connectedEvent())
+		synctest.Wait() // the redial's pass parked in the lister
+		if !tail.TailConnected() {
+			t.Errorf("TailConnected = false once slack-go's redial connected; want true")
+		}
+		if rig.repairer.GapRepairComplete() || health.IngestHealthy() {
+			t.Errorf("GapRepairComplete = %v, IngestHealthy = %v once slack-go's redial connected; want both false (the redial's gap is not fetched yet)", rig.repairer.GapRepairComplete(), health.IngestHealthy())
+		}
+		if n := rig.lister.listCalls(); n != 2 {
+			t.Errorf("eligible-channel List calls = %d once slack-go's redial connected, want 2 (the redial must start a fresh pass)", n)
+		}
+		pushLiveText(fake.events, orchLiveTextX)
+		synctest.Wait() // Run handled the event
+		if got := storedTexts(t, rig.sink); len(got) != 0 {
+			t.Errorf("stored live events while the redial's pass repairs = %q, want none (live events stay buffered during a repair)", got)
+		}
+
+		close(hold)
+		synctest.Wait() // the redial's pass repaired, drained and returned
+		if got := len(rig.histAPI.callsFor(orchChanIDA)); got != 2 {
+			t.Errorf("channel A history calls = %d, want 2 (the redial's gap must be fetched)", got)
+		}
+		if !rig.repairer.GapRepairComplete() || !health.IngestHealthy() {
+			t.Errorf("GapRepairComplete = %v, IngestHealthy = %v after the redial's pass repaired every channel and drained; want both true", rig.repairer.GapRepairComplete(), health.IngestHealthy())
+		}
+		if got, want := storedTexts(t, rig.sink), []string{orchLiveTextX}; !slices.Equal(got, want) {
+			t.Errorf("stored live events after the redial's pass = %q, want %q", got, want)
+		}
+
+		cancel()
+		if err := <-tailDone; err != nil {
+			t.Errorf("Tail.Run returned %v, want nil on shutdown", err)
+		}
+		rig.repairer.Wait()
 	})
 }
 

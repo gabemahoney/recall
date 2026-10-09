@@ -88,11 +88,15 @@ type TailOptions struct {
 	// BackoffFactor overrides DefaultBackoffFactor. Zero → default.
 	BackoffFactor float64
 	// OnConnect is invoked once per successful Socket Mode connect
-	// (EventTypeConnected). This is the extension point the future
-	// gap-repair trigger plugs into; a nil hook is a no-op. The hook
-	// receives the tail's run context so it can cancel long work on
-	// serve shutdown. It runs synchronously on the event goroutine;
-	// implementations must not block indefinitely.
+	// (EventTypeConnected), including each reconnect slack-go makes
+	// on its own inside one SocketConnection (see observeEvent). This
+	// is the extension point the gap-repair trigger plugs into; a nil
+	// hook is a no-op. The hook receives the context of the tail's
+	// current SocketConnection, cancelled on serve shutdown and when
+	// the supervisor replaces the connection, but NOT by slack-go's
+	// own reconnects: those fire the hook again with the same ctx. It
+	// runs synchronously on the event goroutine; implementations must
+	// not block indefinitely.
 	OnConnect func(ctx context.Context)
 	// EventBuffer sizes the outbound Events channel Tail exposes to
 	// dispatch. Zero → a small default. The channel is drained by
@@ -124,9 +128,10 @@ type Tail struct {
 	opts    resolvedTailOptions
 
 	// connected is the atomic backing for TailConnected(). Set to
-	// true on EventTypeConnected, reset to false on any disconnect
-	// / connection error / factory failure. atomic.Bool keeps the
-	// read side lock-free — the E14 aggregator polls this signal.
+	// true on EventTypeConnected, reset to false when slack-go starts
+	// a (re)dial (EventTypeConnecting) and on any disconnect /
+	// connection error / factory failure. atomic.Bool keeps the read
+	// side lock-free — the E14 aggregator polls this signal.
 	connected atomic.Bool
 
 	// events is the outbound event fan-out. Sized by
@@ -203,7 +208,7 @@ func resolveTailOptions(opts TailOptions) resolvedTailOptions {
 
 // TailConnected reports whether the supervisor currently holds an
 // active Socket Mode session (i.e. saw EventTypeConnected since the
-// last disconnect / error / pause). This is the E14 D5 signal —
+// last redial / disconnect / error / pause). This is the E14 D5 signal —
 // call from any goroutine, cost is a single atomic read.
 func (t *Tail) TailConnected() bool { return t.connected.Load() }
 
@@ -283,9 +288,10 @@ func (t *Tail) IsPaused() bool {
 //     credential-level errors were caught by NewClient at startup).
 //  3. Launch the connection's RunContext in a helper goroutine,
 //     drain its Events channel synchronously, and translate
-//     EventTypeConnected / EventTypeDisconnect / EventTypeInvalidAuth
-//     / EventTypeConnectionError into TailConnected transitions and
-//     backoff-reset semantics.
+//     EventTypeConnecting / EventTypeConnected / EventTypeDisconnect
+//     / EventTypeInvalidAuth / EventTypeConnectionError into
+//     TailConnected transitions (see observeEvent) and backoff-reset
+//     semantics.
 //  4. When RunContext returns (ctx cancel, drop, auth reject),
 //     clear TailConnected and either exit (ctx done) or backoff
 //     and iterate.
@@ -498,6 +504,19 @@ func describeEventData(ev socketmode.Event) string {
 // observeEvent updates the TailConnected atomic on connect / disconnect
 // events and fires the OnConnect hook once per successful connect.
 // Kept as a small helper so runOnce stays legible.
+//
+// OnConnect fires on a connected false→true transition, so every
+// connect must be preceded by a reset. slack-go (v0.29.0) reconnects
+// on its own inside one RunContext, on the same ctx, after a Slack
+// `disconnect` request, a ping timeout or an unexpected close; for
+// those it emits EventTypeConnecting and then EventTypeConnected but
+// none of the other events below reliably (it consumes Slack's
+// `disconnect` request itself, so EventTypeDisconnect never reaches
+// the tail). slack-go emits EventTypeConnecting before every dial, the
+// first one included, and EventTypeConnected only after a dial
+// succeeds, so resetting on EventTypeConnecting makes each connection
+// fire OnConnect exactly once, before any Slack event it delivers, and
+// keeps TailConnected false while slack-go redials (b.taw).
 func (t *Tail) observeEvent(ctx context.Context, ev socketmode.Event) {
 	switch ev.Type {
 	case socketmode.EventTypeConnected:
@@ -509,7 +528,8 @@ func (t *Tail) observeEvent(ctx context.Context, ev socketmode.Event) {
 				t.opts.onConnect(ctx)
 			}
 		}
-	case socketmode.EventTypeDisconnect,
+	case socketmode.EventTypeConnecting,
+		socketmode.EventTypeDisconnect,
 		socketmode.EventTypeInvalidAuth,
 		socketmode.EventTypeConnectionError,
 		socketmode.EventTypeIncomingError,
