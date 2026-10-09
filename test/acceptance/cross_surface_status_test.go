@@ -15,11 +15,12 @@ package acceptance
 //       /health for llama-server). The query path must report
 //       operational on every surface.
 //
-//   (b) "embedder down" — TEI endpoint is redirected to a closed
-//       loopback listener so ProbeEmbedder returns down; llama-server
-//       stays reachable. The query path must report not_operational
-//       with reason ReasonEmbedderDown on every surface, and the
-//       reason string must be BYTE-IDENTICAL across CLI / MCP.
+//   (b) "embedder down" — the TEI tier is selected with its endpoint
+//       left on the harness's closed loopback pin
+//       (testkit.ClosedSidecarEndpoint), so ProbeEmbedder returns down;
+//       llama-server stays reachable. The query path must report
+//       not_operational with reason ReasonEmbedderDown on every surface,
+//       and the reason string must be BYTE-IDENTICAL across CLI / MCP.
 //
 // Byte identity (SR-14.1, SR-17): with no supervisor state, each
 // scenario's CLI --json, CLI table and MCP text output are byte-identical
@@ -136,7 +137,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -167,22 +167,6 @@ func startFakeLlamaServer(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
-}
-
-// pickClosedLoopbackURL binds a fresh loopback listener, records its
-// address, and closes it immediately. The returned URL points at a
-// port on 127.0.0.1 that is guaranteed to refuse a new connection
-// for the duration of the test — driving ProbeEmbedder to return
-// down with ReasonEmbedderDown.
-func pickClosedLoopbackURL(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("bind loopback: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return "http://" + addr
 }
 
 // startStatusHarness prepares a state dir (fake embedder tier for the
@@ -273,21 +257,17 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 // the query path is down with ReasonEmbedderDown, and every surface
 // reports the SAME reason string (the SR-8 identity property applied
 // to cross-surface status rendering).
-//
-// Serial: the TEI endpoint is a closed port that must stay closed for the
-// whole test; a parallel test could bind it.
 func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 	// Force the default TEI tier by explicitly clearing
 	// RECALL_EMBEDDER (later-wins overrides the sanitised env's fake
-	// default) and point RECALL_TEI_ENDPOINT at a closed loopback
-	// port so the TEI probe genuinely fails to dial. llama-server
-	// stays healthy so the ingest-side chunker probe agrees across
-	// surfaces and the failure is unambiguously the embedder.
-	closedTEI := pickClosedLoopbackURL(t)
+	// default). RECALL_TEI_ENDPOINT stays on the sanitised env's
+	// closed pin (testkit.ClosedSidecarEndpoint), so the TEI probe
+	// genuinely fails to dial. llama-server stays healthy so the
+	// ingest-side chunker probe agrees across surfaces and the
+	// failure is unambiguously the embedder.
 	llmSrv := startFakeLlamaServer(t)
 	h := startStatusHarness(t, []string{
 		config.EmbedderEnvVar + "=", // clear fake-tier default
-		config.TEIEndpointEnvVar + "=" + closedTEI,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	})
 

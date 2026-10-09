@@ -1,13 +1,17 @@
 package testkit
 
 // Tests: the harness subprocess environment's config-home and
-// secrets-file pins (SR-18.3), and its default-state-directory pin.
+// secrets-file pins (SR-18.3), its default-state-directory pin and its
+// closed sidecar-endpoint pins (b.gbr, b.mzt).
 //
 // sanitisedServeEnv is the env every harness subprocess (serve, CLI,
 // status, standalone CLI) starts from. This file covers only its
 // XDG_CONFIG_HOME, RECALL_SECRETS_FILE, RECALL_STATE_DIR and
-// XDG_DATA_HOME pins, and its strip of the connectors' base-URL override
-// (config.ConnectorBaseURLEnvVar). Config and secrets: whatever the developer's
+// XDG_DATA_HOME pins, its RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
+// pins, and its strip of the connectors' base-URL override
+// (config.ConnectorBaseURLEnvVar). What a harness serve does with the
+// endpoint pins (it reaches no production sidecar) is
+// sidecar_endpoints_test.go's. Config and secrets: whatever the developer's
 // shell holds, the child sees HarnessConfigHome(), an empty read-only
 // directory with no supervisor config or secrets file in it, and an
 // empty secrets-file override. The backend-selector strip and fake-tier
@@ -155,6 +159,58 @@ func TestSanitisedServeEnv_PinsDefaultStateDir(t *testing.T) {
 			}
 			if len(entries) != 0 {
 				t.Fatalf("harness data home %q holds %d entries, want none", got, len(entries))
+			}
+		})
+	}
+}
+
+// TestSanitisedServeEnv_PinsClosedSidecars: whatever the parent holds
+// for RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT (unset, empty, the
+// production default, which is the live sidecar of a host running a
+// recall stack, or some other endpoint), the child sees exactly one entry
+// for each, on ClosedSidecarEndpoint. Left unset or empty, the child
+// would fall back to the production default.
+func TestSanitisedServeEnv_PinsClosedSidecars(t *testing.T) {
+	endpoints := []struct{ name, production string }{
+		{config.TEIEndpointEnvVar, config.DefaultTEIEndpoint},
+		{config.LLMEndpointEnvVar, config.DefaultLLMEndpoint},
+	}
+	cases := []struct {
+		name   string
+		parent func(t *testing.T, name, production string)
+	}{
+		{
+			name: "unset in the parent",
+			parent: func(t *testing.T, name, _ string) {
+				t.Setenv(name, "")
+				if err := os.Unsetenv(name); err != nil {
+					t.Fatalf("unset %s: %v", name, err)
+				}
+			},
+		},
+		{
+			name:   "empty in the parent",
+			parent: func(t *testing.T, name, _ string) { t.Setenv(name, "") },
+		},
+		{
+			name:   "the production default in the parent",
+			parent: func(t *testing.T, name, production string) { t.Setenv(name, production) },
+		},
+		{
+			name:   "another endpoint in the parent",
+			parent: func(t *testing.T, name, _ string) { t.Setenv(name, "http://localhost:9") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, e := range endpoints {
+				tc.parent(t, e.name, e.production)
+			}
+			child := sanitisedServeEnv()
+			for _, e := range endpoints {
+				if got := pinnedChildValue(t, child, e.name); got != ClosedSidecarEndpoint {
+					t.Errorf("child %s = %q, want ClosedSidecarEndpoint %q", e.name, got, ClosedSidecarEndpoint)
+				}
 			}
 		})
 	}

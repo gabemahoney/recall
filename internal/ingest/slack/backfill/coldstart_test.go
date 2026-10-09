@@ -55,6 +55,7 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // Test-owned identifiers, disjoint from every testkit corpus constant.
@@ -72,9 +73,14 @@ const (
 
 // openRuntime is the shared fixture: fresh state dir + serve.OpenRuntime
 // with the log sink discarded so worker-degrade warn() lines do not
-// pollute test output. Close registered via t.Cleanup.
+// pollute test output. Close registered via t.Cleanup. The sidecar
+// endpoints are pinned closed first (testkit.SetClosedSidecarEnv): the
+// runtime's embed, chunk and summary workers would otherwise resolve the
+// production defaults and send the item a test emits to the host's live
+// sidecars.
 func openRuntime(t *testing.T) *serve.Runtime {
 	t.Helper()
+	testkit.SetClosedSidecarEnv(t)
 	stateDir := t.TempDir()
 	rt, err := serve.OpenRuntime(context.Background(), stateDir, io.Discard)
 	if err != nil {

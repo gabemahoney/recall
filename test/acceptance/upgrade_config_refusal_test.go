@@ -198,6 +198,8 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 		t.Fatalf("PickServePort: %v", err)
 	}
 	env := append(serveEnv(), extraEnv...)
+	// Refused when extraEnv undoes serveEnv's closed-sidecar pin.
+	testkit.RequireSidecarEnv(t, env)
 	ctx, cancel := context.WithTimeout(context.Background(), upgradeRefusalWaitTimeout)
 	defer cancel()
 

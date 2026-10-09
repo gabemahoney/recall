@@ -74,12 +74,12 @@ var legsSDF = []struct {
 	{"state dir env set", true},
 }
 
-// isolateSDF is isolateExposure (isolate plus closed sidecar endpoints)
-// with HOME and the working directory moved under a fresh root, and
+// isolateSDF is isolate (the sidecar endpoints stay on TestMain's closed
+// pin) with HOME and the working directory moved under a fresh root, and
 // RECALL_STATE_DIR pointed under it when envSet.
 func isolateSDF(t *testing.T, envSet bool) envSDF {
 	t.Helper()
-	isolateExposure(t)
+	isolate(t)
 	root := t.TempDir()
 	home, cwd := filepath.Join(root, "home"), filepath.Join(root, "cwd")
 	for _, d := range []string{home, cwd} {

@@ -16,6 +16,21 @@ package main
 // calls isolate (and every re-exec'd child, which inherits this env)
 // resolves the default inside that dir. t.Setenv in a test still
 // overrides it and restores this pin afterwards.
+//
+// The package-wide closed-sidecar pin (b.gbr).
+//
+// The in-process CLI resolves the embedder and chunker endpoints from
+// RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT, falling back to the
+// production defaults (127.0.0.1:8080 and :8081), the live sidecars of a
+// host running a recall stack: every status and query probes the chunker
+// whatever the embedder tier, an in-process serve's chunk and summary
+// workers call it, and a test without the fake tier embeds through the
+// embedder. TestMain pins both variables to testkit.ClosedSidecarEndpoint
+// before any test runs, overwriting any value in the developer's shell,
+// so no test in this package (and no re-exec'd child) reaches a live
+// sidecar. A test that wants one sets the variable to a fake's URL
+// (testkit.StartFakeLlamaServer, StartFakeTEIServer) with t.Setenv, which
+// restores this pin afterwards.
 
 import (
 	"fmt"
@@ -24,7 +39,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit"
 )
 
 func TestMain(m *testing.M) {
@@ -38,9 +55,26 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "cmd/recall TestMain: %v\n", err)
 		os.Exit(1)
 	}
+	if err := pinClosedSidecars(); err != nil {
+		_ = os.RemoveAll(dataHome)
+		fmt.Fprintf(os.Stderr, "cmd/recall TestMain: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(dataHome)
 	os.Exit(code)
+}
+
+// pinClosedSidecars sets RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT to
+// testkit.ClosedSidecarEndpoint (testkit.ClosedSidecarEnv).
+func pinClosedSidecars() error {
+	for _, kv := range testkit.ClosedSidecarEnv() {
+		name, value, _ := strings.Cut(kv, "=")
+		if err := os.Setenv(name, value); err != nil {
+			return fmt.Errorf("set %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // pinDefaultStateDir clears RECALL_STATE_DIR and sets XDG_DATA_HOME to
@@ -72,5 +106,33 @@ func TestPackageEnv_DefaultStateDirIsTestOwned(t *testing.T) {
 	}
 	if want := filepath.Join(dataHome, config.DefaultStateDirName); got != want {
 		t.Fatalf("DefaultStateDir = %q, want %q", got, want)
+	}
+}
+
+// TestPackageEnv_SidecarEndpointsClosed: under TestMain's pin, with no
+// test override, both sidecar endpoints resolve to
+// testkit.ClosedSidecarEndpoint, never the production defaults, and an
+// in-process `recall status` reports the chunker down. On a host whose
+// live chunker answers on the default, a status that fell back to it
+// reports the chunker up.
+func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
+	resolvers := []struct {
+		name    string
+		resolve func(flag string) (string, error)
+	}{
+		{config.TEIEndpointEnvVar, config.ResolveTEIEndpoint},
+		{config.LLMEndpointEnvVar, config.ResolveLLMEndpoint},
+	}
+	for _, r := range resolvers {
+		if got, err := r.resolve(""); err != nil || got != testkit.ClosedSidecarEndpoint {
+			t.Errorf("%s resolves to %q (err %v), want testkit.ClosedSidecarEndpoint %q", r.name, got, err, testkit.ClosedSidecarEndpoint)
+		}
+	}
+	// isolate primes the fake embedder, which is always up, so the
+	// chunker decides the ingest reason.
+	isolate(t)
+	st, _ := statusJSON(t, t.TempDir(), nil)
+	if st.Ingest.Reason != availability.ReasonChunkerDown {
+		t.Errorf("status ingest = %+v, want reason %q", st.Ingest, availability.ReasonChunkerDown)
 	}
 }

@@ -142,7 +142,10 @@ func RunCLIStatusOutputCaller(ctx context.Context, h *ServeHarness, asJSON bool,
 	if asJSON {
 		args = append(args, "--json")
 	}
-	cmd := cliCommand(ctx, h, args, c)
+	cmd, err := cliCommand(ctx, h, args, c)
+	if err != nil {
+		return nil, c.redactErr(fmt.Errorf("recall status: %w", err))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

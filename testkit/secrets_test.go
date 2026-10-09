@@ -408,17 +408,18 @@ func onlyEntry(tb testing.TB, dir, name string) {
 	}
 }
 
-// fatalTB records a Fatalf and ends the goroutine, as the real Fatalf
-// does, so a helper's refusal can be observed.
+// fatalTB records a Fatalf and its message and ends the goroutine, as the
+// real Fatalf does, so a helper's refusal can be observed.
 type fatalTB struct {
 	testing.TB
 	fatal bool
+	msg   string
 }
 
 func (f *fatalTB) Helper() {}
 
-func (f *fatalTB) Fatalf(string, ...any) {
-	f.fatal = true
+func (f *fatalTB) Fatalf(format string, args ...any) {
+	f.fatal, f.msg = true, fmt.Sprintf(format, args...)
 	runtime.Goexit()
 }
 

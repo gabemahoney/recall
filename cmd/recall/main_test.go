@@ -122,6 +122,11 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 // shell can't leak through and the fallback below $HOME is never needed.
 // RECALL_SECRETS_FILE (config.SecretsFileEnvVar) is pinned to empty, so
 // the secrets file resolves inside that fresh config home (SR-18.3).
+//
+// The sidecar endpoints (RECALL_TEI_ENDPOINT, RECALL_LLM_ENDPOINT) need no
+// pin here: TestMain pins them package-wide to
+// testkit.ClosedSidecarEndpoint (testmain_test.go), for tests that skip
+// isolate too.
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.StateDirEnvVar, "")

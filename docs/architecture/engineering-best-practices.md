@@ -242,9 +242,14 @@ review checklist in [docs/guides/test-review-guide.md](../guides/test-review-gui
   not on which internal calls were made.
 - 3+ tests differing only in inputs → one table-driven test with descriptive
   case names.
-- Prefer real dependencies over mocks: use the `testkit` harnesses and real
-  filesystem/sidecar fixtures. A test needing heavy mocking is usually testing
-  at the wrong level — move it up to an acceptance test.
+- Prefer real dependencies over mocks: use the `testkit` harnesses, real
+  filesystem state and the testkit fake sidecars. A test needing heavy
+  mocking is usually testing at the wrong level — move it up to an
+  acceptance test.
+- Untagged tests never reach a live sidecar: every test environment pins
+  both sidecar endpoints to a closed loopback port, and a test that wants a
+  sidecar points it at a fake (the rule and its helpers are in the
+  [test writing guide](../guides/test-writing-guide.md#where-tests-live)).
 - No meta-tests: don't test fixtures or helpers; real tests validate them.
   (Exception: `testkit` harness code complex enough to have its own bugs may
   keep its existing `_test.go` coverage.)

@@ -223,8 +223,11 @@ func setupIsolationFixture(t *testing.T) *isolationFixture {
 }
 
 // runWrapper execs the wrapper with the given args and extra env
-// overlays, always pinning the sentinel escape hatches. Returns
-// stdout, stderr, and the process error (nil on exit 0).
+// overlays, always pinning the sentinel escape hatches and the sidecar
+// endpoints (testkit.ClosedSidecarEnv: the wrapper leaves them alone, and
+// the real binary's query would otherwise probe the host's live chunker
+// at the production default). Returns stdout, stderr, and the process
+// error (nil on exit 0).
 func (f *isolationFixture) runWrapper(t *testing.T, args []string, extraEnv []string) (string, string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), isolationCmdTimeout)
@@ -254,6 +257,7 @@ func (f *isolationFixture) runWrapper(t *testing.T, args []string, extraEnv []st
 		"HOME="+f.homeSentinel,
 		"RECALL_STATE_DIR="+f.stateSentinel,
 	)
+	env = append(env, testkit.ClosedSidecarEnv()...)
 	env = append(env, extraEnv...)
 	cmd.Env = env
 

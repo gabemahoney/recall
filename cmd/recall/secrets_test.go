@@ -4,11 +4,11 @@ package main
 // count-only secrets-exposure check, end to end through Execute in
 // process.
 //
-// Hermetic by construction: every run is under isolateExposure (isolate's
-// pins of HOME, XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_DATA_HOME and an
-// empty RECALL_SECRETS_FILE, plus RECALL_TEI_ENDPOINT and
-// RECALL_LLM_ENDPOINT on closed loopback ports, so the in-process CLI
-// status never reaches a live sidecar). Every secrets file is written by
+// Hermetic by construction: every run is under isolate (its pins of HOME,
+// XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_DATA_HOME and an empty
+// RECALL_SECRETS_FILE), with RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
+// on TestMain's testkit.ClosedSidecarEndpoint pin, so the in-process CLI
+// status never reaches a live sidecar. Every secrets file is written by
 // testkit (WriteSecretsFile, or StartServe's ServeOptions.Secrets) into a
 // test-owned config home and selected with WrittenSecrets.Setenv; every
 // supervisor.yaml is a testkit fixture whose serve.mcp_port is a test
@@ -69,7 +69,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -112,29 +111,6 @@ const exposureBound = 60 * time.Second
 // environment carries the secret in (no RECALL_ prefix: recall gives it
 // no meaning).
 const exposurePlantedVar = "EXPOSURE_TEST_PLANTED"
-
-// closedEndpointEnv returns RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT
-// entries on closed loopback ports.
-func closedEndpointEnv(t *testing.T) []string {
-	t.Helper()
-	url := func() string {
-		return "http://" + net.JoinHostPort(mcp.LoopbackHost, strconv.Itoa(pickClosedLoopbackPort(t)))
-	}
-	return []string{config.TEIEndpointEnvVar + "=" + url(), config.LLMEndpointEnvVar + "=" + url()}
-}
-
-// isolateExposure is isolate() plus closed sidecar endpoints, and
-// returns the endpoint entries for a serve.
-func isolateExposure(t *testing.T) []string {
-	t.Helper()
-	isolate(t)
-	env := closedEndpointEnv(t)
-	for _, kv := range env {
-		name, value, _ := strings.Cut(kv, "=")
-		t.Setenv(name, value)
-	}
-	return env
-}
 
 // exposureRun is one check-exposure run.
 type exposureRun struct {
@@ -297,7 +273,7 @@ func TestSecretsCheckExposure_UnusableSecretsFile(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			isolateExposure(t)
+			isolate(t)
 			stateDir := filepath.Join(t.TempDir(), "state")
 			if err := os.Mkdir(stateDir, 0o755); err != nil {
 				t.Fatalf("mkdir: %v", err)
@@ -476,7 +452,7 @@ func TestSecretsCheckExposure_NothingRunning(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			isolateExposure(t)
+			isolate(t)
 			flag, untouched, secrets, want := tc.setup(t)
 			before := fileSnapshot(t, untouched)
 			got := runExposureCheck(t, flag, secrets...)
@@ -500,7 +476,7 @@ func TestSecretsCheckExposure_NothingRunning(t *testing.T) {
 // ending "; nothing searched", prints no report and exits 1. A usable
 // secrets file is in place, so the state directory is what stops it.
 func TestSecretsCheckExposure_UnresolvableStateDir(t *testing.T) {
-	isolateExposure(t)
+	isolate(t)
 	// XDG_CONFIG_HOME is the secrets fixture's scratch config home: no
 	// supervisor.yaml there.
 	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
@@ -537,7 +513,7 @@ func TestSecretsCheckExposure_UnresolvableStateDir(t *testing.T) {
 // unreachable, the check exits 1, the admin run's declaration reaches
 // only the configured port, and the second server receives no request.
 func TestSecretsCheckExposure_MCPRedirectNotFollowed(t *testing.T) {
-	isolateExposure(t)
+	isolate(t)
 	first, _, firstSeen, secondSeen := startRedirectPair(t)
 	port, err := strconv.Atoi(first.URL[strings.LastIndex(first.URL, ":")+1:])
 	if err != nil {
@@ -590,7 +566,7 @@ func TestSecretsCheckExposure_MCPRedirectNotFollowed(t *testing.T) {
 // is service-level health only (caller missing, no row, no conversation
 // reference anywhere). No output holds the secret.
 func TestCLIStatusOutput_ScopedToDeclaration(t *testing.T) {
-	isolateExposure(t)
+	isolate(t)
 	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
 	w.Setenv(t)
 	admin := w.AdminSecret
@@ -719,7 +695,7 @@ func startExposureDeployment(t *testing.T, admin testkit.TestSecret, loopEnv ...
 	if _, err := testkit.EnsureRecallBinary(); err != nil {
 		t.Fatalf("build recall: %v", err)
 	}
-	endpoints := isolateExposure(t)
+	isolate(t)
 
 	h := testkit.NewSupervisorHarness(t)
 	k := testkit.NewRespawnLoopKit(h)
@@ -738,10 +714,10 @@ func startExposureDeployment(t *testing.T, admin testkit.TestSecret, loopEnv ...
 		t.Fatalf("pick serve port: %v", err)
 	}
 	cfg := testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantMinimal, testkit.WithSupervisorMCPPort(port))
+	// The serve's sidecar endpoints stay on StartServe's closed pin.
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:         t.TempDir(),
 		MCPPort:          port,
-		Env:              endpoints,
 		Secrets:          &testkit.SecretsFixture{AdminSecret: admin, ConfigHome: cfg.ConfigHome},
 		ReadinessTimeout: exposureBound,
 	})

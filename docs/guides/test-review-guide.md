@@ -11,7 +11,19 @@ meaningful. Coverage comes from cases, not test count.
 
 - [ ] **Right tier.** No real-backend, GPU, or release-state dependency in
       untagged tests; anything needing real sidecars carries
-      `//go:build release`.
+      `//go:build release` or `//go:build integration`.
+- [ ] **No live sidecar.** Every recall process and in-process runtime a
+      test starts runs with `RECALL_TEI_ENDPOINT` and
+      `RECALL_LLM_ENDPOINT` on `testkit.ClosedSidecarEndpoint` (testkit's
+      launchers, `testkit.ClosedSidecarEnv`, `testkit.SetClosedSidecarEnv`
+      or `cmd/recall`'s `TestMain`). A new process-launching helper runs
+      `testkit.CheckSidecarEnv` or `testkit.RequireSidecarEnv` on the
+      child's final environment, so it refuses a child whose endpoint is
+      unset, empty, or on port 8080 or 8081 (a release-tier build is
+      exempt from the port rule only). A test that wants a sidecar points
+      the variable at a testkit fake; none sets either variable to empty,
+      and none binds or dials port 8080 or 8081; see
+      [test-writing-guide.md](test-writing-guide.md#where-tests-live).
 - [ ] **Tests behavior.** Asserts on outputs/persisted state/errors, not
       on internal call patterns. Minimal mocking — heavy mocking means the
       test belongs at a higher tier.

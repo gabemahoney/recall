@@ -153,14 +153,19 @@ func prepareStateDir(t *testing.T) string {
 }
 
 // serveEnv returns a sanitised env for the subprocess: parent env
-// with the recall-specific backend selectors stripped, the config,
+// with the recall-specific backend selectors stripped, the sidecar
+// endpoints pinned to testkit.ClosedSidecarEndpoint, the config,
 // secrets and default-state-dir locations pinned (RECALL_STATE_DIR
 // stripped, XDG_DATA_HOME on testkit.HarnessDataHome()), then a
 // fake-tier default appended (RECALL_EMBEDDER=fake +
 // RECALL_FAKE_CONCEPT_TABLE=<process-wide testkit path>).
 //
 // Stripping keeps a stray value on the developer's shell from
-// steering the subprocess into an unreachable backend. Priming the
+// steering the subprocess into an unreachable backend. Pinning the
+// endpoints (testkit.ClosedSidecarEnv) keeps the subprocess off the
+// production defaults, the host's live sidecars on 127.0.0.1:8080 and
+// :8081; a scenario that wants a sidecar appends a fake's URL via
+// extraEnv. Mirrors testkit.sanitisedServeEnv. Priming the
 // fake tier by default satisfies the SR-8 status wiring (E14
 // t2.o7w.kh.33 Task 1): the tier-aware embedder health probe now
 // requires SOMETHING resolvable, and every acceptance harness that
@@ -224,6 +229,7 @@ func serveEnv() []string {
 		filtered = append(filtered, kv)
 	skip:
 	}
+	filtered = append(filtered, testkit.ClosedSidecarEnv()...)
 	filtered = append(filtered,
 		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
 		config.SecretsFileEnvVar+"=",
@@ -274,7 +280,10 @@ func hermeticCLIEnvIn(root string) []string {
 // the returned port/URL for the bound-then-refused shutdown assertions. The
 // subprocess inherits the sanitised serveEnv() with any extra
 // KEY=VALUE strings appended so the test seams (RECALL_SHUTDOWN_GRACE)
-// can be set per scenario without leaking into the other tests.
+// can be set per scenario without leaking into the other tests. An
+// extraEnv that leaves a sidecar endpoint unset, empty or on a production
+// sidecar port fails the test before serve starts
+// (testkit.RequireSidecarEnv).
 //
 // startServe does not wait for serve: a caller that needs the MCP
 // surface up uses startReadyServe, never startServe plus its own probe
@@ -293,6 +302,8 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = append(serveEnv(), extraEnv...)
+	// Refused when extraEnv undoes serveEnv's closed-sidecar pin.
+	testkit.RequireSidecarEnv(t, cmd.Env)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	// Give SIGTERM (not SIGKILL) on ctx cancel so a hung test still

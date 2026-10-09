@@ -468,11 +468,14 @@ func rawMCPPageJSON(ctx context.Context, t *testing.T, h *testkit.ServeHarness, 
 }
 
 // sanitisedCLIEnv mirrors testkit's unexported sanitisedServeEnv: the
-// parent env minus the RECALL_* backend selectors, with XDG_CONFIG_HOME
-// pinned to testkit.HarnessConfigHome(), RECALL_SECRETS_FILE pinned to
-// empty, RECALL_STATE_DIR stripped, XDG_DATA_HOME pinned to the
-// read-only testkit.HarnessDataHome() (so no child resolves the real
-// default state dir) and the fake embedder tier primed. Re-derived here
+// parent env minus the RECALL_* backend selectors, with the sidecar
+// endpoints pinned to testkit.ClosedSidecarEndpoint (so the CLI's
+// availability probes never reach the host's live sidecars),
+// XDG_CONFIG_HOME pinned to testkit.HarnessConfigHome(),
+// RECALL_SECRETS_FILE pinned to empty, RECALL_STATE_DIR stripped,
+// XDG_DATA_HOME pinned to the read-only testkit.HarnessDataHome() (so no
+// child resolves the real default state dir) and the fake embedder tier
+// primed. Re-derived here
 // (rather than exported from testkit) so the raw CLI subprocess sees the
 // same env RunCLI would hand it — browse resume needs no embedder, but the CLI
 // still initializes one, so a stray inherited selector must be scrubbed.
@@ -498,6 +501,7 @@ func sanitisedCLIEnv(t *testing.T) []string {
 		}
 		out = append(out, kv)
 	}
+	out = append(out, testkit.ClosedSidecarEnv()...)
 	out = append(out,
 		config.ConfigHomeEnvVar+"="+testkit.HarnessConfigHome(),
 		config.SecretsFileEnvVar+"=",

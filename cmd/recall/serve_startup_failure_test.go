@@ -12,11 +12,12 @@ package main
 //
 // # What is exercised
 //
-// RunE in process (Execute, with isolateExposure's environment) over a
-// state directory testkit.Load prepared with the embed and chunk queues
-// drained and the summary queue still pending, so the summary worker is
-// the one worker that calls the LLM sidecar. RECALL_LLM_ENDPOINT points at
-// a loopback fake that accepts every request and never answers it. The
+// RunE in process (Execute, with isolate's environment and the sidecar
+// endpoints on TestMain's closed pin) over a state directory testkit.Load
+// prepared with the embed and chunk queues drained and the summary queue
+// still pending, so the summary worker is the one worker that calls the
+// LLM sidecar. RECALL_LLM_ENDPOINT points at a loopback fake that accepts
+// every request and never answers it. The
 // test holds the MCP port itself (a listener on 127.0.0.1:0), so the bind
 // is refused if serve gets that far.
 //
@@ -115,7 +116,7 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			isolateExposure(t)
+			isolate(t)
 			t.Setenv(slack.AppTokenEnvVar, "")
 			t.Setenv(slack.BotTokenEnvVar, "")
 			secret := tc.setenv(t)

@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
-	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -196,17 +195,13 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 	// Fake-tier embedder (sanitisedServeEnv default) + no chunker
 	// override — the resident process wires the fake embedder health
 	// seam as always-up, so the upgrade signal (once we seed it
-	// below) is the ONLY thing pinning both paths down.
+	// below) is the ONLY thing pinning both paths down. The chunker
+	// stays on sanitisedServeEnv's closed endpoint (down): the D5
+	// aggregator returns UPGRADE precedence BEFORE evaluating
+	// chunker/tail, so a chunker-down or tail-down signal cannot affect
+	// the reason.
 	harness, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir: stateDir,
-		Env: []string{
-			// Point RECALL_LLM_ENDPOINT at an unused loopback URL is
-			// unnecessary — the D5 aggregator returns UPGRADE precedence
-			// BEFORE evaluating chunker/tail, so a chunker-down or
-			// tail-down signal cannot affect the reason. Leave the
-			// subprocess with its sanitisedServeEnv defaults.
-			config.LLMEndpointEnvVar + "=",
-		},
 	})
 	if err != nil {
 		t.Fatalf("testkit.StartServe: %v", err)

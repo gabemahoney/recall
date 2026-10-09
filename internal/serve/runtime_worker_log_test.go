@@ -34,6 +34,9 @@ func TestOpenRuntime_ChunkAndSummaryWorkersLogToTheLogSink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureFakeConceptTablePath: %v", err)
 	}
+	// Both sidecar endpoints pinned closed first, then the chunker's
+	// pointed at the fake: TEI never falls back to the production default.
+	testkit.SetClosedSidecarEnv(t)
 	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
 	t.Setenv(config.FakeConceptTablePathEnvVar, path)
 	t.Setenv(config.LLMEndpointEnvVar, testkit.StartFakeLlamaServer(t).URL)

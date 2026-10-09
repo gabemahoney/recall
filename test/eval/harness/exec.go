@@ -168,6 +168,12 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 	return pg.Results, args, nil
 }
 
+// closedSidecarEndpoint is the URL sanitizedEnv pins both sidecar
+// endpoints to: loopback port 1, where nothing listens by convention, no
+// recall stack's port, so a connection is refused at once. It is testkit's
+// ClosedSidecarEndpoint, which this non-test file does not import.
+const closedSidecarEndpoint = "http://127.0.0.1:1"
+
 // sanitizedEnv strips recall tier knobs from the inherited env so the
 // executor's explicit fake-tier pins are authoritative, and replaces the
 // secrets-file locators with the config isolation pins: XDG_CONFIG_HOME
@@ -177,11 +183,17 @@ func (e *Executor) Run(ctx context.Context, p Plan) ([]Envelope, []string, error
 // RECALL_STATE_DIR is dropped and XDG_DATA_HOME set to configHome/data,
 // so a child that ever resolved the state directory without the
 // --state-dir flag Args always passes would land inside configHome,
-// never the developer's real ~/.local/share/recall.
+// never the developer's real ~/.local/share/recall. The sidecar
+// endpoints (RECALL_TEI_ENDPOINT, RECALL_LLM_ENDPOINT) are pinned to
+// closedSidecarEndpoint: `recall query` probes the chunker whatever the
+// embedder tier, and unset it would probe the production default, the
+// host's live chunker. A query never needs the chunker, so the closed
+// endpoint changes no result.
 func sanitizedEnv(configHome string) []string {
 	drop := map[string]struct{}{
 		"RECALL_EMBEDDER":           {},
-		"RECALL_TEI_ENDPOINT":       {},
+		config.TEIEndpointEnvVar:    {},
+		config.LLMEndpointEnvVar:    {},
 		"RECALL_FAKE_CONCEPT_TABLE": {},
 		config.ConfigHomeEnvVar:     {},
 		config.SecretsFileEnvVar:    {},
@@ -196,6 +208,8 @@ func sanitizedEnv(configHome string) []string {
 		}
 	}
 	return append(out,
+		config.TEIEndpointEnvVar+"="+closedSidecarEndpoint,
+		config.LLMEndpointEnvVar+"="+closedSidecarEndpoint,
 		config.ConfigHomeEnvVar+"="+configHome,
 		config.SecretsFileEnvVar+"=",
 		"XDG_DATA_HOME="+filepath.Join(configHome, "data"),
