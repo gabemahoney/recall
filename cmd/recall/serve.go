@@ -1271,9 +1271,12 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 		// (Tail.Run closes the events channel on return, so the
 		// consumer finishes the event in hand and stops), then any
 		// gap-repair pass (OnConnect fires only inside Tail.Run, so no
-		// pass starts after it returns). A terminal error is posted to
-		// fatal below before this wait, so the main select still sees
-		// it promptly.
+		// repair goroutine starts after it returns; a pass handed over
+		// to a reconnect runs on a goroutine Wait already covers; a
+		// pass draining its buffer first finishes the event in hand,
+		// within 10 s, inside the shutdown grace). A terminal error is
+		// posted to fatal below before this wait, so the main select
+		// still sees it promptly.
 		defer close(done)
 		defer func() {
 			<-dispatchStopped

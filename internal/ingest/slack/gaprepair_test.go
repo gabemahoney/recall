@@ -23,28 +23,42 @@ package slack
 //   - GapRepairComplete: false at reconnect start; true only after
 //     every channel succeeded AND every live event buffered during the
 //     pass has been dispatched (b.1dy); stays false if any channel
-//     fails or shutdown cuts the drain short; a reconnect re-arms it
-//     to false and the new pass's outcome governs.
+//     fails or the pass's connection closes mid-drain; a reconnect
+//     re-arms it to false and the new pass's outcome governs.
+//   - A reconnect during a running pass, in its repair or its drain,
+//     is not ignored: the running pass does not mark complete, and one
+//     fresh pass on the latest reconnect's ctx fetches the gap again
+//     before the still-buffered live events are dispatched (b.xbc). A
+//     reconnect during that fresh pass hands over again.
+//   - A connection that closes during the drain does not cut short the
+//     dispatch in flight, which finishes or runs out of time
+//     (drainDispatchTimeout), and does not wedge the repairer: the next
+//     connect starts a fresh pass, which dispatches the undrained and
+//     later live events in arrival order (b.6eo).
 //   - Composite health (slack.Health): true iff TailConnected AND
 //     GapRepairComplete.
 //   - Live events arriving during a repair pass are buffered and
 //     dispatched IN ORDER after the repair completes.
 //   - Wait (which serve calls before closing the store, b.6d6) blocks
-//     until every repair pass OnConnect started has returned.
+//     until every repair pass OnConnect started has returned, including
+//     a pass handed over to a reconnect.
 //   - Config validation.
 //
 // # Waiting
 //
 // OnConnect's only completion signal is Wait, which is itself under
-// test, and a drain cut short by shutdown leaves no other trace. Tests
-// that must know a repair pass has returned, that must observe the
-// drain mid-way, or that must observe Wait still blocked, therefore run
-// in a testing/synctest bubble and step with synctest.Wait, which
-// returns once every other goroutine in the bubble is blocked on a
-// bubble channel or has exited (Run idle on its event channel, the
-// pass parked in a held lister or sink, or returned). No step in them
-// waits on time. The other tests poll an observable condition with
-// waitForOrch under a wall-clock deadline.
+// test, and a pass that a closed connection ends early, or that hands
+// over to a reconnect, leaves no other trace. Tests that must know a repair
+// pass has returned, that must observe the drain mid-way, or that must
+// observe Wait still blocked, therefore run in a testing/synctest
+// bubble and step with synctest.Wait, which returns once every other
+// goroutine in the bubble is blocked on a bubble channel or has exited
+// (Run idle on its event channel, the pass parked in a held lister or
+// sink, or returned). No step in them waits on wall-clock time; a step
+// that needs a bound to elapse (a buffered dispatch running out of
+// time) sleeps on the bubble's fake clock, which jumps ahead once every
+// goroutine in the bubble is blocked. The other tests poll an
+// observable condition with waitForOrch under a wall-clock deadline.
 //
 // # No-literals discipline
 //
@@ -89,6 +103,8 @@ const (
 	orchTextB     = "orch fixture body B"
 	orchLiveTextX = "orch live event X"
 	orchLiveTextY = "orch live event Y"
+	orchLiveTextZ = "orch live event Z"
+	orchLiveTextW = "orch live event W"
 )
 
 // ---------------------------------------------------------------------
@@ -232,6 +248,14 @@ func (f *fakeEligibleLister) List(ctx context.Context) ([]Channel, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// listCalls returns how many List calls were made, parked or finished:
+// one per repair pass.
+func (f *fakeEligibleLister) listCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 // heldSink is the dispatcher's ingest.Sink under withHeldSink. Every
@@ -822,12 +846,15 @@ func TestHealth_NilSources(t *testing.T) {
 // Each case holds the pass at the eligible-channel lister, pushes its
 // live events (two, or one), releases the pass, and lets the drain park
 // in the first Sink.Emit, where the flag must still read false. The
-// case then releases the sink, or cancels the repair ctx (shutdown
-// mid-drain), and checks the flag and the stored events once the pass
-// has returned. With one event, the cancel lands during the last
-// dispatch: the buffer is then empty, but the event was not stored, so
-// the flag must stay false. Runs in a synctest bubble (see the file
-// comment, Waiting).
+// case then releases the sink, in the cancel case only after cancelling
+// the repair ctx (the pass's connection closes, on a reconnect or at
+// shutdown, during the last buffered dispatch), and checks the flag and
+// the stored events once the pass has returned. The cancel does not cut
+// that dispatch short, so the event is stored and the buffer ends
+// empty, yet the flag must stay false: the closed connection opened a
+// gap no pass has fetched. A cancel with events still buffered is
+// TestGapRepairer_ConnectionClosedMidDrainNextConnectRepairs. Runs in a
+// synctest bubble (see the file comment, Waiting).
 // ---------------------------------------------------------------------
 
 func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
@@ -845,7 +872,7 @@ func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 		// live is the live events pushed while the pass is in flight.
 		live []string
 		// cancelDrain cancels the repair ctx while the first buffered
-		// event is parked in Sink.Emit, instead of releasing the sink.
+		// event is parked in Sink.Emit, before releasing the sink.
 		cancelDrain  bool
 		wantComplete bool
 		wantStored   []string
@@ -880,23 +907,13 @@ func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 			wantAttempts: 2,
 		},
 		{
-			name:         "repair ctx cancelled mid-drain: rest of the buffer dropped, never complete",
-			eligible:     []Channel{chA},
-			history:      map[string]gapAPIStep{orchChanIDA: emptyPage},
-			live:         bothLive,
-			cancelDrain:  true,
-			wantComplete: false,
-			wantStored:   nil,
-			wantAttempts: 1,
-		},
-		{
-			name:         "repair ctx cancelled during the last buffered dispatch: buffer empty but event not stored, never complete",
+			name:         "repair ctx cancelled during the last buffered dispatch: the dispatch finishes and the buffer ends empty, but never complete",
 			eligible:     []Channel{chA},
 			history:      map[string]gapAPIStep{orchChanIDA: emptyPage},
 			live:         []string{orchLiveTextX},
 			cancelDrain:  true,
 			wantComplete: false,
-			wantStored:   nil,
+			wantStored:   []string{orchLiveTextX},
 			wantAttempts: 1,
 		},
 	}
@@ -939,9 +956,9 @@ func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 
 				if tc.cancelDrain {
 					cancelRepair()
-				} else {
-					close(rig.held.release)
+					synctest.Wait() // the drain is still in the dispatch: the cancel does not cut it short
 				}
+				close(rig.held.release)
 				synctest.Wait() // pass returned
 
 				if got := rig.repairer.GapRepairComplete(); got != tc.wantComplete {
@@ -959,12 +976,395 @@ func TestGapRepairer_CompleteOnlyAfterBufferedEventsDrained(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
+// bufferedPass — the setup shared by the tests of a reconnect or a
+// closed connection during a pass that has live events buffered.
+// ---------------------------------------------------------------------
+
+type bufferedPass struct {
+	*orchRig
+	events chan<- socketmode.Event
+	// hold1 and hold2 hold pass 1's and the next pass's eligible-channel
+	// List calls.
+	hold1, hold2 chan struct{}
+}
+
+// startBufferedPass builds a rig with channel A eligible, an empty
+// history page for each of two passes, both passes' List calls held
+// and the sink held. It starts Run (on t.Context) and pass 1 (on conn),
+// and returns once pass 1 is parked in the lister with live events X
+// and Y buffered. Call it inside a synctest bubble.
+func startBufferedPass(t *testing.T, conn context.Context) *bufferedPass {
+	t.Helper()
+	hold1, hold2 := make(chan struct{}), make(chan struct{})
+	rig := buildOrchRig(t,
+		withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
+		withListerHolds(hold1, hold2),
+		withHeldSink(),
+	)
+	rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+	rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+
+	events := make(chan socketmode.Event)
+	go rig.repairer.Run(t.Context(), events)
+	rig.repairer.OnConnect(conn)
+	synctest.Wait() // pass 1 parked in the lister
+	pushLiveText(events, orchLiveTextX)
+	pushLiveText(events, orchLiveTextY)
+	synctest.Wait() // Run buffered both events
+	return &bufferedPass{orchRig: rig, events: events, hold1: hold1, hold2: hold2}
+}
+
+// parkDrain lets pass 1 repair and returns once its drain is parked in
+// X's Sink.Emit.
+func (p *bufferedPass) parkDrain(t *testing.T) {
+	t.Helper()
+	close(p.hold1)
+	synctest.Wait() // pass 1 repaired; drain parked in X's Emit
+	if n := p.held.attemptCount(); n != 1 {
+		t.Fatalf("test-setup: drain made %d Sink.Emit calls before parking; want 1", n)
+	}
+}
+
+// ---------------------------------------------------------------------
+// TestGapRepairer_ReconnectDuringPassRepairsAgain — b.xbc. A reconnect
+// (OnConnect) that arrives while a repair pass is in flight, in its
+// repair or its drain, is not ignored: the running pass does not mark
+// GapRepairComplete, one fresh pass runs on the latest reconnect's
+// connection ctx and fetches the gap again, and only its outcome sets
+// the flag. Live events stay buffered while the fresh pass repairs and
+// are dispatched in arrival order once it has.
+//
+// Each case parks pass 1 in the eligible-channel lister, with two live
+// events buffered, or (duringDrain) lets it repair and parks its drain
+// in the first buffered event's Sink.Emit. It then reconnects, on pass
+// 1's own connection ctx (slack-go reconnected inside one tail
+// connection) or on new connection ctxs. With new ones it cancels every
+// earlier connection ctx, as the tail does when a connection ends: pass
+// 1 gives up its repair, or its drain stays in the dispatch in flight,
+// which the cancel does not cut short. It then releases the sink (and,
+// on pass 1's own ctx, the lister), and pass 1 hands over. It checks
+// the flag and the stored events while the fresh pass is parked in the
+// lister, with a third live event pushed, and again once that pass has
+// returned. A fresh pass on a cancelled ctx would give up at once, and
+// the flag would stay false. Runs in a synctest bubble (see the file
+// comment, Waiting).
+// ---------------------------------------------------------------------
+
+func TestGapRepairer_ReconnectDuringPassRepairsAgain(t *testing.T) {
+	t.Parallel()
+
+	xyz := []string{orchLiveTextX, orchLiveTextY, orchLiveTextZ}
+	cases := []struct {
+		name string
+		// duringDrain reconnects while pass 1 drains its buffer instead
+		// of while it repairs.
+		duringDrain bool
+		// newConns is how many new connection ctxs OnConnect fires
+		// with, in turn; 0 reconnects on pass 1's own ctx.
+		newConns int
+		// Stored live events while the fresh pass repairs, and after it.
+		wantMid, wantFinal []string
+	}{
+		{
+			name:      "reconnect on the same connection during the repair",
+			wantFinal: xyz,
+		},
+		{
+			name:      "reconnect on a new connection during the repair, then the old one closes",
+			newConns:  1,
+			wantFinal: xyz,
+		},
+		{
+			name:        "reconnect on the same connection during the drain",
+			duringDrain: true,
+			wantMid:     []string{orchLiveTextX},
+			wantFinal:   xyz,
+		},
+		{
+			name:        "reconnect on a new connection during the drain, then the old one closes: the dispatch in flight finishes",
+			duringDrain: true,
+			newConns:    1,
+			wantMid:     []string{orchLiveTextX},
+			wantFinal:   xyz,
+		},
+		{
+			name:      "two reconnects during the repair, then the earlier connections close: one fresh pass, on the latest",
+			newConns:  2,
+			wantFinal: xyz,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// conns[0] is pass 1's connection; conns[1:] the new ones.
+				conns := make([]context.Context, 1+tc.newConns)
+				closeConns := make([]context.CancelFunc, len(conns))
+				for i := range conns {
+					conns[i], closeConns[i] = context.WithCancel(context.Background())
+					defer closeConns[i]()
+				}
+				p := startBufferedPass(t, conns[0])
+				if tc.duringDrain {
+					p.parkDrain(t)
+				}
+
+				reconnects := conns[1:]
+				if tc.newConns == 0 {
+					reconnects = conns[:1]
+				}
+				for _, c := range reconnects {
+					p.repairer.OnConnect(c)
+				}
+				if p.repairer.GapRepairComplete() {
+					t.Errorf("GapRepairComplete = true right after a reconnect; want false")
+				}
+
+				if tc.newConns > 0 {
+					for _, closeConn := range closeConns[:tc.newConns] {
+						closeConn()
+					}
+					synctest.Wait() // pass 1 gave up its repair, or its drain is still in the dispatch
+				} else if !tc.duringDrain {
+					close(p.hold1)
+				}
+				close(p.held.release)
+				synctest.Wait() // pass 1 ended; the fresh pass parked in the lister
+
+				if n := p.lister.listCalls(); n != 2 {
+					t.Errorf("eligible-channel List calls = %d, want 2 (the reconnect during pass 1 must start one fresh pass)", n)
+				}
+				if p.repairer.GapRepairComplete() {
+					t.Errorf("GapRepairComplete = true while the fresh pass is repairing; want false (pass 1 did not cover the reconnect's gap)")
+				}
+				fetchedBefore := len(p.histAPI.callsFor(orchChanIDA))
+				pushLiveText(p.events, orchLiveTextZ)
+				synctest.Wait() // Run handled the event
+				if got := storedTexts(t, p.sink); !slices.Equal(got, tc.wantMid) {
+					t.Errorf("stored live events while the fresh pass repairs = %q, want %q (live events stay buffered during a repair; a dispatch in flight when its connection closed finishes)", got, tc.wantMid)
+				}
+
+				close(p.hold2)
+				synctest.Wait() // fresh pass returned
+				if got := len(p.histAPI.callsFor(orchChanIDA)) - fetchedBefore; got != 1 {
+					t.Errorf("channel A history calls by the fresh pass = %d, want 1 (the reconnect's gap must be fetched)", got)
+				}
+				if n := p.lister.listCalls(); n != 2 {
+					t.Errorf("eligible-channel List calls after the fresh pass = %d, want 2 (one fresh pass covers every reconnect)", n)
+				}
+				if !p.repairer.GapRepairComplete() {
+					t.Errorf("GapRepairComplete = false after the fresh pass repaired every channel and drained; want true")
+				}
+				if got := storedTexts(t, p.sink); !slices.Equal(got, tc.wantFinal) {
+					t.Errorf("stored live events after the fresh pass = %q, want %q (arrival order)", got, tc.wantFinal)
+				}
+			})
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// TestGapRepairer_ConnectionClosedMidDrainNextConnectRepairs — b.6eo.
+// A pass runs on the tail's per-connection ctx, so an ordinary
+// reconnect cancels it. When the connection closes while the pass
+// drains its buffered live events, the dispatch in flight is not cut
+// short: it finishes, or fails once it has run for
+// drainDispatchTimeout (logged, not retried), and Wait returns once it
+// has. The pass then ends without success, keeping the rest of the
+// buffer, and must not wedge the repairer: a live event that arrives
+// before the next connect queues behind the undrained ones instead of
+// overtaking them, the next OnConnect starts a fresh pass that fetches
+// the gap, and once that pass has repaired, the undrained and later
+// live events are dispatched in arrival order and GapRepairComplete
+// turns true. Runs in a synctest bubble (see the file comment,
+// Waiting); the time-out case moves the bubble's fake clock by
+// drainDispatchTimeout.
+// ---------------------------------------------------------------------
+
+func TestGapRepairer_ConnectionClosedMidDrainNextConnectRepairs(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		// timeout leaves the sink held until the dispatch in flight has
+		// run out of time, instead of releasing it.
+		timeout bool
+		// Stored live events once pass 1 has returned, and after pass 2.
+		wantPass1, wantFinal []string
+	}{
+		{
+			name:      "the dispatch in flight finishes",
+			wantPass1: []string{orchLiveTextX},
+			wantFinal: []string{orchLiveTextX, orchLiveTextY, orchLiveTextW, orchLiveTextZ},
+		},
+		{
+			name:      "the dispatch in flight runs out of time: logged, not retried",
+			timeout:   true,
+			wantFinal: []string{orchLiveTextY, orchLiveTextW, orchLiveTextZ},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				conn1, closeConn1 := context.WithCancel(context.Background())
+				defer closeConn1()
+				conn2, closeConn2 := context.WithCancel(context.Background())
+				defer closeConn2()
+				p := startBufferedPass(t, conn1)
+				p.parkDrain(t)
+				waited := make(chan struct{})
+				go func() {
+					p.repairer.Wait()
+					close(waited)
+				}()
+				waitReturned := func() bool {
+					select {
+					case <-waited:
+						return true
+					default:
+						return false
+					}
+				}
+
+				closeConn1()
+				synctest.Wait() // the drain is still in X's dispatch: the close does not cut it short
+				if waitReturned() {
+					t.Errorf("Wait returned right after the connection closed mid-drain; want it to block while the dispatch in flight runs")
+				}
+				if tc.timeout {
+					time.Sleep(drainDispatchTimeout)
+				} else {
+					close(p.held.release)
+				}
+				synctest.Wait() // pass 1 returned, then Wait
+				if !waitReturned() {
+					t.Errorf("Wait still blocked once the dispatch in flight finished or ran out of time; want it to return")
+				}
+				if tc.timeout && !bytes.Contains(p.log.Bytes(), []byte(context.DeadlineExceeded.Error())) {
+					t.Errorf("log does not report the dispatch that ran out of time (%q); got %q", context.DeadlineExceeded, p.log.String())
+				}
+				if p.repairer.GapRepairComplete() {
+					t.Errorf("GapRepairComplete = true after the connection closed mid-drain; want false")
+				}
+				if got := storedTexts(t, p.sink); !slices.Equal(got, tc.wantPass1) {
+					t.Errorf("stored live events once pass 1 returned = %q, want %q", got, tc.wantPass1)
+				}
+
+				if tc.timeout {
+					close(p.held.release) // let the later dispatches through
+				}
+				pushLiveText(p.events, orchLiveTextW)
+				synctest.Wait() // Run handled the event
+				if n := p.held.attemptCount(); n != 1 {
+					t.Errorf("Sink.Emit calls = %d after pass 1 returned and a live event arrived, want 1 (the closed pass must drain no further, and the event must queue behind the undrained one, not overtake it)", n)
+				}
+
+				p.repairer.OnConnect(conn2)
+				synctest.Wait() // pass 2 parked in the lister
+				if n := p.lister.listCalls(); n != 2 {
+					t.Errorf("eligible-channel List calls = %d, want 2 (the next connect must start a fresh pass)", n)
+				}
+				pushLiveText(p.events, orchLiveTextZ)
+				synctest.Wait() // Run handled the event
+				if got := storedTexts(t, p.sink); !slices.Equal(got, tc.wantPass1) {
+					t.Errorf("stored live events while pass 2 repairs = %q, want %q (live events stay buffered during a repair)", got, tc.wantPass1)
+				}
+
+				close(p.hold2)
+				synctest.Wait() // pass 2 returned
+				if got := len(p.histAPI.callsFor(orchChanIDA)); got != 2 {
+					t.Errorf("channel A history calls = %d, want 2 (pass 2 must fetch the gap)", got)
+				}
+				if !p.repairer.GapRepairComplete() {
+					t.Errorf("GapRepairComplete = false after the next connect's pass repaired every channel and drained; want true")
+				}
+				if got := storedTexts(t, p.sink); !slices.Equal(got, tc.wantFinal) {
+					t.Errorf("stored live events after pass 2 = %q, want %q (arrival order)", got, tc.wantFinal)
+				}
+			})
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// TestGapRepairer_ReconnectDuringHandedOverPassRepairsAgain — b.xbc,
+// b.6eo. A pass handed over to a reconnect runs like a pass OnConnect
+// started: a live event that arrives while it repairs stays buffered,
+// even when the pass before it left nothing buffered, and a further
+// reconnect during it hands over again, rather than starting a second
+// repair goroutine or being lost with `repairing` left set. Pass 1 has
+// no live events; a reconnect while it repairs hands over to pass 2
+// with an empty buffer; a live event pushed while pass 2 repairs is not
+// stored; a second reconnect while pass 2 repairs hands over to pass 3,
+// which repairs, dispatches the event and sets GapRepairComplete. Runs
+// in a synctest bubble (see the file comment, Waiting).
+// ---------------------------------------------------------------------
+
+func TestGapRepairer_ReconnectDuringHandedOverPassRepairsAgain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		hold1, hold2 := make(chan struct{}), make(chan struct{})
+		rig := buildOrchRig(t,
+			withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
+			withListerHolds(hold1, hold2),
+		)
+		for range 3 {
+			rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
+		}
+		events := make(chan socketmode.Event)
+		go rig.repairer.Run(t.Context(), events)
+		conn, closeConn := context.WithCancel(context.Background())
+		defer closeConn()
+
+		rig.repairer.OnConnect(conn)
+		synctest.Wait() // pass 1 parked in the lister, nothing buffered
+		rig.repairer.OnConnect(conn)
+		close(hold1)
+		synctest.Wait() // pass 1 repaired and handed over; pass 2 parked in the lister
+		if n := rig.lister.listCalls(); n != 2 {
+			t.Errorf("eligible-channel List calls = %d, want 2 (the reconnect during pass 1 must start one fresh pass)", n)
+		}
+		pushLiveText(events, orchLiveTextX)
+		synctest.Wait() // Run handled the event
+		if got := storedTexts(t, rig.sink); len(got) != 0 {
+			t.Errorf("stored live events while the handed-over pass repairs = %q, want none (live events stay buffered during a repair, even with nothing buffered before)", got)
+		}
+
+		rig.repairer.OnConnect(conn)
+		synctest.Wait() // the reconnect is recorded; pass 2 still parked
+		if n := rig.lister.listCalls(); n != 2 {
+			t.Errorf("eligible-channel List calls = %d while pass 2 repairs, want 2 (a reconnect during it must not start a second repair goroutine)", n)
+		}
+		close(hold2)
+		synctest.Wait() // pass 2 handed over; pass 3 repaired, drained and returned
+		if n := rig.lister.listCalls(); n != 3 {
+			t.Errorf("eligible-channel List calls = %d, want 3 (the reconnect during the handed-over pass must start one more fresh pass)", n)
+		}
+		if got := len(rig.histAPI.callsFor(orchChanIDA)); got != 3 {
+			t.Errorf("channel A history calls = %d, want 3 (one per pass)", got)
+		}
+		if got, want := storedTexts(t, rig.sink), []string{orchLiveTextX}; !slices.Equal(got, want) {
+			t.Errorf("stored live events after the last pass = %q, want %q", got, want)
+		}
+		if !rig.repairer.GapRepairComplete() {
+			t.Errorf("GapRepairComplete = false after the last pass repaired every channel and drained; want true")
+		}
+	})
+}
+
+// ---------------------------------------------------------------------
 // TestGapRepairer_WaitBlocksUntilPassReturns — b.6d6. A repair pass
 // writes into the store, so serve calls Wait before closing it. With a
 // pass parked in its store write (the Sink.Emit of a gap-repaired
 // message), Wait blocks; it returns only once the pass has returned,
 // after the write landed and the pass's outcome is final, or after the
-// pass gave up on its cancelled connection ctx. With no pass started it
+// pass gave up on its cancelled connection ctx. After a reconnect while
+// the pass is parked (b.xbc), it also blocks while the fresh pass the
+// parked one handed over to is in flight. With no pass started it
 // returns at once. Runs in a synctest bubble (see the file comment,
 // Waiting).
 // ---------------------------------------------------------------------
@@ -980,6 +1380,10 @@ func TestGapRepairer_WaitBlocksUntilPassReturns(t *testing.T) {
 		// cancelPass ends the parked pass by cancelling its connection
 		// ctx instead of letting its store write through.
 		cancelPass bool
+		// reconnect fires OnConnect again on the same connection ctx
+		// while the pass is parked, so once its write lands it hands
+		// over to a fresh pass, which parks in the lister.
+		reconnect bool
 		// What Wait's caller sees right after Wait returns.
 		wantStored   int
 		wantComplete bool
@@ -998,17 +1402,28 @@ func TestGapRepairer_WaitBlocksUntilPassReturns(t *testing.T) {
 			connect:    true,
 			cancelPass: true,
 		},
+		{
+			name:         "reconnect while the pass is parked in its store write: returns once the fresh pass it handed over to returned",
+			connect:      true,
+			reconnect:    true,
+			wantStored:   1,
+			wantComplete: true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
+				freshPassHold := make(chan struct{})
 				rig := buildOrchRig(t,
 					withEligible(Channel{ID: orchChanIDA, Name: orchChanNameA, Kind: KindPublicChannel}),
 					withHeldSink(),
+					withListerHolds(nil, freshPassHold),
 				)
 				rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(page, false, "")})
+				// Nothing new for a fresh pass after a reconnect.
+				rig.histAPI.push(orchChanIDA, gapAPIStep{resp: gapResp(nil, false, "")})
 				connCtx, cancelConn := context.WithCancel(context.Background())
 				defer cancelConn()
 
@@ -1017,6 +1432,9 @@ func TestGapRepairer_WaitBlocksUntilPassReturns(t *testing.T) {
 					synctest.Wait() // pass parked in its store write
 					if n := rig.held.attemptCount(); n != 1 {
 						t.Fatalf("test-setup: the repair pass made %d Sink.Emit calls before parking; want 1 (its gap-repaired message)", n)
+					}
+					if tc.reconnect {
+						rig.repairer.OnConnect(connCtx)
 					}
 				}
 
@@ -1042,7 +1460,16 @@ func TestGapRepairer_WaitBlocksUntilPassReturns(t *testing.T) {
 					} else {
 						close(rig.held.release)
 					}
-					synctest.Wait() // pass returned, then Wait
+					synctest.Wait() // pass returned, then Wait; after a reconnect, the fresh pass parked in the lister
+					if tc.reconnect {
+						select {
+						case <-returned:
+							t.Fatalf("Wait returned while the fresh pass a reconnect handed over to was parked in the lister; want it to block until that pass returns")
+						default:
+						}
+						close(freshPassHold)
+						synctest.Wait() // fresh pass returned, then Wait
+					}
 				}
 
 				var got atReturn

@@ -12,7 +12,8 @@ package slack
 //
 //   1. Tail.OnConnect fires → GapRepairer.OnConnect signals the
 //      buffer gate to start buffering live events (D4) and launches
-//      a repair goroutine.
+//      a repair goroutine (or, with a pass already running, records
+//      a pending reconnect; see Pass lifecycle).
 //   2. Repair goroutine enumerates eligible channels: every channel
 //      with a stored HWM UNION every bot-visible channel lacking one
 //      (amended D3).
@@ -27,32 +28,80 @@ package slack
 //      flip GapRepairComplete() to true (only if EVERY channel
 //      repaired successfully — a single failure keeps the composite
 //      health signal red until the next (re)connect's repair
-//      succeeds). If ctx is cancelled during the drain (shutdown),
-//      the remaining buffered events are dropped, the flag is never
-//      flipped true (not even when the cancel lands during the last
-//      dispatch), and `repairing` is left set; the next serve start's
-//      first connect runs a fresh repair from the stored HWMs.
+//      succeeds).
+//
+// # Pass lifecycle
+//
+// The ctx a pass runs on is the tail's per-connection context, so it
+// is cancelled by every reconnect as well as by shutdown. One repair
+// goroutine runs at a time; under the lock (see GapRepairer.mu) a
+// pass ends in one of three ways:
+//
+//   - Hand-over (b.xbc). An OnConnect that arrives while a pass runs,
+//     during its repair or its drain, records its ctx as the pending
+//     reconnect (the latest one wins) and stores gapComplete=false.
+//     The running pass never marks success while a reconnect is
+//     pending: it checks once its repair is done and before each
+//     drained event, and on seeing one it stops and the same
+//     goroutine starts a fresh pass on the pending ctx. `repairing`
+//     stays true and the undrained buffer stays in place, so the
+//     fresh pass drains it, in arrival order, once it has repaired
+//     the new gap.
+//   - Connection gone (b.6eo). ctx is cancelled and no reconnect is
+//     pending: a reconnect that has not connected yet, or shutdown.
+//     The pass clears `repairing`, so the next OnConnect starts a
+//     fresh pass, and does not mark success (not even when the cancel
+//     lands during the last dispatch, since the closed connection
+//     opened a gap no pass has fetched yet). The undrained buffer is KEPT:
+//     Run keeps appending behind it (see Buffering) and the next
+//     pass drains all of it once it has repaired. Little is appended
+//     meanwhile: the tail's backlog from the old connection and
+//     connection-lifecycle events, since Slack events flow only on a
+//     connection and every connection fires OnConnect (starting the
+//     next pass) before its first Slack event reaches Run. On
+//     shutdown no next pass comes and the buffer is discarded with
+//     the process; the next serve start's first pass refetches what
+//     it can from the stored HWMs (live dispatch never advances an
+//     HWM). Keeping it rather than dropping it matters for
+//     reconnects: gap repair cannot recover an edit or delete of a
+//     message older than the HWM (docs/architecture/ingester.md
+//     §4.8).
+//   - Done. ctx is live, no reconnect is pending, the buffer is
+//     empty: clear `repairing` and, if every channel repaired, set
+//     gapComplete.
+//
+// The pass decides between these under the lock, before each drained
+// event, never during one: a buffered event whose dispatch is under
+// way when ctx is cancelled is not cut short but finishes, within
+// drainDispatchTimeout, before the pass hands over or ends. So a
+// reconnect during the drain loses none of the buffer, and a shutdown
+// loses only the events not yet popped (see finishRepair).
+//
+// So gapComplete turns true only after a pass that started after the
+// latest connect repaired every channel and drained the buffer with
+// its ctx live.
 //
 // # Buffering (D4)
 //
 // GapRepairer.Run replaces the previous serve wiring of
-// Dispatcher.Run(ctx, tail.Events()). Run drains tail.Events into a
-// slice while `repairing` is true and hands it to Dispatcher.
-// DispatchEvent otherwise. The lock is held only across the
-// buffer-append / flag-read — never across a dispatch call — so the
-// hot path stays uncontended.
+// Dispatcher.Run(ctx, tail.Events()). Run appends each event from
+// tail.Events to the buffered slice while a pass is running or the
+// buffer is non-empty, and hands it to Dispatcher.DispatchEvent
+// otherwise. The lock is held only across the buffer-append /
+// flag-read — never across a dispatch call — so the hot path stays
+// uncontended.
 //
-// The drain (finishRepair) is a snapshot-and-clear loop. Under the
-// lock it takes the buffered slice and clears it; it then RELEASES
-// the lock and dispatches that batch, so Run keeps appending (with
-// `repairing` still true) to a fresh buffer meanwhile; then it
-// re-takes the lock and repeats. Only when a snapshot under the lock
-// finds the buffer empty does it clear `repairing` (and, after a
-// successful pass with ctx still live, set gapComplete), in that same
-// critical section.
-// So no event that arrived during repair is dispatched by Run ahead
-// of an earlier buffered one, and no event can slip between the last
-// empty check and `repairing` going false.
+// The drain (finishRepair) takes one event at a time: under the lock
+// it checks for a pending reconnect and a cancelled ctx, then pops
+// the oldest buffered event; it RELEASES the lock and dispatches it
+// (detached from ctx's cancellation, bounded by drainDispatchTimeout),
+// so Run keeps appending meanwhile; then it re-takes the lock and
+// repeats. Only when it finds the buffer empty under the lock does it
+// clear `repairing` (and set gapComplete), in that same critical
+// section. So no buffered event is dispatched ahead of an earlier
+// one, by the drain or by Run, no event can slip between the last
+// empty check and `repairing` going false, and Run's own dispatch
+// never interleaves with a drain.
 //
 // # Per-channel isolation
 //
@@ -172,15 +221,26 @@ type GapRepairer struct {
 	// polling path.
 	gapComplete atomic.Bool
 
-	// mu guards `repairing` and the `buffered` slice. Held only for
-	// short critical sections: append-one-event on the Run hot path,
-	// snapshot-and-clear on the drain path.
-	mu        sync.Mutex
+	// mu guards `repairing`, `pending` and the `buffered` slice. Held
+	// only for short critical sections: append-one-event on the Run
+	// hot path, start-or-record in OnConnect, and pop-one-event or
+	// end-the-pass on the drain path. See the file comment, Pass
+	// lifecycle.
+	mu sync.Mutex
+	// repairing is true while the repair goroutine runs a pass,
+	// including the passes it runs after a hand-over.
 	repairing bool
-	buffered  []socketmode.Event
+	// pending is the connection ctx of the latest OnConnect that
+	// arrived while a pass was running; nil when none.
+	pending context.Context
+	// buffered holds, in arrival order, the live events Run received
+	// while a pass was running or while earlier ones were still
+	// buffered.
+	buffered []socketmode.Event
 
 	// passes counts the repair goroutines OnConnect started that have
-	// not yet returned; Wait blocks on it.
+	// not yet returned; Wait blocks on it. A goroutine runs every pass
+	// handed over to it before it returns.
 	passes sync.WaitGroup
 }
 
@@ -229,47 +289,62 @@ func (r *GapRepairer) GapRepairComplete() bool {
 	return r.gapComplete.Load()
 }
 
-// OnConnect is the hook to install on Tail.OnConnect. It flips the
-// repairing flag and gapComplete=false, then launches the repair
-// goroutine so the tail's event-consumer goroutine can return
-// immediately (the tail runs OnConnect synchronously on its event
-// goroutine).
+// OnConnect is the hook to install on Tail.OnConnect. ctx is the new
+// connection's context. OnConnect stores gapComplete=false, since the
+// gap before this connect is not repaired yet, and makes sure a pass
+// that starts after this connect will run on ctx. It never blocks:
+// the tail runs OnConnect synchronously on its event goroutine.
 //
-// Concurrency: if OnConnect fires while a prior repair is still
-// running (a rapid disconnect/reconnect cycle), the new call short-
-// circuits — the outstanding repair continues; it will drain the
-// buffer and flip gapComplete based on its own outcome. A subsequent
-// reconnect will trigger a fresh repair.
+// With no pass running, it sets `repairing` and launches the repair
+// goroutine on ctx. With a pass running (a reconnect during its
+// repair or its drain), it records ctx as the pending reconnect,
+// replacing any earlier one; the running pass then hands over to a
+// fresh pass on ctx instead of marking success. One fresh pass covers
+// every reconnect recorded meanwhile, since each pass fetches every
+// channel from its stored HWM. See the file comment, Pass lifecycle.
 func (r *GapRepairer) OnConnect(ctx context.Context) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gapComplete.Store(false)
 	if r.repairing {
-		// A prior repair is still in flight — do not start a second
-		// one. The in-flight repair's outcome will govern gapComplete
-		// for this connect cycle too. This is the "rapid reconnect
-		// window" defensive case; steady state is one OnConnect per
-		// connect.
-		r.mu.Unlock()
+		r.pending = ctx
 		return
 	}
 	r.repairing = true
-	r.gapComplete.Store(false)
-	r.mu.Unlock()
 	r.passes.Add(1)
-	go func() {
-		defer r.passes.Done()
-		r.runRepair(ctx)
-	}()
+	go r.repairLoop(ctx)
 }
 
-// Wait blocks until every repair pass OnConnect started has returned.
-// A pass writes into the store, so serve waits here before closing
-// it. Call Wait only after Tail.Run has returned: the tail calls
-// OnConnect only from inside Run, so no pass can start during the
-// wait. A pass stops early once its ctx (the tail's connection
-// context) is cancelled.
+// repairLoop is the repair goroutine. It runs a pass on ctx (runRepair,
+// then finishRepair), then, for as long as a pass ends by handing over
+// to a pending reconnect, a fresh pass on that reconnect's ctx.
+// Running the handed-over passes here keeps them inside the passes
+// count OnConnect added, so Wait covers them without a passes.Add that
+// could race Wait.
+func (r *GapRepairer) repairLoop(ctx context.Context) {
+	defer r.passes.Done()
+	for {
+		succeeded := r.runRepair(ctx)
+		if ctx = r.finishRepair(ctx, succeeded); ctx == nil {
+			return
+		}
+	}
+}
+
+// Wait blocks until every repair pass OnConnect started has returned,
+// including the passes handed over to a reconnect. A pass writes into
+// the store, so serve waits here before closing it. Call Wait only
+// after Tail.Run has returned: the tail calls OnConnect only from
+// inside Run, so no repair goroutine starts and no reconnect is
+// recorded during the wait (a reconnect recorded earlier runs on the
+// goroutine already counted). A pass stops early once its ctx (the
+// tail's connection context) is cancelled, and Tail.Run cancels
+// every connection context before it returns; a buffered event whose
+// dispatch is under way then finishes first, within
+// drainDispatchTimeout.
 func (r *GapRepairer) Wait() {
 	if r == nil {
 		return
@@ -277,11 +352,11 @@ func (r *GapRepairer) Wait() {
 	r.passes.Wait()
 }
 
-// Run consumes tail events, buffering while a repair is in flight
-// and dispatching otherwise. Replaces the previous
-// Dispatcher.Run(ctx, tail.Events()) wiring — the repairer owns event
-// routing so the D4 "no live event dispatched during repair" rule
-// can be enforced.
+// Run consumes tail events, buffering while a repair is in flight or
+// earlier events are still buffered, and dispatching otherwise.
+// Replaces the previous Dispatcher.Run(ctx, tail.Events()) wiring —
+// the repairer owns event routing so the D4 "no live event
+// dispatched during repair" rule can be enforced.
 //
 // Terminates when events closes (Tail.Run's exit) or ctx cancels.
 func (r *GapRepairer) Run(ctx context.Context, events <-chan socketmode.Event) {
@@ -294,7 +369,7 @@ func (r *GapRepairer) Run(ctx context.Context, events <-chan socketmode.Event) {
 				return
 			}
 			r.mu.Lock()
-			if r.repairing {
+			if r.repairing || len(r.buffered) > 0 {
 				r.buffered = append(r.buffered, ev)
 				r.mu.Unlock()
 				continue
@@ -307,18 +382,15 @@ func (r *GapRepairer) Run(ctx context.Context, events <-chan socketmode.Event) {
 	}
 }
 
-// runRepair is the actual per-(re)connect worker. Enumerates
-// eligible channels, fetches + reconciles each, advances HWMs on
-// success, drains the buffer, and flips gapComplete.
+// runRepair is the repair half of one pass: enumerates eligible
+// channels, fetches + reconciles each, and advances HWMs on success.
+// It reports whether every channel repaired.
 //
-// A successful pass only records succeeded=true here; the deferred
-// finishRepair flips gapComplete after the buffered live events have
-// been dispatched, so GapRepairComplete() never reads true while the
-// drain is still running.
-func (r *GapRepairer) runRepair(ctx context.Context) {
-	succeeded := false
-	defer func() { r.finishRepair(ctx, succeeded) }()
-
+// A successful pass only reports true here; finishRepair, which
+// repairLoop runs next, flips gapComplete after the buffered live
+// events have been dispatched, so GapRepairComplete() never reads
+// true while the drain is still running.
+func (r *GapRepairer) runRepair(ctx context.Context) bool {
 	eligible, err := r.buildEligible(ctx)
 	if err != nil {
 		fmt.Fprintf(r.logSink, "slack gaprepair: enumerate eligible channels: %v\n", err)
@@ -327,7 +399,7 @@ func (r *GapRepairer) runRepair(ctx context.Context) {
 		// false and the composite health signal reports unhealthy
 		// until a retry succeeds.
 		r.markFailed()
-		return
+		return false
 	}
 	if len(eligible) == 0 {
 		// Vacuously successful repair: zero eligible channels means
@@ -338,23 +410,22 @@ func (r *GapRepairer) runRepair(ctx context.Context) {
 		// invited nowhere, or every visible channel is on the
 		// disallow list). Without this the signal would be stuck red
 		// forever, blocking any downstream E14 readiness check.
-		// finishRepair still runs via defer to drain buffered live
-		// events, flip gapComplete, and clear the repairing flag.
+		// finishRepair still runs next to drain buffered live events
+		// and end the pass.
 		fmt.Fprintln(r.logSink, "slack gaprepair: no eligible channels")
-		succeeded = true
-		return
+		return true
 	}
 
 	allOK := true
 	for _, ch := range eligible {
 		if err := ctx.Err(); err != nil {
-			// Shutdown during repair — do NOT declare success. Leave
-			// gapComplete false so the next serve start's first
-			// connect drives repair to completion before health goes
-			// green.
+			// The connection ended (a reconnect or shutdown) during
+			// repair — do NOT declare success. gapComplete stays false
+			// until the next connect's pass, here or after the next
+			// serve start, repairs from the HWMs this pass left.
 			fmt.Fprintf(r.logSink, "slack gaprepair: cancelled: %v\n", err)
 			r.markFailed()
-			return
+			return false
 		}
 		if err := r.repairChannel(ctx, ch); err != nil {
 			// Per-channel isolation: log and keep going. HWM is left
@@ -365,11 +436,10 @@ func (r *GapRepairer) runRepair(ctx context.Context) {
 			allOK = false
 		}
 	}
-	if allOK {
-		succeeded = true
-	} else {
+	if !allOK {
 		r.markFailed()
 	}
+	return allOK
 }
 
 // repairChannel handles one channel end-to-end: fetch, reconcile,
@@ -497,56 +567,111 @@ func (r *GapRepairer) buildEligible(ctx context.Context) ([]Channel, error) {
 	return out, nil
 }
 
-// finishRepair is the deferred drain-and-flip run at the end of
-// runRepair. Under the lock: snapshot the buffered slice, clear it,
-// release the lock, dispatch the snapshot, re-acquire, and loop until
-// the snapshot is empty inside the same lock — then, if the pass
-// succeeded, flip gapComplete true, and flip repairing to false. This
-// preserves the D4 invariant: no event that arrived during repair is
-// dispatched before every earlier-arriving event, and no event
-// dispatched by the caller's live Run() interleaves with the drain
-// (Run.append and finishRepair.snapshot share the same mutex).
+// finishRepair is the drain-and-end half of a pass, run after
+// runRepair. It returns the ctx of the pass to run next, or nil. Each
+// round takes the lock and, in this order:
+//
+//   - a reconnect is pending: take it (clear `pending`) and return its
+//     ctx, leaving `repairing` set and the buffer in place for the
+//     next pass. No success: this pass did not cover that connect.
+//   - ctx is cancelled (the connection is gone and no reconnect is
+//     pending yet, or shutdown): clear `repairing` and return nil,
+//     leaving the buffer for the next pass. No success, not even with
+//     the buffer empty when the cancel landed during the last
+//     dispatch: the closed connection opened a gap no pass has
+//     fetched yet.
+//   - the buffer is empty: set gapComplete if the pass succeeded,
+//     clear `repairing`, return nil.
+//   - otherwise pop the oldest buffered event, release the lock,
+//     dispatch it (dispatchBuffered), and go round again.
+//
+// This preserves the D4 invariant: no buffered event is dispatched
+// before an earlier-arriving one, and no event dispatched by Run
+// interleaves with the drain (Run's append and the drain's pop share
+// the mutex, and Run buffers while `repairing` is set or the buffer
+// is non-empty). The dispatch of a popped event is not cut short when
+// ctx is cancelled: it runs to completion, bounded by
+// drainDispatchTimeout, and the next round's checks then hand over or
+// stop. So a reconnect or shutdown during the drain costs at most
+// that bound in delay, not the event in flight.
 //
 // gapComplete is set in the same critical section that clears
-// repairing, so a following OnConnect (which takes the lock, sees
-// repairing=false and stores gapComplete=false) cannot be overwritten
-// by this pass's late success. A drain cut short by ctx cancellation
-// drops the remaining buffered events, so it never marks success.
-// Success is also withheld when ctx is cancelled during the final
-// dispatch: that event may not have been stored even though the
-// buffer is empty.
-func (r *GapRepairer) finishRepair(ctx context.Context, succeeded bool) {
+// repairing, after seeing no pending reconnect, so an OnConnect
+// (which takes the lock and stores gapComplete=false) cannot be
+// overwritten by this pass's late success.
+func (r *GapRepairer) finishRepair(ctx context.Context, succeeded bool) context.Context {
 	for {
 		r.mu.Lock()
+		if next := r.pending; next != nil {
+			r.pending = nil
+			r.mu.Unlock()
+			fmt.Fprintln(r.logSink, "slack gaprepair: reconnected during the repair pass; repairing again")
+			return next
+		}
+		if ctx.Err() != nil {
+			r.repairing = false
+			left := len(r.buffered)
+			r.mu.Unlock()
+			if left > 0 {
+				fmt.Fprintf(r.logSink, "slack gaprepair: connection closed during the repair pass; %d buffered live events wait for the next pass\n", left)
+			}
+			return nil
+		}
 		if len(r.buffered) == 0 {
-			if succeeded && ctx.Err() == nil {
+			if succeeded {
 				r.markSuccess()
 			}
 			r.repairing = false
+			r.buffered = nil
 			r.mu.Unlock()
-			return
+			return nil
 		}
-		batch := r.buffered
-		r.buffered = nil
+		ev := r.buffered[0]
+		r.buffered[0] = socketmode.Event{} // release the popped event's payload
+		r.buffered = r.buffered[1:]
 		r.mu.Unlock()
-		for _, ev := range batch {
-			if ctx.Err() != nil {
-				// Drop remaining buffered events on shutdown; the
-				// tail will disconnect and the next serve start's
-				// first connect will drive a fresh repair from
-				// current HWMs, catching whatever we dropped here.
-				return
-			}
-			if err := r.dispatcher.DispatchEvent(ctx, ev); err != nil {
-				fmt.Fprintln(r.logSink, err.Error())
-			}
-		}
+		r.dispatchBuffered(ctx, ev)
+	}
+}
+
+// drainDispatchTimeout bounds the dispatch of one buffered live event
+// by finishRepair (dispatchBuffered). The dispatch makes at most one
+// Slack Web API call, a conversations.info lookup on a resolver cache
+// miss, plus a local store write that waits at most store.BusyTimeout
+// (5 s) for SQLite's write lock. 10 s matches SlackWorkspaceProbeTimeout
+// in cmd/recall, the bound serve already puts on a single Web API call
+// through the same bot-token client, and keeps the wait for a drain
+// that a shutdown interrupts well inside serve's 30 s shutdown grace.
+const drainDispatchTimeout = 10 * time.Second
+
+// dispatchBuffered dispatches one event popped from the buffer, on a
+// ctx detached from ctx's cancellation: the connection closing (a
+// reconnect or shutdown) while the event is in flight does not cut it
+// short. The buffer is kept across reconnects so that its events are
+// not lost (file comment, Pass lifecycle); cutting short the one in
+// flight would lose it all the same, since with a cancelled ctx the
+// channel lookup fails, which drops an event whose payload lacks the
+// channel type, or the store write fails.
+//
+// drainDispatchTimeout bounds the dispatch instead, from the moment it
+// starts and whether or not ctx is cancelled meanwhile, so a hung
+// Slack call cannot hold up the drain, a hand-over or Wait for longer
+// than that. A dispatch that runs out of time fails like any other
+// dispatch error: logged, not retried. finishRepair checks ctx under
+// the lock once the dispatch returns, so a cancelled ctx still stops
+// the drain before the next event.
+func (r *GapRepairer) dispatchBuffered(ctx context.Context, ev socketmode.Event) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainDispatchTimeout)
+	defer cancel()
+	if err := r.dispatcher.DispatchEvent(dctx, ev); err != nil {
+		fmt.Fprintln(r.logSink, err.Error())
 	}
 }
 
 // markSuccess flips gapComplete true. Called only from finishRepair,
 // under r.mu, after every eligible channel repaired successfully AND
-// the buffered live events have been drained with ctx still live.
+// the buffered live events have been drained with ctx still live and
+// no reconnect pending.
 func (r *GapRepairer) markSuccess() { r.gapComplete.Store(true) }
 
 // markFailed keeps gapComplete false. Named for symmetry with
