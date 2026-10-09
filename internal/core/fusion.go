@@ -3,7 +3,7 @@ package core
 // Reciprocal-rank fusion (RRF) for the hybrid retrieval mode
 // (SR-5.1 hybrid). This file is the PURE algorithmic piece the hybrid
 // dispatch branch calls between the two existing retrieval legs
-// (querySemantic + queryLexical). By construction it performs no I/O:
+// (semanticLeg + lexicalLeg). By construction it performs no I/O:
 // no store touch, no embedder call, no filter evaluation. Its whole
 // contract is
 //

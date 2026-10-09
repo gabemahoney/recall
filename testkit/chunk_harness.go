@@ -4,8 +4,8 @@ package testkit
 //
 // The seed corpus enqueues one pending_chunk row per ingested new_item.
 // The chunker worker rewrites those rows into `chunks` table entries
-// that internal/core's chunkifyEnvelopes then reads via
-// store.ChunksForItems. Until the drain runs, the chunks table is
+// that internal/core's chunkify fold then reads via
+// store.ReadChunkifySnapshot. Until the drain runs, the chunks table is
 // empty and every query behaves as if no item belonged to any chunk —
 // silently defeating the chunk-envelope contract this Epic exists to
 // prove.

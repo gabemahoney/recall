@@ -536,11 +536,10 @@ func driveBattery(t *testing.T, ctx context.Context, sw *neverExposedSweep, v ne
 		if err != nil {
 			t.Fatalf("pick port: %v", err)
 		}
-		// An unknown command fails before --state-dir is parsed, so its
-		// invocation_log row resolves the state directory from the
-		// environment: pin it to this deployment's, never the default.
+		// SpawnStandaloneCLI passes --state-dir srv.StateDir, so every
+		// rejection's invocation_log row, an unknown command's included,
+		// lands in this deployment's state directory (counted below).
 		env := append(append([]string(nil), srv.Env...),
-			config.StateDirEnvVar+"="+srv.StateDir,
 			v.callerVar+"="+d.fileSecret.Reveal())
 		rejections := []struct {
 			name string

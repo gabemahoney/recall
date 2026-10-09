@@ -95,7 +95,7 @@ func (req QueryRequest) hasText() bool {
 //   - No text → browse (any user-supplied mode is ignored; the browse
 //     path is byte-identical to E1).
 //   - Text + Unspecified → semantic (SR-5.1's default). E3 landed the
-//     semantic execution path (querySemantic), so this dispatches to
+//     semantic execution path (semanticLeg), so this dispatches to
 //     the real semantic mode. E4 lands hybrid (fuseRRF blend of
 //     semantic + lexical).
 //   - Text + explicit mode → that mode.
@@ -213,7 +213,7 @@ func (c queryConfig) queryLoggingEnabled() bool { return !c.loggingDisabled }
 // WithEmbedder injects the Embedder used by semantic dispatch. Non-
 // semantic modes never dereference it, so browse/lexical callers may
 // omit this option. Semantic dispatch without an embedder returns a
-// typed error rather than dialing a default (see querySemantic).
+// typed error rather than dialing a default (see newSemanticLeg).
 //
 // This is the "constructor option" seam the E3 unit tier uses to
 // inject the deterministic fake embedder; the CLI wires the TEI client
@@ -296,10 +296,10 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 //
 // Dispatch (SR-5.1): resolveMode picks the effective mode from
 // (req.Text, req.Mode). Browse is newest-first with a stable item-ID
-// tiebreak. Lexical dispatches to queryLexical. Semantic dispatches to
-// querySemantic. Hybrid dispatches to queryHybrid which runs BOTH
-// legs against the shared filtered population and RRF-fuses their
-// ranked outputs (SR-5.1 hybrid; fusion is core-internal per SR-7.1).
+// tiebreak. Lexical ranks through lexicalLeg, semantic through
+// semanticLeg, and hybrid through hybridLegs, which runs BOTH legs
+// against the shared filtered population and RRF-fuses their ranked
+// outputs (SR-5.1 hybrid; fusion is core-internal per SR-7.1).
 //
 // vis is the required visibility decision (visibility.go). The zero
 // Visibility fails closed with *MissingVisibilityError after the access
@@ -389,24 +389,8 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	if err != nil {
 		return nil, err
 	}
-	var (
-		envs []coretype.Envelope
-		derr error
-	)
-	// queryVec captures the query embedding vector produced by the semantic
-	// leg so the chunk semantic leg below can reuse it without a second
-	// EmbedOne call (SR-9 single-embed invariant). Nil when no embed
-	// occurred (lexical mode, trivial-empty filter, empty candidate set).
-	var queryVec []float32
-	// passingIDs captures the item semantic leg's filtered candidate
-	// population (every item passing all active filters) so the direct
-	// chunk legs' constituent restriction can reuse it rather than
-	// re-scanning. Nil when that leg did not resolve it (lexical mode,
-	// trivial-empty filter).
-	var passingIDs []int64
 
-	switch mode {
-	case coretype.RetrievalModeBrowse:
+	if mode == coretype.RetrievalModeBrowse {
 		// Two ways to land here: (a) no-text request (text absent or
 		// whitespace-only) with any Mode value — mode is intentionally
 		// ignored so browse's E1 presentation stays byte-identical; or
@@ -427,21 +411,18 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 			*cfg.browseTotalSink = total
 		}
 		return envs, nil
-	case coretype.RetrievalModeLexical:
-		envs, derr = queryLexicalImpl(ctx, s, req, restr, false, cfg.retrievalLimit)
-	case coretype.RetrievalModeSemantic:
-		// Use querySemanticWithVec to capture the query vector for the
-		// chunk semantic leg below (single EmbedOne per semantic query).
-		envs, queryVec, passingIDs, derr = querySemanticWithVec(ctx, s, cfg.embedder, req, restr, cfg.retrievalLimit)
-	case coretype.RetrievalModeHybrid:
-		// queryHybrid now returns the query vector produced by its semantic
-		// leg so the chunk semantic leg below can reuse it without a second
-		// EmbedOne call (SR-9 single-embed invariant).
-		envs, queryVec, passingIDs, derr = queryHybrid(ctx, s, cfg.embedder, req, restr, cfg.retrievalLimit)
-	default:
-		// resolveMode already validated the enum; this is unreachable.
-		return nil, &UnknownModeError{Mode: mode}
 	}
+
+	// The ranked modes' item legs (item_legs.go): lexicalLeg, semanticLeg,
+	// or hybridLegs over both. queryVec is the query embedding the semantic
+	// leg produced, so the chunk semantic leg below reuses it without a
+	// second EmbedOne call (SR-9 single-embed invariant); nil when no embed
+	// occurred (lexical mode, trivial-empty filter, empty candidate set).
+	// passingIDs is the item semantic leg's filtered candidate population
+	// (every item passing all active filters), so the direct chunk legs'
+	// constituent restriction reuses it rather than re-scanning; nil when
+	// that leg did not resolve it (lexical mode, trivial-empty filter).
+	legs, depth, queryVec, passingIDs, derr := newItemLegs(ctx, s, cfg.embedder, req, restr, mode, cfg.retrievalLimit)
 	if derr != nil {
 		return nil, derr
 	}
@@ -454,6 +435,13 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// browse branch returned above so it never lands here — browse
 	// always synthesizes singletons (SR-5.5).
 	//
+	// foldItemHits ranks the legs and folds the hits. On the paginated
+	// path it counts the retrieval depth in envelopes, not items (b.vwm):
+	// it deepens the ranking until the fold holds cfg.retrievalLimit
+	// envelopes or the legs run out, so the has-more probe and the
+	// max_total budget are never spent on a chunk's extra constituents.
+	// Single-shot (cfg.retrievalLimit == 0) ranks once at k.
+	//
 	// After folding, MAX aggregation may have promoted a chunk whose
 	// first hit was mid-list; resortRankedEnvelopes re-establishes the
 	// per-mode total order (score DESC + mode-specific ID tiebreak).
@@ -461,30 +449,29 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// the decay stage's SR-5.4 mirror-the-pipeline-order property intact
 	// for cursor keyset compares.
 	//
-	// restr reaches every chunk-leg call site below (chunkifyEnvelopes,
-	// chunkConstituentFilter, appendChunkLexicalHits,
-	// appendChunkSemanticHits), each of which applies it in store query
-	// construction (SR-12.4 items 6-8), as the item legs above do.
-	envs, cerr := chunkifyEnvelopes(ctx, s, envs, mode, restr)
+	// restr reaches the chunkify fold (foldItemHits, next) and every
+	// chunk-leg call site after it (chunkConstituentFilter,
+	// appendChunkLexicalHits, appendChunkSemanticHits), each of which
+	// applies it in store query construction (SR-12.4 items 6-8), as the
+	// item legs above do.
+	envs, cerr := foldItemHits(ctx, s, legs, mode, restr, depth, cfg.retrievalLimit)
 	if cerr != nil {
 		return nil, cerr
 	}
 
-	// Chunk-direct retrieval legs (b.dog). Run AFTER chunkifyEnvelopes so
-	// existingChunkMinIDSet correctly identifies chunks already folded from
-	// item hits, avoiding double-counting.
+	// Chunk-direct retrieval legs (b.dog). Run AFTER the chunkify fold
+	// (foldItemHits) so existingChunkMinIDSet correctly identifies chunks
+	// already folded from item hits, avoiding double-counting.
 	//
-	// Retrieval depth for chunk legs: use cfg.retrievalLimit (paginated) or
-	// req.K (single-shot). validateK was already called in mode dispatch;
-	// re-use the resolved k from that by repeating the resolution here.
-	// If retrievalLimit is set, use it; otherwise default to req.K/DefaultK.
-	chunkK := req.K
-	if chunkK == 0 {
-		chunkK = DefaultK
-	}
-	if cfg.retrievalLimit > 0 {
-		chunkK = cfg.retrievalLimit
-	}
+	// Retrieval depth for chunk legs: the item legs' base depth from
+	// newItemLegs — cfg.retrievalLimit (paginated) or the validated req.K
+	// (single-shot) — never the deepened one. A chunk leg's hits are
+	// chunks, so this depth already counts envelopes: a leg that fills its
+	// k slots leaves the fold plus its new chunks holding at least k
+	// envelopes, since each slot it spends on a chunk already folded is an
+	// envelope already in the list (except the --after/--before depth
+	// caveat in the query_chunk.go file header).
+	chunkK := depth
 
 	// SR-5.2 filter-first restriction shared by both chunk legs: nil
 	// unless --author, --poster or a --filter pair is active or the
@@ -522,7 +509,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 		if cerr != nil {
 			return nil, cerr
 		}
-		// Chunk KNN leg using the vector returned from queryHybrid (zero
+		// Chunk KNN leg using the vector from hybridLegs' semantic leg (zero
 		// additional EmbedOne calls — SR-9 single-embed invariant).
 		if queryVec != nil {
 			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf, restr)

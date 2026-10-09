@@ -2,8 +2,9 @@ package core
 
 // Envelope construction stage (SR-1.3, SR-5.2, SR-5.5, E7 Task 2). This
 // file grafts chunk-shaped envelopes onto the ranked/scored hit stream
-// produced by the retrieval legs. It is called by Query for every
-// ranked mode (lexical, semantic, hybrid) — browse is bypassed because
+// produced by the retrieval legs. Query runs it through the chunkify fold
+// (foldItemHits, item_legs.go) for every ranked mode (lexical, semantic,
+// hybrid) — browse is bypassed because
 // the browse contract is "always synthesize singletons, never chunks"
 // (see query.go's browse branch and browseEnvelope's doc).
 //
@@ -40,8 +41,8 @@ package core
 // A chunk envelope is emitted iff >= 1 constituent passed all active
 // filters. "Passed all filters" means "was in the input ranked list",
 // because the ranking pipeline pre-filters the candidate population
-// (see filter.go's matchesItem call sites in browseQuery, queryLexical,
-// querySemantic). Non-hit constituents did NOT necessarily pass the
+// (see filter.go's matchesItem call sites in browseQuery, lexicalLeg,
+// semanticLeg). Non-hit constituents did NOT necessarily pass the
 // filters — they may have been below the time-range window, or on a
 // different author — so they surface as text inside the chunk envelope
 // but MUST NOT appear in MatchedConstituents. That list is exactly the
@@ -67,12 +68,14 @@ package core
 //
 // # Point-lookups only
 //
-// Envelope construction makes one store.ReadChunkifySnapshot call: two
-// batched SQL point-lookups in one read snapshot, both under the
-// visibility restriction (the chunk-for-item map, then hydration of
-// non-hit constituents so they can carry source_ref on the wire). No
-// FTS5 scan, no vec0 scan. This upper-bound is what makes chunk-envelope
-// construction cost proportional to K, not to the corpus size.
+// A chunkify snapshot read (readChunkifySnapshot) is one
+// store.ReadChunkifySnapshot call: two batched SQL point-lookups in one
+// read snapshot, both under the visibility restriction (the
+// chunk-for-item map, then hydration of non-hit constituents so they can
+// carry source_ref on the wire). No FTS5 scan, no vec0 scan. This
+// upper-bound is what makes chunk-envelope construction cost proportional
+// to the ranking depth, not to the corpus size; foldItemHits takes one
+// such read per ranking (item_legs.go, Cost).
 
 import (
 	"context"
@@ -83,17 +86,21 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// chunkifyEnvelopes folds the ranked singleton stream into chunk
-// envelopes where an item belongs to a chunk, and passes non-chunked
-// items through unchanged. Order-preserving: the returned slice's order
-// mirrors the input order under the rule "each output envelope appears
-// at the position of the FIRST hit that contributed to it". Ranking
-// stability across ties is inherited from the input.
-//
-// The mode argument threads through to every produced envelope's Mode
-// field; a hybrid input yields hybrid chunk envelopes, a semantic input
-// yields semantic chunk envelopes, and so on. Score aggregation is MAX
-// across scored constituents (see file header).
+// chunkifySnapshot is what the chunkify fold (foldItemHits) folds from:
+// one store.ReadChunkifySnapshot read of the chunk holding each hit,
+// mapped from EVERY constituent of those chunks, and those chunks'
+// constituent items. A snapshot read for some hits also folds any subset
+// of them: foldItemHits folds a shallower ranking's hits from the deepest
+// ranking's snapshot, since a shallower ranking's hits are a subset of a
+// deeper one's (a prefix for a single leg; not for hybrid, whose RRF
+// order changes with depth).
+type chunkifySnapshot struct {
+	chunkForItem map[int64]*coretype.Chunk
+	items        map[int64]coretype.Item
+}
+
+// readChunkifySnapshot reads the chunkify snapshot for the hits in envs,
+// under restr.
 //
 // restr is the converted visibility decision (SR-12.4 item 6). It is
 // applied inside the snapshot read, so no chunk row (text, topic summary,
@@ -103,9 +110,9 @@ import (
 // conversation, so under a correct store the restriction removes nothing
 // the fold would otherwise use; it is applied regardless, so visibility
 // never rests on that invariant alone.
-func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Envelope, mode coretype.RetrievalMode, restr store.ConversationRestriction) ([]coretype.Envelope, error) {
+func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.Envelope, restr store.ConversationRestriction) (chunkifySnapshot, error) {
 	if len(envs) == 0 {
-		return envs, nil
+		return chunkifySnapshot{}, nil
 	}
 
 	// Collect the hit item IDs so we can ask the store which of them
@@ -152,8 +159,42 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 	// the query path.
 	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs, restr)
 	if err != nil {
-		return nil, fmt.Errorf("core.chunkifyEnvelopes: snapshot read: %w", err)
+		return chunkifySnapshot{}, fmt.Errorf("core.readChunkifySnapshot: snapshot read: %w", err)
 	}
+	return chunkifySnapshot{chunkForItem: chunkForItem, items: items}, nil
+}
+
+// foldedCount is the number of envelopes fold makes of the item hits in
+// envs: one per chunk they touch, one per other hit.
+func (snap chunkifySnapshot) foldedCount(envs []coretype.Envelope) int {
+	chunks := map[int64]struct{}{}
+	n := 0
+	for _, e := range envs {
+		if len(e.Constituents) > 0 {
+			if ch, ok := snap.chunkForItem[e.Constituents[0].ItemID]; ok {
+				chunks[ch.ID] = struct{}{}
+				continue
+			}
+		}
+		n++
+	}
+	return n + len(chunks)
+}
+
+// fold folds the ranked singleton stream envs into chunk envelopes where
+// an item belongs to a chunk, and passes non-chunked items through
+// unchanged. snap must have been read (readChunkifySnapshot) for envs or
+// for a superset of their hits. Order-preserving: the returned slice's
+// order mirrors the input order under the rule "each output envelope
+// appears at the position of the FIRST hit that contributed to it".
+// Ranking stability across ties is inherited from the input.
+//
+// The mode argument threads through to every produced envelope's Mode
+// field; a hybrid input yields hybrid chunk envelopes, a semantic input
+// yields semantic chunk envelopes, and so on. Score aggregation is MAX
+// across scored constituents (see file header).
+func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.RetrievalMode) ([]coretype.Envelope, error) {
+	chunkForItem, items := snap.chunkForItem, snap.items
 	if len(chunkForItem) == 0 {
 		// No hit belongs to a chunk — the ranked stream is already the
 		// desired singleton list. Return the input untouched so the
@@ -233,8 +274,8 @@ func chunkifyEnvelopes(ctx context.Context, s *store.Store, envs []coretype.Enve
 		if acc, exists := byChunk[ch.ID]; exists {
 			// Second (or later) hit of the same chunk: fold — the
 			// envelope was already emitted at the first hit's position,
-			// which preserves the input ordering rule (see chunkifyEnvelopes
-			// doc). MAX over scored constituents.
+			// which preserves the input ordering rule (see fold's doc).
+			// MAX over scored constituents.
 			if e.Score > acc.maxScore {
 				acc.maxScore = e.Score
 				out[acc.outIdx].Score = acc.maxScore
@@ -315,7 +356,7 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		it, ok := items[cid]
 		if !ok {
 			return coretype.Envelope{}, fmt.Errorf(
-				"core.chunkifyEnvelopes: chunk %d constituent %d missing from hydration set (store invariant violation)",
+				"core.buildChunkEnvelope: chunk %d constituent %d missing from hydration set (store invariant violation)",
 				ch.ID, cid,
 			)
 		}
@@ -359,8 +400,9 @@ func containsInt64(xs []int64, x int64) bool {
 	return false
 }
 
-// resortRankedEnvelopes re-establishes per-mode ordering after
-// chunkifyEnvelopes has folded singleton hits into chunk envelopes.
+// resortRankedEnvelopes re-establishes per-mode ordering after the
+// chunkify fold (foldItemHits) has folded singleton hits into chunk
+// envelopes.
 // Necessary because MAX aggregation may promote a chunk whose FIRST hit
 // was mid-list (its final score equals the strongest constituent, not
 // the first-hit constituent). Deterministic order:
@@ -376,9 +418,9 @@ func containsInt64(xs []int64, x int64) bool {
 // pagination keyset compares (pagination_engine.go's atOrBefore) do not
 // stall on an equal-score cluster.
 //
-// Browse never lands here — browse always returns singletons, so
-// chunkifyEnvelopes is never invoked from the browse branch and the
-// re-sort is unnecessary.
+// Browse never lands here — browse always returns singletons, so the
+// chunkify fold (foldItemHits) is never invoked from the browse branch
+// and the re-sort is unnecessary.
 func resortRankedEnvelopes(envs []coretype.Envelope, mode coretype.RetrievalMode) {
 	hybrid := mode == coretype.RetrievalModeHybrid
 	sort.SliceStable(envs, func(i, j int) bool {

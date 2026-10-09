@@ -43,7 +43,7 @@ package acceptance
 // # No-LLM-at-query-time proof
 //
 // After DrainSummaryQueue the summary lives ON THE CHUNK ROW; the
-// query path (chunkifyEnvelopes → store.ChunksForItems → the
+// query path (the chunkify fold → store.ReadChunkifySnapshot → the
 // coretype.Chunk projection → envelope.TopicSummary) never touches
 // llm.Client. The second scenario proves this two ways:
 //

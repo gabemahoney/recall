@@ -860,10 +860,10 @@ semantic):
 - **A corrupt store never leaks.** If a visible chunk names a
   constituent in an invisible conversation, item hydration does not
   return that item. What happens next depends on the path:
-  - The chunkify fold (`chunkifyEnvelopes`) fails the read with the
-    "chunk N constituent M missing from hydration set" error. The error
-    carries internal row IDs only: no text and no conversation
-    identifier.
+  - The chunkify fold (`chunkifySnapshot.fold`, run by `foldItemHits`)
+    fails the read with the "chunk N constituent M missing from
+    hydration set" error. The error carries internal row IDs only: no
+    text and no conversation identifier.
   - The direct chunk legs drop the chunk silently, with no error and no
     envelope. The lexical leg does not count it against its `k` slots,
     so the next ranked hit can take the slot. The semantic leg has
@@ -895,10 +895,13 @@ semantic):
   before any vector read.
 
 `max_total` at the max int delivers the whole visible population on the
-chunk legs too. On a chunked store, semantic and hybrid can
-under-deliver when `max_total` is near the result count, and can report
-`more_beyond_budget` false when more remains. That is a budget bug
-unrelated to visibility (b.vwm).
+chunk legs too. The item legs' depth is counted in envelopes: they are
+deepened until their hits fold into `max_total + 1` envelopes or their
+visible population runs out
+([retrieval-depth-and-quality-cutoff.md §1](retrieval-depth-and-quality-cutoff.md#1-why-101-today)).
+They rank only visible items, so a budget of the visible envelope count
+delivers every visible envelope, and a budget one short ends with
+`more_beyond_budget` true (b.vwm).
 
 ## 8. Annotate
 
@@ -1188,12 +1191,12 @@ either: every page filters by it under the presenter's decision.
 |------|----------------|-------|
 | `QueryPage` / `QueryPageStateDir`, browse total (`browseNoPairsTotal` → `store.CountItems`) | `ListFilter.Conversations` in the count's WHERE | Enforced |
 | `Query` → `browseQueryWithTotal` → `ListItems` | `ListFilter.Conversations` in the list's WHERE, before LIMIT | Enforced |
-| Lexical (`queryLexicalImpl` → `LexicalSearch` / `LexicalSearchAny`) | Same statement as the full-text match | Enforced |
-| Semantic (`filteredItems` → `ListItems` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
-| Hybrid (`queryHybrid`) | Both legs, as above | Enforced |
+| Lexical (`lexicalLeg.rank` → `LexicalSearch` / `LexicalSearchAny`) | Same statement as the full-text match | Enforced |
+| Semantic (`newSemanticLeg` → `filteredItems` → `ListItems`, then `semanticLeg.rank` → `SemanticSearch` → `KNNSearch`) | Candidate population in `ListItems`; empty candidates never unconstrained in `KNNSearch` | Enforced |
+| Hybrid (`hybridLegs`: both legs, deepened together by `foldItemHits`) | Both legs, as above | Enforced |
 | Poster filter (`--poster` / `poster`): the resolved set as `ListFilter.Authors` on every leg above and in `ConstituentFilter` | The same WHERE, statement and candidate population as each leg, ANDed with the restriction | Enforced |
 | Posters on hits (`attachHitPosters` → `store.ItemAuthorsAtIngest`, then `store.PosterCurrentNames`) | The constituents' authors and names at ingest in one statement under the caller's restriction; current names from the open poster records | Enforced |
-| Chunkify (`chunkifyEnvelopes` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
+| Chunkify (`foldItemHits` → `readChunkifySnapshot` → `ReadChunkifySnapshot`) | Chunk lookup on the chunk's (source, scope); item hydration on each item's | Enforced |
 | Chunk lexical leg (`chunkConstituentFilter`, `appendChunkLexicalHits` → `LexicalSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Same statement as the full-text match, before `LIMIT`; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | Chunk semantic leg (`appendChunkSemanticHits` → `ListChunkIDs` → `SemanticSearchChunks` → `ChunksByIDsWithin` → `ReadDirectChunkSnapshot`) | Candidate population in `ListChunkIDs`, before the KNN top-k; per constituent in `ConstituentFilter`; every hydration read | Enforced |
 | `Annotate` / `AnnotateStateDir` → `resolveItemRef` → `LookupItemByExternalIDWithin`, then `AttachAnnotationsWithin` | Existence probe inside the write transaction; external-ID lookup in the same statement | Enforced |
@@ -1276,8 +1279,10 @@ they take no decision and read through the unrestricted zero value:
   counts, invisible equal to nonexistent (pages, not-found errors and
   texts), the check order, nothing written on a refused or not-found
   annotate, the admin-only withholding with open mode byte-identical,
-  error text free of message data, and KNN past 4096 and `max_total`
-  at the max int under restriction.
+  error text free of message data, KNN past 4096 and `max_total`
+  at the max int under restriction, and, on the chunk legs, a
+  `max_total` of the visible envelope count and of one short of it
+  (b.vwm).
   `TestVisibility_CoversEverySR124Path` maps SR-12.4 items 1–13 to
   their coverage; item 13, the membership reads, maps to
   `internal/core/membership_test.go`,

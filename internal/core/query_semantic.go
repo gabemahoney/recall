@@ -64,35 +64,28 @@ import (
 // legible error rather than a nil-pointer panic.
 var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embedder (use WithEmbedder)")
 
-// querySemantic runs a text+semantic request. Called by Query when
-// resolveMode returns RetrievalModeSemantic; Query.resolveMode
-// guarantees req.hasText() is true so this function does not repeat
-// the whitespace-only → browse normalization (that already happened
-// upstream — a zero-embedder-call guarantee that this file preserves
-// by not embedding until AFTER the candidate resolution).
+// semanticLeg is the item semantic leg of one query, resolved once by
+// newSemanticLeg and ranked at any depth by rank (the itemLegs contract,
+// item_legs.go). Query reaches it when resolveMode returns
+// RetrievalModeSemantic (and through newHybridLegs); resolveMode
+// guarantees req.hasText() is true so this leg does not repeat the
+// whitespace-only → browse normalization (that already happened
+// upstream — a zero-embedder-call guarantee that this file preserves by
+// not embedding until AFTER the candidate resolution).
 //
-// Internally delegates to querySemanticWithVec to share the query
-// vector with the chunk semantic leg when called from queryHybrid.
-func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, error) {
-	envs, _, _, err := querySemanticWithVec(ctx, s, emb, req, restr, retrievalLimit)
-	return envs, err
-}
-
-// querySemanticWithVec is the body of querySemantic that also returns the
-// query vector and the filtered candidate population. Used by Query (and
-// through queryHybrid) to feed the direct chunk legs without repeating
-// work:
+// The resolved state is shared with the direct chunk legs without
+// repeating work:
 //
-//   - The vector lets the chunk semantic leg share this leg's one EmbedOne
-//     call (SR-9 single-EmbedOne-per-semantic-query invariant). It is nil
+//   - vec lets the chunk semantic leg share this leg's one EmbedOne call
+//     (SR-9 single-EmbedOne-per-semantic-query invariant). It is nil
 //     when no embedding was issued (empty candidates, trivial-empty
-//     filter, nil emb).
+//     filter). rank reuses it at every depth, so a deeper ranking never
+//     embeds again.
 //   - candIDs are the IDs of every item passing all active filters (the
 //     KNN candidate set), which the chunk legs reuse as their pair-
 //     filtered constituent restriction (chunkConstituentFilter) instead
 //     of re-scanning. Non-nil once resolved, even when empty; nil only
-//     when the function returned before resolving it (trivial-empty
-//     filter, or an error).
+//     for a trivial-empty filter.
 //
 // restr (the converted visibility decision) restricts the candidate
 // population in filteredItems' ListItems SQL, so the KNN candidate set is
@@ -100,46 +93,57 @@ func querySemantic(ctx context.Context, s *store.Store, emb Embedder, req QueryR
 // visible candidates (b.e4t), unembedded visible candidates are dropped
 // inside KNNSearch without blanking the rest (b.xtx), and an empty visible
 // population short-circuits below without an embed or a vec0 read.
-func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) (envs []coretype.Envelope, vec []float32, candIDs []int64, err error) {
-	if emb == nil {
-		return nil, nil, nil, ErrEmbedderNotConfigured
-	}
-	k, err := validateK(req.K)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if retrievalLimit > 0 {
-		k = retrievalLimit
-	}
+type semanticLeg struct {
+	source  string
+	scope   string
+	vec     []float32
+	candIDs []int64
+	byID    map[int64]coretype.Item
+	// ranked caches the deepest KNN, made at k = rankedK. The KNN order
+	// (similarity DESC, item-ID DESC) is head-stable, so a shallower depth
+	// is a prefix of it and re-ranking shallower reads nothing.
+	ranked  []store.SemanticHit
+	rankedK int
+}
 
-	envelopes := make([]coretype.Envelope, 0)
+// newSemanticLeg resolves the semantic leg for req: the filter-first
+// candidate population (filteredItems) and then, unless it is empty, the
+// query's one EmbedOne call.
+//
+// When EmbedOne returns a *BackendUnreachableError, it is wrapped and
+// forwarded rather than swallowed into an empty result (file header).
+func newSemanticLeg(ctx context.Context, s *store.Store, emb Embedder, req QueryRequest, restr store.ConversationRestriction) (*semanticLeg, error) {
+	if emb == nil {
+		return nil, ErrEmbedderNotConfigured
+	}
+	leg := &semanticLeg{source: req.Filter.source, scope: req.Filter.scope}
 
 	// Trivial-empty short-circuit mirrors browse/lexical. An After>Before
 	// filter is a valid filter with a by-construction empty result;
 	// return without touching either the store or the embedder.
 	if req.Filter.TrivialEmpty() {
-		return envelopes, nil, nil, nil
+		return leg, nil
 	}
 
 	// Filter-first: resolve the candidate population (filteredItems).
 	items, err := filteredItems(ctx, s, req.Filter, restr)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("core.querySemantic: list items: %w", err)
+		return nil, fmt.Errorf("core.newSemanticLeg: list items: %w", err)
 	}
 
-	candIDs = make([]int64, 0, len(items))
-	byID := make(map[int64]coretype.Item, len(items))
+	leg.candIDs = make([]int64, 0, len(items))
+	leg.byID = make(map[int64]coretype.Item, len(items))
 	for _, it := range items {
-		candIDs = append(candIDs, it.ID)
-		byID[it.ID] = it
+		leg.candIDs = append(leg.candIDs, it.ID)
+		leg.byID[it.ID] = it
 	}
 
 	// Empty-candidate short-circuit: no embedder call, no vec0 touch.
 	// Skipping EmbedOne here (rather than embedding-then-discarding)
 	// saves the TEI round-trip when a caller narrows to an impossible
 	// filter — same "cheap when trivial" posture as browse/lexical.
-	if len(candIDs) == 0 {
-		return envelopes, nil, candIDs, nil
+	if len(leg.candIDs) == 0 {
+		return leg, nil
 	}
 
 	// One synchronous EmbedOne. The query hot path is single-shot: we
@@ -148,24 +152,37 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 	// backend is unreachable, forward the typed error so the CLI can
 	// render "embedding backend unreachable" rather than a silent
 	// empty result.
-	vec, err = emb.EmbedOne(ctx, req.Text)
+	leg.vec, err = emb.EmbedOne(ctx, req.Text)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("core.querySemantic: embed: %w", err)
+		return nil, fmt.Errorf("core.newSemanticLeg: embed: %w", err)
+	}
+	return leg, nil
+}
+
+// rank returns the leg's k nearest candidates as semantic envelopes, in
+// KNN order, and whether they are the whole embedded population (no
+// deeper rank can return more).
+func (l *semanticLeg) rank(ctx context.Context, s *store.Store, k int) ([]coretype.Envelope, bool, error) {
+	envelopes := make([]coretype.Envelope, 0)
+	if l.vec == nil {
+		return envelopes, true, nil
+	}
+	if !l.full() && k > l.rankedK {
+		hits, err := s.SemanticSearch(ctx, store.SemanticQuery{
+			Vector:       l.vec,
+			Source:       l.source,
+			Scope:        l.scope,
+			CandidateIDs: l.candIDs,
+			K:            k,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("core.semanticLeg.rank: knn: %w", err)
+		}
+		l.ranked, l.rankedK = hits, k
 	}
 
-	hits, err := s.SemanticSearch(ctx, store.SemanticQuery{
-		Vector:       vec,
-		Source:       req.Filter.source,
-		Scope:        req.Filter.scope,
-		CandidateIDs: candIDs,
-		K:            k,
-	})
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("core.querySemantic: knn: %w", err)
-	}
-
-	for _, h := range hits {
-		it, ok := byID[h.ID]
+	for _, h := range l.ranked {
+		it, ok := l.byID[h.ID]
 		if !ok {
 			// Defence-in-depth: SemanticSearch is constrained by row_key
 			// IN (candIDs), so a hit outside byID would be a store bug.
@@ -177,8 +194,14 @@ func querySemanticWithVec(ctx context.Context, s *store.Store, emb Embedder, req
 			break
 		}
 	}
+	return envelopes, l.full() && len(l.ranked) <= k, nil
+}
 
-	return envelopes, vec, candIDs, nil
+// full reports whether ranked holds every embedded candidate: the KNN
+// returned fewer hits than asked, or was asked for the whole candidate
+// set.
+func (l *semanticLeg) full() bool {
+	return l.rankedK > 0 && (len(l.ranked) < l.rankedK || l.rankedK >= len(l.candIDs))
 }
 
 // filteredItems resolves the filter-first item population: every item

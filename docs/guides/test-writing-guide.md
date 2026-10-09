@@ -517,9 +517,9 @@ sidecar ports, where a developer's real sidecars may be listening (see the
     child can read the developer's real secrets file; and
     `XDG_DATA_HOME` set to a test-owned directory with
     `RECALL_STATE_DIR` stripped, so a child that resolves the default
-    state directory (an unknown command is rejected before `--state-dir`
-    is parsed, and its invocation-log row goes to the default) can never
-    reach the developer's real state directory. The harness pins
+    state directory (any invocation without `--state-dir`, including a
+    rejected one, whose invocation-log row then goes to the default) can
+    never reach the developer's real state directory. The harness pins
     `XDG_DATA_HOME` to `testkit.HarnessDataHome()`, a read-only
     directory where no state directory can be created; `cmd/recall`'s
     `TestMain` (`cmd/recall/testmain_test.go`) clears `RECALL_STATE_DIR`

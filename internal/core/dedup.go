@@ -45,9 +45,9 @@ package core
 //
 // # Not called during chunk envelope construction
 //
-// Dedup runs after chunkifyEnvelopes has folded hits into chunk
-// envelopes. That means a hit that got folded into a chunk envelope
-// no longer appears as its own singleton in the input — so dedup here
+// Dedup runs after the chunkify fold (foldItemHits) has folded hits
+// into chunk envelopes. That means a hit that got folded into a chunk
+// envelope no longer appears as its own singleton in the input — so dedup here
 // is exclusively about cross-envelope pairs (a chunk envelope from
 // hit A vs. a separate singleton for constituent B of the same chunk,
 // where B was not itself in the ranked hit list this query). That

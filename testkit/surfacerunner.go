@@ -1301,13 +1301,14 @@ func sortStrings(s []string) {
 //     WrittenSecrets.Env (secrets.go).
 //   - Pin: RECALL_STATE_DIR (config.StateDirEnvVar) is stripped and
 //     XDG_DATA_HOME re-set to HarnessDataHome(), a read-only directory,
-//     so a child that resolves the default state directory (an unknown
-//     command is rejected before cobra parses --state-dir, and its
-//     invocation-log write falls back to the environment) can never land
-//     on the developer's real ~/.local/share/recall: the default resolves
-//     inside HarnessDataHome(), where the resolver cannot create it. An
-//     explicit --state-dir is unaffected (the flag wins); a test that
-//     wants an env-resolved state dir appends RECALL_STATE_DIR via
+//     so a child that resolves the default state directory (one run
+//     without --state-dir, whose invocation-log write then resolves from
+//     the environment) can never land on the developer's real
+//     ~/.local/share/recall: the default resolves inside
+//     HarnessDataHome(), where the resolver cannot create it. An
+//     explicit --state-dir is unaffected (the flag wins, for a rejection
+//     cobra refused before parsing it too); a test that wants an
+//     env-resolved state dir appends RECALL_STATE_DIR via
 //     ServeOptions.Env.
 //   - Strip: config.ConnectorBaseURLEnvVar, the connectors' loopback
 //     base-URL override, so a developer's shell never steers a test's

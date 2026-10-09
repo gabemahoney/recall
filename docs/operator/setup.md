@@ -4181,6 +4181,15 @@ deployment are not rejections: they write no
 flag on `recall serve`, `recall supervise` or `recall secrets`) are
 `cli_validation` rows.
 
+**A CLI row goes to the invocation's state directory.** When argv carries
+`--state-dir`, a CLI rejection's row is written only in the directory it
+names, wherever the flag sits and even when the rejection — an unknown
+command, an unknown flag — came before the flag was parsed;
+`RECALL_STATE_DIR` and the default never apply. Only an
+invocation without `--state-dir` records its row in the directory
+`RECALL_STATE_DIR` or the default resolves (§1). A `--state-dir` with an
+empty or missing value writes no row anywhere.
+
 **The install step writes no row.** Rejections of the hidden
 [`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
 (and of its `recall install` group) are classified `cli_parse` or
@@ -4196,12 +4205,13 @@ unmarshal (the SDK screens the request shape before the receiving middleware, an
 the stdio bridge rejects it locally without forwarding) are turned away before the
 dispatch hook observes them, so none writes an `invocation_log` row.
 
-**Absence is ambiguous.** A rejection that produced no row can mean any of four
+**Absence is ambiguous.** A rejection that produced no row can mean any of five
 things and the table cannot distinguish them: logging was off (`RECALL_QUERY_LOG`
 = `off`), the write was attempted and failed (a non-fatal write failure is
 swallowed — see the query-log non-fatality note above), the rejection was one
-of the pre-dispatch MCP cases that never reaches the hook, or it was a rejection
-of the install step above. Do not read a missing
+of the pre-dispatch MCP cases that never reaches the hook, it was a rejection
+of the install step above, or it was a CLI rejection whose `--state-dir` was
+empty or missing its value. Do not read a missing
 row as proof an invocation was accepted.
 
 **JSON-RPC code and data are not stored.** For an MCP dispatch rejection only the
