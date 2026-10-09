@@ -29,7 +29,8 @@ package main
 //
 // First SIGINT or SIGTERM: cancel the run context, let the
 // coordinator drive ordered shutdown (accept-stop → drain →
-// workers stop → store close), exit 0.
+// Slack tail and upgrade engine stop → workers stop → store
+// close), exit 0.
 //
 // Second SIGINT or SIGTERM, OR the bounded shutdown-grace timer:
 // abandon the drain, exit non-zero. The "second signal or bounded
@@ -44,6 +45,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -279,20 +281,26 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// Close is idempotent; ensure we never leak the store
-			// even if a panic escapes the coordinator. runCtx is
-			// cancelled first so every early-return path (a startup
-			// error below) tears down like the signal path: in-flight
-			// worker attempts are cut short instead of each Stop
-			// waiting out its DefaultWorkerStopTimeout. The deferred
-			// cancelRun above runs after this one (LIFO), too late to
-			// do that. Close's error is dropped: it only runs here
-			// when the command is already returning, either with an
-			// earlier error or after a Phase 1 / Phase 2 exit has
-			// called Close itself, which makes this call a no-op.
+			// teardown is the one place the runtime closes
+			// (runtimeTeardown): it cancels runCtx, waits for the
+			// goroutines outside the runtime that write into the
+			// store (the Slack tail and the upgrade engine, tracked
+			// below as they start), and only then closes the
+			// runtime. Every Phase 1 / Phase 2 exit runs it within
+			// the shutdown grace. This deferred call covers every
+			// early return (a startup error below) and a panic, and
+			// is a no-op once an exit has run it. Cancelling runCtx
+			// first cuts in-flight worker attempts short instead of
+			// each Stop waiting out its DefaultWorkerStopTimeout; the
+			// deferred cancelRun above runs after this one (LIFO),
+			// too late to do that. The result is dropped: an early
+			// return is already returning an earlier error, and a
+			// writer left behind is named on stderr by the teardown.
+			teardown := &runtimeTeardown{cancelRun: cancelRun, closeRuntime: rt.Close, stderr: stderr}
 			defer func() {
-				cancelRun()
-				_ = rt.Close()
+				bound, cancelBound := context.WithTimeout(context.Background(), resolveShutdownGrace())
+				defer cancelBound()
+				_, _ = teardown.run(bound)
 			}()
 
 			// SR-13 deployment, resolved ONCE for the process lifetime
@@ -508,19 +516,13 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// Wait for the tail to stop before returning: on the early
-			// return below (StartConnectors failing) this runs before
-			// the deferred close above; on the Phase 1 / Phase 2 exits
-			// it runs after their own rt.Close. Tail.Run returns only
-			// when runCtx is cancelled (or on a terminal error), so
-			// cancel first: without it the early return, which has not
-			// cancelled runCtx, would block here forever.
-			defer func() {
-				if tailStopped != nil {
-					cancelRun()
-					<-tailStopped
-				}
-			}()
+			// The tail writes into the store, so every teardown from
+			// here on (the early return below when StartConnectors
+			// fails, and every Phase 1 / Phase 2 exit) waits for it
+			// to stop before the runtime closes. Tail.Run returns only
+			// when runCtx is cancelled (or on a terminal error), which
+			// the teardown does first. No-op without a tail.
+			teardown.trackNamed("Slack tail", tailStopped)
 
 			// SR-8 availability provider for the resident-process
 			// surfaces. Built AFTER the tail so its live composite is
@@ -582,12 +584,21 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// — the tail was already Disconnected at construction time
 			// above, so the "then stop the tail" side of D5 is
 			// satisfied by the time this goroutine begins its work.
+			//
+			// upgradeDone carries the engine's result to the Phase-1
+			// select, which reads it at most once. upgradeStopped
+			// closes when the goroutine returns, so the teardown can
+			// wait for the engine on every exit, whether or not Phase
+			// 1 read its result: the engine writes into the store.
 			var upgradeDone chan error
 			if isUpgradePath {
 				upgradeDone = make(chan error, 1)
+				upgradeStopped := make(chan struct{})
 				go func() {
+					defer close(upgradeStopped)
 					upgradeDone <- upgrade.Run(runCtx, upgradeDeps, upgradeParams)
 				}()
+				teardown.trackNamed("upgrade engine", upgradeStopped)
 			}
 
 			// tailErr / upgradeErr capture terminal errors from the
@@ -604,6 +615,12 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			var tailErr error
 			var upgradeErr error
 
+			// hostErr is host.Run's return value, set once the host
+			// has returned (hostReturned): in Phase 1 on its own, or
+			// in the Phase 2 drain.
+			var hostErr error
+			hostReturned := false
+
 			// Phase 1: wait for the first signal, an early host exit
 			// (startup failure or steady-state surface error), a
 			// terminal Slack-tail error, or (upgrade path only) the
@@ -614,24 +631,15 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// tailFatal.
 			for {
 				select {
-				case err := <-runDone:
+				case hostErr = <-runDone:
 					// Host returned on its own (a startup failure such
 					// as a refused MCP bind, or a steady-state surface
-					// error) — surface the error (if any) after tearing
-					// down the runtime. Cancel runCtx first, as every
-					// Phase 2 exit does, so the workers, connector
-					// scheduler, tail and upgrade engine stop their
-					// in-flight work rather than Close waiting up to
-					// DefaultWorkerStopTimeout per worker. Close is
-					// idempotent so the deferred close above is a no-op.
-					cancelRun()
-					if closeErr := rt.Close(); closeErr != nil && err == nil {
-						err = closeErr
-					}
-					if err != nil && !errors.Is(err, context.Canceled) {
-						return err
-					}
-					return nil
+					// error). Nothing is left to drain, so Phase 2's
+					// drain is skipped; the teardown after it cancels
+					// runCtx, so the workers, connector scheduler, tail
+					// and upgrade engine stop their in-flight work, and
+					// the error (if any) surfaces after it.
+					hostReturned = true
 				case err := <-tailFatal:
 					// Slack tail rejected: drive the same graceful
 					// shutdown path as SIGTERM (cancel runCtx, drain
@@ -685,55 +693,67 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				break
 			}
 
-			// Phase 2: graceful drain, bounded. A second signal or
-			// the drain deadline forces a non-zero exit. Any
-			// runtime.Close error surfaces after the coordinator
-			// returns so we don't race the workers' Stop with the
-			// store close.
+			// Phase 2: graceful drain, bounded by the shutdown grace,
+			// which also bounds the teardown below. A second signal or
+			// the grace running out forces a non-zero exit. Skipped
+			// when the host already returned in Phase 1.
 			grace := resolveShutdownGrace()
-			timer := time.NewTimer(grace)
-			defer timer.Stop()
-			select {
-			case err := <-runDone:
-				if closeErr := rt.Close(); closeErr != nil && err == nil {
-					err = closeErr
+			bound, cancelBound := context.WithTimeout(context.Background(), grace)
+			defer cancelBound()
+			var forced error
+			if !hostReturned {
+				select {
+				case hostErr = <-runDone:
+				case <-sigCh:
+					forced = errors.New("second signal received; forcing exit")
+				case <-bound.Done():
+					forced = fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
 				}
-				// Causality precedence for Phase 2 exit: an upgrade
-				// failure or tail-terminal error is the real reason
-				// the host is unwinding; a benign ctx-cancel return
-				// from the host itself masks that. Upgrade wins over
-				// tail (upgrade failure cancels runCtx which then
-				// cancels the tail on the way out), but both trump
-				// the host's return value.
-				if upgradeErr != nil {
-					return upgradeErr
-				}
-				if tailErr != nil {
-					return tailErr
-				}
-				if err != nil && !errors.Is(err, context.Canceled) {
-					return err
-				}
-				return nil
-			case <-sigCh:
-				_ = rt.Close()
-				if upgradeErr != nil {
-					return upgradeErr
-				}
-				if tailErr != nil {
-					return tailErr
-				}
-				return errors.New("second signal received; forcing exit")
-			case <-timer.C:
-				_ = rt.Close()
-				if upgradeErr != nil {
-					return upgradeErr
-				}
-				if tailErr != nil {
-					return tailErr
-				}
-				return fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
 			}
+
+			// Teardown, the same on every exit (runtimeTeardown):
+			// cancel runCtx (already done unless the host returned in
+			// Phase 1), give the Slack tail and the upgrade engine
+			// what is left of the grace to return, and only then stop
+			// the workers and close the store, so neither writes into
+			// a closed store. On a drained exit it runs after the
+			// coordinator returned, so the workers' Stop does not race
+			// the host's shutdown. A tail or engine still running when
+			// the grace runs out is left behind: the teardown writes
+			// one stderr line naming it (leftBehindLine), the store
+			// closes anyway, and the exit is forced. The line is the
+			// only report of it when an upgrade, tail or host error
+			// takes precedence below.
+			stopped, closeErr := teardown.run(bound)
+			if !stopped && forced == nil {
+				forced = fmt.Errorf("graceful shutdown exceeded %s; forcing exit", grace)
+			}
+
+			// Causality precedence for the exit: an upgrade failure or
+			// tail-terminal error is the real reason the host is
+			// unwinding; a benign ctx-cancel return from the host
+			// itself masks that. Upgrade wins over tail (upgrade
+			// failure cancels runCtx which then cancels the tail on
+			// the way out), but both trump the host's return value. A
+			// host error other than ctx-cancel comes next, then a
+			// forced exit; Close's error surfaces only when the host
+			// returned nil and the exit was not forced.
+			if upgradeErr != nil {
+				return upgradeErr
+			}
+			if tailErr != nil {
+				return tailErr
+			}
+			if hostErr != nil && !errors.Is(hostErr, context.Canceled) {
+				return hostErr
+			}
+			if forced != nil {
+				return forced
+			}
+			if hostErr == nil && closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+				return closeErr
+			}
+			return nil
 		},
 	}
 
@@ -1041,9 +1061,10 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 // startSlackTail resolves Slack Socket Mode credentials from the
 // environment and, when configured, launches the supervised tail
 // (internal/ingest/slack.Tail) as a goroutine tied to runCtx. Returns
-// a done channel that closes once the tail goroutine exits (drain it
-// before returning from RunE so the process does not leak the
-// goroutine on shutdown).
+// a done channel that closes once the tail goroutine, its dispatch
+// consumer and any gap-repair pass have all returned (wait on it
+// before closing the store, since all three write into it, and so the
+// process does not leak them on shutdown).
 //
 // Return value semantics:
 //
@@ -1052,7 +1073,8 @@ func buildSlackBackfill(stateDir string, stderr io.Writer) func(ctx context.Cont
 //     preserves the existing "serve up without Slack" contract E12
 //     established for backfill-only deployments.
 //   - (done, fatal, nil): tail wired and running. Wait on done at
-//     shutdown so the goroutine is joined (no leak). Read fatal in
+//     shutdown, before the store closes, so the goroutines are joined
+//     (no leak, no write into a closed store). Read fatal in
 //     the main select loop — a receive means the tail hit a terminal
 //     handshake failure (Slack rejected the credential) and the
 //     process must shut down and exit non-zero with the tail's error.
@@ -1234,11 +1256,26 @@ func startSlackTail(ctx context.Context, rt *serve.Runtime, stateDir string, std
 	// buffer live events during a repair pass (D4). Wiring is fail-fast
 	// (returned above) so `repairer` is always non-nil here — no
 	// fallback path exists by design.
+	dispatchStopped := make(chan struct{})
 	go func() {
+		defer close(dispatchStopped)
 		repairer.Run(ctx, tail.Events())
 	}()
 	go func() {
+		// done closes only once everything the tail drives into the
+		// store has returned, because serve closes the store after
+		// done (runtimeTeardown): Tail.Run, then the dispatch consumer
+		// (Tail.Run closes the events channel on return, so the
+		// consumer finishes the event in hand and stops), then any
+		// gap-repair pass (OnConnect fires only inside Tail.Run, so no
+		// pass starts after it returns). A terminal error is posted to
+		// fatal below before this wait, so the main select still sees
+		// it promptly.
 		defer close(done)
+		defer func() {
+			<-dispatchStopped
+			repairer.Wait()
+		}()
 		err := tail.Run(ctx)
 		if err == nil || errors.Is(err, context.Canceled) {
 			return
@@ -1276,4 +1313,108 @@ func resolveShutdownGrace() time.Duration {
 		return DefaultShutdownGrace
 	}
 	return d
+}
+
+// runtimeTeardown is serve's one ordered teardown of the runtime.
+// rt.Close stops the runtime's own workers before it closes the
+// store, but the Slack tail and the upgrade engine run outside the
+// runtime and write into the same store, so serve stops them first:
+// run cancels the run context, waits for every tracked writer to
+// return, and only then closes the runtime. Serve runs it on every
+// exit path, each Phase 1 / Phase 2 exit explicitly and every early
+// return through its deferred call.
+type runtimeTeardown struct {
+	cancelRun    context.CancelFunc
+	closeRuntime func() error
+	// stderr receives the one line naming the writers left behind
+	// when the bound runs out (leftBehindLine). Nil writes nothing.
+	stderr  io.Writer
+	writers []storeWriter
+
+	ran      bool
+	stopped  bool
+	closeErr error
+}
+
+// storeWriter is one tracked writer: a goroutine outside the runtime
+// that writes into the store.
+type storeWriter struct {
+	// name is what the left-behind line calls the writer.
+	name string
+	// stopped closes once the goroutine has returned.
+	stopped <-chan struct{}
+}
+
+// unnamedStoreWriter is the name track gives a writer.
+const unnamedStoreWriter = "a store writer"
+
+// trackNamed adds a writer under name, which the left-behind line
+// uses: stopped closes once a goroutine outside the runtime that
+// writes into the store has returned. A nil channel (the writer was
+// never started) is ignored.
+func (t *runtimeTeardown) trackNamed(name string, stopped <-chan struct{}) {
+	if stopped != nil {
+		t.writers = append(t.writers, storeWriter{name: name, stopped: stopped})
+	}
+}
+
+// track adds a writer as trackNamed does, under unnamedStoreWriter.
+// Serve names each of its writers with trackNamed.
+func (t *runtimeTeardown) track(stopped <-chan struct{}) {
+	t.trackNamed(unnamedStoreWriter, stopped)
+}
+
+// leftBehindLine is the stderr line run writes when writers are still
+// running at the bound; %s is their names joined with " and ". The
+// exit's error is unchanged by it: an upgrade, tail or host error
+// still takes precedence over the forced exit, so this line is the
+// one place a left-behind writer is always named.
+const leftBehindLine = "recall serve: %s still running at shutdown grace; closing store anyway\n"
+
+// run cancels the run context, waits for every tracked writer until
+// bound is done, then closes the runtime. It reports whether every
+// writer stopped in time, and Close's error. A writer still running
+// when bound is done is left behind: run writes leftBehindLine naming
+// every such writer to stderr, Close runs anyway so a wedged writer
+// cannot hold the process past the shutdown grace, and stopped is
+// false. A writer that has already returned counts as stopped even
+// when bound is already done. Only the first call tears down; a later
+// call (the deferred one, after an exit has torn down) returns the
+// first call's result without waiting, writing or closing again.
+func (t *runtimeTeardown) run(bound context.Context) (stopped bool, closeErr error) {
+	if t.ran {
+		return t.stopped, t.closeErr
+	}
+	t.ran = true
+	t.cancelRun()
+	running := awaitWriters(bound, t.writers)
+	t.stopped = len(running) == 0
+	if !t.stopped && t.stderr != nil {
+		fmt.Fprintf(t.stderr, leftBehindLine, strings.Join(running, " and "))
+	}
+	t.closeErr = t.closeRuntime()
+	return t.stopped, t.closeErr
+}
+
+// awaitWriters waits for every writer to return until bound is done,
+// and returns the names of those still running then, in tracking
+// order (none when they all returned). Each writer is checked without
+// blocking first, so one that has already returned is never reported
+// as left behind just because bound is done too (the select below
+// picks at random between ready cases). Once bound is done, each
+// remaining writer is only checked, never waited for.
+func awaitWriters(bound context.Context, writers []storeWriter) (running []string) {
+	for _, w := range writers {
+		select {
+		case <-w.stopped:
+			continue
+		default:
+		}
+		select {
+		case <-w.stopped:
+		case <-bound.Done():
+			running = append(running, w.name)
+		}
+	}
+	return running
 }

@@ -2099,8 +2099,12 @@ and the ingest-path rules are in
   exists. This holds on the normal and the upgrade startup paths. Each
   started instance logs one line,
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
-  On shutdown the scheduler is stopped first, before the chunk and
-  embed workers, within the per-worker stop budget.
+  On shutdown serve first waits for the legacy tail and the upgrade
+  engine
+  ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));
+  then the scheduler is the first of the runtime's workers stopped,
+  before the chunk and embed workers, within the per-worker stop
+  budget.
 
 ### Isolation and restart
 
@@ -3610,8 +3614,10 @@ older than the HWM should run cold backfill.
 
 ## 5. Health signals of the legacy Slack tail (D5)
 
-This section covers only the legacy tail; connector health and when
-the tail signal applies are in §1j.
+This section is about the legacy tail: its health signals and, last,
+how serve stops it and the other store writers outside the runtime
+before the store closes. Connector health and when the tail signal
+applies are in §1j.
 
 **Design decision D5.** The ingester package exposes exactly two
 independent booleans plus their composite, and NOTHING else. See
@@ -3654,6 +3660,60 @@ The still-defensible "signal absent is not signal green" rule in
 defense-in-depth for tests and any future consumer that wires `Health`
 without a repairer, but it is not exercised by the production serve
 path.
+
+### Serve posture: the store closes after its writers stop
+
+The legacy tail's store writes come from its dispatch consumer
+(`GapRepairer.Run`) and any gap-repair pass; `Tail.Run` writes
+nothing itself but feeds both, through the events channel and
+`OnConnect`. On the upgrade path the upgrade engine (`upgrade.Run`)
+writes into the store too. None of these goroutines is a runtime
+worker, so `Runtime.Close` does not stop them. Serve stops them
+first, with one teardown (`runtimeTeardown` in
+[`serve.go`](../../cmd/recall/serve.go)) that is the same on every
+exit: a signal, a terminal tail error, a failed upgrade, the host
+returning on its own, or a startup error.
+
+1. Cancel the run context.
+2. Wait for the tail and, on the upgrade path, the upgrade engine to
+   return.
+3. Close the runtime: its workers stop (the connector scheduler
+   first, §1j), then the store closes.
+
+The tail counts as returned only once `Tail.Run`, the dispatch
+consumer and any repair pass have all returned. `startSlackTail`'s
+done channel closes after `Tail.Run` returns, then the dispatch
+consumer (it stops when `Tail.Run` closes the events channel, after
+finishing the event in hand), then any repair pass in flight
+(`GapRepairer.Wait`). `Wait` is called only
+after `Tail.Run` has returned: `OnConnect` fires only inside `Run`,
+so no pass can start during the wait. A terminal tail error reaches
+serve before this wait, so serve still sees it at once.
+
+The wait is bounded by the shutdown grace (30 s). After a signal the
+drain and the wait share one grace; a second signal ends the drain
+but not the wait. A writer still running when the grace runs out is
+left behind and the store closes anyway, so a wedged writer cannot
+hold the process. Serve names the writers left behind in one stderr
+line, in the order they were tracked:
+
+```
+recall serve: <names> still running at shutdown grace; closing store anyway
+```
+
+`<names>` is `Slack tail`, `upgrade engine` or
+`Slack tail and upgrade engine`. The line is written on every exit
+that leaves a writer behind, so it is the one report of it when
+another error decides the exit. Serve then exits non-zero, with
+`graceful shutdown exceeded <grace>; forcing exit` unless something
+else already explains the exit (an upgrade failure, a terminal tail
+error, a host error, a second signal or a startup error). An upgrade
+cut short this way resumes at the next start
+([Resume after interrupt](../operator/upgrade-and-availability.md#resume-after-interrupt)).
+
+Rationale: a store write that races the close fails with a
+closed-database error instead of ending on the cancellation, and a
+writer left running past the close breaks the shutdown contract.
 
 ---
 
@@ -3726,7 +3786,8 @@ two controls, both safe to call concurrently and idempotent
 
 `Disconnect` is the "pause without process exit" path E15 drives
 during a cutover. Serve shutdown uses ctx cancellation instead —
-that is a full teardown, not a pause.
+that is a full teardown, not a pause
+([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop)).
 
 On the following `Reconnect` (or the natural end of the upgrade
 window), the tail dials Slack, `EventTypeConnected` fires,
@@ -3775,7 +3836,7 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D32  | A config error (invalid `connectors.yaml` or `visibility.yaml`, a pair that breaks the cross-file rule, or a missing `connectors.yaml` over instance data) never widens access, in every mode: serve refuses to start, CLI `query` and `annotate` refuse for every caller, poster reads keep working, and `status` exits 0 reporting mode `undetermined` and the problem. A missing `visibility.yaml` in a connector deployment refuses every non-admin read and annotate with `visibility config missing` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | An invalid or missing file can only stop access, never open it; status stays usable so the operator can fix it. |
 | D33  | Serve evaluates its deployment once, at start, loading `connectors.yaml` and `visibility.yaml` then; edits, deletions and latches set by other processes take effect at the next start. One-shot CLI commands evaluate on every invocation ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself, so deleting `visibility.yaml` can never widen access while it runs. |
 | D34  | Message reads and annotate pass one gate first: the config error, then the admin secret (constant-time compare), then `visibility config missing`, then `caller identity missing`, then `caller not recognized`; in disabled mode only the config error applies. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a step 3, 4 or 5 refusal of a fresh query writes a `query_log` row, and only while the query log is on ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
-| D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
+| D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped first of the runtime's workers on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
@@ -3816,3 +3877,4 @@ signal gap repair separately; the tail's connect event is the trigger.
 | D73  | Edits and deletes older than `rescan_window`, and replies under parents beyond the horizon, are never picked up; the rescan's ranges end one minute before it began (§1k). | Re-reading all history every period would cost requests without bound; the trailing minute keeps a message posted mid-read out of every reported range, so it is never deleted for being unread. |
 | D74  | Status shows each rescanning instance's `rescan_window` and `rescan_period` from its configuration to every caller, and omits them for an instance whose kind runs no rescan (§1j). | Every caller learns how far back edits and deletes are picked up and how soon, without any conversation being named. |
 | D75  | With `thread_reread_window` (D) below `thread_horizon`, the Slack connector re-reads the older band, the horizon older than D, once per `rescan_period` on the trailing rescan's per-conversation schedule, before the rescan's own steps: history over the band and the replies of every thread whose `latest_reply` moved past its mark or that has replies and no mark, emitting only unfetched messages and no presence report, save two harmless re-deliveries core takes as unchanged (a reply also sent to the channel that the pass emitted, and the threads a resumed band re-reads below the current horizon, whose marks the next pass prunes again); with D equal to the horizon (the default) there is no band and no extra request; recall never changes D, the horizon or the pacing (§1k). | Lag gives way, never coverage: a lowered D keeps every thread inside the horizon followed, a late reply between D and the horizon findable within a period plus a cycle; band first keeps the rescan's re-delivery the only one, and edits and deletes stay the rescan's alone. |
+| D76  | On every exit serve cancels its run context, waits for the legacy tail (`Tail.Run`, its dispatch consumer and any gap-repair pass) and the upgrade engine, then closes the runtime; the wait is bounded by the shutdown grace, and a writer still running then is left behind and named in one stderr line, the store closes anyway and serve exits non-zero (§5). | No store write races the close, and a wedged writer cannot hold the process. |

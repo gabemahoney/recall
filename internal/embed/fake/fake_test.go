@@ -5,12 +5,24 @@
 // changes, and a redesign that BREAKS the contract fails loudly here
 // rather than downstream in ranking suites. Every semantic-ranking
 // test in E3–E6 leans on the properties this file asserts.
+//
+// It also pins the paused-file seam (EnvFakePausedFile, b.6d6), the
+// signal acceptance tests wait on to know an Embed call is held by the
+// pause.
 package fake
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
@@ -382,7 +394,157 @@ func TestNew_EmptyTable(t *testing.T) {
 	}
 }
 
+// TestEmbed_PausedFile_CreatedOnceWhenACallPauses pins EnvFakePausedFile
+// with the pause armed to ignore cancellation, the combination a test
+// uses to know an Embed call is held: the call that enters the pause
+// creates the file while it is held, a cancel after that does not
+// release the call (only the unblock file does), and a later call that
+// enters the pause does not create the file again. Runs in a synctest
+// bubble, so "still held" is checked after a minute of bubble time, not
+// by a wall-clock wait.
+func TestEmbed_PausedFile_CreatedOnceWhenACallPauses(t *testing.T) {
+	dir := t.TempDir()
+	unblock := filepath.Join(dir, "unblock")
+	paused := filepath.Join(dir, "paused")
+	t.Setenv(EnvFakePauseAfterN, "1")
+	t.Setenv(EnvFakeUnblockFile, unblock)
+	t.Setenv(EnvFakePauseIgnoresCancel, "1")
+	t.Setenv(EnvFakePausedFile, paused)
+	texts := []string{"a dog on a bridge"}
+
+	synctest.Test(t, func(t *testing.T) {
+		e, err := New(smallConceptTable(t))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := e.Embed(context.Background(), texts); err != nil {
+			t.Fatalf("first Embed: %v", err)
+		}
+		assertNoFile(t, paused, "after the first call, which the pause does not hold")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		held := make(chan error, 1)
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			_, err := e.Embed(ctx, texts)
+			held <- err
+		}()
+		// On an early failure, release the held call so the bubble can end.
+		t.Cleanup(func() {
+			_ = os.WriteFile(unblock, nil, 0o600)
+			<-returned
+		})
+		synctest.Wait() // the second call is blocked in the pause
+		if _, err := os.Stat(paused); err != nil {
+			t.Fatalf("paused file while the second call is held: %v; want it created", err)
+		}
+
+		cancel()
+		time.Sleep(time.Minute) // bubble time; the held call polls throughout
+		select {
+		case err := <-held:
+			t.Fatalf("held call returned (err=%v) after its context was cancelled; want it held until the unblock file exists", err)
+		default:
+		}
+		if err := os.WriteFile(unblock, nil, 0o600); err != nil {
+			t.Fatalf("create the unblock file: %v", err)
+		}
+		if err := <-held; err != nil {
+			t.Fatalf("held call after the unblock file appeared: %v; want success", err)
+		}
+
+		if err := os.Remove(paused); err != nil {
+			t.Fatalf("remove the paused file: %v", err)
+		}
+		if _, err := e.Embed(context.Background(), texts); err != nil {
+			t.Fatalf("third Embed: %v", err)
+		}
+		assertNoFile(t, paused, "after a later call entered the pause (want it created once per Embedder)")
+	})
+}
+
+// TestEmbed_PausedFile_NotCreatedWithoutAPause pins that the fake
+// creates no paused file when no call enters the pause, and no file at
+// all when EnvFakePausedFile is unset. Each case makes three Embed calls,
+// then expects the test dir to hold nothing but the unblock file, which
+// exists from the start so a call that does pause passes at once
+// instead of hanging the test.
+func TestEmbed_PausedFile_NotCreatedWithoutAPause(t *testing.T) {
+	const calls = 3
+	cases := []struct {
+		name        string
+		pauseAfterN string
+		unblockSet  bool // EnvFakeUnblockFile names the (existing) unblock file
+		pausedSet   bool // EnvFakePausedFile names a file in the test dir
+		failFrom    int  // the first call (1-based) to fail with the wiring error; 0 for none
+	}{
+		{name: "pause not armed", pauseAfterN: "0", unblockSet: true, pausedSet: true},
+		{name: "no call reaches the pause", pauseAfterN: "3", unblockSet: true, pausedSet: true},
+		{name: "unblock file unset, so the pausing call fails before the pause", pauseAfterN: "1", pausedSet: true, failFrom: 2},
+		{name: "paused file unset", pauseAfterN: "1", unblockSet: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var wantFiles []string
+			t.Setenv(EnvFakePauseAfterN, tc.pauseAfterN)
+			t.Setenv(EnvFakeUnblockFile, "")
+			if tc.unblockSet {
+				unblock := filepath.Join(dir, "unblock")
+				if err := os.WriteFile(unblock, nil, 0o600); err != nil {
+					t.Fatalf("create the unblock file: %v", err)
+				}
+				t.Setenv(EnvFakeUnblockFile, unblock)
+				wantFiles = append(wantFiles, "unblock")
+			}
+			t.Setenv(EnvFakePausedFile, "")
+			if tc.pausedSet {
+				t.Setenv(EnvFakePausedFile, filepath.Join(dir, "paused"))
+			}
+
+			e, err := New(smallConceptTable(t))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for call := 1; call <= calls; call++ {
+				_, err := e.Embed(context.Background(), []string{"a dog on a bridge"})
+				switch {
+				case tc.failFrom == 0 || call < tc.failFrom:
+					if err != nil {
+						t.Fatalf("Embed call %d: %v", call, err)
+					}
+				case err == nil || !strings.Contains(err.Error(), EnvFakeUnblockFile):
+					t.Fatalf("Embed call %d: err=%v; want the error naming %s", call, err, EnvFakeUnblockFile)
+				}
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("read the test dir: %v", err)
+			}
+			var gotFiles []string
+			for _, ent := range entries {
+				gotFiles = append(gotFiles, ent.Name())
+			}
+			if !slices.Equal(gotFiles, wantFiles) {
+				t.Errorf("files in the test dir after %d calls = %v; want %v (no paused file)", calls, gotFiles, wantFiles)
+			}
+		})
+	}
+}
+
 // --- helpers ---
+
+// assertNoFile fails t unless path does not exist; when says at which
+// point of the test.
+func assertNoFile(t *testing.T, path, when string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("%s exists or cannot be checked %s (stat err=%v); want it absent", path, when, err)
+	}
+}
 
 // bitIdentical reports whether a and b agree bit-for-bit.
 func bitIdentical(a, b []float32) bool {

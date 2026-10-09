@@ -40,8 +40,9 @@
 //	                            progress-tick acceptance tests.
 //	RECALL_FAKE_PAUSE_AFTER_N   after N Embed calls, subsequent
 //	                            calls block until the file named by
-//	                            RECALL_FAKE_UNBLOCK_FILE exists.
-//	                            Zero (default) is unarmed.
+//	                            RECALL_FAKE_UNBLOCK_FILE exists, or
+//	                            until the call's context is
+//	                            cancelled. Zero (default) is unarmed.
 //	RECALL_FAKE_UNBLOCK_FILE    path polled to release paused Embed
 //	                            calls. Testkit owns the sidecar file
 //	                            (creation atomically signals
@@ -49,6 +50,34 @@
 //	                            path with PAUSE_AFTER_N set is a
 //	                            fatal wiring bug that surfaces on
 //	                            the first paused call.
+//	RECALL_FAKE_PAUSE_IGNORES_CANCEL "1" keeps a paused call held
+//	                            after its context is cancelled: it
+//	                            returns only once the unblock file
+//	                            exists, and then succeeds, like a
+//	                            backend call that does not honour
+//	                            cancellation. A call made after the
+//	                            cancel still fails at once. Lets a
+//	                            test hold the upgrade engine mid-
+//	                            batch through serve's shutdown.
+//	                            Unset (default): the pause gives up
+//	                            on cancel. No effect without
+//	                            PAUSE_AFTER_N.
+//	RECALL_FAKE_PAUSED_FILE     path the fake creates, empty, when a
+//	                            call enters the pause, before the
+//	                            call first checks for the unblock
+//	                            file, so a test can wait for "a call
+//	                            is held" instead of guessing. Every
+//	                            cancellation check in the call comes
+//	                            before this point, so with
+//	                            PAUSE_IGNORES_CANCEL armed only the
+//	                            unblock file releases the call once
+//	                            this file exists. Created once, by
+//	                            the first call to enter the pause; a
+//	                            file already at the path is left as
+//	                            is, and other create errors are
+//	                            ignored. Unset (default): no file. No
+//	                            effect without PAUSE_AFTER_N and
+//	                            UNBLOCK_FILE.
 //
 // The env vars are read once at New() time so a mutation after
 // construction has no effect — matches the "backend identity is
@@ -119,6 +148,17 @@ const (
 	EnvFakePauseAfterN = "RECALL_FAKE_PAUSE_AFTER_N"
 	// EnvFakeUnblockFile — path polled to release paused Embed calls.
 	EnvFakeUnblockFile = "RECALL_FAKE_UNBLOCK_FILE"
+	// EnvFakePauseIgnoresCancel — "1" keeps a call paused by
+	// EnvFakePauseAfterN held after its context is cancelled, until the
+	// file named by EnvFakeUnblockFile exists; the call then succeeds.
+	// Unset, the pause returns the context's error on cancel.
+	EnvFakePauseIgnoresCancel = "RECALL_FAKE_PAUSE_IGNORES_CANCEL"
+	// EnvFakePausedFile — path created (empty) when a call enters the
+	// pause armed by EnvFakePauseAfterN, before the call first checks for
+	// the file named by EnvFakeUnblockFile. Created once, by the first
+	// call to enter the pause; a file already at the path is left as is
+	// and other create errors are ignored. Unset, no file is created.
+	EnvFakePausedFile = "RECALL_FAKE_PAUSED_FILE"
 	// EnvFakeCallLogFile — path an append-only text file receives one
 	// line per Embed input text (the raw string). Written on EVERY
 	// Embed / EmbedOne call after the fault gates pass, so a test
@@ -289,16 +329,19 @@ type Embedder struct {
 	// Env-driven fault mode fields. Populated once at New() time; a
 	// zero-value fields group means the fake behaves identically to
 	// the pre-E15 shape.
-	modelIDOverride string
-	dimOverride     int
-	refuseProbe     bool
-	failAfterProbe  bool
-	slowEmbed       time.Duration
-	pauseAfterN     int64
-	unblockFile     string
-	callLogFile     string
-	probeCalls      atomic.Int64
-	embedCalls      atomic.Int64
+	modelIDOverride    string
+	dimOverride        int
+	refuseProbe        bool
+	failAfterProbe     bool
+	slowEmbed          time.Duration
+	pauseAfterN        int64
+	unblockFile        string
+	pauseIgnoresCancel bool
+	pausedFile         string
+	callLogFile        string
+	probeCalls         atomic.Int64
+	embedCalls         atomic.Int64
+	pausedSignalled    atomic.Bool // set by the first call to enter the pause; see signalPaused
 }
 
 // New builds a fake Embedder. Returns an error only for a nil or
@@ -386,6 +429,12 @@ func applyEnvSeams(e *Embedder) {
 	}
 	if v := os.Getenv(EnvFakeUnblockFile); v != "" {
 		e.unblockFile = v
+	}
+	if os.Getenv(EnvFakePauseIgnoresCancel) == "1" {
+		e.pauseIgnoresCancel = true
+	}
+	if v := os.Getenv(EnvFakePausedFile); v != "" {
+		e.pausedFile = v
 	}
 	if v := os.Getenv(EnvFakeCallLogFile); v != "" {
 		e.callLogFile = v
@@ -486,7 +535,10 @@ func (e *Embedder) Probe(ctx context.Context) (core.ProbeResult, error) {
 //  2. SlowEmbed: sleep for the configured duration (context-aware).
 //  3. PauseAfter: after N successful pre-fault calls have crossed
 //     beforeEmbed, block subsequent calls until the unblock file
-//     exists (or ctx expires).
+//     exists (or ctx expires, unless PauseIgnoresCancel is armed).
+//     On entering the pause, before the first unblock-file check, a
+//     call creates the paused file when one is configured (once per
+//     Embedder; see signalPaused).
 //
 // The embed-call counter increments before the fault checks so a
 // caller observing the counter through /some seam sees "attempts",
@@ -526,21 +578,50 @@ func (e *Embedder) beforeEmbed(ctx context.Context) error {
 				EnvFakePauseAfterN, e.pauseAfterN, EnvFakeUnblockFile,
 			)
 		}
+		// The call has entered the pause: tell the test before it blocks.
+		// Every ctx check ahead of the pause is behind us, so with
+		// PauseIgnoresCancel armed only the unblock file releases the call
+		// from here on.
+		e.signalPaused()
 		// Poll for the unblock file. Existence releases every future
 		// call — the file is a rendez-vous flag, not a signal
-		// pipeline.
+		// pipeline. With PauseIgnoresCancel armed, cancelled stays nil
+		// (a nil channel never fires), so only the file releases the
+		// call.
+		cancelled := ctx.Done()
+		if e.pauseIgnoresCancel {
+			cancelled = nil
+		}
 		for {
 			if _, err := os.Stat(e.unblockFile); err == nil {
 				return nil
 			}
 			select {
 			case <-time.After(unblockPollInterval):
-			case <-ctx.Done():
+			case <-cancelled:
 				return ctx.Err()
 			}
 		}
 	}
 	return nil
+}
+
+// signalPaused creates pausedFile, empty, the first time a call enters
+// the pause; later calls do nothing. O_EXCL keeps a file already at the
+// path (for example, left by an earlier subprocess run on the same
+// state dir) as is. That already-exists error and any other create
+// error are swallowed, as appendCallLog does: this is a test-tier
+// seam, and a test waiting on the file reports the missing signal
+// through its own timeout.
+func (e *Embedder) signalPaused() {
+	if e.pausedFile == "" || !e.pausedSignalled.CompareAndSwap(false, true) {
+		return
+	}
+	f, err := os.OpenFile(e.pausedFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_ = f.Close()
 }
 
 // embedOne is the pure vector construction. It:

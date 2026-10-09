@@ -4401,7 +4401,9 @@ RECALL_CONNECTOR_BASE_URL must be unset or a loopback http URL such as http://12
 
 Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
 drains in-flight requests, stops background workers, and closes the store. A
-second signal or a 30-second drain timeout forces an exit.
+second signal or a 30-second drain timeout forces an exit; after a second
+signal, serve still gives the Slack tail and any running upgrade the rest of
+the same 30-second grace to stop before it closes the store.
 
 **Fault containment.** A panic while serving one MCP tool call fails only that
 call — the caller gets the generic
