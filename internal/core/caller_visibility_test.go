@@ -34,20 +34,25 @@ package core_test
 //     and kind, no page, no result, and no declared value in the error.
 //     The never-snapshotted conversation, the unscoped item and the
 //     legacy-tail and corpus-source items in a connector conversation's
-//     scope are admin-only for every state.
+//     scope are admin-only for every state. Annotate is admin only
+//     (b.hat): outside open mode every caller state but admin, an
+//     accepted one included, gets *core.OperatorRefusalError ("admin
+//     caller required") on both annotate paths, ahead of the gate, and
+//     writes nothing; admin and every open-mode state annotate as
+//     above.
 //   - TestCallerVisibility_DeploymentRequired: a call never reaches open
 //     access by omitting the deployment: the zero Deployment, as the
 //     gated decision or through WithDeployment / WithWriteDeployment,
 //     refuses every declaration on every entry point; and an explicit open
 //     (or restricted) decision with an enforced deployment's option gives
 //     an accepted caller only its own visible set (narrowed, never
-//     widened).
+//     widened). Every annotate of these ways is the admin-only refusal.
 //   - TestCallerVisibility_HandBuiltConfig: a configuration the loader
 //     never produces, built by hand, never widens an accepted caller's
 //     set: a zero or negative membership_max_age makes no membership
 //     fresh (grants only; none is the restricted-empty decision, never
 //     open), and a grant on the reserved legacy Slack source reaches no
-//     legacy-tail item.
+//     legacy-tail item. The bot's annotates get the admin-only refusal.
 //
 // Not here: restriction mechanics (KNN paging, max_total, counts, cursor
 // replay, empty-set primitives) are Epic 8's internal/core/visibility_test.go
@@ -279,6 +284,10 @@ type callerStateCV struct {
 	// sees exactly tokens.
 	refusal *core.AccessRefusalError
 	tokens  []string
+	// annotateRefused: an annotate gets the admin-only refusal (b.hat),
+	// whatever refusal or tokens say for the reads. Set for every caller
+	// state but admin outside open mode.
+	annotateRefused bool
 }
 
 // callerSecretsCV is the test's secrets: the admin secret the deployments
@@ -343,7 +352,7 @@ func (fx *callerFixtureCV) statesCV(t *testing.T) []callerStateCV {
 	for _, e := range testkit.CallerRoster {
 		d := fx.resolveCV(t, conn, e.Visibility(), clockOf(e))
 		premise("enforced/"+e.Name, d, core.DeploymentConnector, false, false)
-		st := callerStateCV{name: "enforced/" + e.Name, entry: e, d: d, tokens: e.VisibleTokens()}
+		st := callerStateCV{name: "enforced/" + e.Name, entry: e, d: d, tokens: e.VisibleTokens(), annotateRefused: !e.Admin()}
 		if e.Refusal != "" {
 			st.refusal, st.tokens = callerRefusal(e.Refusal), nil
 		}
@@ -355,7 +364,7 @@ func (fx *callerFixtureCV) statesCV(t *testing.T) []callerStateCV {
 	premise("config error", d, core.DeploymentConfigError, false, false)
 	cfgErr := &core.AccessRefusalError{Text: configErrorTextA(t, fx.h.StateDir), Kind: core.AccessRefusalConfig}
 	for _, e := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh} {
-		states = append(states, callerStateCV{name: "config error/" + e.Name, entry: e, d: d, refusal: cfgErr})
+		states = append(states, callerStateCV{name: "config error/" + e.Name, entry: e, d: d, refusal: cfgErr, annotateRefused: !e.Admin()})
 	}
 
 	// Without visibility.yaml only admin proceeds.
@@ -364,10 +373,12 @@ func (fx *callerFixtureCV) statesCV(t *testing.T) []callerStateCV {
 	states = append(states,
 		callerStateCV{name: "visibility config missing/" + testkit.RosterAdmin.Name, entry: testkit.RosterAdmin, d: d, tokens: everything},
 		callerStateCV{name: "visibility config missing/" + testkit.RosterBotFresh.Name, entry: testkit.RosterBotFresh, d: d,
-			refusal: &core.AccessRefusalError{Text: core.RefusalVisibilityConfigMissing, Kind: core.AccessRefusalVisibilityConfigMissing}},
+			refusal:         &core.AccessRefusalError{Text: core.RefusalVisibilityConfigMissing, Kind: core.AccessRefusalVisibilityConfigMissing},
+			annotateRefused: true},
 	)
 
-	// Open and disabled: every caller state sees everything. Open mode
+	// Open and disabled: every caller state sees everything; in disabled
+	// mode only admin annotates. Open mode
 	// cannot be resolved over this database (its instance data needs its
 	// connectors.yaml), so it is resolved from an empty state directory;
 	// its gate reads no database.
@@ -385,7 +396,8 @@ func (fx *callerFixtureCV) statesCV(t *testing.T) []callerStateCV {
 		for _, e := range testkit.CallerRoster {
 			md := m.d
 			md.Clock = clockOf(e)
-			states = append(states, callerStateCV{name: m.name + "/" + e.Name, entry: e, d: md, tokens: everything})
+			states = append(states, callerStateCV{name: m.name + "/" + e.Name, entry: e, d: md, tokens: everything,
+				annotateRefused: m.name == "disabled" && !e.Admin()})
 		}
 	}
 
@@ -459,6 +471,25 @@ func (c callCV) refusedCV(t *testing.T, what string, err error, delivered bool) 
 		t.Errorf("%s: a refused call delivered data", what)
 	}
 	return true
+}
+
+// adminOnlyRefusedCV checks an annotate of a state whose annotate is
+// refused (annotateRefused): err is exactly the admin-only refusal,
+// carrying no declared value or secret, with no result and the
+// annotations table unchanged.
+func (c callCV) adminOnlyRefusedCV(t *testing.T, what string, err error, res core.AnnotateResult, before, after []string) {
+	t.Helper()
+	declared := ""
+	if c.st.entry.Declares == testkit.RosterDeclaresPoster {
+		declared = c.st.entry.Poster
+	}
+	assertOperatorRefusalOA(t, err, declared, c.secrets.admin, c.secrets.wrong)
+	if !reflect.DeepEqual(res, core.AnnotateResult{}) {
+		t.Errorf("%s: an annotate refused as admin only returned %+v", what, res)
+	}
+	if !slices.Equal(after, before) {
+		t.Errorf("%s: an annotate refused as admin only changed the annotations table: %d -> %d row(s)", what, len(before), len(after))
+	}
 }
 
 // readCV runs a fresh query of mode for text through e under the gated
@@ -555,7 +586,8 @@ func queryPathCV(name string, vectorless bool, mode coretype.RetrievalMode, text
 // a visible token is annotated (a new tag of the row's own, one annotations
 // row added), any other gets exactly the error the same request gets
 // against an empty store, a nonexistent item's, and, like a refused call,
-// writes nothing.
+// writes nothing. A state whose annotate is admin only gets the admin-only
+// refusal for every target, visible or not, and writes nothing.
 func annotatePathCV(name string, ref func(it coretype.Item) core.ItemRef) readPathCV {
 	return readPathCV{name: name, run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
 		for _, e := range annotateEntriesCV {
@@ -567,6 +599,10 @@ func annotatePathCV(name string, ref func(it coretype.Item) core.ItemRef) readPa
 				before := annotationRowsV(t, fx.h.Store)
 				res, err := e.run(fx, req, core.GatedVisibility(c.st.d))
 				after := annotationRowsV(t, fx.h.Store)
+				if c.st.annotateRefused {
+					c.adminOnlyRefusedCV(t, what, err, res, before, after)
+					continue
+				}
 				var notFound bool
 				if c.st.refusal == nil && errors.Is(err, core.ErrItemNotFound) {
 					// The nonexistent item's error: the same request
@@ -839,9 +875,11 @@ func TestCallerVisibility_DeploymentRequired(t *testing.T) {
 	refusals := func(name string, vis core.Visibility, qopt []core.QueryOption, aopt []core.AnnotateOption) []wayCV {
 		return []wayCV{
 			{name + "/nothing declared", vis, qopt, aopt, callerStateCV{entry: testkit.RosterNothingDeclared,
-				refusal: &core.AccessRefusalError{Text: core.RefusalCallerIdentityMissing, Kind: core.AccessRefusalCaller}}},
+				refusal:         &core.AccessRefusalError{Text: core.RefusalCallerIdentityMissing, Kind: core.AccessRefusalCaller},
+				annotateRefused: true}},
 			{name + "/" + bot.Name, vis, qopt, aopt, callerStateCV{entry: bot,
-				refusal: &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller}}},
+				refusal:         &core.AccessRefusalError{Text: core.RefusalCallerNotRecognized, Kind: core.AccessRefusalCaller},
+				annotateRefused: true}},
 		}
 	}
 	chOne := core.ConversationKey{Source: testkit.JSONLInstance, Scope: testkit.JSONLChannelOne}
@@ -853,10 +891,10 @@ func TestCallerVisibility_DeploymentRequired(t *testing.T) {
 	ways = append(ways,
 		wayCV{"enforced option beside the open decision/" + bot.Name, testkit.OpenVisibility,
 			[]core.QueryOption{core.WithDeployment(enforced)}, []core.AnnotateOption{core.WithWriteDeployment(enforced)},
-			callerStateCV{entry: bot, tokens: bot.VisibleTokens()}},
+			callerStateCV{entry: bot, tokens: bot.VisibleTokens(), annotateRefused: true}},
 		wayCV{"enforced option beside a restricted decision/" + bot.Name, core.RestrictedVisibility([]core.ConversationKey{chTwo, chOne}),
 			[]core.QueryOption{core.WithDeployment(enforced)}, []core.AnnotateOption{core.WithWriteDeployment(enforced)},
-			callerStateCV{entry: bot, tokens: []string{testkit.JSONLTokenChannelOne}}},
+			callerStateCV{entry: bot, tokens: []string{testkit.JSONLTokenChannelOne}, annotateRefused: true}},
 	)
 	// Premise: the bot's visible set is a strict part of everything, and
 	// the restricted decision admits a conversation it does not see.
@@ -917,7 +955,7 @@ func TestCallerVisibility_HandBuiltConfig(t *testing.T) {
 	}
 	var ways []wayCV
 	for _, tc := range cases {
-		ways = append(ways, wayCV{tc.name + "/" + bot.Name, core.GatedVisibility(tc.d), nil, nil, callerStateCV{entry: bot, tokens: tc.tokens}})
+		ways = append(ways, wayCV{tc.name + "/" + bot.Name, core.GatedVisibility(tc.d), nil, nil, callerStateCV{entry: bot, tokens: tc.tokens, annotateRefused: true}})
 	}
 	runWaysCV(t, fx, ways, core.DeclareCaller(bot.Poster))
 }
@@ -935,7 +973,8 @@ type wayCV struct {
 // runWaysCV runs a browse on each query entry point and an annotate of
 // every token's target on each annotate entry point, per way: a state
 // that declares a poster declares decl, and each call gets exactly the
-// state's refusal or the items of its tokens.
+// state's refusal or the items of its tokens (an annotate of a state
+// whose annotate is admin only, the admin-only refusal).
 func runWaysCV(t *testing.T, fx *callerFixtureCV, ways []wayCV, decl core.CallerDeclaration) {
 	t.Helper()
 	for _, w := range ways {
@@ -962,7 +1001,12 @@ func runWaysCV(t *testing.T, fx *callerFixtureCV, ways []wayCV, decl core.Caller
 				for _, tok := range testkit.AllRosterTokens() {
 					tg := fx.targetCV(tok)
 					tag := fmt.Sprintf("caller-visibility-required-%d", annotateSeqCV.next())
+					before := annotationRowsV(t, fx.h.Store)
 					res, err := e.run(fx, core.AnnotateRequest{Ref: core.ItemRefByID(tg.ID), Tags: []string{tag}, Caller: c.decl}, w.vis, w.aopt...)
+					if w.state.annotateRefused {
+						c.adminOnlyRefusedCV(t, e.name+" of the "+tok+" item", err, res, before, annotationRowsV(t, fx.h.Store))
+						continue
+					}
 					var notFound bool
 					if w.state.refusal == nil && errors.Is(err, core.ErrItemNotFound) {
 						notFound, err = true, nil

@@ -5,7 +5,9 @@ package core
 //
 // Operator commands (every `recall ingest …` command) act on the state
 // directory as a whole, so in a deployment where callers are told apart
-// only admin may run them:
+// only admin may run them. Annotate, the one message write, takes the
+// same check on both surfaces (annotate.go): bots are read-only on
+// messages.
 //
 //   - open mode: every call proceeds and the declaration is ignored. The
 //     secrets file is never read (Deployment.LoadAdminSecret leaves an
@@ -38,14 +40,16 @@ package core
 // Exactly its fixed text: never the declared value, never a word about
 // why the declaration did not match. The CLI renders it as
 // `recall: admin caller required` on stderr with exit code 1 and nothing
-// on stdout. It is not an invocation-log rejection: the closed
-// five-class set is unchanged (SR-11.3).
+// on stdout; recall_annotate returns the bare text as a tool error, as it
+// does an access refusal. It is not an invocation-log rejection: the
+// closed five-class set is unchanged (SR-11.3).
 
 import "errors"
 
 // RefusalAdminCallerRequired is the fixed refusal text of an operator
-// command run by anyone but admin in a connector deployment or under a
-// config error (SR-12.6). It never echoes a declared value.
+// command or an annotate run by anyone but admin in a connector
+// deployment or under a config error (SR-12.6). It never echoes a
+// declared value.
 const RefusalAdminCallerRequired = "admin caller required"
 
 // ErrAdminCallerRequired is the sentinel every OperatorRefusalError

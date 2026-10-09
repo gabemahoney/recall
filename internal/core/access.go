@@ -3,12 +3,15 @@ package core
 // The caller gate for message reads and annotate (SR-11.2, SR-11.3,
 // SR-3.4, SR-13).
 //
-// Every message read (query in every mode, fresh and continued) and
-// every annotate consults this gate first: before the availability and
-// ingest gates, before any embedder access, before cursor decode, mode
-// resolution and item-reference resolution, and before any store read or
-// write but its own (steps 5 and 6, below). One implementation serves both surfaces. In order, the first
-// step that applies decides:
+// Every message read (query in every mode, fresh and continued) consults
+// this gate first, and every annotate right after its admin-only check
+// (annotate.go: annotate is admin only, so in a connector deployment or
+// under a config error only admin reaches this gate): before the
+// availability and ingest gates, before any embedder access, before
+// cursor decode, mode resolution and item-reference resolution, and
+// before any store read or write but its own (steps 5 and 6, below). One
+// implementation serves both surfaces. In order, the first step that
+// applies decides:
 //
 //  1. a recall config file is invalid, the connectors.yaml and
 //     visibility.yaml pair breaks the cross-file rule, or
@@ -248,10 +251,11 @@ func WithDeployment(d Deployment) QueryOption {
 }
 
 // WithWriteDeployment is WithDeployment for an annotate (Annotate,
-// AnnotateStateDir), the one caller write. The gate runs before the
-// ingest gate, input validation, item-reference resolution and any store
-// access. (The name keeps out of the annotate export namespace, which is
-// closed to new names: annotate_no_remove_test.go.)
+// AnnotateStateDir), the one message write, admin only. The admin-only
+// check and then the gate run before the ingest gate, input validation,
+// item-reference resolution and any store access. (The name keeps out of
+// the annotate export namespace, which is closed to new names:
+// annotate_no_remove_test.go.)
 func WithWriteDeployment(d Deployment) AnnotateOption {
 	return func(c *annotateConfig) { c.deployment = &d }
 }

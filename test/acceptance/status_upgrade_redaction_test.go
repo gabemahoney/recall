@@ -22,9 +22,10 @@ package acceptance
 //     before the upgrade began: an accepted bot (enforced) and a
 //     disabled-mode non-admin get the bare reason, admin the counted one,
 //     the same reason line on both surfaces;
-//   - annotate refusals by internal and by external ID: an accepted bot
-//     the bare reason, admin the counted one, byte-identical on both
-//     surfaces;
+//   - annotate refusals by internal and by external ID: admin the counted
+//     reason, byte-identical on both surfaces; an accepted bot, refused
+//     as admin only (b.hat) before the upgrade gate, "admin caller
+//     required" and no upgrade text;
 //   - an undeclared caller's query in enforced mode gets its caller
 //     refusal, never an upgrade text.
 //
@@ -180,7 +181,9 @@ func TestUpgradeRedaction_ConnectorDeployment(t *testing.T) {
 			}
 			item := d.ConversationItems(testkit.JSONLChannelOne)[0]
 			for _, q := range queriers {
-				want := availability.ReasonUpgradeInProgress
+				// Annotate is admin only (b.hat): a non-admin is refused
+				// before the upgrade gate.
+				want := core.RefusalAdminCallerRequired
 				if q.admin {
 					want = counted
 				}

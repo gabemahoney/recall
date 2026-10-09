@@ -46,10 +46,12 @@ package acceptance
 //     empty and an enforce: false file give byte-identical status (CLI
 //     JSON and table, MCP) and query pages (browse and lexical, both
 //     surfaces, request_id aside) with an empty CLI stderr and no serve
-//     warning; then an invalid file stops serve, and CLI query and
-//     annotate fail with serve's line for an undeclared, a refused and
-//     an admin caller (the annotate writes nothing), while poster list
-//     and status keep working and status reports the problem.
+//     warning; then an invalid file stops serve, and CLI query fails
+//     with serve's line for an undeclared, a refused and an admin
+//     caller, as does admin's CLI annotate, while the other two callers'
+//     annotate, admin only (b.hat), fails with "admin caller required"
+//     (no annotate writes anything); poster list and status keep
+//     working and status reports the problem.
 //
 // Not covered here: the loader's problem kinds case by case
 // (internal/config), the mode and refusal-precedence tables
@@ -803,7 +805,8 @@ func visCollectOpen(t *testing.T, ctx context.Context, srv *testkit.ServeHarness
 
 // TestVisibilityConfig_OpenMode (SR-17): in open mode an absent, an empty
 // and an enforce: false visibility.yaml are indistinguishable; an invalid
-// one is a config error for every caller's query and annotate, while
+// one is a config error for every caller's query and admin's annotate
+// (every other caller's annotate is refused as admin only, b.hat), while
 // poster reads and status keep working.
 func TestVisibilityConfig_OpenMode(t *testing.T) {
 	t.Parallel()
@@ -878,10 +881,18 @@ func TestVisibilityConfig_OpenMode(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CLI annotate (%s): %v", c.name, err)
 			}
-			for op, o := range map[string]testkit.CLIOutcome{"query": q, "annotate": a} {
+			annotateLine := line
+			if c.name != "admin" {
+				annotateLine = testkit.CLIRefusalPrefix + core.RefusalAdminCallerRequired
+			}
+			for op, r := range map[string]struct {
+				out  testkit.CLIOutcome
+				line string
+			}{"query": {q, line}, "annotate": {a, annotateLine}} {
 				what := fmt.Sprintf("CLI %s (%s)", op, c.name)
-				if o.ExitCode == 0 || o.Stdout != "" || o.Stderr != line+"\n" {
-					t.Errorf("%s: exit %d, stdout %q, stderr %q; want non-zero, nothing, and serve's line %q", what, o.ExitCode, o.Stdout, o.Stderr, line)
+				o := r.out
+				if o.ExitCode == 0 || o.Stdout != "" || o.Stderr != r.line+"\n" {
+					t.Errorf("%s: exit %d, stdout %q, stderr %q; want non-zero, nothing, and the line %q", what, o.ExitCode, o.Stdout, o.Stderr, r.line)
 				}
 				testkit.AssertNoSecrets(t, what, []byte(o.Stdout+o.Stderr), w.AdminSecret)
 				assertNoneOf(t, what, o.Stdout+o.Stderr, []string{testkit.ContractPosterID})

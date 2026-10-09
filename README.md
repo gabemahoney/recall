@@ -414,31 +414,37 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   sets it.
 - In open mode (no connector instance configured) the flags are accepted and
   ignored.
-- In a connector deployment, a declared bot's query, annotate, membership
-  reads and status see only the conversations its poster is currently a
-  member of, plus the grants and minus the denies in `visibility.yaml`. The
-  admin caller sees everything.
+- In a connector deployment, a declared bot's query, membership reads and
+  status see only the conversations its poster is currently a member of,
+  plus the grants and minus the denies in `visibility.yaml`. The admin caller
+  sees everything.
   No declaration is refused with `caller identity missing`. A declaration
   is refused with `caller not recognized` when it is none of these:
   - the poster ID of a known bot of a configured instance that is not gone;
   - the poster ID of a human listed in `visibility.yaml`'s `human_callers`.
 
-  While `visibility.yaml` is absent, every non-admin query (message read),
-  annotate and membership read is refused with `visibility config missing`;
-  poster reads are never refused, and status always answers.
+  While `visibility.yaml` is absent, every non-admin query (message read) and
+  membership read is refused with `visibility config missing`; poster reads
+  are never refused, and status always answers.
+- In a connector deployment only admin may annotate (`recall annotate`,
+  `recall_annotate`): bots are read-only on messages. Every other caller,
+  bots included, gets `admin caller required`. Annotations are readable and
+  filterable (`--filter`) by every caller that can see the item. In open
+  mode anyone may annotate.
 - `enforce: false` in `visibility.yaml` turns enforcement off: every caller
   sees everything, and `recall query`, the poster and membership reads and
   `recall serve` print a warning on stderr while `recall status` shows
-  `mode: disabled`. The `recall ingest …` commands still run only as admin.
+  `mode: disabled`. `recall annotate` and the `recall ingest …` commands
+  still run only as admin.
 - The poster reads (`recall poster list`, `recall poster get`,
   `recall poster lookup` and their MCP tools) accept a declaration and ignore
   it in either mode: poster records are public, so they are never refused for
   who is asking.
 - The operator acts as admin with `--principal-env`, naming a variable that
   holds the admin secret from recall's secrets file, to read everything, to
-  see every conversation and the upgrade progress in `recall status`, and
-  to run the `recall ingest …` commands. The admin secret never goes on the
-  command line, so never use `--principal` for it.
+  see every conversation and the upgrade progress in `recall status`, to
+  annotate, and to run the `recall ingest …` commands. The admin secret
+  never goes on the command line, so never use `--principal` for it.
 
 ## Privacy and limits
 

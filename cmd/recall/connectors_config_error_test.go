@@ -16,9 +16,13 @@ package main
 // For each state:
 //
 //   - `recall query` in every mode (browse, lexical, semantic, hybrid,
-//     and a continuation with --cursor) and `recall annotate` exit
-//     non-zero, stderr is exactly the one line `recall: <config message>`,
-//     stdout is empty, and no planted value appears anywhere;
+//     and a continuation with --cursor) exits non-zero, stderr is
+//     exactly the one line `recall: <config message>`, stdout is empty,
+//     and no planted value appears anywhere; `recall annotate`, admin
+//     only (b.hat) and run here with nothing declared, exits non-zero
+//     with exactly `recall: admin caller required` and the same empty
+//     stdout and no planted value (admin's annotate under a config
+//     error gets the config message: test/acceptance);
 //   - `recall status`, table and --json, exits 0 and reports the mode
 //     `undetermined`, the config problem (file, problem code, key or
 //     line or instance, and the same message the refusals show) and the
@@ -142,18 +146,20 @@ func configErrorStates() []configErrorState {
 
 // messageReadInvocations are the refused commands: query in every mode,
 // fresh and continued, and annotate. Each runs after
-// "--state-dir <dir>".
+// "--state-dir <dir>". adminOnly marks annotate, which an undeclared
+// caller is refused as admin only (b.hat) ahead of the config error.
 var messageReadInvocations = []struct {
-	name string
-	args []string
+	name      string
+	args      []string
+	adminOnly bool
 }{
-	{"query browse", []string{"query"}},
-	{"query browse json", []string{"query", "--json"}},
-	{"query lexical", []string{"query", configErrorQueryText, "--mode", "lexical", "--json"}},
-	{"query semantic", []string{"query", configErrorQueryText, "--json"}},
-	{"query hybrid", []string{"query", configErrorQueryText, "--mode", "hybrid"}},
-	{"query continued", []string{"query", "--cursor", configErrorBogusCursor, "--json"}},
-	{"annotate", []string{"annotate", "1", "--tag", "reviewed"}},
+	{"query browse", []string{"query"}, false},
+	{"query browse json", []string{"query", "--json"}, false},
+	{"query lexical", []string{"query", configErrorQueryText, "--mode", "lexical", "--json"}, false},
+	{"query semantic", []string{"query", configErrorQueryText, "--json"}, false},
+	{"query hybrid", []string{"query", configErrorQueryText, "--mode", "hybrid"}, false},
+	{"query continued", []string{"query", "--cursor", configErrorBogusCursor, "--json"}, false},
+	{"annotate", []string{"annotate", "1", "--tag", "reviewed"}, true},
 }
 
 // assertNothingPlanted fails when any planted value appears in out.
@@ -282,7 +288,11 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 					if code == 0 {
 						t.Fatalf("exit 0, want non-zero; stdout=%q", stdout)
 					}
-					if want := "recall: " + msg + "\n"; stderr != want {
+					want := "recall: " + msg + "\n"
+					if inv.adminOnly {
+						want = "recall: " + core.RefusalAdminCallerRequired + "\n"
+					}
+					if stderr != want {
 						t.Fatalf("stderr = %q, want exactly %q", stderr, want)
 					}
 					if stdout != "" {

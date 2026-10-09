@@ -19,8 +19,8 @@ package main
 // read the file before their access gate refuses, so stderr carries the
 // secret's message line (when there is one) and then the refusal: the
 // operator sees every problem with the deployment in one run. An
-// `ingest …` command likewise writes the message line before its
-// "admin caller required" refusal.
+// `ingest …` command, and an annotate by anyone but admin, likewise
+// writes the message line before its "admin caller required" refusal.
 //
 // A rejected or insecure secret is never an error: the reader writes
 // its fixed message (which names the file and the problem, never a

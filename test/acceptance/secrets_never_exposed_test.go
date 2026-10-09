@@ -15,7 +15,8 @@ package acceptance
 //     reads (browse, lexical, a cursor continuation) and annotate on both
 //     surfaces through the run-time named variable; a wrong secret and a
 //     run-time unknown poster ID, as literals and through the variable,
-//     refused with "caller not recognized"; the runners' own failure
+//     refused with "caller not recognized" (annotate, admin only since
+//     b.hat, with "admin caller required"); the runners' own failure
 //     texts for those refusals; one MCP session whose header changes
 //     between calls; validation rejections with a caller declared (rows
 //     in invocation_log); the both-flags rejection and `serve
@@ -436,6 +437,14 @@ func neverExposedLexical() testkit.SurfaceRequest {
 // refused with "caller not recognized".
 func checkCLIOutcome(t *testing.T, sw *neverExposedSweep, where string, out testkit.CLIOutcome, err error, accepted bool) {
 	t.Helper()
+	checkCLIOutcomeRefusedWith(t, sw, where, out, err, accepted, core.RefusalCallerNotRecognized)
+}
+
+// checkCLIOutcomeRefusedWith is checkCLIOutcome with refusal as the
+// refusal text: annotate's, admin only (b.hat), is "admin caller
+// required".
+func checkCLIOutcomeRefusedWith(t *testing.T, sw *neverExposedSweep, where string, out testkit.CLIOutcome, err error, accepted bool, refusal string) {
+	t.Helper()
 	if err != nil {
 		sw.text(t, where+" runner error", err.Error())
 		t.Fatalf("%s: %v", where, err)
@@ -445,14 +454,21 @@ func checkCLIOutcome(t *testing.T, sw *neverExposedSweep, where string, out test
 	switch {
 	case accepted && (out.ExitCode != 0 || out.Stdout == ""):
 		t.Errorf("%s: exit %d, stdout %d bytes; want accepted (the stderr is swept, not shown)", where, out.ExitCode, len(out.Stdout))
-	case !accepted && (out.ExitCode == 0 || !strings.Contains(out.Stderr, core.RefusalCallerNotRecognized)):
-		t.Errorf("%s: exit %d; want refused with %q", where, out.ExitCode, core.RefusalCallerNotRecognized)
+	case !accepted && (out.ExitCode == 0 || !strings.Contains(out.Stderr, refusal)):
+		t.Errorf("%s: exit %d; want refused with %q", where, out.ExitCode, refusal)
 	}
 }
 
 // checkMCPResult sweeps an MCP result and checks it was accepted or
 // refused with "caller not recognized".
 func checkMCPResult(t *testing.T, sw *neverExposedSweep, where string, res *sdk.CallToolResult, err error, accepted bool) {
+	t.Helper()
+	checkMCPResultRefusedWith(t, sw, where, res, err, accepted, core.RefusalCallerNotRecognized)
+}
+
+// checkMCPResultRefusedWith is checkMCPResult with refusal as the
+// refusal text.
+func checkMCPResultRefusedWith(t *testing.T, sw *neverExposedSweep, where string, res *sdk.CallToolResult, err error, accepted bool, refusal string) {
 	t.Helper()
 	if err != nil {
 		sw.text(t, where+" runner error", err.Error())
@@ -463,8 +479,8 @@ func checkMCPResult(t *testing.T, sw *neverExposedSweep, where string, res *sdk.
 	switch {
 	case accepted && res.IsError:
 		t.Errorf("%s: tool error; want accepted", where)
-	case !accepted && (!res.IsError || !strings.Contains(text, core.RefusalCallerNotRecognized)):
-		t.Errorf("%s: is_error %v; want refused with %q", where, res.IsError, core.RefusalCallerNotRecognized)
+	case !accepted && (!res.IsError || !strings.Contains(text, refusal)):
+		t.Errorf("%s: is_error %v; want refused with %q", where, res.IsError, refusal)
 	}
 }
 
@@ -638,10 +654,12 @@ func driveCaller(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 			driveContinuations(t, ctx, sw, v, srv, out, c.caller)
 		}
 	}
+	// Annotate is admin only (b.hat): every caller but admin is refused
+	// with "admin caller required".
 	out, err := testkit.RunCLIAnnotateOutcome(ctx, srv, d.target, c.caller)
-	checkCLIOutcome(t, sw, "CLI annotate", out, err, c.accepted)
+	checkCLIOutcomeRefusedWith(t, sw, "CLI annotate", out, err, c.accepted, core.RefusalAdminCallerRequired)
 	res, err := testkit.RunMCPAnnotateResult(ctx, srv, d.target, c.caller)
-	checkMCPResult(t, sw, "MCP annotate", res, err, c.accepted)
+	checkMCPResultRefusedWith(t, sw, "MCP annotate", res, err, c.accepted, core.RefusalAdminCallerRequired)
 
 	if !c.accepted {
 		// The runners' own failure texts quote the refusal.
@@ -1338,7 +1356,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 					out, err := testkit.RunCLIQueryOutcome(ctx, cli, req)
 					checkCLIOutcome(t, sw, "CLI read declaring the rejected file's secret", out, err, false)
 					out, err = testkit.RunCLIAnnotateOutcome(ctx, cli, d.target, req.Caller)
-					checkCLIOutcome(t, sw, "CLI annotate declaring the rejected file's secret", out, err, false)
+					checkCLIOutcomeRefusedWith(t, sw, "CLI annotate declaring the rejected file's secret", out, err, false, core.RefusalAdminCallerRequired)
 				})
 			}
 		})

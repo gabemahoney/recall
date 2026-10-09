@@ -747,6 +747,8 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"On a fresh query (no cursor) the intent parameter is REQUIRED: pass the underlying natural-language question verbatim; it is forbidden alongside a cursor."
 
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
+	"Admin only in a connector deployment: every other caller gets \"admin caller required\". " +
+	"Bots are read-only on messages and cannot annotate; they keep what they want to remember in Topics (coming later). " +
 	"Tags and entries are additive and idempotent; re-attaching an identical tag or (key,value) pair is a no-op reported in the result. " +
 	"No remove-flavored operation exists on this surface by design."
 
@@ -1179,6 +1181,14 @@ func handleAnnotate(ctx context.Context, req *sdk.CallToolRequest, fn AnnotateFu
 		Caller:  callerFrom(req),
 	})
 	if aerr != nil {
+		// Admin only (core annotate.go): every caller but admin in a
+		// connector deployment gets the operator-command refusal, its
+		// bare fixed text like an access refusal below, byte-identical to
+		// the CLI's text after its "recall: " prefix.
+		var operator *core.OperatorRefusalError
+		if errors.As(aerr, &operator) {
+			return toolError(operator.Error()), nil
+		}
 		// SR-11.3 access refusal: the bare fixed text, as in
 		// handleQuery (no prefix, no request_id line, not recorded).
 		var access *core.AccessRefusalError

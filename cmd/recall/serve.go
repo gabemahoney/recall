@@ -846,12 +846,15 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
-		// SR-11.3 caller gate and SR-12.1 visibility decision: the MCP
-		// annotate's one seam for them. The decision is the gate's outcome
-		// on the deployment (with the admin secret and visibility.yaml)
-		// serve resolved at start, taken by core per request ahead of the
-		// ingest gate. An item outside an accepted caller's visible set is
-		// the same not-found as a nonexistent one, and nothing is written.
+		// Admin-only check, SR-11.3 caller gate and SR-12.1 visibility
+		// decision: the MCP annotate's one seam for them. The decision is
+		// the gate's outcome on the deployment (with the admin secret and
+		// visibility.yaml) serve resolved at start, taken by core per
+		// request ahead of the ingest gate. Core first runs the
+		// operator-command check on the same deployment: in a connector
+		// deployment only a declaration matching the admin secret serve
+		// loaded at start proceeds, and every other caller gets "admin
+		// caller required"; nothing is written.
 		vis := core.GatedVisibility(rt.Deployment)
 		return core.Annotate(ctx, rt.Store, req, vis, opts...)
 	}
