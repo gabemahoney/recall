@@ -37,7 +37,8 @@ import (
 // exclusivity, --k, --max-total, --half-life-days; ingest.go empty channel
 // ID; poster.go posterCLIValidationError, which restates the core's exposed
 // poster validation; principal.go's caller-flag checks, which run before every
-// command's RunE; mcpstdio.go's refusal of an unsendable declaration, via
+// command's RunE; statedirflag.go's refusal of a --state-dir given empty, which
+// runs before those; mcpstdio.go's refusal of an unsendable declaration, via
 // principal.go's errPrincipalNotSendable). Environment resolution, core-call errors, and post-core reshapes stay
 // UNWRAPPED (SR-2.2 default-deny: no stamp => no row). Audit result: status.go
 // and serve.go contain NO pre-core input validation of their own — nothing to
@@ -110,7 +111,7 @@ type invocationMarker struct {
 // state dir from.
 type parsedStateDir struct {
 	// value is the parsed flag value; "" when the flag was not parsed or was
-	// given empty.
+	// given empty. A whitespace-only value is kept as given.
 	value string
 	// changed reports that the parse set the flag from argv
 	// (Flags().Changed): an empty value was given, not defaulted.
@@ -279,9 +280,10 @@ func recordCLIRejection(args []string, cls classification, errText string, parse
 	}
 	// (3) State dir: the caller's --state-dir (rejectionStateDirFlag), resolved
 	// via the existing resolveStateDir path. A --state-dir given with no
-	// usable value => skip silently rather than fall back to RECALL_STATE_DIR
-	// or the default. Unresolvable (including a bad --state-dir being ITSELF
-	// the rejection being recorded) => skip silently.
+	// usable value (empty or whitespace-only, including the statedirflag.go
+	// refusal of exactly that) => skip silently rather than fall back to
+	// RECALL_STATE_DIR or the default. Unresolvable (including a bad
+	// --state-dir being ITSELF the rejection being recorded) => skip silently.
 	flagVal, ok := rejectionStateDirFlag(args, parsed)
 	if !ok {
 		return
@@ -311,11 +313,13 @@ func recordCLIRejection(args []string, cls classification, errText string, parse
 // rejectionStateDirFlag returns the --state-dir value a rejection row is
 // written under, given argv and what cobra's parse left of the flag. ok is
 // false when the row must not be written at all. Whatever the source, a
-// --state-dir given with no usable value (empty, or a trailing bare flag)
-// yields ok=false: the caller asked for a state dir and none is usable, so
-// nothing is written rather than falling back to RECALL_STATE_DIR or the
-// default. Otherwise "" with ok=true (no --state-dir) leaves resolution to
-// the environment or the default, exactly as the command itself resolves it.
+// --state-dir given with no usable value (empty or whitespace-only, per
+// stateDirValueEmpty, or a trailing bare flag) yields ok=false: the caller
+// asked for a state dir and none is usable, so nothing is written rather
+// than falling back to RECALL_STATE_DIR or the default, or creating a
+// whitespace-named directory under the working directory. Otherwise "" with
+// ok=true (no --state-dir) leaves resolution to the environment or the
+// default, exactly as the command itself resolves it.
 //
 // When the parse set the flag, or parsed the whole command line, its answer
 // is the caller's: the parsed value, or, when the flag was absent, "" with
@@ -332,7 +336,10 @@ func recordCLIRejection(args []string, cls classification, errText string, parse
 // parser.
 func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, ok bool) {
 	if parsed.changed || parsed.complete {
-		return parsed.value, !parsed.changed || parsed.value != ""
+		if parsed.changed && stateDirValueEmpty(parsed.value) {
+			return "", false
+		}
+		return parsed.value, true
 	}
 	const bare = "--" + stateDirFlagName
 	const withValue = bare + "="
@@ -349,7 +356,7 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 			present, value = true, strings.TrimPrefix(args[i], withValue)
 		}
 	}
-	if present && value == "" {
+	if present && stateDirValueEmpty(value) {
 		return "", false
 	}
 	return value, true
@@ -428,11 +435,16 @@ func main() {
 }
 
 // stateDirFlagName is the name of the global --state-dir flag (buildRootCmd),
-// without the leading dashes. `recall supervise` refuses it (supervise.go).
+// without the leading dashes. Every command refuses it given empty or
+// whitespace-only (statedirflag.go); `recall supervise` refuses it whatever
+// its value (supervise.go).
 const stateDirFlagName = "state-dir"
 
 // rootFlags holds parsed global flags available to every subcommand.
 type rootFlags struct {
+	// stateDir is the raw --state-dir value, "" when the flag is absent. A
+	// value given empty or whitespace-only is refused before any command
+	// body reads it (statedirflag.go).
 	stateDir string
 	// principal and principalEnv are the raw --principal value and the
 	// --principal-env variable name (SR-11.1). Neither is ever printed.
@@ -521,15 +533,24 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newSecretsCmd(flags, stdout))
 	root.AddCommand(newInstallCmd(flags, stdout, stderr))
 	// The admin gate wraps first, so the caller-flag validation, which
-	// resolves the declaration the gate reads, runs before it.
+	// resolves the declaration the gate reads, runs before it. The
+	// --state-dir check wraps last, so it runs before both and before
+	// anything resolves the state directory (statedirflag.go).
 	installAdminGate(root, flags, stderr)
 	installCallerFlagValidation(root, flags)
+	installStateDirFlagValidation(root, flags)
 	return root, marker, flags
 }
 
 // resolveStateDir is the single call site binding packages use to turn the
 // global flag into a validated absolute state directory. Keeping it here
 // (a) prevents scattered resolution and (b) keeps cmd/ out of the store.
+//
+// An empty flags.stateDir means the flag was absent, and resolution falls
+// back to RECALL_STATE_DIR or the default: every command reaches this only
+// after validateStateDirFlag (statedirflag.go) refused a --state-dir given
+// empty or whitespace-only, and the rejection funnel only with a value
+// rejectionStateDirFlag found usable.
 func resolveStateDir(flags *rootFlags) (string, error) {
 	return config.ResolveStateDir(flags.stateDir)
 }

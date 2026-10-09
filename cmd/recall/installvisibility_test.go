@@ -24,17 +24,19 @@ package main
 //     and the state directory unchanged;
 //   - an I/O failure (the state directory cannot be created, or is a
 //     regular file): exit 1 and nothing written;
-//   - rejected invocations (no or an empty --state-dir, an unknown flag,
-//     an extra argument, an unknown install step) create no state
-//     directory and no database, at --state-dir or at the
-//     environment's state directory; the same rejection of another
-//     command does create the database, so the check is not vacuous.
+//   - rejected invocations (no --state-dir, an unknown flag, an extra
+//     argument, an unknown install step) create no state directory and
+//     no database, at --state-dir or at the environment's state
+//     directory; the same rejection of another command does create the
+//     database, so the check is not vacuous.
 //
 // Not here: the verdict of each state (internal/core
-// installvisibility_test.go), the refusal of --principal and
-// --principal-env (principal_flags_test.go), the root usage block the
-// hidden group leaves unchanged (rejection_byte_identity_test.go), and
-// the `make install` wiring (test/acceptance/install_test.go).
+// installvisibility_test.go), the refusal of a --state-dir given empty or
+// whitespace-only, as on every command (statedirflag_test.go), the
+// refusal of --principal and --principal-env (principal_flags_test.go),
+// the root usage block the hidden group leaves unchanged
+// (rejection_byte_identity_test.go), and the `make install` wiring
+// (test/acceptance/install_test.go).
 
 import (
 	"bufio"
@@ -289,9 +291,6 @@ func TestInstallVisibility_RejectionsCreateNoDatabase(t *testing.T) {
 	}{
 		{"no --state-dir", func(string) []string {
 			return []string{installGroupCmdName, installVisibilityCmdName}
-		}, errInstallVisibilityStateDir.Error(), false},
-		{"empty --state-dir", func(string) []string {
-			return []string{"--state-dir=", installGroupCmdName, installVisibilityCmdName}
 		}, errInstallVisibilityStateDir.Error(), false},
 		{"unknown flag", func(dir string) []string {
 			return []string{"--state-dir", dir, installGroupCmdName, installVisibilityCmdName, "--no-such-flag"}

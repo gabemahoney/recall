@@ -176,8 +176,10 @@ import (
 // from the root command; this bridge does not open the state
 // directory itself (the resident process owns it), but the flag stays
 // available so a shared invocation contract holds across surfaces
-// (SR-2.1). The global --principal / --principal-env declaration is
-// forwarded upstream as a header (see the file comment).
+// (SR-2.1); given empty or whitespace-only it is refused before the
+// bridge starts, as on every command (statedirflag.go). The global
+// --principal / --principal-env declaration is forwarded upstream as a
+// header (see the file comment).
 //
 // The stdout writer in the constructor's uniform (flags, stdout,
 // stderr) signature is intentionally unused here: the stdio MCP

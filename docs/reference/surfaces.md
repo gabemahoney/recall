@@ -33,7 +33,7 @@ with the exceptions noted:
 
 | Flag | Notes |
 |------|-------|
-| `--state-dir <path>` | The state directory (overrides the `RECALL_STATE_DIR` environment variable). `recall supervise` refuses it (see [`recall supervise`](#recall-supervise-cli-only)). |
+| `--state-dir <path>` | The state directory (overrides the `RECALL_STATE_DIR` environment variable). A value with any non-whitespace character is used as given. An empty or whitespace-only value, such as an unset variable in `--state-dir "$DIR"`, never falls back to `RECALL_STATE_DIR` or the default: the command refuses before it resolves, creates or writes anything, with `recall: --state-dir: empty value; give a state directory, or omit the flag to use RECALL_STATE_DIR or the default` on stderr (`cli_validation`), nothing on stdout, exit 1 and no `invocation_log` row. Every `recall supervise` action refuses the flag whatever its value (see [`recall supervise`](#recall-supervise-cli-only)). These commands only print help or a script and do not check it: bare `recall`, the `recall poster`, `recall conversation`, `recall ingest`, `recall ingest slack` and `recall supervise` groups, and `recall help` and `recall completion`. The `recall secrets` and `recall install` groups print help too, but still refuse an empty value. |
 | `--principal <id>` | Declares the caller's poster ID, such as `work:U0EXAMPLE01`. See [Caller declaration](#caller-declaration). |
 | `--principal-env <VAR>` | Declares the caller by naming an environment variable that holds its poster ID or the admin secret. See [Caller declaration](#caller-declaration). |
 
@@ -2158,7 +2158,7 @@ Exit behaviour:
 | `restart <sidecar>`, the launch is held back (e.g. `port_conflict`) | `recall: supervise restart: <sidecar> was not launched: <reason>; the supervisor retries it under the restart backoff` | 1 |
 | `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve, embedder, chunker` (`cli_validation`) | 1 |
 | `restart` with no child, or an unknown action | Parse error and usage (`cli_parse`) | 1 |
-| Any action with `--state-dir` | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
+| Any action with `--state-dir`, whatever its value (an empty one included) | `recall: supervise: --state-dir does not apply; the supervised state directory is serve.state_dir in supervisor.yaml` | 1 |
 | Any action with `--principal` or `--principal-env` | `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them` (`cli_validation`; see [Caller declaration](#caller-declaration)) | 1 |
 
 The `cli_validation` and `cli_parse` rejections are recorded to
@@ -2259,7 +2259,8 @@ schema, which the Makefile cannot read, so install hands it to recall.
 | Absent, not a connector deployment | stdout: `install: created <state>/visibility.yaml (empty: visibility defaults)` | 0 |
 | Absent, a connector deployment or cannot be established | stderr: the fixed warning in the [setup guide](../operator/setup.md#empty-visibilityyaml); nothing is written | 0 |
 | An I/O failure (for example, the state directory is a regular file or cannot be created) | `recall: install visibility-config: <error>`; nothing is written | 1 |
-| No or an empty `--state-dir` | `recall: install visibility-config: --state-dir is required` (`cli_validation`) | 1 |
+| No `--state-dir` | `recall: install visibility-config: --state-dir is required` (`cli_validation`) | 1 |
+| An empty or whitespace-only `--state-dir` | `recall: --state-dir: empty value; give a state directory, or omit the flag to use RECALL_STATE_DIR or the default` (`cli_validation`; see the [global flags](#cli-recall)) | 1 |
 | An unknown flag | `recall: unknown flag: <flag>` (`cli_parse`) | 1 |
 | An extra argument, or an unknown step under `recall install` | `recall: unknown command "<arg>" for "<command>"` and usage (`cli_parse`) | 1 |
 | `--principal` or `--principal-env` given | `recall: --principal and --principal-env declare a caller; recall serve, recall supervise and recall secrets do not accept them` (`cli_validation`; see [Caller declaration](#caller-declaration)) | 1 |

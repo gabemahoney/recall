@@ -16,8 +16,9 @@ package main
 // with validateCallerFlags, so accepting the flags is the default for any
 // command added later, and no non-root persistent pre-run is needed
 // (persistentprerun_guard_test.go). The wrapper runs after the root
-// PersistentPreRun set the execution-reached marker, so its rejections
-// are classified through the typed stamp as cli_validation:
+// PersistentPreRun set the execution-reached marker (and after the
+// refusal of a --state-dir given empty, statedirflag.go), so its
+// rejections are classified through the typed stamp as cli_validation:
 //
 //   - both flags supplied: errCallerFlagsExclusive;
 //   - either flag on a command annotated rejectsCallerFlagsAnnotation

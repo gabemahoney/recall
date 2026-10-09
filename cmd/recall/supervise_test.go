@@ -315,6 +315,12 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 		{"restart serve", func(d string) []string { return []string{"supervise", "restart", "serve", "--state-dir", d} }},
 		{"restart embedder", func(d string) []string { return []string{"supervise", "restart", "embedder", "--state-dir", d} }},
 		{"run, empty value", func(string) []string { return []string{"supervise", "run", "--state-dir="} }},
+		// An empty or whitespace-only value gets this refusal too, not the
+		// empty-value refusal every other command gives (statedirflag.go;
+		// b.qsm).
+		{"run, empty value before", func(string) []string { return []string{"--state-dir", "", "supervise", "run"} }},
+		{"stop, spaces", func(string) []string { return []string{"supervise", "stop", "--state-dir", "   "} }},
+		{"restart serve, tab before", func(string) []string { return []string{"--state-dir", "\t", "supervise", "restart", "serve"} }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -323,6 +329,10 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 			// refuse the config instead (and the stderr check fails).
 			testkit.WriteSupervisorConfig(t, testkit.SupervisorVariantMissing).Setenv(t)
 			flagDir := filepath.Join(t.TempDir(), "flag-state")
+			// A whitespace-only value would resolve below the working
+			// directory, which must stay empty.
+			cwd := t.TempDir()
+			t.Chdir(cwd)
 
 			code, stdout, stderr := run(t, tc.args(flagDir)...)
 			if code != 1 {
@@ -335,6 +345,9 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 				t.Fatalf("stderr:\n got %q\nwant %q", stderr, wantStderr)
 			}
 			assertAbsent(t, "--state-dir directory", flagDir)
+			if entries := testkit.SnapshotDir(t, cwd).Entries; len(entries) != 0 {
+				t.Fatalf("the refusal wrote in the working directory: %v", entries)
+			}
 			env.assertNothingStarted(t)
 		})
 	}

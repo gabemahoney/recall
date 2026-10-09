@@ -25,7 +25,10 @@ package main
 //     serve.state_dir from supervisor.yaml when that file loads (the
 //     directory supervised serve writes); otherwise recall's
 //     state-directory rules (RECALL_STATE_DIR, else the XDG data
-//     default). Resolved without creating anything.
+//     default). Resolved without creating anything. A --state-dir given
+//     empty or whitespace-only is refused before the check runs, as on
+//     every command (statedirflag.go), so "when given" never falls
+//     through to the others.
 //   - supervisor.yaml: log_dir (one of the log directories searched) and
 //     serve.mcp_port (the port the MCP status is fetched from).
 //   - The control directory (XDG_STATE_HOME): the control record, the

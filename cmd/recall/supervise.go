@@ -18,7 +18,10 @@ package main
 // recall's state-directory rules without a flag (RECALL_STATE_DIR, else
 // the XDG data default). The global --state-dir flag does not apply to
 // `recall supervise`: passing it is refused, so an operator never
-// believes a flag moved the supervised state directory. Serve receives
+// believes a flag moved the supervised state directory. The refusal is
+// the same whatever the value, an empty one included: the group carries
+// stateDirFlagNotAppliedAnnotation, so the empty-value check every other
+// command runs first (statedirflag.go) leaves it alone. Serve receives
 // the effective directory as an explicit --state-dir argument, never
 // through its environment.
 //
@@ -67,8 +70,12 @@ func newSuperviseCmd(stdout, stderr io.Writer) *cobra.Command {
 		SilenceErrors: true,
 		// The supervisor acts for no caller: the group and every
 		// subcommand refuse --principal and --principal-env before doing
-		// anything (principal.go).
-		Annotations: map[string]string{rejectsCallerFlagsAnnotation: ""},
+		// anything (principal.go). The actions refuse --state-dir
+		// themselves, whatever its value (see the file comment).
+		Annotations: map[string]string{
+			rejectsCallerFlagsAnnotation:     "",
+			stateDirFlagNotAppliedAnnotation: "",
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
